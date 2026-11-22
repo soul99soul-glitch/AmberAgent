@@ -169,7 +169,7 @@ import { ChatConversationPresentation } from '../platform_impl/chat/ChatConversa
 import { ChatComposerSession } from '../platform_impl/chat/ChatComposerSession.ets';
 import type { PendingDoc, PendingChipRow } from '../platform_impl/chat/ChatComposerSession.ets';
 import { ChatCloudDialogueSession } from '../platform_impl/chat/ChatCloudDialogueSession.ets';
-import type { CloudDialogueEvent } from '../platform_impl/MacGatewayClient.ets';
+import { loadMacGatewayConnection, sameApprovalPairing, type CloudDialogueEvent } from '../platform_impl/MacGatewayClient.ets';
 import type { CloudDialogueCardModel, MacDecisionTrustContext } from '@amber/chat-domain';
 import { isRemoteApprovalForbidden } from '@amber/chat-domain';
 import { authenticateForMacDecision, isMacDecisionUnlockedForeground } from '../platform_impl/MacGatewayTrustAuth.ets';
@@ -1443,10 +1443,12 @@ struct ChatPage {
 
   private async handleApproveCloudSmartCard(card: CloudDialogueCardModel): Promise<void> {
     if (isRemoteApprovalForbidden(card.riskLevel, card.requiresLocalApproval, card.riskLevel === 'L3', false)) {
-      await this.cloudDialogue.markSmartCardLocalOnlyBy403(card.cardId);
+      await this.cloudDialogue.markSmartCardLocalOnlyBy403(card);
       return;
     }
     if (card.sessionKey.length > 0 && card.toolCallId.length > 0) {
+      const source = this.cloudDialogue.approvalPairingFor(card);
+      if (source === null) return;
       const verified: boolean = await authenticateForMacDecision(`批准执行 ${card.targetSummary || card.title}`);
       if (!verified) {
         this.presentation.errorMsg = '前台生物识别未通过，已取消发送批准';
@@ -1458,10 +1460,14 @@ struct ChatPage {
         biometricVerified: true,
         gatewayIdMatches: true,
       };
-      await this.cloudDialogue.approveSmartCard(card.cardId, trustContext, isMacDecisionUnlockedForeground);
+      await this.cloudDialogue.approveSmartCard(card, trustContext, async (): Promise<boolean> =>
+        this.pageVisible && this.presentation.conversation?.id === card.conversationId
+          && sameApprovalPairing(this.cloudDialogue.approvalPairingFor(card), source)
+          && sameApprovalPairing(await loadMacGatewayConnection(getChatKvStore()), source)
+          && await isMacDecisionUnlockedForeground());
       return;
     }
-    await this.cloudDialogue.approveSmartCard(card.cardId);
+    await this.cloudDialogue.approveSmartCard(card);
   }
 
   private onSmartUiDraft(nodeId: string, sourceKey: string): void {
@@ -1601,10 +1607,10 @@ struct ChatPage {
           this.handleApproveCloudSmartCard(card).catch((): void => {});
         },
         onRejectCloudCard: (card: CloudDialogueCardModel): void => {
-          this.cloudDialogue.rejectSmartCard(card.cardId).catch((): void => {});
+          this.cloudDialogue.rejectSmartCard(card).catch((): void => {});
         },
         onReviseCloudCard: (card: CloudDialogueCardModel): void => {
-          this.cloudDialogue.requestSmartCardRevision(card.cardId);
+          this.cloudDialogue.requestSmartCardRevision(card);
         },
       })
 

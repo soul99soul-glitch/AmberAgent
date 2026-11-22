@@ -315,11 +315,14 @@ test('Contract v1: strict causal ID matching (causedByInputId/causedByRequestId)
   ];
   await session.pollOnce();
 
+  eventQueue.push({ seq: 14, id: 'reply-to-second', kind: 'assistant_reply', text: '已处理',
+    workItemId: 'work-c1', topicId: 'topic-c1', causedByInputId: 'ev-f2', causedByRequestId: 'req-f1' });
+  assert.equal(session.cursor, 13, 'cursor must advance past unknown event kind');
+  await session.pollOnce();
   const f1 = session.inputs.find(i => i.requestId === 'req-f1');
   const f2 = session.inputs.find(i => i.requestId === 'req-f2');
   assert.equal(f2.state, 'consumed', 'causedByInputId matched followup must be consumed');
   assert.equal(f1.state, 'received', 'unrelated followup must remain received');
-  assert.equal(session.cursor, 13, 'cursor must advance past unknown event kind');
   const allTexts = conversation.messageNodes.map(n => n.messages[0].parts[0].text).join('\n');
   assert.ok(!allTexts.includes('should not render'), 'unknown kind event must not leak into chat messages');
 });
@@ -415,10 +418,16 @@ test('Contract v1: stop_too_late preserves completed task result; outcomeUnknown
   assert.equal(t1.stopTooLate, true);
   assert.equal(t1.resultText, '最终成果已产出');
 
+  eventQueue.push({ seq: 2, id: 'late-stop', kind: 'stop_too_late', workItemId: 'work-1',
+    causedByInputId: 'ev-stop-work-1', causedByRequestId: 'req-stop-1' });
+  await session.pollOnce();
+  assert.equal(session.inputs.find(i => i.requestId === 'req-stop-1').state, 'cancelled');
+  assert.equal(session.tasks.find(t => t.workItemId === 'work-1').resultText, '最终成果已产出');
+
   // 2) outcomeUnknown task exposes recheck, retry, and abandon exits
   await session.sendMessage('需要重查的任务', 'req-2');
   eventQueue.push({
-    seq: 2,
+    seq: 3,
     id: 'ev-res-2',
     kind: 'task_result',
     role: 'assistant',
@@ -447,7 +456,7 @@ test('Contract v1: stop_too_late preserves completed task result; outcomeUnknown
 
   // Abandon clears a newly unknown work-3 task
   eventQueue.push({
-    seq: 3,
+    seq: 4,
     id: 'ev-res-3',
     kind: 'task_result',
     role: 'assistant',
@@ -496,6 +505,13 @@ test('Contract v1: source extraction, diff Smart Card, L3/requiresLocalApproval 
   assert.equal(l3Pending.highRisk, true, 'L3/requiresLocalApproval must force highRisk=true');
   assert.equal(l3Pending.requiresLocalApproval, true);
   assert.equal(l3Pending.riskLevel, 'L3');
+
+  const nested = domain.normalizeCloudDialogueEvent({ kind: 'approval_required', riskLevel: 'L2',
+    requiresLocalApproval: false, approval: { riskLevel: 'L3', requiresLocalApproval: true } });
+  assert.equal(domain.extractCloudDialogueCard(nested, 'Mac', 'A').requiresLocalApproval, true);
+  const ordinary = domain.normalizeCloudDialogueEvent({ kind: 'task_result', riskLevel: 'L2',
+    requiresLocalApproval: false, diffPreview: '+ edit' });
+  assert.equal(domain.extractCloudDialogueCard(ordinary, 'Mac', 'A').cardKind, 'diff');
 
   // 3) End-to-end session Smart Card rendering metadata + L3 block + L2 403 lockdown + reject/revision
   const kv = createMemoryKv({
@@ -693,4 +709,99 @@ test('Contract v1: source extraction, diff Smart Card, L3/requiresLocalApproval 
   });
   assert.equal(secondL2Approve, false);
   assert.equal(decideCalls.length, decideCountBeforeRetry);
+  // A refreshed event for the same approval must preserve the durable 403 lock.
+  eventQueue.push({ ...eventQueue[2], seq: 4, id: 'refresh-l2' });
+  await session.pollOnce();
+  assert.equal(session.findSmartCard('appr-l2-403').requiresLocalApproval, true);
+  const refresh = conversation.messageNodes.find(n => n.messages[0].id === 'cloud-approval-refresh-l2');
+  assert.equal(domain.readCloudDialogueCardFromMetadata(refresh.messages[0].parts[0].metadata).requiresLocalApproval, true);
+
+  // Two work items can carry a tool-local identifier with the same spelling.
+  const left = { ...eventQueue[2], seq: 5, id: 'left', approvalId: null, toolCallId: 'call_0', sessionKey: 'left' };
+  const right = { ...left, seq: 6, id: 'right', workItemId: 'work-right', sessionKey: 'right' };
+  eventQueue.push(left, right);
+  await session.pollOnce();
+  const leftNode = conversation.messageNodes.find(n => n.messages[0].id === 'cloud-approval-left');
+  const leftCard = domain.readCloudDialogueCardFromMetadata(leftNode.messages[0].parts[0].metadata);
+  assert.equal(await session.rejectSmartCard(leftCard), true);
+  assert.equal(decideCalls.at(-1).sessionKey, 'left');
+  const rightNode = conversation.messageNodes.find(n => n.messages[0].id === 'cloud-approval-right');
+  assert.equal(domain.readCloudDialogueCardFromMetadata(rightNode.messages[0].parts[0].metadata).status, 'pending');
+
+  // A task-center decision must reach the matching timeline card and its history metadata.
+  await session.syncMacDecisionCards(SAMPLE_CONNECTION, 'right', 'call_0', 'local');
+  const rightHistory = () => conversation.messageNodes.find(n => n.messages[0].id === 'cloud-approval-right').messages[0];
+  assert.equal(domain.readCloudDialogueCardFromMetadata(rightHistory().parts[0].metadata).requiresLocalApproval, true);
+  await session.syncMacDecisionCards(SAMPLE_CONNECTION, 'right', 'call_0', 'rejected');
+  assert.equal(domain.readCloudDialogueCardFromMetadata(rightHistory().parts[0].metadata).status, 'rejected');
+
+  // Submitting text to a work item cannot grant permission for a tool call.
+  eventQueue.push({ ...left, seq: 7, id: 'no-decision', sessionKey: '', approvalId: 'no-decision-id' });
+  await session.pollOnce();
+  assert.equal(await session.approveSmartCard('no-decision-id'), false);
+  assert.equal(inputCalls.length, 0);
+
+});
+
+test('lost retry receipt survives restart, stays with its conversation and cannot reopen the old task', async () => {
+  const kv = createMemoryKv({ mac_gateway_connection_v1: JSON.stringify(SAMPLE_CONNECTION),
+    mac_gateway_cloud_dialogue_enabled_v1: 'true' });
+  const { mod } = loadMacGatewayModule(async () => createJsonResponse(200, {}), kv);
+  const { ChatCloudDialogueSession } = loadCloudDialogueModule(mod);
+  let visible = 'A';
+  const conversations = new Map(['A', 'B'].map(id => [id, domain.makeConversation(id)]));
+  const writes = [];
+  let events = [];
+  const client = {
+    async messages(requestId, text, conversationId) {
+      writes.push({ requestId, text, conversationId });
+      if (writes.length === 2) throw new Error('lost receipt');
+      const wid = writes.length === 1 ? 'original' : 'replacement';
+      return { requestId, eventId: wid, workItemIds: [wid], state: 'consumed', conversationId,
+        outcomeUnknown: writes.length === 1 };
+    },
+    async events(after) { return { items: events.filter(e => e.seq > after), nextCursor: after }; },
+  };
+  const ports = { kvStore: kv, clientFactory: () => client, currentConversation: () => conversations.get(visible),
+    mutateConversation: async (id, update) => {
+      conversations.set(id, update(conversations.get(id)) || conversations.get(id));
+      return conversations.get(id);
+    }, error() {}, autoScrollEnabled: () => false, jumpToBottom() {} };
+  async function open() {
+    const session = new ChatCloudDialogueSession();
+    session.start(ports);
+    await session.refreshConfigAndStart();
+    return session;
+  }
+  let session = await open();
+  await session.sendMessage('原始请求', 'source');
+  visible = 'B';
+  assert.equal(session.unknownTasks().length, 0, 'chat B must not expose the retry controls for A');
+  await session.retryUnknownTask('original').catch(() => {});
+  session.dispose();
+  session = await open();
+  visible = 'A';
+  assert.equal(session.unknownTasks().length, 1);
+  await session.retryUnknownTask('original');
+  assert.deepEqual(writes[1], writes[2]);
+  assert.equal(writes[2].conversationId, 'A');
+  assert.notEqual(writes[2].requestId, writes[0].requestId);
+  events = [{ seq: 1, id: 'late-uncertainty', kind: 'task_result', workItemId: 'original',
+    conversationId: 'A', outcomeUnknown: true, text: 'outcome unknown' }];
+  await session.pollOnce();
+  assert.equal(session.unknownTasks().length, 0);
+  assert.equal(conversations.get('B').messageNodes.length, 0);
+});
+
+test('decision 403 distinguishes a trust challenge from a local-only restriction', async () => {
+  const { mod } = loadMacGatewayModule(async () => createJsonResponse(403, {
+    error: 'foreground verification required', riskLevel: 'L2', requiresLocalApproval: false,
+  }), createMemoryKv());
+  const client = mod.MacGatewayClient.of(SAMPLE_CONNECTION);
+  await assert.rejects(client.decide('session', 'call', true, {
+    surface: 'app', trustedForeground: true, biometricVerified: true, gatewayIdMatches: true,
+  }, async () => true), error => {
+    assert.equal(mod.describeMacGatewayError(error), 'foreground verification required');
+    return true;
+  });
 });

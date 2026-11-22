@@ -90,6 +90,11 @@ export interface MacGatewayConnection {
   token: string;
 }
 
+export const sameApprovalPairing = (current: MacGatewayConnection | null, source: MacGatewayConnection): boolean =>
+  current !== null && source.gatewayId.length > 0 &&
+  current.gatewayId === source.gatewayId && current.deviceId === source.deviceId &&
+  current.fingerprint === source.fingerprint && current.token === source.token;
+
 export interface MacGatewayGateway {
   id: string;
   name: string;
@@ -207,6 +212,8 @@ interface PairResponse {
 
 interface ErrorBody {
   error?: string;
+  requiresLocalApproval?: boolean;
+  riskLevel?: string;
 }
 
 export type MacGatewayErrorKind = 'unreachable' | 'certificate' | 'unauthorized' | 'server' | 'invalid';
@@ -215,6 +222,12 @@ export class MacGatewayError extends Error {
   kind: MacGatewayErrorKind;
   statusCode: number;
   errorCode: string;
+  localApprovalRequired?: boolean;
+
+  get requiresMacApproval(): boolean {
+    return this.errorCode === 'local_approval_required' || this.errorCode === 'remote_approval_forbidden'
+      || (this.statusCode === 403 && this.localApprovalRequired === true);
+  }
 
   constructor(kind: MacGatewayErrorKind, message: string, statusCode: number = 0, errorCode: string = '') {
     super(message);
@@ -245,7 +258,7 @@ export const describeMacGatewayError = (e: Error): string => {
         || e.errorCode === 'invalid_configuration') {
         return describeCloudConfigErrorCode(e.statusCode, e.errorCode);
       }
-      if (e.statusCode === 403 || e.errorCode === 'local_approval_required' || e.errorCode === 'remote_approval_forbidden') {
+      if (e.requiresMacApproval) {
         return CLOUD_LOCAL_APPROVAL_NOTICE;
       }
       if (e.statusCode === 404) return '连接的 Gateway 不支持云主对话（需升级 amber-gateway 至支持 /v2/dialogue 的版本）';
@@ -553,8 +566,10 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       if (response.statusCode === 401) throw new MacGatewayError('unauthorized', 'unauthorized', 401, 'unauthorized');
       let message: string = `HTTP ${response.statusCode}`;
       let errorCode: string = '';
+      let localApprovalRequired: boolean | undefined;
       try {
         const parsed: ErrorBody = JSON.parse(text) as ErrorBody;
+        localApprovalRequired = parsed.riskLevel === 'L3' ? true : parsed.requiresLocalApproval;
         if (parsed.error !== undefined) {
           message = parsed.error;
           errorCode = parsed.error;
@@ -562,7 +577,9 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       } catch (_e) {
         // 非 JSON 错误体沿用 HTTP 状态码
       }
-      throw new MacGatewayError('server', message, response.statusCode, errorCode);
+      const error = new MacGatewayError('server', message, response.statusCode, errorCode);
+      error.localApprovalRequired = localApprovalRequired ?? (path === '/v1/amber/decision' && response.statusCode === 403);
+      throw error;
     }
     throw sawPinMismatch ? new MacGatewayError('certificate', 'certificate mismatch')
       : new MacGatewayError('unreachable', 'unreachable');

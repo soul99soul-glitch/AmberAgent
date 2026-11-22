@@ -19,7 +19,7 @@ import {
 } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
 import type { LocalTaskRecord } from '../../platform_impl/ConversationTaskRunner.ets';
 import {
-  MacGatewayClient, MacGatewayError, loadMacGatewayConnection, describeMacGatewayError,
+  MacGatewayClient, MacGatewayError, sameApprovalPairing, loadMacGatewayConnection, describeMacGatewayError,
   type MacGatewayConnection, type MacGatewaySession, type MacGatewayStatus,
 } from '../../platform_impl/MacGatewayClient.ets';
 import { authenticateForMacDecision, isMacDecisionUnlockedForeground } from '../../platform_impl/MacGatewayTrustAuth.ets';
@@ -47,11 +47,6 @@ export interface UnifiedTaskCardItem {
   macPendingApproval?: MacGatewayPendingApproval;
   macApprovalConnection?: MacGatewayConnection;
 }
-
-const sameApprovalPairing = (current: MacGatewayConnection | null, source: MacGatewayConnection): boolean =>
-  current !== null && source.gatewayId.length > 0 &&
-  current.gatewayId === source.gatewayId && current.deviceId === source.deviceId &&
-  current.fingerprint === source.fingerprint && current.token === source.token;
 
 @Component
 export struct AmberTaskCenterSheet {
@@ -304,8 +299,15 @@ export struct AmberTaskCenterSheet {
     }
   }
 
+  private approvalKey(item: UnifiedTaskCardItem, pending: MacGatewayPendingApproval): string {
+    return JSON.stringify([item.macApprovalConnection?.gatewayId, item.macApprovalConnection?.deviceId,
+      item.id, pending.toolCallId]);
+  }
+
   private buildApprovalSmartCard(item: UnifiedTaskCardItem, pending: MacGatewayPendingApproval): CloudDialogueCardModel {
-    const blockedBy403: boolean = this.localBlockedApprovalIds.indexOf(pending.toolCallId) >= 0;
+    const blockedBy403: boolean = this.localBlockedApprovalIds.indexOf(this.approvalKey(item, pending)) >= 0
+      || this.cloudDialogue.cardsForMacDecision(item.macApprovalConnection, item.id, pending.toolCallId)
+        .some((card: CloudDialogueCardModel): boolean => card.requiresLocalApproval);
     const riskLevel = normalizeCloudDialogueRiskLevel(pending.riskLevel ?? null, pending.requiresLocalApproval ?? null, pending.highRisk);
     const localOnly: boolean = isRemoteApprovalForbidden(riskLevel, pending.requiresLocalApproval ?? null, pending.highRisk, blockedBy403);
     const deviceLabel: string = (pending.targetDevice && pending.targetDevice.trim().length > 0)
@@ -339,9 +341,7 @@ export struct AmberTaskCenterSheet {
   private decideMacApproval(item: UnifiedTaskCardItem, allow: boolean): void {
     const pending: MacGatewayPendingApproval | undefined = item.macPendingApproval;
     if (pending === undefined || this.busyAction) return;
-    const blockedBy403: boolean = this.localBlockedApprovalIds.indexOf(pending.toolCallId) >= 0;
-    const riskLevel = normalizeCloudDialogueRiskLevel(pending.riskLevel ?? null, pending.requiresLocalApproval ?? null, pending.highRisk);
-    if (allow && isRemoteApprovalForbidden(riskLevel, pending.requiresLocalApproval ?? null, pending.highRisk, blockedBy403)) {
+    if (allow && this.buildApprovalSmartCard(item, pending).requiresLocalApproval) {
       this.onStatusMessage(CLOUD_LOCAL_APPROVAL_NOTICE);
       return;
     }
@@ -371,13 +371,15 @@ export struct AmberTaskCenterSheet {
       };
       await MacGatewayClient.of(conn).decide(item.id, pending.toolCallId, allow, trustContext,
         allow ? canSendTrusted : undefined);
+      await this.cloudDialogue.syncMacDecisionCards(approvalConnection, item.id, pending.toolCallId, allow ? 'approved' : 'rejected');
       this.onStatusMessage(allow ? `已批准 ${pending.tool}` : `已拒绝 ${pending.tool}`);
       this.refreshAsyncSources();
-    })().catch((err: Error): void => {
-      if (allow && err instanceof MacGatewayError && (err as MacGatewayError).statusCode === 403) {
-        if (this.localBlockedApprovalIds.indexOf(pending.toolCallId) < 0) {
-          this.localBlockedApprovalIds = [...this.localBlockedApprovalIds, pending.toolCallId];
+    })().catch(async (err: Error): Promise<void> => {
+      if (allow && err instanceof MacGatewayError && err.requiresMacApproval) {
+        if (this.localBlockedApprovalIds.indexOf(this.approvalKey(item, pending)) < 0) {
+          this.localBlockedApprovalIds = [...this.localBlockedApprovalIds, this.approvalKey(item, pending)];
         }
+        await this.cloudDialogue.syncMacDecisionCards(approvalConnection, item.id, pending.toolCallId, 'local');
         this.onStatusMessage(CLOUD_LOCAL_APPROVAL_NOTICE);
         return;
       }
@@ -620,7 +622,7 @@ export struct AmberTaskCenterSheet {
           .padding({ left: 12, right: 12, top: 10, bottom: 10 })
           .borderRadius(16)
           .backgroundColor(SURFACE2)
-        }, (item: UnifiedTaskCardItem): string => `${item.channelKind}-${item.id}-${item.bucket}-${item.stopRequested}-${item.updatedAt}`)
+        }, (item: UnifiedTaskCardItem): string => `${item.channelKind}-${item.id}-${item.bucket}-${item.stopRequested}-${item.updatedAt}-${JSON.stringify(item.macPendingApproval ?? null)}`)
       }
       .width('100%')
     }

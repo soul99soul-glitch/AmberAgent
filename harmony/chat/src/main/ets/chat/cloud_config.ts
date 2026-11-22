@@ -161,10 +161,10 @@ export const normalizePendingApproval = (raw: Partial<MacGatewayPendingApproval>
     raw.requiresLocalApproval ?? null,
     raw.highRisk ?? null,
   );
-  // Fail closed when older gateways omit highRisk (unless explicitly L1/L2 + highRisk=false + requiresLocalApproval!==true)
+  // Legacy status payloads without a risk classification default to local approval.
   const explicitHighRisk: boolean = typeof raw.highRisk === 'boolean'
     ? raw.highRisk
-    : (riskLevel === 'L1' || riskLevel === 'L2' ? false : true);
+    : (riskLevel === null && raw.requiresLocalApproval !== false);
   const localOnly: boolean = isRemoteApprovalForbidden(
     riskLevel,
     raw.requiresLocalApproval ?? null,

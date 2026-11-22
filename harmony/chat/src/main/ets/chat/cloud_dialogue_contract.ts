@@ -13,6 +13,7 @@ export type CloudDialogueInputState = 'received' | 'consumed' | 'cancelled';
 export type CloudDialogueKnownEventKind =
   | 'user_message'
   | 'followup'
+  | 'stop_too_late'
   | 'stop_requested'
   | 'assistant_reply'
   | 'input_consumed'
@@ -165,6 +166,7 @@ export interface CloudDialogueCardModel {
 const KNOWN_KINDS: ReadonlyArray<string> = [
   'user_message',
   'followup',
+  'stop_too_late',
   'stop_requested',
   'assistant_reply',
   'input_consumed',
@@ -229,8 +231,8 @@ export const isRemoteApprovalForbidden = (
 ): boolean => {
   if (remoteBlockedBy403) return true;
   if (requiresLocalApproval === true) return true;
-  if (highRisk === true) return true;
-  return riskLevel === 'L3';
+  // Older gateways only sent highRisk. V1 also sets it for L2 operations needing a trusted foreground.
+  return riskLevel === 'L3' || (riskLevel === null && highRisk === true);
 };
 
 export const isStopTooLate = (
@@ -442,7 +444,8 @@ export const normalizeCloudDialogueEvent = (raw: Partial<CloudDialogueEvent>): C
   if (sessionKey !== undefined) ev.sessionKey = sessionKey;
   const tool: string | undefined = readOptionalString(raw.tool) ?? readOptionalString(nested?.tool);
   if (tool !== undefined) ev.tool = tool;
-  const riskLevel: string | undefined = readOptionalString(raw.riskLevel) ?? readOptionalString(nested?.riskLevel);
+  const riskLevel: string | undefined = normalizeCloudDialogueRiskLevel(nested?.riskLevel) === 'L3'
+    ? 'L3' : readOptionalString(raw.riskLevel) ?? readOptionalString(nested?.riskLevel);
   if (riskLevel !== undefined) ev.riskLevel = riskLevel;
   const targetDevice: string | undefined = readOptionalString(raw.targetDevice) ?? readOptionalString(nested?.targetDevice);
   if (targetDevice !== undefined) ev.targetDevice = targetDevice;
@@ -452,10 +455,10 @@ export const normalizeCloudDialogueEvent = (raw: Partial<CloudDialogueEvent>): C
   if (diffPreview !== undefined) ev.diffPreview = diffPreview;
 
   const reqLocal: boolean | undefined =
-    readOptionalBoolean(raw.requiresLocalApproval) ?? readOptionalBoolean(nested?.requiresLocalApproval);
+    nested?.requiresLocalApproval === true ? true : readOptionalBoolean(raw.requiresLocalApproval) ?? readOptionalBoolean(nested?.requiresLocalApproval);
   if (reqLocal !== undefined) ev.requiresLocalApproval = reqLocal;
   const highRisk: boolean | undefined =
-    readOptionalBoolean(raw.highRisk) ?? readOptionalBoolean(nested?.highRisk);
+    nested?.highRisk === true ? true : readOptionalBoolean(raw.highRisk) ?? readOptionalBoolean(nested?.highRisk);
   if (highRisk !== undefined) ev.highRisk = highRisk;
 
   if (Array.isArray(raw.sourceRefs)) {
@@ -488,8 +491,7 @@ export const extractCloudDialogueCard = (
   );
   const hasApprovalSignal: boolean =
     ev.kind === 'approval_required'
-    || ev.requiresLocalApproval !== undefined && ev.requiresLocalApproval !== null
-    || riskLevel !== null
+    || ev.requiresLocalApproval === true
     || ev.approval !== null && ev.approval !== undefined
     || readTrimmedString(ev.approvalId).length > 0
     || readTrimmedString(ev.toolCallId).length > 0;
@@ -610,8 +612,8 @@ export const updateCloudDialogueCardStatus = (
   return next;
 };
 
-export const buildCloudDialogueCardMetadata = (card: CloudDialogueCardModel): JsonObject => {
-  const meta: JsonObject = {};
+export const buildCloudDialogueCardMetadata = (card: CloudDialogueCardModel, existing?: JsonObject): JsonObject => {
+  const meta: JsonObject = { ...existing };
   meta[CLOUD_DIALOGUE_CARD_METADATA_KEY] = JSON.stringify(card);
   return meta;
 };
