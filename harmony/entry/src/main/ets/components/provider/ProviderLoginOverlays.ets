@@ -1,9 +1,11 @@
 
 import {
-  ACCENT, BG, INK, INK2, INK3, LINE, SURFACE, SURFACE2, META, ERROR, SIGNAL, TEXT_STYLES, OVERLAY, MOTION_OVERLAY
+  ACCENT, BG, INK, INK2, INK3, LINE, SURFACE, SURFACE2, USER_BG, USER_INK,
+  META, ERROR, SUCCESS_BG, SUCCESS_FG, TEXT_STYLES, OVERLAY, MOTION_OVERLAY, lineHeightForSize
 } from '../../design/tokens.ets';
 
 import { FONT_MONO } from '../../design/fonts.ets';
+import { Icon } from '../ui/Icon.ets';
 
 import { ProviderLoginSession } from '../../platform_impl/provider/ProviderLoginSession.ets';
 
@@ -118,27 +120,41 @@ export struct ProviderLoginOverlays {
   SiwcFirstPlanConfirmOverlay(): void {
     Column() {
       Column() {
-        Row({ space: 8 }) {
-          Column().width(8).height(8).borderRadius(4).backgroundColor(SIGNAL)
+        Row({ space: 6 }) {
+          Column().width(6).height(6).borderRadius(3).backgroundColor(SUCCESS_FG)
           Text('Using ChatGPT plan')
-            .fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(SIGNAL)
+            .fontSize(11.5).fontWeight(FontWeight.Medium)
+            .lineHeight(lineHeightForSize(11.5))
+            .fontColor(SUCCESS_FG)
+            .maxLines(1)
         }
-        .margin({ bottom: 10 })
+        .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+        .backgroundColor(SUCCESS_BG)
+        .borderRadius(8)
+        .border({ width: 0.75, color: SUCCESS_FG })
+        .margin({ bottom: 12 })
         .alignItems(VerticalAlign.Center)
 
         Text("You're using your ChatGPT plan")
-          .fontSize(18).fontWeight(600).fontColor(INK).margin({ bottom: 10 })
+          .fontSize(18).fontWeight(600)
+          .lineHeight(lineHeightForSize(18))
+          .fontColor(INK).margin({ bottom: 10 })
         Text('Amber will send requests for this OpenAI provider through your signed-in ChatGPT plan quota. You can review or manage your usage anytime in ChatGPT settings.')
           .fontSize(TEXT_STYLES.secondary.size)
           .lineHeight(TEXT_STYLES.secondary.lineHeight)
-          .fontColor(INK3).margin({ bottom: 18 })
+          .fontColor(INK2).margin({ bottom: 18 })
 
         Row({ space: 10 }) {
-          Row() {
+          Row({ space: 5 }) {
+            Icon({ name: 'link', iconSize: 13, color: INK })
             Text('Manage usage')
-              .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK2)
+              .fontSize(13.5).fontWeight(FontWeight.Medium)
+              .lineHeight(lineHeightForSize(13.5))
+              .fontColor(INK)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
-          .layoutWeight(1).height(40)
+          .layoutWeight(1).constraintSize({ minHeight: 44 })
+          .padding({ left: 10, right: 10 })
           .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
           .backgroundColor(BG).borderRadius(10)
           .border({ width: 0.75, color: LINE })
@@ -146,24 +162,31 @@ export struct ProviderLoginOverlays {
 
           Row() {
             Text('Got it')
-              .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+              .fontSize(13.5).fontWeight(FontWeight.Medium)
+              .lineHeight(lineHeightForSize(13.5))
+              .fontColor(USER_INK)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
-          .layoutWeight(1).height(40)
+          .layoutWeight(1).constraintSize({ minHeight: 44 })
+          .padding({ left: 10, right: 10 })
           .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-          .backgroundColor(this.accentColorStore).borderRadius(10)
+          .backgroundColor(USER_BG).borderRadius(10)
           .onClick((): void => { this.login.dismissSiwcConfirm(); })
         }
         .width('100%')
       }
-      .width('84%').padding(22).backgroundColor(SURFACE).borderRadius(16)
+      .width('84%').constraintSize({ maxWidth: 400 })
+      .padding(22).backgroundColor(SURFACE).borderRadius(16)
       .border({ width: 0.75, color: LINE })
       .alignItems(HorizontalAlign.Start)
       .shadow({ radius: 24, color: OVERLAY, offsetY: 8 })
+      .onClick((): void => {})
       .transition(TransitionEffect.scale({ x: this.loginOverlayScale(), y: this.loginOverlayScale() })
         .animation({ duration: this.loginOverlayDuration(), curve: Curve.EaseOut }))
     }
     .width('100%').height('100%').backgroundColor(OVERLAY)
     .justifyContent(FlexAlign.Center)
+    .onClick((): void => {})
     .transition(TransitionEffect.OPACITY.animation({ duration: this.loginOverlayDuration(), curve: Curve.EaseOut }))
   }
 

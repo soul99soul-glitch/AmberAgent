@@ -56,6 +56,7 @@ export class ProviderLoginSession {
   grokBusy: boolean = false;
   grokAccount: string = '';
   siwcBusy: boolean = false;
+  siwcSigningOut: boolean = false;
   siwcStatus: string = '';
   siwcAccount: string = '';
   siwcSignedIn: boolean = false;
@@ -141,6 +142,7 @@ export class ProviderLoginSession {
         this.siwcSignedIn = false;
         this.siwcHasDirectScope = false;
         this.siwcAccount = '';
+        this.siwcStatus = '';
         return;
       }
       this.siwcSignedIn = true;
@@ -148,11 +150,8 @@ export class ProviderLoginSession {
       this.siwcAccount = tokens.email.length > 0
         ? tokens.email
         : (tokens.name.length > 0 ? tokens.name : (tokens.sub.length > 0 ? tokens.sub : 'ChatGPT 账号'));
-      if (!tokens.hasDirectScope) {
-        this.siwcStatus = '当前授权缺少 chatgpt.tokens.use.direct 权限，已保留账号身份但禁用套餐推理，请重新授权或切换为 API Key。';
-      } else {
-        this.siwcStatus = '';
-      }
+      // 缺少 chatgpt.tokens.use.direct 时卡片内已展示完整提示，不重复写入 siwcStatus
+      this.siwcStatus = '';
     }).catch((): void => {});
   }
 
@@ -192,6 +191,7 @@ export class ProviderLoginSession {
       this.cancelCodexLogin();
       this.cancelGrokLogin();
       this.cancelSiwcLogin();
+      this.siwcStatus = '';
       this.unsupportedAuthMsg = '';
     }
     this.authMode = mode;
@@ -282,12 +282,16 @@ export class ProviderLoginSession {
       this.siwcHandle = null;
     }
     this.siwcBusy = false;
+    this.siwcSigningOut = false;
     this.siwcRefreshingModels = false;
   }
 
   startSiwcLogin(): void {
     const raw: ProviderSetting | null = this.provider;
-    if (raw === null || !this.pageAlive || this.authMode !== 'chatgpt_siwc' || this.siwcBusy) return;
+    if (raw === null || !this.pageAlive || this.authMode !== 'chatgpt_siwc'
+      || this.siwcBusy || this.siwcSigningOut) {
+      return;
+    }
     if (this.deps.startSiwcInteractiveLogin === undefined) return;
     const sequence: number = ++this.loginSequence;
     const providerId: string = raw.id;
@@ -313,7 +317,7 @@ export class ProviderLoginSession {
 
       if (!tokens.hasDirectScope) {
         this.apiKey = '';
-        this.siwcStatus = '已登录账号，但未授予 chatgpt.tokens.use.direct 套餐调用权限。已禁用套餐推理，请重新授权或切换为 API Key。';
+        this.siwcStatus = '';
         this.deps.save();
         return;
       }
@@ -354,7 +358,7 @@ export class ProviderLoginSession {
   refreshSiwcModels(): void {
     const raw: ProviderSetting | null = this.provider;
     if (raw === null || !this.pageAlive || this.authMode !== 'chatgpt_siwc'
-      || this.siwcRefreshingModels || !this.siwcHasDirectScope) {
+      || this.siwcBusy || this.siwcSigningOut || this.siwcRefreshingModels || !this.siwcHasDirectScope) {
       return;
     }
     if (this.deps.fetchSiwcModels === undefined) return;
@@ -382,15 +386,16 @@ export class ProviderLoginSession {
 
   signOutSiwc(): void {
     const raw: ProviderSetting | null = this.provider;
-    if (raw === null || !this.pageAlive || this.siwcBusy) return;
+    if (raw === null || !this.pageAlive || this.siwcBusy || this.siwcSigningOut) return;
     if (this.deps.signOutSiwc === undefined) return;
     const providerId: string = raw.id;
     const sequence: number = ++this.loginSequence;
     this.siwcRefreshingModels = false;
-    this.siwcBusy = true;
+    this.siwcSigningOut = true;
+    this.siwcStatus = '正在退出 ChatGPT 登录…';
     this.deps.signOutSiwc(providerId).then((res: SiwcSignOutResult): void => {
       if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
-      this.siwcBusy = false;
+      this.siwcSigningOut = false;
       this.siwcSignedIn = false;
       this.siwcHasDirectScope = false;
       this.siwcAccount = '';
@@ -401,7 +406,7 @@ export class ProviderLoginSession {
       promptAction.showToast({ message: '已退出 ChatGPT 套餐登录', duration: 1600 });
     }).catch((err: Error): void => {
       if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
-      this.siwcBusy = false;
+      this.siwcSigningOut = false;
       this.siwcStatus = err instanceof Error ? err.message : String(err);
     });
   }

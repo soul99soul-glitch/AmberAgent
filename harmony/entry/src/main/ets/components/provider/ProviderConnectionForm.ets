@@ -4,7 +4,8 @@ import type { ProviderModel } from '@amber/chat-domain';
 import { formatContextTokens, resolveEffectiveModelContextWindow } from '@amber/chat-domain';
 import { providerSlug, providerAuthLabel } from '../../di/ProviderDefaults.ets';
 import {
-  ACCENT, BG, INK, INK2, INK3, INK4, SURFACE, SURFACE2, RAISED, LINE, BODY, BODY2, META, MONO_SMALL, LABEL, ERROR, SIGNAL, RADIUS, TEXT_STYLES, lineHeightForSize
+  ACCENT, BG, INK, INK2, INK3, INK4, SURFACE, SURFACE2, RAISED, LINE, USER_BG, USER_INK,
+  BODY, BODY2, META, MONO_SMALL, LABEL, ERROR, ERROR_BG, SUCCESS_BG, SUCCESS_FG, RADIUS, TEXT_STYLES, lineHeightForSize
 } from '../../design/tokens.ets';
 import { FlatTextField } from '../ui/FlatTextField.ets';
 import { Icon } from '../ui/Icon.ets';
@@ -238,15 +239,34 @@ export struct ProviderConnectionForm {
 
             if (this.edit.provider !== null && this.edit.provider.type === 'openai') {
               if (this.edit.authMode === 'chatgpt_siwc') {
-                Row() {
-                  Text('使用 Responses API')
-                    .fontSize(BODY).fontColor(INK).layoutWeight(1)
-                  Text('官方套餐强制启用')
-                    .fontSize(META).fontColor(INK3)
+                Column() {
+                  Row({ space: 12 }) {
+                    Text('使用 Responses API')
+                      .fontSize(TEXT_STYLES.body.size)
+                      .fontWeight(600)
+                      .lineHeight(TEXT_STYLES.body.lineHeight)
+                      .fontFamily(FONT_SANS_SEMIBOLD)
+                      .letterSpacing(-0.2)
+                      .fontColor(INK)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                    Text('官方套餐强制启用')
+                      .fontSize(TEXT_STYLES.meta.size)
+                      .fontWeight(FontWeight.Medium)
+                      .lineHeight(TEXT_STYLES.meta.lineHeight)
+                      .fontFamily(TEXT_STYLES.meta.family)
+                      .fontColor(INK2)
+                      .maxLines(1)
+                      .flexShrink(0)
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: 64 })
+                  .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+                  .alignItems(VerticalAlign.Center)
+                  PaperSeparator()
                 }
                 .width('100%')
-                .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-                .border({ width: { bottom: 0.75 }, color: { bottom: LINE } })
               } else {
                 ToggleRow({
                   label: '使用 Responses API',
@@ -272,49 +292,68 @@ export struct ProviderConnectionForm {
                 if (this.edit.authMode === 'chatgpt_siwc') {
                   Column({ space: 10 }) {
                     if (this.login.siwcSignedIn) {
-                      Row({ space: 8 }) {
-                        Column({ space: 3 }) {
+                      Column({ space: 6 }) {
+                        Row({ space: 8 }) {
                           Text(this.login.siwcAccount.length > 0 ? this.login.siwcAccount : 'ChatGPT 账号')
-                            .fontSize(BODY2).fontWeight(FontWeight.Medium).fontColor(INK)
+                            .fontSize(BODY2).fontWeight(FontWeight.Medium)
+                            .lineHeight(lineHeightForSize(BODY2)).fontColor(INK)
                             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text(this.login.siwcHasDirectScope
-                            ? '已接入官方 Sign in with ChatGPT 公开 Responses API'
-                            : '未授予套餐直连权限，请重新授权或切换为 API Key')
-                            .fontSize(LABEL).fontColor(this.login.siwcHasDirectScope ? INK3 : ERROR)
-                            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-                        }
-                        .alignItems(HorizontalAlign.Start).layoutWeight(1)
+                            .layoutWeight(1)
 
-                        Text(this.login.siwcHasDirectScope ? 'Using ChatGPT plan' : 'Plan disabled')
-                          .fontSize(11).fontWeight(FontWeight.Medium)
-                          .fontColor(this.login.siwcHasDirectScope ? SIGNAL : ERROR)
-                          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                          .backgroundColor(SURFACE2)
-                          .borderRadius(8)
-                          .border({ width: 0.75, color: this.login.siwcHasDirectScope ? SIGNAL : ERROR })
+                          Text(this.login.siwcHasDirectScope ? 'Using ChatGPT plan' : 'Plan disabled')
+                            .fontSize(11).fontWeight(FontWeight.Medium)
+                            .lineHeight(lineHeightForSize(11))
+                            .fontColor(this.login.siwcHasDirectScope ? SUCCESS_FG : ERROR)
+                            .maxLines(1)
+                            .flexShrink(0)
+                            .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                            .backgroundColor(this.login.siwcHasDirectScope ? SUCCESS_BG : ERROR_BG)
+                            .borderRadius(8)
+                            .border({ width: 0.75, color: this.login.siwcHasDirectScope ? SUCCESS_FG : ERROR })
+                        }
+                        .width('100%').alignItems(VerticalAlign.Center)
+
+                        Text(this.login.siwcHasDirectScope
+                          ? '已接入官方 Sign in with ChatGPT 公开 Responses API'
+                          : '当前授权缺少 chatgpt.tokens.use.direct 权限，已保留账号身份但禁用套餐推理，请重新授权或切换为 API Key。')
+                          .fontSize(LABEL)
+                          .lineHeight(lineHeightForSize(LABEL))
+                          .fontColor(this.login.siwcHasDirectScope ? INK2 : ERROR)
+                          .width('100%')
                       }
-                      .width('100%').alignItems(VerticalAlign.Center)
+                      .width('100%').alignItems(HorizontalAlign.Start)
 
                       if (this.login.siwcHasDirectScope) {
                         Row({ space: 8 }) {
                           Row({ space: 5 }) {
-                            Icon({ name: 'retry', iconSize: 13, color: this.login.siwcRefreshingModels ? INK3 : this.accentColorStore })
+                            Icon({
+                              name: 'retry',
+                              iconSize: 13,
+                              color: (this.login.siwcRefreshingModels || this.login.siwcBusy || this.login.siwcSigningOut) ? INK2 : INK,
+                            })
                             Text(this.login.siwcRefreshingModels ? '刷新中…' : '刷新模型')
-                              .fontSize(12.5).fontWeight(FontWeight.Medium)
-                              .fontColor(this.login.siwcRefreshingModels ? INK3 : this.accentColorStore)
+                              .fontSize(13).fontWeight(FontWeight.Medium)
+                              .lineHeight(lineHeightForSize(13))
+                              .fontColor((this.login.siwcRefreshingModels || this.login.siwcBusy || this.login.siwcSigningOut) ? INK2 : INK)
+                              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                           }
-                          .layoutWeight(1).height(36)
+                          .layoutWeight(1).constraintSize({ minHeight: 44 })
+                          .padding({ left: 10, right: 10 })
                           .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
                           .backgroundColor(BG).borderRadius(10)
                           .border({ width: 0.75, color: LINE })
                           .onClick((): void => { this.login.refreshSiwcModels(); })
 
                           Row({ space: 5 }) {
+                            Icon({ name: 'link', iconSize: 13, color: INK })
                             Text('Manage usage')
-                              .fontSize(12.5).fontWeight(FontWeight.Medium)
+                              .fontSize(13).fontWeight(FontWeight.Medium)
+                              .lineHeight(lineHeightForSize(13))
                               .fontColor(INK)
+                              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                           }
-                          .layoutWeight(1).height(36)
+                          .layoutWeight(1).constraintSize({ minHeight: 44 })
+                          .padding({ left: 10, right: 10 })
                           .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
                           .backgroundColor(BG).borderRadius(10)
                           .border({ width: 0.75, color: LINE })
@@ -323,73 +362,112 @@ export struct ProviderConnectionForm {
                         .width('100%')
 
                         Row() {
-                          Text(this.login.siwcBusy ? '等待授权…' : '重新登录')
-                            .fontSize(META).fontColor(this.login.siwcBusy ? INK3 : this.accentColorStore)
-                            .padding({ top: 4, bottom: 4, right: 12 })
-                            .onClick((): void => { this.login.startSiwcLogin(); })
-                          if (this.login.siwcBusy) {
-                            Text('取消')
-                              .fontSize(META).fontColor(INK3)
-                              .padding({ top: 4, bottom: 4, left: 4, right: 12 })
-                              .onClick((): void => { this.login.cancelSiwcLogin(); })
+                          Row() {
+                            Text(this.login.siwcBusy ? '等待授权…' : '重新登录')
+                              .fontSize(META).fontWeight(FontWeight.Medium)
+                              .lineHeight(lineHeightForSize(META))
+                              .fontColor(INK2)
+                              .opacity((this.login.siwcBusy || this.login.siwcSigningOut) ? 0.6 : 1)
                           }
+                          .constraintSize({ minHeight: 44 })
+                          .padding({ right: 12 })
+                          .alignItems(VerticalAlign.Center)
+                          .onClick((): void => { this.login.startSiwcLogin(); })
+
+                          if (this.login.siwcBusy) {
+                            Row() {
+                              Text('取消')
+                                .fontSize(META).fontWeight(FontWeight.Medium)
+                                .lineHeight(lineHeightForSize(META))
+                                .fontColor(INK2)
+                            }
+                            .constraintSize({ minHeight: 44 })
+                            .padding({ left: 6, right: 12 })
+                            .alignItems(VerticalAlign.Center)
+                            .onClick((): void => { this.login.cancelSiwcLogin(); })
+                          }
+
                           Blank()
-                          Text('退出登录')
-                            .fontSize(META).fontColor(ERROR)
-                            .padding({ top: 4, bottom: 4, left: 12 })
-                            .onClick((): void => { this.login.signOutSiwc(); })
+
+                          Row() {
+                            Text(this.login.siwcSigningOut ? '退出中…' : '退出登录')
+                              .fontSize(META).fontWeight(FontWeight.Medium)
+                              .lineHeight(lineHeightForSize(META))
+                              .fontColor((this.login.siwcBusy || this.login.siwcSigningOut) ? INK2 : ERROR)
+                              .opacity(this.login.siwcBusy ? 0.6 : 1)
+                          }
+                          .constraintSize({ minHeight: 44 })
+                          .padding({ left: 12 })
+                          .alignItems(VerticalAlign.Center)
+                          .onClick((): void => { this.login.signOutSiwc(); })
                         }
                         .width('100%').alignItems(VerticalAlign.Center)
                       } else {
                         Row({ space: 8 }) {
                           Row() {
                             Text(this.login.siwcBusy ? '正在浏览器授权…' : 'Continue with ChatGPT')
-                              .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+                              .fontSize(13.5).fontWeight(FontWeight.Medium)
+                              .lineHeight(lineHeightForSize(13.5))
+                              .fontColor((this.login.siwcBusy || this.login.siwcSigningOut) ? INK2 : USER_INK)
+                              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                           }
-                          .layoutWeight(1).height(40)
+                          .layoutWeight(1).constraintSize({ minHeight: 44 })
+                          .padding({ left: 12, right: 12 })
                           .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-                          .backgroundColor(this.login.siwcBusy ? INK4 : this.accentColorStore)
+                          .backgroundColor((this.login.siwcBusy || this.login.siwcSigningOut) ? SURFACE2 : USER_BG)
+                          .border({ width: (this.login.siwcBusy || this.login.siwcSigningOut) ? 0.75 : 0, color: LINE })
                           .borderRadius(10)
                           .onClick((): void => { this.login.startSiwcLogin(); })
 
                           Row() {
-                            Text(this.login.siwcBusy ? '取消' : '退出')
-                              .fontSize(13).fontColor(this.login.siwcBusy ? INK2 : ERROR)
+                            Text(this.login.siwcBusy ? '取消' : (this.login.siwcSigningOut ? '退出中…' : '退出'))
+                              .fontSize(13).fontWeight(FontWeight.Medium)
+                              .lineHeight(lineHeightForSize(13))
+                              .fontColor((this.login.siwcBusy || this.login.siwcSigningOut) ? INK2 : ERROR)
+                              .maxLines(1)
                           }
-                          .height(40).padding({ left: 14, right: 14 })
+                          .constraintSize({ minHeight: 44 }).padding({ left: 14, right: 14 })
                           .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
                           .backgroundColor(BG).borderRadius(10)
                           .border({ width: 0.75, color: LINE })
                           .onClick((): void => {
                             if (this.login.siwcBusy) this.login.cancelSiwcLogin();
-                            else this.login.signOutSiwc();
+                            else if (!this.login.siwcSigningOut) this.login.signOutSiwc();
                           })
                         }
                         .width('100%')
                       }
                     } else {
                       Text('通过官方 Sign in with ChatGPT 授权使用你的 ChatGPT 套餐额度，无需单独填写 API Key。')
-                        .fontSize(LABEL).lineHeight(lineHeightForSize(LABEL)).fontColor(INK3)
+                        .fontSize(LABEL).lineHeight(lineHeightForSize(LABEL)).fontColor(INK2)
                         .width('100%')
                       Row({ space: 8 }) {
                         Row() {
                           Text(this.login.siwcBusy ? '正在浏览器授权…' : 'Continue with ChatGPT')
-                            .fontSize(14).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+                            .fontSize(13.5).fontWeight(FontWeight.Medium)
+                            .lineHeight(lineHeightForSize(13.5))
+                            .fontColor((this.login.siwcBusy || this.login.siwcSigningOut) ? INK2 : USER_INK)
+                            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                         }
-                        .layoutWeight(1).height(42)
+                        .layoutWeight(1).constraintSize({ minHeight: 44 })
+                        .padding({ left: 14, right: 14 })
                         .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-                        .backgroundColor(this.login.siwcBusy ? INK4 : this.accentColorStore)
-                        .borderRadius(11)
+                        .backgroundColor((this.login.siwcBusy || this.login.siwcSigningOut) ? SURFACE2 : USER_BG)
+                        .border({ width: (this.login.siwcBusy || this.login.siwcSigningOut) ? 0.75 : 0, color: LINE })
+                        .borderRadius(10)
                         .onClick((): void => { this.login.startSiwcLogin(); })
 
                         if (this.login.siwcBusy) {
                           Row() {
                             Text('取消')
-                              .fontSize(13.5).fontColor(INK2)
+                              .fontSize(13).fontWeight(FontWeight.Medium)
+                              .lineHeight(lineHeightForSize(13))
+                              .fontColor(INK2)
+                              .maxLines(1)
                           }
-                          .height(42).padding({ left: 14, right: 14 })
+                          .constraintSize({ minHeight: 44 }).padding({ left: 14, right: 14 })
                           .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-                          .backgroundColor(BG).borderRadius(11)
+                          .backgroundColor(BG).borderRadius(10)
                           .border({ width: 0.75, color: LINE })
                           .onClick((): void => { this.login.cancelSiwcLogin(); })
                         }
@@ -398,7 +476,12 @@ export struct ProviderConnectionForm {
                     }
                   }
                   .width('100%')
-                  .padding(14)
+                  .padding({
+                    left: 14,
+                    right: 14,
+                    top: 14,
+                    bottom: this.login.siwcSignedIn && this.login.siwcHasDirectScope ? 4 : 14,
+                  })
                   .margin({ top: 10 })
                   .backgroundColor(SURFACE)
                   .borderRadius(14)
@@ -408,7 +491,7 @@ export struct ProviderConnectionForm {
                     Text(this.login.siwcStatus)
                       .fontSize(META)
                       .lineHeight(lineHeightForSize(META))
-                      .fontColor(this.login.siwcBusy ? INK3 : ERROR)
+                      .fontColor((this.login.siwcBusy || this.login.siwcSigningOut) ? INK2 : ERROR)
                       .width('100%').margin({ top: 6 })
                   }
                 }
@@ -447,6 +530,7 @@ export struct ProviderConnectionForm {
               }
               .width('100%').alignItems(HorizontalAlign.Start)
               .padding({ left: 16, right: 16, top: 12 })
+              .margin({ bottom: 12 })
             }
 
             this.field({
