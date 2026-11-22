@@ -26,11 +26,13 @@ import { WidgetMessageContent } from './WidgetMessageContent.ets';
 import { parseResponseContent, applySvgValidation, declaredResponseContentIds } from '@amber/chat-domain';
 import type {
   SmartUiDocument, SmartUiDraftSource, SmartUiScalar, SmartUiStateAccessor, SmartUiStateValue,
-  SmartUiWeatherProjection, VisualArtifact,
+  SmartUiWeatherProjection, VisualArtifact, CloudDialogueCardModel,
 } from '@amber/chat-domain';
+import { readCloudDialogueCardFromMetadata } from '@amber/chat-domain';
 import { ChatMessageActionFooter, resolveActionFooterMode } from './ChatMessageActionFooter.ets';
 import { ContentAttachmentChip, urlBasename } from './ContentAttachmentChip.ets';
 import { MiniAppChatCard } from './MiniAppChatCard.ets';
+import { CloudDialogueSmartCard } from './CloudDialogueSmartCard.ets';
 import { UIAvatar } from './UIAvatar.ets';
 import { ChatUserBubble } from './ChatUserBubble.ets';
 import { ImagePreviewDialog } from './ui/ImagePreviewDialog.ets';
@@ -285,6 +287,9 @@ export struct AgentMessageRow {
   onRunMiniApp: (appId: string) => void = (_appId: string): void => {};
   onModifyMiniApp: (prompt: string) => void = (_prompt: string): void => {};
   onOpenMiniAppList: () => void = (): void => {};
+  onApproveCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
+  onRejectCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
+  onReviseCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   @BuilderParam hostHeader: () => void;
   @BuilderParam hostFooter: () => void;
   // D-053:reasoning 卡片态(part 下标 → 用户显式选择;未选走默认迁移)
@@ -746,6 +751,12 @@ export struct AgentMessageRow {
       raw.includes('<amber-widget') || raw.includes('```amber-');
   }
 
+  private cloudDialogueCardAt(partIndex: number): CloudDialogueCardModel | null {
+    const part: UIMessagePart | undefined = this.message.parts[partIndex];
+    if (part === undefined || part.type !== 'text') return null;
+    return readCloudDialogueCardFromMetadata(part.metadata);
+  }
+
   @Builder
   private ParagraphBubbleTextBlock(bi: number, partIndex: number): void {
     if (this.hasEmbeddedWidgetSyntax(partIndex)) {
@@ -945,7 +956,19 @@ export struct AgentMessageRow {
             this.miniAppStatusPartAt(this.getBlocks(), bi) !== null) {
             this.MiniAppCard(bi)
           } else if (this.paragraphBubbleMode) {
-            this.ParagraphBubbleTextBlock(bi, block.index)
+            Column() {
+              this.ParagraphBubbleTextBlock(bi, block.index)
+              if (this.cloudDialogueCardAt(block.index) !== null) {
+                CloudDialogueSmartCard({
+                  card: this.cloudDialogueCardAt(block.index)!,
+                  onApprove: (card: CloudDialogueCardModel): void => { this.onApproveCloudCard(card); },
+                  onReject: (card: CloudDialogueCardModel): void => { this.onRejectCloudCard(card); },
+                  onRequestRevision: (card: CloudDialogueCardModel): void => { this.onReviseCloudCard(card); },
+                })
+              }
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
           } else {
             Column() {
               if (this.enableGenerativeWidgets) {
@@ -1008,6 +1031,14 @@ export struct AgentMessageRow {
                   codeBlockAutoCollapse: this.codeBlockAutoCollapse, showLineNumbers: this.showLineNumbers,
                   streamKey: `${this.streamKeyTag}${this.message.id}#${block.index}`,
                   onVisibleGrow: (): void => { this.onTextGrow(); },
+                })
+              }
+              if (this.cloudDialogueCardAt(block.index) !== null) {
+                CloudDialogueSmartCard({
+                  card: this.cloudDialogueCardAt(block.index)!,
+                  onApprove: (card: CloudDialogueCardModel): void => { this.onApproveCloudCard(card); },
+                  onReject: (card: CloudDialogueCardModel): void => { this.onRejectCloudCard(card); },
+                  onRequestRevision: (card: CloudDialogueCardModel): void => { this.onReviseCloudCard(card); },
                 })
               }
             }

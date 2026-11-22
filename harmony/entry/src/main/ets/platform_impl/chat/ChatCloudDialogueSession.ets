@@ -1,10 +1,17 @@
 import type {
-  Conversation, MessageNode, UIMessage, UIMessagePart, KeyValueStore,
+  Conversation, MessageNode, UIMessage, UIMessagePart, KeyValueStore, JsonObject,
+  MacDecisionTrustContext, CloudDialogueCardModel,
 } from '@amber/chat-domain';
 import {
   makeUIMessage, makeMessageNode, toMessageNode,
   patchConversation, newId, nowIso,
   isUpfrontCloudAcknowledgement, triageInboundTurn,
+  CLOUD_LOCAL_APPROVAL_NOTICE,
+  isKnownCloudDialogueEventKind, isRemoteApprovalForbidden,
+  isStopTooLate, isOutcomeUnknown,
+  normalizeCloudDialogueReceipt, normalizeCloudDialogueEvent,
+  extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
+  updateCloudDialogueCardStatus, buildCloudDialogueCardMetadata,
 } from '@amber/chat-domain';
 import {
   MacGatewayClient, MacGatewayError, describeMacGatewayError,
@@ -25,6 +32,7 @@ const POLL_INTERVAL_MS: number = 1000;
 const MAX_SEEN_EVENT_IDS: number = 500;
 const MAX_STORED_INPUTS: number = 60;
 const MAX_STORED_TASKS: number = 30;
+const MAX_STORED_CARDS: number = 24;
 const MAX_SINGLE_LINE_CHARS: number = 140;
 
 export interface CloudDialogueInputRecord {
@@ -37,6 +45,8 @@ export interface CloudDialogueInputRecord {
   state: CloudDialogueInputState;
   messageId: string;
   conversationId?: string;
+  causedByInputId?: string;
+  causedByRequestId?: string;
   updatedAt: number;
 }
 
@@ -48,6 +58,13 @@ export interface CloudDialogueTaskRecord {
   progressText: string;
   stopRequested: boolean;
   resultText: string;
+  conversationId?: string;
+  parentRunId?: string;
+  executorKind?: string;
+  executorId?: string;
+  epoch?: number;
+  outcomeUnknown?: boolean;
+  stopTooLate?: boolean;
   updatedAt: number;
 }
 
@@ -70,6 +87,7 @@ interface PersistedCloudDialogueSlice {
   seenEventIds: string[];
   inputs: CloudDialogueInputRecord[];
   tasks: CloudDialogueTaskRecord[];
+  smartCards?: CloudDialogueCardModel[];
 }
 
 export interface ChatCloudDialoguePorts {
@@ -88,6 +106,7 @@ export interface ChatCloudDialoguePorts {
   onDialogueConnected?: (connection: MacGatewayConnection) => void;
   onSoulRevision?: (soulRevision: number, connection: MacGatewayConnection) => void;
   onCloudSuggestionEligible?: (events: CloudDialogueEvent[], replyId: string, conversationId: string) => void;
+  onRequestRevision?: (prompt: string, card: CloudDialogueCardModel) => void;
 }
 
 export const formatCloudInputStateBadge = (
@@ -142,6 +161,7 @@ export class ChatCloudDialogueSession {
   activeProgressText: string = '';
   tasks: CloudDialogueTaskRecord[] = [];
   inputs: CloudDialogueInputRecord[] = [];
+  smartCards: CloudDialogueCardModel[] = [];
   uiTick: number = 0;
 
   private ports: ChatCloudDialoguePorts | null = null;
@@ -248,6 +268,36 @@ export class ChatCloudDialogueSession {
       resultText: t.resultText,
       updatedAt: t.updatedAt,
     }));
+  }
+
+  unknownTasks(): CloudDialogueTaskRecord[] {
+    if (!this.isActiveMode()) return [];
+    return this.tasks.filter(
+      (t: CloudDialogueTaskRecord): boolean => t.status === 'unknown' || t.outcomeUnknown === true,
+    );
+  }
+
+  pendingApprovalCards(): CloudDialogueCardModel[] {
+    return this.smartCards.filter(
+      (c: CloudDialogueCardModel): boolean => c.cardKind === 'approval' && c.status === 'pending',
+    );
+  }
+
+  findSmartCard(cardId: string): CloudDialogueCardModel | null {
+    const trimmed: string = cardId.trim();
+    if (trimmed.length === 0) return null;
+    const found: CloudDialogueCardModel | undefined = this.smartCards.find(
+      (c: CloudDialogueCardModel): boolean => c.cardId === trimmed,
+    );
+    return found ?? null;
+  }
+
+  private resolveStableConversationId(preferred: string = ''): string {
+    const cleanPreferred: string = preferred.trim();
+    if (cleanPreferred.length > 0) return cleanPreferred;
+    const currentId: string = this.ports?.currentConversation()?.id?.trim() ?? '';
+    if (currentId.length > 0) return currentId;
+    return this.boundConversationId.trim();
   }
 
   recentInputs(): CloudDialogueInputRecord[] {
@@ -378,6 +428,7 @@ export class ChatCloudDialogueSession {
       this.seenEventIds = Array.isArray(slice.seenEventIds) ? slice.seenEventIds.slice(-MAX_SEEN_EVENT_IDS) : [];
       this.inputs = Array.isArray(slice.inputs) ? slice.inputs.slice(-MAX_STORED_INPUTS) : [];
       this.tasks = Array.isArray(slice.tasks) ? slice.tasks.slice(-MAX_STORED_TASKS) : [];
+      this.smartCards = Array.isArray(slice.smartCards) ? slice.smartCards.slice(-MAX_STORED_CARDS) : [];
       this.syncActiveProgressText();
       this.uiTick++;
     } catch (_e) {
@@ -392,6 +443,7 @@ export class ChatCloudDialogueSession {
     this.recentEvents = [];
     this.inputs = [];
     this.tasks = [];
+    this.smartCards = [];
     this.activeProgressText = '';
     this.followupTargetWorkItemId = '';
     this.uiTick++;
@@ -406,6 +458,7 @@ export class ChatCloudDialogueSession {
       seenEventIds: this.seenEventIds.slice(-MAX_SEEN_EVENT_IDS),
       inputs: this.inputs.slice(-MAX_STORED_INPUTS),
       tasks: this.tasks.slice(-MAX_STORED_TASKS),
+      smartCards: this.smartCards.slice(-MAX_STORED_CARDS),
     };
     await this.ports.kvStore.put(CLOUD_DIALOGUE_STATE_KEY, JSON.stringify(slice));
   }
@@ -505,10 +558,11 @@ export class ChatCloudDialogueSession {
 
   async sendMessage(text: string, explicitRequestId?: string): Promise<CloudDialogueReceipt> {
     const trimmed: string = text.trim();
-    const conversationId: string = this.ports?.currentConversation()?.id ?? '';
-    if (this.boundConversationId.length === 0) this.boundConversationId = conversationId;
+    const conversationId: string = this.resolveStableConversationId();
+    if (this.boundConversationId.length === 0 && conversationId.length > 0) this.boundConversationId = conversationId;
     const reqId: string = this.resolveRequestId('message', '', trimmed, explicitRequestId);
-    const receipt: CloudDialogueReceipt = await this.client().messages(reqId, trimmed);
+    const rawReceipt: CloudDialogueReceipt = await this.client().messages(reqId, trimmed, conversationId);
+    const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
     this.clearPendingRetryIfMatched(reqId);
     await this.recordInputReceipt('message', reqId, trimmed, '', receipt, conversationId);
     await this.pollOnce();
@@ -518,9 +572,10 @@ export class ChatCloudDialogueSession {
   async sendFollowup(workItemId: string, text: string, explicitRequestId?: string): Promise<CloudDialogueReceipt> {
     const trimmed: string = text.trim();
     const targetId: string = workItemId.trim();
-    const conversationId: string = this.conversationIdForTask(targetId);
+    const conversationId: string = this.resolveStableConversationId(this.conversationIdForTask(targetId));
     const reqId: string = this.resolveRequestId('followup', targetId, trimmed, explicitRequestId);
-    const receipt: CloudDialogueReceipt = await this.client().inputs(targetId, reqId, trimmed);
+    const rawReceipt: CloudDialogueReceipt = await this.client().inputs(targetId, reqId, trimmed, conversationId);
+    const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
     this.clearPendingRetryIfMatched(reqId);
     await this.recordInputReceipt('followup', reqId, trimmed, targetId, receipt, conversationId);
     if (this.followupTargetWorkItemId === targetId) {
@@ -648,14 +703,20 @@ export class ChatCloudDialogueSession {
   async stopCloudTask(workItemId: string, explicitRequestId?: string): Promise<CloudDialogueReceipt | null> {
     const targetId: string = workItemId.trim();
     if (!this.paired || targetId.length === 0) return null;
+    const conversationId: string = this.resolveStableConversationId(this.conversationIdForTask(targetId));
     const reqId: string = this.resolveRequestId('stop', targetId, '', explicitRequestId);
     this.submitting = true;
     this.uiTick++;
     try {
-      const receipt: CloudDialogueReceipt = await this.client().stop(targetId, reqId);
+      const rawReceipt: CloudDialogueReceipt = await this.client().stop(targetId, reqId, conversationId);
+      const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
       this.clearPendingRetryIfMatched(reqId);
-      this.markTaskStopRequested(targetId);
-      await this.recordInputReceipt('stop', reqId, '停止任务', targetId, receipt);
+      if (isStopTooLate(receipt)) {
+        this.markTaskStopTooLate(targetId);
+      } else {
+        this.markTaskStopRequested(targetId);
+      }
+      await this.recordInputReceipt('stop', reqId, '停止任务', targetId, receipt, conversationId);
       if (this.followupTargetWorkItemId === targetId) {
         this.followupTargetWorkItemId = '';
       }
@@ -668,6 +729,237 @@ export class ChatCloudDialogueSession {
       this.submitting = false;
       this.uiTick++;
     }
+  }
+
+  async recheckUnknownTask(workItemId: string): Promise<void> {
+    const targetId: string = workItemId.trim();
+    if (!this.paired || targetId.length === 0) return;
+    const convId: string = this.resolveStableConversationId(this.conversationIdForTask(targetId));
+    const relatedInputs: CloudDialogueInputRecord[] = this.inputs.filter(
+      (item: CloudDialogueInputRecord): boolean => item.workItemId === targetId && isValidCloudRequestId(item.requestId),
+    );
+    for (const inp of relatedInputs) {
+      try {
+        const raw: CloudDialogueReceipt = await this.client().receipts(inp.requestId, convId);
+        const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(raw);
+        if (isOutcomeUnknown(receipt)) {
+          this.markTaskOutcomeUnknown(targetId, '仍在等待服务端确认结果，可稍后重查、重试或放弃');
+        }
+      } catch (_e) {
+        // 单条 receipt 重查失败不阻断事件轮询
+      }
+    }
+    await this.pollOnce();
+    this.uiTick++;
+  }
+
+  async retryUnknownTask(workItemId: string): Promise<CloudDialogueReceipt | null> {
+    const targetId: string = workItemId.trim();
+    if (!this.paired || targetId.length === 0) return null;
+    const idx: number = this.tasks.findIndex((t: CloudDialogueTaskRecord): boolean => t.workItemId === targetId);
+    const task: CloudDialogueTaskRecord | undefined = idx >= 0 ? this.tasks[idx] : undefined;
+    const sourceInput: CloudDialogueInputRecord | undefined = this.inputs.find(
+      (item: CloudDialogueInputRecord): boolean => item.workItemId === targetId && item.kind === 'message',
+    );
+    const promptText: string = (sourceInput?.text ?? task?.title ?? '').trim();
+    if (promptText.length === 0) return null;
+    if (idx >= 0 && task !== undefined) {
+      const retired: CloudDialogueTaskRecord = {
+        workItemId: task.workItemId,
+        topicId: task.topicId,
+        title: task.title,
+        status: 'failed',
+        progressText: '已重新发起新请求',
+        stopRequested: task.stopRequested,
+        resultText: task.resultText,
+        conversationId: task.conversationId,
+        parentRunId: task.parentRunId,
+        executorKind: task.executorKind,
+        executorId: task.executorId,
+        epoch: task.epoch,
+        outcomeUnknown: false,
+        stopTooLate: task.stopTooLate,
+        updatedAt: Date.now(),
+      };
+      const next: CloudDialogueTaskRecord[] = this.tasks.slice();
+      next[idx] = retired;
+      this.tasks = next;
+      if (this.followupTargetWorkItemId === targetId) this.followupTargetWorkItemId = '';
+      this.cancelPendingInputsForTask(targetId);
+      this.syncActiveProgressText();
+      await this.persistSlice();
+    }
+    const freshRequestId: string = `retry-${newId()}`;
+    return await this.sendMessage(promptText, freshRequestId);
+  }
+
+  async abandonUnknownTask(workItemId: string): Promise<void> {
+    const targetId: string = workItemId.trim();
+    if (targetId.length === 0) return;
+    const idx: number = this.tasks.findIndex((t: CloudDialogueTaskRecord): boolean => t.workItemId === targetId);
+    if (idx < 0) return;
+    const cur: CloudDialogueTaskRecord = this.tasks[idx];
+    const abandoned: CloudDialogueTaskRecord = {
+      workItemId: cur.workItemId,
+      topicId: cur.topicId,
+      title: cur.title,
+      status: 'cancelled',
+      progressText: '已手动放弃未明任务',
+      stopRequested: true,
+      resultText: cur.resultText,
+      conversationId: cur.conversationId,
+      parentRunId: cur.parentRunId,
+      executorKind: cur.executorKind,
+      executorId: cur.executorId,
+      epoch: cur.epoch,
+      outcomeUnknown: false,
+      stopTooLate: cur.stopTooLate,
+      updatedAt: Date.now(),
+    };
+    const next: CloudDialogueTaskRecord[] = this.tasks.slice();
+    next[idx] = abandoned;
+    this.tasks = next;
+    if (this.followupTargetWorkItemId === targetId) {
+      this.followupTargetWorkItemId = '';
+    }
+    this.cancelPendingInputsForTask(targetId);
+    this.syncActiveProgressText();
+    await this.persistSlice();
+    this.uiTick++;
+  }
+
+  private cancelPendingInputsForTask(workItemId: string): void {
+    let changed: boolean = false;
+    const nextInputs: CloudDialogueInputRecord[] = this.inputs.slice();
+    for (let i: number = 0; i < nextInputs.length; i++) {
+      const cur: CloudDialogueInputRecord = nextInputs[i];
+      if (cur.workItemId === workItemId && cur.state === 'received') {
+        nextInputs[i] = {
+          requestId: cur.requestId,
+          eventId: cur.eventId,
+          kind: cur.kind,
+          text: cur.text,
+          topicId: cur.topicId,
+          workItemId: cur.workItemId,
+          state: 'cancelled',
+          messageId: cur.messageId,
+          conversationId: cur.conversationId,
+          causedByInputId: cur.causedByInputId,
+          causedByRequestId: cur.causedByRequestId,
+          updatedAt: Date.now(),
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.inputs = nextInputs;
+    }
+  }
+
+  async approveSmartCard(
+    cardId: string,
+    trustContext?: MacDecisionTrustContext,
+    canSendTrusted?: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const card: CloudDialogueCardModel | null = this.findSmartCard(cardId);
+    if (card === null) return false;
+    if (isRemoteApprovalForbidden(card.riskLevel, card.requiresLocalApproval, card.riskLevel === 'L3', false)) {
+      const locked: CloudDialogueCardModel = lockCloudDialogueCardForLocalApproval(card, CLOUD_LOCAL_APPROVAL_NOTICE);
+      await this.upsertSmartCardAndSyncMessage(locked);
+      this.ports?.error(CLOUD_LOCAL_APPROVAL_NOTICE);
+      return false;
+    }
+    const cl: CloudDialogueClientLike = this.client();
+    if (cl.decide !== undefined && card.sessionKey.length > 0 && card.toolCallId.length > 0 && trustContext !== undefined) {
+      try {
+        await cl.decide(card.sessionKey, card.toolCallId, true, trustContext, canSendTrusted);
+      } catch (e) {
+        if (e instanceof MacGatewayError && (e as MacGatewayError).statusCode === 403) {
+          await this.markSmartCardLocalOnlyBy403(card.cardId);
+          return false;
+        }
+        await this.handleGatewayError(e as Error);
+        return false;
+      }
+    } else if (card.workItemId.length > 0) {
+      const convId: string = this.resolveStableConversationId(card.conversationId);
+      const reqId: string = `approve-${newId()}`;
+      try {
+        await cl.inputs(card.workItemId, reqId, `批准操作：${card.targetSummary || card.title}`, convId);
+      } catch (e) {
+        if (e instanceof MacGatewayError && (e as MacGatewayError).statusCode === 403) {
+          await this.markSmartCardLocalOnlyBy403(card.cardId);
+          return false;
+        }
+        await this.handleGatewayError(e as Error);
+        return false;
+      }
+    } else {
+      return false;
+    }
+    const approved: CloudDialogueCardModel = updateCloudDialogueCardStatus(card, 'approved');
+    await this.upsertSmartCardAndSyncMessage(approved);
+    return true;
+  }
+
+  async markSmartCardLocalOnlyBy403(cardId: string): Promise<void> {
+    const card: CloudDialogueCardModel | null = this.findSmartCard(cardId);
+    if (card === null) {
+      this.ports?.error(CLOUD_LOCAL_APPROVAL_NOTICE);
+      return;
+    }
+    const locked: CloudDialogueCardModel = lockCloudDialogueCardForLocalApproval(card, CLOUD_LOCAL_APPROVAL_NOTICE);
+    await this.upsertSmartCardAndSyncMessage(locked);
+    this.ports?.error(CLOUD_LOCAL_APPROVAL_NOTICE);
+  }
+
+  async rejectSmartCard(cardId: string, reason: string = ''): Promise<boolean> {
+    const card: CloudDialogueCardModel | null = this.findSmartCard(cardId);
+    if (card === null) return false;
+    const cl: CloudDialogueClientLike = this.client();
+    if (cl.decide !== undefined && card.sessionKey.length > 0 && card.toolCallId.length > 0) {
+      const rejectTrust: MacDecisionTrustContext = {
+        surface: 'app',
+        trustedForeground: false,
+        biometricVerified: false,
+        gatewayIdMatches: true,
+      };
+      try {
+        await cl.decide(card.sessionKey, card.toolCallId, false, rejectTrust);
+      } catch (e) {
+        await this.handleGatewayError(e as Error);
+        return false;
+      }
+    } else if (card.workItemId.length > 0) {
+      const convId: string = this.resolveStableConversationId(card.conversationId);
+      const rejectText: string = reason.trim().length > 0
+        ? `驳回「${card.targetSummary || card.title}」：${reason.trim()}`
+        : `驳回「${card.targetSummary || card.title}」，请勿执行该操作。`;
+      try {
+        await cl.inputs(card.workItemId, `reject-${newId()}`, rejectText, convId);
+      } catch (e) {
+        await this.handleGatewayError(e as Error);
+        return false;
+      }
+    }
+    const rejected: CloudDialogueCardModel = updateCloudDialogueCardStatus(card, 'rejected');
+    await this.upsertSmartCardAndSyncMessage(rejected);
+    return true;
+  }
+
+  requestSmartCardRevision(cardId: string, note: string = ''): string {
+    const card: CloudDialogueCardModel | null = this.findSmartCard(cardId);
+    if (card === null) return '';
+    if (card.workItemId.length > 0) {
+      this.followupTargetWorkItemId = card.workItemId;
+      this.uiTick++;
+    }
+    const targetLabel: string = card.targetSummary.length > 0 ? card.targetSummary : card.title;
+    const prefix: string = card.workItemId.length > 0 ? `@task:${card.workItemId} ` : '';
+    const suffix: string = note.trim().length > 0 ? note.trim() : '';
+    const prompt: string = `${prefix}请修改「${targetLabel}」：${suffix}`;
+    this.ports?.onRequestRevision?.(prompt, card);
+    return prompt;
   }
 
   private async submitMessageInternal(text: string): Promise<boolean> {
@@ -716,7 +1008,8 @@ export class ChatCloudDialogueSession {
       (item: CloudDialogueInputRecord): boolean => item.requestId === requestId || item.eventId === receipt.eventId,
     );
     const previous: CloudDialogueInputRecord | undefined = existingIdx >= 0 ? this.inputs[existingIdx] : undefined;
-    const ownerId: string = previous?.conversationId ?? conversationId;
+    const serverConvId: string = typeof receipt.conversationId === 'string' ? receipt.conversationId.trim() : '';
+    const ownerId: string = previous?.conversationId ?? (serverConvId.length > 0 ? serverConvId : conversationId);
     const messageId: string = kind === 'stop' ? '' : (previous?.messageId || `cloud-input-${receipt.eventId}`);
     if (kind !== 'stop') {
       const display: string = formatUserCloudMessageText(kind, text, receipt.state, resolvedWorkItemId);
@@ -732,6 +1025,8 @@ export class ChatCloudDialogueSession {
       state: receipt.state,
       messageId: messageId,
       conversationId: ownerId,
+      causedByInputId: receipt.causedByInputId ?? undefined,
+      causedByRequestId: receipt.causedByRequestId ?? undefined,
       updatedAt: Date.now(),
     };
     if (existingIdx >= 0) {
@@ -742,20 +1037,38 @@ export class ChatCloudDialogueSession {
       this.inputs = [...this.inputs, record].slice(-MAX_STORED_INPUTS);
     }
     for (const wid of receipt.workItemIds) {
-      this.ensureTaskRecord(wid, topicId, kind === 'message' ? text : '');
+      this.ensureTaskRecord(wid, topicId, kind === 'message' ? text : '', ownerId, receipt.parentRunId ?? undefined,
+        receipt.executorKind ?? undefined, receipt.executorId ?? undefined, receipt.epoch ?? undefined);
+      if (isOutcomeUnknown(receipt)) {
+        this.markTaskOutcomeUnknown(wid, '执行结果未明，请重查状态、重试或放弃');
+      }
     }
     if (explicitWorkItemId.length > 0) {
-      this.ensureTaskRecord(explicitWorkItemId, topicId, '');
+      this.ensureTaskRecord(explicitWorkItemId, topicId, '', ownerId, receipt.parentRunId ?? undefined,
+        receipt.executorKind ?? undefined, receipt.executorId ?? undefined, receipt.epoch ?? undefined);
+      if (isOutcomeUnknown(receipt)) {
+        this.markTaskOutcomeUnknown(explicitWorkItemId, '执行结果未明，请重查状态、重试或放弃');
+      }
     }
     await this.persistSlice();
     this.uiTick++;
   }
 
-  private ensureTaskRecord(workItemId: string, topicId: string, fallbackTitle: string): void {
+  private ensureTaskRecord(
+    workItemId: string,
+    topicId: string,
+    fallbackTitle: string,
+    conversationId: string = '',
+    parentRunId?: string,
+    executorKind?: string,
+    executorId?: string,
+    epoch?: number,
+  ): void {
     const trimmedId: string = workItemId.trim();
     if (trimmedId.length === 0) return;
     const idx: number = this.tasks.findIndex((t: CloudDialogueTaskRecord): boolean => t.workItemId === trimmedId);
     const cleanTitle: string = sanitizeSingleLineProgress(fallbackTitle);
+    const cleanConvId: string = conversationId.trim();
     if (idx < 0) {
       const created: CloudDialogueTaskRecord = {
         workItemId: trimmedId,
@@ -765,6 +1078,11 @@ export class ChatCloudDialogueSession {
         progressText: '云端执行中…',
         stopRequested: false,
         resultText: '',
+        conversationId: cleanConvId.length > 0 ? cleanConvId : undefined,
+        parentRunId: parentRunId,
+        executorKind: executorKind,
+        executorId: executorId,
+        epoch: epoch,
         updatedAt: Date.now(),
       };
       this.tasks = [...this.tasks, created].slice(-MAX_STORED_TASKS);
@@ -780,6 +1098,13 @@ export class ChatCloudDialogueSession {
       progressText: current.progressText,
       stopRequested: current.stopRequested,
       resultText: current.resultText,
+      conversationId: cleanConvId.length > 0 ? cleanConvId : current.conversationId,
+      parentRunId: parentRunId ?? current.parentRunId,
+      executorKind: executorKind ?? current.executorKind,
+      executorId: executorId ?? current.executorId,
+      epoch: epoch ?? current.epoch,
+      outcomeUnknown: current.outcomeUnknown,
+      stopTooLate: current.stopTooLate,
       updatedAt: Date.now(),
     };
     const next: CloudDialogueTaskRecord[] = this.tasks.slice();
@@ -800,6 +1125,13 @@ export class ChatCloudDialogueSession {
       progressText: current.status === 'running' ? '正在停止…' : current.progressText,
       stopRequested: true,
       resultText: current.resultText,
+      conversationId: current.conversationId,
+      parentRunId: current.parentRunId,
+      executorKind: current.executorKind,
+      executorId: current.executorId,
+      epoch: current.epoch,
+      outcomeUnknown: current.outcomeUnknown,
+      stopTooLate: current.stopTooLate,
       updatedAt: Date.now(),
     };
     const next: CloudDialogueTaskRecord[] = this.tasks.slice();
@@ -808,23 +1140,136 @@ export class ChatCloudDialogueSession {
     this.syncActiveProgressText();
   }
 
+  private markTaskStopTooLate(workItemId: string): void {
+    const idx: number = this.tasks.findIndex((t: CloudDialogueTaskRecord): boolean => t.workItemId === workItemId);
+    if (idx < 0) return;
+    const current: CloudDialogueTaskRecord = this.tasks[idx];
+    const nextTask: CloudDialogueTaskRecord = {
+      workItemId: current.workItemId,
+      topicId: current.topicId,
+      title: current.title,
+      status: current.status,
+      progressText: '停止晚于任务完成，已保留最终结果',
+      stopRequested: true,
+      resultText: current.resultText,
+      conversationId: current.conversationId,
+      parentRunId: current.parentRunId,
+      executorKind: current.executorKind,
+      executorId: current.executorId,
+      epoch: current.epoch,
+      outcomeUnknown: current.outcomeUnknown,
+      stopTooLate: true,
+      updatedAt: Date.now(),
+    };
+    const next: CloudDialogueTaskRecord[] = this.tasks.slice();
+    next[idx] = nextTask;
+    this.tasks = next;
+    this.syncActiveProgressText();
+  }
+
+  private markTaskOutcomeUnknown(workItemId: string, progressHint: string): void {
+    const idx: number = this.tasks.findIndex((t: CloudDialogueTaskRecord): boolean => t.workItemId === workItemId);
+    if (idx < 0) return;
+    const current: CloudDialogueTaskRecord = this.tasks[idx];
+    const nextTask: CloudDialogueTaskRecord = {
+      workItemId: current.workItemId,
+      topicId: current.topicId,
+      title: current.title,
+      status: 'unknown',
+      progressText: sanitizeSingleLineProgress(progressHint) || '执行结果未明，可重查、重试或放弃',
+      stopRequested: current.stopRequested,
+      resultText: current.resultText,
+      conversationId: current.conversationId,
+      parentRunId: current.parentRunId,
+      executorKind: current.executorKind,
+      executorId: current.executorId,
+      epoch: current.epoch,
+      outcomeUnknown: true,
+      stopTooLate: current.stopTooLate,
+      updatedAt: Date.now(),
+    };
+    const next: CloudDialogueTaskRecord[] = this.tasks.slice();
+    next[idx] = nextTask;
+    this.tasks = next;
+    this.syncActiveProgressText();
+  }
+
+  private upsertSmartCardInMemory(card: CloudDialogueCardModel): void {
+    const idx: number = this.smartCards.findIndex((c: CloudDialogueCardModel): boolean => c.cardId === card.cardId);
+    if (idx >= 0) {
+      const next: CloudDialogueCardModel[] = this.smartCards.slice();
+      next[idx] = card;
+      this.smartCards = next;
+    } else {
+      this.smartCards = [...this.smartCards, card].slice(-MAX_STORED_CARDS);
+    }
+  }
+
+  private async upsertSmartCardAndSyncMessage(card: CloudDialogueCardModel): Promise<void> {
+    this.upsertSmartCardInMemory(card);
+    const owner: string = this.resolveStableConversationId(card.conversationId);
+    if (owner.length > 0 && this.ports !== null) {
+      const meta: JsonObject = buildCloudDialogueCardMetadata(card);
+      await this.ports.mutateConversation(owner, (latest: Conversation): Conversation | null => {
+        let modified: boolean = false;
+        const nodes: MessageNode[] = latest.messageNodes.slice();
+        for (let i: number = 0; i < nodes.length; i++) {
+          const node: MessageNode = nodes[i];
+          const nextMsgs: UIMessage[] = node.messages.slice();
+          let nodeModified: boolean = false;
+          for (let j: number = 0; j < nextMsgs.length; j++) {
+            const msg: UIMessage = nextMsgs[j];
+            if (msg.parts.length === 0) continue;
+            const first: UIMessagePart = msg.parts[0];
+            if (first.type !== 'text' || first.metadata === null) continue;
+            const rawCard: Object | null | undefined = first.metadata['cloudDialogueCard'] as Object | null | undefined;
+            if (typeof rawCard === 'string' && rawCard.indexOf(`"cardId":"${card.cardId}"`) >= 0) {
+              const updatedParts: UIMessagePart[] = [{ type: 'text', text: first.text, metadata: meta }];
+              nextMsgs[j] = makeUIMessage(msg.role, updatedParts, {
+                id: msg.id,
+                createdAt: msg.createdAt,
+                finishedAt: msg.finishedAt,
+                modelId: msg.modelId,
+                usage: msg.usage,
+                annotations: msg.annotations,
+                translation: msg.translation,
+              });
+              nodeModified = true;
+              modified = true;
+            }
+          }
+          if (nodeModified) {
+            nodes[i] = makeMessageNode(nextMsgs, node.selectIndex, node.id);
+          }
+        }
+        return modified ? patchConversation(latest, { messageNodes: nodes }) : null;
+      });
+    }
+    await this.persistSlice();
+    this.uiTick++;
+  }
+
   async pollOnce(): Promise<void> {
     if (!this.shouldPollCloud() || this.pollInFlight || this.ports === null) return;
     this.pollInFlight = true;
     try {
       await this.refreshPendingReceipts();
-      const page: CloudDialogueEventsPage = await this.client().events(this.cursor, 100);
+      const convId: string = this.resolveStableConversationId();
+      const page: CloudDialogueEventsPage = await this.client().events(this.cursor, 100, convId);
       if (typeof page.soulRevision === 'number' && this.connection !== null && this.ports.onSoulRevision !== undefined) {
         this.ports.onSoulRevision(page.soulRevision, this.connection);
       }
       let changed: boolean = false;
       if (Array.isArray(page.items) && page.items.length > 0) {
-        for (const ev of page.items) {
+        for (const rawEv of page.items) {
+          const ev: CloudDialogueEvent = normalizeCloudDialogueEvent(rawEv);
           if (this.seenEventIds.indexOf(ev.id) >= 0) {
             if (ev.seq > this.cursor) this.cursor = ev.seq;
             continue;
           }
-          this.seenEventIds = [...this.seenEventIds, ev.id].slice(-MAX_SEEN_EVENT_IDS);
+          if (ev.id.length > 0) {
+            this.seenEventIds = [...this.seenEventIds, ev.id].slice(-MAX_SEEN_EVENT_IDS);
+          }
           await this.applyEvent(ev);
           if (ev.seq > this.cursor) this.cursor = ev.seq;
           changed = true;
@@ -833,6 +1278,9 @@ export class ChatCloudDialogueSession {
           this.cursor = page.nextCursor;
           changed = true;
         }
+      } else if (typeof page.nextCursor === 'number' && page.nextCursor > this.cursor) {
+        this.cursor = page.nextCursor;
+        changed = true;
       }
       if (changed) {
         await this.persistSlice();
@@ -858,13 +1306,33 @@ export class ChatCloudDialogueSession {
       if (!needsWorkItem && !needsStateUpdate) continue;
       if (!isValidCloudRequestId(item.requestId)) continue;
       try {
-        const receipt: CloudDialogueReceipt = await this.client().receipts(item.requestId);
+        const convId: string = this.resolveStableConversationId(item.conversationId ?? '');
+        const rawReceipt: CloudDialogueReceipt = await this.client().receipts(item.requestId, convId);
+        const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
         const resolvedWid: string = item.workItemId.length > 0
           ? item.workItemId
           : (receipt.workItemIds.length > 0 ? receipt.workItemIds[0] : '');
         const resolvedTopic: string = receipt.topicId ?? item.topicId;
+        const resolvedConv: string = (typeof receipt.conversationId === 'string' && receipt.conversationId.trim().length > 0)
+          ? receipt.conversationId.trim()
+          : (item.conversationId ?? '');
         for (const wid of receipt.workItemIds) {
-          this.ensureTaskRecord(wid, resolvedTopic, item.kind === 'message' ? item.text : '');
+          this.ensureTaskRecord(wid, resolvedTopic, item.kind === 'message' ? item.text : '', resolvedConv,
+            receipt.parentRunId ?? undefined, receipt.executorKind ?? undefined, receipt.executorId ?? undefined,
+            receipt.epoch ?? undefined);
+          const taskSnap: CloudDialogueTaskRecord | undefined = this.tasks.find(
+            (t: CloudDialogueTaskRecord): boolean => t.workItemId === wid,
+          );
+          const isTaskOpen: boolean = taskSnap === undefined
+            || taskSnap.status === 'running' || taskSnap.status === 'queued' || taskSnap.status === 'unknown';
+          if (isOutcomeUnknown(receipt) && isTaskOpen) {
+            this.markTaskOutcomeUnknown(wid, '执行结果未明，可重查、重试或放弃');
+            changed = true;
+          }
+          if (isStopTooLate(receipt)) {
+            this.markTaskStopTooLate(wid);
+            changed = true;
+          }
         }
         if (receipt.state !== item.state || resolvedWid !== item.workItemId || resolvedTopic !== item.topicId) {
           const updated: CloudDialogueInputRecord = {
@@ -876,7 +1344,9 @@ export class ChatCloudDialogueSession {
             workItemId: resolvedWid,
             state: receipt.state,
             messageId: item.messageId,
-            conversationId: item.conversationId,
+            conversationId: resolvedConv.length > 0 ? resolvedConv : item.conversationId,
+            causedByInputId: receipt.causedByInputId ?? item.causedByInputId,
+            causedByRequestId: receipt.causedByRequestId ?? item.causedByRequestId,
             updatedAt: Date.now(),
           };
           const nextInputs: CloudDialogueInputRecord[] = this.inputs.slice();
@@ -909,31 +1379,51 @@ export class ChatCloudDialogueSession {
   }
 
   private async applyEvent(ev: CloudDialogueEvent): Promise<void> {
+    if (!isKnownCloudDialogueEventKind(ev.kind)) {
+      // Contract v1 forward compatibility: safely ignore unknown event kinds while advancing cursor.
+      return;
+    }
     this.recentEvents = [...this.recentEvents, ev].slice(-60);
     const wid: string = ev.workItemId ?? '';
     const topicId: string = ev.topicId ?? '';
+    const evConvId: string = typeof ev.conversationId === 'string' ? ev.conversationId.trim() : '';
+    const causedByInputId: string = typeof ev.causedByInputId === 'string' ? ev.causedByInputId.trim() : '';
+    const causedByRequestId: string = typeof ev.causedByRequestId === 'string' ? ev.causedByRequestId.trim() : '';
+    const parentRunId: string | undefined = typeof ev.parentRunId === 'string' ? ev.parentRunId : undefined;
+    const executorKind: string | undefined = typeof ev.executorKind === 'string' ? ev.executorKind : undefined;
+    const executorId: string | undefined = typeof ev.executorId === 'string' ? ev.executorId : undefined;
+    const epoch: number | undefined = typeof ev.epoch === 'number' ? ev.epoch : undefined;
+
     if (ev.kind === 'user_message' || ev.kind === 'followup') {
       if (wid.length > 0) {
-        this.ensureTaskRecord(wid, topicId, ev.kind === 'user_message' ? ev.text : '');
+        this.ensureTaskRecord(wid, topicId, ev.kind === 'user_message' ? ev.text : '', evConvId,
+          parentRunId, executorKind, executorId, epoch);
       }
       return;
     }
     if (ev.kind === 'stop_requested') {
-      if (wid.length > 0) this.markTaskStopRequested(wid);
+      if (wid.length > 0) {
+        this.ensureTaskRecord(wid, topicId, '', evConvId, parentRunId, executorKind, executorId, epoch);
+        if (isStopTooLate(ev)) {
+          this.markTaskStopTooLate(wid);
+        } else {
+          this.markTaskStopRequested(wid);
+        }
+      }
       return;
     }
     if (ev.kind === 'input_consumed' || ev.kind === 'input_cancelled') {
       const nextState: CloudDialogueInputState = ev.kind === 'input_consumed' ? 'consumed' : 'cancelled';
       const prefix: string = ev.kind === 'input_consumed' ? 'consumed:' : 'cancelled:';
       const targetEventId: string = ev.id.startsWith(prefix) ? ev.id.substring(prefix.length) : '';
-      await this.updateInputStateByEvent(targetEventId, wid, topicId, nextState);
+      await this.updateInputStateByEvent(targetEventId, wid, topicId, nextState, causedByInputId, causedByRequestId);
       return;
     }
     if (ev.kind === 'process_event') {
       // process_event 只允许原地刷新同一处单行进度文案，严禁生成每工具卡片或进入会话消息流
       const progressLine: string = sanitizeSingleLineProgress(ev.text);
       if (wid.length > 0) {
-        this.ensureTaskRecord(wid, topicId, '');
+        this.ensureTaskRecord(wid, topicId, '', evConvId, parentRunId, executorKind, executorId, epoch);
         const idx: number = this.tasks.findIndex((t: CloudDialogueTaskRecord): boolean => t.workItemId === wid);
         if (idx >= 0 && (this.tasks[idx].status === 'running' || this.tasks[idx].status === 'unknown')) {
           const cur: CloudDialogueTaskRecord = this.tasks[idx];
@@ -945,6 +1435,13 @@ export class ChatCloudDialogueSession {
             progressText: progressLine.length > 0 ? progressLine : cur.progressText,
             stopRequested: cur.stopRequested,
             resultText: cur.resultText,
+            conversationId: evConvId.length > 0 ? evConvId : cur.conversationId,
+            parentRunId: parentRunId ?? cur.parentRunId,
+            executorKind: executorKind ?? cur.executorKind,
+            executorId: executorId ?? cur.executorId,
+            epoch: epoch ?? cur.epoch,
+            outcomeUnknown: false,
+            stopTooLate: cur.stopTooLate,
             updatedAt: Date.now(),
           };
           const next: CloudDialogueTaskRecord[] = this.tasks.slice();
@@ -955,28 +1452,97 @@ export class ChatCloudDialogueSession {
       this.activeProgressText = progressLine;
       return;
     }
+    if (ev.kind === 'approval_required') {
+      const owner: string = this.conversationIdForTask(wid, topicId, evConvId);
+      const card: CloudDialogueCardModel | null = extractCloudDialogueCard(ev, this.gatewayName, owner);
+      if (wid.length > 0) {
+        this.ensureTaskRecord(wid, topicId, card?.title ?? '', owner, parentRunId, executorKind, executorId, epoch);
+        const idx: number = this.tasks.findIndex((t: CloudDialogueTaskRecord): boolean => t.workItemId === wid);
+        if (idx >= 0) {
+          const cur: CloudDialogueTaskRecord = this.tasks[idx];
+          const nextTask: CloudDialogueTaskRecord = {
+            workItemId: cur.workItemId,
+            topicId: cur.topicId,
+            title: cur.title,
+            status: 'blocked',
+            progressText: card !== null && card.requiresLocalApproval
+              ? CLOUD_LOCAL_APPROVAL_NOTICE
+              : '等待操作审批',
+            stopRequested: cur.stopRequested,
+            resultText: cur.resultText,
+            conversationId: cur.conversationId,
+            parentRunId: cur.parentRunId,
+            executorKind: cur.executorKind,
+            executorId: cur.executorId,
+            epoch: cur.epoch,
+            outcomeUnknown: cur.outcomeUnknown,
+            stopTooLate: cur.stopTooLate,
+            updatedAt: Date.now(),
+          };
+          const next: CloudDialogueTaskRecord[] = this.tasks.slice();
+          next[idx] = nextTask;
+          this.tasks = next;
+        }
+      }
+      if (card !== null) {
+        this.upsertSmartCardInMemory(card);
+        const msgId: string = `cloud-approval-${ev.id}`;
+        const summaryText: string = ev.text.trim().length > 0
+          ? ev.text.trim()
+          : (card.targetSummary.length > 0 ? card.targetSummary : card.title);
+        await this.appendOrUpdateConversationMessage(
+          owner, msgId, 'assistant', summaryText, buildCloudDialogueCardMetadata(card),
+        );
+      }
+      this.syncActiveProgressText();
+      return;
+    }
+    if (ev.kind === 'approval_resolved') {
+      const targetCardId: string = (ev.approvalId ?? ev.toolCallId ?? '').trim();
+      if (targetCardId.length > 0) {
+        const existing: CloudDialogueCardModel | null = this.findSmartCard(targetCardId);
+        if (existing !== null) {
+          const outcomeLower: string = typeof ev.outcome === 'string' ? ev.outcome.trim().toLowerCase() : '';
+          const nextStatus: 'approved' | 'rejected' = outcomeLower === 'approved' || outcomeLower === 'allowed'
+            ? 'approved'
+            : 'rejected';
+          await this.upsertSmartCardAndSyncMessage(updateCloudDialogueCardStatus(existing, nextStatus));
+        }
+      }
+      return;
+    }
     if (ev.kind === 'assistant_reply') {
       const isAck: boolean = isUpfrontCloudAcknowledgement(ev);
       if (!isAck) {
-        await this.markTopicInputsConsumed(topicId, wid);
+        await this.markTopicInputsConsumed(topicId, wid, causedByInputId, causedByRequestId);
       }
       const msgId: string = `cloud-reply-${ev.id}`;
-      const owner: string = this.conversationIdForTask(wid, topicId);
-      await this.appendOrUpdateConversationMessage(owner, msgId, 'assistant', ev.text);
+      const owner: string = this.conversationIdForTask(wid, topicId, evConvId);
+      const card: CloudDialogueCardModel | null = extractCloudDialogueCard(ev, this.gatewayName, owner);
+      let meta: JsonObject | null = null;
+      if (card !== null) {
+        this.upsertSmartCardInMemory(card);
+        meta = buildCloudDialogueCardMetadata(card);
+      }
+      await this.appendOrUpdateConversationMessage(owner, msgId, 'assistant', ev.text, meta);
       if (!isAck) this.emitSuggestionEvent(ev, owner);
       return;
     }
     if (ev.kind === 'task_result') {
       const outcomeRaw: string = typeof ev.outcome === 'string' ? ev.outcome.trim() : '';
+      const stopTooLateFlag: boolean = isStopTooLate(ev);
       let finalStatus: 'completed' | 'blocked' | 'failed' | 'cancelled' | 'unknown' = 'unknown';
-      if (outcomeRaw === 'completed') finalStatus = 'completed';
+      if (isOutcomeUnknown(ev)) finalStatus = 'unknown';
+      else if (outcomeRaw === 'completed' || stopTooLateFlag) finalStatus = 'completed';
       else if (outcomeRaw === 'blocked') finalStatus = 'blocked';
       else if (outcomeRaw === 'failed') finalStatus = 'failed';
       else if (outcomeRaw === 'cancelled') finalStatus = 'cancelled';
       const isUnknownOutcome: boolean = finalStatus === 'unknown';
+      const owner: string = this.conversationIdForTask(wid, topicId, evConvId);
+      const card: CloudDialogueCardModel | null = extractCloudDialogueCard(ev, this.gatewayName, owner);
       let taskTitle: string = wid.length > 0 ? `任务 ${shortWorkItemId(wid)}` : '云任务';
       if (wid.length > 0) {
-        this.ensureTaskRecord(wid, topicId, '');
+        this.ensureTaskRecord(wid, topicId, '', owner, parentRunId, executorKind, executorId, epoch);
         const idx: number = this.tasks.findIndex((t: CloudDialogueTaskRecord): boolean => t.workItemId === wid);
         if (idx >= 0) {
           const cur: CloudDialogueTaskRecord = this.tasks[idx];
@@ -987,10 +1553,17 @@ export class ChatCloudDialogueSession {
             title: cur.title,
             status: finalStatus,
             progressText: isUnknownOutcome
-              ? (sanitizeSingleLineProgress(ev.text) || '状态未明，等待服务端确认')
-              : '',
-            stopRequested: cur.stopRequested,
+              ? (sanitizeSingleLineProgress(ev.text) || '执行结果未明，可重查、重试或放弃')
+              : (stopTooLateFlag ? '停止晚于任务完成，已保留最终结果' : ''),
+            stopRequested: cur.stopRequested || stopTooLateFlag,
             resultText: ev.text,
+            conversationId: owner.length > 0 ? owner : cur.conversationId,
+            parentRunId: parentRunId ?? cur.parentRunId,
+            executorKind: executorKind ?? cur.executorKind,
+            executorId: executorId ?? cur.executorId,
+            epoch: epoch ?? cur.epoch,
+            outcomeUnknown: isUnknownOutcome,
+            stopTooLate: stopTooLateFlag || cur.stopTooLate === true,
             updatedAt: Date.now(),
           };
           const next: CloudDialogueTaskRecord[] = this.tasks.slice();
@@ -1003,7 +1576,7 @@ export class ChatCloudDialogueSession {
       }
       this.syncActiveProgressText();
       const statusLabel: string = finalStatus === 'completed'
-        ? '已完成'
+        ? (stopTooLateFlag ? '已完成（停止指令较晚）' : '已完成')
         : (finalStatus === 'cancelled'
           ? '已停止'
           : (finalStatus === 'blocked'
@@ -1012,16 +1585,35 @@ export class ChatCloudDialogueSession {
       const header: string = `[${taskTitle} · ${statusLabel}]`;
       const body: string = ev.text.trim().length > 0 ? `${header}\n${ev.text}` : header;
       const msgId: string = `cloud-result-${ev.id}`;
-      const owner: string = this.conversationIdForTask(wid, topicId);
-      await this.appendOrUpdateConversationMessage(owner, msgId, 'assistant', body);
+      let meta: JsonObject | null = null;
+      if (card !== null) {
+        this.upsertSmartCardInMemory(card);
+        meta = buildCloudDialogueCardMetadata(card);
+      }
+      await this.appendOrUpdateConversationMessage(owner, msgId, 'assistant', body, meta);
       if (finalStatus === 'completed') this.emitSuggestionEvent(ev, owner);
     }
   }
 
-  private async markTopicInputsConsumed(topicId: string, workItemId: string): Promise<void> {
+  private async markTopicInputsConsumed(
+    topicId: string,
+    workItemId: string,
+    causedByInputId: string = '',
+    causedByRequestId: string = '',
+  ): Promise<void> {
+    const hasCausalId: boolean = causedByInputId.length > 0 || causedByRequestId.length > 0;
     for (let i: number = 0; i < this.inputs.length; i++) {
       const rec: CloudDialogueInputRecord = this.inputs[i];
-      if (rec.state !== 'received' || rec.kind !== 'message') continue;
+      if (rec.state !== 'received') continue;
+      if (hasCausalId) {
+        const inputMatch: boolean = causedByInputId.length > 0 && rec.eventId === causedByInputId;
+        const reqMatch: boolean = causedByRequestId.length > 0 && rec.requestId === causedByRequestId;
+        if (inputMatch || reqMatch) {
+          await this.updateInputStateAtIndex(i, 'consumed', workItemId, topicId);
+        }
+        continue;
+      }
+      if (rec.kind !== 'message') continue;
       const topicMatch: boolean = topicId.length > 0 && rec.topicId === topicId;
       const widMatch: boolean = workItemId.length > 0 && rec.workItemId === workItemId;
       if (topicMatch || widMatch) {
@@ -1035,12 +1627,21 @@ export class ChatCloudDialogueSession {
     workItemId: string,
     topicId: string,
     nextState: CloudDialogueInputState,
+    causedByInputId: string = '',
+    causedByRequestId: string = '',
   ): Promise<void> {
+    const hasExplicitCausal: boolean = causedByInputId.length > 0 || causedByRequestId.length > 0;
     let idx: number = -1;
-    if (targetEventId.length > 0) {
+    if (causedByInputId.length > 0) {
+      idx = this.inputs.findIndex((item: CloudDialogueInputRecord): boolean => item.eventId === causedByInputId);
+    }
+    if (idx < 0 && causedByRequestId.length > 0) {
+      idx = this.inputs.findIndex((item: CloudDialogueInputRecord): boolean => item.requestId === causedByRequestId);
+    }
+    if (idx < 0 && !hasExplicitCausal && targetEventId.length > 0) {
       idx = this.inputs.findIndex((item: CloudDialogueInputRecord): boolean => item.eventId === targetEventId);
     }
-    if (idx < 0 && workItemId.length > 0) {
+    if (idx < 0 && !hasExplicitCausal && workItemId.length > 0) {
       idx = this.inputs.findIndex(
         (item: CloudDialogueInputRecord): boolean => item.workItemId === workItemId && item.state === 'received',
       );
@@ -1051,7 +1652,7 @@ export class ChatCloudDialogueSession {
         this.ensureTaskRecord(workItemId, topicId, matched.kind === 'message' ? matched.text : '');
       }
       await this.updateInputStateAtIndex(idx, nextState, workItemId, topicId);
-    } else if (workItemId.length > 0 && nextState === 'consumed') {
+    } else if (!hasExplicitCausal && workItemId.length > 0 && nextState === 'consumed') {
       this.ensureTaskRecord(workItemId, topicId, '');
     }
   }
@@ -1101,7 +1702,17 @@ export class ChatCloudDialogueSession {
     this.activeProgressText = latest.progressText;
   }
 
-  conversationIdForTask(workItemId: string, topicId: string = ''): string {
+  conversationIdForTask(workItemId: string, topicId: string = '', explicitConversationId: string = ''): string {
+    const cleanExplicit: string = explicitConversationId.trim();
+    if (cleanExplicit.length > 0) return cleanExplicit;
+    if (workItemId.length > 0) {
+      const task: CloudDialogueTaskRecord | undefined = this.tasks.find(
+        (t: CloudDialogueTaskRecord): boolean => t.workItemId === workItemId,
+      );
+      if (task !== undefined && typeof task.conversationId === 'string' && task.conversationId.trim().length > 0) {
+        return task.conversationId.trim();
+      }
+    }
     const matches: CloudDialogueInputRecord[] = this.inputs.filter((item: CloudDialogueInputRecord): boolean =>
       item.kind === 'message' && workItemId.length > 0 && item.workItemId === workItemId);
     if (matches.length === 0 && topicId.length > 0) {
@@ -1122,6 +1733,7 @@ export class ChatCloudDialogueSession {
     messageId: string,
     role: 'user' | 'assistant',
     text: string,
+    metadata: JsonObject | null = null,
   ): Promise<void> {
     if (this.ports === null) return;
     if (convId.length === 0) return;
@@ -1134,7 +1746,10 @@ export class ChatCloudDialogueSession {
         const msgIdx: number = node.messages.findIndex((m: UIMessage): boolean => m.id === messageId);
         if (msgIdx >= 0) {
           const oldMsg: UIMessage = node.messages[msgIdx];
-          const updatedParts: UIMessagePart[] = [{ type: 'text', text: text, metadata: null }];
+          const prevMeta: JsonObject | null = oldMsg.parts.length > 0 && oldMsg.parts[0].type === 'text'
+            ? oldMsg.parts[0].metadata
+            : null;
+          const updatedParts: UIMessagePart[] = [{ type: 'text', text: text, metadata: metadata ?? prevMeta }];
           const updatedMsg: UIMessage = makeUIMessage(oldMsg.role, updatedParts, {
             id: oldMsg.id,
             createdAt: oldMsg.createdAt,
@@ -1151,7 +1766,7 @@ export class ChatCloudDialogueSession {
         }
       }
       appendedNew = true;
-      const newParts: UIMessagePart[] = [{ type: 'text', text: text, metadata: null }];
+      const newParts: UIMessagePart[] = [{ type: 'text', text: text, metadata: metadata }];
       const createdMsg: UIMessage = makeUIMessage(role, newParts, {
         id: messageId,
         createdAt: nowIso(),

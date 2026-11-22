@@ -1,6 +1,15 @@
 // cloud_config — /v2/configuration 加密封装 (RSA-OAEP-256 + A256GCM JWE)、RFC7638 kid 固定、
 //   URL 规范化、本地 Provider 可导出校验、与 /v1/amber/decision 生物认证信任头构造
 
+import type {
+  CloudDialogueRiskLevel,
+  CloudDialogueSourceRefEntry,
+} from './cloud_dialogue_contract.ts';
+import {
+  normalizeCloudDialogueRiskLevel,
+  isRemoteApprovalForbidden,
+} from './cloud_dialogue_contract.ts';
+
 export type CloudModelProviderKind = 'openai' | 'claude';
 export type CloudSearchMode = 'fallback' | 'aggregate';
 export type MacDecisionSurface = 'app' | 'notification';
@@ -133,6 +142,13 @@ export interface MacGatewayPendingApproval {
   tool: string;
   detail?: string;
   highRisk: boolean;
+  riskLevel?: CloudDialogueRiskLevel;
+  targetDevice?: string;
+  targetSummary?: string;
+  diffPreview?: string;
+  requiresLocalApproval?: boolean;
+  sourceRefs?: CloudDialogueSourceRefEntry[];
+  sourcePaths?: string[];
 }
 
 export const normalizePendingApproval = (raw: Partial<MacGatewayPendingApproval> | null | undefined): MacGatewayPendingApproval | null => {
@@ -140,13 +156,46 @@ export const normalizePendingApproval = (raw: Partial<MacGatewayPendingApproval>
   const toolCallId: string = typeof raw.toolCallId === 'string' ? raw.toolCallId.trim() : '';
   const tool: string = typeof raw.tool === 'string' ? raw.tool.trim() : '';
   if (toolCallId.length === 0 || tool.length === 0) return null;
-  return {
+  const riskLevel: CloudDialogueRiskLevel | null = normalizeCloudDialogueRiskLevel(
+    raw.riskLevel ?? null,
+    raw.requiresLocalApproval ?? null,
+    raw.highRisk ?? null,
+  );
+  // Fail closed when older gateways omit highRisk (unless explicitly L1/L2 + highRisk=false + requiresLocalApproval!==true)
+  const explicitHighRisk: boolean = typeof raw.highRisk === 'boolean'
+    ? raw.highRisk
+    : (riskLevel === 'L1' || riskLevel === 'L2' ? false : true);
+  const localOnly: boolean = isRemoteApprovalForbidden(
+    riskLevel,
+    raw.requiresLocalApproval ?? null,
+    explicitHighRisk,
+    false,
+  );
+  const normalized: MacGatewayPendingApproval = {
     toolCallId,
     tool,
     detail: typeof raw.detail === 'string' && raw.detail.trim().length > 0 ? raw.detail.trim() : undefined,
-    // Fail closed when older gateways omit highRisk
-    highRisk: typeof raw.highRisk === 'boolean' ? raw.highRisk : true,
+    highRisk: explicitHighRisk || localOnly,
+    requiresLocalApproval: localOnly,
   };
+  if (riskLevel !== null) normalized.riskLevel = riskLevel;
+  else if (localOnly) normalized.riskLevel = 'L3';
+  if (typeof raw.targetDevice === 'string' && raw.targetDevice.trim().length > 0) {
+    normalized.targetDevice = raw.targetDevice.trim();
+  }
+  if (typeof raw.targetSummary === 'string' && raw.targetSummary.trim().length > 0) {
+    normalized.targetSummary = raw.targetSummary.trim();
+  }
+  if (typeof raw.diffPreview === 'string' && raw.diffPreview.trim().length > 0) {
+    normalized.diffPreview = raw.diffPreview.trim();
+  }
+  if (Array.isArray(raw.sourceRefs) && raw.sourceRefs.length > 0) {
+    normalized.sourceRefs = raw.sourceRefs;
+  }
+  if (Array.isArray(raw.sourcePaths) && raw.sourcePaths.length > 0) {
+    normalized.sourcePaths = raw.sourcePaths;
+  }
+  return normalized;
 };
 
 /**

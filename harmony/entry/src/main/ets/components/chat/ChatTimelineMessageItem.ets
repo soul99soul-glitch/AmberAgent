@@ -8,7 +8,7 @@ import type { AgentMessageRowHostCapabilities } from '../AgentMessageRow.ets';
 import { ChatEpisodeDivider } from './ChatEpisodeDivider.ets';
 import { FONT_SANS } from '../../design/fonts.ets';
 import { ACCENT, INK3, META } from '../../design/tokens.ets';
-import type { ToolOutcomeResolution } from '@amber/chat-domain';
+import type { ToolOutcomeResolution, CloudDialogueCardModel } from '@amber/chat-domain';
 type MsgRow = ChatTimelineRow;
 
 const CHAT_MESSAGE_ROW_CAPABILITIES: AgentMessageRowHostCapabilities = {
@@ -56,6 +56,9 @@ export struct ChatTimelineMessageItem {
   onNavigate: (kind: string, id: string) => void = (): void => {};
   onOpenTurnDetails: (headline: string, tools: UIMessagePartTool[], reasoning: string[]) => void =
     (_h: string, _t: UIMessagePartTool[], _r: string[]): void => {};
+  onApproveCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
+  onRejectCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
+  onReviseCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
 
   @Builder
   private CompactMarker(): void {
@@ -189,6 +192,9 @@ export struct ChatTimelineMessageItem {
         },
         onModifyMiniApp: (prompt: string): void => { this.onDraft(prompt); },
         onOpenMiniAppList: (): void => { this.onNavigate('miniAppList', ''); },
+        onApproveCloudCard: (card: CloudDialogueCardModel): void => { this.onApproveCloudCard(card); },
+        onRejectCloudCard: (card: CloudDialogueCardModel): void => { this.onRejectCloudCard(card); },
+        onReviseCloudCard: (card: CloudDialogueCardModel): void => { this.onReviseCloudCard(card); },
       })
     }
   }

@@ -1553,3 +1553,21 @@ export type {
   WorkspaceUndoSnapshot, WorkspaceUndoPreState, WorkspaceUndoResult,
   WorkspaceUndoStoreDeps,
 } from './chat/tool_safety_net.ts';
+export {
+  CLOUD_DIALOGUE_VERSION_HEADER, CLOUD_DIALOGUE_CONTRACT_VERSION,
+  CLOUD_LOCAL_APPROVAL_NOTICE, CLOUD_DIALOGUE_CARD_METADATA_KEY,
+  isKnownCloudDialogueEventKind, buildCloudDialogueHeaders,
+  normalizeCloudDialogueRiskLevel, isRemoteApprovalForbidden,
+  isStopTooLate, isOutcomeUnknown, extractCloudDialogueSources,
+  normalizeCloudDialogueReceipt, normalizeCloudDialogueEvent,
+  extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
+  updateCloudDialogueCardStatus, buildCloudDialogueCardMetadata,
+  readCloudDialogueCardFromMetadata,
+} from './chat/cloud_dialogue_contract.ts';
+export type {
+  CloudDialogueInputState, CloudDialogueKnownEventKind, CloudDialogueEventKind,
+  CloudDialogueEventRole, CloudDialogueRiskLevel, CloudDialogueSourceRefInput,
+  CloudDialogueSourceRefEntry, CloudDialogueSourceChip, CloudDialogueApprovalPayload,
+  CloudDialogueReceipt, CloudDialogueEvent, CloudDialogueEventsPage,
+  CloudDialogueCardKind, CloudDialogueCardStatus, CloudDialogueCardModel,
+} from './chat/cloud_dialogue_contract.ts';
