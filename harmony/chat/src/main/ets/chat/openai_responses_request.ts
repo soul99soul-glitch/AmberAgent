@@ -320,7 +320,7 @@ const normalizeSiwcFunctionTool = (tool: JsonObject): JsonObject | null => {
   return out;
 };
 
-const sanitizeSiwcToolItem = (tool: JsonValue): JsonValue | null => {
+const sanitizeSiwcToolItem = (tool: JsonValue): JsonObject | null => {
   if (!isJsonObject(tool)) return null;
   const rawType: JsonValue | undefined = tool['type'];
   if (typeof rawType !== 'string' || rawType.trim().length === 0) return null;
@@ -344,6 +344,7 @@ const sanitizeSiwcToolItem = (tool: JsonValue): JsonValue | null => {
 };
 
 const sanitizeSiwcInputItems = (inputVal: JsonValue | undefined): JsonValue[] => {
+  if (typeof inputVal === 'string') return [{ role: 'user', content: inputVal }];
   if (!Array.isArray(inputVal)) return [];
   const out: JsonValue[] = [];
   for (const item of inputVal) {
@@ -352,7 +353,13 @@ const sanitizeSiwcInputItems = (inputVal: JsonValue | undefined): JsonValue[] =>
       continue;
     }
     const itemType: string = typeof item['type'] === 'string' ? item['type'] as string : '';
-    if (itemType === 'image_generation_call') continue;
+    if (/^(image_generation|file_search|code_interpreter|computer|tool_search)_call(_output)?$/.test(itemType)
+      || itemType === 'tool_search_output' || itemType.startsWith('mcp_')) continue;
+    if (itemType === 'additional_tools') {
+      const tools = Array.isArray(item.tools) ? item.tools.map(sanitizeSiwcToolItem).filter(isJsonObject) : [];
+      if (tools.length > 0) out.push({ ...item, role: 'developer', tools });
+      continue;
+    }
     if (item['role'] === 'system') {
       // SIWC Preview 禁止 { type: 'message', role: 'system' }，转为 developer role
       const converted: JsonObject = { ...item, role: 'developer' };
@@ -373,22 +380,28 @@ export const sanitizeSiwcResponsesRequestBody = (body: JsonObject): JsonObject =
   out['store'] = false;
   out['stream'] = true;
 
-  if (out['input'] !== undefined) {
-    out['input'] = sanitizeSiwcInputItems(out['input']);
+  const input = sanitizeSiwcInputItems(out.input);
+  const local: JsonObject[] = [];
+  const topLevel: JsonObject[] = [];
+  if (Array.isArray(out.tools)) {
+    for (const tool of out.tools) {
+      const cleaned = sanitizeSiwcToolItem(tool);
+      if (cleaned === null) continue;
+      if (cleaned.type === 'function' || cleaned.type === 'custom') local.push(cleaned);
+      else topLevel.push(cleaned);
+    }
+    if (topLevel.length > 0) out.tools = topLevel;
+    else delete out.tools;
   }
-
-  const toolsRaw: JsonValue | undefined = out['tools'];
-  if (Array.isArray(toolsRaw)) {
-    const filtered: JsonValue[] = [];
-    for (const tool of toolsRaw) {
-      const cleaned: JsonValue | null = sanitizeSiwcToolItem(tool);
-      if (cleaned !== null) filtered.push(cleaned);
-    }
-    if (filtered.length > 0) {
-      out['tools'] = filtered;
-    } else {
-      delete out['tools'];
-    }
+  // Preserve local function names in calls and outputs without inventing a namespace.
+  if (local.length > 0) input.unshift({ type: 'additional_tools', role: 'developer', tools: local });
+  out.input = input;
+  const choice = out.tool_choice;
+  if (isJsonObject(choice) && typeof choice.type === 'string' && isSiwcUnsupportedToolType(choice.type)) {
+    delete out.tool_choice;
+  } else if (choice === 'required' && topLevel.length === 0
+    && !input.some(item => isJsonObject(item) && item.type === 'additional_tools')) {
+    delete out.tool_choice;
   }
   return out;
 };

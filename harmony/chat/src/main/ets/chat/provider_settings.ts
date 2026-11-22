@@ -95,6 +95,7 @@ export interface ProviderSettingOpenAIVariant extends ProviderSettingBase {
   chatCompletionsPath: string;
   useResponseApi: boolean;
   authMode: OpenAIAuthMode;
+  siwcHasDirectScope?: boolean; // Derived from the local grant, never exported with settings.
   brand: OpenAIBrand;
 }
 
@@ -143,6 +144,7 @@ export const makeProviderSettingOpenAIVariant = (
   chatCompletionsPath: opts.chatCompletionsPath ?? '/chat/completions',
   useResponseApi: opts.useResponseApi ?? false,
   authMode: opts.authMode ?? 'api_key',
+  siwcHasDirectScope: opts.siwcHasDirectScope,
   brand: opts.brand ?? 'generic',
 });
 
@@ -223,6 +225,7 @@ export const googleAuthModeFixedBaseUrl = (mode: GoogleAuthMode): string | null 
 export const hasUsableAuth = (setting: ProviderSetting): boolean => {
   if (!setting.enabled) return false;
   if (setting.type === 'openai') {
+    if (setting.authMode === 'chatgpt_siwc') return setting.siwcHasDirectScope === true;
     // API Key/Token Plan 使用保存的 Key，OAuth 使用保存的 access token；
     // 请求层按 authMode 生成鉴权头，OAuth 在运行前刷新凭据。
     return setting.apiKey.trim().length > 0;
@@ -256,7 +259,7 @@ export const copyProviderSettingWithModels = (
         type: 'openai', id: s.id, enabled: s.enabled, name: s.name, models,
         balanceOption: s.balanceOption, apiKey: s.apiKey, baseUrl: s.baseUrl,
         chatCompletionsPath: s.chatCompletionsPath, useResponseApi: s.useResponseApi,
-        authMode: s.authMode, brand: s.brand,
+        authMode: s.authMode, brand: s.brand, siwcHasDirectScope: s.siwcHasDirectScope,
       };
     }
     case 'google': {

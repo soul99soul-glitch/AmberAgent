@@ -2,7 +2,8 @@ import type {
   ProviderSetting, ProviderSettingGoogle, ProviderSettingClaude, ProviderSettingOpenAIVariant, ProviderModel, GoogleCatalogModel, KeyValueStore, OpenAIAuthMode, ChatGptSiwcTokens
 } from '@amber/chat-domain';
 import {
-  loadProviders, saveProviders, makeProviderSettingGoogle, makeProviderSettingClaude, makeProviderSettingOpenAIVariant, makeProviderModel, openAIAuthModeFixedBaseUrl
+  loadProviders, saveProviders, makeProviderSettingGoogle, makeProviderSettingClaude, makeProviderSettingOpenAIVariant, makeProviderModel, openAIAuthModeFixedBaseUrl,
+  siwcTokenStorageKey, siwcSubjectStorageKey, siwcClientIdStorageKey, siwcFirstConfirmShownKey
 } from '@amber/chat-domain';
 import type { CodexTokens } from '../CodexOAuthClient.ets';
 import type { GrokTokens } from '../GrokOAuthClient.ets';
@@ -138,7 +139,7 @@ export class ProviderEditSession {
       .map((id: string): ProviderModel => {
         const hit: ProviderModel | undefined = existing.find(
           (m: ProviderModel): boolean => m.modelId === id);
-        const siwcDisplay: string | undefined = this.deps.siwcModelDisplayName !== undefined
+        const siwcDisplay: string | undefined = this.authMode === 'chatgpt_siwc' && this.deps.siwcModelDisplayName !== undefined
           ? this.deps.siwcModelDisplayName(id) : undefined;
         if (hit !== undefined) {
           if (siwcDisplay !== undefined && siwcDisplay.length > 0 && hit.displayName !== siwcDisplay) {
@@ -171,7 +172,7 @@ export class ProviderEditSession {
     const raw: ProviderSetting | null = this.provider;
     if (raw === null || this.ioBusy) return false;
     this.ioBusy = true;
-    // api_key/plan 模式必须填 Key;siwc/codex/grok 的凭据由登录态承载(apiKey 字段同步)
+    // 手动模式需要 Key；账号模式从对应登录会话读取凭据。
     if (raw.type === 'openai' && this.authMode !== 'chatgpt_siwc'
       && this.authMode !== 'codex_oauth' && this.authMode !== 'grok_oauth'
       && this.apiKey.trim().length === 0) {
@@ -233,7 +234,7 @@ export class ProviderEditSession {
         name: trimmedName.length > 0 ? trimmedName : 'OpenAI',
         // plan/siwc/codex/grok 模式钉官方地址;api_key 模式用表单值
         baseUrl: fixed !== null ? fixed : this.baseUrl.trim(),
-        // siwc/codex/grok 的 access token 由登录/刷新流程维护,不读表单
+        // 账号模式的凭据由登录会话维护。SIWC 的 bearer 仅在请求时使用。
         apiKey: (this.authMode === 'chatgpt_siwc' || this.authMode === 'codex_oauth' || this.authMode === 'grok_oauth')
           ? o.apiKey : this.apiKey.trim(),
         chatCompletionsPath: this.chatPath.trim(),
@@ -251,7 +252,8 @@ export class ProviderEditSession {
         if (openAi.authMode === 'chatgpt_siwc') {
           const siwcTokens: ChatGptSiwcTokens | null = this.deps.loadSiwcTokens !== undefined
             ? await this.deps.loadSiwcTokens(updated.id) : null;
-          updated.apiKey = siwcTokens !== null && siwcTokens.hasDirectScope ? siwcTokens.accessToken : '';
+          updated.apiKey = '';
+          updated.siwcHasDirectScope = siwcTokens?.hasDirectScope === true;
         } else if (openAi.authMode === 'codex_oauth' || openAi.authMode === 'grok_oauth') {
           const tokens = openAi.authMode === 'codex_oauth' ? await this.deps.loadCodexTokens(updated.id) : await this.deps.loadGrokTokens(updated.id);
           const latest: ProviderSetting | undefined = all.find((item: ProviderSetting): boolean => item.id === updated.id);
@@ -340,9 +342,10 @@ export class ProviderEditSession {
       const clearSiwc = this.deps.cleanupDeletedSiwcProvider
         ?? (typeof this.deps.kvStore?.delete === 'function'
           ? async (id: string): Promise<void> => {
-            await this.deps.kvStore.delete(`oauth_tokens/siwc/${id}`);
-            await this.deps.kvStore.delete(`chatgpt_siwc_client_id/${id}`);
-            await this.deps.kvStore.delete(`chatgpt_siwc_first_confirm_shown/${id}`);
+            await this.deps.kvStore.delete(siwcTokenStorageKey(id));
+            await this.deps.kvStore.delete(siwcSubjectStorageKey(id));
+            await this.deps.kvStore.delete(siwcClientIdStorageKey(id));
+            await this.deps.kvStore.delete(siwcFirstConfirmShownKey(id));
           }
           : null);
       try {

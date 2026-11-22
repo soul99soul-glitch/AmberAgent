@@ -154,18 +154,21 @@ test('provider_settings: chatgpt_siwc is available on openai brand with fixed ap
     authMode: 'chatgpt_siwc',
     baseUrl: 'https://api.openai.com/v1',
     useResponseApi: true,
+    siwcHasDirectScope: true,
     apiKey: 'siwc-at',
   });
   assert.equal(hasUsableAuth(setting), true);
-  assert.equal(hasUsableAuth({ ...setting, apiKey: '' }), false);
+  assert.equal(hasUsableAuth({ ...setting, siwcHasDirectScope: false }), false);
 
   const wire = serializeProviderSetting(setting);
+  assert.equal(wire.includes('siwc-at'), false);
   const parsed = parseProviderSetting(wire);
   assert.equal(parsed.type, 'openai');
   if (parsed.type === 'openai') {
     assert.equal(parsed.authMode, 'chatgpt_siwc');
     assert.equal(parsed.baseUrl, 'https://api.openai.com/v1');
     assert.equal(parsed.useResponseApi, true);
+    assert.equal(hasUsableAuth(parsed), false, 'a settings export cannot carry a local ChatGPT grant');
   }
 });
 
@@ -286,13 +289,16 @@ test('loopback HTTP header parsing handles segmented chunks, ignores /favicon.ic
 
   // state 不匹配拒绝
   const badState = parseSiwcCallbackTarget('/auth/callback?code=abc&state=wrong&client_id=oaiapp_99', 's1', null);
-  assert.equal(badState.kind, 'error');
+  assert.equal(badState.kind, 'ignore');
   assert.equal(badState.errorCode, 'state_mismatch');
 
   // dynamic_agent_client 禁止作为颁布 client_id
   const dynClient = parseSiwcCallbackTarget('/auth/callback?code=abc&state=s1&client_id=dynamic_agent_client', 's1', null);
   assert.equal(dynClient.kind, 'error');
   assert.equal(dynClient.errorCode, 'client_id_invalid');
+
+  assert.equal(parseSiwcCallbackTarget('/auth/callback?code=a&state=s1&client_id=other', 's1', 'issued').kind, 'error');
+  assert.equal(parseSiwcCallbackTarget('/auth/callback?code=a&state=s1', 's1', 'issued').issuedClientId, 'issued');
 
   // 动态注册合法回调
   const ok = parseSiwcCallbackTarget('/auth/callback?code=abc&state=s1&client_id=oaiapp_99', 's1', null);
@@ -543,6 +549,11 @@ test('SIWC session manager: RS256 & ES256 JWKS verification, missing scope, sing
       }),
     };
   };
+  await assert.rejects(manager.exchangeAuthorizationCode('p1', {
+    code: 'reauth', codeVerifier: 'v', redirectUri: 'http://127.0.0.1:45001/auth/callback',
+    issuedClientId: 'oaiapp_issued_1', expectedNonce: 'nonce-noscope',
+  }), /账号|sub/);
+  assert.equal(await manager.loadTokens('p1'), null);
   const noScope = await manager.exchangeAuthorizationCode('p2', {
     code: 'code-2',
     codeVerifier: 'v2',
@@ -562,6 +573,54 @@ test('SIWC session manager: RS256 & ES256 JWKS verification, missing scope, sing
   assert.equal(await kv.get(siwcTokenStorageKey('p2')), null);
   assert.equal(await kv.get(siwcClientIdStorageKey('p2')), null);
   assert.equal(await kv.get(SIWC_HOST_ID_STORAGE_KEY), hostIdBeforeSignOut);
+});
+
+test('a stale catalog 401 cannot refresh another account, and sign-out revokes the in-flight rotation', async () => {
+  const kv = createMemoryKeyValueStore();
+  const key = siwcTokenStorageKey('plan');
+  const seed = {
+    issuedClientId: 'oaiapp_a', sub: 'account-a', scopes: [SIWC_DIRECT_SCOPE],
+    accessToken: 'first', refreshToken: 'before-rotation', expiresAtMillis: Date.now() + 3_600_000,
+  };
+  await kv.put(key, JSON.stringify(seed));
+  const urls: string[] = [];
+  const http: HttpClient = {
+    fetch: async req => {
+      urls.push(req.url);
+      await kv.put(key, JSON.stringify({ ...seed, issuedClientId: 'oaiapp_b', sub: 'account-b' }));
+      return { status: 401, headers: {}, body: '' };
+    },
+    fetchStream: async () => { throw new Error('unused'); },
+  };
+  const manager = new ChatGptSiwcSessionManager({ kv, http, randomBytes: stubRandomBytes(44), verifyJwtSignature: nodeJwtVerifier });
+  await assert.rejects(manager.fetchModels('plan'), /账号/);
+  assert.deepEqual(urls, [SIWC_MODELS_ENDPOINT]);
+
+  let release!: () => void;
+  let started!: () => void;
+  const refreshing = new Promise<void>(resolve => { started = resolve; });
+  const rotate = new Promise<void>(resolve => { release = resolve; });
+  let revoked = '';
+  http.fetch = async req => {
+    if (req.url === SIWC_TOKEN_ENDPOINT) {
+      started();
+      await rotate;
+      return { status: 200, headers: {}, body: JSON.stringify({ access_token: 'second', refresh_token: 'rotated' }) };
+    }
+    if (req.url === SIWC_OPENID_CONFIG_ENDPOINT) return { status: 200, headers: {}, body: '{}' };
+    revoked = new URLSearchParams(req.body).get('token') ?? '';
+    return { status: 200, headers: {}, body: '' };
+  };
+  const pending = manager.refreshTokens('plan');
+  await refreshing;
+  const signingOut = manager.signOut('plan');
+  const afterSignOut = manager.getValidTokens('plan');
+  release();
+  await pending;
+  assert.equal((await signingOut).remoteRevoked, true);
+  await assert.rejects(afterSignOut, /尚未登录/);
+  assert.equal(revoked, 'rotated');
+  assert.equal(await kv.get(key), null);
 });
 
 test('verifySiwcIdToken rejects tampered signature, wrong aud/iss/nonce, and alg:none', async () => {
@@ -615,6 +674,10 @@ test('verifySiwcIdToken rejects tampered signature, wrong aud/iss/nonce, and alg
     /nonce/,
   );
 
+  // Even if exchange or identity verification fails, reauthorize with the issued registration.
+  assert.equal(await manager.loadIssuedClientId('p1'), 'oaiapp_1');
+  assert.equal(await manager.loadTokens('p1'), null);
+
   // aud 不包含颁布 client_id
   tokenId = signRsaJwt(rsaPair.privateKey, { alg: 'RS256', kid: 'k1' }, { ...basePayload, aud: 'other_client' });
   await assert.rejects(
@@ -624,6 +687,22 @@ test('verifySiwcIdToken rejects tampered signature, wrong aud/iss/nonce, and alg
     }),
     /aud/,
   );
+
+  const exchange = { code: 'c', codeVerifier: 'v', redirectUri: 'http://127.0.0.1:45100/auth/callback',
+    issuedClientId: 'oaiapp_1', expectedNonce: 'expected-nonce' };
+  tokenId = signRsaJwt(rsaPair.privateKey, { alg: 'RS256', kid: 'k1' }, basePayload);
+  await manager.exchangeAuthorizationCode('p1', exchange);
+  tokenId = signRsaJwt(rsaPair.privateKey, { alg: 'RS256', kid: 'k1' }, { ...basePayload, sub: 'different-user' });
+  await assert.rejects(manager.refreshTokens('p1'), /账号/);
+  assert.equal((await manager.loadTokens('p1'))?.sub, 'sub-1');
+
+  let cancelled = false;
+  const fetch = http.fetch;
+  http.fetch = async req => { cancelled = true; return fetch(req); };
+  tokenId = signRsaJwt(rsaPair.privateKey, { alg: 'RS256', kid: 'k1' }, basePayload);
+  await assert.rejects(manager.exchangeAuthorizationCode('cancelled', { ...exchange, cancelled: () => cancelled }), /取消/);
+  assert.equal(await manager.loadTokens('cancelled'), null);
+  http.fetch = fetch;
 
   // alg: none 被拒绝
   const noneH = base64UrlEncodeBytes(textEncoder.encode(JSON.stringify({ alg: 'none' })));
@@ -667,6 +746,7 @@ test('Responses API Preview sanitization: strips all 16 forbidden fields, filter
         { type: 'message', role: 'system', content: 'bad system item' },
         { role: 'user', content: 'hello' },
         { type: 'image_generation_call', id: 'img_1' },
+        { type: 'additional_tools', role: 'developer', tools: [{ type: 'file_search' }] },
       ],
     },
   ];
@@ -706,14 +786,19 @@ test('Responses API Preview sanitization: strips all 16 forbidden fields, filter
   assert.ok(Array.isArray(tools));
   assert.deepEqual(
     tools.map((t) => t['type']),
-    ['function', 'web_search'],
+    ['web_search'],
   );
-  assert.equal(tools[0]['name'], 'get_weather');
 
   const input = body['input'] as Array<Record<string, unknown>>;
   assert.equal(input.some((i) => i['role'] === 'system'), false);
   assert.equal(input.some((i) => i['type'] === 'image_generation_call'), false);
-  assert.equal(input[0]['role'], 'developer');
+  const additions = input.filter((item) => item['type'] === 'additional_tools');
+  assert.deepEqual(additions, [{
+    type: 'additional_tools', role: 'developer',
+    tools: [{ type: 'function', name: 'get_weather', description: 'Get weather',
+      parameters: { type: 'object', properties: { city: { type: 'string' } } } }],
+  }]);
+  assert.equal(input.find((item) => item.content === 'bad system item')?.role, 'developer');
 });
 
 // ===== 6. 严格 response.completed 终态 & 额度错误透出 =====
@@ -738,6 +823,7 @@ test('SIWC Responses API: rejects [DONE]-only and response.incomplete, accepts r
         if (sse.length > 0) {
           const bytes = textEncoder.encode(sse);
           opts.onChunk(bytes.buffer as ArrayBuffer, true);
+          if (sse.endsWith('[DONE]\n\n')) assert.equal(opts.shouldStop?.(), true);
         }
         opts.onDataEnd?.();
         return { status, headers: {}, body: rawBody };
@@ -751,6 +837,11 @@ test('SIWC Responses API: rejects [DONE]-only and response.incomplete, accepts r
     makeStreamApi(doneOnly).streamText([makeUserMessage('hi')], params, () => {}),
     /response\.completed/,
   );
+
+  await assert.rejects(makeStreamApi('data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+    .generateText([makeUserMessage('hi')], params), /response\.completed/);
+  await assert.rejects(makeStreamApi('data: {"type":"response.completed"}\n\n')
+    .generateText([makeUserMessage('hi')], params), /终态/);
 
   // 2) response.incomplete → 失败（即使 reason=max_output_tokens）
   const incomplete = 'data: {"type":"response.incomplete","response":{"id":"r1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}}\n\n';

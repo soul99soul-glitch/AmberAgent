@@ -42,6 +42,7 @@ export const prepareProviderAuth = async (options: ProviderAuthOptions): Promise
         throw new Error('ChatGPT 套餐登录已失效或未获得套餐调用权限，请在提供商设置中重新授权或切换为 API Key。');
       }
       setting.apiKey = tokens.accessToken;
+      setting.siwcHasDirectScope = true;
       setting.baseUrl = 'https://api.openai.com/v1';
       setting.useResponseApi = true;
     } else if (setting.authMode === 'codex_oauth' || setting.authMode === 'grok_oauth') {

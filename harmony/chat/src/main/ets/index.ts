@@ -408,7 +408,7 @@ export {
   SIWC_DYNAMIC_CLIENT_ID, SIWC_AGENT_NAME_HINT, SIWC_DIRECT_SCOPE,
   SIWC_SCOPES, SIWC_SCOPE_STRING, SIWC_REFRESH_SKEW_MS, SIWC_FALLBACK_TOKEN_LIFETIME_MS,
   SIWC_USAGE_LIMIT_EXCEEDED_CODE, SIWC_USAGE_UNAVAILABLE_CODE,
-  SIWC_HOST_ID_STORAGE_KEY, siwcTokenStorageKey, siwcClientIdStorageKey, siwcFirstConfirmShownKey,
+  SIWC_HOST_ID_STORAGE_KEY, siwcTokenStorageKey, siwcClientIdStorageKey, siwcSubjectStorageKey, siwcFirstConfirmShownKey,
   ChatGptSiwcAuthError, ChatGptSiwcSessionManager,
   formEncodeFields, parseSiwcScopes, hasSiwcDirectScope, isIssuedSiwcClientId,
   isValidSiwcHostId, generateSiwcHostId, ensureSiwcHostId,

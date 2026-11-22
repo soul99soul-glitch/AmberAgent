@@ -175,7 +175,7 @@ const serializeBase = (s: ProviderSetting): string[] => [
 export const serializeProviderSetting = (s: ProviderSetting): string => {
   const parts: string[] = [`"type":${esc(s.type)}`, ...serializeBase(s)];
   if (s.type === 'openai') {
-    parts.push(`"apiKey":${esc(s.apiKey)}`);
+    parts.push(`"apiKey":${esc(s.authMode === 'chatgpt_siwc' ? '' : s.apiKey)}`);
     parts.push(`"baseUrl":${esc(s.baseUrl)}`);
     parts.push(`"chatCompletionsPath":${esc(s.chatCompletionsPath)}`);
     parts.push(`"useResponseApi":${s.useResponseApi}`);
@@ -215,7 +215,7 @@ const parseProviderSettingFromObject = (o: JsonObject): ProviderSetting => {
     return makeProviderSettingOpenAIVariant({
       ...base,
       name: strOr(o, 'name', 'OpenAI'),
-      apiKey: strOr(o, 'apiKey', ''),
+      apiKey: o.authMode === 'chatgpt_siwc' ? '' : strOr(o, 'apiKey', ''),
       baseUrl: strOr(o, 'baseUrl', 'https://api.openai.com/v1'),
       chatCompletionsPath: strOr(o, 'chatCompletionsPath', '/chat/completions'),
       useResponseApi: boolOr(o, 'useResponseApi', false),

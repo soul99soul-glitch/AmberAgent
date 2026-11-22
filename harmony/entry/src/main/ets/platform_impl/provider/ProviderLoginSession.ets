@@ -282,6 +282,7 @@ export class ProviderLoginSession {
       this.siwcHandle = null;
     }
     this.siwcBusy = false;
+    this.siwcRefreshingModels = false;
   }
 
   startSiwcLogin(): void {
@@ -317,7 +318,7 @@ export class ProviderLoginSession {
         return;
       }
 
-      this.apiKey = tokens.accessToken;
+      this.apiKey = '';
       this.siwcStatus = '';
       if (outcome.showFirstPlanConfirm) {
         this.siwcConfirmOpen = true;
@@ -384,8 +385,11 @@ export class ProviderLoginSession {
     if (raw === null || !this.pageAlive || this.siwcBusy) return;
     if (this.deps.signOutSiwc === undefined) return;
     const providerId: string = raw.id;
+    const sequence: number = ++this.loginSequence;
+    this.siwcRefreshingModels = false;
     this.siwcBusy = true;
     this.deps.signOutSiwc(providerId).then((res: SiwcSignOutResult): void => {
+      if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
       this.siwcBusy = false;
       this.siwcSignedIn = false;
       this.siwcHasDirectScope = false;
@@ -396,6 +400,7 @@ export class ProviderLoginSession {
       this.deps.save();
       promptAction.showToast({ message: '已退出 ChatGPT 套餐登录', duration: 1600 });
     }).catch((err: Error): void => {
+      if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
       this.siwcBusy = false;
       this.siwcStatus = err instanceof Error ? err.message : String(err);
     });

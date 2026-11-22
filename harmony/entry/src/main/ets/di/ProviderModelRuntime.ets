@@ -366,8 +366,10 @@ export const createProviderModelRuntime = (ports: ProviderModelRuntimePorts): Pr
                     auth['x-grok-client-identifier'] = 'grok-shell';
                 }
                 // customHeaders 后写覆盖(auth 冲突时 custom 赢,同 claude/google 层语义)
-                for (const k of Object.keys(customHeaderRecord))
+                for (const k of Object.keys(customHeaderRecord)) {
+                    if (isSiwc && ['authorization', 'chatgpt-account-id'].includes(k.toLowerCase())) continue;
                     auth[k] = customHeaderRecord[k];
+                }
                 return auth;
             },
             // D-038:图片编码(data:/http(s): 直通,file:// 读文件编码;失败即抛)

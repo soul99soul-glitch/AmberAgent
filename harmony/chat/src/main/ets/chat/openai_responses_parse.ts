@@ -108,7 +108,7 @@ const parseDoneMessageItem = (item: JsonObject, id: string): MessageChunk | null
 };
 
 // parseResponseOutput — final response object → MessageChunk (message=full, delta=null)
-export const parseResponsesOutput = (jsonObject: JsonObject, terminalStatus?: string): MessageChunk => {
+export const parseResponsesOutput = (jsonObject: JsonObject, terminalStatus?: string, isSiwc: boolean = false): MessageChunk => {
   const outputsRaw = jsonObject['output'];
   const outputs: JsonValue[] = Array.isArray(outputsRaw) ? outputsRaw : [];
   const parts: UIMessagePart[] = [];
@@ -202,30 +202,30 @@ export const parseResponsesOutput = (jsonObject: JsonObject, terminalStatus?: st
     }],
     usage,
   };
-  if (status === 'failed' || (incomplete && finishReason !== 'max_output_tokens')) {
+  if (status === 'failed' || (incomplete && (isSiwc || finishReason !== 'max_output_tokens'))) {
     const error = jsonObject['error'];
-    const usageCode: string | null = status === 'failed'
+    const usageCode: string | null = isSiwc && status === 'failed'
       ? (extractSiwcUsageErrorCode(error) ?? extractSiwcUsageErrorCode(jsonObject))
       : null;
     const usageMessage: string | null = formatSiwcUsageErrorMessage(usageCode);
     const detail = status === 'failed'
-      ? (usageMessage ?? (error !== undefined && error !== null ? parseOpenAiErrorDetail(error).message : 'unknown error'))
+      ? (error !== undefined && error !== null ? parseOpenAiErrorDetail(error).message : 'unknown error')
       : finishReason ?? 'unknown reason';
     const displayParts = parts.filter((part: UIMessagePart): boolean => part.type !== 'tool');
     const partialChunk: MessageChunk | null = displayParts.length > 0 ? {
       ...chunk,
       choices: [{ ...chunk.choices[0], message: { ...message, parts: displayParts } }],
     } : null;
-    throw new ProviderResponseError(
-      usageMessage !== null ? usageMessage : `OpenAI Responses ${status}: ${detail}`,
-      partialChunk,
-    );
+    const failureMessage = isSiwc && incomplete
+      ? `ChatGPT Responses 未完成（response.incomplete）：${detail}`
+      : `OpenAI Responses ${status}: ${detail}`;
+    throw new ProviderResponseError(usageMessage ?? failureMessage, partialChunk);
   }
   return chunk;
 };
 
 // parseResponseDelta — SSE event → MessageChunk | null
-export const parseResponsesStreamEvent = (jsonObject: JsonObject): MessageChunk | null => {
+export const parseResponsesStreamEvent = (jsonObject: JsonObject, isSiwc: boolean = false): MessageChunk | null => {
   const chunkType = strOrNull(jsonObject['type']);
   if (chunkType === null) {
     throw new Error('chunk type not found');
@@ -445,15 +445,15 @@ export const parseResponsesStreamEvent = (jsonObject: JsonObject): MessageChunk 
 
   if (chunkType === 'response.failed') {
     const response = jsonObject['response'];
-    return parseResponsesOutput(isObj(response) ? response : jsonObject, 'failed');
+    return parseResponsesOutput(isObj(response) ? response : jsonObject, 'failed', isSiwc);
   }
 
   if (chunkType === 'response.completed' || chunkType === 'response.incomplete') {
     const response = jsonObject['response'];
     if (isObj(response)) {
-      return parseResponsesOutput(response, chunkType === 'response.incomplete' ? 'incomplete' : undefined);
+      return parseResponsesOutput(response, chunkType === 'response.incomplete' ? 'incomplete' : undefined, isSiwc);
     }
-    if (chunkType === 'response.incomplete') return parseResponsesOutput(jsonObject, 'incomplete');
+    if (chunkType === 'response.incomplete') return parseResponsesOutput(jsonObject, 'incomplete', isSiwc);
     return {
       id: strOrNull(jsonObject['item_id']) ?? '',
       model: '',

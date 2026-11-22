@@ -3,14 +3,11 @@
 //   - CryptoArchitectureKit JWKS RSA/ECDSA ID Token 验签、PKCE SHA-256、安全随机数
 //   - 127.0.0.1 临时端口本地回环监听 + UIAbilityContext.startAbility 拉起系统浏览器
 //   - 加密安全仓凭据读写（oauth_tokens/siwc/<providerId> 自动走 PreferencesStorage AES-GCM）
-//   - Provider apiKey 同步（仅在授予 chatgpt.tokens.use.direct 时写入，否则清零禁用套餐推理）
 //   - 动态模型发现、单飞滚动刷新、退出撤销与首次套餐登录确认标记
 
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import type { common } from '@kit.AbilityKit';
 import type {
-  ProviderSetting,
-  ProviderSettingOpenAIVariant,
   ProviderOAuthSnapshot,
   ChatGptSiwcTokens,
   SiwcModelItem,
@@ -30,8 +27,6 @@ import {
   jwkRsaToSpkiDer,
   jwkEcToSpkiDer,
   ecdsaRawSignatureToDer,
-  loadProviders,
-  saveProviders,
 } from '@amber/chat-domain';
 import { getAppContainer, getChatKvStore } from '../di/AppContainer.ets';
 import {
@@ -139,35 +134,6 @@ const getSiwcManager = (): ChatGptSiwcSessionManager => {
   return managerInstance;
 };
 
-// ===== Provider apiKey 同步 =====
-
-const syncSiwcAccessTokenToProvider = async (providerId: string, accessToken: string): Promise<void> => {
-  const list: ProviderSetting[] | null = await loadProviders(getChatKvStore());
-  if (list === null) return;
-  let dirty: boolean = false;
-  const next: ProviderSetting[] = list.map((p: ProviderSetting): ProviderSetting => {
-    if (p.id !== providerId || p.type !== 'openai') return p;
-    const v: ProviderSettingOpenAIVariant = p as ProviderSettingOpenAIVariant;
-    if (v.authMode !== 'chatgpt_siwc' || v.apiKey === accessToken) return p;
-    dirty = true;
-    return {
-      id: v.id,
-      enabled: v.enabled,
-      name: v.name,
-      models: v.models,
-      balanceOption: v.balanceOption,
-      type: 'openai',
-      apiKey: accessToken,
-      baseUrl: 'https://api.openai.com/v1',
-      chatCompletionsPath: v.chatCompletionsPath,
-      useResponseApi: true,
-      authMode: v.authMode,
-      brand: v.brand,
-    } as ProviderSettingOpenAIVariant;
-  });
-  if (dirty) await saveProviders(getChatKvStore(), next);
-};
-
 // ===== 对外平台接口 =====
 
 export interface SiwcLoginOutcome {
@@ -193,11 +159,9 @@ export const getValidSiwcToken = async (
       forceRefresh,
       requireDirectScope: true,
     });
-    await syncSiwcAccessTokenToProvider(providerId, tokens.accessToken);
     return { accessToken: tokens.accessToken };
   } catch (e) {
     if (e instanceof ChatGptSiwcAuthError && e.code === 'missing_direct_scope') {
-      await syncSiwcAccessTokenToProvider(providerId, '');
       throw e;
     }
     return null;
@@ -274,10 +238,9 @@ export const startSiwcInteractiveLogin = (
       redirectUri: loopback.redirectUri,
       issuedClientId: cb.issuedClientId,
       expectedNonce: nonce,
+      cancelled: (): boolean => cancelled,
     });
     if (cancelled) throw new ChatGptSiwcAuthError('oauth_error', '已取消登录');
-
-    await syncSiwcAccessTokenToProvider(providerId, tokens.hasDirectScope ? tokens.accessToken : '');
 
     let showFirstPlanConfirm: boolean = false;
     if (tokens.hasDirectScope) {
@@ -293,11 +256,8 @@ export const startSiwcInteractiveLogin = (
 export const fetchSiwcModels = async (providerId: string): Promise<SiwcModelItem[]> =>
   getSiwcManager().fetchModels(providerId);
 
-export const signOutSiwc = async (providerId: string): Promise<SiwcSignOutResult> => {
-  const result: SiwcSignOutResult = await getSiwcManager().signOut(providerId);
-  await syncSiwcAccessTokenToProvider(providerId, '');
-  return result;
-};
+export const signOutSiwc = (providerId: string): Promise<SiwcSignOutResult> =>
+  getSiwcManager().signOut(providerId);
 
 export const cleanupDeletedSiwcProvider = async (providerId: string): Promise<void> => {
   await getSiwcManager().clearProviderCredentials(providerId);

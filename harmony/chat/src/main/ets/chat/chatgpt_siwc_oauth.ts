@@ -51,6 +51,7 @@ export const SIWC_USAGE_UNAVAILABLE_CODE: string = 'subscription_sharing_usage_u
 // - chatgpt_siwc_client_id/<providerId> 保存服务端颁布的 oaiapp_...，退出登录保留以便重登复用
 export const SIWC_HOST_ID_STORAGE_KEY: string = 'chatgpt_siwc_ext_agent_host_id';
 export const siwcTokenStorageKey = (providerId: string): string => `oauth_tokens/siwc/${providerId}`;
+export const siwcSubjectStorageKey = (providerId: string): string => `oauth_tokens/siwc_subject/${providerId}`;
 export const siwcClientIdStorageKey = (providerId: string): string => `chatgpt_siwc_client_id/${providerId}`;
 export const siwcFirstConfirmShownKey = (providerId: string): string => `chatgpt_siwc_first_confirm_shown/${providerId}`;
 
@@ -176,6 +177,7 @@ export interface SiwcExchangeParams {
   redirectUri: string;
   issuedClientId: string;
   expectedNonce: string;
+  cancelled?: () => boolean;
 }
 
 export interface SiwcSessionManagerDeps {
@@ -417,7 +419,7 @@ export const parseSiwcCallbackTarget = (
 
   if (states.length !== 1 || states[0] !== expectedState) {
     return {
-      kind: 'error',
+      kind: 'ignore',
       httpStatus: 400,
       code: null,
       issuedClientId: null,
@@ -461,14 +463,14 @@ export const parseSiwcCallbackTarget = (
     };
   }
   if (clientIds.length === 1) {
-    if (!isIssuedSiwcClientId(clientIds[0])) {
+    if (!isIssuedSiwcClientId(clientIds[0]) || (expectedClientId !== null && clientIds[0] !== expectedClientId)) {
       return {
         kind: 'error',
         httpStatus: 400,
         code: null,
         issuedClientId: null,
         errorCode: 'client_id_invalid',
-        errorMessage: '回调返回的 client_id 无效（不得为 dynamic_agent_client）。',
+        errorMessage: '回调返回的 client_id 无效或与本次登录不匹配。',
       };
     }
     resolvedClientId = clientIds[0].trim();
@@ -858,7 +860,7 @@ export const verifySiwcIdToken = async (
     throw new ChatGptSiwcAuthError('id_token_invalid', 'ID Token 已过期或缺少 exp。');
   }
   const nbfSec: number | null = numOf(payload, 'nbf');
-  if (nbfSec !== null && nbfSec * 1000 > opts.nowMillis + SIWC_JWT_CLOCK_SKEW_MS) {
+  if (payload['nbf'] !== undefined && (nbfSec === null || nbfSec * 1000 > opts.nowMillis + SIWC_JWT_CLOCK_SKEW_MS)) {
     throw new ChatGptSiwcAuthError('id_token_invalid', 'ID Token 尚未生效（nbf）。');
   }
 
@@ -987,6 +989,47 @@ export const generatePkceRandomString = (
 
 // ===== 会话管理器（单飞滚动刷新、加密仓读写、撤销与模型拉取） =====
 
+export const readSiwcTokens = async (kv: KeyValueStore, providerId: string): Promise<ChatGptSiwcTokens | null> => {
+  const raw: string | null = await kv.get(siwcTokenStorageKey(providerId));
+  if (raw === null || raw.trim().length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isJsonObj(parsed as JsonValue)) return null;
+    const o: JsonObject = parsed as JsonObject;
+    const accessToken: string = strOf(o, 'accessToken');
+    const refreshToken: string = strOf(o, 'refreshToken');
+    const idToken: string = strOf(o, 'idToken');
+    const expiresAtMillis: number = numOf(o, 'expiresAtMillis') ?? 0;
+    const issuedClientId: string = strOf(o, 'issuedClientId');
+    const sub: string = strOf(o, 'sub');
+    const email: string = strOf(o, 'email');
+    const name: string = strOf(o, 'name');
+    const rawScopes: JsonValue | undefined = o['scopes'];
+    const scopes: string[] = [];
+    if (Array.isArray(rawScopes)) {
+      for (const item of rawScopes) {
+        if (typeof item === 'string' && item.length > 0) scopes.push(item);
+      }
+    }
+    const hasDirectScope: boolean = hasSiwcDirectScope(scopes);
+    if (sub.length === 0 || !isIssuedSiwcClientId(issuedClientId)) return null;
+    return {
+      accessToken,
+      refreshToken,
+      idToken,
+      expiresAtMillis,
+      issuedClientId,
+      scopes,
+      hasDirectScope,
+      sub,
+      email,
+      name,
+    };
+  } catch (_e) {
+    return null;
+  }
+};
+
 export class ChatGptSiwcSessionManager {
   private readonly http: HttpClient;
   private readonly kv: KeyValueStore;
@@ -994,6 +1037,8 @@ export class ChatGptSiwcSessionManager {
   private readonly randomBytes: (length: number) => Uint8Array;
   private readonly nowMillis: () => number;
 
+  private hostIdFlight: Promise<string> | null = null;
+  private readonly sessionWrites = new Map<string, Promise<void>>();
   private readonly refreshFlights: Map<string, Promise<ChatGptSiwcTokens>> =
     new Map<string, Promise<ChatGptSiwcTokens>>();
   private cachedJwks: SiwcJwk[] | null = null;
@@ -1009,7 +1054,27 @@ export class ChatGptSiwcSessionManager {
   }
 
   ensureHostId(): Promise<string> {
-    return ensureSiwcHostId(this.kv, this.randomBytes);
+    if (this.hostIdFlight === null) {
+      this.hostIdFlight = ensureSiwcHostId(this.kv, this.randomBytes).finally(() => { this.hostIdFlight = null; });
+    }
+    return this.hostIdFlight;
+  }
+
+  // Refresh, reauthorization and sign-out all replace the same rotating grant.
+  private withSession<T>(providerId: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.sessionWrites.get(providerId) ?? Promise.resolve();
+    const result = previous.then(action);
+    const tail = result.then(() => {}, () => {});
+    this.sessionWrites.set(providerId, tail);
+    return result.finally(() => {
+      if (this.sessionWrites.get(providerId) === tail) this.sessionWrites.delete(providerId);
+    });
+  }
+
+  private checkAccount(current: ChatGptSiwcTokens, expected?: ChatGptSiwcTokens): void {
+    if (expected && (current.issuedClientId !== expected.issuedClientId || current.sub !== expected.sub)) {
+      throw new ChatGptSiwcAuthError('id_token_invalid', 'ChatGPT 账号或注册信息已更改，请重新发起请求。');
+    }
   }
 
   async loadIssuedClientId(providerId: string): Promise<string | null> {
@@ -1024,50 +1089,14 @@ export class ChatGptSiwcSessionManager {
     await this.kv.put(siwcClientIdStorageKey(providerId), clientId.trim());
   }
 
-  async loadTokens(providerId: string): Promise<ChatGptSiwcTokens | null> {
-    const raw: string | null = await this.kv.get(siwcTokenStorageKey(providerId));
-    if (raw === null || raw.trim().length === 0) return null;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (!isJsonObj(parsed as JsonValue)) return null;
-      const o: JsonObject = parsed as JsonObject;
-      const accessToken: string = strOf(o, 'accessToken');
-      const refreshToken: string = strOf(o, 'refreshToken');
-      const idToken: string = strOf(o, 'idToken');
-      const expiresAtMillis: number = numOf(o, 'expiresAtMillis') ?? 0;
-      const issuedClientId: string = strOf(o, 'issuedClientId');
-      const sub: string = strOf(o, 'sub');
-      const email: string = strOf(o, 'email');
-      const name: string = strOf(o, 'name');
-      const rawScopes: JsonValue | undefined = o['scopes'];
-      const scopes: string[] = [];
-      if (Array.isArray(rawScopes)) {
-        for (const item of rawScopes) {
-          if (typeof item === 'string' && item.length > 0) scopes.push(item);
-        }
-      }
-      const hasDirectScope: boolean = typeof o['hasDirectScope'] === 'boolean'
-        ? o['hasDirectScope'] as boolean
-        : hasSiwcDirectScope(scopes);
-      if (sub.length === 0 && accessToken.length === 0) return null;
-      return {
-        accessToken,
-        refreshToken,
-        idToken,
-        expiresAtMillis,
-        issuedClientId,
-        scopes,
-        hasDirectScope,
-        sub,
-        email,
-        name,
-      };
-    } catch (_e) {
-      return null;
-    }
+  loadTokens(providerId: string): Promise<ChatGptSiwcTokens | null> {
+    return readSiwcTokens(this.kv, providerId);
   }
 
   async saveTokens(providerId: string, tokens: ChatGptSiwcTokens): Promise<void> {
+    if (!isIssuedSiwcClientId(tokens.issuedClientId)) {
+      throw new ChatGptSiwcAuthError('client_id_invalid', '不能保存未绑定正式 client_id 的 ChatGPT 凭据。');
+    }
     await this.kv.put(siwcTokenStorageKey(providerId), JSON.stringify(tokens));
   }
 
@@ -1115,14 +1144,28 @@ export class ChatGptSiwcSessionManager {
     return SIWC_DEFAULT_REVOCATION_ENDPOINT;
   }
 
-  async exchangeAuthorizationCode(
-    providerId: string,
-    params: SiwcExchangeParams,
-  ): Promise<ChatGptSiwcTokens> {
+  exchangeAuthorizationCode(providerId: string, params: SiwcExchangeParams): Promise<ChatGptSiwcTokens> {
+    this.refreshFlights.delete(providerId);
+    return this.withSession(providerId, () => this.exchangeCode(providerId, params));
+  }
+
+  private async exchangeCode(providerId: string, params: SiwcExchangeParams): Promise<ChatGptSiwcTokens> {
+    const checkPending = (): void => {
+      if (params.cancelled?.()) throw new ChatGptSiwcAuthError('oauth_error', '已取消登录');
+    };
     if (!isIssuedSiwcClientId(params.issuedClientId)) {
       throw new ChatGptSiwcAuthError('client_id_invalid', '令牌交换缺少有效的颁布 client_id。');
     }
     const issuedClientId: string = params.issuedClientId.trim();
+    const existing = await this.loadTokens(providerId);
+    const registeredId = await this.loadIssuedClientId(providerId);
+    if ((registeredId !== null && registeredId !== issuedClientId)
+      || (existing !== null && existing.issuedClientId !== issuedClientId)) {
+      throw new ChatGptSiwcAuthError('client_id_invalid', '回调与已有的 ChatGPT 注册信息不匹配。');
+    }
+    checkPending();
+    if (registeredId === null) await this.saveIssuedClientId(providerId, issuedClientId);
+    const expectedSub = existing?.sub ?? await this.kv.get(siwcSubjectStorageKey(providerId));
     const hostId: string = await this.ensureHostId();
 
     const formFields: Record<string, string> = {
@@ -1179,7 +1222,10 @@ export class ChatGptSiwcSessionManager {
     const expiresAtMillis: number = this.nowMillis() +
       (expiresInSec !== null && expiresInSec > 0 ? expiresInSec * 1000 : SIWC_FALLBACK_TOKEN_LIFETIME_MS);
 
-    await this.saveIssuedClientId(providerId, issuedClientId);
+    checkPending();
+    if (expectedSub && claims.sub !== expectedSub) {
+      throw new ChatGptSiwcAuthError('id_token_invalid', '重新登录的 ChatGPT 账号与原账号不匹配。');
+    }
     const tokens: ChatGptSiwcTokens = {
       accessToken,
       refreshToken,
@@ -1192,15 +1238,25 @@ export class ChatGptSiwcSessionManager {
       email: claims.email,
       name: claims.name,
     };
+    await this.kv.put(siwcSubjectStorageKey(providerId), claims.sub);
+    checkPending();
     await this.saveTokens(providerId, tokens);
+    if (params.cancelled?.()) {
+      if (existing !== null) await this.saveTokens(providerId, existing);
+      else await this.kv.delete(siwcTokenStorageKey(providerId));
+      throw new ChatGptSiwcAuthError('oauth_error', '已取消登录');
+    }
     return tokens;
   }
 
-  refreshTokens(providerId: string): Promise<ChatGptSiwcTokens> {
+  refreshTokens(providerId: string, expected?: ChatGptSiwcTokens): Promise<ChatGptSiwcTokens> {
     const existing: Promise<ChatGptSiwcTokens> | undefined = this.refreshFlights.get(providerId);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) return existing.then(tokens => {
+      this.checkAccount(tokens, expected);
+      return tokens;
+    });
 
-    const flight: Promise<ChatGptSiwcTokens> = this.runSingleRefresh(providerId)
+    const flight: Promise<ChatGptSiwcTokens> = this.withSession(providerId, () => this.runSingleRefresh(providerId, expected))
       .finally((): void => {
         if (this.refreshFlights.get(providerId) === flight) {
           this.refreshFlights.delete(providerId);
@@ -1210,10 +1266,14 @@ export class ChatGptSiwcSessionManager {
     return flight;
   }
 
-  private async runSingleRefresh(providerId: string): Promise<ChatGptSiwcTokens> {
+  private async runSingleRefresh(providerId: string, expected?: ChatGptSiwcTokens): Promise<ChatGptSiwcTokens> {
     const current: ChatGptSiwcTokens | null = await this.loadTokens(providerId);
     if (current === null) {
       throw new ChatGptSiwcAuthError('not_signed_in', '尚未登录 ChatGPT 套餐账号。');
+    }
+    this.checkAccount(current, expected);
+    if (expected && (current.refreshToken !== expected.refreshToken || current.accessToken !== expected.accessToken)) {
+      return current;
     }
     if (current.refreshToken.trim().length === 0) {
       throw new ChatGptSiwcAuthError('refresh_failed', '缺少 refresh_token，请重新登录 ChatGPT。');
@@ -1266,7 +1326,6 @@ export class ChatGptSiwcSessionManager {
       : current.refreshToken;
 
     const returnedIdToken: string = strOf(obj, 'id_token').trim();
-    let sub: string = current.sub;
     let email: string = current.email;
     let name: string = current.name;
     let idToken: string = current.idToken;
@@ -1279,14 +1338,16 @@ export class ChatGptSiwcSessionManager {
         loadJwks: (force: boolean): Promise<SiwcJwk[]> => this.loadJwks(force),
         verifySignature: this.verifyJwtSignature,
       });
-      sub = claims.sub;
+      if (claims.sub !== current.sub) {
+        throw new ChatGptSiwcAuthError('id_token_invalid', '刷新返回的 ChatGPT 账号与原账号不匹配。');
+      }
       if (claims.email.length > 0) email = claims.email;
       if (claims.name.length > 0) name = claims.name;
       idToken = returnedIdToken;
     }
 
     const returnedScopeStr: string = strOf(obj, 'scope');
-    const scopes: string[] = returnedScopeStr.trim().length > 0
+    const scopes: string[] = obj['scope'] !== undefined
       ? parseSiwcScopes(returnedScopeStr)
       : current.scopes;
     const hasDirect: boolean = hasSiwcDirectScope(scopes);
@@ -1302,7 +1363,7 @@ export class ChatGptSiwcSessionManager {
       issuedClientId: clientId,
       scopes,
       hasDirectScope: hasDirect,
-      sub,
+      sub: current.sub,
       email,
       name,
     };
@@ -1312,18 +1373,21 @@ export class ChatGptSiwcSessionManager {
 
   async getValidTokens(
     providerId: string,
-    opts: { forceRefresh?: boolean; requireDirectScope?: boolean } = {},
+    opts: { forceRefresh?: boolean; requireDirectScope?: boolean; rejected?: ChatGptSiwcTokens } = {},
   ): Promise<ChatGptSiwcTokens> {
     const requireDirect: boolean = opts.requireDirectScope ?? true;
-    let current: ChatGptSiwcTokens | null = await this.loadTokens(providerId);
+    const activeRefresh = this.refreshFlights.get(providerId);
+    let current = await (activeRefresh ?? this.withSession(providerId, () => this.loadTokens(providerId)));
     if (current === null) {
       throw new ChatGptSiwcAuthError('not_signed_in', '尚未登录 ChatGPT 套餐账号。');
     }
+    this.checkAccount(current, opts.rejected);
     const needsRefresh: boolean = (opts.forceRefresh ?? false)
+      || (opts.rejected !== undefined && current.accessToken === opts.rejected.accessToken)
       || current.accessToken.trim().length === 0
       || current.expiresAtMillis - SIWC_REFRESH_SKEW_MS <= this.nowMillis();
-    if (needsRefresh) {
-      current = await this.refreshTokens(providerId);
+    if (needsRefresh && activeRefresh === undefined) {
+      current = await this.refreshTokens(providerId, current);
     }
     if (requireDirect && !current.hasDirectScope) {
       throw new ChatGptSiwcAuthError(
@@ -1335,7 +1399,12 @@ export class ChatGptSiwcSessionManager {
   }
 
   // 退出登录：撤销服务端会话，清理本地 token，但保留颁布 client_id 与设备 ext_agent_host_id
-  async signOut(providerId: string): Promise<SiwcSignOutResult> {
+  signOut(providerId: string): Promise<SiwcSignOutResult> {
+    this.refreshFlights.delete(providerId);
+    return this.withSession(providerId, () => this.endSession(providerId));
+  }
+
+  private async endSession(providerId: string): Promise<SiwcSignOutResult> {
     const current: ChatGptSiwcTokens | null = await this.loadTokens(providerId);
     const storedClientId: string | null = await this.loadIssuedClientId(providerId);
     const clientId: string = current !== null && isIssuedSiwcClientId(current.issuedClientId)
@@ -1364,6 +1433,7 @@ export class ChatGptSiwcSessionManager {
           });
           if (resp.status >= 200 && resp.status < 300) {
             remoteRevoked = true;
+            warning = '';
             break;
           }
           if (resp.status < 500) {
@@ -1374,24 +1444,36 @@ export class ChatGptSiwcSessionManager {
         } catch (_e) {
           warning = '网络异常导致远端撤销未确认，已清理本地凭据；可在 ChatGPT 设置中断开应用授权。';
         }
+        if (attempt === 0) await new Promise<void>(resolve => setTimeout(resolve, 250));
       }
     } else {
       remoteRevoked = true;
     }
 
-    await this.kv.delete(siwcTokenStorageKey(providerId));
+    try {
+      // Older installations kept the subject only inside the token record.
+      if (current?.sub && await this.kv.get(siwcSubjectStorageKey(providerId)) === null) {
+        await this.kv.put(siwcSubjectStorageKey(providerId), current.sub);
+      }
+    } finally {
+      await this.kv.delete(siwcTokenStorageKey(providerId));
+    }
     return { localCleared: true, remoteRevoked, warning };
   }
 
   // 删除 Provider 时清理该 Provider 凭据与已颁布 client_id，绝不删除设备级 ext_agent_host_id
   async clearProviderCredentials(providerId: string): Promise<void> {
-    try {
-      await this.signOut(providerId);
-    } catch (_e) {
-      await this.kv.delete(siwcTokenStorageKey(providerId));
-    }
-    await this.kv.delete(siwcClientIdStorageKey(providerId));
-    await this.kv.delete(siwcFirstConfirmShownKey(providerId));
+    this.refreshFlights.delete(providerId);
+    await this.withSession(providerId, async () => {
+      try {
+        await this.endSession(providerId);
+      } catch (_error) {
+        await this.kv.delete(siwcTokenStorageKey(providerId));
+      }
+      await this.kv.delete(siwcSubjectStorageKey(providerId));
+      await this.kv.delete(siwcClientIdStorageKey(providerId));
+      await this.kv.delete(siwcFirstConfirmShownKey(providerId));
+    });
   }
 
   // 动态模型发现：GET /v1/models，401 强刷重试一次，过滤 visibility === 'list' 并保留服务端顺序
@@ -1407,7 +1489,7 @@ export class ChatGptSiwcSessionManager {
     });
     let resp = await this.http.fetch(requestWith(tokens.accessToken));
     if (resp.status === 401) {
-      tokens = await this.getValidTokens(providerId, { forceRefresh: true, requireDirectScope: true });
+      tokens = await this.getValidTokens(providerId, { rejected: tokens });
       resp = await this.http.fetch(requestWith(tokens.accessToken));
     }
     if (resp.status < 200 || resp.status >= 300) {

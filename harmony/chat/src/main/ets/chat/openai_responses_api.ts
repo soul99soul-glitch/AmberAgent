@@ -117,9 +117,10 @@ const errorFromFailure = (status: number, bodyRaw: string, isSiwc: boolean = fal
       const candidate = normalized.length > 0 ? normalized[0] : bodyRaw;
       const parsed: unknown = JSON.parse(candidate);
       if (typeof parsed === 'object' && parsed !== null) {
-        const usageCode: string | null = extractSiwcUsageErrorCode(parsed as JsonValue);
-        const usageMsg: string | null = formatSiwcUsageErrorMessage(usageCode, isSiwc ? status : undefined);
-        if (usageMsg !== null) return new Error(usageMsg);
+        if (isSiwc) {
+          const usageMsg = formatSiwcUsageErrorMessage(extractSiwcUsageErrorCode(parsed as JsonValue), status);
+          if (usageMsg !== null) return new Error(usageMsg);
+        }
         const detail: Error = parseOpenAiErrorDetail(parsed as JsonValue);
         return new Error(`Failed to get response: ${status} ${detail.message}`);
       }
@@ -158,8 +159,8 @@ export const createOpenAIResponsesApi = (deps: OpenAIResponsesApiDeps): OpenAIRe
     }
     const isSiwc: boolean = deps.setting.authMode === 'chatgpt_siwc';
     const assembler = new SseAssembler();
-    const state: { error: Error | null; done: boolean; sawEvent: boolean; terminalQueued: boolean; sawCompleted: boolean } =
-      { error: null, done: false, sawEvent: false, terminalQueued: false, sawCompleted: false };
+    const state: { error: Error | null; done: boolean; sawEvent: boolean; terminalQueued: boolean } =
+      { error: null, done: false, sawEvent: false, terminalQueued: false };
     // A raw snapshot can execute complete calls speculatively. Publish calls
     // only after the terminal and transport have both succeeded.
     const pendingTools = new Map<number, MessageStreamAccumulator>();
@@ -255,7 +256,8 @@ export const createOpenAIResponsesApi = (deps: OpenAIResponsesApiDeps): OpenAIRe
             const payloads = normalizeOpenAIStreamDataLines(event.data);
             if (payloads.length === 0 && event.data.indexOf('[DONE]') >= 0) {
               // SIWC 严格仅以 response.completed 判成功，[DONE] 不作为成功终态
-              if (resume === null && !isSiwc) state.done = true;
+              if (isSiwc) throw new Error('ChatGPT Responses 流未收到 response.completed 终态，请重试。');
+              if (resume === null) state.done = true;
               return;
             }
             for (const payload of payloads) {
@@ -269,34 +271,27 @@ export const createOpenAIResponsesApi = (deps: OpenAIResponsesApiDeps): OpenAIRe
               const obj = json as Record<string, unknown>;
               if (resume !== null) { queueResumablePayload(obj, event.event ?? ''); continue; }
               const terminalType = obj['type'] ?? event.event;
+              if (isSiwc && obj['type'] === undefined) obj['type'] = terminalType;
               const isCompleted: boolean = terminalType === 'response.completed';
               const isIncomplete: boolean = terminalType === 'response.incomplete';
               const terminal: boolean = isSiwc ? isCompleted : (isCompleted || isIncomplete);
-              if (obj['error'] !== undefined || terminalType === 'error') {
-                const usageCode: string | null = extractSiwcUsageErrorCode(obj as JsonValue);
-                const usageMsg: string | null = formatSiwcUsageErrorMessage(usageCode);
-                if (usageMsg !== null) throw new Error(usageMsg);
+              if (obj['error'] !== undefined || (isSiwc && terminalType === 'error')) {
+                if (isSiwc) {
+                  const message = formatSiwcUsageErrorMessage(extractSiwcUsageErrorCode(obj as JsonValue));
+                  if (message !== null) throw new Error(message);
+                }
                 throw parseOpenAiErrorDetail(obj as JsonValue);
               }
               if (obj['type'] === 'response.created') continue;
-              if (isSiwc && isIncomplete) {
-                const parsedIncomplete = parseResponsesStreamEvent(obj as never);
-                const partialChunk = parsedIncomplete !== null ? reconciler.reconcile(parsedIncomplete) : null;
-                throw new ProviderResponseError('ChatGPT Responses 未完成（response.incomplete），请重试。', partialChunk);
-              }
               if (isSiwc && isCompleted) {
-                const respObj = obj['response'];
-                if (typeof respObj === 'object' && respObj !== null) {
-                  const statusVal = (respObj as Record<string, unknown>)['status'];
-                  if (statusVal !== undefined && statusVal !== 'completed') {
-                    throw new ProviderResponseError(`ChatGPT Responses 终态异常（status=${String(statusVal)}）。`, null);
-                  }
+                const response = obj['response'];
+                if (!response || typeof response !== 'object' || (response as Record<string, unknown>).status !== 'completed') {
+                  throw new ProviderResponseError('ChatGPT Responses 终态异常，缺少已完成的 response。', null);
                 }
               }
-              const parsed = parseResponsesStreamEvent(obj as never);
+              const parsed = parseResponsesStreamEvent(obj as never, isSiwc);
               if (parsed === null) {
                 if (terminal) {
-                  if (isCompleted) state.sawCompleted = true;
                   state.done = true;
                   return;
                 }
@@ -305,7 +300,6 @@ export const createOpenAIResponsesApi = (deps: OpenAIResponsesApiDeps): OpenAIRe
               const reconciled = reconciler.reconcile(parsed);
               publishVisible(reconciled);
               if (terminal) {
-                if (isCompleted) state.sawCompleted = true;
                 state.done = true;
                 return;
               }
@@ -336,7 +330,7 @@ export const createOpenAIResponsesApi = (deps: OpenAIResponsesApiDeps): OpenAIRe
       throw errorFromFailure(resp.status, resp.body, isSiwc);
     }
     if (opts?.signal?.aborted === true) throw new Error('Generation cancelled');
-    if (isSiwc && !state.sawCompleted) {
+    if (isSiwc && !state.done) {
       throw new Error('ChatGPT Responses 流未收到 response.completed 终态，请重试。');
     }
     if (resume !== null && !state.done) throw new Error('Responses stream ended before explicit terminal response');

@@ -192,7 +192,7 @@ export function providerAuthLabel(p: ProviderSetting): string {
   }
   if (p.type === 'openai') {
     const v: ProviderSettingOpenAIVariant = p as ProviderSettingOpenAIVariant;
-    if (v.authMode === 'chatgpt_siwc') return v.apiKey.length > 0 ? 'chatgpt_plan' : '—';
+    if (v.authMode === 'chatgpt_siwc') return v.siwcHasDirectScope ? 'chatgpt_plan' : '—';
   }
   return p.apiKey.length > 0 ? 'key' : '—';
 }
