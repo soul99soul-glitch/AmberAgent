@@ -9,7 +9,7 @@ import type { ProviderSetting } from '@amber/chat-domain';
 import { makeProviderSettingOpenAIVariant, makeProviderSettingGoogle, makeProviderSettingClaude } from '@amber/chat-domain';
 import { DEFAULT_PROVIDERS, toProviderMonogram, providerSlug } from '../di/ProviderDefaults.ets';
 
-export type OAuthTemplateKind = 'codex' | 'gemini';
+export type OAuthTemplateKind = 'chatgpt_siwc' | 'codex' | 'gemini';
 
 interface OAuthRow {
   kind: OAuthTemplateKind;
@@ -19,6 +19,7 @@ interface OAuthRow {
 }
 
 const OAUTH_ROWS: OAuthRow[] = [
+  { kind: 'chatgpt_siwc', monogram: 'CG', name: 'Sign in with ChatGPT', subtitle: 'openai · api.openai.com/v1 官方套餐' },
   { kind: 'codex', monogram: 'OC', name: 'OpenAI Codex OAuth', subtitle: 'openai · chatgpt.com 后端' },
   { kind: 'gemini', monogram: 'GO', name: 'Gemini OAuth', subtitle: 'google-gemini · cloudcode-pa' },
 ];

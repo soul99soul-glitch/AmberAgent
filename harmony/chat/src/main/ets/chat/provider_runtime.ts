@@ -12,6 +12,7 @@ export interface ProviderAuthOptions {
   provider: ProviderSetting;
   refreshCodex: (providerId: string) => Promise<ProviderOAuthSnapshot | null>;
   refreshGrok: (providerId: string) => Promise<ProviderOAuthSnapshot | null>;
+  refreshChatGptSiwc?: (providerId: string) => Promise<ProviderOAuthSnapshot | null>;
 }
 export interface ProviderAuthSnapshot { provider: ProviderSetting; accountId: string; }
 export interface ProviderRuntimeOptions extends ProviderAuthOptions {
@@ -33,7 +34,17 @@ export const prepareProviderAuth = async (options: ProviderAuthOptions): Promise
   let accountId: string = '';
   if (provider.type === 'openai') {
     const setting: ProviderSettingOpenAIVariant = provider;
-    if (setting.authMode === 'codex_oauth' || setting.authMode === 'grok_oauth') {
+    if (setting.authMode === 'chatgpt_siwc') {
+      const tokens: ProviderOAuthSnapshot | null = options.refreshChatGptSiwc !== undefined
+        ? await options.refreshChatGptSiwc(setting.id)
+        : null;
+      if (tokens === null || tokens.accessToken.trim().length === 0) {
+        throw new Error('ChatGPT 套餐登录已失效或未获得套餐调用权限，请在提供商设置中重新授权或切换为 API Key。');
+      }
+      setting.apiKey = tokens.accessToken;
+      setting.baseUrl = 'https://api.openai.com/v1';
+      setting.useResponseApi = true;
+    } else if (setting.authMode === 'codex_oauth' || setting.authMode === 'grok_oauth') {
       const tokens: ProviderOAuthSnapshot | null = setting.authMode === 'codex_oauth'
         ? await options.refreshCodex(setting.id) : await options.refreshGrok(setting.id);
       if (tokens === null || tokens.accessToken.trim().length === 0) {

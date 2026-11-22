@@ -22,6 +22,11 @@ import {
 import {
   buildGrokAuthorization, extractGrokCode, exchangeGrokCode, loadGrokTokens, clearGrokTokens, GROK_FALLBACK_MODELS
 } from '../platform_impl/GrokOAuthClient.ets';
+import {
+  loadSiwcTokens, startSiwcInteractiveLogin, fetchSiwcModels, signOutSiwc,
+  cleanupDeletedSiwcProvider, markSiwcFirstConfirmSeen, openSiwcUsagePage,
+} from '../platform_impl/ChatGptSiwcOAuthClient.ets';
+import type { SiwcModelItem } from '@amber/chat-domain';
 
 import { ERROR } from '../design/tokens.ets';
 
@@ -48,8 +53,12 @@ struct ChatProviderDetailPage {
   @State advancedOpen: boolean = false;
 
   aboutToAppear(): void {
-    this.edit.start({ kvStore: getChatKvStore(), loadCodexTokens, loadGrokTokens, clearCodexTokens, clearGrokTokens,
+    this.edit.start({
+      kvStore: getChatKvStore(),
+      loadCodexTokens, loadGrokTokens, loadSiwcTokens,
+      clearCodexTokens, clearGrokTokens, cleanupDeletedSiwcProvider,
       catalogModel: (id: string): GoogleCatalogModel | undefined => this.catalog.catalogModel(id),
+      siwcModelDisplayName: (slug: string): string | undefined => this.catalog.siwcModelDisplayName(slug),
       onProviderApplied: (provider: ProviderSetting): void => this.login.loadAccount(provider),
       cleanupDeletedGoogleProvider,
       cleanupWarning: (message: string): void => { promptAction.showToast({ message, duration: 2400 }); },
@@ -66,13 +75,16 @@ struct ChatProviderDetailPage {
       abilityContext: (): common.UIAbilityContext => getContext(this) as common.UIAbilityContext,
       requestCodexDeviceCode, pollCodexDeviceCode, fetchCodexModels, loadCodexTokens, loadGrokTokens,
       buildGrokAuthorization, extractGrokCode, exchangeGrokCode, grokFallbackModels: GROK_FALLBACK_MODELS,
+      loadSiwcTokens, startSiwcInteractiveLogin, fetchSiwcModels, signOutSiwc,
+      markSiwcFirstConfirmSeen, openSiwcUsagePage,
+      registerSiwcModels: (models: SiwcModelItem[]): void => { this.catalog.registerSiwcModels(models); },
     });
     this.catalog.start({
       currentDraft: (): ProviderCatalogDraft => ({ provider: this.edit.provider, authMode: this.edit.authMode, apiKey: this.edit.apiKey,
         baseUrl: this.edit.baseUrl, modelsText: this.edit.modelsText, vertexAI: this.edit.vertexAI }),
       setModelsText: (value: string): void => { this.edit.modelsText = value; },
       saveModels: (): void => { this.edit.requestAutoSave(); },
-      httpClient: getAppContainer().httpClient, loadGoogleModelCatalog,
+      httpClient: getAppContainer().httpClient, loadGoogleModelCatalog, fetchSiwcModels,
     });
     const params: Record<string, string> | undefined = router.getParams() as Record<string, string> | undefined;
     const id: string = params !== undefined && params['providerId'] !== undefined ? params['providerId'] : '';

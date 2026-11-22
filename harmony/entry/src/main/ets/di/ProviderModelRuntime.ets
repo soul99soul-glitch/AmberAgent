@@ -47,6 +47,7 @@ export interface ProviderModelRuntimePorts {
     getStorage: () => Storage;
     getValidCodexToken: (providerId: string) => Promise<ProviderOAuthSnapshot | null>;
     getValidGrokToken: (providerId: string) => Promise<ProviderOAuthSnapshot | null>;
+    getValidChatGptSiwcToken?: (providerId: string) => Promise<ProviderOAuthSnapshot | null>;
     findModelByIdInProviders: (providers: ProviderSetting[], id: string) => ProviderModel | null;
 }
 export interface ProviderModelRuntime {
@@ -333,6 +334,7 @@ export const createProviderModelRuntime = (ports: ProviderModelRuntimePorts): Pr
             });
         }
         const openaiSetting: ProviderSettingOpenAIVariant = chosen as ProviderSettingOpenAIVariant;
+        const isSiwc: boolean = openaiSetting.authMode === 'chatgpt_siwc';
         // D-078:bearerResolver 语义(ChatCompletionsAPI.kt:103-105)— token 不再
         //   一次性解析,headers() 每请求调用时轮换(ChatCompletionsAPI.kt:102-105
         //   bearerResolver 每请求语义;PD-008 消除)
@@ -343,16 +345,20 @@ export const createProviderModelRuntime = (ports: ProviderModelRuntimePorts): Pr
                 id: openaiSetting.id,
                 enabled: openaiSetting.enabled,
                 name: openaiSetting.name,
-                baseUrl: openaiSetting.baseUrl,
+                baseUrl: isSiwc ? 'https://api.openai.com/v1' : openaiSetting.baseUrl,
                 chatCompletionsPath: openaiSetting.chatCompletionsPath,
-                useResponseApi: openaiSetting.useResponseApi,
+                useResponseApi: isSiwc ? true : openaiSetting.useResponseApi,
                 authMode: openaiSetting.authMode,
                 brand: openaiSetting.brand,
             }),
             headers: (): Record<string, string> => {
-                const auth: Record<string, string> = openAIAuthHeaders(openaiSetting.authMode, openaiSetting.baseUrl, nextToken());
+                const auth: Record<string, string> = openAIAuthHeaders(
+                    openaiSetting.authMode,
+                    isSiwc ? 'https://api.openai.com/v1' : openaiSetting.baseUrl,
+                    nextToken(),
+                );
                 // codex 后端要求 ChatGPT-Account-Id(有 accountId 时注入)
-                if (oauthAccountId.length > 0)
+                if (oauthAccountId.length > 0 && openaiSetting.authMode === 'codex_oauth')
                     auth['ChatGPT-Account-Id'] = oauthAccountId;
                 // grok cli-chat-proxy 要求 CLI 身份头(iOS IOSGrokCliProxyIdentity 同款)
                 if (openaiSetting.authMode === 'grok_oauth') {
@@ -366,11 +372,11 @@ export const createProviderModelRuntime = (ports: ProviderModelRuntimePorts): Pr
             },
             // D-038:图片编码(data:/http(s): 直通,file:// 读文件编码;失败即抛)
             encodeImage: encodeImageForChat,
-            // P6-01:官方 OpenAI + api_key 时注入 resume cursor KV Port
-            resumeStore: openaiSetting.useResponseApi === true
+            // P6-01:官方 OpenAI + api_key 时注入 resume cursor KV Port;SIWC 强制 store=false 不启用 resume
+            resumeStore: !isSiwc && openaiSetting.useResponseApi === true
                 ? createKvResponseResumeStore(ports.getChatKvStore())
                 : undefined,
-            enableResponsesResume: openaiSetting.useResponseApi === true,
+            enableResponsesResume: !isSiwc && openaiSetting.useResponseApi === true,
         });
     };
     // Auxiliary tasks keep their existing model/parameter/header policy and share OAuth refresh.
@@ -379,7 +385,10 @@ export const createProviderModelRuntime = (ports: ProviderModelRuntimePorts): Pr
         for (const key of Object.keys(customHeaderRecord))
             headers[key] = customHeaderRecord[key];
         const auth: ProviderAuthSnapshot = await prepareProviderAuth({
-            provider, refreshCodex: ports.getValidCodexToken, refreshGrok: ports.getValidGrokToken,
+            provider,
+            refreshCodex: ports.getValidCodexToken,
+            refreshGrok: ports.getValidGrokToken,
+            refreshChatGptSiwc: ports.getValidChatGptSiwcToken,
         });
         return buildProviderApi(auth.provider, headers, auth.accountId);
     };
@@ -387,6 +396,7 @@ export const createProviderModelRuntime = (ports: ProviderModelRuntimePorts): Pr
         provider: choice.provider, model: choice.model, assistant,
         refreshCodex: ports.getValidCodexToken,
         refreshGrok: ports.getValidGrokToken,
+        refreshChatGptSiwc: ports.getValidChatGptSiwcToken,
         buildApi: buildProviderApi,
     });
     const resolveChatProviderRuntime = async (assistantId?: string, exactModelId?: string, exactProviderId?: string): Promise<ChatProviderRuntime | null> => {
@@ -422,6 +432,11 @@ export const createProviderModelRuntime = (ports: ProviderModelRuntimePorts): Pr
             modelAbilities: model.abilities,
         };
     };
-    const prepareChoiceAuth = (provider: ProviderSetting): Promise<ProviderAuthSnapshot> => prepareProviderAuth({ provider, refreshCodex: ports.getValidCodexToken, refreshGrok: ports.getValidGrokToken });
+    const prepareChoiceAuth = (provider: ProviderSetting): Promise<ProviderAuthSnapshot> => prepareProviderAuth({
+        provider,
+        refreshCodex: ports.getValidCodexToken,
+        refreshGrok: ports.getValidGrokToken,
+        refreshChatGptSiwc: ports.getValidChatGptSiwcToken,
+    });
     return { resolveChatProviderRuntime, prepareChoiceAuth, getChatModelSelection, saveChatModelSelection, resolveChatProviderChoice, readTaskModelReference, saveTaskModelPair, loadTaskModelReferences, loadTaskModelIds, saveTaskModelId, loadTaskPrompts, saveTaskPrompt, resolveTaskChatModelChoice, resolveConfiguredTaskModel, resolveTaskModelReference, resolveTaskModelReferenceChain, taskModelReferenceForChoice, currentChatModelReference, resolveTaskModelChain, currentChatModelUuid, describeChatModel, buildProviderApi, prepareProviderApi, resolveProviderRuntimeCore, resolveConfiguredTaskChatModel, resolveConfiguredProviderChatModel };
 };

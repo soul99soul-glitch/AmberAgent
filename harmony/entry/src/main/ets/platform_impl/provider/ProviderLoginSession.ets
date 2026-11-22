@@ -1,10 +1,14 @@
-import type { ProviderSetting, ProviderSettingOpenAIVariant, OpenAIAuthMode } from '@amber/chat-domain';
+import type {
+  ProviderSetting, ProviderSettingOpenAIVariant, OpenAIAuthMode,
+  ChatGptSiwcTokens, SiwcModelItem, SiwcSignOutResult,
+} from '@amber/chat-domain';
 import { openAIBrandAvailableAuthModes, openAIAuthModeFixedBaseUrl } from '@amber/chat-domain';
 import type { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import type { CodexDeviceAuthorization, CodexModelItem, CodexTokens } from '../CodexOAuthClient.ets';
 import type { GrokAuthorization, GrokModelItem, GrokTokens } from '../GrokOAuthClient.ets';
+import type { SiwcInteractiveLoginHandle, SiwcLoginOutcome } from '../ChatGptSiwcOAuthClient.ets';
 
 export interface ProviderLoginContext {
   provider: ProviderSetting | null;
@@ -30,6 +34,13 @@ export interface ProviderLoginPorts {
   extractGrokCode: (paste: string) => string;
   exchangeGrokCode: (providerId: string, code: string, verifier: string, cancelled: () => boolean) => Promise<GrokTokens>;
   grokFallbackModels: GrokModelItem[];
+  loadSiwcTokens?: (providerId: string) => Promise<ChatGptSiwcTokens | null>;
+  startSiwcInteractiveLogin?: (providerId: string, ctx: common.UIAbilityContext) => SiwcInteractiveLoginHandle;
+  fetchSiwcModels?: (providerId: string) => Promise<SiwcModelItem[]>;
+  signOutSiwc?: (providerId: string) => Promise<SiwcSignOutResult>;
+  markSiwcFirstConfirmSeen?: (providerId: string) => Promise<void>;
+  openSiwcUsagePage?: (ctx: common.UIAbilityContext) => Promise<void>;
+  registerSiwcModels?: (models: SiwcModelItem[]) => void;
 }
 
 @Observed
@@ -44,6 +55,14 @@ export class ProviderLoginSession {
   grokStatus: string = '';
   grokBusy: boolean = false;
   grokAccount: string = '';
+  siwcBusy: boolean = false;
+  siwcStatus: string = '';
+  siwcAccount: string = '';
+  siwcSignedIn: boolean = false;
+  siwcHasDirectScope: boolean = false;
+  siwcConfirmOpen: boolean = false;
+  siwcRefreshingModels: boolean = false;
+  private siwcHandle: SiwcInteractiveLoginHandle | null = null;
   private codexAuth: CodexDeviceAuthorization | null = null;
   private codexCancelled: boolean = false;
   private grokAuth: GrokAuthorization | null = null;
@@ -66,6 +85,7 @@ export class ProviderLoginSession {
     this.pageAlive = false;
     this.cancelCodexLogin();
     this.cancelGrokLogin();
+    this.cancelSiwcLogin();
   }
 
   loadAccount(p: ProviderSetting): void {
@@ -73,7 +93,9 @@ export class ProviderLoginSession {
     const v: ProviderSettingOpenAIVariant = p as ProviderSettingOpenAIVariant;
     const sequence: number = this.loginSequence;
     // 历史 OAuth:已支持 codex(设备码)与 grok(PKCE);token 失效时提示重新登录
-    if (v.authMode === 'codex_oauth') {
+    if (v.authMode === 'chatgpt_siwc') {
+      this.loadSiwcAccount(v.id, sequence);
+    } else if (v.authMode === 'codex_oauth') {
       this.deps.loadCodexTokens(v.id).then((tokens): void => {
         if (!this.loginCurrent(v.id, 'codex_oauth', sequence)) return;
         this.codexAccount = tokens !== null && tokens.email.length > 0 ? tokens.email : '';
@@ -111,8 +133,32 @@ export class ProviderLoginSession {
     return labels;
   }
 
+  private loadSiwcAccount(providerId: string, sequence: number): void {
+    if (this.deps.loadSiwcTokens === undefined) return;
+    this.deps.loadSiwcTokens(providerId).then((tokens: ChatGptSiwcTokens | null): void => {
+      if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
+      if (tokens === null) {
+        this.siwcSignedIn = false;
+        this.siwcHasDirectScope = false;
+        this.siwcAccount = '';
+        return;
+      }
+      this.siwcSignedIn = true;
+      this.siwcHasDirectScope = tokens.hasDirectScope;
+      this.siwcAccount = tokens.email.length > 0
+        ? tokens.email
+        : (tokens.name.length > 0 ? tokens.name : (tokens.sub.length > 0 ? tokens.sub : 'ChatGPT 账号'));
+      if (!tokens.hasDirectScope) {
+        this.siwcStatus = '当前授权缺少 chatgpt.tokens.use.direct 权限，已保留账号身份但禁用套餐推理，请重新授权或切换为 API Key。';
+      } else {
+        this.siwcStatus = '';
+      }
+    }).catch((): void => {});
+  }
+
   authModeLabel(mode: OpenAIAuthMode): string {
     if (mode === 'api_key') return 'API Key';
+    if (mode === 'chatgpt_siwc') return 'ChatGPT 套餐';
     if (mode === 'codex_oauth') return 'Codex 登录';
     if (mode === 'grok_oauth') return 'Grok 登录';
     return 'Coding Plan';
@@ -145,13 +191,17 @@ export class ProviderLoginSession {
     if (mode !== this.authMode) {
       this.cancelCodexLogin();
       this.cancelGrokLogin();
+      this.cancelSiwcLogin();
       this.unsupportedAuthMsg = '';
     }
     this.authMode = mode;
     const fixed: string | null = openAIAuthModeFixedBaseUrl(mode);
     if (fixed !== null) {
       this.baseUrl = fixed;
-      if (mode === 'codex_oauth') this.useResponseApi = true;
+      if (mode === 'codex_oauth' || mode === 'chatgpt_siwc') this.useResponseApi = true;
+    }
+    if (mode === 'chatgpt_siwc' && this.provider !== null) {
+      this.loadSiwcAccount(this.provider.id, this.loginSequence);
     }
   }
 
@@ -223,6 +273,147 @@ export class ProviderLoginSession {
     this.grokAuth = null;
     this.grokBusy = false;
     this.grokLoginOpen = false;
+  }
+
+  cancelSiwcLogin(): void {
+    this.loginSequence++;
+    if (this.siwcHandle !== null) {
+      this.siwcHandle.cancel();
+      this.siwcHandle = null;
+    }
+    this.siwcBusy = false;
+  }
+
+  startSiwcLogin(): void {
+    const raw: ProviderSetting | null = this.provider;
+    if (raw === null || !this.pageAlive || this.authMode !== 'chatgpt_siwc' || this.siwcBusy) return;
+    if (this.deps.startSiwcInteractiveLogin === undefined) return;
+    const sequence: number = ++this.loginSequence;
+    const providerId: string = raw.id;
+    this.siwcBusy = true;
+    this.siwcStatus = '正在浏览器中完成 ChatGPT 登录…';
+    const handle: SiwcInteractiveLoginHandle = this.deps.startSiwcInteractiveLogin(
+      providerId,
+      this.deps.abilityContext(),
+    );
+    this.siwcHandle = handle;
+    handle.promise.then((outcome: SiwcLoginOutcome): void => {
+      if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
+      this.siwcHandle = null;
+      this.siwcBusy = false;
+      const tokens: ChatGptSiwcTokens = outcome.tokens;
+      this.siwcSignedIn = true;
+      this.siwcHasDirectScope = tokens.hasDirectScope;
+      this.siwcAccount = tokens.email.length > 0
+        ? tokens.email
+        : (tokens.name.length > 0 ? tokens.name : (tokens.sub.length > 0 ? tokens.sub : 'ChatGPT 账号'));
+      this.useResponseApi = true;
+      this.baseUrl = openAIAuthModeFixedBaseUrl('chatgpt_siwc') ?? 'https://api.openai.com/v1';
+
+      if (!tokens.hasDirectScope) {
+        this.apiKey = '';
+        this.siwcStatus = '已登录账号，但未授予 chatgpt.tokens.use.direct 套餐调用权限。已禁用套餐推理，请重新授权或切换为 API Key。';
+        this.deps.save();
+        return;
+      }
+
+      this.apiKey = tokens.accessToken;
+      this.siwcStatus = '';
+      if (outcome.showFirstPlanConfirm) {
+        this.siwcConfirmOpen = true;
+      }
+      if (this.deps.fetchSiwcModels !== undefined) {
+        this.siwcRefreshingModels = true;
+        this.deps.fetchSiwcModels(providerId).then((models: SiwcModelItem[]): void => {
+          if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
+          this.siwcRefreshingModels = false;
+          if (models.length > 0) {
+            this.deps.registerSiwcModels?.(models);
+            this.modelsText = models.map((m: SiwcModelItem): string => m.slug).join(', ');
+          }
+          this.deps.save();
+        }).catch((err: Error): void => {
+          if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
+          this.siwcRefreshingModels = false;
+          this.siwcStatus = `登录成功，但模型列表刷新失败：${err.message}`;
+          this.deps.save();
+        });
+      } else {
+        this.deps.save();
+      }
+    }).catch((err: Error): void => {
+      if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
+      this.siwcHandle = null;
+      this.siwcBusy = false;
+      const msg: string = err instanceof Error ? err.message : String(err);
+      this.siwcStatus = msg === '已取消登录' ? '' : msg;
+    });
+  }
+
+  refreshSiwcModels(): void {
+    const raw: ProviderSetting | null = this.provider;
+    if (raw === null || !this.pageAlive || this.authMode !== 'chatgpt_siwc'
+      || this.siwcRefreshingModels || !this.siwcHasDirectScope) {
+      return;
+    }
+    if (this.deps.fetchSiwcModels === undefined) return;
+    const sequence: number = this.loginSequence;
+    const providerId: string = raw.id;
+    this.siwcRefreshingModels = true;
+    this.siwcStatus = '';
+    this.deps.fetchSiwcModels(providerId).then((models: SiwcModelItem[]): void => {
+      if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
+      this.siwcRefreshingModels = false;
+      if (models.length === 0) {
+        this.siwcStatus = '未从服务端获取到可用模型（visibility=list）。';
+        return;
+      }
+      this.deps.registerSiwcModels?.(models);
+      this.modelsText = models.map((m: SiwcModelItem): string => m.slug).join(', ');
+      this.deps.save();
+      promptAction.showToast({ message: `已刷新 ${models.length} 个 ChatGPT 套餐模型`, duration: 1600 });
+    }).catch((err: Error): void => {
+      if (!this.loginCurrent(providerId, 'chatgpt_siwc', sequence)) return;
+      this.siwcRefreshingModels = false;
+      this.siwcStatus = err instanceof Error ? err.message : String(err);
+    });
+  }
+
+  signOutSiwc(): void {
+    const raw: ProviderSetting | null = this.provider;
+    if (raw === null || !this.pageAlive || this.siwcBusy) return;
+    if (this.deps.signOutSiwc === undefined) return;
+    const providerId: string = raw.id;
+    this.siwcBusy = true;
+    this.deps.signOutSiwc(providerId).then((res: SiwcSignOutResult): void => {
+      this.siwcBusy = false;
+      this.siwcSignedIn = false;
+      this.siwcHasDirectScope = false;
+      this.siwcAccount = '';
+      this.siwcConfirmOpen = false;
+      this.apiKey = '';
+      this.siwcStatus = res.warning;
+      this.deps.save();
+      promptAction.showToast({ message: '已退出 ChatGPT 套餐登录', duration: 1600 });
+    }).catch((err: Error): void => {
+      this.siwcBusy = false;
+      this.siwcStatus = err instanceof Error ? err.message : String(err);
+    });
+  }
+
+  dismissSiwcConfirm(): void {
+    this.siwcConfirmOpen = false;
+    const raw: ProviderSetting | null = this.provider;
+    if (raw !== null && this.deps.markSiwcFirstConfirmSeen !== undefined) {
+      this.deps.markSiwcFirstConfirmSeen(raw.id).catch((): void => {});
+    }
+  }
+
+  openSiwcUsage(): void {
+    if (this.deps.openSiwcUsagePage === undefined) return;
+    this.deps.openSiwcUsagePage(this.deps.abilityContext()).catch((): void => {
+      promptAction.showToast({ message: '无法打开浏览器', duration: 1400 });
+    });
   }
 
   startGrokLogin(): void {

@@ -4,7 +4,7 @@ import type { ProviderModel } from '@amber/chat-domain';
 import { formatContextTokens, resolveEffectiveModelContextWindow } from '@amber/chat-domain';
 import { providerSlug, providerAuthLabel } from '../../di/ProviderDefaults.ets';
 import {
-  ACCENT, BG, INK, INK2, INK3, INK4, SURFACE, SURFACE2, RAISED, LINE, BODY, BODY2, META, MONO_SMALL, LABEL, ERROR, RADIUS, TEXT_STYLES, lineHeightForSize
+  ACCENT, BG, INK, INK2, INK3, INK4, SURFACE, SURFACE2, RAISED, LINE, BODY, BODY2, META, MONO_SMALL, LABEL, ERROR, SIGNAL, RADIUS, TEXT_STYLES, lineHeightForSize
 } from '../../design/tokens.ets';
 import { FlatTextField } from '../ui/FlatTextField.ets';
 import { Icon } from '../ui/Icon.ets';
@@ -237,13 +237,25 @@ export struct ProviderConnectionForm {
             })
 
             if (this.edit.provider !== null && this.edit.provider.type === 'openai') {
-              ToggleRow({
-                label: '使用 Responses API',
-                checked: this.edit.useResponseApi,
-                isLast: false,
-                onToggle: (): void => { this.edit.useResponseApi = !this.edit.useResponseApi; },
-              })
-              // 认证方式(brand 决定可选:API Key / Codex 登录 / Coding Plan)
+              if (this.edit.authMode === 'chatgpt_siwc') {
+                Row() {
+                  Text('使用 Responses API')
+                    .fontSize(BODY).fontColor(INK).layoutWeight(1)
+                  Text('官方套餐强制启用')
+                    .fontSize(META).fontColor(INK3)
+                }
+                .width('100%')
+                .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+                .border({ width: { bottom: 0.75 }, color: { bottom: LINE } })
+              } else {
+                ToggleRow({
+                  label: '使用 Responses API',
+                  checked: this.edit.useResponseApi,
+                  isLast: false,
+                  onToggle: (): void => { this.edit.useResponseApi = !this.edit.useResponseApi; },
+                })
+              }
+              // 认证方式(brand 决定可选:API Key / ChatGPT 套餐 / Codex 登录 / Coding Plan)
               Column() {
                 Text('认证方式')
                   .fontSize(TEXT_STYLES.meta.size)
@@ -257,6 +269,149 @@ export struct ProviderConnectionForm {
                   selected: this.login.authModeIndex(),
                   onSelect: (idx: number): void => { this.login.selectAuthMode(idx); },
                 })
+                if (this.edit.authMode === 'chatgpt_siwc') {
+                  Column({ space: 10 }) {
+                    if (this.login.siwcSignedIn) {
+                      Row({ space: 8 }) {
+                        Column({ space: 3 }) {
+                          Text(this.login.siwcAccount.length > 0 ? this.login.siwcAccount : 'ChatGPT 账号')
+                            .fontSize(BODY2).fontWeight(FontWeight.Medium).fontColor(INK)
+                            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(this.login.siwcHasDirectScope
+                            ? '已接入官方 Sign in with ChatGPT 公开 Responses API'
+                            : '未授予套餐直连权限，请重新授权或切换为 API Key')
+                            .fontSize(LABEL).fontColor(this.login.siwcHasDirectScope ? INK3 : ERROR)
+                            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        }
+                        .alignItems(HorizontalAlign.Start).layoutWeight(1)
+
+                        Text(this.login.siwcHasDirectScope ? 'Using ChatGPT plan' : 'Plan disabled')
+                          .fontSize(11).fontWeight(FontWeight.Medium)
+                          .fontColor(this.login.siwcHasDirectScope ? SIGNAL : ERROR)
+                          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                          .backgroundColor(SURFACE2)
+                          .borderRadius(8)
+                          .border({ width: 0.75, color: this.login.siwcHasDirectScope ? SIGNAL : ERROR })
+                      }
+                      .width('100%').alignItems(VerticalAlign.Center)
+
+                      if (this.login.siwcHasDirectScope) {
+                        Row({ space: 8 }) {
+                          Row({ space: 5 }) {
+                            Icon({ name: 'retry', iconSize: 13, color: this.login.siwcRefreshingModels ? INK3 : this.accentColorStore })
+                            Text(this.login.siwcRefreshingModels ? '刷新中…' : '刷新模型')
+                              .fontSize(12.5).fontWeight(FontWeight.Medium)
+                              .fontColor(this.login.siwcRefreshingModels ? INK3 : this.accentColorStore)
+                          }
+                          .layoutWeight(1).height(36)
+                          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+                          .backgroundColor(BG).borderRadius(10)
+                          .border({ width: 0.75, color: LINE })
+                          .onClick((): void => { this.login.refreshSiwcModels(); })
+
+                          Row({ space: 5 }) {
+                            Text('Manage usage')
+                              .fontSize(12.5).fontWeight(FontWeight.Medium)
+                              .fontColor(INK)
+                          }
+                          .layoutWeight(1).height(36)
+                          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+                          .backgroundColor(BG).borderRadius(10)
+                          .border({ width: 0.75, color: LINE })
+                          .onClick((): void => { this.login.openSiwcUsage(); })
+                        }
+                        .width('100%')
+
+                        Row() {
+                          Text(this.login.siwcBusy ? '等待授权…' : '重新登录')
+                            .fontSize(META).fontColor(this.login.siwcBusy ? INK3 : this.accentColorStore)
+                            .padding({ top: 4, bottom: 4, right: 12 })
+                            .onClick((): void => { this.login.startSiwcLogin(); })
+                          if (this.login.siwcBusy) {
+                            Text('取消')
+                              .fontSize(META).fontColor(INK3)
+                              .padding({ top: 4, bottom: 4, left: 4, right: 12 })
+                              .onClick((): void => { this.login.cancelSiwcLogin(); })
+                          }
+                          Blank()
+                          Text('退出登录')
+                            .fontSize(META).fontColor(ERROR)
+                            .padding({ top: 4, bottom: 4, left: 12 })
+                            .onClick((): void => { this.login.signOutSiwc(); })
+                        }
+                        .width('100%').alignItems(VerticalAlign.Center)
+                      } else {
+                        Row({ space: 8 }) {
+                          Row() {
+                            Text(this.login.siwcBusy ? '正在浏览器授权…' : 'Continue with ChatGPT')
+                              .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+                          }
+                          .layoutWeight(1).height(40)
+                          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+                          .backgroundColor(this.login.siwcBusy ? INK4 : this.accentColorStore)
+                          .borderRadius(10)
+                          .onClick((): void => { this.login.startSiwcLogin(); })
+
+                          Row() {
+                            Text(this.login.siwcBusy ? '取消' : '退出')
+                              .fontSize(13).fontColor(this.login.siwcBusy ? INK2 : ERROR)
+                          }
+                          .height(40).padding({ left: 14, right: 14 })
+                          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+                          .backgroundColor(BG).borderRadius(10)
+                          .border({ width: 0.75, color: LINE })
+                          .onClick((): void => {
+                            if (this.login.siwcBusy) this.login.cancelSiwcLogin();
+                            else this.login.signOutSiwc();
+                          })
+                        }
+                        .width('100%')
+                      }
+                    } else {
+                      Text('通过官方 Sign in with ChatGPT 授权使用你的 ChatGPT 套餐额度，无需单独填写 API Key。')
+                        .fontSize(LABEL).lineHeight(lineHeightForSize(LABEL)).fontColor(INK3)
+                        .width('100%')
+                      Row({ space: 8 }) {
+                        Row() {
+                          Text(this.login.siwcBusy ? '正在浏览器授权…' : 'Continue with ChatGPT')
+                            .fontSize(14).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+                        }
+                        .layoutWeight(1).height(42)
+                        .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+                        .backgroundColor(this.login.siwcBusy ? INK4 : this.accentColorStore)
+                        .borderRadius(11)
+                        .onClick((): void => { this.login.startSiwcLogin(); })
+
+                        if (this.login.siwcBusy) {
+                          Row() {
+                            Text('取消')
+                              .fontSize(13.5).fontColor(INK2)
+                          }
+                          .height(42).padding({ left: 14, right: 14 })
+                          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+                          .backgroundColor(BG).borderRadius(11)
+                          .border({ width: 0.75, color: LINE })
+                          .onClick((): void => { this.login.cancelSiwcLogin(); })
+                        }
+                      }
+                      .width('100%')
+                    }
+                  }
+                  .width('100%')
+                  .padding(14)
+                  .margin({ top: 10 })
+                  .backgroundColor(SURFACE)
+                  .borderRadius(14)
+                  .border({ width: 0.75, color: LINE })
+
+                  if (this.login.siwcStatus.length > 0) {
+                    Text(this.login.siwcStatus)
+                      .fontSize(META)
+                      .lineHeight(lineHeightForSize(META))
+                      .fontColor(this.login.siwcBusy ? INK3 : ERROR)
+                      .width('100%').margin({ top: 6 })
+                  }
+                }
                 if (this.edit.authMode === 'codex_oauth') {
                   Row() {
                     Text(this.login.codexAccount.length > 0 ? `已登录:${this.login.codexAccount}` : '设备码授权,免 API Key')
@@ -316,7 +471,8 @@ export struct ProviderConnectionForm {
               .margin({ bottom: 12 })
             }
 
-            if (this.edit.provider === null || this.edit.provider.type !== 'google' || this.edit.isGoogleApiKey()) {
+            if ((this.edit.provider === null || this.edit.provider.type !== 'google' || this.edit.isGoogleApiKey())
+              && !(this.edit.provider !== null && this.edit.provider.type === 'openai' && this.edit.authMode === 'chatgpt_siwc')) {
               this.field({
                 label: 'API Key',
                 placeholder: this.edit.provider !== null && this.edit.provider.type === 'claude' ? 'sk-ant-…' : 'sk-…',
@@ -357,10 +513,12 @@ export struct ProviderConnectionForm {
                   onChange: (v: string): void => { this.edit.baseUrl = v; }, obscure: false, mono: true,
                 })
               }
-              this.field({
-                label: 'API Path', placeholder: '/chat/completions', value: this.edit.chatPath,
-                onChange: (v: string): void => { this.edit.chatPath = v; }, obscure: false, mono: true,
-              })
+              if (this.edit.authMode !== 'chatgpt_siwc') {
+                this.field({
+                  label: 'API Path', placeholder: '/chat/completions', value: this.edit.chatPath,
+                  onChange: (v: string): void => { this.edit.chatPath = v; }, obscure: false, mono: true,
+                })
+              }
             } else if (this.edit.provider !== null && this.edit.provider.type === 'google') {
               Column() {
                 BtnGhost({ label: 'Google 认证与服务账号', onTap: (): void => { this.onOpenGoogleAuth(); } })
@@ -617,10 +775,17 @@ export struct ProviderConnectionForm {
                 ForEach(this.filteredFetchedIds(), (id: string, fIdx: number): void => {
                   Column() {
                     Row({ space: 10 }) {
-                      Text(id)
-                        .fontSize(14).fontFamily(FONT_MONO).fontColor(INK)
-                        .layoutWeight(1)
-                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Column({ space: 2 }) {
+                        Text(this.catalog.siwcModelDisplayName(id) ?? id)
+                          .fontSize(14).fontFamily(this.catalog.siwcModelDisplayName(id) !== undefined ? FONT_SANS_SEMIBOLD : FONT_MONO).fontColor(INK)
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (this.catalog.siwcModelDisplayName(id) !== undefined && this.catalog.siwcModelDisplayName(id) !== id) {
+                          Text(id)
+                            .fontSize(META).fontFamily(FONT_MONO).fontColor(INK3)
+                            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        }
+                      }
+                      .alignItems(HorizontalAlign.Start).layoutWeight(1)
                       Row({ space: 4 }) {
                         Icon({ name: 'plus', iconSize: 11, color: this.accentColorStore })
                         Text('添加')

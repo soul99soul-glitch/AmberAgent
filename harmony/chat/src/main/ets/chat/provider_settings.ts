@@ -190,7 +190,7 @@ export const openAIBrandAvailableAuthModes = (brand: OpenAIBrand): OpenAIAuthMod
   switch (brand) {
     case 'generic':
     case 'deepseek': return ['api_key'];
-    case 'openai': return ['api_key', 'codex_oauth'];
+    case 'openai': return ['api_key', 'chatgpt_siwc', 'codex_oauth'];
     case 'zhipu': return ['api_key', 'zhipu_coding_plan'];
     case 'kimi': return ['api_key', 'kimi_coding_plan'];
     case 'mimo': return ['api_key', 'mimo_coding_plan'];
@@ -201,6 +201,7 @@ export const openAIBrandAvailableAuthModes = (brand: OpenAIBrand): OpenAIAuthMod
 export const openAIAuthModeFixedBaseUrl = (mode: OpenAIAuthMode): string | null => {
   switch (mode) {
     case 'api_key': return null;
+    case 'chatgpt_siwc': return 'https://api.openai.com/v1';
     case 'codex_oauth': return 'https://chatgpt.com/backend-api/codex';
     case 'grok_oauth': return 'https://cli-chat-proxy.grok.com/v1';
     case 'zhipu_coding_plan': return 'https://open.bigmodel.cn/api/coding/paas/v4';

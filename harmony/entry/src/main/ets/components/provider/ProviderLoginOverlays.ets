@@ -1,6 +1,6 @@
 
 import {
-  ACCENT, INK, INK3, SURFACE, SURFACE2, META, ERROR, TEXT_STYLES, OVERLAY, MOTION_OVERLAY
+  ACCENT, BG, INK, INK2, INK3, LINE, SURFACE, SURFACE2, META, ERROR, SIGNAL, TEXT_STYLES, OVERLAY, MOTION_OVERLAY
 } from '../../design/tokens.ets';
 
 import { FONT_MONO } from '../../design/fonts.ets';
@@ -114,10 +114,64 @@ export struct ProviderLoginOverlays {
     .transition(TransitionEffect.OPACITY.animation({ duration: this.loginOverlayDuration(), curve: Curve.EaseOut }))
   }
 
+  @Builder
+  SiwcFirstPlanConfirmOverlay(): void {
+    Column() {
+      Column() {
+        Row({ space: 8 }) {
+          Column().width(8).height(8).borderRadius(4).backgroundColor(SIGNAL)
+          Text('Using ChatGPT plan')
+            .fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(SIGNAL)
+        }
+        .margin({ bottom: 10 })
+        .alignItems(VerticalAlign.Center)
+
+        Text("You're using your ChatGPT plan")
+          .fontSize(18).fontWeight(600).fontColor(INK).margin({ bottom: 10 })
+        Text('Amber will send requests for this OpenAI provider through your signed-in ChatGPT plan quota. You can review or manage your usage anytime in ChatGPT settings.')
+          .fontSize(TEXT_STYLES.secondary.size)
+          .lineHeight(TEXT_STYLES.secondary.lineHeight)
+          .fontColor(INK3).margin({ bottom: 18 })
+
+        Row({ space: 10 }) {
+          Row() {
+            Text('Manage usage')
+              .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK2)
+          }
+          .layoutWeight(1).height(40)
+          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+          .backgroundColor(BG).borderRadius(10)
+          .border({ width: 0.75, color: LINE })
+          .onClick((): void => { this.login.openSiwcUsage(); })
+
+          Row() {
+            Text('Got it')
+              .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+          }
+          .layoutWeight(1).height(40)
+          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+          .backgroundColor(this.accentColorStore).borderRadius(10)
+          .onClick((): void => { this.login.dismissSiwcConfirm(); })
+        }
+        .width('100%')
+      }
+      .width('84%').padding(22).backgroundColor(SURFACE).borderRadius(16)
+      .border({ width: 0.75, color: LINE })
+      .alignItems(HorizontalAlign.Start)
+      .shadow({ radius: 24, color: OVERLAY, offsetY: 8 })
+      .transition(TransitionEffect.scale({ x: this.loginOverlayScale(), y: this.loginOverlayScale() })
+        .animation({ duration: this.loginOverlayDuration(), curve: Curve.EaseOut }))
+    }
+    .width('100%').height('100%').backgroundColor(OVERLAY)
+    .justifyContent(FlexAlign.Center)
+    .transition(TransitionEffect.OPACITY.animation({ duration: this.loginOverlayDuration(), curve: Curve.EaseOut }))
+  }
+
   build(): void {
     Stack() {
       if (this.login.codexLoginOpen) this.CodexLoginOverlay()
       if (this.login.grokLoginOpen) this.GrokLoginOverlay()
+      if (this.login.siwcConfirmOpen) this.SiwcFirstPlanConfirmOverlay()
     }.width('100%').height('100%').hitTestBehavior(HitTestMode.Transparent)
   }
 }

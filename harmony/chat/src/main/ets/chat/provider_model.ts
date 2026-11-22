@@ -82,6 +82,7 @@ export const reasoningLevelBudgetTokens = (level: ReasoningLevel): number =>
 
 export type OpenAIAuthMode =
   | 'api_key'
+  | 'chatgpt_siwc'
   | 'codex_oauth'
   | 'grok_oauth'
   | 'zhipu_coding_plan'

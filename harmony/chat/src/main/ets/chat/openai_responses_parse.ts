@@ -19,6 +19,7 @@ import type { TokenUsage } from './usage.ts';
 import { withStreamArgsReplace, isStreamArgsReplace } from './tool_merge.ts';
 import { parseOpenAiErrorDetail } from './openai_parse.ts';
 import { ProviderResponseError } from './provider_response_error.ts';
+import { extractSiwcUsageErrorCode, formatSiwcUsageErrorMessage } from './chatgpt_siwc_oauth.ts';
 
 export const OPENAI_TOOL_CALL_ID_METADATA_KEY = 'openai_call_id';
 export const OPENAI_IMAGE_CALL_ID_METADATA_KEY = 'openai_image_call_id';
@@ -203,15 +204,22 @@ export const parseResponsesOutput = (jsonObject: JsonObject, terminalStatus?: st
   };
   if (status === 'failed' || (incomplete && finishReason !== 'max_output_tokens')) {
     const error = jsonObject['error'];
+    const usageCode: string | null = status === 'failed'
+      ? (extractSiwcUsageErrorCode(error) ?? extractSiwcUsageErrorCode(jsonObject))
+      : null;
+    const usageMessage: string | null = formatSiwcUsageErrorMessage(usageCode);
     const detail = status === 'failed'
-      ? (error !== undefined && error !== null ? parseOpenAiErrorDetail(error).message : 'unknown error')
+      ? (usageMessage ?? (error !== undefined && error !== null ? parseOpenAiErrorDetail(error).message : 'unknown error'))
       : finishReason ?? 'unknown reason';
     const displayParts = parts.filter((part: UIMessagePart): boolean => part.type !== 'tool');
     const partialChunk: MessageChunk | null = displayParts.length > 0 ? {
       ...chunk,
       choices: [{ ...chunk.choices[0], message: { ...message, parts: displayParts } }],
     } : null;
-    throw new ProviderResponseError(`OpenAI Responses ${status}: ${detail}`, partialChunk);
+    throw new ProviderResponseError(
+      usageMessage !== null ? usageMessage : `OpenAI Responses ${status}: ${detail}`,
+      partialChunk,
+    );
   }
   return chunk;
 };
