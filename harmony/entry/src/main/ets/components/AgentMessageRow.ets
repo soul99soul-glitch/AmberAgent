@@ -287,9 +287,12 @@ export struct AgentMessageRow {
   onRunMiniApp: (appId: string) => void = (_appId: string): void => {};
   onModifyMiniApp: (prompt: string) => void = (_prompt: string): void => {};
   onOpenMiniAppList: () => void = (): void => {};
+  @Prop busyCloudCardKey: string = '';
+  @Prop busyCloudCardAction: string = '';
   onApproveCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onRejectCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onReviseCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
+  onOpenTaskCenter: () => void = (): void => {};
   @BuilderParam hostHeader: () => void;
   @BuilderParam hostFooter: () => void;
   // D-053:reasoning 卡片态(part 下标 → 用户显式选择;未选走默认迁移)
@@ -757,6 +760,11 @@ export struct AgentMessageRow {
     return readCloudDialogueCardFromMetadata(part.metadata);
   }
 
+  private isCloudCardBusy(card: CloudDialogueCardModel): boolean {
+    if (this.busyCloudCardKey.length === 0) return false;
+    return this.busyCloudCardKey === `${card.conversationId}:${card.cardId}`;
+  }
+
   @Builder
   private ParagraphBubbleTextBlock(bi: number, partIndex: number): void {
     if (this.hasEmbeddedWidgetSyntax(partIndex)) {
@@ -961,9 +969,13 @@ export struct AgentMessageRow {
               if (this.cloudDialogueCardAt(block.index) !== null) {
                 CloudDialogueSmartCard({
                   card: this.cloudDialogueCardAt(block.index)!,
+                  busy: this.isCloudCardBusy(this.cloudDialogueCardAt(block.index)!),
+                  busyAction: this.isCloudCardBusy(this.cloudDialogueCardAt(block.index)!) ? this.busyCloudCardAction : '',
+                  canOpenTaskCenter: true,
                   onApprove: (card: CloudDialogueCardModel): void => { this.onApproveCloudCard(card); },
                   onReject: (card: CloudDialogueCardModel): void => { this.onRejectCloudCard(card); },
                   onRequestRevision: (card: CloudDialogueCardModel): void => { this.onReviseCloudCard(card); },
+                  onOpenTaskCenter: (): void => { this.onOpenTaskCenter(); },
                 })
               }
             }
@@ -1036,9 +1048,13 @@ export struct AgentMessageRow {
               if (this.cloudDialogueCardAt(block.index) !== null) {
                 CloudDialogueSmartCard({
                   card: this.cloudDialogueCardAt(block.index)!,
+                  busy: this.isCloudCardBusy(this.cloudDialogueCardAt(block.index)!),
+                  busyAction: this.isCloudCardBusy(this.cloudDialogueCardAt(block.index)!) ? this.busyCloudCardAction : '',
+                  canOpenTaskCenter: true,
                   onApprove: (card: CloudDialogueCardModel): void => { this.onApproveCloudCard(card); },
                   onReject: (card: CloudDialogueCardModel): void => { this.onRejectCloudCard(card); },
                   onRequestRevision: (card: CloudDialogueCardModel): void => { this.onReviseCloudCard(card); },
+                  onOpenTaskCenter: (): void => { this.onOpenTaskCenter(); },
                 })
               }
             }

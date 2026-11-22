@@ -12,7 +12,7 @@ import { ChatInput } from '../ChatInput.ets';
 import { ChatPendingQueueSheet } from '../ChatPendingQueueSheet.ets';
 import { JevCompletionNoticeView } from '../JevCompletionNotice.ets';
 import { Icon } from '../ui/Icon.ets';
-import { ACCENT, BG, BG_FADE_END, BG_FADE_START, ERROR, HOME_GLASS_EDGE, HOME_GLASS_SHADOW, INK, INK2, INK3, LINE, META, OVERLAY, SURFACE, SURFACE2 } from '../../design/tokens.ets';
+import { ACCENT, BG, BG_FADE_END, BG_FADE_START, ERROR, ERROR_BG, HOME_GLASS_EDGE, HOME_GLASS_SHADOW, INK, INK2, INK3, LINE, META, OVERLAY, SURFACE, SURFACE2 } from '../../design/tokens.ets';
 
 @Component
 export struct ChatComposerPane {
@@ -232,16 +232,31 @@ export struct ChatComposerPane {
       // P4:错误提示可关闭条(Android ErrorCard 语义 — 紧凑行 + 右侧 ×,
       //   关闭后 errorMsg='',不改变既有 error 语义/设置点)
       if (this.presentation.errorMsg.length > 0) {
-        Row() {
-          Text(this.presentation.errorMsg)
-            .fontSize(12).fontColor(ERROR)
-            .layoutWeight(1)
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Icon({ name: 'close', iconSize: 14, color: INK3 })
-            .padding({ left: 8 })
+        Column() {
+          Row({ space: 6 }) {
+            Text(this.presentation.errorMsg)
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ERROR)
+              .lineHeight(18)
+              .layoutWeight(1)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row() {
+              Icon({ name: 'close', iconSize: 14, color: INK2 })
+            }
+            .constraintSize({ minWidth: 44, minHeight: 44 })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
             .onClick((): void => { this.presentation.errorMsg = ''; })
             .accessibilityText('关闭错误提示')
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+          .padding({ left: 12, right: 2, top: 2, bottom: 2 })
+          .backgroundColor(ERROR_BG)
+          .borderRadius(12)
+          .border({ width: 0.75, color: ERROR })
         }
         .width('100%')
         .padding({ left: 20, right: 20, top: 4, bottom: 4 })
