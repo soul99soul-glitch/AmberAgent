@@ -418,16 +418,30 @@ test('oauth_tokens/* are encrypted as scalar secrets and removed on delete', asy
     expiresAt: 1700000000000,
     email: 'grok@example.com',
   });
+  const siwcTokens = JSON.stringify({
+    accessToken: 'at-siwc-secret',
+    refreshToken: 'rt-siwc-secret',
+    idToken: 'id-siwc-secret',
+    expiresAtMillis: 1700000000000,
+    issuedClientId: 'oaiapp_123',
+    hasDirectScope: true,
+    sub: 'sub-1',
+    email: 'siwc@example.com',
+  });
 
   await storage.set('oauth_tokens/codex/p1', codexTokens);
   await storage.set('oauth_tokens/grok/p2', grokTokens);
+  await storage.set('oauth_tokens/siwc/p3', siwcTokens);
   assert.equal(prefs.get('oauth_tokens/codex/p1'), '', 'Preferences keeps only empty placeholder');
   assert.equal(prefs.get('oauth_tokens/grok/p2'), '', 'Preferences keeps only empty placeholder');
+  assert.equal(prefs.get('oauth_tokens/siwc/p3'), '', 'Preferences keeps only empty placeholder');
   assert.equal(vault.entries.get('scalar/oauth_tokens/codex/p1/apiKey'), codexTokens);
   assert.equal(vault.entries.get('scalar/oauth_tokens/grok/p2/apiKey'), grokTokens);
+  assert.equal(vault.entries.get('scalar/oauth_tokens/siwc/p3/apiKey'), siwcTokens);
 
   assert.equal(await storage.get('oauth_tokens/codex/p1', null), codexTokens);
   assert.equal(await storage.get('oauth_tokens/grok/p2', null), grokTokens);
+  assert.equal(await storage.get('oauth_tokens/siwc/p3', null), siwcTokens);
   assert.equal(await storage.get('oauth_tokens/codex/missing', null), null);
 
   // Legacy plaintext migration on read
@@ -438,8 +452,11 @@ test('oauth_tokens/* are encrypted as scalar secrets and removed on delete', asy
 
   // Deleting removes both Preferences and vault entry
   await storage.delete('oauth_tokens/codex/p1');
+  await storage.delete('oauth_tokens/siwc/p3');
   assert.equal(prefs.has('oauth_tokens/codex/p1'), false);
   assert.equal(vault.entries.has('scalar/oauth_tokens/codex/p1/apiKey'), false);
+  assert.equal(prefs.has('oauth_tokens/siwc/p3'), false);
+  assert.equal(vault.entries.has('scalar/oauth_tokens/siwc/p3/apiKey'), false);
 });
 
 test('ProviderKeyVault.write rejects oversized id (>256) or field (>64) before touching the vault file', async () => {

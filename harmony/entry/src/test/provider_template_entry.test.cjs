@@ -47,15 +47,15 @@ function fixture() {
   const click = row => callback(clickCode, { row }).call(page);
   return { page, rows, click, pending, routes, toasts };
 }
-test('UI-10 picker callback distinguishes the Codex and Gemini OAuth rows', () => {
+test('UI-10 picker callback distinguishes the ChatGPT, Codex and Gemini OAuth rows', () => {
   const f = fixture(), kinds = [];
   f.page.onOauthPick = kind => kinds.push(kind);
   f.rows.forEach(f.click);
-  assert.deepEqual(kinds, ['codex', 'gemini']);
+  assert.deepEqual(kinds, ['chatgpt_siwc', 'codex', 'gemini']);
 });
 test('UI-10 Codex row opens an independent OAuth draft without modifying existing providers', () => {
   const f = fixture(), existing = JSON.stringify(f.page.all);
-  f.click(f.rows[0]);
+  f.click(f.rows.find(row => row.kind === 'codex'));
   assert.equal(f.pending.length, 1);
   const p = f.pending[0];
   assert.equal(p.type, 'openai'); assert.equal(p.authMode, 'codex_oauth');
@@ -66,10 +66,10 @@ test('UI-10 Codex row opens an independent OAuth draft without modifying existin
   assert.equal(f.page.sheetShow, false); assert.equal(JSON.stringify(f.page.all), existing);
   assert.deepEqual(f.routes, [{ url: 'pages/ChatProviderDetailPage', params: { isNew: '1' } }]);
   assert.equal(f.toasts.length, 0);
-  f.click(f.rows[0]); assert.notEqual(f.pending[0].id, f.pending[1].id);
+  f.click(f.rows.find(row => row.kind === 'codex')); assert.notEqual(f.pending[0].id, f.pending[1].id);
 });
 test('UI-10 Gemini OAuth retains its gate and reports only Gemini as unsupported', () => {
-  const f = fixture(); f.click(f.rows[1]);
+  const f = fixture(); f.click(f.rows.find(row => row.kind === 'gemini'));
   assert.equal(f.pending.length, 0); assert.equal(f.routes.length, 0);
   assert.equal(f.page.sheetShow, false); assert.equal(f.toasts.length, 1);
   assert.match(f.toasts[0].message, /Gemini OAuth/);
@@ -99,6 +99,8 @@ function actualDraftHandoff(AppStorage = appStorageHost()) {
     promptAction: { showToast() {} }, cleanupDeletedGoogleProvider: async () => {},
     loadCodexTokens: async () => null, loadGrokTokens: async () => null,
     clearCodexTokens: async () => {}, clearGrokTokens: async () => {},
+    loadSiwcTokens: async () => null, startSiwcInteractiveLogin() {}, fetchSiwcModels() {}, signOutSiwc() {},
+    markSiwcFirstConfirmSeen() {}, openSiwcUsagePage() {}, cleanupDeletedSiwcProvider() {},
     requestCodexDeviceCode() {}, pollCodexDeviceCode() {}, fetchCodexModels() {},
     buildGrokAuthorization() {}, extractGrokCode() {}, exchangeGrokCode() {}, GROK_FALLBACK_MODELS: [],
     loadGoogleModelCatalog() {},

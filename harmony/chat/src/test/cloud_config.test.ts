@@ -153,6 +153,9 @@ test('P1-2: normalizedCloudModelBaseUrl enforces https contract & normalizePendi
   assert.equal(isValidCloudModelBaseUrl('http://192.168.1.10:8080/v1'), false);
   assert.equal(isValidCloudModelBaseUrl('https://user:pass@api.example.com/v1'), false);
 
+  const l2 = normalizePendingApproval({ toolCallId: 'tc-l2', tool: 'file_write',
+    riskLevel: 'L2', highRisk: true, requiresLocalApproval: false });
+  assert.equal(l2?.requiresLocalApproval, false);
   const omittedRisk = normalizePendingApproval({ toolCallId: 'tc-1', tool: 'shell_exec' });
   assert.equal(omittedRisk?.highRisk, true);
   const lowRisk = normalizePendingApproval({ toolCallId: 'tc-2', tool: 'file_read', highRisk: false });

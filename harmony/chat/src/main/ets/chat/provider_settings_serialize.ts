@@ -48,7 +48,7 @@ const abilityFromWire = (s: string): ModelAbility => {
 const BUILT_IN_TOOLS: ReadonlyArray<string> = ['search', 'url_context', 'image_generation'];
 const GOOGLE_AUTH_MODES: ReadonlyArray<string> = ['api_key', 'gemini_code_assist_oauth', 'antigravity_oauth'];
 const OPENAI_AUTH_MODES: ReadonlyArray<string> = [
-  'api_key', 'codex_oauth', 'grok_oauth', 'zhipu_coding_plan', 'kimi_coding_plan',
+  'api_key', 'chatgpt_siwc', 'codex_oauth', 'grok_oauth', 'zhipu_coding_plan', 'kimi_coding_plan',
   'mimo_coding_plan', 'minimax_token_plan',
 ];
 const OPENAI_BRANDS: ReadonlyArray<string> = [
@@ -180,7 +180,7 @@ const serializeBase = (s: ProviderSetting): string[] => [
 export const serializeProviderSetting = (s: ProviderSetting): string => {
   const parts: string[] = [`"type":${esc(s.type)}`, ...serializeBase(s)];
   if (s.type === 'openai') {
-    parts.push(`"apiKey":${esc(s.apiKey)}`);
+    parts.push(`"apiKey":${esc(s.authMode === 'chatgpt_siwc' ? '' : s.apiKey)}`);
     parts.push(`"baseUrl":${esc(s.baseUrl)}`);
     parts.push(`"chatCompletionsPath":${esc(s.chatCompletionsPath)}`);
     parts.push(`"useResponseApi":${s.useResponseApi}`);
@@ -220,7 +220,7 @@ const parseProviderSettingFromObject = (o: JsonObject): ProviderSetting => {
     return makeProviderSettingOpenAIVariant({
       ...base,
       name: strOr(o, 'name', 'OpenAI'),
-      apiKey: strOr(o, 'apiKey', ''),
+      apiKey: o.authMode === 'chatgpt_siwc' ? '' : strOr(o, 'apiKey', ''),
       baseUrl: strOr(o, 'baseUrl', 'https://api.openai.com/v1'),
       chatCompletionsPath: strOr(o, 'chatCompletionsPath', '/chat/completions'),
       useResponseApi: boolOr(o, 'useResponseApi', false),

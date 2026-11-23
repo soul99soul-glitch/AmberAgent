@@ -63,6 +63,7 @@ import type { HttpClient, Storage, AbortSignalLike, ModelCouncilTextRunner } fro
 import { initializeJevTriageHost } from '../platform_impl/JevTriageHost.ets';
 import { getValidCodexToken } from '../platform_impl/CodexOAuthClient.ets';
 import { getValidGrokToken } from '../platform_impl/GrokOAuthClient.ets';
+import { getValidSiwcToken } from '../platform_impl/ChatGptSiwcOAuthClient.ets';
 import { prepareCouncilToolRunner } from '../platform_impl/CouncilRunPreparation.ets';
 import { mutateAssistant } from '../platform_impl/AssistantMutation.ets';
 import { createChatRdbRepository } from '../platform_impl/ChatRdbRepository.ets';
@@ -95,6 +96,7 @@ const providers: ProviderModelRuntime = createProviderModelRuntime({
     getStorage: (): Storage => resources.getAppContainer().storage,
     getValidCodexToken: getValidCodexToken,
     getValidGrokToken: getValidGrokToken,
+    getValidChatGptSiwcToken: getValidSiwcToken,
     findModelByIdInProviders: findModelByIdInProviders
 });
 const agentSettings: AgentSettingsRuntime = createAgentSettingsRuntime({

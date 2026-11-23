@@ -190,5 +190,9 @@ export function providerAuthLabel(p: ProviderSetting): string {
     if (p.useServiceAccount) return 'service_account';
     if (p.authMode !== 'api_key') return 'google_oauth';
   }
+  if (p.type === 'openai') {
+    const v: ProviderSettingOpenAIVariant = p as ProviderSettingOpenAIVariant;
+    if (v.authMode === 'chatgpt_siwc') return v.siwcHasDirectScope ? 'chatgpt_plan' : '—';
+  }
   return p.apiKey.length > 0 ? 'key' : '—';
 }

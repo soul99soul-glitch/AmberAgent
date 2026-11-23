@@ -3,20 +3,30 @@
 // 本机后台（ConversationTaskRunner）+ 子代理（SubAgentManager）+ 当前待审批/异常卡点；
 // 诚实展示真实来源与状态（需你处理 / 后台运行中 / 最近完成），不伪造百分比进度条，支持原位补充说明与停止。
 
-import type { SubAgentManager, SubAgentRun, MacGatewayPendingApproval, MacDecisionTrustContext } from '@amber/chat-domain';
+import type {
+  SubAgentManager, SubAgentRun, MacGatewayPendingApproval, MacDecisionTrustContext,
+  CloudDialogueCardModel,
+} from '@amber/chat-domain';
+import {
+  CLOUD_LOCAL_APPROVAL_NOTICE,
+  extractCloudDialogueSources,
+  isRemoteApprovalForbidden,
+  normalizeCloudDialogueRiskLevel,
+} from '@amber/chat-domain';
 import { getChatKvStore, getConversationTaskRunner, getSubAgentManager } from '../../di/AppContainer.ets';
 import {
   ChatCloudDialogueSession, type CloudDialogueTaskRecord,
 } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
 import type { LocalTaskRecord } from '../../platform_impl/ConversationTaskRunner.ets';
 import {
-  MacGatewayClient, loadMacGatewayConnection, describeMacGatewayError,
+  MacGatewayClient, MacGatewayError, sameApprovalPairing, loadMacGatewayConnection, describeMacGatewayError,
   type MacGatewayConnection, type MacGatewaySession, type MacGatewayStatus,
 } from '../../platform_impl/MacGatewayClient.ets';
 import { authenticateForMacDecision, isMacDecisionUnlockedForeground } from '../../platform_impl/MacGatewayTrustAuth.ets';
+import { CloudDialogueSmartCard } from '../CloudDialogueSmartCard.ets';
 import {
-  ACCENT, ERROR, INK, INK2, INK3, INK4,
-  LINE, SUCCESS_FG, SURFACE, SURFACE2, WARNING_FG, accentSoftBg,
+  ACCENT, ACCENT_INK, ERROR, ERROR_BG, INFO_FG, INK, INK2,
+  LINE2, SUCCESS_FG, SURFACE, SURFACE2, WARNING_BG, WARNING_FG, accentEdge,
 } from '../../design/tokens.ets';
 
 export type TaskCenterBucket = 'attention' | 'running' | 'recent';
@@ -32,22 +42,18 @@ export interface UnifiedTaskCardItem {
   canFollowup: boolean;
   canStop: boolean;
   stopRequested: boolean;
+  outcomeUnknown?: boolean;
   updatedAt: number;
   macPendingApproval?: MacGatewayPendingApproval;
   macApprovalConnection?: MacGatewayConnection;
 }
-
-const sameApprovalPairing = (current: MacGatewayConnection | null, source: MacGatewayConnection): boolean =>
-  current !== null && source.gatewayId.length > 0 &&
-  current.gatewayId === source.gatewayId && current.deviceId === source.deviceId &&
-  current.fingerprint === source.fingerprint && current.token === source.token;
 
 @Component
 export struct AmberTaskCenterSheet {
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @ObjectLink cloudDialogue: ChatCloudDialogueSession;
-  @Prop currentConversationId: string = '';
+  @Prop @Watch('onConversationChanged') currentConversationId: string = '';
   @Prop pendingApprovalCount: number = 0;
   @Prop consecutiveErrorCount: number = 0;
   @Prop hasUnrecoveredError: boolean = false;
@@ -68,6 +74,10 @@ export struct AmberTaskCenterSheet {
   @State private followupConvId: string = '';
   @State private followupText: string = '';
   @State private busyAction: boolean = false;
+  @State private busyApprovalAction: string = '';
+  @State private busyUnknownId: string = '';
+  @State private busyUnknownAction: string = '';
+  @State private localBlockedApprovalIds: string[] = [];
 
   private unsubscribeRunner: (() => void) | null = null;
   private unsubscribeSubAgents: (() => void) | null = null;
@@ -174,20 +184,22 @@ export struct AmberTaskCenterSheet {
       const uid: string = `cloud:${t.workItemId}`;
       if (seenIds.has(uid)) continue;
       seenIds.add(uid);
-      const isActive: boolean = t.status === 'running' || t.status === 'queued' || t.status === 'unknown';
-      const needsAttention: boolean = t.status === 'failed' || t.status === 'blocked' || t.status === 'interrupted';
+      const isUnknown: boolean = t.status === 'unknown' || t.outcomeUnknown === true;
+      const isActive: boolean = t.status === 'running' || t.status === 'queued';
+      const needsAttention: boolean = isUnknown || t.status === 'failed' || t.status === 'blocked' || t.status === 'interrupted';
       const bucket: TaskCenterBucket = needsAttention ? 'attention' : isActive ? 'running' : 'recent';
       items.push({
         id: t.workItemId,
         bucket,
         channelKind: 'cloud',
-        channelBadge: '☁️ 云端后台',
+        channelBadge: isUnknown ? '⚠ 结果未明' : '☁️ 云端后台',
         title: t.title.length > 0 ? t.title : '云端任务',
         detail: t.progressText.length > 0 ? t.progressText : (t.resultText.length > 0 ? t.resultText : t.status),
         conversationId: this.cloudDialogue.conversationIdForTask(t.workItemId, t.topicId),
         canFollowup: isActive,
         canStop: isActive,
         stopRequested: t.stopRequested,
+        outcomeUnknown: isUnknown,
         updatedAt: t.updatedAt,
       });
     }
@@ -290,16 +302,90 @@ export struct AmberTaskCenterSheet {
     }
   }
 
+  private approvalKey(item: UnifiedTaskCardItem, pending: MacGatewayPendingApproval): string {
+    return JSON.stringify([item.macApprovalConnection?.gatewayId, item.macApprovalConnection?.deviceId,
+      item.id, pending.toolCallId]);
+  }
+
+  private buildApprovalSmartCard(item: UnifiedTaskCardItem, pending: MacGatewayPendingApproval): CloudDialogueCardModel {
+    const blockedBy403: boolean = this.localBlockedApprovalIds.indexOf(this.approvalKey(item, pending)) >= 0
+      || this.cloudDialogue.cardsForMacDecision(item.macApprovalConnection, item.id, pending.toolCallId)
+        .some((card: CloudDialogueCardModel): boolean => card.requiresLocalApproval);
+    const riskLevel = normalizeCloudDialogueRiskLevel(pending.riskLevel ?? null, pending.requiresLocalApproval ?? null, pending.highRisk);
+    const localOnly: boolean = isRemoteApprovalForbidden(riskLevel, pending.requiresLocalApproval ?? null, pending.highRisk, blockedBy403);
+    const deviceLabel: string = (pending.targetDevice && pending.targetDevice.trim().length > 0)
+      ? pending.targetDevice.trim()
+      : (item.macApprovalConnection?.name ?? 'Mac');
+    return {
+      cardId: `mac:${pending.toolCallId}`,
+      cardKind: 'approval',
+      workItemId: item.id,
+      topicId: '',
+      conversationId: item.conversationId,
+      title: pending.tool,
+      bodyText: pending.detail ?? '',
+      targetDevice: deviceLabel,
+      targetSummary: pending.targetSummary && pending.targetSummary.length > 0
+        ? pending.targetSummary
+        : `${pending.tool}${pending.detail ? ` · ${pending.detail}` : ''}`,
+      riskLevel: riskLevel ?? (localOnly ? 'L3' : 'L2'),
+      sourceChips: extractCloudDialogueSources(pending.sourceRefs, pending.sourcePaths),
+      diffPreview: pending.diffPreview ?? '',
+      requiresLocalApproval: localOnly,
+      remoteApprovalBlockedReason: localOnly ? CLOUD_LOCAL_APPROVAL_NOTICE : '',
+      approvalId: pending.toolCallId,
+      toolCallId: pending.toolCallId,
+      sessionKey: item.id,
+      status: 'pending',
+      createdAt: item.updatedAt,
+    };
+  }
+
+  private onConversationChanged(): void {
+    this.followupItemId = '';
+    this.followupChannel = '';
+    this.followupConvId = '';
+    this.followupText = '';
+  }
+
+  private runUnknownTaskAction(workItemId: string, action: 'recheck' | 'retry' | 'abandon'): void {
+    if (this.busyUnknownId.length > 0) return;
+    this.busyUnknownId = workItemId;
+    this.busyUnknownAction = action;
+    (async (): Promise<void> => {
+      if (action === 'recheck') {
+        await this.cloudDialogue.recheckUnknownTask(workItemId);
+      } else if (action === 'retry') {
+        await this.cloudDialogue.retryUnknownTask(workItemId);
+      } else {
+        await this.cloudDialogue.abandonUnknownTask(workItemId);
+      }
+    })().catch((): void => {}).finally((): void => {
+      if (this.alive && this.busyUnknownId === workItemId) {
+        this.busyUnknownId = '';
+        this.busyUnknownAction = '';
+      }
+    });
+  }
+
+  private hasStandardCardActions(item: UnifiedTaskCardItem): boolean {
+    if (item.channelKind === 'approval') return true;
+    if (item.conversationId.length > 0 && item.conversationId !== this.currentConversationId) return true;
+    if (item.canFollowup || item.canStop) return true;
+    return false;
+  }
+
   private decideMacApproval(item: UnifiedTaskCardItem, allow: boolean): void {
     const pending: MacGatewayPendingApproval | undefined = item.macPendingApproval;
     if (pending === undefined || this.busyAction) return;
-    if (allow && pending.highRisk) {
-      this.onStatusMessage('高风险操作请在 Mac 端确认，手机端仅支持拒绝');
+    if (allow && this.buildApprovalSmartCard(item, pending).requiresLocalApproval) {
+      this.onStatusMessage(CLOUD_LOCAL_APPROVAL_NOTICE);
       return;
     }
     const approvalConnection: MacGatewayConnection | undefined = item.macApprovalConnection;
     if (approvalConnection === undefined) return;
     this.busyAction = true;
+    this.busyApprovalAction = allow ? 'approve' : 'reject';
     (async (): Promise<void> => {
       const conn: MacGatewayConnection | null = await loadMacGatewayConnection(getChatKvStore());
       if (!this.alive || conn === null || !sameApprovalPairing(conn, approvalConnection)) {
@@ -323,12 +409,24 @@ export struct AmberTaskCenterSheet {
       };
       await MacGatewayClient.of(conn).decide(item.id, pending.toolCallId, allow, trustContext,
         allow ? canSendTrusted : undefined);
+      await this.cloudDialogue.syncMacDecisionCards(approvalConnection, item.id, pending.toolCallId, allow ? 'approved' : 'rejected');
       this.onStatusMessage(allow ? `已批准 ${pending.tool}` : `已拒绝 ${pending.tool}`);
       this.refreshAsyncSources();
-    })().catch((err: Error): void => {
+    })().catch(async (err: Error): Promise<void> => {
+      if (allow && err instanceof MacGatewayError && err.requiresMacApproval) {
+        if (this.localBlockedApprovalIds.indexOf(this.approvalKey(item, pending)) < 0) {
+          this.localBlockedApprovalIds = [...this.localBlockedApprovalIds, this.approvalKey(item, pending)];
+        }
+        await this.cloudDialogue.syncMacDecisionCards(approvalConnection, item.id, pending.toolCallId, 'local');
+        this.onStatusMessage(CLOUD_LOCAL_APPROVAL_NOTICE);
+        return;
+      }
       this.onStatusMessage(describeMacGatewayError(err));
     }).finally((): void => {
-      if (this.alive) this.busyAction = false;
+      if (this.alive) {
+        this.busyAction = false;
+        this.busyApprovalAction = '';
+      }
     });
   }
 
@@ -374,30 +472,35 @@ export struct AmberTaskCenterSheet {
   @Builder
   private TaskSection(title: string, badgeColor: string, rows: UnifiedTaskCardItem[]): void {
     if (rows.length > 0) {
-      Column({ space: 6 }) {
+      Column({ space: 8 }) {
         Row({ space: 6 }) {
           Text(title)
-            .fontSize(12)
+            .fontSize(12.5)
             .fontWeight(FontWeight.Bold)
             .fontColor(badgeColor)
           Text(`${rows.length}`)
-            .fontSize(11)
-            .fontColor(INK3)
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(INK2)
         }
         .width('100%')
 
         ForEach(rows, (item: UnifiedTaskCardItem): void => {
-          Column({ space: 6 }) {
+          Column({ space: 8 }) {
             Row({ space: 8 }) {
               Text(item.channelBadge)
-                .fontSize(11)
-                .fontColor(item.bucket === 'attention' ? WARNING_FG : this.accentColorStore)
-                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .fontSize(11.5)
+                .fontWeight(item.bucket === 'attention' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(item.bucket === 'attention' ? WARNING_FG : INK2)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 148 })
+                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                 .borderRadius(999)
-                .backgroundColor(SURFACE)
+                .backgroundColor(item.bucket === 'attention' ? WARNING_BG : SURFACE)
 
               Text(item.title)
-                .fontSize(13)
+                .fontSize(13.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(INK)
                 .maxLines(1)
@@ -405,47 +508,150 @@ export struct AmberTaskCenterSheet {
                 .layoutWeight(1)
             }
             .width('100%')
+            .alignItems(VerticalAlign.Center)
 
-            if (item.detail.length > 0) {
+            if (item.macPendingApproval === undefined && item.detail.length > 0) {
               Text(item.detail)
-                .fontSize(12)
-                .fontColor(INK3)
+                .fontSize(12.5)
+                .fontColor(INK2)
+                .lineHeight(18)
                 .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
             }
 
-            Row({ space: 8 }) {
-              if (item.channelKind === 'approval') {
-                Text('前往处理 ›')
+            if (item.channelKind === 'cloud' && item.outcomeUnknown === true) {
+              Column({ space: 6 }) {
+                Text('未确认云端是否已落盘，建议先重查再决定重试或放弃')
                   .fontSize(11.5)
-                  .fontColor(this.accentColorStore)
-                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                  .borderRadius(999)
-                  .backgroundColor(accentSoftBg(this.accentColorStore))
+                  .fontColor(WARNING_FG)
+                  .width('100%')
+
+                Row({ space: 8 }) {
+                  Row() {
+                    Text(this.busyUnknownId === item.id && this.busyUnknownAction === 'recheck' ? '重查中…' : '重查')
+                      .fontSize(12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(INK)
+                      .maxLines(1)
+                  }
+                  .layoutWeight(1)
+                  .constraintSize({ minHeight: 44, minWidth: 44 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
+                  .padding({ left: 8, right: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(SURFACE)
+                  .border({ width: 0.75, color: LINE2 })
+                  .opacity(this.busyUnknownId === item.id ? 0.55 : 1)
+                  .enabled(this.busyUnknownId.length === 0)
+                  .onClick((): void => {
+                    this.runUnknownTaskAction(item.id, 'recheck');
+                  })
+
+                  Row() {
+                    Text(this.busyUnknownId === item.id && this.busyUnknownAction === 'retry' ? '重试中…' : '重试')
+                      .fontSize(12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(WARNING_FG)
+                      .maxLines(1)
+                  }
+                  .layoutWeight(1)
+                  .constraintSize({ minHeight: 44, minWidth: 44 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
+                  .padding({ left: 8, right: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(WARNING_BG)
+                  .border({ width: 0.75, color: WARNING_FG })
+                  .opacity(this.busyUnknownId === item.id ? 0.55 : 1)
+                  .enabled(this.busyUnknownId.length === 0)
+                  .onClick((): void => {
+                    this.runUnknownTaskAction(item.id, 'retry');
+                  })
+
+                  Row() {
+                    Text(this.busyUnknownId === item.id && this.busyUnknownAction === 'abandon' ? '放弃中…' : '放弃')
+                      .fontSize(12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(ERROR)
+                      .maxLines(1)
+                  }
+                  .layoutWeight(1)
+                  .constraintSize({ minHeight: 44, minWidth: 44 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
+                  .padding({ left: 8, right: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(ERROR_BG)
+                  .border({ width: 0.75, color: ERROR })
+                  .opacity(this.busyUnknownId === item.id ? 0.55 : 1)
+                  .enabled(this.busyUnknownId.length === 0)
+                  .onClick((): void => {
+                    this.runUnknownTaskAction(item.id, 'abandon');
+                  })
+                }
+                .width('100%')
+              }
+              .width('100%')
+            }
+
+            if (this.hasStandardCardActions(item)) {
+              Row({ space: 8 }) {
+                if (item.channelKind === 'approval') {
+                  Row() {
+                    Text('前往处理 ›')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(INK)
+                      .maxLines(1)
+                      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                      .borderRadius(999)
+                      .backgroundColor(SURFACE)
+                      .border({ width: 0.75, color: accentEdge(this.accentColorStore) })
+                  }
+                  .constraintSize({ minHeight: 44, minWidth: 44 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
                   .onClick((): void => {
                     this.onFocusApproval();
                     this.onBackToChat();
                   })
-              } else if (item.conversationId.length > 0 && item.conversationId !== this.currentConversationId) {
-                Text('切到该对话 ›')
-                  .fontSize(11.5)
-                  .fontColor(this.accentColorStore)
-                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                  .borderRadius(999)
-                  .backgroundColor(accentSoftBg(this.accentColorStore))
+                } else if (item.conversationId.length > 0 && item.conversationId !== this.currentConversationId) {
+                  Row() {
+                    Text('切到该对话 ›')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(INK)
+                      .maxLines(1)
+                      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                      .borderRadius(999)
+                      .backgroundColor(SURFACE)
+                      .border({ width: 0.75, color: accentEdge(this.accentColorStore) })
+                  }
+                  .constraintSize({ minHeight: 44, minWidth: 44 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
                   .onClick((): void => {
                     this.onJumpToConversation(item.conversationId);
                   })
-              }
+                }
 
-              if (item.canFollowup) {
-                Text(this.followupItemId === item.id ? '收起补充' : '补充说明')
-                  .fontSize(11.5)
-                  .fontColor(this.accentColorStore)
-                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                  .borderRadius(999)
-                  .backgroundColor(SURFACE)
+                if (item.canFollowup) {
+                  Row() {
+                    Text(this.followupItemId === item.id ? '收起补充' : '补充说明')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(INK)
+                      .maxLines(1)
+                      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                      .borderRadius(999)
+                      .backgroundColor(SURFACE)
+                      .border({ width: 0.75, color: LINE2 })
+                  }
+                  .constraintSize({ minHeight: 44, minWidth: 44 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
                   .onClick((): void => {
                     if (this.followupItemId === item.id) {
                       this.followupItemId = '';
@@ -456,134 +662,161 @@ export struct AmberTaskCenterSheet {
                       this.followupText = '';
                     }
                   })
-              }
-
-              if (item.macPendingApproval !== undefined) {
-                Row({ space: 6 }) {
-                  Text('拒绝')
-                    .fontSize(11.5)
-                    .fontColor(ERROR)
-                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                    .borderRadius(999)
-                    .backgroundColor(SURFACE)
-                    .enabled(!this.busyAction)
-                    .onClick((): void => { this.decideMacApproval(item, false); })
-                  if (!item.macPendingApproval.highRisk) {
-                    Text('验证并批准')
-                      .fontSize(11.5)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor('#FFFFFF')
-                      .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                      .borderRadius(999)
-                      .backgroundColor(this.accentColorStore)
-                      .enabled(!this.busyAction)
-                      .onClick((): void => { this.decideMacApproval(item, true); })
-                  } else {
-                    Text('高风险 · 仅 Mac 可批')
-                      .fontSize(11)
-                      .fontColor(WARNING_FG)
-                  }
                 }
-              }
 
-              Blank()
+                Blank()
 
-              if (item.canStop) {
-                Text(item.stopRequested ? '停止中…' : '停止')
-                  .fontSize(11.5)
-                  .fontColor(ERROR)
-                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-                  .borderRadius(999)
-                  .backgroundColor(SURFACE)
+                if (item.canStop) {
+                  Row() {
+                    Text(item.stopRequested ? '停止中…' : '停止')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(ERROR)
+                      .maxLines(1)
+                      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                      .borderRadius(999)
+                      .backgroundColor(SURFACE)
+                      .border({ width: 0.75, color: ERROR })
+                  }
+                  .constraintSize({ minHeight: 44, minWidth: 44 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
+                  .opacity(item.stopRequested ? 0.5 : 1)
                   .enabled(!item.stopRequested)
                   .onClick((): void => { this.stopItem(item); })
-              }
-            }
-            .width('100%')
-
-            if (this.followupItemId === item.id) {
-              Row({ space: 6 }) {
-                TextInput({ text: this.followupText, placeholder: '输入补充说明，任务将在下一边界接收…' })
-                  .layoutWeight(1)
-                  .fontSize(12.5)
-                  .fontColor(INK)
-                  .backgroundColor(SURFACE)
-                  .borderRadius(10)
-                  .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                  .onChange((v: string): void => { this.followupText = v; })
-                Text(this.busyAction ? '发送中' : '发送')
-                  .fontSize(12)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#FFFFFF')
-                  .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                  .borderRadius(10)
-                  .backgroundColor(this.accentColorStore)
-                  .enabled(!this.busyAction && this.followupText.trim().length > 0)
-                  .onClick((): void => { this.submitInlineFollowup(); })
+                }
               }
               .width('100%')
-              .padding({ top: 4 })
+              .alignItems(VerticalAlign.Center)
+            }
+
+            if (item.macPendingApproval !== undefined) {
+              CloudDialogueSmartCard({
+                card: this.buildApprovalSmartCard(item, item.macPendingApproval),
+                busy: this.busyAction,
+                busyAction: this.busyApprovalAction,
+                onApprove: (): void => { this.decideMacApproval(item, true); },
+                onReject: (): void => { this.decideMacApproval(item, false); },
+                onRequestRevision: (card: CloudDialogueCardModel): void => {
+                  const targetLabel: string = card.targetSummary.length > 0 ? card.targetSummary : card.title;
+                  this.onStatusMessage(`请前往对话对「${targetLabel}」点名修改`);
+                  this.onBackToChat();
+                },
+              })
+            }
+
+            if (this.followupItemId === item.id) {
+              Row({ space: 8 }) {
+                TextInput({ text: this.followupText, placeholder: '输入补充说明，任务将在下一边界接收…' })
+                  .layoutWeight(1)
+                  .constraintSize({ minHeight: 44 })
+                  .fontSize(13)
+                  .fontColor(INK)
+                  .placeholderColor(INK2)
+                  .backgroundColor(SURFACE)
+                  .borderRadius(10)
+                  .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                  .onChange((v: string): void => { this.followupText = v; })
+
+                Row() {
+                  Text(this.busyAction ? '发送中' : '发送')
+                    .fontSize(12.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(ACCENT_INK)
+                    .maxLines(1)
+                }
+                .constraintSize({ minHeight: 44, minWidth: 64 })
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .padding({ left: 12, right: 12 })
+                .borderRadius(10)
+                .backgroundColor(this.accentColorStore)
+                .opacity(!this.busyAction && this.followupText.trim().length > 0 ? 1 : 0.45)
+                .enabled(!this.busyAction && this.followupText.trim().length > 0)
+                .onClick((): void => { this.submitInlineFollowup(); })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .padding({ top: 2 })
             }
           }
           .width('100%')
           .padding({ left: 12, right: 12, top: 10, bottom: 10 })
           .borderRadius(16)
           .backgroundColor(SURFACE2)
-        }, (item: UnifiedTaskCardItem): string => `${item.channelKind}-${item.id}-${item.bucket}-${item.stopRequested}-${item.updatedAt}`)
+        }, (item: UnifiedTaskCardItem): string =>
+          `${item.channelKind}-${item.id}-${item.bucket}-${item.stopRequested}-${item.updatedAt}-${this.busyUnknownId}-${this.busyUnknownAction}-${this.localBlockedApprovalIds.length}-${JSON.stringify(item.macPendingApproval ?? null)}`)
       }
       .width('100%')
     }
   }
 
-  build(): void {
+  @Builder
+  private SheetBody(): void {
     Column({ space: 10 }) {
-      Row() {
+      Row({ space: 4 }) {
         Text('任务中心')
           .fontSize(15)
           .fontWeight(FontWeight.Bold)
           .fontColor(INK)
         Text(this.cloudDialogue.paired ? ` · ☁️ ${this.cloudDialogue.gatewayName || 'Mac Gateway'}` : ' · 📱 仅本机')
-          .fontSize(11.5)
-          .fontColor(INK3)
+          .fontSize(12)
+          .fontColor(INK2)
           .layoutWeight(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text('定时与任务 ›')
-          .fontSize(12)
-          .fontColor(this.accentColorStore)
-          .onClick((): void => { this.onOpenTasksSettings(); })
+        Row() {
+          Text('定时与任务 ›')
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(INFO_FG)
+            .maxLines(1)
+        }
+        .constraintSize({ minHeight: 44 })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .padding({ left: 8, right: 2 })
+        .onClick((): void => { this.onOpenTasksSettings(); })
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       if (this.collectItems().length === 0) {
-        Column({ space: 6 }) {
+        Column({ space: 8 }) {
           Text('暂无进行中或待处理的任务')
-            .fontSize(13)
-            .fontColor(INK2)
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(INK)
             .width('100%')
           Text(this.cloudDialogue.paired
             ? '云端或本机发起较长任务后，可在此统一查看进展、补充说明或停止。'
             : '在本机对话发起耗时任务可并行运行；如需跨设备云端执行，可前往配对 Mac Gateway。')
-            .fontSize(12)
-            .fontColor(INK3)
+            .fontSize(12.5)
+            .fontColor(INK2)
+            .lineHeight(18)
             .width('100%')
           if (!this.cloudDialogue.paired) {
-            Text('配置 Mac Gateway ›')
-              .fontSize(12)
-              .fontColor(this.accentColorStore)
-              .padding({ top: 2 })
-              .onClick((): void => { this.onOpenGatewaySettings(); })
+            Row() {
+              Text('配置 Mac Gateway ›')
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(INFO_FG)
+            }
+            .constraintSize({ minHeight: 44 })
+            .alignItems(VerticalAlign.Center)
+            .onClick((): void => { this.onOpenGatewaySettings(); })
           }
         }
         .width('100%')
-        .padding(12)
+        .alignItems(HorizontalAlign.Start)
+        .padding(14)
         .borderRadius(16)
         .backgroundColor(SURFACE2)
       } else {
         Scroll() {
           Column({ space: 12 }) {
             this.TaskSection('需你处理', WARNING_FG, this.bucketItems(this.collectItems(), 'attention'))
-            this.TaskSection('后台运行中', this.accentColorStore, this.bucketItems(this.collectItems(), 'running'))
+            this.TaskSection('后台运行中', INFO_FG, this.bucketItems(this.collectItems(), 'running'))
             this.TaskSection('最近完成', SUCCESS_FG, this.bucketItems(this.collectItems(), 'recent'))
           }
           .width('100%')
@@ -595,5 +828,15 @@ export struct AmberTaskCenterSheet {
     .width('100%')
     .height('100%')
     .padding({ left: 16, right: 16, top: 4, bottom: 10 })
+  }
+
+  build(): void {
+    Column() {
+      ForEach([this.themeEpoch], (_epoch: number): void => {
+        this.SheetBody();
+      }, (epoch: number): string => `task-center:${epoch}:${this.accentColorStore}`)
+    }
+    .width('100%')
+    .height('100%')
   }
 }

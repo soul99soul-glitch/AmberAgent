@@ -1,5 +1,5 @@
 import type {
-  ProviderSetting, ProviderSettingGoogle, GoogleCatalogModel, GoogleModelCatalog, OpenAIAuthMode
+  ProviderSetting, ProviderSettingGoogle, GoogleCatalogModel, GoogleModelCatalog, OpenAIAuthMode, SiwcModelItem
 } from '@amber/chat-domain';
 import { openAIAuthHeaders } from '@amber/chat-domain';
 import type { HttpClient, AbortSignalLike } from '@amber/deepread-domain';
@@ -19,6 +19,7 @@ export interface ProviderModelCatalogPorts {
   saveModels?: () => void;
   httpClient: HttpClient;
   loadGoogleModelCatalog: (provider: ProviderSettingGoogle, signal: AbortSignalLike) => Promise<GoogleModelCatalog>;
+  fetchSiwcModels?: (providerId: string) => Promise<SiwcModelItem[]>;
 }
 
 @Observed
@@ -29,6 +30,7 @@ export class ProviderModelCatalogSession {
   private allFetchedIds: string[] = [];
   private googleCatalogController: EntryAbortController | null = null;
   private googleFetchedModels: GoogleCatalogModel[] = [];
+  private siwcFetchedModels: SiwcModelItem[] = [];
   private ports: ProviderModelCatalogPorts | null = null;
   private get deps(): ProviderModelCatalogPorts { return this.ports as ProviderModelCatalogPorts; }
   private get provider(): ProviderSetting | null { return this.deps.currentDraft().provider; }
@@ -46,12 +48,43 @@ export class ProviderModelCatalogSession {
   catalogModel(id: string): GoogleCatalogModel | undefined {
     return this.googleFetchedModels.find((model: GoogleCatalogModel): boolean => model.modelId === id);
   }
+  registerSiwcModels(models: SiwcModelItem[]): void {
+    this.siwcFetchedModels = models.slice();
+  }
+  siwcModelDisplayName(slug: string): string | undefined {
+    const hit: SiwcModelItem | undefined = this.siwcFetchedModels.find(
+      (item: SiwcModelItem): boolean => item.slug === slug);
+    return hit !== undefined ? hit.displayName : undefined;
+  }
 
   fetchModels(): void {
     const raw: ProviderSetting | null = this.provider;
     if (raw === null || this.fetchBusy) return;
     if (raw.type === 'google' && raw.authMode === 'api_key' && !raw.useServiceAccount && this.vertexAI) {
       this.fetchMsg = 'Vertex API Key 模式请手动填写模型 ID。';
+      return;
+    }
+    if (raw.type === 'openai' && this.authMode === 'chatgpt_siwc') {
+      if (this.deps.fetchSiwcModels === undefined) {
+        this.fetchMsg = '当前环境未挂载 ChatGPT 套餐模型目录。';
+        return;
+      }
+      this.fetchBusy = true;
+      this.fetchMsg = '正在拉取 ChatGPT 套餐模型…';
+      this.deps.fetchSiwcModels(raw.id).then((models: SiwcModelItem[]): void => {
+        this.fetchBusy = false;
+        this.siwcFetchedModels = models;
+        this.allFetchedIds = models.map((m: SiwcModelItem): string => m.slug);
+        this.syncFetchedIds();
+        this.fetchMsg = models.length === 0
+          ? '未返回可用模型（visibility=list）'
+          : (this.fetchedIds.length > 0
+            ? `发现 ${models.length} 个模型，${this.fetchedIds.length} 个可添加`
+            : `发现 ${models.length} 个模型，全部已在列表中`);
+      }).catch((e: Error): void => {
+        this.fetchBusy = false;
+        this.fetchMsg = `拉取失败：${e.message}`;
+      });
       return;
     }
     if (raw.type === 'openai' && (this.authMode === 'codex_oauth' || this.authMode === 'grok_oauth')) {

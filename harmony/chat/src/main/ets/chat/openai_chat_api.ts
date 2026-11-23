@@ -95,8 +95,8 @@ const errorFromFailureBody = (status: number, bodyRaw: string): Error => {
 };
 
 export const createOpenAIChatApi = (deps: OpenAIChatApiDeps): OpenAIChatApi => {
-  // useResponseApi=true → Responses 实现;chat_completions 路径不变
-  if (deps.setting.useResponseApi === true) {
+  // useResponseApi=true 或官方 ChatGPT SIWC 模式 → Responses 实现;chat_completions 路径不变
+  if (deps.setting.useResponseApi === true || deps.setting.authMode === 'chatgpt_siwc') {
     const responses = createOpenAIResponsesApi({
       http: deps.http,
       setting: deps.setting,

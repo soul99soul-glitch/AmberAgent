@@ -77,10 +77,15 @@ struct ChatProviderSettingsPage {
       promptAction.showToast({ message: '鸿蒙版暂不支持 Gemini OAuth 登录，请使用 API Key 预置', duration: 2200 });
       return;
     }
-    const provider: ProviderSetting = makeProviderSettingOpenAIVariant({
-      id: newId(), name: 'OpenAI Codex OAuth', brand: 'openai', authMode: 'codex_oauth',
-      baseUrl: openAIAuthModeFixedBaseUrl('codex_oauth') as string, useResponseApi: true,
-    });
+    const provider: ProviderSetting = kind === 'chatgpt_siwc'
+      ? makeProviderSettingOpenAIVariant({
+        id: newId(), name: 'OpenAI (ChatGPT)', brand: 'openai', authMode: 'chatgpt_siwc',
+        baseUrl: openAIAuthModeFixedBaseUrl('chatgpt_siwc') as string, useResponseApi: true,
+      })
+      : makeProviderSettingOpenAIVariant({
+        id: newId(), name: 'OpenAI Codex OAuth', brand: 'openai', authMode: 'codex_oauth',
+        baseUrl: openAIAuthModeFixedBaseUrl('codex_oauth') as string, useResponseApi: true,
+      });
     setPendingProvider(provider);
     const params: Record<string, string> = {};
     params['isNew'] = '1';

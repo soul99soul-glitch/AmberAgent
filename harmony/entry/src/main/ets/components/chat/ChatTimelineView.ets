@@ -7,7 +7,7 @@ import { ChatTimelineItem } from '../../platform_impl/chat/ChatTimelineDataSourc
 import { InteractiveMessageTimeline } from '../InteractiveMessageTimeline.ets';
 import { Icon } from '../ui/Icon.ets';
 import { ACCENT, INK, INK2, INK3, SURFACE2, LINE, MOTION_OVERLAY } from '../../design/tokens.ets';
-import type { ToolOutcomeResolution } from '@amber/chat-domain';
+import type { ToolOutcomeResolution, CloudDialogueCardModel } from '@amber/chat-domain';
 type MsgRow = ChatTimelineRow;
 const accentAlpha = (hex: string, alpha: number): string => {
   const value: string = hex.replace('#', '');
@@ -64,6 +64,12 @@ export struct ChatTimelineView {
   onNavigate: (kind: string, id: string) => void = (): void => {};
   onOpenTurnDetails: (headline: string, tools: UIMessagePartTool[], reasoning: string[]) => void =
     (_h: string, _t: UIMessagePartTool[], _r: string[]): void => {};
+  @Prop busyCloudCardKey: string = '';
+  @Prop busyCloudCardAction: string = '';
+  onApproveCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
+  onRejectCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
+  onReviseCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
+  onOpenTaskCenter: () => void = (): void => {};
 
   private previewScrollChanged(scrolling: boolean): void {
     if (AppStorage.get<boolean>('threePreviewScrolling') !== scrolling) {
@@ -95,6 +101,12 @@ export struct ChatTimelineView {
           onModifyImage: this.onModifyImage, onSmartUiDraft: this.onSmartUiDraft,
           onShowCompact: this.onShowCompact, onNavigate: this.onNavigate,
           onOpenTurnDetails: this.onOpenTurnDetails,
+          busyCloudCardKey: this.busyCloudCardKey,
+          busyCloudCardAction: this.busyCloudCardAction,
+          onApproveCloudCard: this.onApproveCloudCard,
+          onRejectCloudCard: this.onRejectCloudCard,
+          onReviseCloudCard: this.onReviseCloudCard,
+          onOpenTaskCenter: this.onOpenTaskCenter,
         })
       }
     }, (item: ChatTimelineItem): string => item.key)

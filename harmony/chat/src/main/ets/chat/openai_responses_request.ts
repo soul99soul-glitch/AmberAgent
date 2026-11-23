@@ -255,41 +255,204 @@ export const buildResponsesInput = (
   return out;
 };
 
+export const SIWC_PREVIEW_FORBIDDEN_FIELDS: ReadonlyArray<string> = [
+  'background',
+  'conversation',
+  'max_output_tokens',
+  'max_tool_calls',
+  'metadata',
+  'moderation',
+  'multi_agent',
+  'previous_response_id',
+  'prompt',
+  'prompt_cache_retention',
+  'safety_identifier',
+  'temperature',
+  'top_logprobs',
+  'top_p',
+  'truncation',
+  'user',
+];
+
+const SIWC_UNSUPPORTED_TOOL_TYPES: ReadonlyArray<string> = [
+  'image_generation',
+  'file_search',
+  'code_interpreter',
+  'computer',
+  'mcp',
+  'tool_search',
+  'programmatic_tool_calling',
+];
+
+const isJsonObject = (v: JsonValue | undefined): v is JsonObject =>
+  v !== undefined && v !== null && typeof v === 'object' && !Array.isArray(v);
+
+const isSiwcUnsupportedToolType = (toolType: string): boolean =>
+  SIWC_UNSUPPORTED_TOOL_TYPES.indexOf(toolType) >= 0 || toolType.startsWith('computer_use');
+
+const normalizeSiwcFunctionTool = (tool: JsonObject): JsonObject | null => {
+  const nameRaw: JsonValue | undefined = tool['name'];
+  if (typeof nameRaw !== 'string' || nameRaw.trim().length === 0) return null;
+  const out: JsonObject = {
+    type: 'function',
+    name: nameRaw.trim(),
+  };
+  const descRaw: JsonValue | undefined = tool['description'];
+  if (typeof descRaw === 'string') {
+    out['description'] = descRaw;
+  }
+  const paramsRaw: JsonValue | undefined = tool['parameters'];
+  if (isJsonObject(paramsRaw)) {
+    const normalizedParams: JsonObject = { ...paramsRaw };
+    if (typeof normalizedParams['type'] !== 'string') {
+      normalizedParams['type'] = 'object';
+    }
+    if (!isJsonObject(normalizedParams['properties'])) {
+      normalizedParams['properties'] = {};
+    }
+    out['parameters'] = normalizedParams;
+  } else {
+    out['parameters'] = { type: 'object', properties: {} };
+  }
+  if (typeof tool['strict'] === 'boolean') {
+    out['strict'] = tool['strict'];
+  }
+  return out;
+};
+
+const sanitizeSiwcToolItem = (tool: JsonValue): JsonObject | null => {
+  if (!isJsonObject(tool)) return null;
+  const rawType: JsonValue | undefined = tool['type'];
+  if (typeof rawType !== 'string' || rawType.trim().length === 0) return null;
+  const toolType: string = rawType.trim();
+  if (isSiwcUnsupportedToolType(toolType)) return null;
+  if (toolType === 'function') {
+    return normalizeSiwcFunctionTool(tool);
+  }
+  if (toolType === 'namespace') {
+    const nestedRaw: JsonValue | undefined = tool['tools'];
+    if (!Array.isArray(nestedRaw)) return null;
+    const cleanedNested: JsonValue[] = [];
+    for (const inner of nestedRaw) {
+      const sanitized: JsonValue | null = sanitizeSiwcToolItem(inner);
+      if (sanitized !== null) cleanedNested.push(sanitized);
+    }
+    if (cleanedNested.length === 0) return null;
+    return { ...tool, tools: cleanedNested };
+  }
+  return tool;
+};
+
+const sanitizeSiwcInputItems = (inputVal: JsonValue | undefined): JsonValue[] => {
+  if (typeof inputVal === 'string') return [{ role: 'user', content: inputVal }];
+  if (!Array.isArray(inputVal)) return [];
+  const out: JsonValue[] = [];
+  for (const item of inputVal) {
+    if (!isJsonObject(item)) {
+      out.push(item);
+      continue;
+    }
+    const itemType: string = typeof item['type'] === 'string' ? item['type'] as string : '';
+    if (/^(image_generation|file_search|code_interpreter|computer|tool_search)_call(_output)?$/.test(itemType)
+      || itemType === 'tool_search_output' || itemType.startsWith('mcp_')) continue;
+    if (itemType === 'additional_tools') {
+      const tools = Array.isArray(item.tools) ? item.tools.map(sanitizeSiwcToolItem).filter(isJsonObject) : [];
+      if (tools.length > 0) out.push({ ...item, role: 'developer', tools });
+      continue;
+    }
+    if (item['role'] === 'system') {
+      // SIWC Preview 禁止 { type: 'message', role: 'system' }，转为 developer role
+      const converted: JsonObject = { ...item, role: 'developer' };
+      out.push(converted);
+      continue;
+    }
+    out.push(item);
+  }
+  return out;
+};
+
+export const sanitizeSiwcResponsesRequestBody = (body: JsonObject): JsonObject => {
+  const out: JsonObject = { ...body };
+  for (const forbidden of SIWC_PREVIEW_FORBIDDEN_FIELDS) {
+    delete out[forbidden];
+  }
+  delete out['programmatic_tool_calling'];
+  out['store'] = false;
+  out['stream'] = true;
+
+  const input = sanitizeSiwcInputItems(out.input);
+  const local: JsonObject[] = [];
+  const topLevel: JsonObject[] = [];
+  if (Array.isArray(out.tools)) {
+    for (const tool of out.tools) {
+      const cleaned = sanitizeSiwcToolItem(tool);
+      if (cleaned === null) continue;
+      if (cleaned.type === 'function' || cleaned.type === 'custom') local.push(cleaned);
+      else topLevel.push(cleaned);
+    }
+    if (topLevel.length > 0) out.tools = topLevel;
+    else delete out.tools;
+  }
+  // Preserve local function names in calls and outputs without inventing a namespace.
+  if (local.length > 0) input.unshift({ type: 'additional_tools', role: 'developer', tools: local });
+  out.input = input;
+  const choice = out.tool_choice;
+  if (isJsonObject(choice) && typeof choice.type === 'string' && isSiwcUnsupportedToolType(choice.type)) {
+    delete out.tool_choice;
+  } else if (choice === 'required' && topLevel.length === 0
+    && !input.some(item => isJsonObject(item) && item.type === 'additional_tools')) {
+    delete out.tool_choice;
+  }
+  return out;
+};
+
 // ===== buildRequestBody =====
 
 export const buildResponsesRequestBody = (opts: BuildResponsesRequestOpts): JsonObject => {
   const { messages, params, setting, stream } = opts;
-  const host = hostOf(setting.baseUrl);
+  const isSiwc: boolean = setting.authMode === 'chatgpt_siwc';
+  const effectiveStream: boolean = isSiwc ? true : stream;
+  const host = hostOf(isSiwc ? 'https://api.openai.com/v1' : setting.baseUrl);
   const capabilities = resolveResponseProviderCapabilities(host);
-  const resume = opts.resume ?? null;
+  const resume = isSiwc ? null : (opts.resume ?? null);
   const model: ChatModel = params.model;
 
   const body: JsonObject = {
     model: model.modelId,
-    stream,
+    stream: effectiveStream,
   };
 
-  // store 门控:resume → true;image_generation 无 resume 时省略(服务端拒绝
+  // store 门控:SIWC 强制 false;resume → true;image_generation 无 resume 时省略(服务端拒绝
   // store=false);其余 → false(与 Android ResponseAPI.buildRequestBody 一致)
-  const hasImageGeneration = model.tools.indexOf('image_generation') >= 0;
-  if (resume !== null) {
+  const hasImageGeneration = !isSiwc && model.tools.indexOf('image_generation') >= 0;
+  if (isSiwc) {
+    body['store'] = false;
+  } else if (resume !== null) {
     body['store'] = true;
   } else if (!hasImageGeneration) {
     body['store'] = false;
   }
 
-  if (isModelAllowTemperature(model)) {
-    if (params.temperature !== null) body['temperature'] = params.temperature;
-    if (params.topP !== null) body['top_p'] = params.topP;
+  if (!isSiwc) {
+    if (isModelAllowTemperature(model)) {
+      if (params.temperature !== null) body['temperature'] = params.temperature;
+      if (params.topP !== null) body['top_p'] = params.topP;
+    }
+    if (params.maxTokens !== null) body['max_output_tokens'] = params.maxTokens;
   }
-  if (params.maxTokens !== null) body['max_output_tokens'] = params.maxTokens;
 
   const systemMessages = messages.filter((m: UIMessage): boolean => m.role === 'system');
   if (systemMessages.length > 0) {
-    const texts = systemMessages[0].parts
-      .filter((p: UIMessagePart): boolean => p.type === 'text')
-      .map((p: UIMessagePart): string => (p as UIMessagePartText).text);
-    body['instructions'] = texts.join('\n\n');
+    const texts: string[] = [];
+    const sources: UIMessage[] = isSiwc ? systemMessages : [systemMessages[0]];
+    for (const sysMsg of sources) {
+      for (const p of sysMsg.parts) {
+        if (p.type === 'text') texts.push((p as UIMessagePartText).text);
+      }
+    }
+    if (texts.length > 0) {
+      body['instructions'] = texts.join('\n\n');
+    }
   }
 
   body['input'] = buildResponsesInput(messages, opts.encodeImage);
@@ -321,7 +484,7 @@ export const buildResponsesRequestBody = (opts: BuildResponsesRequestOpts): Json
   for (const builtIn of model.tools) {
     if (builtIn === 'search') {
       toolDefinitions.push({ type: 'web_search' });
-    } else if (builtIn === 'image_generation') {
+    } else if (builtIn === 'image_generation' && !isSiwc) {
       toolDefinitions.push({ type: 'image_generation', model: 'gpt-image-2' });
     }
   }
@@ -336,11 +499,14 @@ export const buildResponsesRequestBody = (opts: BuildResponsesRequestOpts): Json
     delete clone['top_p'];
     out = clone;
   }
-  out = { ...out, stream };
+  out = { ...out, stream: effectiveStream };
   // An explicit resumable stream must keep running when its local connection drops.
-  if (resume !== null && stream) {
+  if (resume !== null && effectiveStream) {
     out['background'] = true;
     out['store'] = true;
+  }
+  if (isSiwc) {
+    return sanitizeSiwcResponsesRequestBody(out);
   }
   return out;
 };

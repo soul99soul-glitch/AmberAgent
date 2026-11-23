@@ -6,9 +6,10 @@
 //
 // 语义:get 无键 → null(由调用方落默认值);put 覆盖;delete 移除。
 
+import { readSiwcTokens } from './chatgpt_siwc_oauth.ts';
 import type { Assistant } from './assistant.ts';
 import { serializeAssistantList, parseAssistantList } from './assistant_serialize.ts';
-import type { ProviderSetting } from './provider_settings.ts';
+import type { ProviderSetting, ProviderSettingOpenAIVariant } from './provider_settings.ts';
 import { serializeProviderSettingList, parseProviderSettingList } from './provider_settings_serialize.ts';
 import type { McpServerConfig } from './mcp_config.ts';
 import { parseMcpServerConfigList, serializeMcpServerConfigList } from './mcp_config_serialize.ts';
@@ -75,7 +76,19 @@ export const saveProviders = (store: KeyValueStore, list: ProviderSetting[]): Pr
 export const loadProviders = async (store: KeyValueStore): Promise<ProviderSetting[] | null> => {
   const raw = await store.get(PROVIDERS_KEY);
   if (raw === null) return null;
-  return parseProviderSettingList(raw);
+  const list = parseProviderSettingList(raw);
+  // A shared provider definition may be restored on a device without this grant.
+  const attachSiwcStatus = async (provider: ProviderSettingOpenAIVariant): Promise<void> => {
+    provider.siwcHasDirectScope = (await readSiwcTokens(store, provider.id))?.hasDirectScope === true;
+  };
+  for (const provider of list) {
+    if (provider.type === 'openai' && provider.authMode === 'chatgpt_siwc') await attachSiwcStatus(provider);
+    for (const model of provider.models) {
+      const override = model.providerOverwrite;
+      if (override?.type === 'openai' && override.authMode === 'chatgpt_siwc') await attachSiwcStatus(override);
+    }
+  }
+  return list;
 };
 
 // D-116:mcpServers blob 键(Settings.kt:101 内嵌字段 → 独立 KV,D-016 同口径;

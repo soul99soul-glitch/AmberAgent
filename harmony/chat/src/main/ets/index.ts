@@ -378,6 +378,7 @@ export type { OpenAIChatApiDeps, OpenAIChatApi, CallOpts } from './chat/openai_c
 export {
   buildResponsesRequestBody, buildResponsesInput, supportsResponsesResume,
   resolveResponseProviderCapabilities, openAIResponsesReasoningEffort,
+  SIWC_PREVIEW_FORBIDDEN_FIELDS, sanitizeSiwcResponsesRequestBody,
 } from './chat/openai_responses_request.ts';
 export type {
   ResponseProviderCapabilities, ResponseCursor, ResponseResumeStore, ResponsesResumeRequest,
@@ -400,6 +401,31 @@ export {
   GROK_OAUTH_REDIRECT_URI, GROK_OAUTH_SCOPE, GROK_REFRESH_SKEW_MS,
 } from './chat/grok_oauth.ts';
 export type { GrokOAuthTokens, GrokAuthStatus, GrokAuthStatusCode, GrokTokenStore } from './chat/grok_oauth.ts';
+export {
+  SIWC_ISSUER, SIWC_AUTHORIZATION_ENDPOINT, SIWC_TOKEN_ENDPOINT,
+  SIWC_OPENID_CONFIG_ENDPOINT, SIWC_JWKS_ENDPOINT, SIWC_DEFAULT_REVOCATION_ENDPOINT,
+  SIWC_RESOURCE, SIWC_MODELS_ENDPOINT, SIWC_USAGE_SETTINGS_URL, SIWC_CALLBACK_PATH,
+  SIWC_DYNAMIC_CLIENT_ID, SIWC_AGENT_NAME_HINT, SIWC_DIRECT_SCOPE,
+  SIWC_SCOPES, SIWC_SCOPE_STRING, SIWC_REFRESH_SKEW_MS, SIWC_FALLBACK_TOKEN_LIFETIME_MS,
+  SIWC_USAGE_LIMIT_EXCEEDED_CODE, SIWC_USAGE_UNAVAILABLE_CODE,
+  SIWC_HOST_ID_STORAGE_KEY, siwcTokenStorageKey, siwcClientIdStorageKey, siwcSubjectStorageKey, siwcFirstConfirmShownKey,
+  ChatGptSiwcAuthError, ChatGptSiwcSessionManager,
+  formEncodeFields, parseSiwcScopes, hasSiwcDirectScope, isIssuedSiwcClientId,
+  isValidSiwcHostId, generateSiwcHostId, ensureSiwcHostId,
+  isValidSiwcLoopbackRedirectUri, buildSiwcAuthorizationRequest,
+  parseLoopbackHttpRequest, parseSiwcCallbackTarget, buildSiwcCallbackHtmlResponse,
+  decodeJwtParts, jwkRsaToSpkiDer, jwkEcToSpkiDer, ecdsaRawSignatureToDer,
+  parseJwksDocument, verifySiwcIdToken, parseSiwcModelsResponse,
+  extractSiwcUsageErrorCode, formatSiwcUsageErrorMessage, generatePkceRandomString,
+} from './chat/chatgpt_siwc_oauth.ts';
+export type {
+  ChatGptSiwcAuthErrorCode, ChatGptSiwcTokens, SiwcModelItem, SiwcJwk,
+  SiwcJwtSignatureVerifyInput, SiwcJwtSignatureVerifier,
+  SiwcAuthorizationBuildOpts, SiwcAuthorizationRequest,
+  SiwcCallbackParseResult, LoopbackHttpParseResult, VerifiedSiwcIdTokenClaims,
+  SiwcSignOutResult, SiwcExchangeParams, SiwcSessionManagerDeps,
+  DecodedJwtParts, RsaSpkiResult, EcSpkiResult,
+} from './chat/chatgpt_siwc_oauth.ts';
 
 // Kernel façade (Phase 3)
 export {
@@ -1527,3 +1553,21 @@ export type {
   WorkspaceUndoSnapshot, WorkspaceUndoPreState, WorkspaceUndoResult,
   WorkspaceUndoStoreDeps,
 } from './chat/tool_safety_net.ts';
+export {
+  CLOUD_DIALOGUE_VERSION_HEADER, CLOUD_DIALOGUE_CONTRACT_VERSION,
+  CLOUD_LOCAL_APPROVAL_NOTICE, CLOUD_DIALOGUE_CARD_METADATA_KEY,
+  isKnownCloudDialogueEventKind, buildCloudDialogueHeaders,
+  normalizeCloudDialogueRiskLevel, isRemoteApprovalForbidden,
+  isStopTooLate, isOutcomeUnknown, extractCloudDialogueSources,
+  normalizeCloudDialogueReceipt, normalizeCloudDialogueEvent,
+  extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
+  updateCloudDialogueCardStatus, buildCloudDialogueCardMetadata,
+  readCloudDialogueCardFromMetadata,
+} from './chat/cloud_dialogue_contract.ts';
+export type {
+  CloudDialogueInputState, CloudDialogueKnownEventKind, CloudDialogueEventKind,
+  CloudDialogueEventRole, CloudDialogueRiskLevel, CloudDialogueSourceRefInput,
+  CloudDialogueSourceRefEntry, CloudDialogueSourceChip, CloudDialogueApprovalPayload,
+  CloudDialogueReceipt, CloudDialogueEvent, CloudDialogueEventsPage,
+  CloudDialogueCardKind, CloudDialogueCardStatus, CloudDialogueCardModel,
+} from './chat/cloud_dialogue_contract.ts';

@@ -22,6 +22,12 @@ import type {
   VerifiedCloudImportKey,
   MacDecisionTrustContext,
   MacGatewayPendingApproval,
+  CloudDialogueInputState,
+  CloudDialogueEventKind,
+  CloudDialogueEventRole,
+  CloudDialogueReceipt,
+  CloudDialogueEvent,
+  CloudDialogueEventsPage,
 } from '@amber/chat-domain';
 import {
   normalizePendingApproval,
@@ -29,7 +35,27 @@ import {
   verifyCloudImportKey,
   buildCompactJwe,
   describeCloudConfigErrorCode,
+  CLOUD_DIALOGUE_VERSION_HEADER,
+  CLOUD_DIALOGUE_CONTRACT_VERSION,
+  CLOUD_LOCAL_APPROVAL_NOTICE,
+  buildCloudDialogueHeaders,
+  normalizeCloudDialogueReceipt,
+  normalizeCloudDialogueEvent,
 } from '@amber/chat-domain';
+
+export {
+  CLOUD_DIALOGUE_VERSION_HEADER,
+  CLOUD_DIALOGUE_CONTRACT_VERSION,
+  CLOUD_LOCAL_APPROVAL_NOTICE,
+};
+export type {
+  CloudDialogueInputState,
+  CloudDialogueEventKind,
+  CloudDialogueEventRole,
+  CloudDialogueReceipt,
+  CloudDialogueEvent,
+  CloudDialogueEventsPage,
+};
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'MacGateway';
@@ -63,6 +89,11 @@ export interface MacGatewayConnection {
   deviceId: string;
   token: string;
 }
+
+export const sameApprovalPairing = (current: MacGatewayConnection | null, source: MacGatewayConnection): boolean =>
+  current !== null && source.gatewayId.length > 0 &&
+  current.gatewayId === source.gatewayId && current.deviceId === source.deviceId &&
+  current.fingerprint === source.fingerprint && current.token === source.token;
 
 export interface MacGatewayGateway {
   id: string;
@@ -142,54 +173,20 @@ export interface CloudAgentSoulPutRequest {
   source: CloudAgentSoulWriteSource;
 }
 
-export type CloudDialogueInputState = 'received' | 'consumed' | 'cancelled';
-
-export type CloudDialogueEventKind =
-  | 'user_message'
-  | 'followup'
-  | 'stop_requested'
-  | 'assistant_reply'
-  | 'input_consumed'
-  | 'input_cancelled'
-  | 'process_event'
-  | 'task_result';
-
-export type CloudDialogueEventRole = 'user' | 'assistant' | 'system';
-
-export interface CloudDialogueReceipt {
-  eventId: string;
-  requestId: string;
-  topicId?: string | null;
-  workItemIds: string[];
-  state: CloudDialogueInputState;
-  replayed: boolean;
-}
-
-export interface CloudDialogueEvent {
-  seq: number;
-  id: string;
-  kind: CloudDialogueEventKind;
-  role: CloudDialogueEventRole;
-  text: string;
-  topicId?: string | null;
-  workItemId?: string | null;
-  outcome?: string | null;
-}
-
-export interface CloudDialogueEventsPage {
-  items: CloudDialogueEvent[];
-  nextCursor: number;
-  // C-SOUL-V1:轮询顺带返回最新 soulRevision
-  soulRevision?: number;
-}
-
 export interface CloudDialogueClientLike {
-  messages(requestId: string, text: string): Promise<CloudDialogueReceipt>;
-  inputs(workItemId: string, requestId: string, text: string): Promise<CloudDialogueReceipt>;
-  stop(workItemId: string, requestId: string): Promise<CloudDialogueReceipt>;
-  receipts(requestId: string): Promise<CloudDialogueReceipt>;
-  events(after?: number, limit?: number): Promise<CloudDialogueEventsPage>;
-  timeline?(limit?: number): Promise<CloudDialogueEventsPage>;
+  messages(requestId: string, text: string, conversationId?: string): Promise<CloudDialogueReceipt>;
+  inputs(workItemId: string, requestId: string, text: string, conversationId?: string): Promise<CloudDialogueReceipt>;
+  stop(workItemId: string, requestId: string, conversationId?: string): Promise<CloudDialogueReceipt>;
+  receipts(requestId: string, conversationId?: string): Promise<CloudDialogueReceipt>;
+  events(after?: number, limit?: number, conversationId?: string): Promise<CloudDialogueEventsPage>;
+  timeline?(limit?: number, conversationId?: string): Promise<CloudDialogueEventsPage>;
+  decide?(
+    sessionKey: string,
+    toolCallId: string,
+    allow: boolean,
+    trustContext: MacDecisionTrustContext,
+    canSendTrusted?: () => Promise<boolean>,
+  ): Promise<void>;
   getSoul?(): Promise<CloudAgentSoulPayload>;
   putSoul?(req: CloudAgentSoulPutRequest): Promise<CloudAgentSoulPayload>;
 }
@@ -215,6 +212,8 @@ interface PairResponse {
 
 interface ErrorBody {
   error?: string;
+  requiresLocalApproval?: boolean;
+  riskLevel?: string;
 }
 
 export type MacGatewayErrorKind = 'unreachable' | 'certificate' | 'unauthorized' | 'server' | 'invalid';
@@ -223,6 +222,12 @@ export class MacGatewayError extends Error {
   kind: MacGatewayErrorKind;
   statusCode: number;
   errorCode: string;
+  localApprovalRequired?: boolean;
+
+  get requiresMacApproval(): boolean {
+    return this.errorCode === 'local_approval_required' || this.errorCode === 'remote_approval_forbidden'
+      || (this.statusCode === 403 && this.localApprovalRequired === true);
+  }
 
   constructor(kind: MacGatewayErrorKind, message: string, statusCode: number = 0, errorCode: string = '') {
     super(message);
@@ -252,6 +257,9 @@ export const describeMacGatewayError = (e: Error): string => {
         || e.errorCode === 'configuration_unavailable' || e.errorCode === 'request_too_large'
         || e.errorCode === 'invalid_configuration') {
         return describeCloudConfigErrorCode(e.statusCode, e.errorCode);
+      }
+      if (e.requiresMacApproval) {
+        return CLOUD_LOCAL_APPROVAL_NOTICE;
       }
       if (e.statusCode === 404) return '连接的 Gateway 不支持云主对话（需升级 amber-gateway 至支持 /v2/dialogue 的版本）';
       return e.message;
@@ -342,7 +350,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     await this.send('POST', '/v1/unpair', '{}');
   }
 
-  async messages(requestId: string, text: string): Promise<CloudDialogueReceipt> {
+  async messages(requestId: string, text: string, conversationId?: string): Promise<CloudDialogueReceipt> {
     if (!isValidCloudRequestId(requestId)) {
       throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
     }
@@ -351,10 +359,15 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       throw new MacGatewayError('server', textError, 400, 'invalid_request');
     }
     const body: Record<string, string> = { 'requestId': requestId, 'text': text };
-    return this.parseJson<CloudDialogueReceipt>(await this.send('POST', '/v2/dialogue/messages', JSON.stringify(body)));
+    const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (convId.length > 0) body['conversationId'] = convId;
+    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(
+      await this.send('POST', '/v2/dialogue/messages', JSON.stringify(body), buildCloudDialogueHeaders()),
+    );
+    return normalizeCloudDialogueReceipt(raw);
   }
 
-  async inputs(workItemId: string, requestId: string, text: string): Promise<CloudDialogueReceipt> {
+  async inputs(workItemId: string, requestId: string, text: string, conversationId?: string): Promise<CloudDialogueReceipt> {
     const targetId: string = workItemId.trim();
     if (targetId.length === 0 || !isValidCloudRequestId(requestId)) {
       throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
@@ -364,39 +377,88 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       throw new MacGatewayError('server', textError, 400, 'invalid_request');
     }
     const body: Record<string, string> = { 'requestId': requestId, 'text': text };
+    const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (convId.length > 0) body['conversationId'] = convId;
     const path: string = `/v2/work-items/${encodeURIComponent(targetId)}/inputs`;
-    return this.parseJson<CloudDialogueReceipt>(await this.send('POST', path, JSON.stringify(body)));
+    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(
+      await this.send('POST', path, JSON.stringify(body), buildCloudDialogueHeaders()),
+    );
+    return normalizeCloudDialogueReceipt(raw);
   }
 
-  async stop(workItemId: string, requestId: string): Promise<CloudDialogueReceipt> {
+  async stop(workItemId: string, requestId: string, conversationId?: string): Promise<CloudDialogueReceipt> {
     const targetId: string = workItemId.trim();
     if (targetId.length === 0 || !isValidCloudRequestId(requestId)) {
       throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
     }
     const body: Record<string, string> = { 'requestId': requestId };
+    const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (convId.length > 0) body['conversationId'] = convId;
     const path: string = `/v2/work-items/${encodeURIComponent(targetId)}/stop`;
-    return this.parseJson<CloudDialogueReceipt>(await this.send('POST', path, JSON.stringify(body)));
+    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(
+      await this.send('POST', path, JSON.stringify(body), buildCloudDialogueHeaders()),
+    );
+    return normalizeCloudDialogueReceipt(raw);
   }
 
-  async receipts(requestId: string): Promise<CloudDialogueReceipt> {
+  async receipts(requestId: string, conversationId?: string): Promise<CloudDialogueReceipt> {
     if (!isValidCloudRequestId(requestId)) {
       throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
     }
-    const path: string = `/v2/dialogue/receipts/${encodeURIComponent(requestId)}`;
-    return this.parseJson<CloudDialogueReceipt>(await this.send('GET', path, undefined));
+    const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
+    const query: string = convId.length > 0 ? `?conversationId=${encodeURIComponent(convId)}` : '';
+    const path: string = `/v2/dialogue/receipts/${encodeURIComponent(requestId)}${query}`;
+    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(
+      await this.send('GET', path, undefined, buildCloudDialogueHeaders()),
+    );
+    return normalizeCloudDialogueReceipt(raw);
   }
 
-  async events(after: number = 0, limit: number = 100): Promise<CloudDialogueEventsPage> {
+  async events(after: number = 0, limit: number = 100, conversationId?: string): Promise<CloudDialogueEventsPage> {
     const safeAfter: number = Math.max(0, Math.floor(after));
     const safeLimit: number = Math.max(1, Math.min(200, Math.floor(limit)));
-    const path: string = `/v2/dialogue/events?after=${safeAfter}&limit=${safeLimit}`;
-    return this.parseJson<CloudDialogueEventsPage>(await this.send('GET', path, undefined));
+    const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
+    const convQuery: string = convId.length > 0 ? `&conversationId=${encodeURIComponent(convId)}` : '';
+    const path: string = `/v2/dialogue/events?after=${safeAfter}&limit=${safeLimit}${convQuery}`;
+    const page: CloudDialogueEventsPage = this.parseJson<CloudDialogueEventsPage>(
+      await this.send('GET', path, undefined, buildCloudDialogueHeaders()),
+    );
+    const items: CloudDialogueEvent[] = Array.isArray(page.items)
+      ? page.items.map((item: CloudDialogueEvent): CloudDialogueEvent => normalizeCloudDialogueEvent(item))
+      : [];
+    const normalized: CloudDialogueEventsPage = {
+      items: items,
+      nextCursor: typeof page.nextCursor === 'number' && Number.isFinite(page.nextCursor) ? page.nextCursor : safeAfter,
+    };
+    if (typeof page.soulRevision === 'number') normalized.soulRevision = page.soulRevision;
+    if (typeof page.conversationId === 'string' && page.conversationId.trim().length > 0) {
+      normalized.conversationId = page.conversationId.trim();
+    }
+    if (typeof page.epoch === 'number' && Number.isFinite(page.epoch)) normalized.epoch = page.epoch;
+    return normalized;
   }
 
-  async timeline(limit: number = 50): Promise<CloudDialogueEventsPage> {
+  async timeline(limit: number = 50, conversationId?: string): Promise<CloudDialogueEventsPage> {
     const safeLimit: number = Math.max(1, Math.min(200, Math.floor(limit)));
-    const path: string = `/v2/dialogue/timeline?limit=${safeLimit}`;
-    return this.parseJson<CloudDialogueEventsPage>(await this.send('GET', path, undefined));
+    const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
+    const convQuery: string = convId.length > 0 ? `&conversationId=${encodeURIComponent(convId)}` : '';
+    const path: string = `/v2/dialogue/timeline?limit=${safeLimit}${convQuery}`;
+    const page: CloudDialogueEventsPage = this.parseJson<CloudDialogueEventsPage>(
+      await this.send('GET', path, undefined, buildCloudDialogueHeaders()),
+    );
+    const items: CloudDialogueEvent[] = Array.isArray(page.items)
+      ? page.items.map((item: CloudDialogueEvent): CloudDialogueEvent => normalizeCloudDialogueEvent(item))
+      : [];
+    const normalized: CloudDialogueEventsPage = {
+      items: items,
+      nextCursor: typeof page.nextCursor === 'number' && Number.isFinite(page.nextCursor) ? page.nextCursor : 0,
+    };
+    if (typeof page.soulRevision === 'number') normalized.soulRevision = page.soulRevision;
+    if (typeof page.conversationId === 'string' && page.conversationId.trim().length > 0) {
+      normalized.conversationId = page.conversationId.trim();
+    }
+    if (typeof page.epoch === 'number' && Number.isFinite(page.epoch)) normalized.epoch = page.epoch;
+    return normalized;
   }
 
   async getSoul(): Promise<CloudAgentSoulPayload> {
@@ -504,8 +566,10 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       if (response.statusCode === 401) throw new MacGatewayError('unauthorized', 'unauthorized', 401, 'unauthorized');
       let message: string = `HTTP ${response.statusCode}`;
       let errorCode: string = '';
+      let localApprovalRequired: boolean | undefined;
       try {
         const parsed: ErrorBody = JSON.parse(text) as ErrorBody;
+        localApprovalRequired = parsed.riskLevel === 'L3' ? true : parsed.requiresLocalApproval;
         if (parsed.error !== undefined) {
           message = parsed.error;
           errorCode = parsed.error;
@@ -513,7 +577,9 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       } catch (_e) {
         // 非 JSON 错误体沿用 HTTP 状态码
       }
-      throw new MacGatewayError('server', message, response.statusCode, errorCode);
+      const error = new MacGatewayError('server', message, response.statusCode, errorCode);
+      error.localApprovalRequired = localApprovalRequired ?? (path === '/v1/amber/decision' && response.statusCode === 403);
+      throw error;
     }
     throw sawPinMismatch ? new MacGatewayError('certificate', 'certificate mismatch')
       : new MacGatewayError('unreachable', 'unreachable');
