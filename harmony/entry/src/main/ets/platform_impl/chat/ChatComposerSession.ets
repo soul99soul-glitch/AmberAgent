@@ -5,8 +5,8 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { util } from '@kit.ArkTS';
 import type { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { Conversation, UIMessage, UIMessagePart, PendingUserMessage, PendingUserMessageMode, KeyValueStore, ChatTimelineRow, ImageGuardSettings, VisionModelHealth, DeepReadOpenEvent, MentionRoleItem, JevCompletionNotice, JevCompletionFacts, JevVerificationComposerAction } from '@amber/chat-domain';
-import { currentMessages, toText, loadSearchPrefs, SearchSettings, firstImageBlockingIssueForSend, inspectImageAttachment, imageAttachmentBlocksSend, appendSmartUiContinuation, isExplicitSmartUiContinuation, appendSmartUiDraft, jevUnverifiedChanges, jevVerificationComposerAction, pendingPreviewText, triageInboundTurn, makeUIMessage, toMessageNode, patchConversation, nowIso } from '@amber/chat-domain';
+import type { ActiveTaskStatusSummary, Conversation, FastInterjectionClassifier, LiveInterjectionDecision, UIMessage, UIMessagePart, PendingUserMessage, PendingUserMessageMode, KeyValueStore, ChatTimelineRow, ImageGuardSettings, VisionModelHealth, DeepReadOpenEvent, MentionRoleItem, JevCompletionNotice, JevCompletionFacts, JevVerificationComposerAction } from '@amber/chat-domain';
+import { currentMessages, toText, loadSearchPrefs, SearchSettings, firstImageBlockingIssueForSend, inspectImageAttachment, imageAttachmentBlocksSend, appendSmartUiContinuation, isExplicitSmartUiContinuation, appendSmartUiDraft, jevUnverifiedChanges, jevVerificationComposerAction, resolveLiveInterjection, withInterjectionMetadata, makeUIMessage, toMessageNode, patchConversation, nowIso } from '@amber/chat-domain';
 import type { ChatProviderChoice } from '../../di/ChatRuntimeContracts.ets';
 import type { ConversationRunService, ConversationRunCommand, ConversationRunSnapshot, ConversationEditCommand, ConversationSendCommand } from '../ConversationRunService.ets';
 import type { SmartUiContinuationCapture } from './ChatSmartUiSession.ets';
@@ -22,12 +22,6 @@ export interface PendingDoc {
   url: string;
   fileName: string;
   mime: string;
-}
-
-// D-048:排队消息 chip 视图模型
-export interface PendingChipRow {
-  id: string;
-  preview: string;
 }
 
 const QUICK_MESSAGES_KEY: string = 'quick_messages';
@@ -101,8 +95,6 @@ export class ChatComposerSession {
   subAgentMode: string = 'roster';
   imageGenConfigured: boolean = false;
   ocrSeed: OcrSeed | null = null;
-  pendingRows: PendingChipRow[] = [];
-  queueSheetOpen: boolean = false;
   inputFocused: boolean = false;
   private ports: ChatComposerPorts | null = null;
   private pageAlive: boolean = false;
@@ -117,7 +109,7 @@ export class ChatComposerSession {
   private set errorMsg(value: string) { this.deps.error(value); }
   start(ports: ChatComposerPorts): void { this.ports = ports; this.pageAlive = true; this.pageVisible = true; }
   show(): void { this.pageVisible = true; }
-  hide(): void { this.pageVisible = false; this.inputFocused = false; this.sendPreflightSeq++; this.sendPrechecking = false; this.flushInputDraft(); this.queueSheetOpen = false; }
+  hide(): void { this.pageVisible = false; this.inputFocused = false; this.sendPreflightSeq++; this.sendPrechecking = false; this.flushInputDraft(); }
   dispose(): void { this.hide(); this.pageAlive = false; this.invalidatePicker(true); }
   setInputFocused(focused: boolean): void { this.inputFocused = focused; }
   setInputText(value: string): void {
@@ -398,10 +390,8 @@ export class ChatComposerSession {
     return false;
   }
 
-  syncPendingRows(): void {
-    this.pendingRows = this.pendingQueue.map(
-      (m: PendingUserMessage): PendingChipRow => ({ id: m.id, preview: pendingPreviewText(m) }));
-  }
+  // 已移除排队消息 chips 展示；保留空方法兼容既有监听回调。
+  syncPendingRows(): void {}
 
   restorePendingMessage(id: string): void {
     const owner: string = this.conversation?.id ?? '';
@@ -429,7 +419,6 @@ export class ChatComposerSession {
         ? [this.inputText, restoredText].filter((part: string): boolean => part.length > 0).join('\n')
         : restoredText;
       this.setInputText(nextText);
-      this.queueSheetOpen = false;
       return true;
     }).catch((error: Error): void => { if (this.pageAlive && this.conversation?.id === owner) this.errorMsg = error.message; });
   }
@@ -649,7 +638,7 @@ export class ChatComposerSession {
     if (action.send) this.send();
   }
 
-  async send(explicitQueueMode?: PendingUserMessageMode): Promise<void> {
+  async send(): Promise<void> {
     if (this.materializingImages || this.sendPrechecking) return;
     const text: string = this.inputText.trim();
     if ((text.length === 0 && this.pendingImages.length === 0 && this.pendingDocs.length === 0) ||
@@ -677,11 +666,17 @@ export class ChatComposerSession {
     if (cloud?.switchingMode) return;
     const wasCloud: boolean = cloud?.isActiveMode() ?? false;
     const followupId: string = cloud?.followupTargetWorkItemId ?? '';
-    const hadLocalWork: boolean = !wasCloud && (this.sending || (cloud?.runningTasks().length ?? 0) > 0);
-    const triage = triageInboundTurn(sendText, acceptedImages.length > 0 || acceptedDocs.length > 0, false);
     this.ports?.clearSuggestions?.();
     this.sendPrechecking = true;
     const sequence: number = ++this.sendPreflightSeq;
+    let clearedComposer: boolean = false;
+    const clearComposerOnce = (): void => {
+      if (clearedComposer) return;
+      clearedComposer = true;
+      if (this.pageAlive && this.conversation?.id === owner) {
+        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs);
+      }
+    };
     try {
       if (editingNodeId.length === 0 && wasCloud && cloud !== null) {
         await this.sendCloudText(cloud, sendText, owner, acceptedText, acceptedImages, acceptedDocs);
@@ -692,72 +687,90 @@ export class ChatComposerSession {
       if (!await this.prepareLocalEpisode(owner, sequence, cloud, wasCloud, followupId, editingNodeId) ||
         this.editingNodeId !== editingNodeId || this.editingMessageId !== editingMessageId ||
         !this.deps.continuationCurrent(continuation)) return;
-      if (hadLocalWork && explicitQueueMode === undefined && editingNodeId.length === 0 &&
-        !this.sending && (cloud?.runningTasks().length ?? 0) === 0 && triage.route !== 'independent') {
-        this.errorMsg = '之前的任务已结束，输入已保留。';
-        return;
-      }
       this.deps.dismissKeyboard();
       if (this.sending && editingNodeId.length === 0) {
-        if (explicitQueueMode !== undefined) {
-          await this.enqueuePendingParts(inputParts, true, explicitQueueMode);
+        const hasAttachments: boolean = acceptedImages.length > 0 || acceptedDocs.length > 0;
+        const snap: ConversationRunSnapshot | null = this.deps.runService.snapshot(owner);
+        const summary: ActiveTaskStatusSummary = this.deps.runService.activeRunStatusSummary?.(owner) ?? {
+          taskId: snap?.runId ?? '',
+          title: this.conversation?.title?.trim() || '当前任务',
+          phase: snap?.phase === 'executing_tools' ? 'executing_tools'
+            : (snap?.phase === 'awaiting_approval' ? 'awaiting_approval' : 'thinking'),
+          stageText: snap?.liveActivity?.title || snap?.liveActivity?.toolName
+            || (snap?.phase === 'executing_tools' ? '正在执行工具' : '正在思考分析'),
+          activeToolName: snap?.liveActivity?.toolName ?? '',
+          elapsedSeconds: 0,
+          activeTaskCount: 1,
+        };
+        const execClassify = this.deps.runService.getExecution?.().classifyLiveInterjection;
+        const classifier: FastInterjectionClassifier | null = execClassify !== undefined
+          ? {
+            classify: (prompt: string, timeoutMs: number): Promise<string> =>
+              execClassify(owner, prompt, timeoutMs),
+          }
+          : null;
+        clearComposerOnce();
+        const decision: LiveInterjectionDecision = await resolveLiveInterjection({
+          rawText: sendText,
+          hasAttachments,
+          hasExplicitTarget: false,
+          summary,
+          classifier,
+        });
+        if (decision.route === 'stop') {
+          const activeRunId: string = this.deps.runService.snapshot(owner)?.runId ?? '';
+          if (activeRunId.length > 0) {
+            this.deps.runService.cancel(owner, activeRunId);
+          }
+          const replyText: string = activeRunId.length > 0
+            ? (decision.replyText || '已停止当前任务。')
+            : '任务已结束。';
+          await this.deps.runService.mutateStoredConversation(owner, (latest: Conversation): Conversation => patchConversation(latest, {
+            messageNodes: latest.messageNodes.concat([
+              toMessageNode(makeUIMessage('user', inputParts)),
+              toMessageNode(makeUIMessage(
+                'assistant',
+                withInterjectionMetadata([{ type: 'text', text: replyText, metadata: null }], 'stop'),
+                { finishedAt: nowIso() },
+              )),
+            ]),
+            updateAt: nowIso(),
+          }));
+        } else if (decision.route === 'status') {
+          await this.deps.runService.mutateStoredConversation(owner, (latest: Conversation): Conversation => patchConversation(latest, {
+            messageNodes: latest.messageNodes.concat([
+              toMessageNode(makeUIMessage('user', inputParts)),
+              toMessageNode(makeUIMessage(
+                'assistant',
+                withInterjectionMetadata([{ type: 'text', text: decision.replyText, metadata: null }], 'status'),
+                { finishedAt: nowIso() },
+              )),
+            ]),
+            updateAt: nowIso(),
+          }));
+        } else if (decision.route === 'independent' && cloud !== null && cloud.isLocalAsyncReady()) {
+          await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce);
+        } else if (decision.route === 'independent') {
+          await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP');
         } else {
-          if (triage.route === 'stop') {
-            const snap: ConversationRunSnapshot | null = this.deps.runService.snapshot(owner);
-            const activeRunId: string = snap?.runId ?? '';
-            if (activeRunId.length > 0) {
-              this.deps.runService.cancel(owner, activeRunId);
-            }
-            const replyText: string = activeRunId.length > 0 ? '已停止当前任务。' : '任务已结束。';
-            await this.deps.runService.mutateStoredConversation(owner, (latest: Conversation): Conversation => patchConversation(latest, {
-              messageNodes: latest.messageNodes.concat([
-                toMessageNode(makeUIMessage('user', inputParts)),
-                toMessageNode(makeUIMessage('assistant', [{ type: 'text', text: replyText, metadata: null }], { finishedAt: nowIso() })),
-              ]),
-              updateAt: nowIso(),
-            }));
-          } else if (triage.route === 'status') {
-            const snap: ConversationRunSnapshot | null = this.deps.runService.snapshot(owner);
-            const stage: string = snap?.liveActivity?.title
-              || snap?.liveActivity?.toolName
-              || (snap?.phase === 'executing_tools' ? '正在执行工具' : '正在生成回复');
-            await this.deps.runService.mutateStoredConversation(owner, (latest: Conversation): Conversation => patchConversation(latest, {
-              messageNodes: latest.messageNodes.concat([
-                toMessageNode(makeUIMessage('user', inputParts)),
-                toMessageNode(makeUIMessage('assistant', [{ type: 'text', text: `当前进展：${stage}。`, metadata: null }], { finishedAt: nowIso() })),
-              ]),
-              updateAt: nowIso(),
-            }));
-          } else if (triage.route === 'independent' && cloud !== null && cloud.isLocalAsyncReady()) {
-            const sent: boolean = await cloud.submitLocalComposer(owner, inputParts, sendText);
-            if (sent && this.pageAlive && this.conversation?.id === owner) {
-              this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs);
-            }
-            return;
+          if (this.deps.runService.submitLiveSteer !== undefined) {
+            await this.deps.runService.submitLiveSteer(owner, inputParts);
           } else {
-            const targetMode: PendingUserMessageMode = triage.route === 'independent' ? 'FOLLOWUP' : 'STEER';
-            await this.enqueuePendingParts(inputParts, true, targetMode);
+            await this.enqueuePendingParts(inputParts, true, 'STEER');
           }
         }
-        if (this.pageAlive && this.conversation?.id === owner) {
-          this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs);
-        }
         return;
       }
-      if (editingNodeId.length === 0 && explicitQueueMode === undefined && cloud !== null && cloud.isLocalAsyncReady()) {
-        const sent: boolean = await cloud.submitLocalComposer(owner, inputParts, sendText);
-        if (sent && this.pageAlive && this.conversation?.id === owner) {
-          this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs);
-        }
+      if (editingNodeId.length === 0 && cloud !== null && cloud.isLocalAsyncReady()) {
+        const sent: boolean = await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce);
+        if (sent) clearComposerOnce();
         return;
       }
-      if (this.sending) await this.enqueuePendingParts(inputParts, true, explicitQueueMode ?? 'FOLLOWUP');
+      if (this.sending) await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP');
       else if (editingNodeId.length > 0) {
         if (!this.sendEdit(text)) return;
       } else if (!this.sendParts(inputParts)) return;
-      if (this.pageAlive && this.conversation?.id === owner) {
-        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs);
-      }
+      clearComposerOnce();
     } catch (error) {
       if (this.pageAlive && this.conversation?.id === owner) this.errorMsg = (error as Error).message;
     } finally {

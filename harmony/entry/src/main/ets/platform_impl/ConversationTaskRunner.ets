@@ -1,15 +1,18 @@
 import type { Context } from '@kit.AbilityKit';
 import type {
+  ActiveTaskPhaseKind, ActiveTaskStatusSummary,
   Conversation, MessageNode, UIMessage, UIMessagePart,
-  UIMessagePartReasoning, UIMessagePartTool, KeyValueStore,
-  ChatTurnDeps, ToolLoopOptions, ChatKernelHost, SandboxActivityUiState,
+  UIMessagePartTool, KeyValueStore,
+  ChatTurnDeps, ToolLoopExecutionStage, ToolLoopOptions, ChatKernelHost, SandboxActivityUiState,
+  FastInterjectionClassifier, LiveInterjectionDecision,
 } from '@amber/chat-domain';
 import {
   newId, nowIso, currentMessages, makeUIMessage, makeMessageNode, toMessageNode,
   patchConversation, applyStopGeneration, createChatKernelHost, runAgenticToolLoop,
   conversationHasPendingTools, applyUserInputRegexes, finishReasoning, finishPendingTools,
-  cancelToolByUser, toText, withFollowupReceiptMetadata,
+  cancelToolByUser, toText, withFollowupReceiptMetadata, withInterjectionMetadata,
   markInterruptedSideEffectToolsUnknown, humanToolActivityPhrase,
+  classifyInboundTurnFastLocal, resolveLiveInterjection, buildLocalInterjectionReply,
   type FollowupReceiptState,
 } from '@amber/chat-domain';
 import { EntryAbortController } from './EntryAbortController.ets';
@@ -64,10 +67,37 @@ interface PersistedLocalAsyncState {
   inputs: LocalTaskInputRecord[];
 }
 
+export interface ExistingUserMessageAnchor {
+  userNodeId: string;
+  userMessageId: string;
+  insertAfterNodeId?: string;
+}
+
+export interface LiveInterjectionSubmitOptions {
+  fallbackConversation?: Conversation | null;
+  explicitTargetTaskId?: string;
+  onUserMessagePersisted?: () => void;
+  timeoutMs?: number;
+}
+
+export interface LiveInterjectionResult {
+  route: 'new_task' | 'stop' | 'status' | 'steer' | 'independent';
+  decision: LiveInterjectionDecision | null;
+  taskId: string;
+}
+
 interface PendingFollowupPayload {
   requestId: string;
   parts: UIMessagePart[];
   text: string;
+  userNodeId: string;
+  userMessageId: string;
+  anchorNodeId: string;
+}
+
+interface ConsumedFollowupBundle {
+  messages: UIMessage[];
+  anchorNodeId: string;
 }
 
 interface ActiveLocalTaskExecution {
@@ -76,6 +106,11 @@ interface ActiveLocalTaskExecution {
   controller: EntryAbortController;
   kernel: ChatKernelHost | null;
   tracker: GenerationProgressTracker;
+  startedAt: number;
+  stageKind: ActiveTaskPhaseKind;
+  activeToolName: string;
+  steerListeners: Array<() => void>;
+  draftWithdrawn: boolean;
   releaseGuard: () => void;
   unsubscribeActivity: (() => void) | null;
   done: Promise<void>;
@@ -96,6 +131,21 @@ const summarizeTaskTitle = (rawText: string, parts: UIMessagePart[]): string => 
 const formatLocalFollowupUserText = (text: string, state: LocalTaskInputState, taskId: string): string => {
   const targetLabel: string = taskId.length > 0 ? ` · 任务 ${shortWorkItemId(taskId)}` : '';
   return `[补充说明${targetLabel}]\n${text}\n\n— ${formatCloudInputStateBadge('followup', state, taskId)}`;
+};
+
+const insertNodesAfterId = (
+  conversation: Conversation, anchorNodeId: string, toInsert: MessageNode[],
+): Conversation => {
+  const nodes: MessageNode[] = conversation.messageNodes.slice();
+  const idx: number = anchorNodeId.length > 0
+    ? nodes.findIndex((node: MessageNode): boolean => node.id === anchorNodeId)
+    : -1;
+  if (idx >= 0) {
+    nodes.splice(idx + 1, 0, ...toInsert);
+  } else {
+    for (const item of toInsert) nodes.push(item);
+  }
+  return patchConversation(conversation, { messageNodes: nodes, updateAt: nowIso() });
 };
 
 const replaceNodeMessageById = (
@@ -271,6 +321,40 @@ export class ConversationTaskRunner {
       t.conversationId === conversationId && (t.status === 'running' || t.status === 'queued'));
   }
 
+  getActiveTaskSummary(conversationId: string, preferredTaskId: string = ''): ActiveTaskStatusSummary | null {
+    const activeTasks: LocalTaskRecord[] = this.activeAndQueuedTasksForConversation(conversationId);
+    if (activeTasks.length === 0) return null;
+    let focused: LocalTaskRecord | undefined = preferredTaskId.length > 0
+      ? activeTasks.find((t: LocalTaskRecord): boolean => t.taskId === preferredTaskId)
+      : undefined;
+    if (focused === undefined) {
+      const runningOnly: LocalTaskRecord[] = activeTasks.filter((t: LocalTaskRecord): boolean => t.status === 'running');
+      focused = runningOnly.length > 0 ? runningOnly[runningOnly.length - 1] : activeTasks[activeTasks.length - 1];
+    }
+    const exec: ActiveLocalTaskExecution | undefined = this.activeExecutions.get(focused.taskId);
+    const phase: ActiveTaskPhaseKind = focused.status === 'queued'
+      ? 'queued'
+      : (exec !== undefined ? exec.stageKind : 'thinking');
+    const startedAt: number = exec !== undefined ? exec.startedAt : focused.createdAt;
+    return {
+      taskId: focused.taskId,
+      title: focused.title,
+      phase,
+      stageText: focused.progressText,
+      activeToolName: exec !== undefined ? exec.activeToolName : '',
+      elapsedSeconds: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+      activeTaskCount: activeTasks.length,
+    };
+  }
+
+  private notifySteerSignal(taskId: string): void {
+    const active: ActiveLocalTaskExecution | undefined = this.activeExecutions.get(taskId);
+    if (active === undefined || active.controller.signal.aborted) return;
+    for (const listener of active.steerListeners.slice()) {
+      try { listener(); } catch (_e) { /* Listener isolation. */ }
+    }
+  }
+
   inputsForConversation(conversationId: string): LocalTaskInputRecord[] {
     return this.inputs.filter((i: LocalTaskInputRecord): boolean => i.conversationId === conversationId);
   }
@@ -389,13 +473,14 @@ export class ConversationTaskRunner {
     parts: UIMessagePart[],
     rawText: string,
     fallbackConversation: Conversation | null = null,
+    existingAnchor: ExistingUserMessageAnchor | null = null,
   ): Promise<LocalTaskRecord> {
     const taskId: string = newId();
     this.pendingAdmissions.set(taskId, conversationId);
     try {
       await this.ensureHydrated();
       await this.runService.waitForSubAgentWakeup(conversationId);
-      return await this.admitQuestion(taskId, conversationId, parts, rawText, fallbackConversation);
+      return await this.admitQuestion(taskId, conversationId, parts, rawText, fallbackConversation, existingAnchor);
     } finally {
       this.pendingAdmissions.delete(taskId);
       this.emit();
@@ -405,6 +490,7 @@ export class ConversationTaskRunner {
   private async admitQuestion(
     taskId: string, conversationId: string, parts: UIMessagePart[], rawText: string,
     fallbackConversation: Conversation | null,
+    existingAnchor: ExistingUserMessageAnchor | null = null,
   ): Promise<LocalTaskRecord> {
     const repo = this.runService.getStorage().repository;
     if (fallbackConversation !== null && fallbackConversation.id === conversationId) {
@@ -418,8 +504,12 @@ export class ConversationTaskRunner {
     const initialStatus: LocalTaskStatus = willQueue ? 'queued' : 'running';
     const initialProgress: string = willQueue ? '排队等待并发槽位 [queued]' : '正在思考';
 
-    const userMsg: UIMessage = makeUIMessage('user', parts);
-    const userNode: MessageNode = toMessageNode(userMsg);
+    const userMsg: UIMessage = existingAnchor !== null
+      ? makeUIMessage('user', parts, { id: existingAnchor.userMessageId })
+      : makeUIMessage('user', parts);
+    const userNode: MessageNode = existingAnchor !== null
+      ? makeMessageNode([userMsg], 0, existingAnchor.userNodeId)
+      : toMessageNode(userMsg);
     const assistantMsg: UIMessage = makeUIMessage('assistant', []);
     const assistantNode: MessageNode = toMessageNode(assistantMsg);
 
@@ -441,11 +531,17 @@ export class ConversationTaskRunner {
       updatedAt: now,
     };
 
-    await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
-      patchConversation(latest, {
-        messageNodes: latest.messageNodes.concat([userNode, assistantNode]),
-        updateAt: nowIso(),
-      }));
+    if (existingAnchor !== null) {
+      const anchorAfter: string = existingAnchor.insertAfterNodeId ?? existingAnchor.userNodeId;
+      await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
+        insertNodesAfterId(latest, anchorAfter, [assistantNode]));
+    } else {
+      await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
+        patchConversation(latest, {
+          messageNodes: latest.messageNodes.concat([userNode, assistantNode]),
+          updateAt: nowIso(),
+        }));
+    }
 
     this.tasks.push(task);
     this.inputs.push(inputRecord);
@@ -461,6 +557,254 @@ export class ConversationTaskRunner {
     return task;
   }
 
+  private async launchTerminalBoundaryContinuation(
+    conversationId: string,
+    parts: UIMessagePart[],
+    cleanText: string,
+    anchor: ExistingUserMessageAnchor,
+    followupRecord: LocalTaskInputRecord | null = null,
+    targetTaskId: string = '',
+  ): Promise<LocalTaskRecord> {
+    if (followupRecord !== null) {
+      followupRecord.state = 'consumed';
+      followupRecord.updatedAt = Date.now();
+      await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
+        updateFollowupReceiptById(latest, followupRecord.messageId, 'applied', followupRecord.requestId, targetTaskId),
+      ).catch((): null => null);
+    }
+    return await this.submitQuestion(conversationId, parts, cleanText, null, anchor);
+  }
+
+  async submitLiveInterjection(
+    conversationId: string,
+    parts: UIMessagePart[],
+    rawText: string,
+    options: LiveInterjectionSubmitOptions = {},
+  ): Promise<LiveInterjectionResult> {
+    await this.ensureHydrated();
+    const fallbackConversation: Conversation | null = options.fallbackConversation ?? null;
+    const explicitTargetTaskId: string = options.explicitTargetTaskId?.trim() ?? '';
+    const cleanText: string = rawText.trim();
+    const baseParts: UIMessagePart[] = parts.length > 0
+      ? parts.slice()
+      : [{ type: 'text', text: cleanText, metadata: null }];
+    const hasAttachments: boolean = baseParts.some((p: UIMessagePart): boolean => p.type !== 'text');
+    const activeLocal: LocalTaskRecord[] = this.activeAndQueuedTasksForConversation(conversationId);
+
+    if (activeLocal.length === 0) {
+      const created: LocalTaskRecord = await this.submitQuestion(
+        conversationId, baseParts, cleanText, fallbackConversation);
+      options.onUserMessagePersisted?.();
+      return { route: 'new_task', decision: null, taskId: created.taskId };
+    }
+
+    const runningOnly: LocalTaskRecord[] = activeLocal.filter((t: LocalTaskRecord): boolean => t.status === 'running');
+    const focusedTask: LocalTaskRecord = (explicitTargetTaskId.length > 0
+      ? activeLocal.find((t: LocalTaskRecord): boolean => t.taskId === explicitTargetTaskId)
+      : undefined) ?? (runningOnly.length > 0 ? runningOnly[runningOnly.length - 1] : activeLocal[activeLocal.length - 1]);
+    const hasExplicitTarget: boolean = explicitTargetTaskId.length > 0;
+    const fastLocal = classifyInboundTurnFastLocal(cleanText, hasAttachments, hasExplicitTarget);
+
+    // 1. 明确停止 / 显式独立新任务前缀：零延迟本地直通
+    if (fastLocal.decided && fastLocal.route === 'stop') {
+      const targets: LocalTaskRecord[] = fastLocal.stopAll ? activeLocal : [focusedTask];
+      let stoppedCount: number = 0;
+      for (const item of targets) {
+        if (await this.stopTask(conversationId, item.taskId)) stoppedCount++;
+      }
+      const replyText: string = stoppedCount === 0
+        ? '任务已结束。'
+        : (fastLocal.stopAll ? '已停止全部任务。' : '已停止当前任务。');
+      const userMsg: UIMessage = makeUIMessage('user', baseParts);
+      const replyMsg: UIMessage = makeUIMessage(
+        'assistant',
+        withInterjectionMetadata([{ type: 'text', text: replyText, metadata: null }], 'stop'),
+        { finishedAt: nowIso() },
+      );
+      await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
+        patchConversation(latest, {
+          messageNodes: latest.messageNodes.concat([toMessageNode(userMsg), toMessageNode(replyMsg)]),
+          updateAt: nowIso(),
+        }));
+      options.onUserMessagePersisted?.();
+      this.emit();
+      return {
+        route: 'stop',
+        decision: { route: 'stop', stopAll: fastLocal.stopAll, replyText, source: 'local_fast' },
+        taskId: focusedTask.taskId,
+      };
+    }
+
+    if (fastLocal.decided && fastLocal.route === 'independent') {
+      const created: LocalTaskRecord = await this.submitQuestion(
+        conversationId, baseParts, cleanText, fallbackConversation);
+      options.onUserMessagePersisted?.();
+      return {
+        route: 'independent',
+        decision: { route: 'independent', stopAll: false, replyText: '', source: 'local_fast' },
+        taskId: created.taskId,
+      };
+    }
+
+    // 2. 其余运行中消息：立即上屏并清空输入框，再并行/轻量快通道分流（1.6s 超时回退本地）
+    const repo = this.runService.getStorage().repository;
+    if (fallbackConversation !== null && fallbackConversation.id === conversationId) {
+      const existing: Conversation | null = await repo.getById(conversationId);
+      if (existing === null) await repo.save(fallbackConversation);
+    }
+    const userMsg: UIMessage = makeUIMessage('user', baseParts);
+    const userNode: MessageNode = toMessageNode(userMsg);
+    const persisted: Conversation | null = await this.runService.mutateStoredConversation(
+      conversationId,
+      (latest: Conversation): Conversation => patchConversation(latest, {
+        messageNodes: latest.messageNodes.concat([userNode]),
+        updateAt: nowIso(),
+      }),
+    );
+    if (persisted === null) throw new Error('会话已不存在，无法发送消息');
+    options.onUserMessagePersisted?.();
+
+    const summary: ActiveTaskStatusSummary = this.getActiveTaskSummary(conversationId, focusedTask.taskId) ?? {
+      taskId: focusedTask.taskId,
+      title: focusedTask.title,
+      phase: 'thinking',
+      stageText: focusedTask.progressText || '正在处理中',
+      activeToolName: '',
+      elapsedSeconds: Math.max(0, Math.floor((Date.now() - focusedTask.createdAt) / 1000)),
+      activeTaskCount: activeLocal.length,
+    };
+    const execution = this.runService.getExecution();
+    const classifier: FastInterjectionClassifier | null = execution.classifyLiveInterjection !== undefined
+      ? {
+        classify: (prompt: string, timeoutMs: number): Promise<string> =>
+          execution.classifyLiveInterjection!(conversationId, prompt, timeoutMs),
+      }
+      : null;
+
+    const decision: LiveInterjectionDecision = await resolveLiveInterjection({
+      rawText: cleanText,
+      hasAttachments,
+      hasExplicitTarget,
+      summary,
+      classifier,
+      timeoutMs: options.timeoutMs,
+    });
+
+    if (decision.route === 'status') {
+      const latestSummary: ActiveTaskStatusSummary | null = this.getActiveTaskSummary(conversationId, focusedTask.taskId);
+      const replyText: string = decision.replyText.length > 0
+        ? decision.replyText
+        : buildLocalInterjectionReply('status', false, latestSummary ?? summary);
+      const statusMsg: UIMessage = makeUIMessage(
+        'assistant',
+        withInterjectionMetadata([{ type: 'text', text: replyText, metadata: null }], 'status'),
+        { finishedAt: nowIso() },
+      );
+      await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
+        insertNodesAfterId(latest, userNode.id, [toMessageNode(statusMsg)]));
+      this.emit();
+      return { route: 'status', decision, taskId: focusedTask.taskId };
+    }
+
+    if (decision.route === 'stop') {
+      const currentActive: LocalTaskRecord[] = this.activeAndQueuedTasksForConversation(conversationId);
+      const targets: LocalTaskRecord[] = decision.stopAll ? currentActive : [focusedTask];
+      let stoppedCount: number = 0;
+      for (const item of targets) {
+        if (await this.stopTask(conversationId, item.taskId)) stoppedCount++;
+      }
+      const replyText: string = stoppedCount === 0
+        ? '任务已结束。'
+        : (decision.replyText.length > 0
+          ? decision.replyText
+          : (decision.stopAll ? '已停止全部任务。' : '已停止当前任务。'));
+      const stopMsg: UIMessage = makeUIMessage(
+        'assistant',
+        withInterjectionMetadata([{ type: 'text', text: replyText, metadata: null }], 'stop'),
+        { finishedAt: nowIso() },
+      );
+      await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
+        insertNodesAfterId(latest, userNode.id, [toMessageNode(stopMsg)]));
+      this.emit();
+      return { route: 'stop', decision, taskId: focusedTask.taskId };
+    }
+
+    if (decision.route === 'independent') {
+      const created: LocalTaskRecord = await this.submitQuestion(
+        conversationId, baseParts, cleanText, fallbackConversation,
+        { userNodeId: userNode.id, userMessageId: userMsg.id },
+      );
+      return { route: 'independent', decision, taskId: created.taskId };
+    }
+
+    // decision.route === 'steer'：先落盘极简即时确认气泡，再向目标任务注入抢占/吸收；若目标刚结束则自动续答。
+    const requestId: string = newId();
+    const ackText: string = decision.replyText.length > 0
+      ? decision.replyText
+      : buildLocalInterjectionReply('steer', false, summary);
+    const ackMsg: UIMessage = makeUIMessage(
+      'assistant',
+      withInterjectionMetadata([{ type: 'text', text: ackText, metadata: null }], 'ack'),
+      { finishedAt: nowIso() },
+    );
+    const ackNode: MessageNode = toMessageNode(ackMsg);
+    await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation => {
+      let nextConv: Conversation = updateFollowupReceiptById(
+        latest, userMsg.id, 'queued', requestId, focusedTask.taskId);
+      nextConv = insertNodesAfterId(nextConv, userNode.id, [ackNode]);
+      return nextConv;
+    });
+
+    const now: number = Date.now();
+    const inputRecord: LocalTaskInputRecord = {
+      requestId, taskId: focusedTask.taskId, conversationId,
+      kind: 'followup', text: cleanText, state: 'received',
+      messageId: userMsg.id, updatedAt: now,
+    };
+    this.inputs.push(inputRecord);
+
+    if (focusedTask.stopRequested) {
+      inputRecord.state = 'cancelled';
+      await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
+        updateFollowupReceiptById(latest, userMsg.id, 'not_applied', requestId, focusedTask.taskId));
+      await this.persistState();
+      this.emit();
+      return { route: 'steer', decision, taskId: focusedTask.taskId };
+    }
+
+    if (focusedTask.status !== 'running' && focusedTask.status !== 'queued') {
+      // 终态边界：原任务在快通道分流窗口内恰好结束 → 自动续答，绝不丢用户输入
+      const continued: LocalTaskRecord = await this.launchTerminalBoundaryContinuation(
+        conversationId,
+        baseParts,
+        cleanText,
+        { userNodeId: userNode.id, userMessageId: userMsg.id, insertAfterNodeId: ackNode.id },
+        inputRecord,
+        focusedTask.taskId,
+      );
+      await this.persistState();
+      this.emit();
+      return { route: 'steer', decision, taskId: continued.taskId };
+    }
+
+    const queue: PendingFollowupPayload[] = this.pendingFollowups.get(focusedTask.taskId) ?? [];
+    queue.push({
+      requestId,
+      parts: baseParts,
+      text: cleanText,
+      userNodeId: userNode.id,
+      userMessageId: userMsg.id,
+      anchorNodeId: ackNode.id,
+    });
+    this.pendingFollowups.set(focusedTask.taskId, queue);
+    focusedTask.progressText = sanitizeSingleLineProgress('已收到补充，正在调整计划…');
+    focusedTask.updatedAt = now;
+    await this.persistState();
+    this.emit();
+    this.notifySteerSignal(focusedTask.taskId);
+    return { route: 'steer', decision, taskId: focusedTask.taskId };
+  }
+
   async submitFollowup(
     conversationId: string,
     targetTaskId: string,
@@ -470,7 +814,7 @@ export class ConversationTaskRunner {
     await this.ensureHydrated();
     const task: LocalTaskRecord | undefined = this.tasks.find(
       (t: LocalTaskRecord): boolean => t.taskId === targetTaskId && t.conversationId === conversationId);
-    if (task === undefined || (task.status !== 'running' && task.status !== 'queued') || task.stopRequested) {
+    if (task === undefined || task.stopRequested) {
       throw new Error('目标任务已结束或正在停止，无法追加补充说明');
     }
     const requestId: string = newId();
@@ -496,16 +840,34 @@ export class ConversationTaskRunner {
       messageId: userDisplayMsg.id, updatedAt: now,
     };
     this.inputs.push(inputRecord);
-    if (task.stopRequested || (task.status !== 'running' && task.status !== 'queued')) {
+    if (task.stopRequested) {
       inputRecord.state = 'cancelled';
       await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
         updateFollowupReceiptById(latest, inputRecord.messageId, 'not_applied', requestId, targetTaskId));
+    } else if (task.status !== 'running' && task.status !== 'queued') {
+      // 终态边界自动续答：目标任务刚好自然结束，复用稳定 userMessageId 发起续答
+      await this.launchTerminalBoundaryContinuation(
+        conversationId,
+        baseParts,
+        cleanText,
+        { userNodeId: userNode.id, userMessageId: userDisplayMsg.id },
+        inputRecord,
+        targetTaskId,
+      );
     } else {
       const queue: PendingFollowupPayload[] = this.pendingFollowups.get(targetTaskId) ?? [];
-      queue.push({ requestId, parts: baseParts, text: cleanText });
+      queue.push({
+        requestId,
+        parts: baseParts,
+        text: cleanText,
+        userNodeId: userNode.id,
+        userMessageId: userDisplayMsg.id,
+        anchorNodeId: userNode.id,
+      });
       this.pendingFollowups.set(targetTaskId, queue);
-      task.progressText = sanitizeSingleLineProgress('已收到补充说明，将在下一推理边界消费…');
+      task.progressText = sanitizeSingleLineProgress('已收到补充说明，正在调整计划…');
       task.updatedAt = now;
+      this.notifySteerSignal(targetTaskId);
     }
     await this.persistState();
     this.emit();
@@ -624,7 +986,9 @@ export class ConversationTaskRunner {
     const done: Promise<void> = new Promise<void>((resolve): void => { resolveDone = resolve; });
     const active: ActiveLocalTaskExecution = {
       taskId: task.taskId, conversationId: task.conversationId, controller, kernel: null,
-      tracker: new GenerationProgressTracker(), releaseGuard, unsubscribeActivity: null, done, resolveDone,
+      tracker: new GenerationProgressTracker(),
+      startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [], draftWithdrawn: false,
+      releaseGuard, unsubscribeActivity: null, done, resolveDone,
     };
     this.activeExecutions.set(task.taskId, active);
     this.reportTaskKeepAlive(active, task.title, true);
@@ -635,6 +999,7 @@ export class ConversationTaskRunner {
         active.unsubscribeActivity();
         active.unsubscribeActivity = null;
       }
+      active.steerListeners.length = 0;
       this.reportTaskKeepAlive(active, task.title, false);
       this.activeExecutions.delete(task.taskId);
       this.initialTaskParts.delete(task.taskId);
@@ -675,14 +1040,15 @@ export class ConversationTaskRunner {
 
   private async consumeFollowupsForTask(
     task: LocalTaskRecord, context: DetachedConversationContext,
-  ): Promise<UIMessage[]> {
-    if (task.stopRequested || context.signal.aborted) return [];
+  ): Promise<ConsumedFollowupBundle> {
+    if (task.stopRequested || context.signal.aborted) return { messages: [], anchorNodeId: '' };
     const payloads: PendingFollowupPayload[] = this.pendingFollowups.get(task.taskId) ?? [];
-    if (payloads.length === 0) return [];
+    if (payloads.length === 0) return { messages: [], anchorNodeId: '' };
     this.pendingFollowups.delete(task.taskId);
 
     const acceptedMessages: UIMessage[] = [];
     const consumedRecords: LocalTaskInputRecord[] = [];
+    let lastAnchorNodeId: string = '';
     const execution = this.runService.getExecution();
     for (const payload of payloads) {
       const rec: LocalTaskInputRecord | undefined = this.inputs.find(
@@ -692,8 +1058,11 @@ export class ConversationTaskRunner {
         applyUserInputRegexes(payload.parts, context.seed.runtime.assistant.regexes));
       acceptedMessages.push(makeUIMessage('user', transformed, { id: rec.messageId }));
       consumedRecords.push(rec);
+      lastAnchorNodeId = payload.anchorNodeId || payload.userNodeId;
     }
-    if (task.stopRequested || context.signal.aborted || consumedRecords.length === 0) return [];
+    if (task.stopRequested || context.signal.aborted || consumedRecords.length === 0) {
+      return { messages: [], anchorNodeId: '' };
+    }
     const now: number = Date.now();
     const stored: Conversation | null = await this.runService.mutateStoredConversation(
       task.conversationId, (latest: Conversation): Conversation | null => {
@@ -704,7 +1073,9 @@ export class ConversationTaskRunner {
         }
         return next;
       });
-    if (stored === null || task.stopRequested || context.signal.aborted) return [];
+    if (stored === null || task.stopRequested || context.signal.aborted) {
+      return { messages: [], anchorNodeId: '' };
+    }
     for (const rec of consumedRecords) {
       rec.state = 'consumed';
       rec.updatedAt = now;
@@ -713,7 +1084,7 @@ export class ConversationTaskRunner {
     task.updatedAt = now;
     await this.persistState();
     this.emit();
-    return acceptedMessages;
+    return { messages: acceptedMessages, anchorNodeId: lastAnchorNodeId };
   }
 
   private async executeTask(task: LocalTaskRecord, active: ActiveLocalTaskExecution): Promise<void> {
@@ -734,15 +1105,19 @@ export class ConversationTaskRunner {
       );
     };
 
-    // Grok Bot 式中途插话续跑：消费插话后把前段已输出的回复封口留在插话上方，
-    // 并在插话气泡正下方新建续跑助手节点接管后续流式输出与进度指示。
+    // Grok Bot 式中途插话续跑：消费插话后把前段已提交的回复封口留在插话上方（若前段仅是未提交草稿则撤回移除），
+    // 并在插话/即时确认气泡正下方新建续跑助手节点接管后续流式输出与进度指示。
     const consumeAndAdvanceSegment = async (): Promise<UIMessage[]> => {
       if (context === null || workingConversation === null) return [];
-      const consumed: UIMessage[] = await this.consumeFollowupsForTask(task, context);
+      const consumedBundle = await this.consumeFollowupsForTask(task, context);
+      const consumed: UIMessage[] = consumedBundle.messages;
       if (consumed.length === 0 || task.stopRequested || active.controller.signal.aborted) return [];
       const currentMsgs: UIMessage[] = currentMessages(workingConversation);
       const fromWorking: UIMessage[] = currentMsgs.slice(segmentStartIndex);
-      const priorMessages: UIMessage[] = fromWorking.length > 0 ? fromWorking : latestGeneratedMessages;
+      const priorMessages: UIMessage[] = active.draftWithdrawn
+        ? fromWorking
+        : (fromWorking.length > 0 ? fromWorking : latestGeneratedMessages);
+      active.draftWithdrawn = false;
       const priorHasContent: boolean = priorMessages.some(
         (msg: UIMessage): boolean => msg.role === 'assistant' && msg.parts.length > 0);
       const oldAssistantNodeId: string = task.assistantNodeId;
@@ -750,6 +1125,7 @@ export class ConversationTaskRunner {
       const nextAssistantMsg: UIMessage = makeUIMessage('assistant', [], { finishedAt: null });
       const nextAssistantNode: MessageNode = toMessageNode(nextAssistantMsg);
       const consumedIds: Set<string> = new Set<string>(consumed.map((m: UIMessage): string => m.id));
+      const preferredAnchorNodeId: string = consumedBundle.anchorNodeId;
 
       await this.runService.mutateStoredConversation(task.conversationId, (latest: Conversation): Conversation => {
         let nextConv: Conversation = latest;
@@ -764,10 +1140,14 @@ export class ConversationTaskRunner {
           });
         }
         const nodes: MessageNode[] = nextConv.messageNodes.slice();
-        let anchorIdx: number = -1;
-        for (let i: number = 0; i < nodes.length; i++) {
-          if (nodes[i].messages.some((m: UIMessage): boolean => consumedIds.has(m.id))) {
-            anchorIdx = i;
+        let anchorIdx: number = preferredAnchorNodeId.length > 0
+          ? nodes.findIndex((n: MessageNode): boolean => n.id === preferredAnchorNodeId)
+          : -1;
+        if (anchorIdx < 0) {
+          for (let i: number = 0; i < nodes.length; i++) {
+            if (nodes[i].messages.some((m: UIMessage): boolean => consumedIds.has(m.id))) {
+              anchorIdx = i;
+            }
           }
         }
         if (anchorIdx >= 0) {
@@ -831,6 +1211,30 @@ export class ConversationTaskRunner {
           }
         },
         consumeSteer: (): Promise<UIMessage[]> => consumeAndAdvanceSegment(),
+        hasPendingSteer: (): boolean => (this.pendingFollowups.get(task.taskId)?.length ?? 0) > 0,
+        subscribeSteerSignal: (listener: () => void): (() => void) => {
+          active.steerListeners.push(listener);
+          return (): void => {
+            const idx: number = active.steerListeners.indexOf(listener);
+            if (idx >= 0) active.steerListeners.splice(idx, 1);
+          };
+        },
+        onExecutionStageChange: (stage: ToolLoopExecutionStage): void => {
+          active.stageKind = stage.kind;
+          active.activeToolName = stage.toolName ?? '';
+          if (stage.kind === 'executing_tools' && stage.toolName !== undefined && stage.toolName.length > 0) {
+            task.progressText = sanitizeSingleLineProgress(`正在执行 ${stage.toolName}`);
+            task.updatedAt = Date.now();
+            this.emit();
+          }
+        },
+        onStepPreempted: (): void => {
+          active.draftWithdrawn = true;
+          latestGeneratedMessages = workingConversation !== null
+            ? currentMessages(workingConversation).slice(segmentStartIndex)
+            : [];
+          projectToStoredConversation(false, '').catch((): null => null);
+        },
       };
 
       context = new DetachedConversationContext(
@@ -840,6 +1244,10 @@ export class ConversationTaskRunner {
         if (activity === null || task.stopRequested) return;
         const rawTitle: string = activity.title.trim();
         const isReadableTitle: boolean = rawTitle.length > 0 && !/^[a-z0-9_.:/-]+$/i.test(rawTitle);
+        if (activity.toolName !== undefined && activity.toolName.trim().length > 0) {
+          active.stageKind = 'executing_tools';
+          active.activeToolName = activity.toolName.trim();
+        }
         task.progressText = sanitizeSingleLineProgress(
           isReadableTitle ? (rawTitle.startsWith('正在') ? rawTitle : `正在${rawTitle}`) : '正在查资料');
         task.updatedAt = Date.now();
@@ -866,6 +1274,19 @@ export class ConversationTaskRunner {
       };
 
       const loop: ToolLoopOptions = await execution.buildToolLoop(context);
+      const boundContext: DetachedConversationContext = context;
+      if (loop.hasPendingSteer === undefined) {
+        loop.hasPendingSteer = (): boolean => boundContext.hasPendingSteer();
+      }
+      if (loop.subscribeSteerSignal === undefined) {
+        loop.subscribeSteerSignal = (onSteer: () => void): (() => void) => boundContext.subscribeSteerSignal(onSteer);
+      }
+      if (loop.onExecutionStageChange === undefined) {
+        loop.onExecutionStageChange = (stage: ToolLoopExecutionStage): void => { boundContext.onExecutionStageChange(stage); };
+      }
+      if (loop.onStepPreempted === undefined) {
+        loop.onStepPreempted = (): void => { boundContext.onStepPreempted(); };
+      }
       if (active.controller.signal.aborted || task.stopRequested) throw new Error('任务已取消');
 
       const host: ChatKernelHost = createChatKernelHost({ onPhase: (): void => {} });
@@ -911,10 +1332,15 @@ export class ConversationTaskRunner {
       }
       const finalAssistant: UIMessage = combineTaskGeneratedAssistantMessage(
         task.assistantMessageId, latestGeneratedMessages, '[已完成]', true);
+      const latePayloads: PendingFollowupPayload[] = (this.pendingFollowups.get(task.taskId) ?? []).slice();
+      this.pendingFollowups.delete(task.taskId);
+      const lateRequestIds: Set<string> = new Set<string>(
+        latePayloads.map((payload: PendingFollowupPayload): string => payload.requestId));
+
       task.status = 'completed';
       const unconsumed: LocalTaskInputRecord[] = this.inputs.filter(
         (input: LocalTaskInputRecord): boolean => input.taskId === task.taskId &&
-          input.kind === 'followup' && input.state === 'received');
+          input.kind === 'followup' && input.state === 'received' && !lateRequestIds.has(input.requestId));
       if (unconsumed.length > 0) {
         await this.runService.mutateStoredConversation(task.conversationId, (latest: Conversation): Conversation => {
           let next: Conversation = latest;
@@ -934,6 +1360,37 @@ export class ConversationTaskRunner {
       task.updatedAt = Date.now();
       await this.persistState();
       this.emit();
+
+      // 终态边界自动续答：若在最终收尾落盘期间有新插话落入，自动发起一次续答，绝不丢用户输入。
+      if (latePayloads.length > 0 && !task.stopRequested && !active.controller.signal.aborted) {
+        const lastLate: PendingFollowupPayload = latePayloads[latePayloads.length - 1];
+        const mergedParts: UIMessagePart[] = [];
+        const mergedTexts: string[] = [];
+        for (const payload of latePayloads) {
+          for (const p of payload.parts) mergedParts.push(p);
+          if (payload.text.trim().length > 0) mergedTexts.push(payload.text.trim());
+          const rec: LocalTaskInputRecord | undefined = this.inputs.find(
+            (item: LocalTaskInputRecord): boolean => item.requestId === payload.requestId);
+          if (rec !== undefined) {
+            rec.state = 'consumed';
+            rec.updatedAt = Date.now();
+            await this.runService.mutateStoredConversation(task.conversationId, (latest: Conversation): Conversation =>
+              updateFollowupReceiptById(latest, rec.messageId, 'applied', rec.requestId, task.taskId),
+            ).catch((): null => null);
+          }
+        }
+        await this.submitQuestion(
+          task.conversationId,
+          mergedParts,
+          mergedTexts.join('\n'),
+          null,
+          {
+            userNodeId: lastLate.userNodeId,
+            userMessageId: lastLate.userMessageId,
+            insertAfterNodeId: lastLate.anchorNodeId || lastLate.userNodeId,
+          },
+        );
+      }
 
       if (finalStored !== null && context !== null &&
         this.activeAndQueuedTasksForConversation(task.conversationId).length === 0) {

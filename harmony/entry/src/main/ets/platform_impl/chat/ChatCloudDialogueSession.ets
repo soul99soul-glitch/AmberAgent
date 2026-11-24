@@ -5,7 +5,7 @@ import type {
 import {
   makeUIMessage, makeMessageNode, toMessageNode,
   patchConversation, newId, nowIso,
-  isUpfrontCloudAcknowledgement, triageInboundTurn,
+  isUpfrontCloudAcknowledgement,
   CLOUD_LOCAL_APPROVAL_NOTICE,
   isKnownCloudDialogueEventKind, isRemoteApprovalForbidden,
   isStopTooLate, isOutcomeUnknown,
@@ -602,6 +602,7 @@ export class ChatCloudDialogueSession {
     conversationId: string,
     parts: UIMessagePart[],
     rawText: string,
+    onUserMessagePersisted?: () => void,
   ): Promise<boolean> {
     const runner: ConversationTaskRunner | null = this.localRunner();
     if (runner === null || this.ports === null) return false;
@@ -616,6 +617,7 @@ export class ChatCloudDialogueSession {
           if (p.type !== 'text') followupParts.push(p);
         }
         await runner.submitFollowup(conversationId, explicitFollowup.workItemId, followupParts, explicitFollowup.text);
+        onUserMessagePersisted?.();
         if (this.followupTargetWorkItemId === explicitFollowup.workItemId) {
           this.followupTargetWorkItemId = '';
         }
@@ -626,47 +628,20 @@ export class ChatCloudDialogueSession {
       const targetTask: CloudDialogueTaskRecord | null = this.followupTargetTask();
       if (targetTask !== null && targetTask.topicId === conversationId) {
         await runner.submitFollowup(conversationId, targetTask.workItemId, parts, trimmed);
+        onUserMessagePersisted?.();
         this.followupTargetWorkItemId = '';
         if (this.ports.autoScrollEnabled()) this.ports.jumpToBottom();
         this.uiTick++;
         return true;
       }
-      const activeLocal: LocalTaskRecord[] = runner.activeAndQueuedTasksForConversation(conversationId);
-      if (activeLocal.length > 0) {
-        const hasAttachments: boolean = parts.some((p: UIMessagePart): boolean => p.type !== 'text');
-        const triage = triageInboundTurn(trimmed, hasAttachments, false);
-        const active: LocalTaskRecord[] = activeLocal.filter((task: LocalTaskRecord): boolean => task.status === 'running');
-        const focusedTask: LocalTaskRecord = active[active.length - 1] ?? activeLocal[activeLocal.length - 1];
-        if (triage.route === 'stop') {
-          const targets: LocalTaskRecord[] = triage.stopAll ? activeLocal : [focusedTask];
-          let stoppedCount: number = 0;
-          for (const item of targets) {
-            if (await runner.stopTask(conversationId, item.taskId)) stoppedCount++;
-          }
-          const replyText: string = stoppedCount === 0
-            ? '任务已结束。'
-            : (triage.stopAll ? '已停止全部任务。' : '已停止当前任务。');
-          await this.appendControlExchange(conversationId, trimmed, replyText);
-          this.uiTick++;
-          return true;
-        }
-        if (triage.route === 'status') {
-          const stage: string = focusedTask.status === 'queued'
-            ? '等待本地执行槽位'
-            : (focusedTask.progressText.length > 0 ? focusedTask.progressText : '正在处理中');
-          await this.appendControlExchange(conversationId, trimmed, `当前进展：${stage}。`);
-          this.uiTick++;
-          return true;
-        }
-        if (triage.route === 'steer') {
-          await runner.submitFollowup(conversationId, focusedTask.taskId, parts, trimmed);
-          if (this.ports.autoScrollEnabled()) this.ports.jumpToBottom();
-          this.uiTick++;
-          return true;
-        }
-      }
       const fallbackConv: Conversation | null = this.ports.currentConversation();
-      await runner.submitQuestion(conversationId, parts, trimmed, fallbackConv);
+      await runner.submitLiveInterjection(conversationId, parts, trimmed, {
+        fallbackConversation: fallbackConv,
+        onUserMessagePersisted: (): void => {
+          onUserMessagePersisted?.();
+          if (this.ports?.autoScrollEnabled()) this.ports.jumpToBottom();
+        },
+      });
       if (this.ports.autoScrollEnabled()) this.ports.jumpToBottom();
       this.uiTick++;
       return true;
@@ -674,25 +649,6 @@ export class ChatCloudDialogueSession {
       this.ports.error((e as Error).message);
       return false;
     }
-  }
-
-  private async appendControlExchange(
-    conversationId: string,
-    userText: string,
-    assistantText: string,
-  ): Promise<void> {
-    if (this.ports === null) return;
-    await this.ports.mutateConversation(conversationId, (latest: Conversation): Conversation => {
-      const userMsg: UIMessage = makeUIMessage('user', [{ type: 'text', text: userText, metadata: null }]);
-      const assistantMsg: UIMessage = makeUIMessage('assistant', [{ type: 'text', text: assistantText, metadata: null }], {
-        finishedAt: nowIso(),
-      });
-      return patchConversation(latest, {
-        messageNodes: latest.messageNodes.concat([toMessageNode(userMsg), toMessageNode(assistantMsg)]),
-        updateAt: nowIso(),
-      });
-    });
-    if (this.ports.autoScrollEnabled()) this.ports.jumpToBottom();
   }
 
   async stopTask(workItemId: string, explicitRequestId?: string): Promise<CloudDialogueReceipt | null> {

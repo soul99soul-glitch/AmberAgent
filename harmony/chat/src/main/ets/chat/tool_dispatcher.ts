@@ -33,6 +33,19 @@ import { isSideEffectToolName } from './tool_safety_net.ts';
 
 const textPart = (text: string): UIMessagePartText => ({ type: 'text', text, metadata: null });
 
+// 工具期收到插话改向时，同批尚未启动的旧工具填入合法配对结果，保持 tool_call / tool_result 协议合法。
+export const buildSkippedReplanToolPart = (tool: UIMessagePartTool): UIMessagePartTool => {
+  clearSecretToolPart(tool);
+  return {
+    ...tool,
+    output: [textPart(JSON.stringify({
+      status: 'not_sent',
+      reason: 'replan_required',
+      message: 'Skipped before execution because the user sent a new instruction; replan with the updated direction.',
+    }))],
+  };
+};
+
 // ===== ToolFailure(ToolFailure.kt 全文) =====
 
 // sanitizedToolFailureMessage(:15-27):首个非空白行 trim take(360) → 去栈帧 →
@@ -297,8 +310,10 @@ export class AgentToolDispatcher {
     retrySetting: GenerationRetrySetting = makeGenerationRetrySetting({ enabled: false }),
     signal: AbortSignalLike | undefined = undefined,
     beforeSideEffect?: BeforeSideEffect,
+    shouldSkipRemaining?: () => boolean,
   ): Promise<ToolBatchResultPair[]> {
     const isAborted = (): boolean => signal !== undefined && signal.aborted;
+    const isReplanPending = (): boolean => shouldSkipRemaining !== undefined && shouldSkipRemaining();
     const reusedPairs: ToolBatchResultPair[] = [];
     const reusedInputs: Set<UIMessagePartTool> = new Set<UIMessagePartTool>();
     for (const tool of tools) {
@@ -320,6 +335,7 @@ export class AgentToolDispatcher {
     if (remaining.length > 0) {
       const runOne = async (tool: UIMessagePartTool): Promise<UIMessagePartTool | null> => {
         if (isAborted()) return null;
+        if (isReplanPending()) return buildSkippedReplanToolPart(tool);
         try {
           return await this.execute(
             tool, toolDefinitions.get(tool.toolName) ?? null,
@@ -341,6 +357,11 @@ export class AgentToolDispatcher {
         }
       } else {
         for (const tool of remaining) {
+          if (isAborted()) break;
+          if (isReplanPending()) {
+            executedPairs.push({ input: tool, result: buildSkippedReplanToolPart(tool) });
+            continue;
+          }
           const result: UIMessagePartTool | null = await runOne(tool);
           if (result !== null) executedPairs.push({ input: tool, result });
           if (isAborted()) break;

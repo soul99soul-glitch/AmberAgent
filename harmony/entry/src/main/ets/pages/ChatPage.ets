@@ -112,7 +112,6 @@ import { WebMountHost, getWebMountSession, WebMountSurface } from '../platform_i
 import type { WebMountHookBinding } from '../platform_impl/WebMountSession.ets';
 
 import { ChatInput } from '../components/ChatInput.ets';
-import { ChatPendingQueueSheet } from '../components/ChatPendingQueueSheet.ets';
 import type { ManualCompactionOutcome } from '../platform_impl/ContextCompactionSupport.ets';
 import type { QuickMessage } from '../components/SlashCommandPanel.ets';
 import { AgentMessageRow } from '../components/AgentMessageRow.ets';
@@ -167,7 +166,7 @@ import type { ChatTimelineCallbacks } from '../platform_impl/chat/ChatTimelineSe
 import { chatCompactionErrorText } from '../platform_impl/chat/ChatCompactionSupport.ets';
 import { ChatConversationPresentation } from '../platform_impl/chat/ChatConversationPresentation.ets';
 import { ChatComposerSession } from '../platform_impl/chat/ChatComposerSession.ets';
-import type { PendingDoc, PendingChipRow } from '../platform_impl/chat/ChatComposerSession.ets';
+import type { PendingDoc } from '../platform_impl/chat/ChatComposerSession.ets';
 import { ChatCloudDialogueSession } from '../platform_impl/chat/ChatCloudDialogueSession.ets';
 import { loadMacGatewayConnection, sameApprovalPairing, type CloudDialogueEvent } from '../platform_impl/MacGatewayClient.ets';
 import type { CloudDialogueCardModel, MacDecisionTrustContext } from '@amber/chat-domain';
@@ -1118,7 +1117,7 @@ struct ChatPage {
       || this.turnStepsSheetOpen
       || this.presentation.recapOpen
       || this.modelContext.modelMenuOpen || this.modelContext.compactSummaryOpen
-      || this.drawer.drawerOpen || this.composer.queueSheetOpen
+      || this.drawer.drawerOpen
       || this.messageActions.workspacePanelOpen
       || this.messageActions.exportSheetOpen || this.messageActions.copySheetOpen || this.messageActions.actionsSheetOpen
       || this.artifacts.artifactShelfOpen || this.artifacts.documentPreviewOpen || this.artifacts.artifactDiffOpen

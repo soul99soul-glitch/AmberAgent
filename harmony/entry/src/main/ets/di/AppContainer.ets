@@ -7,7 +7,7 @@ import { createConversationToolComposition } from './ConversationToolComposition
 import type { ChatExecutionResources, ConversationPreparationPorts, ConversationTurnPorts } from '../platform_impl/ConversationRunDependencies.ets';
 import { prepareChatRuntime, prepareConversationSeed, buildConversationTurnDeps, buildConversationCompressProvider } from '../platform_impl/ConversationRunDependencies.ets';
 import type { ConversationAuxiliaryPorts } from '../platform_impl/ConversationRunAuxiliary.ets';
-import { completeConversationAuxiliary } from '../platform_impl/ConversationRunAuxiliary.ets';
+import { completeConversationAuxiliary, classifyLiveInterjectionText } from '../platform_impl/ConversationRunAuxiliary.ets';
 import type { ConversationRunExecution, ConversationRunToolPorts } from '../platform_impl/ConversationRunPorts.ets';
 import type { PreparedConversationSeed, DetachedConversationContext } from '../platform_impl/ConversationRunService.ets';
 import { ConversationRunService } from '../platform_impl/ConversationRunService.ets';
@@ -57,7 +57,7 @@ import type { SubAgentRuntime } from './SubAgentRuntime.ets';
 import { createSubAgentRuntime } from './SubAgentRuntime.ets';
 import type { CouncilRuntime } from './CouncilRuntime.ets';
 import { createCouncilRuntime } from './CouncilRuntime.ets';
-import type { ChatProviderRuntime, ChatRuntime } from './ChatRuntimeContracts.ets';
+import type { ChatProviderChoice, ChatProviderRuntime, ChatRuntime } from './ChatRuntimeContracts.ets';
 import { createEntryJevAutoApprovalReview } from '../platform_impl/JevAutoApprovalSupport.ets';
 import type { HttpClient, Storage, AbortSignalLike, ModelCouncilTextRunner } from '@amber/deepread-domain';
 import { initializeJevTriageHost } from '../platform_impl/JevTriageHost.ets';
@@ -360,6 +360,21 @@ const createConversationExecution = (): ConversationRunExecution => {
         compactConversation: compactConversationNow, evaluateCompletion: evaluateJevCompletion,
         scheduleApprovalTriage: scheduleJevApprovalTriage, cancelApprovalTriage: cancelJevApprovalTriage,
         materializeDocumentParts, materializeConversationDocuments,
+        classifyLiveInterjection: async (
+            conversationId: string, prompt: string, timeoutMs: number, signal?: AbortSignalLike,
+        ): Promise<string> => {
+            const conversation: Conversation | null = await getChatRepository().getById(conversationId).catch((): null => null);
+            return await classifyLiveInterjectionText(
+                conversation, prompt, timeoutMs, auxiliary,
+                async (assistantId?: string): Promise<ChatProviderChoice | null> => {
+                    if (assistantId === undefined || assistantId.length === 0) return await resolveChatProviderChoice();
+                    const assistants: Assistant[] = await getChatAssistants();
+                    const matched: Assistant | undefined = assistants.find((item: Assistant): boolean => item.id === assistantId);
+                    return matched !== undefined ? await resolveChatProviderChoice(matched) : await resolveChatProviderChoice();
+                },
+                signal,
+            );
+        },
     };
 };
 let localSuperAgent: LocalSuperAgentOrchestrator | null = null;

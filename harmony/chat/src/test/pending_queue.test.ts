@@ -123,12 +123,13 @@ describe('enqueuePendingUserMessage(ConversationSession.kt:110-132)', () => {
     const r = enqueuePendingUserMessage(cur, textMsg('s2', '4', 'STEER'));
     assert.deepEqual(r.messages.map((m) => m.id), ['s1', 's2', 'f1', 'f2']);
   });
-  it('满 20 条拒绝(原数组引用不变)', () => {
+  it('超过 20 条仍接受（移除旧队列满上限阻断，仅保留底层防丢缓冲）', () => {
     const cur: PendingUserMessage[] = [];
-    for (let i = 0; i < MAX_PENDING_USER_MESSAGES; i++) cur.push(textMsg(`m${i}`, 'x'));
-    const r = enqueuePendingUserMessage(cur, textMsg('overflow', 'x'));
-    assert.equal(r.accepted, false);
-    assert.equal(r.messages, cur);
+    for (let i = 0; i < MAX_PENDING_USER_MESSAGES + 5; i++) cur.push(textMsg(`m${i}`, 'x'));
+    const r = enqueuePendingUserMessage(cur, textMsg('extra', 'x'));
+    assert.equal(r.accepted, true);
+    assert.equal(r.messages.length, MAX_PENDING_USER_MESSAGES + 6);
+    assert.equal(r.messages[r.messages.length - 1].id, 'extra');
   });
 });
 

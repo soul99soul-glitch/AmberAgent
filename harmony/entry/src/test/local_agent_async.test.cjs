@@ -528,11 +528,10 @@ test('local_agent_async: same conversation长 A → 问 B → 补充 A → 停�
   assert.equal(followup2.state, 'cancelled', 'Unconsumed follow-up must become cancelled when Task A is stopped');
 
   // Verify Grok-Bot-style node positions in the conversation:
-  // [userNodeA, assistantNodeA_stage1, userNodeB, assistantNodeB, followupNode1, assistantNodeA_stage2, followupNode2]
+  // Step 1 uncommitted streaming draft was withdrawn on thinking-phase preemption,
+  // so Task B stays anchored right after User B and Task A's replanned continuation anchors right below Follow-up 1.
   const finalConv = convMap.get('conv-local-1');
   const nodeIds = finalConv.messageNodes.map((n) => n.id);
-  const idxUserA = nodeIds.indexOf(taskARec.userNodeId);
-  const idxAssistantAStage1 = idxUserA + 1;
   const idxUserB = nodeIds.indexOf(taskBRec.userNodeId);
   const idxAssistantB = nodeIds.indexOf(taskBRec.assistantNodeId);
   const idxFollowup1 = finalConv.messageNodes.findIndex(
@@ -541,10 +540,12 @@ test('local_agent_async: same conversation长 A → 问 B → 补充 A → 停�
   assert.equal(idxAssistantB, idxUserB + 1, 'Task B result must stay anchored right after User B');
   assert.equal(idxAssistantAStage2, idxFollowup1 + 1, 'Task A continuation after follow-up must anchor right below Follow-up 1');
 
-  const assistantAStage1Msg = domain.nodeCurrentMessage(finalConv.messageNodes[idxAssistantAStage1]);
   const assistantAStage2Msg = domain.nodeCurrentMessage(finalConv.messageNodes[idxAssistantAStage2]);
   const assistantBMsg = domain.nodeCurrentMessage(finalConv.messageNodes[idxAssistantB]);
-  assert.ok(domain.toText(assistantAStage1Msg).includes('长任务 A 第一阶段'));
+  assert.ok(
+    !domain.currentMessages(finalConv).some((m) => m.role === 'assistant' && domain.toText(m).includes('长任务 A 第一阶段')),
+    'Uncommitted streaming draft from preempted Step 1 must be withdrawn',
+  );
   assert.ok(domain.toText(assistantAStage2Msg).includes('长任务 A 第二阶段'));
   assert.equal(domain.toText(assistantBMsg), '短问题 B 的回答：1+1=2');
 });
@@ -1106,4 +1107,360 @@ test('Super Agent honors a persisted disabled setting before mounting tools', { 
   await harness.send('请调查 A');
   assert.equal(harness.toolLoads(), 0);
   assert.equal(harness.manager.recentRuns(10).length, 0);
+});
+
+test('live_interjection: 问进度不打断原任务（快通道与超时回退均播报真实阶段且不中断）', { timeout: 5000 }, async () => {
+  const env = createRuntimeEnvironment();
+  const convId = 'conv-live-status';
+  const initialConv = domain.patchConversation(domain.makeConversation(convId), { title: '进度测试' });
+  const { storage, convMap } = createInMemoryStorage([initialConv]);
+
+  const toolStarted = deferred();
+  const releaseTool = deferred();
+  let taskAborted = false;
+  let toolExecutions = 0;
+
+  const slowTool = domain.makeAgentTool({
+    name: 'slow_inspect',
+    description: 'slow inspect tool',
+    execute: async (_args, signal) => {
+      toolExecutions++;
+      toolStarted.resolve();
+      await releaseTool.promise;
+      if (signal?.aborted) taskAborted = true;
+      return [{ type: 'text', text: JSON.stringify({ status: 'ok', found: 3 }), metadata: null }];
+    },
+  });
+
+  let streamStep = 0;
+  let fastClassifyCalls = 0;
+  const execution = makeFakeExecution({
+    tools: [slowTool],
+    streamHandler: async (_ctx, _messages, onChunk, opts) => {
+      opts?.signal?.addEventListener?.('abort', () => { taskAborted = true; });
+      streamStep++;
+      if (streamStep === 1) {
+        emitAssistantParts(onChunk, [{
+          type: 'tool',
+          toolCallId: 'call-inspect-1',
+          toolName: 'slow_inspect',
+          input: '{}',
+          output: [],
+          approvalState: { type: 'auto' },
+          metadata: null,
+        }]);
+        return;
+      }
+      emitAssistantText(onChunk, '巡检完成，共发现 3 条记录。');
+    },
+  });
+  execution.classifyLiveInterjection = async (_cid, prompt) => {
+    fastClassifyCalls++;
+    if (fastClassifyCalls === 1) {
+      assert.match(prompt, /executing_tools/);
+      assert.match(prompt, /slow_inspect/);
+      return JSON.stringify({
+        route: 'status',
+        stop_all: false,
+        reply: '当前正在执行 slow_inspect，没有卡住，完成后立刻把结果发你。',
+      });
+    }
+    // 第二次模拟超时 -> 回退本地真实状态回复
+    return await new Promise(() => {});
+  };
+
+  const runService = new env.ConversationRunService(storage, execution);
+  const runner = new env.ConversationTaskRunner(runService, 3);
+  const cloudSession = new env.ChatCloudDialogueSession();
+  cloudSession.start({
+    kvStore: storage.kv,
+    currentConversation: () => convMap.get(convId) ?? null,
+    mutateConversation: (id, update) => runService.mutateStoredConversation(id, update),
+    error: (msg) => assert.fail('Unexpected error: ' + msg),
+    autoScrollEnabled: () => false,
+    jumpToBottom: () => {},
+    taskRunner: () => runner,
+  });
+
+  const taskA = await runner.submitQuestion(convId, domain.makeUserMessage('帮我做一次深度巡检').parts, '帮我做一次深度巡检');
+  await toolStarted.promise;
+
+  // 1. 快通道问进度：立刻上屏回调 + 回复真实进展，不打断原任务
+  let clearedImmediately = false;
+  const res1 = await runner.submitLiveInterjection(
+    convId,
+    domain.makeUserMessage('怎么了，卡住了吗？').parts,
+    '怎么了，卡住了吗？',
+    { onUserMessagePersisted: () => { clearedImmediately = true; } },
+  );
+  assert.equal(clearedImmediately, true);
+  assert.equal(res1.route, 'status');
+  assert.equal(res1.decision?.source, 'llm_fast');
+  assert.equal(taskA.status, 'running');
+  assert.equal(taskAborted, false);
+
+  // 2. 超时回退问进度：100ms 超时回退本地真实状态回复，同样不打断
+  const res2 = await runner.submitLiveInterjection(
+    convId,
+    domain.makeUserMessage('还在跑吗').parts,
+    '还在跑吗',
+    { timeoutMs: 100 },
+  );
+  assert.equal(res2.route, 'status');
+  assert.equal(res2.decision?.source, 'local_fallback');
+  assert.match(res2.decision?.replyText ?? '', /slow_inspect/);
+  assert.equal(taskA.status, 'running');
+
+  releaseTool.resolve();
+  await runner.waitForTask(taskA.taskId);
+  assert.equal(taskA.status, 'completed');
+  assert.equal(taskAborted, false);
+  assert.equal(toolExecutions, 1);
+
+  const msgs = domain.currentMessages(convMap.get(convId));
+  assert.ok(msgs.some((m) => m.role === 'assistant' && domain.toText(m).includes('巡检完成，共发现 3 条记录')));
+  assert.ok(msgs.some((m) => m.role === 'assistant' && domain.toText(m).includes('没有卡住')));
+  // 不重复消息
+  assert.equal(msgs.filter((m) => m.role === 'user' && domain.toText(m) === '怎么了，卡住了吗？').length, 1);
+});
+
+test('live_interjection: 思考期抢占撤回未提交草稿、先回收到确认、并保持 provider role 交替', { timeout: 5000 }, async () => {
+  const env = createRuntimeEnvironment();
+  const convId = 'conv-live-preempt';
+  const initialConv = domain.patchConversation(domain.makeConversation(convId), { title: '思考期抢占' });
+  const { storage, convMap } = createInMemoryStorage([initialConv]);
+
+  const step1Started = deferred();
+  const step1Aborted = deferred();
+  const capturedProviderCalls = [];
+  let callIndex = 0;
+
+  const execution = makeFakeExecution({
+    streamHandler: async (_ctx, messages, onChunk, opts) => {
+      callIndex++;
+      capturedProviderCalls.push(messages.map((m) => ({ role: m.role, text: domain.toText(m) })));
+      if (callIndex === 1) {
+        onChunk({
+          choices: [{ delta: domain.makeAssistantMessage('未提交的旧草稿内容…'), message: null, finishReason: null }],
+          usage: null,
+        });
+        step1Started.resolve();
+        await new Promise((_res, rej) => {
+          if (opts?.signal?.aborted) { step1Aborted.resolve(); rej(new Error('preempted')); return; }
+          opts?.signal?.addEventListener?.('abort', () => { step1Aborted.resolve(); rej(new Error('preempted')); });
+        });
+        return;
+      }
+      emitAssistantText(onChunk, '已按 Python 方案给出最终结果。');
+    },
+  });
+  execution.classifyLiveInterjection = async () => JSON.stringify({
+    route: 'steer',
+    stop_all: false,
+    reply: '收到，立刻改为 Python 实现。',
+  });
+
+  const runService = new env.ConversationRunService(storage, execution);
+  const runner = new env.ConversationTaskRunner(runService, 3);
+
+  const task = await runner.submitQuestion(convId, domain.makeUserMessage('用 Java 写个脚本').parts, '用 Java 写个脚本');
+  await step1Started.promise;
+
+  // 思考/流式期插话改向：无需等待 step 1 结束，立刻抢占并重规划
+  const interjection = await runner.submitLiveInterjection(
+    convId,
+    domain.makeUserMessage('改成用 Python').parts,
+    '改成用 Python',
+  );
+  assert.equal(interjection.route, 'steer');
+  await step1Aborted.promise;
+  await runner.waitForTask(task.taskId);
+
+  assert.equal(task.status, 'completed');
+  assert.equal(capturedProviderCalls.length, 2);
+
+  // 第二次 provider 请求不得出现连续同 role（user+user），且包含原始任务与新补充
+  const secondRoles = capturedProviderCalls[1].filter((m) => m.role !== 'system').map((m) => m.role);
+  for (let i = 1; i < secondRoles.length; i++) {
+    assert.notEqual(secondRoles[i], secondRoles[i - 1], `Provider roles must strictly alternate: ${secondRoles.join(',')}`);
+  }
+  const secondUserJoined = capturedProviderCalls[1].filter((m) => m.role === 'user').map((m) => m.text).join('\n');
+  assert.match(secondUserJoined, /用 Java 写个脚本/);
+  assert.match(secondUserJoined, /改成用 Python/);
+
+  const finalMsgs = domain.currentMessages(convMap.get(convId));
+  // 未提交草稿已撤回，不留在最终时间线中
+  assert.equal(finalMsgs.some((m) => domain.toText(m).includes('未提交的旧草稿内容')), false);
+  // 时间线顺序：原始提问 -> 改向插话 -> 收到即时确认 -> 最终重规划回答
+  const texts = finalMsgs.map((m) => `${m.role}:${domain.toText(m)}`);
+  const idxOrig = texts.findIndex((t) => t === 'user:用 Java 写个脚本');
+  const idxSteer = texts.findIndex((t) => t === 'user:改成用 Python');
+  const idxAck = texts.findIndex((t) => t === 'assistant:收到，立刻改为 Python 实现。');
+  const idxFinal = texts.findIndex((t) => t === 'assistant:已按 Python 方案给出最终结果。');
+  assert.ok(idxOrig >= 0 && idxSteer > idxOrig && idxAck === idxSteer + 1 && idxFinal === idxAck + 1,
+    `Unexpected timeline order: ${JSON.stringify(texts)}`);
+});
+
+test('live_interjection: 工具期安全边界吸收（原子工具安全完成，同批未启动工具填入 not_sent/replan_required 并重规划）', { timeout: 5000 }, async () => {
+  const env = createRuntimeEnvironment();
+  const convId = 'conv-live-tool-absorb';
+  const initialConv = domain.patchConversation(domain.makeConversation(convId), { title: '工具期吸收' });
+  const { storage, convMap } = createInMemoryStorage([initialConv]);
+
+  const tool1Started = deferred();
+  const releaseTool1 = deferred();
+  const executedTools = [];
+
+  const tool1 = domain.makeAgentTool({
+    name: 'step_one_write',
+    description: 'atomic step 1',
+    execute: async () => {
+      executedTools.push('step_one_write');
+      tool1Started.resolve();
+      await releaseTool1.promise;
+      return [{ type: 'text', text: JSON.stringify({ status: 'ok', step: 1 }), metadata: null }];
+    },
+  });
+  const tool2 = domain.makeAgentTool({
+    name: 'step_two_write',
+    description: 'atomic step 2',
+    execute: async () => {
+      executedTools.push('step_two_write');
+      return [{ type: 'text', text: JSON.stringify({ status: 'ok', step: 2 }), metadata: null }];
+    },
+  });
+
+  const step2ReceivedMessages = [];
+  let callIndex = 0;
+  const execution = makeFakeExecution({
+    tools: [tool1, tool2],
+    streamHandler: async (_ctx, messages, onChunk) => {
+      callIndex++;
+      if (callIndex === 1) {
+        emitAssistantParts(onChunk, [
+          { type: 'tool', toolCallId: 't1', toolName: 'step_one_write', input: '{}', output: [], approvalState: { type: 'auto' }, metadata: null },
+          { type: 'tool', toolCallId: 't2', toolName: 'step_two_write', input: '{}', output: [], approvalState: { type: 'auto' }, metadata: null },
+        ]);
+        return;
+      }
+      step2ReceivedMessages.push(...messages);
+      emitAssistantText(onChunk, '已完成第一步并跳过第二步，按新方案处理完毕。');
+    },
+  });
+  execution.classifyLiveInterjection = async () => JSON.stringify({
+    route: 'steer',
+    stop_all: false,
+    reply: '收到，等第一步完成后立刻改用新方案，不再跑第二步。',
+  });
+
+  const runService = new env.ConversationRunService(storage, execution);
+  const runner = new env.ConversationTaskRunner(runService, 3);
+
+  const task = await runner.submitQuestion(convId, domain.makeUserMessage('依次执行两步写入').parts, '依次执行两步写入');
+  await tool1Started.promise;
+
+  // tool1 正在执行时插话改向：不中止 tool1，等待其安全完成后跳过 tool2
+  const interjection = await runner.submitLiveInterjection(
+    convId,
+    domain.makeUserMessage('别执行第二步了，换新方案').parts,
+    '别执行第二步了，换新方案',
+  );
+  assert.equal(interjection.route, 'steer');
+  assert.equal(task.status, 'running');
+
+  releaseTool1.resolve();
+  await runner.waitForTask(task.taskId);
+
+  assert.equal(task.status, 'completed');
+  assert.deepEqual(executedTools, ['step_one_write'], 'tool2 must not execute after steer arrives during tool1');
+
+  // 校验第二轮发往 provider 的 assistant 工具消息配对合法：t1 为真实结果，t2 为 not_sent / replan_required
+  const assistantWithTools = step2ReceivedMessages.find((m) => m.role === 'assistant' && m.parts.some((p) => p.type === 'tool'));
+  assert.ok(assistantWithTools, 'replan turn must see the paired tool round');
+  const t1Part = assistantWithTools.parts.find((p) => p.type === 'tool' && p.toolCallId === 't1');
+  const t2Part = assistantWithTools.parts.find((p) => p.type === 'tool' && p.toolCallId === 't2');
+  assert.equal(JSON.parse(t1Part.output[0].text).status, 'ok');
+  assert.equal(JSON.parse(t2Part.output[0].text).status, 'not_sent');
+  assert.equal(JSON.parse(t2Part.output[0].text).reason, 'replan_required');
+  assert.ok(step2ReceivedMessages.some((m) => m.role === 'user' && domain.toText(m).includes('别执行第二步了')));
+});
+
+test('live_interjection: 终态边界插话自动发起续答且不重复用户消息、移除队列满上限阻断', { timeout: 5000 }, async () => {
+  const env = createRuntimeEnvironment();
+  const convId = 'conv-live-terminal';
+  const initialConv = domain.patchConversation(domain.makeConversation(convId), { title: '终态边界续答' });
+  const { storage, convMap } = createInMemoryStorage([initialConv]);
+
+  const task1Started = deferred();
+  const finishTask1 = deferred();
+  const classifyGate = deferred();
+  const classifyEntered = deferred();
+  let calls = 0;
+
+  const execution = makeFakeExecution({
+    streamHandler: async (_ctx, messages, onChunk) => {
+      calls++;
+      if (calls === 1) {
+        task1Started.resolve();
+        await finishTask1.promise;
+        emitAssistantText(onChunk, '第一轮答案已收尾。');
+        return;
+      }
+      const userTexts = messages.filter((m) => m.role === 'user').map((m) => domain.toText(m)).join('\n');
+      assert.match(userTexts, /顺便补一个要点清单/);
+      emitAssistantText(onChunk, '续答已补充要点清单。');
+    },
+  });
+  execution.classifyLiveInterjection = async () => {
+    classifyEntered.resolve();
+    await classifyGate.promise;
+    return JSON.stringify({ route: 'steer', stop_all: false, reply: '收到，马上补充要点清单。' });
+  };
+
+  const runService = new env.ConversationRunService(storage, execution);
+  const runner = new env.ConversationTaskRunner(runService, 2);
+
+  // 1. 验证 ConversationRunService 底层缓冲不再以 20 条上限抛出「消息队列已满」
+  const holdRunConv = domain.makeConversation('conv-no-cap');
+  convMap.set('conv-no-cap', holdRunConv);
+  for (let i = 0; i < 25; i++) {
+    await runService.enqueue('conv-no-cap', domain.makeUserMessage(`buf-${i}`).parts, false);
+  }
+  await runService.clearPending('conv-no-cap');
+
+  // 2. 启动任务 A，并在快通道分流窗口内让任务 A 进入 completed 终态
+  const taskA = await runner.submitQuestion(convId, domain.makeUserMessage('先分析现状').parts, '先分析现状');
+  await task1Started.promise;
+
+  let persistedBeforeClassify = false;
+  const interjectionPromise = runner.submitLiveInterjection(
+    convId,
+    domain.makeUserMessage('顺便补一个要点清单').parts,
+    '顺便补一个要点清单',
+    { onUserMessagePersisted: () => { persistedBeforeClassify = true; } },
+  );
+  await classifyEntered.promise;
+  assert.equal(persistedBeforeClassify, true, 'User interjection must persist and clear composer before triage finishes');
+
+  // 任务 A 恰好在此终态边界自然完成
+  finishTask1.resolve();
+  await runner.waitForTask(taskA.taskId);
+  assert.equal(taskA.status, 'completed');
+
+  // 快通道返回 steer -> 自动转入一次续答任务，绝不丢用户输入
+  classifyGate.resolve();
+  const result = await interjectionPromise;
+  assert.equal(result.route, 'steer');
+  assert.notEqual(result.taskId, taskA.taskId, 'Terminal-boundary interjection must spawn continuation task');
+  await runner.waitForTask(result.taskId);
+
+  const finalMsgs = domain.currentMessages(convMap.get(convId));
+  assert.equal(
+    finalMsgs.filter((m) => m.role === 'user' && domain.toText(m) === '顺便补一个要点清单').length,
+    1,
+    'Terminal-boundary continuation must reuse the existing user message node without duplication',
+  );
+  const interjectionUserMsg = finalMsgs.find((m) => m.role === 'user' && domain.toText(m) === '顺便补一个要点清单');
+  assert.equal(domain.readFollowupReceipt(interjectionUserMsg)?.state, 'applied');
+  assert.ok(finalMsgs.some((m) => m.role === 'assistant' && domain.toText(m).includes('续答已补充要点清单')));
 });

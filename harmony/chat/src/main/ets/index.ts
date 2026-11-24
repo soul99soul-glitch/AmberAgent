@@ -123,11 +123,18 @@ export {
   preparePendingMessageForDispatch,
 } from './chat/pending_queue.ts';
 export type {
-  InboundTurnRoute, InboundTurnTriage, FollowupReceiptState, FollowupReceiptInfo,
+  InboundTurnRoute, InboundTurnTriage, FastLocalTriageResult,
+  FollowupReceiptState, FollowupReceiptInfo, InterjectionKind,
+  ActiveTaskPhaseKind, ActiveTaskStatusSummary, LiveInterjectionDecision,
+  FastInterjectionClassifier, ResolveLiveInterjectionInput,
 } from './chat/inbound_turn_triage.ts';
 export {
   CHAT_FOLLOWUP_STATE_KEY, CHAT_FOLLOWUP_ID_KEY, CHAT_FOLLOWUP_RUN_ID_KEY,
-  triageInboundTurn, withFollowupReceiptMetadata, readFollowupReceipt,
+  CHAT_INTERJECTION_KIND_KEY, FAST_INTERJECTION_TIMEOUT_MS, FAST_INTERJECTION_MAX_TOKENS,
+  classifyInboundTurnFastLocal, triageInboundTurn,
+  buildLocalInterjectionReply, buildFastInterjectionPrompt, parseFastInterjectionResponse,
+  resolveLiveInterjection, withFollowupReceiptMetadata, readFollowupReceipt,
+  withInterjectionMetadata, readInterjectionKind, normalizeProviderMessages,
 } from './chat/inbound_turn_triage.ts';
 
 // ===== 队列持久化(D-052,PendingMessageStore.kt 全文) =====
@@ -222,6 +229,7 @@ export type {
 } from './chat/tool_dispatcher.ts';
 export {
   AgentToolDispatcher, ToolInvocationBarrierError, defaultToolInvocationHooks,
+  buildSkippedReplanToolPart,
   createToolTraceHook, createToolArgumentValidationHook, createToolFailureNormalizeHook,
   sanitizedToolFailureMessage, isRecoverableToolFailure,
   toAgentToolFailurePayload, toAgentToolFailureJson,
@@ -233,7 +241,7 @@ export {
 } from './chat/agent_loop_budget.ts';
 
 // ===== D-057:agentic 工具循环 + 审批 + 首个内置工具 =====
-export type { ToolLoopOptions } from './chat/tool_loop.ts';
+export type { ToolLoopOptions, ToolLoopExecutionStage } from './chat/tool_loop.ts';
 export {
   MIN_AGENT_TOOL_LOOP_STEPS, MAX_AGENT_TOOL_LOOP_STEPS, DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS,
   AGENT_TOOL_LOOP_STEP_OPTIONS, normalizeAgentToolLoopSteps,

@@ -1,6 +1,4 @@
-import type { PendingUserMessageMode } from '@amber/chat-domain';
 import { ChatComposerSession } from '../../platform_impl/chat/ChatComposerSession.ets';
-import type { PendingChipRow } from '../../platform_impl/chat/ChatComposerSession.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
 import { ChatCloudDialogueSession } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
 import { ChatModelContextSession } from '../../platform_impl/chat/ChatModelContextSession.ets';
@@ -9,10 +7,9 @@ import { AmberBottomModeBar, type BottomDockTab } from './AmberBottomModeBar.ets
 import { AmberTaskCenterSheet } from './AmberTaskCenterSheet.ets';
 import { AmberHubsSheet } from './AmberHubsSheet.ets';
 import { ChatInput } from '../ChatInput.ets';
-import { ChatPendingQueueSheet } from '../ChatPendingQueueSheet.ets';
 import { JevCompletionNoticeView } from '../JevCompletionNotice.ets';
 import { Icon } from '../ui/Icon.ets';
-import { ACCENT, BG, BG_FADE_END, BG_FADE_START, ERROR, ERROR_BG, HOME_GLASS_EDGE, HOME_GLASS_SHADOW, INK, INK2, INK3, LINE, META, OVERLAY, SURFACE, SURFACE2 } from '../../design/tokens.ets';
+import { ACCENT, BG, BG_FADE_END, BG_FADE_START, ERROR, ERROR_BG, HOME_GLASS_EDGE, HOME_GLASS_SHADOW, INK2, INK3, LINE, META, OVERLAY, SURFACE2 } from '../../design/tokens.ets';
 
 @Component
 export struct ChatComposerPane {
@@ -45,20 +42,6 @@ export struct ChatComposerPane {
   onFocusApproval: () => void = (): void => {};
   onStartWithHubInstruction: (hubId: string, instruction: string, title: string) => void =
     (_id: string, _inst: string, _title: string): void => {};
-  @Builder
-  PendingQueueSheet(): void {
-    ChatPendingQueueSheet({
-      messages: this.presentation.pendingQueue,
-      onDismiss: (): void => { this.composer.queueSheetOpen = false; },
-      onRestore: (id: string): void => { this.composer.restorePendingMessage(id); },
-      onCancel: (id: string): void => {
-        this.composer.cancelPendingById(id).catch((error: Error): void => { this.presentation.errorMsg = error.message; });
-      },
-      onClear: (): void => {
-        this.composer.clearPending();
-      },
-    })
-  }
   @StorageProp('reduceMotion') reduceMotion: boolean = false;
   @State private panelDragOffsetY: number = 0;
 
@@ -215,13 +198,6 @@ export struct ChatComposerPane {
 
   build(): void {
     Column() {
-    Column() {}
-      .width(0).height(0)
-      .hitTestBehavior(HitTestMode.None)
-      .bindSheet(this.composer.queueSheetOpen, this.PendingQueueSheet(), {
-        height: SheetSize.LARGE,
-        onDisappear: (): void => { this.composer.queueSheetOpen = false; },
-      })
       if (this.presentation.completionNotice !== null && !this.presentation.sending) {
         JevCompletionNoticeView({
           onVerify: (): void => { this.composer.requestCompletionVerification(); },
@@ -267,46 +243,6 @@ export struct ChatComposerPane {
         Text(this.retryStatus)
           .fontSize(12).fontColor(this.accentColorStore)
           .padding({ left: 20, right: 20, top: 4, bottom: 4 })
-      }
-
-      // D-048:排队消息 chips(Android ChatListIndicators pending 区,可逐条取消)
-      if (this.composer.pendingRows.length > 0) {
-        Scroll() {
-          Row() {
-            Text(`队列 ${this.presentation.pendingQueue.length}`)
-              .fontSize(11).fontColor(INK3)
-              .constraintSize({ minHeight: 44 })
-              .margin({ right: 8 })
-              .onClick((): void => { this.composer.queueSheetOpen = true; })
-            ForEach(this.composer.pendingRows, (row: PendingChipRow): void => {
-              Row() {
-                Text(row.preview)
-                  .fontSize(12).fontColor(INK2)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: 180 })
-                Text('✕')
-                  .fontSize(11).fontColor(INK3)
-                  .padding({ left: 6 })
-                  .onClick((): void => {
-                    this.composer.cancelPendingById(row.id).catch((e: Error): void => {
-                      this.presentation.errorMsg = e.message;
-                    });
-                  })
-              }
-              .padding({ left: 10, right: 8, top: 5, bottom: 5 })
-              .backgroundColor(SURFACE2)
-              .borderRadius(12)
-              .margin({ right: 8 })
-            }, (row: PendingChipRow): string => row.id)
-          }
-          .padding({ left: 20, right: 20 })
-        }
-        .align(Alignment.TopStart)
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
-        .margin({ bottom: 6 })
       }
 
       // D-038:待发图片预览(可移除);D-111:点按 = inspectImage 状态检查,
@@ -390,9 +326,6 @@ export struct ChatComposerPane {
             disabled: ((this.storageDegraded || !this.presentation.conversationLoaded) && !this.effectiveSending()) || this.manualCompacting,
             text: this.composer.inputText,
             sending: this.effectiveSending(),
-            queueCount: this.presentation.pendingQueue.length,
-            onOpenQueue: (): void => { this.composer.queueSheetOpen = true; },
-            onQueueSend: (mode: string): void => { this.composer.send(mode as PendingUserMessageMode); },
             editing: this.composer.editingNodeId.length > 0,
             hasImages: this.composer.pendingImages.length > 0 || this.composer.pendingDocs.length > 0,
             subAgentEnabled: this.composer.subAgentEnabled,

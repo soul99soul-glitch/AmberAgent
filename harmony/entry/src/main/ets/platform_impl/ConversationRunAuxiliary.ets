@@ -1,11 +1,14 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import type { AbortSignalLike } from '@amber/deepread-domain';
 import { conversationHasPendingOrUnexecutedTools, currentMessages, makeTextGenerationParams,
   makeUserMessage, memoryWorkerModelReferences, patchConversation, recapEligible, runAutoTitle, runMemoryExtraction,
-  buildLocalSuggestionContext, runContextAwareSuggestions, toChatModel, toText, readMemoryCitationIds } from '@amber/chat-domain';
+  buildLocalSuggestionContext, runContextAwareSuggestions, toChatModel, toText, readMemoryCitationIds,
+  FAST_INTERJECTION_MAX_TOKENS } from '@amber/chat-domain';
 import type { AutoTitleDeps, BuiltSuggestionContext, ContextAwareSuggestionDeps, Conversation, ConversationStore, MemoryExtractionDeps,
   MemoryWorkerModelResolution, MessageChunk, OpenAIChatApi, ReasoningLevel, UIMessage } from '@amber/chat-domain';
 import type { ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { DetachedConversationContext } from './ConversationRunService.ets';
+import { EntryAbortController } from './EntryAbortController.ets';
 import { systemLanguage } from './AgentRuntimePrefs.ets';
 import { beginConversationRun } from './ConversationRunGuard.ets';
 
@@ -55,6 +58,55 @@ const generateAuxiliaryText = async (
   return chunkText(await api.generateText([makeUserMessage(prompt)], makeTextGenerationParams({
     model: toChatModel(choice.model), reasoningLevel, customBody: choice.model.customBodies,
   })));
+};
+
+export const classifyLiveInterjectionText = async (
+  conversation: Conversation | null,
+  prompt: string,
+  timeoutMs: number,
+  ports: ConversationAuxiliaryPorts,
+  resolveFallbackChoice: (assistantId?: string) => Promise<ChatProviderChoice | null>,
+  externalSignal?: AbortSignalLike,
+): Promise<string> => {
+  const fallback: ChatProviderChoice | null = await resolveFallbackChoice(conversation?.assistantId);
+  if (fallback === null) throw new Error('no model for live interjection');
+  let choice: ChatProviderChoice = fallback;
+  try {
+    const suggestionRef = await ports.readSuggestionReference();
+    const resolved: ChatProviderChoice | null = await ports.resolveTaskChoice(suggestionRef, fallback);
+    if (resolved !== null) choice = resolved;
+  } catch (_e) {
+    // 辅助槽位不可用时回退当前对话模型
+  }
+  const headers: Record<string, string> = {};
+  for (const header of choice.model.customHeaders) {
+    const name: string = header.name.trim();
+    if (name.length > 0) headers[name] = header.value.trim();
+  }
+  const controller: EntryAbortController = new EntryAbortController();
+  const onExternalAbort = (): void => { controller.abort(); };
+  if (externalSignal !== undefined) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener?.('abort', onExternalAbort);
+  }
+  const timer: number = setTimeout((): void => { controller.abort(); }, Math.max(100, timeoutMs));
+  try {
+    const api: OpenAIChatApi = await ports.prepareProviderApi(choice.provider, headers);
+    const chunk: MessageChunk = await api.generateText(
+      [makeUserMessage(prompt)],
+      makeTextGenerationParams({
+        model: toChatModel(choice.model),
+        maxTokens: FAST_INTERJECTION_MAX_TOKENS,
+        reasoningLevel: 'off',
+        customBody: choice.model.customBodies,
+      }),
+      { signal: controller.signal },
+    );
+    return chunkText(chunk);
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener?.('abort', onExternalAbort);
+  }
 };
 
 const maybeAutoTitle = async (ctx: DetachedConversationContext, snapshot: Conversation, ports: ConversationAuxiliaryPorts): Promise<void> => {

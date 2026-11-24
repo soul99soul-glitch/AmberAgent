@@ -1,6 +1,9 @@
 // Run-scoped catalog and refresh retain the captured provider and settings.
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { AgentTool, ChatStreamProvider, ChatToolDefinition, TextGenerationParams, ToolLoopOptions, UIMessage } from '@amber/chat-domain';
+import type {
+  AgentTool, ChatStreamProvider, ChatToolDefinition, TextGenerationParams,
+  ToolLoopExecutionStage, ToolLoopOptions, UIMessage,
+} from '@amber/chat-domain';
 import { AgentToolDispatcher, asChatStreamProvider, defaultToolInvocationHooks, makeTextGenerationParams } from '@amber/chat-domain';
 import type { DetachedConversationContext } from './ConversationRunService.ets';
 import type { ConversationRunToolPorts, PreparedConversationTools } from './ConversationRunPorts.ets';
@@ -56,6 +59,10 @@ export const buildConversationToolLoop = async (
         customBody: rt.params.customBody,
       })),
     consumeSteerMessages: (): Promise<UIMessage[]> => ctx.consumeSteer(),
+    hasPendingSteer: (): boolean => ctx.hasPendingSteer(),
+    subscribeSteerSignal: (onSteer: () => void): (() => void) => ctx.subscribeSteerSignal(onSteer),
+    onExecutionStageChange: (stage: ToolLoopExecutionStage): void => { ctx.onExecutionStageChange(stage); },
+    onStepPreempted: (): void => { ctx.onStepPreempted(); },
     toolPromptModel: rt.params.model,
     autoApproveTools: runtime.autoApproveAllToolCalls || conversation.autoApproveToolCalls,
     autoApproveHighRiskTools: runtime.autoApproveHighRiskToolCalls,

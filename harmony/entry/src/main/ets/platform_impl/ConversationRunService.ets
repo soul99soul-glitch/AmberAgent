@@ -2,11 +2,11 @@ import type { Context } from '@kit.AbilityKit';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import BuildProfile from 'BuildProfile';
 import type {
-  AgentSoulState,
+  ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState,
   Conversation, UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool,
   PendingUserMessage, PendingUserMessageMode, ConversationCompact, KernelPhase,
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
-  ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
+  ToolLoopExecutionStage, ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
   SearchSettings, MiniAppSetting, Assistant, JevCompletionNotice, JevCompletionFacts,
 } from '@amber/chat-domain';
 import {
@@ -104,6 +104,10 @@ export interface DetachedTaskHooks {
   mutateConversation: (update: (latest: Conversation) => Conversation | null) => Promise<Conversation | null>;
   publish: (patch: Partial<ConversationRunSnapshot>) => void;
   consumeSteer: () => Promise<UIMessage[]>;
+  hasPendingSteer?: () => boolean;
+  subscribeSteerSignal?: (listener: () => void) => () => void;
+  onExecutionStageChange?: (stage: ToolLoopExecutionStage) => void;
+  onStepPreempted?: () => void;
 }
 
 export class DetachedConversationContext {
@@ -156,6 +160,28 @@ export class DetachedConversationContext {
   consumeSteer(): Promise<UIMessage[]> {
     return this.hooks !== null ? this.hooks.consumeSteer() : this.service.consumeSteer(this);
   }
+  hasPendingSteer(): boolean {
+    if (this.hooks !== null) return this.hooks.hasPendingSteer?.() ?? false;
+    return this.service.hasPendingSteerForContext(this);
+  }
+  subscribeSteerSignal(listener: () => void): () => void {
+    if (this.hooks !== null) return this.hooks.subscribeSteerSignal?.(listener) ?? ((): void => {});
+    return this.service.subscribeSteerSignalForContext(this, listener);
+  }
+  onExecutionStageChange(stage: ToolLoopExecutionStage): void {
+    if (this.hooks !== null) {
+      this.hooks.onExecutionStageChange?.(stage);
+      return;
+    }
+    this.service.updateRunStageForContext(this, stage);
+  }
+  onStepPreempted(): void {
+    if (this.hooks !== null) {
+      this.hooks.onStepPreempted?.();
+      return;
+    }
+    this.service.handleStepPreemptedForContext(this);
+  }
   cancelPending(messageId: string): Promise<void> { return this.service.cancelPending(this.conversationId, messageId); }
   clearPending(): Promise<void> { return this.service.clearPending(this.conversationId); }
   hasNavigationCollector(): boolean { return this.service.hasNavigationCollector(this.conversationId); }
@@ -179,6 +205,10 @@ interface ActiveRun {
   writeError: Error | null;
   inputCommitted: boolean;
   cancelQueue: Promise<void> | null;
+  startedAt: number;
+  stageKind: ActiveTaskPhaseKind;
+  activeToolName: string;
+  steerListeners: Array<() => void>;
   release: () => void;
   unsubscribeActivity: (() => void) | null;
 }
@@ -581,7 +611,7 @@ export class ConversationRunService {
   }
   private reserve(session: ConversationSession, command: ActiveConversationCommand, fromDrain: boolean): ConversationRunHandle {
     if (session.record !== null || session.appendActive || (session.drainActive && !fromDrain)) {
-      throw new Error('该会话仍在运行，请先停止或将消息排队');
+      throw new Error('该会话仍在运行，请稍后重试');
     }
     this.execution.cancelApprovalTriage(session.id);
     this.clearCompletion(session);
@@ -592,6 +622,7 @@ export class ConversationRunService {
       tracker: new GenerationProgressTracker(), raw: [],
       checkpointAt: 0, checkpointLen: 0, historyCount: 0, regenerateNodeId: '', visualNodeId: '', branchBase: null,
       resumeMode: command.kind !== 'send' && command.kind !== 'wakeup', writeError: null, inputCommitted: false, cancelQueue: null,
+      startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [],
       release: release, unsubscribeActivity: null,
     };
     // E13:preparing 即以零进度登记活动;真实增长在 captureRaw 测量,终态在 finally 注销
@@ -1103,6 +1134,69 @@ export class ConversationRunService {
       return accepted;
     });
   }
+  hasPendingSteerForContext(context: DetachedConversationContext): boolean {
+    const session: ConversationSession | undefined = this.sessions.get(context.conversationId);
+    if (session === undefined || session.record?.id !== context.runId) return false;
+    return session.queue.some((message: PendingUserMessage): boolean => message.mode === 'STEER');
+  }
+  subscribeSteerSignalForContext(context: DetachedConversationContext, listener: () => void): () => void {
+    const session: ConversationSession | undefined = this.sessions.get(context.conversationId);
+    const record: ActiveRun | null = session?.record ?? null;
+    if (session === undefined || record === null || record.id !== context.runId) return (): void => {};
+    record.steerListeners.push(listener);
+    return (): void => {
+      const idx: number = record.steerListeners.indexOf(listener);
+      if (idx >= 0) record.steerListeners.splice(idx, 1);
+    };
+  }
+  updateRunStageForContext(context: DetachedConversationContext, stage: ToolLoopExecutionStage): void {
+    const session: ConversationSession | undefined = this.sessions.get(context.conversationId);
+    const record: ActiveRun | null = session?.record ?? null;
+    if (session === undefined || record === null || record.id !== context.runId) return;
+    record.stageKind = stage.kind;
+    record.activeToolName = stage.toolName ?? '';
+  }
+  handleStepPreemptedForContext(context: DetachedConversationContext): void {
+    const session: ConversationSession | undefined = this.sessions.get(context.conversationId);
+    const record: ActiveRun | null = session?.record ?? null;
+    if (session === undefined || record === null || record.id !== context.runId) return;
+    record.raw = [];
+    session.state.streamingTail = [];
+    this.emit(session);
+  }
+  activeRunStatusSummary(conversationId: string): ActiveTaskStatusSummary | null {
+    const session: ConversationSession | undefined = this.sessions.get(conversationId);
+    const record: ActiveRun | null = session?.record ?? null;
+    if (session === undefined || record === null) return null;
+    const liveTitle: string = session.state.liveActivity?.title?.trim() ?? '';
+    const liveTool: string = session.state.liveActivity?.toolName?.trim() ?? '';
+    const activeToolName: string = record.activeToolName.length > 0 ? record.activeToolName : liveTool;
+    const phase: ActiveTaskPhaseKind = session.state.phase === 'awaiting_approval'
+      ? 'awaiting_approval'
+      : (activeToolName.length > 0 && record.stageKind === 'executing_tools' ? 'executing_tools' : record.stageKind);
+    const stageText: string = liveTitle.length > 0
+      ? liveTitle
+      : (phase === 'executing_tools' ? (activeToolName.length > 0 ? `正在执行 ${activeToolName}` : '正在执行工具')
+        : (phase === 'streaming' ? '正在生成回复' : '正在思考分析'));
+    return {
+      taskId: record.id,
+      title: session.latest?.title?.trim() || '当前任务',
+      phase,
+      stageText,
+      activeToolName,
+      elapsedSeconds: Math.max(0, Math.floor((Date.now() - record.startedAt) / 1000)),
+      activeTaskCount: 1,
+    };
+  }
+  async submitLiveSteer(conversationId: string, parts: UIMessagePart[]): Promise<void> {
+    await this.enqueue(conversationId, parts, true, 'STEER');
+    const session: ConversationSession | undefined = this.sessions.get(conversationId);
+    const record: ActiveRun | null = session?.record ?? null;
+    if (record === null || record.controller.signal.aborted) return;
+    for (const listener of record.steerListeners.slice()) {
+      try { listener(); } catch (_e) { /* Listener isolation. */ }
+    }
+  }
   enqueue(conversationId: string, parts: UIMessagePart[], answer: boolean,
     mode: PendingUserMessageMode = 'FOLLOWUP'): Promise<void> {
     const session: ConversationSession = this.session(conversationId);
@@ -1111,7 +1205,6 @@ export class ConversationRunService {
         parts: parts, answer: answer, mode: session.record === null ? 'FOLLOWUP' : mode,
       });
       const result = enqueuePendingUserMessage(session.queue, message);
-      if (!result.accepted) throw new Error('消息队列已满，请先等待或取消一些排队消息。');
       const previous: PendingUserMessage[] = session.queue; session.queue = result.messages;
       try {
         await persistPendingQueueWithEvent(this.storage.kv, session.id, session.queue, {
@@ -1167,7 +1260,7 @@ export class ConversationRunService {
   }
   append(conversationId: string, parts: UIMessagePart[]): Promise<void> { return this.appendParts(this.session(conversationId), parts, false); }
   private async appendParts(session: ConversationSession, parts: UIMessagePart[], fromDrain: boolean): Promise<void> {
-    if (session.record !== null || session.appendActive || (session.drainActive && !fromDrain)) throw new Error('该会话仍在运行，请将消息排队');
+    if (session.record !== null || session.appendActive || (session.drainActive && !fromDrain)) throw new Error('该会话仍在运行，请稍后重试');
     const release: () => void = beginConversationRun(session.id);
     session.appendActive = true;
     try {

@@ -833,3 +833,144 @@ it('persists authorization to invoke a side effect before dispatch and resumes i
   assert.equal(executions, 1);
   assert.equal(readToolOutcomeState(toolPartOf(currentMessages(recovered)[1], 'write-once')), 'outcome_unknown');
 });
+
+describe('live interjection 思考期抢占与工具期安全边界吸收', () => {
+  it('思考/流式期收到 steer 信号：中止过时请求、撤回未提交草稿并立即重规划', async () => {
+    const steerListeners: Array<() => void> = [];
+    let pendingSteers: UIMessage[] = [];
+    let preemptedCount = 0;
+    let stepCalls = 0;
+    const seenMessagesByStep: UIMessage[][] = [];
+    let resolveStep1!: () => void;
+    const step1Started = new Promise<void>((resolve) => {
+      resolveStep1 = resolve;
+    });
+
+    const provider: ChatStreamProvider = {
+      streamText: async (messages, onChunk, opts) => {
+        stepCalls++;
+        seenMessagesByStep.push(messages);
+        if (stepCalls === 1) {
+          onChunk(textDelta('旧方案草稿内容'));
+          resolveStep1();
+          await new Promise<void>((_resolve, reject) => {
+            if (opts?.signal?.aborted) { reject(new Error('preempted')); return; }
+            opts?.signal?.addEventListener?.('abort', () => reject(new Error('preempted')));
+          });
+          return;
+        }
+        onChunk(textDelta('新方案最终答复'));
+      },
+    };
+
+    const conv = makeConversation('c-preempt', []);
+    const runPromise = runChatTurnWithTools(conv, '先写旧方案', baseDeps(provider), {
+      tools: [echoTool('noop')],
+      makeProviderForStep: () => provider,
+      hasPendingSteer: () => pendingSteers.length > 0,
+      subscribeSteerSignal: (listener) => {
+        steerListeners.push(listener);
+        return () => {
+          const idx = steerListeners.indexOf(listener);
+          if (idx >= 0) steerListeners.splice(idx, 1);
+        };
+      },
+      onStepPreempted: () => { preemptedCount++; },
+      consumeSteerMessages: async () => {
+        const out = pendingSteers.slice();
+        pendingSteers = [];
+        return out;
+      },
+    });
+
+    await step1Started;
+    pendingSteers.push(makeUserMessage('改成新方案'));
+    for (const listener of steerListeners.slice()) listener();
+
+    const finalConv = await runPromise;
+    assert.equal(preemptedCount, 1);
+    assert.equal(stepCalls, 2);
+    const msgs = currentMessages(finalConv);
+    assert.equal(msgs.some((m) => m.role === 'assistant' && toText(m).includes('旧方案草稿内容')), false);
+    assert.equal(toText(msgs[msgs.length - 1]), '新方案最终答复');
+    // 发往 provider 的第二步请求已合并连续 user 消息，保持严格角色交替
+    const secondNonSystem = seenMessagesByStep[1].filter((m) => m.role !== 'system');
+    assert.deepEqual(secondNonSystem.map((m) => m.role), ['user']);
+    assert.match(toText(secondNonSystem[0]), /先写旧方案/);
+    assert.match(toText(secondNonSystem[0]), /改成新方案/);
+  });
+
+  it('工具期收到 steer：等待已启动原子工具完成，跳过同批未启动工具并填入 not_sent/replan_required', { timeout: 5000 }, async () => {
+    let pendingSteers: UIMessage[] = [];
+    const executed: string[] = [];
+    let releaseT1!: () => void;
+    const t1Gate = new Promise<void>((resolve) => { releaseT1 = resolve; });
+    let t1Entered!: () => void;
+    const t1Started = new Promise<void>((resolve) => { t1Entered = resolve; });
+
+    const t1 = makeAgentTool({
+      name: 'step_one_write',
+      description: 'first sequential tool',
+      execute: async () => {
+        executed.push('step_one_write');
+        t1Entered();
+        await t1Gate;
+        return [{ type: 'text', text: '{"status":"ok","value":"done-1"}', metadata: null }];
+      },
+    });
+    const t2 = makeAgentTool({
+      name: 'step_two_write',
+      description: 'second sequential tool',
+      execute: async () => {
+        executed.push('step_two_write');
+        return [{ type: 'text', text: '{"status":"ok","value":"done-2"}', metadata: null }];
+      },
+    });
+    const t3 = makeAgentTool({
+      name: 'step_three_write',
+      description: 'third sequential tool',
+      execute: async () => {
+        executed.push('step_three_write');
+        return [{ type: 'text', text: '{"status":"ok","value":"done-3"}', metadata: null }];
+      },
+    });
+
+    const provider = scriptedProvider([
+      [
+        toolDelta('id-1', 'step_one_write', '{}'),
+        toolDelta('id-2', 'step_two_write', '{}'),
+        toolDelta('id-3', 'step_three_write', '{}'),
+      ],
+      [textDelta('已根据新要求重规划完成')],
+    ]);
+
+    const conv = makeConversation('c-tool-absorb', []);
+    const runPromise = runChatTurnWithTools(conv, '依次执行三个步骤', baseDeps(provider), {
+      tools: [t1, t2, t3],
+      autoApproveTools: true,
+      autoApproveHighRiskTools: true,
+      makeProviderForStep: () => provider,
+      hasPendingSteer: () => pendingSteers.length > 0,
+      consumeSteerMessages: async () => {
+        const out = pendingSteers.slice();
+        pendingSteers = [];
+        return out;
+      },
+    });
+
+    await t1Started;
+    pendingSteers.push(makeUserMessage('停掉后续两步，直接按第一步结果总结'));
+    releaseT1();
+
+    const out = await runPromise;
+    assert.deepEqual(executed, ['step_one_write']);
+    const msgs = currentMessages(out);
+    const toolMsg = msgs[1];
+    assert.equal(JSON.parse(toText({ ...toolMsg, parts: toolPartOf(toolMsg, 'id-1').output })).status, 'ok');
+    assert.equal(JSON.parse(toText({ ...toolMsg, parts: toolPartOf(toolMsg, 'id-2').output })).status, 'not_sent');
+    assert.equal(JSON.parse(toText({ ...toolMsg, parts: toolPartOf(toolMsg, 'id-2').output })).reason, 'replan_required');
+    assert.equal(JSON.parse(toText({ ...toolMsg, parts: toolPartOf(toolMsg, 'id-3').output })).status, 'not_sent');
+    assert.equal(JSON.parse(toText({ ...toolMsg, parts: toolPartOf(toolMsg, 'id-3').output })).reason, 'replan_required');
+    assert.equal(toText(msgs[msgs.length - 1]), '已根据新要求重规划完成');
+  });
+});

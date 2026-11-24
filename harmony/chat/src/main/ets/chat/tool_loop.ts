@@ -46,7 +46,11 @@ import type { ToolInvocationContext } from './tool_permission.ts';
 import { permissionDecisionTraceToJson } from './tool_permission.ts';
 import type { PermissionDecision } from './tool_permission.ts';
 import type { AgentToolDispatcher, ToolBatchResultPair } from './tool_dispatcher.ts';
-import { AgentToolDispatcher as DefaultDispatcher, defaultToolInvocationHooks } from './tool_dispatcher.ts';
+import {
+  AgentToolDispatcher as DefaultDispatcher, buildSkippedReplanToolPart, defaultToolInvocationHooks,
+} from './tool_dispatcher.ts';
+import { normalizeProviderMessages } from './inbound_turn_triage.ts';
+import type { AbortSignalLike } from '@amber/deepread-domain';
 import { buildAgentLoopBudgetPrompt, agentLoopShouldHideTools } from './agent_loop_budget.ts';
 import { captureSecretToolInput, clearSecretToolInput, clearSecretToolPart } from './tool_input_vault.ts';
 
@@ -153,6 +157,55 @@ export const normalizeAgentToolLoopSteps = (value: number): number => {
   return MAX_AGENT_TOOL_LOOP_STEPS;
 };
 
+export interface ToolLoopExecutionStage {
+  kind: 'thinking' | 'streaming' | 'executing_tools' | 'awaiting_approval';
+  toolName?: string;
+}
+
+interface ScopedAbortController {
+  signal: AbortSignalLike;
+  abortLocal: () => void;
+  dispose: () => void;
+}
+
+// 单步可抢占中止信号：父 signal 取消时透传；思考期插话仅中止当前过时模型请求，不取消外层任务。
+const createScopedAbortSignal = (parent?: AbortSignalLike): ScopedAbortController => {
+  let aborted: boolean = parent?.aborted === true;
+  const listeners: Array<() => void> = [];
+  const fire = (): void => {
+    if (aborted) return;
+    aborted = true;
+    for (const listener of listeners.slice()) {
+      try { listener(); } catch (_e) { /* Listener errors cannot block abort propagation. */ }
+    }
+  };
+  const onParentAbort = (): void => { fire(); };
+  if (parent !== undefined && !parent.aborted) {
+    parent.addEventListener?.('abort', onParentAbort);
+  }
+  const signal: AbortSignalLike = {
+    get aborted(): boolean { return aborted || parent?.aborted === true; },
+    addEventListener: (type: 'abort', listener: () => void): void => {
+      if (type !== 'abort') return;
+      if (aborted || parent?.aborted === true) { listener(); return; }
+      listeners.push(listener);
+    },
+    removeEventListener: (type: 'abort', listener: () => void): void => {
+      if (type !== 'abort') return;
+      const idx: number = listeners.indexOf(listener);
+      if (idx >= 0) listeners.splice(idx, 1);
+    },
+  };
+  return {
+    signal,
+    abortLocal: fire,
+    dispose: (): void => {
+      parent?.removeEventListener?.('abort', onParentAbort);
+      listeners.length = 0;
+    },
+  };
+};
+
 // ===== ToolLoopOptions(ChatService:1330-1360 调用面) =====
 
 export interface ToolLoopOptions {
@@ -183,6 +236,11 @@ export interface ToolLoopOptions {
   makeProviderForStep: (stepTools: ChatToolDefinition[]) => ChatStreamProvider;
   // steer 消息步间消费(:386-390;Android session.dequeueSteerPendingUserMessages)
   consumeSteerMessages?: () => Promise<UIMessage[]>;
+  // 即时插话感知：思考期抢占 + 工具期批内跳过未启动工具
+  hasPendingSteer?: () => boolean;
+  subscribeSteerSignal?: (onSteer: () => void) => () => void;
+  onExecutionStageChange?: (stage: ToolLoopExecutionStage) => void;
+  onStepPreempted?: () => void;
   // D-063:推测执行(settings.agentRuntime.speculativeToolExecution,
   //   PreferencesStore.kt:226-229 默认 enabled=false/maxConcurrentTools=4);
   //   另需 assistant.streamOutput != false(GenerationHandler:187)
@@ -324,10 +382,20 @@ const runToolLoopCore = async (
   // D-062:懒暴露状态(GenerationHandler:159 — 循环开始前 from(tools))
   const toolExposure: ToolExposureState = createToolExposureState(loop.tools);
   let currentTools: AgentTool[] = loop.tools;
+  let preemptCount: number = 0;
 
   for (let stepIndex = 0; stepIndex < maxSteps; stepIndex++) {
     if (deps.abortSignal !== undefined && deps.abortSignal.aborted) break;
     if (guardStopped) break;
+    if (!acknowledgeAsyncDispatch && loop.manualToolCallId === undefined
+      && loop.hasPendingSteer?.() === true && loop.consumeSteerMessages !== undefined) {
+      const earlySteers: UIMessage[] = await loop.consumeSteerMessages();
+      if (earlySteers.length > 0) {
+        conv = mergeSteerMessages(conv, earlySteers);
+        await deps.store.save(conv);
+        emitSnapshot(conv, deps, ctx);
+      }
+    }
     if (!acknowledgeAsyncDispatch && loop.refreshTools !== undefined) {
       currentTools = await loop.refreshTools();
       toolExposure.replaceTools(currentTools);
@@ -399,9 +467,9 @@ const runToolLoopCore = async (
     if (acknowledgeAsyncDispatch || !hasResumableTools) {
       // 生成一步(每步 prepareContext,对齐 Android generateInternal 内部位置)
       // 空 parts 消息不进上下文(分支再生流式尾占位,runRegenerateAt:124-129 同构);
-      //   baseMessages 保持原样供 accumulator 播种与写回下标对齐
-      const contextInput: UIMessage[] = baseMessages.filter(
-        (m: UIMessage): boolean => m.parts.length > 0);
+      // 同时规范同角色相邻消息与瞬时 ack，确保发往 provider 的 role 严格交替。
+      const contextInput: UIMessage[] = normalizeProviderMessages(
+        baseMessages.filter((m: UIMessage): boolean => m.parts.length > 0));
       const preparedMessages: UIMessage[] = deps.prepareContextMessages !== undefined
         ? await deps.prepareContextMessages(contextInput)
         : contextInput;
@@ -445,23 +513,90 @@ const runToolLoopCore = async (
         };
       const stepProvider: ChatStreamProvider = loop.makeProviderForStep(
         stepTools.map((t: AgentTool): ChatToolDefinition => toChatToolDefinition(t)));
+      // 思考/流式期可抢占：模型生成尚未启动不可逆工具，收到 steer 即刻中止本次过时请求、
+      // 撤回未提交草稿，并带上新补充立刻重新规划。
+      const canPreemptStep: boolean = !acknowledgeAsyncDispatch
+        && loop.manualToolCallId === undefined
+        && loop.consumeSteerMessages !== undefined
+        && (loop.subscribeSteerSignal !== undefined || loop.hasPendingSteer !== undefined);
+      const stepAbort: ScopedAbortController = createScopedAbortSignal(deps.abortSignal);
+      let preemptedForSteer: boolean = false;
+      let streamedTextSeen: boolean = false;
+      const triggerSteerPreempt = (): void => {
+        if (deps.abortSignal?.aborted || preemptedForSteer) return;
+        preemptedForSteer = true;
+        stepAbort.abortLocal();
+      };
+      const unsubSteer: () => void = canPreemptStep && loop.subscribeSteerSignal !== undefined
+        ? loop.subscribeSteerSignal(triggerSteerPreempt)
+        : (): void => {};
+      if (canPreemptStep && loop.hasPendingSteer?.() === true) {
+        triggerSteerPreempt();
+      }
+      loop.onExecutionStageChange?.({ kind: 'thinking' });
       // D-063(:519-526/:540-543):raw 快照 → 推测观察(末条消息工具 × 暴露 defs)
-      const stepDeps: ChatTurnDeps = speculativeRunner === null ? deps : {
+      const stepDeps: ChatTurnDeps = {
         ...deps,
+        abortSignal: stepAbort.signal,
+        onUpdate: deps.onUpdate === undefined ? undefined : (msgs: UIMessage[]): void => {
+          if (preemptedForSteer) return;
+          if (!streamedTextSeen && msgs.length > 0) {
+            const tail: UIMessage = msgs[msgs.length - 1];
+            if (tail.role === 'assistant' && tail.parts.some((p: UIMessagePart): boolean =>
+              p.type === 'text' && p.text.trim().length > 0)) {
+              streamedTextSeen = true;
+              loop.onExecutionStageChange?.({ kind: 'streaming' });
+            }
+          }
+          deps.onUpdate?.(msgs);
+        },
         onRawFlushSnapshot: (msgs: UIMessage[]): void => {
+          if (preemptedForSteer) return;
           if (deps.onRawFlushSnapshot !== undefined) deps.onRawFlushSnapshot(msgs);
-          const last: UIMessage | undefined = msgs.length > 0
-            ? msgs[msgs.length - 1]
-            : undefined;
-          const observed: UIMessagePartTool[] = last !== undefined
-            ? last.parts.filter((p: UIMessagePart): boolean =>
-              p.type === 'tool') as UIMessagePartTool[]
-            : [];
-          speculativeRunner.observe(observed, stepDefsMap);
+          if (speculativeRunner !== null) {
+            const last: UIMessage | undefined = msgs.length > 0
+              ? msgs[msgs.length - 1]
+              : undefined;
+            const observed: UIMessagePartTool[] = last !== undefined
+              ? last.parts.filter((p: UIMessagePart): boolean =>
+                p.type === 'tool') as UIMessagePartTool[]
+              : [];
+            speculativeRunner.observe(observed, stepDefsMap);
+          }
         },
       };
-      const finalMessages: UIMessage[] = await generateAssistantOnce(
-        baseMessages, internalMessages, stepDeps, stepProvider, visionFallback);
+      let finalMessages: UIMessage[] = baseMessages;
+      try {
+        if (!preemptedForSteer) {
+          finalMessages = await generateAssistantOnce(
+            baseMessages, internalMessages, stepDeps, stepProvider, visionFallback);
+        }
+      } catch (stepErr) {
+        if (!preemptedForSteer || deps.abortSignal?.aborted) {
+          throw stepErr;
+        }
+      } finally {
+        unsubSteer();
+        stepAbort.dispose();
+      }
+      if (preemptedForSteer && !(deps.abortSignal !== undefined && deps.abortSignal.aborted)) {
+        // 撤回未提交草稿：不写回 finalMessages，先回退视图再吸收新插话重新推理
+        loop.onStepPreempted?.();
+        emitSnapshot(conv, deps, ctx);
+        if (loop.consumeSteerMessages !== undefined) {
+          const preemptSteers: UIMessage[] = await loop.consumeSteerMessages();
+          if (preemptSteers.length > 0) {
+            conv = mergeSteerMessages(conv, preemptSteers);
+            await deps.store.save(conv);
+            emitSnapshot(conv, deps, ctx);
+          }
+        }
+        if (preemptCount < 16) {
+          preemptCount++;
+          stepIndex--;
+        }
+        continue;
+      }
       // Android messages = accumulator.snapshot() 全量覆盖:末条 base 消息
       //   (assistant 工具消息)可能被就地合并进新内容(text/tool 续写同一消息);
       //   引用不等 → 节点写回;新增消息 → 追加入列
@@ -567,6 +702,7 @@ const runToolLoopCore = async (
       }
       // 有待审批 → break 等用户(:335-339)
       if (hasPendingApproval) {
+        loop.onExecutionStageChange?.({ kind: 'awaiting_approval' });
         break;
       }
       toolsToProcess = updatedTools;
@@ -599,6 +735,33 @@ const runToolLoopCore = async (
     // 执行(approved 执行/denied 处理)(:348-358)
     // abort 到达后不再执行任何工具副作用；未执行工具留给页面 stop 收口。
     if (deps.abortSignal !== undefined && deps.abortSignal.aborted) break;
+    // 若在审批/生成边界尚未启动任何工具时已收到改向插话：全部标记 not_sent / replan_required
+    // 保持 tool call / result 配对合法，随即把补充折入下一轮重规划。
+    if (!recipeBatch && loop.manualToolCallId === undefined
+      && loop.hasPendingSteer?.() === true && loop.consumeSteerMessages !== undefined) {
+      const skippedPairs: ToolBatchResultPair[] = toolsToProcess.map(
+        (tool: UIMessagePartTool): ToolBatchResultPair => ({
+          input: tool,
+          result: buildSkippedReplanToolPart(tool),
+        }),
+      );
+      if (skippedPairs.length > 0) {
+        conv = rewriteLastMessageTools(conv, skippedPairs);
+        await deps.store.save(conv);
+        emitSnapshot(conv, deps, ctx);
+      }
+      const boundarySteers: UIMessage[] = await loop.consumeSteerMessages();
+      if (boundarySteers.length > 0) {
+        conv = mergeSteerMessages(conv, boundarySteers);
+        await deps.store.save(conv);
+        emitSnapshot(conv, deps, ctx);
+      }
+      continue;
+    }
+    loop.onExecutionStageChange?.({
+      kind: 'executing_tools',
+      toolName: toolsToProcess.length > 0 ? toolsToProcess[0].toolName : undefined,
+    });
     let executedPairs: ToolBatchResultPair[];
     const startedTools: Map<UIMessagePartTool, UIMessagePartTool> = new Map<UIMessagePartTool, UIMessagePartTool>();
     if (recipeBatch) {
@@ -631,7 +794,8 @@ const runToolLoopCore = async (
         conv = rewriteLastMessageTools(conv, [{ input: original, result: started }]);
         await deps.store.save(conv);
         emitSnapshot(conv, deps, ctx);
-      });
+      },
+      loop.hasPendingSteer);
     }
     if (executedPairs.length === 0) {
       // 全部 pending 无结果(:360-363)

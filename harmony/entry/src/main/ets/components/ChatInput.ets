@@ -43,7 +43,6 @@ export struct ChatInput {
   @Prop disabled: boolean = false;
   @Prop editing: boolean = false;
   @Prop hasImages: boolean = false;
-  @Prop queueCount: number = 0;
   @Prop placeholder: string = '输入消息…';
   @Prop showAttachments: boolean = true;
   @Prop showCoreSlashCommands: boolean = true;
@@ -62,8 +61,6 @@ export struct ChatInput {
   onSend: () => void = (): void => {};
   onStop: () => void = (): void => {};
   onSendWithoutAnswer: () => void = (): void => {};
-  onQueueSend: (mode: string) => void = (_mode: string): void => {};
-  onOpenQueue: () => void = (): void => {};
   onPickImage: () => void = (): void => {};
   onTakePhoto: () => void = (): void => {};
   onPickFile: () => void = (): void => {};
@@ -81,7 +78,6 @@ export struct ChatInput {
   // D0-7:全屏编辑(AmberTextArea.FullScreenEditor 同款 sheet 模式)
   @State fullScreenOpen: boolean = false;
   @State fullScreenText: string = '';
-  @State queueMenuOpen: boolean = false;
   @State selectionStart: number = 0;
   @State selectionEnd: number = 0;
   private inputController: TextAreaController = new TextAreaController();
@@ -192,10 +188,6 @@ export struct ChatInput {
           .padding({ left: 20, right: 20 })
           .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 8 }))
             .animation({ duration: MOTION_OVERLAY, curve: Curve.EaseOut }))
-      }
-
-      if (this.queueCount > 0) {
-        this.QueueCountPill()
       }
 
       // 候选面板参与根 Column 测量，使用与 @ 提及相同的输入区上方布局。
@@ -370,16 +362,12 @@ export struct ChatInput {
           .alignItems(VerticalAlign.Center)
           .scale({ x: this.sendScale, y: this.sendScale })
           .onTouch((e: TouchEvent): void => { this.pressTouch(false, e); })
-          .bindMenu(this.queueMenuOpen, this.QueueOptionsMenu(), {
-            onDisappear: (): void => { this.queueMenuOpen = false; },
-          })
           .gesture(
             GestureGroup(
               GestureMode.Exclusive,
               LongPressGesture().onAction((): void => {
-                if (!this.disabled && this.canSend()) {
-                  if (this.sending) this.queueMenuOpen = true;
-                  else this.onSendWithoutAnswer();
+                if (!this.disabled && this.canSend() && !this.sending) {
+                  this.onSendWithoutAnswer();
                 }
               }),
               TapGesture().onAction((): void => {
@@ -387,7 +375,7 @@ export struct ChatInput {
               }),
             )
           )
-          .accessibilityText(this.sending ? '发送接话，长按选择排队或合并' : '发送消息，长按仅发送不等待回复')
+          .accessibilityText(this.sending ? '立即发送插话' : '发送消息，长按仅发送不等待回复')
         }
         }
         .width('100%')
@@ -405,36 +393,6 @@ export struct ChatInput {
       showClose: false,
       onDisappear: (): void => { this.fullScreenOpen = false; },
     })
-  }
-
-  @Builder private QueueCountPill(): void {
-    Row() {
-      Blank()
-      Text(`队列 ${this.queueCount}`)
-        .fontSize(META).fontFamily(FONT_SANS).fontColor(INK2)
-        .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-        .backgroundColor(SURFACE2)
-        .borderRadius(16)
-        .border({ width: 0.75, color: LINE })
-        .onClick((): void => { this.onOpenQueue(); })
-        .accessibilityText(`管理待发消息，共 ${this.queueCount} 条`)
-    }
-    .width('100%').padding({ left: 20, right: 20, top: 4 })
-  }
-
-  @Builder private QueueOptionsMenu(): void {
-    Menu() {
-      MenuItem({ content: '排队（本轮后发送）' })
-        .onClick((): void => {
-          this.queueMenuOpen = false;
-          this.onQueueSend('FOLLOWUP');
-        })
-      MenuItem({ content: '合并（连续补充合并）' })
-        .onClick((): void => {
-          this.queueMenuOpen = false;
-          this.onQueueSend('COLLECT');
-        })
-    }
   }
 
   // D0-7:全屏编辑器(AmberTextArea.FullScreenEditor 同款:取消/保存 + 通栏 TextArea)

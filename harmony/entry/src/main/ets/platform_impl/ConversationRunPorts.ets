@@ -28,6 +28,9 @@ export interface ConversationRunExecution {
   cancelApprovalTriage: (conversationId: string) => void;
   materializeDocumentParts: (parts: UIMessagePart[]) => Promise<UIMessagePart[]>;
   materializeConversationDocuments: (conversation: Conversation) => Promise<Conversation>;
+  classifyLiveInterjection?: (
+    conversationId: string, prompt: string, timeoutMs: number, signal?: AbortSignalLike,
+  ) => Promise<string>;
 }
 
 export interface PreparedConversationTools {

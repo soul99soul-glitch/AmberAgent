@@ -21,7 +21,7 @@
 import type { UIMessagePart, UIMessagePartText } from './message.ts';
 import { newId } from './ids.ts';
 
-// PendingUserMessage.kt:6
+// 保留常量导出兼容既有签名；实时插话模式下底层防丢缓冲不再以条数上限阻断发送
 export const MAX_PENDING_USER_MESSAGES: number = 20;
 
 // PendingUserMessage.kt:8-13(wire 值保大写,与 Android 序列化一致)
@@ -113,13 +113,10 @@ export interface EnqueueResult {
   accepted: boolean;
 }
 
-// :110-132 — 满 MAX 拒绝(原数组引用不变);STEER 插到 STEER 前缀之后
+// :110-132 — 底层防丢缓冲无条数上限阻断;STEER 插到 STEER 前缀之后
 export const enqueuePendingUserMessage = (
   current: PendingUserMessage[], message: PendingUserMessage,
 ): EnqueueResult => {
-  if (current.length >= MAX_PENDING_USER_MESSAGES) {
-    return { messages: current, accepted: false };
-  }
   if (message.mode === 'STEER') {
     let steerPrefixSize: number = current.findIndex(
       (m: PendingUserMessage): boolean => m.mode !== 'STEER');
