@@ -96,6 +96,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -149,6 +150,48 @@ class LiveInterjectionTest : DurableRuntimeTestBase() {
         assertTrue(newTask.usedFastLocalPath)
 
         assertEquals("Fast local routing must never invoke the auxiliary model", 0, auxiliaryCalls)
+    }
+
+    @Test
+    fun `tool-less thinking phase silently steers ordinary messages without robotic ack or status bubbles while preserving explicit commands`() = runBlocking {
+        var auxiliaryCalls = 0
+        val triager = LiveInterjectionTriager(
+            auxiliaryClient = LiveInterjectionAuxiliaryClient { _, _, _ ->
+                auxiliaryCalls++
+                """{"intent":"status_reply","reply":"我正在准备你刚才的请求，目前还没有开始执行任何工具"}"""
+            },
+        )
+        val thinkingSnapshot = ActiveTaskRuntimeSnapshot(
+            taskId = "task-chat",
+            title = "赵大哥赵大哥",
+            phase = RunExecutionPhase.THINKING,
+            activeToolName = null,
+            completedToolCount = 0,
+            elapsedSeconds = 2,
+        )
+
+        val followup = triager.classify(Uuid.random(), "哄我", thinkingSnapshot)
+        assertEquals(LiveInterjectionIntent.STEER_ACTIVE, followup.intent)
+        assertNull("Pure chat followup must not emit a robotic steer_ack bubble", followup.reply)
+        assertTrue(followup.usedFastLocalPath)
+
+        val statusLike = triager.classify(Uuid.random(), "在吗", thinkingSnapshot)
+        assertEquals(LiveInterjectionIntent.STEER_ACTIVE, statusLike.intent)
+        assertNull("Pure chat must not emit a robotic status_reply bubble", statusLike.reply)
+        assertTrue(statusLike.usedFastLocalPath)
+
+        val imageOnly = triager.classify(Uuid.random(), "", thinkingSnapshot, hasNonTextParts = true)
+        assertEquals(LiveInterjectionIntent.STEER_ACTIVE, imageOnly.intent)
+        assertNull("Pure chat attachment steer must stay silent", imageOnly.reply)
+
+        val stopSingle = triager.classify(Uuid.random(), "停一下", thinkingSnapshot)
+        assertEquals(LiveInterjectionIntent.STOP, stopSingle.intent)
+        assertFalse(stopSingle.stopAll)
+
+        val newTask = triager.classify(Uuid.random(), "新任务：查明天天气", thinkingSnapshot)
+        assertEquals(LiveInterjectionIntent.INDEPENDENT_NEW_TASK, newTask.intent)
+
+        assertEquals("Tool-less thinking phase must never call auxiliary triage", 0, auxiliaryCalls)
     }
 
     @Test
@@ -334,11 +377,14 @@ class LiveInterjectionTest : DurableRuntimeTestBase() {
                 1,
                 finalMessages.count { it.role == MessageRole.USER && it.toText() == "改成只用三点总结" },
             )
+            assertTrue(
+                "Tool-less thinking phase steer must never insert robotic steer_ack/status_reply bubbles",
+                finalMessages.none { it.isEphemeralInterjectionMessage },
+            )
             assertEquals(
                 listOf(
                     "写一篇长文章",
                     "改成只用三点总结",
-                    "收到，改成只用三点总结。",
                     "按新要求的三点总结完成",
                 ),
                 finalMessages.map { it.toText() },
@@ -514,6 +560,11 @@ class LiveInterjectionTest : DurableRuntimeTestBase() {
 
             val taskARelease = CompletableDeferred<Unit>()
             fixture.runner.onTurn("原任务 A") { session ->
+                session.interjectionController?.onPhaseChanged(
+                    phase = RunExecutionPhase.EXECUTING_TOOLS,
+                    activeToolName = "web_search",
+                    completedToolCount = 0,
+                )
                 taskARelease.await()
                 emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("原任务 A 完成")))
             }

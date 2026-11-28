@@ -5,6 +5,8 @@ import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.provider.TextGenerationParams
+import app.amber.ai.ui.MessageChunk
+import app.amber.ai.ui.MessageStreamAccumulator
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEphemeralInterjectionMessage
@@ -24,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,8 +34,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal const val DEFAULT_LIVING_STATUS_TIMEOUT_MS = 2_500L
+internal const val DEFAULT_LIVING_STATUS_TIMEOUT_MS = 4_000L
 internal const val DEFAULT_LIVING_STATUS_MAX_OUTPUT_TOKENS = 24
+internal const val MAX_LIVING_STATUS_STREAM_CHARS = 32
 internal const val DEFAULT_LIVING_STATUS_APPEND_DEBOUNCE_MS = 150L
 internal const val MAX_LIVING_STATUS_ASSISTANT_NAME_CHARS = 60
 internal const val MAX_LIVING_STATUS_PERSONA_CHARS = 300
@@ -86,17 +90,51 @@ class ProviderPersonaLivingStatusClient(
             ?: return null
         val provider = model.findProvider(settings.providers) ?: return null
         val handler = providerCatalog.text(provider)
-        val result = handler.complete(
-            providerSetting = provider,
-            messages = listOf(UIMessage.user(prompt)),
-            params = buildLivingStatusGenerationParams(
-                model = model,
-                conversationId = conversationId,
-                maxTokens = maxTokens,
-            ),
+        val params = buildLivingStatusGenerationParams(
+            model = model,
+            conversationId = conversationId,
+            maxTokens = maxTokens,
         )
-        return result.choices.firstOrNull()?.message?.toText()
+        return collectLivingStatusFromStream(
+            stream = handler.stream(
+                providerSetting = provider,
+                messages = listOf(UIMessage.user(prompt)),
+                params = params,
+            ),
+            model = params.model,
+        )
     }
+}
+
+private class LivingStatusStreamEarlyStop : CancellationException("living status early stop")
+
+/**
+ * Streams a living-status completion and cancels upstream as soon as the first line ends
+ * or accumulated visible text exceeds [MAX_LIVING_STATUS_STREAM_CHARS], preventing runaway
+ * output on login-based or server-side providers that ignore `maxOutputTokens`.
+ */
+internal suspend fun collectLivingStatusFromStream(
+    stream: Flow<MessageChunk>,
+    model: Model,
+): String? {
+    val accumulator = MessageStreamAccumulator(
+        initialMessages = listOf(UIMessage.assistant("")),
+        model = model,
+    )
+    val earlyStop = LivingStatusStreamEarlyStop()
+    try {
+        stream.collect { chunk ->
+            accumulator.append(chunk)
+            val candidate = accumulator.snapshot().lastOrNull()?.toText().orEmpty().trimStart('\r', '\n')
+            if (candidate.isNotEmpty() && ('\n' in candidate || candidate.length > MAX_LIVING_STATUS_STREAM_CHARS)) {
+                throw earlyStop
+            }
+        }
+    } catch (stop: LivingStatusStreamEarlyStop) {
+        if (stop !== earlyStop) throw stop
+    }
+    val raw = accumulator.snapshot().lastOrNull()?.toText().orEmpty().trimStart('\r', '\n')
+    return raw.substringBefore('\n').takeIf { it.isNotBlank() }
 }
 
 /**

@@ -7,10 +7,19 @@ import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.BuiltInTools
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ModelAbility
+import app.amber.ai.provider.OpenAIAuthMode
+import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.provider.ProviderSetting
+import app.amber.ai.provider.TextGenerationParams
+import app.amber.ai.provider.TextModelGateway
+import app.amber.ai.provider.providers.ClaudeProvider
+import app.amber.ai.provider.providers.GoogleProvider
+import app.amber.ai.provider.providers.OpenAIProvider
+import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
+import app.amber.ai.ui.UIMessageChoice
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.runtime.AgentDescriptorId
 import app.amber.core.agent.runtime.AgentInput
@@ -248,8 +257,124 @@ class PersonaLivingStatusTest : DurableRuntimeTestBase() {
         assertEquals(0.6f, params.temperature)
         assertEquals(24, params.maxTokens)
         assertEquals(ReasoningLevel.OFF, params.reasoningLevel)
+        assertEquals(4_000L, DEFAULT_LIVING_STATUS_TIMEOUT_MS)
         assertEquals("living-status-$convId", params.sessionId)
     }
+
+    @Test
+    fun `provider client allows login-based providers and cancels stream early on newline or over 32 chars`() = runBlocking {
+        for (authMode in listOf(OpenAIAuthMode.CODEX_OAUTH, OpenAIAuthMode.CHATGPT_SIWC, OpenAIAuthMode.GROK_OAUTH)) {
+            val model = Model(
+                modelId = "gpt-5.4",
+                abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                tools = setOf(BuiltInTools.Search, BuiltInTools.UrlContext),
+            )
+            val provider = ProviderSetting.OpenAI(
+                name = "LoginProvider-$authMode",
+                authMode = authMode,
+                models = listOf(model),
+            )
+            val settings = ReflectionFixture.allocate<SettingsAggregator>()
+            ReflectionFixture.set(
+                settings,
+                "_settingsFlow",
+                MutableStateFlow(
+                    Settings(
+                        chatModelId = model.id,
+                        providers = listOf(provider),
+                    ),
+                ),
+            )
+
+            var capturedParams: TextGenerationParams? = null
+            var streamCancelledEarly = false
+            var emittedThirdChunk = false
+            val fakeGateway = object : TextModelGateway<ProviderSetting.OpenAI> {
+                override suspend fun listModels(providerSetting: ProviderSetting.OpenAI): List<Model> = emptyList()
+                override suspend fun complete(
+                    providerSetting: ProviderSetting.OpenAI,
+                    messages: List<UIMessage>,
+                    params: TextGenerationParams,
+                ): MessageChunk = error("complete should not be called when streaming living status")
+
+                override suspend fun stream(
+                    providerSetting: ProviderSetting.OpenAI,
+                    messages: List<UIMessage>,
+                    params: TextGenerationParams,
+                ): Flow<MessageChunk> = flow {
+                    capturedParams = params
+                    try {
+                        emit(deltaChunk("在哄"))
+                        emit(deltaChunk("着呢\n多余的一段话不应该继续流下去"))
+                        emittedThirdChunk = true
+                        emit(deltaChunk("永远不该收到"))
+                    } catch (cancelled: CancellationException) {
+                        streamCancelledEarly = true
+                        throw cancelled
+                    }
+                }
+            }
+            val catalog = ProviderCatalog(
+                openAIProvider = ReflectionFixture.allocate<OpenAIProvider>(),
+                googleProvider = ReflectionFixture.allocate<GoogleProvider>(),
+                claudeProvider = ReflectionFixture.allocate<ClaudeProvider>(),
+                openAITextGateway = fakeGateway,
+            )
+            val client = ProviderPersonaLivingStatusClient(settings, catalog)
+            val convId = Uuid.random()
+            val result = client.complete(convId, "prompt", DEFAULT_LIVING_STATUS_MAX_OUTPUT_TOKENS)
+
+            assertEquals("Login provider $authMode must not be blocked", "在哄着呢", result)
+            assertTrue("Stream must cancel early after first newline for $authMode", streamCancelledEarly)
+            assertFalse("Downstream chunks after newline must not be consumed", emittedThirdChunk)
+            assertNotNull(capturedParams)
+            assertTrue(capturedParams!!.model.tools.isEmpty())
+            assertTrue(capturedParams!!.tools.isEmpty())
+            assertEquals(24, capturedParams!!.maxTokens)
+            assertEquals(0.6f, capturedParams!!.temperature)
+            assertEquals(ReasoningLevel.OFF, capturedParams!!.reasoningLevel)
+        }
+
+        // Also verify >32 chars without newline cancels early, and full-message done chunk does not duplicate text
+        var overCapCancelled = false
+        val overCap = collectLivingStatusFromStream(
+            stream = flow {
+                try {
+                    emit(deltaChunk("一二三四五六七八九十一二三四五六七八九十"))
+                    emit(deltaChunk("一二三四五六七八九十一二三四五"))
+                    emit(deltaChunk("不应该再收到"))
+                } catch (cancelled: CancellationException) {
+                    overCapCancelled = true
+                    throw cancelled
+                }
+            },
+            model = Model(modelId = "gpt-5.4"),
+        )
+        assertTrue("Stream must cancel early once visible text exceeds 32 chars", overCapCancelled)
+        assertNull(PersonaLivingStatusGenerator.sanitizeLivingStatus(overCap))
+
+        val withDoneChunk = collectLivingStatusFromStream(
+            stream = flow {
+                emit(deltaChunk("在哄"))
+                emit(deltaChunk("着呢"))
+                emit(
+                    MessageChunk(
+                        id = "done",
+                        model = "gpt-5.4",
+                        choices = listOf(UIMessageChoice(0, delta = null, message = UIMessage.assistant("在哄着呢"), finishReason = "stop")),
+                    ),
+                )
+            },
+            model = Model(modelId = "gpt-5.4"),
+        )
+        assertEquals("在哄着呢", withDoneChunk)
+    }
+
+    private fun deltaChunk(text: String): MessageChunk = MessageChunk(
+        id = "chunk",
+        model = "gpt-5.4",
+        choices = listOf(UIMessageChoice(0, delta = UIMessage.assistant(text), message = null, finishReason = null)),
+    )
 
     @Test
     fun `generator timeout and exceptions silently fall back to null without throwing`() = runBlocking {

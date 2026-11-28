@@ -49,7 +49,13 @@ data class ActiveTaskRuntimeSnapshot(
     val elapsedSeconds: Long = 0L,
     val progressText: String? = null,
     val isQueued: Boolean = false,
-)
+) {
+    /** True only when a real tool is actively running or awaiting approval. */
+    val hasActiveToolExecution: Boolean
+        get() = phase == RunExecutionPhase.EXECUTING_TOOLS ||
+            phase == RunExecutionPhase.WAITING_APPROVAL ||
+            !activeToolName.isNullOrBlank()
+}
 
 data class LiveInterjectionDecision(
     val intent: LiveInterjectionIntent,
@@ -130,7 +136,11 @@ class LiveInterjectionTriager(
             if (hasNonTextParts) {
                 return LiveInterjectionDecision(
                     intent = LiveInterjectionIntent.STEER_ACTIVE,
-                    reply = buildLocalSteerAck(userText = "", snapshot = snapshot, hasNonTextParts = true),
+                    reply = if (snapshot.hasActiveToolExecution) {
+                        buildLocalSteerAck(userText = "", snapshot = snapshot, hasNonTextParts = true)
+                    } else {
+                        null
+                    },
                     targetTaskId = selectedTargetTaskId ?: snapshot.taskId,
                     usedFastLocalPath = true,
                 )
@@ -175,8 +185,21 @@ class LiveInterjectionTriager(
         if (selectedTargetTaskId != null) {
             return LiveInterjectionDecision(
                 intent = LiveInterjectionIntent.STEER_ACTIVE,
-                reply = buildLocalSteerAck(userText = userText, snapshot = snapshot, hasNonTextParts = hasNonTextParts),
+                reply = if (snapshot.hasActiveToolExecution) {
+                    buildLocalSteerAck(userText = userText, snapshot = snapshot, hasNonTextParts = hasNonTextParts)
+                } else {
+                    null
+                },
                 targetTaskId = selectedTargetTaskId,
+                usedFastLocalPath = true,
+            )
+        }
+
+        if (!snapshot.hasActiveToolExecution) {
+            return LiveInterjectionDecision(
+                intent = LiveInterjectionIntent.STEER_ACTIVE,
+                reply = null,
+                targetTaskId = snapshot.taskId,
                 usedFastLocalPath = true,
             )
         }

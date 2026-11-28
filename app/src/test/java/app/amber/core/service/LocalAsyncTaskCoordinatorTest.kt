@@ -10,6 +10,7 @@ import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.core.agent.runtime.AgentDescriptorId
 import app.amber.core.agent.runtime.AgentInput
 import app.amber.core.agent.runtime.AgentRunHandle
@@ -21,6 +22,7 @@ import app.amber.core.agent.runtime.RunStatus
 import app.amber.core.agent.runtime.adapter.LegacyRunScope
 import app.amber.core.ai.GenerationChunk
 import app.amber.core.ai.GenerationRunSession
+import app.amber.core.ai.RunExecutionPhase
 import app.amber.core.ai.RunKernel
 import app.amber.core.files.FilesManager
 import app.amber.core.infra.AppScope
@@ -99,6 +101,11 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
 
             val taskARunGate = CompletableDeferred<Unit>()
             fixture.runner.onTurn("Question A") { session ->
+                session.interjectionController?.onPhaseChanged(
+                    phase = RunExecutionPhase.EXECUTING_TOOLS,
+                    activeToolName = "web_search",
+                    completedToolCount = 0,
+                )
                 val streamingAssistantA = UIMessage(
                     role = MessageRole.ASSISTANT,
                     parts = listOf(
@@ -229,6 +236,11 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             val partialIdA = Uuid.random()
 
             fixture.runner.onTurn("Task A") { session ->
+                session.interjectionController?.onPhaseChanged(
+                    phase = RunExecutionPhase.EXECUTING_TOOLS,
+                    activeToolName = "search_docs",
+                    completedToolCount = 0,
+                )
                 emit(
                     GenerationChunk.Messages(
                         session.messages + UIMessage(
@@ -327,7 +339,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                 gate2.await()
                 emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("Conv2 Reply2")))
             }
-            fixture.runner.onTurn("Conv1 Task3 Queued") { session ->
+            fixture.runner.onTurn("新任务：Conv1 Task3 Queued") { session ->
                 emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("Conv1 Reply3")))
             }
 
@@ -337,18 +349,18 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             fixture.runner.awaitTurnStarted("Conv1 Task1")
             fixture.runner.awaitTurnStarted("Conv2 Task2")
 
-            // Submit Task 3 in conv1 -> exceeds cap = 2, so it enters QUEUED state waiting for a slot
-            fixture.coordinator.submitMessage(conv1, listOf(UIMessagePart.Text("Conv1 Task3 Queued")))
+            // Submit explicit new Task 3 in conv1 -> exceeds cap = 2, so it enters QUEUED state waiting for a slot
+            fixture.coordinator.submitMessage(conv1, listOf(UIMessagePart.Text("新任务：Conv1 Task3 Queued")))
             val conv1TasksWhileFull = fixture.coordinator.uiState.value.activeTasksForConversation(conv1.toString())
             assertEquals(2, conv1TasksWhileFull.size)
-            val queuedTask = conv1TasksWhileFull.first { it.title == "Conv1 Task3 Queued" }
+            val queuedTask = conv1TasksWhileFull.first { it.title == "新任务：Conv1 Task3 Queued" }
             assertEquals("queued", queuedTask.outcome)
             assertTrue(queuedTask.progressText.orEmpty().contains("槽位"))
 
             // Finish Task 2 in conv2 -> frees a slot -> Task 3 in conv1 automatically dequeues and completes!
             gate2.complete(Unit)
             fixture.runner.awaitTurnCompleted("Conv2 Task2")
-            fixture.runner.awaitTurnCompleted("Conv1 Task3 Queued")
+            fixture.runner.awaitTurnCompleted("新任务：Conv1 Task3 Queued")
 
             gate1.complete(Unit)
             fixture.runner.awaitTurnCompleted("Conv1 Task1")
@@ -358,7 +370,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                 fixture.store.getConversationFlow(conv2).value.currentMessages.map { it.toText() },
             )
             assertEquals(
-                listOf("Conv1 Task1", "Conv1 Reply1", "Conv1 Task3 Queued", "Conv1 Reply3"),
+                listOf("Conv1 Task1", "Conv1 Reply1", "新任务：Conv1 Task3 Queued", "Conv1 Reply3"),
                 fixture.store.getConversationFlow(conv1).value.currentMessages.map { it.toText() },
             )
         }
@@ -388,13 +400,13 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                 neverFinish.await()
             }
 
-            // Task 1 starts running; Task 2 queues behind it (maxConcurrentTasks = 1)
+            // Task 1 starts running; explicit new Task 2 queues behind it (maxConcurrentTasks = 1)
             fixture1.coordinator.submitMessage(convId, listOf(UIMessagePart.Text("Running before kill")))
             fixture1.runner.awaitTurnStarted("Running before kill")
             firstChunkMerged.await()
-            fixture1.coordinator.submitMessage(convId, listOf(UIMessagePart.Text("Queued before kill")))
+            fixture1.coordinator.submitMessage(convId, listOf(UIMessagePart.Text("新任务：Queued before kill")))
             fixture1.store.getConversationFlow(convId).first { conv ->
-                conv.messageNodes.any { it.currentMessage.toText() == "Queued before kill" }
+                conv.messageNodes.any { it.currentMessage.toText() == "新任务：Queued before kill" }
             }
 
             assertTrue("Recovery snapshot file must exist while tasks are active/queued", recoveryFile.exists())
@@ -415,7 +427,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             assertTrue(
                 recoveredNodes[1].currentMessage.annotations.any { it is UIMessageAnnotation.GenerationInterrupted },
             )
-            assertEquals("Queued before kill", recoveredNodes[2].currentMessage.toText())
+            assertEquals("新任务：Queued before kill", recoveredNodes[2].currentMessage.toText())
             assertTrue(
                 recoveredNodes[3].currentMessage.annotations.any { it is UIMessageAnnotation.GenerationInterrupted },
             )
@@ -515,11 +527,71 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
         }
     }
 
+    @Test
+    fun `tool-less mid-run followup steers silently without robotic ack bubble and refreshes living status`() = runBlocking {
+        withTimeout(15_000) {
+            val livingGenerator = PersonaLivingStatusGenerator(
+                client = PersonaLivingStatusClient { _, prompt, _ ->
+                    if (prompt.contains("用户刚刚追加：") && prompt.contains("快点哄我")) "在哄着呢" else "这就来啦"
+                },
+                appendDebounceMs = 20L,
+            )
+            val fixture = createFixture(
+                maxConcurrentTasks = 3,
+                livingStatusGenerator = livingGenerator,
+            )
+            val convId = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(convId))
+            fixture.store.ensureInitialized(convId)
+
+            val barrier = CompletableDeferred<Unit>()
+            fixture.runner.onTurn("赵大哥赵大哥") { session ->
+                barrier.await()
+                val steers = session.consumeSteerMessages()
+                emit(
+                    GenerationChunk.Messages(
+                        session.messages + steers + UIMessage.assistant("来啦来啦，这就好好哄你。"),
+                    ),
+                )
+            }
+
+            assertTrue(fixture.coordinator.submitMessage(convId, listOf(UIMessagePart.Text("赵大哥赵大哥"))))
+            fixture.runner.awaitTurnStarted("赵大哥赵大哥")
+            fixture.coordinator.uiState.first { state ->
+                state.activeTasksForConversation(convId.toString()).singleOrNull()?.progressText == "这就来啦"
+            }
+
+            // Send ordinary mid-run followup while no tool is executing -> must steer silently, no steer_ack/status_reply
+            assertTrue(fixture.coordinator.submitMessage(convId, listOf(UIMessagePart.Text("快点哄我"))))
+            fixture.coordinator.uiState.first { state ->
+                state.activeTasksForConversation(convId.toString()).singleOrNull()?.progressText == "在哄着呢"
+            }
+            assertEquals(1, fixture.coordinator.uiState.value.activeTasksForConversation(convId.toString()).size)
+
+            val midMessages = fixture.store.getConversationFlow(convId).value.currentMessages
+            assertTrue(
+                "No robotic steer_ack or status_reply bubble may be inserted during pure chat",
+                midMessages.none { it.isEphemeralInterjectionMessage },
+            )
+
+            barrier.complete(Unit)
+            fixture.runner.awaitTurnCompleted("赵大哥赵大哥")
+
+            val finalMessages = fixture.store.getConversationFlow(convId).value.currentMessages
+            assertTrue(finalMessages.none { it.isEphemeralInterjectionMessage })
+            assertEquals(
+                listOf("赵大哥赵大哥", "快点哄我", "来啦来啦，这就好好哄你。"),
+                finalMessages.map { it.toText() },
+            )
+        }
+    }
+
     private fun createFixture(
         maxConcurrentTasks: Int = 3,
         recoveryFile: File = File(directory.newFolder(), "recovery.json"),
         sharedStore: ConversationStore? = null,
         sharedRepo: ConversationRepository? = null,
+        livingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
     ): AsyncFixture {
         val root = directory.newFolder()
         val fileContext = object : ContextWrapper(context) { override fun getFilesDir() = root }
@@ -586,6 +658,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             maxConcurrentTasks = maxConcurrentTasks,
             recoveryFileOverride = recoveryFile,
             liveInterjectionTriager = parallelTriager,
+            personaLivingStatusGenerator = livingStatusGenerator,
         )
         runner.coordinator = coordinator
         return AsyncFixture(coordinator, store, repo, scope, runner, presenter, queue).also(fixtures::add)
@@ -688,6 +761,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                         durable = true,
                         processingStatus = coordinator.processingStatusForRun(runId, anchorId) ?: MutableStateFlow(null),
                         consumeSteerMessages = { coordinator.consumeFollowupsForRun(runId, anchorId) },
+                        interjectionController = coordinator.interjectionControllerForRun(runId, anchorId),
                         onStreamingMessages = { rId, msgs ->
                             coordinator.onStreamingMessages(rId, anchorId, msgs)
                         },
