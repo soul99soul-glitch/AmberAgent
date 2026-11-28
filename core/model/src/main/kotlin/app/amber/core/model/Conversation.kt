@@ -53,62 +53,95 @@ data class Conversation(
     }
 
     fun updateCurrentMessages(messages: List<UIMessage>): Conversation {
-        val newNodes = this.messageNodes.toMutableList()
+        val oldNodes = this.messageNodes
+        val nodeIndexByMessageId = HashMap<Uuid, Int>(oldNodes.size * 2)
+        oldNodes.forEachIndexed { oldIdx, node ->
+            node.messages.forEach { msg ->
+                nodeIndexByMessageId.putIfAbsent(msg.id, oldIdx)
+            }
+        }
+
+        // Phase 1: claim existing nodes by stable UIMessage.id first so messages
+        // that shift earlier after a retracted draft reuse their own node cleanly
+        // instead of colliding into a different-role node at the new index.
+        val claimedOldIndices = HashSet<Int>(messages.size)
+        val matchedOldIndexByPos = IntArray(messages.size) { -1 }
+        messages.forEachIndexed { pos, message ->
+            val oldIdx = nodeIndexByMessageId[message.id]
+            if (oldIdx != null && claimedOldIndices.add(oldIdx)) {
+                matchedOldIndexByPos[pos] = oldIdx
+            }
+        }
+
+        val newNodes = ArrayList<MessageNode>(messages.size)
         var anyNodeChanged = false
 
+        // Phase 2: build the aligned node list of exact size `messages.size`,
+        // trimming any trailing old nodes that no longer exist.
         messages.forEachIndexed { index, message ->
-            val existingNode = newNodes.getOrNull(index)
-            if (existingNode == null) {
-                // Brand-new index — append a fresh node.
-                newNodes.add(message.toMessageNode())
+            val matchedOldIdx = matchedOldIndexByPos[index]
+            if (matchedOldIdx >= 0) {
+                val matchedNode = oldNodes[matchedOldIdx]
+                val existingIdx = matchedNode.messages.indexOfFirst { it.id == message.id }
+                // Identity short-circuit: preserve the outer MessageNode reference
+                // across 33ms streaming flushes when the selected UIMessage is the
+                // exact same instance, so @Immutable Compose items skip recomposition.
+                if (existingIdx >= 0 &&
+                    matchedNode.messages[existingIdx] === message &&
+                    matchedNode.selectIndex == existingIdx
+                ) {
+                    newNodes.add(matchedNode)
+                    if (matchedOldIdx != index) {
+                        anyNodeChanged = true
+                    }
+                    return@forEachIndexed
+                }
+
+                val newMessages = matchedNode.messages.toMutableList()
+                val nextSelectIndex = if (existingIdx >= 0) {
+                    newMessages[existingIdx] = message
+                    existingIdx
+                } else {
+                    newMessages.add(message)
+                    newMessages.lastIndex
+                }
+                newNodes.add(
+                    matchedNode.copy(
+                        messages = newMessages,
+                        selectIndex = nextSelectIndex,
+                    ),
+                )
                 anyNodeChanged = true
                 return@forEachIndexed
             }
 
-            val existingIdx = existingNode.messages.indexOfFirst { it.id == message.id }
-            // Identity short-circuit: if the incoming UIMessage is the SAME
-            // reference as the one already at the selected slot AND that
-            // slot is the currently-selected branch, the node is unchanged
-            // for every observable purpose. Skip `node.copy(...)` so the
-            // outer reference stays stable across the 33ms streaming flush.
-            //
-            // Without this guard, ChatService.updateConversation re-emits
-            // a new MessageNode instance for *every* historical node every
-            // flush, defeating @Immutable MessageNode's reference-equality
-            // skip in LazyColumn item { ChatMessage(node = node) } —
-            // which is precisely the payoff M1.1 was meant to deliver.
-            // (See M1.1 review report for the original analysis.)
-            if (existingIdx >= 0
-                && existingNode.messages[existingIdx] === message
-                && existingNode.selectIndex == existingIdx
+            // Brand-new message.id: only append as a variant when the original node
+            // at this exact index was not claimed elsewhere AND has the same role.
+            val candidateNode = oldNodes.getOrNull(index)
+            if (candidateNode != null &&
+                index !in claimedOldIndices &&
+                candidateNode.messages.isNotEmpty() &&
+                candidateNode.role == message.role
             ) {
-                return@forEachIndexed
-            }
-
-            val newMessages = existingNode.messages.toMutableList()
-            var newMessageIndex = existingNode.selectIndex
-            if (existingIdx >= 0) {
-                newMessages[existingIdx] = message
+                claimedOldIndices.add(index)
+                val newMessages = candidateNode.messages + message
+                newNodes.add(
+                    candidateNode.copy(
+                        messages = newMessages,
+                        selectIndex = newMessages.lastIndex,
+                    ),
+                )
             } else {
-                newMessages.add(message)
-                newMessageIndex = newMessages.lastIndex
+                newNodes.add(message.toMessageNode())
             }
-
-            newNodes[index] = existingNode.copy(
-                messages = newMessages,
-                selectIndex = newMessageIndex
-            )
             anyNodeChanged = true
         }
 
-        // If nothing changed at the node-list level either, return `this`
-        // so the outer Conversation reference is also preserved — gives
-        // every snapshotFlow downstream a chance to short-circuit too.
-        if (!anyNodeChanged && newNodes.size == this.messageNodes.size) {
+        if (!anyNodeChanged && newNodes.size == oldNodes.size) {
             return this
         }
         return this.copy(
-            messageNodes = newNodes
+            messageNodes = newNodes,
         )
     }
 
