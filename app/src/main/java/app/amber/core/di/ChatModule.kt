@@ -21,7 +21,9 @@ import app.amber.core.service.LocalAsyncTaskCoordinator
 import app.amber.core.service.PendingMessageQueue
 import app.amber.core.infra.AppScope
 import app.amber.core.service.PendingMessageStore
+import app.amber.core.service.PersonaLivingStatusGenerator
 import app.amber.core.service.ProviderLiveInterjectionAuxiliaryClient
+import app.amber.core.service.ProviderPersonaLivingStatusClient
 import app.amber.core.service.UserInputPreprocessor
 import java.io.File
 import org.koin.dsl.module
@@ -195,6 +197,15 @@ val chatModule = module {
     }
 
     single {
+        PersonaLivingStatusGenerator(
+            client = ProviderPersonaLivingStatusClient(
+                settingsStore = get(),
+                providerCatalog = get(),
+            ),
+        )
+    }
+
+    single {
         ChatRunCoordinator(
             context = get(),
             appScope = get(),
@@ -222,6 +233,8 @@ val chatModule = module {
             storedResponseGateway = get(),
             storedResponseStopCancel = get(),
             restoreWriteGate = get(),
+            personaLivingStatusGenerator = get(),
+            agentSoulStore = get(),
         )
     }
 
@@ -247,6 +260,8 @@ val chatModule = module {
             runTerminalStore = get(),
             runOwnershipRegistry = get(),
             liveInterjectionTriager = get(),
+            personaLivingStatusGenerator = get(),
+            agentSoulStore = get(),
         ).also { coordinator ->
             get<ChatRunHooksFactory>().bindLocalAsyncTaskCoordinator(coordinator)
         }

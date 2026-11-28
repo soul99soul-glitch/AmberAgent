@@ -97,6 +97,8 @@ class ChatRunCoordinator(
     private val storedResponseGateway: StoredResponseGateway? = null,
     private val storedResponseStopCancel: StoredResponseStopCancel? = null,
     private val restoreWriteGate: SyncRestoreWriteGate? = null,
+    private val personaLivingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
+    private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
 ) {
     private val _generationDoneFlow = MutableSharedFlow<Uuid>(extraBufferCapacity = 16)
     val generationDoneFlow: SharedFlow<Uuid> = _generationDoneFlow.asSharedFlow()
@@ -242,6 +244,19 @@ class ChatRunCoordinator(
             // message would bypass the durable FIFO and run first.
             if (!session.isGenerating) {
                 launchViaKernel(conversationId)
+            } else {
+                triggerSessionLivingStatus(
+                    conversationId = conversationId,
+                    session = session,
+                    latestUserMessage = pendingMessage.parts
+                        .filterIsInstance<UIMessagePart.Text>()
+                        .joinToString("\n") { it.text }
+                        .trim()
+                        .ifEmpty {
+                            if (pendingMessage.parts.any { it !is UIMessagePart.Text }) "发送了新附件" else ""
+                        },
+                    isAppendedMidRun = true,
+                )
             }
             return true
         }
@@ -614,6 +629,14 @@ class ChatRunCoordinator(
             // Validate the caller's epoch and capture the runner's launch epoch
             // in one short gate section; a restore cannot slip between them.
             val preLaunchSnapshot = resumeRunId?.let { runner.observe(it).value }
+            if (expectedPausedRunId == null && userMessageText.isNotBlank()) {
+                triggerSessionLivingStatus(
+                    conversationId = conversationId,
+                    session = session,
+                    latestUserMessage = userMessageText,
+                    isAppendedMidRun = false,
+                )
+            }
             val handle = withConversationWrite {
                 runner.launch(
                     app.amber.feature.chat.api.ChatTurnDescriptor.ID,
@@ -653,6 +676,7 @@ class ChatRunCoordinator(
             _lastRunOutcomes.update { it + (conversationId to app.amber.core.agent.runtime.RunStatus.CANCELLED) }
             throw cancelled
         } finally {
+            session.livingStatus.clear()
             // Terminal snapshots precede the independent handler's durable cleanup.
             // Keep dispatch ownership through that cleanup before draining the next input.
             launchedRunId?.let { runId ->
@@ -1265,6 +1289,7 @@ class ChatRunCoordinator(
                 conversationId = conversationId.toString(),
             ) == true
         val cancelled = parkedUnconfirmedPause || cancelledByOwner || cancelledBySession || cancelledPersistedWaitingRun || cancelledKernelRun
+        conversationStore.sessionOrNull(conversationId)?.livingStatus?.clear()
         if (cancelledBySession) {
             withContext(NonCancellable) { sessionJob!!.join() }
         }
@@ -1353,6 +1378,41 @@ class ChatRunCoordinator(
             block()
         } else {
             gate.withCurrentWriterOrCancel(block)
+        }
+    }
+
+    private fun triggerSessionLivingStatus(
+        conversationId: Uuid,
+        session: ConversationSession,
+        latestUserMessage: String,
+        isAppendedMidRun: Boolean,
+    ) {
+        if (!personaLivingStatusGenerator.isEnabled || latestUserMessage.isBlank()) return
+        val request = buildPersonaLivingStatusRequest(
+            conversationId = conversationId,
+            soulState = agentSoulStore?.state?.value,
+            settings = settingsStore.settingsFlow.value,
+            conversation = conversationStore.getConversationFlowOrNull(conversationId)?.value,
+            latestUserMessage = latestUserMessage,
+            isAppendedMidRun = isAppendedMidRun,
+        )
+        val canApply: () -> Boolean = {
+            session.isGenerating && session.processingStatus.value.isNullOrBlank()
+        }
+        if (isAppendedMidRun) {
+            session.livingStatus.triggerAppended(
+                scope = appScope,
+                generator = personaLivingStatusGenerator,
+                request = request,
+                canApply = canApply,
+            )
+        } else {
+            session.livingStatus.beginInitial(
+                scope = appScope,
+                generator = personaLivingStatusGenerator,
+                request = request,
+                canApply = canApply,
+            )
         }
     }
 

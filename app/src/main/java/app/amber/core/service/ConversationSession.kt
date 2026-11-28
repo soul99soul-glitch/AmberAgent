@@ -44,6 +44,10 @@ class ConversationSession(
     // 处理状态（如 OCR 识别中）
     val processingStatus = MutableStateFlow<String?>(null)
 
+    // 人设活人感瞬态单行状态（仅内存态，不落库、不进上下文、不触发沙箱工具卡）
+    internal val livingStatus = LivingStatusSlot()
+    val livingStatusText: StateFlow<String?> = livingStatus.textFlow
+
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
@@ -132,6 +136,7 @@ class ConversationSession(
         state.value = Conversation.ofId(id = id)
         _timelineLoadState.value = ConversationTimelineLoadState()
         processingStatus.value = null
+        livingStatus.clear()
     }
 
     private fun scheduleIdleCheck() {
@@ -154,5 +159,6 @@ class ConversationSession(
         _generationJob.value = null
         idleCheckJob?.cancel()
         idleCheckJob = null
+        livingStatus.clear()
     }
 }

@@ -156,6 +156,9 @@ class ChatService(
     fun getProcessingStatusFlow(conversationId: Uuid): StateFlow<String?> =
         conversationStore.getProcessingStatusFlow(conversationId)
 
+    fun getLivingStatusFlow(conversationId: Uuid): StateFlow<String?> =
+        conversationStore.getLivingStatusFlow(conversationId)
+
     fun getPendingUserMessagesFlow(conversationId: Uuid): StateFlow<List<PendingUserMessage>> =
         conversationStore.getPendingUserMessagesFlow(conversationId)
 
