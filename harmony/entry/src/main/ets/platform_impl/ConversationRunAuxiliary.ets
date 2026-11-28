@@ -1,11 +1,11 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type { AbortSignalLike } from '@amber/deepread-domain';
-import { conversationHasPendingOrUnexecutedTools, currentMessages, makeTextGenerationParams,
+import { conversationHasPendingOrUnexecutedTools, currentMessages, makeChatModel, makeTextGenerationParams,
   makeUserMessage, memoryWorkerModelReferences, patchConversation, recapEligible, runAutoTitle, runMemoryExtraction,
   buildLocalSuggestionContext, runContextAwareSuggestions, toChatModel, toText, readMemoryCitationIds,
-  FAST_INTERJECTION_MAX_TOKENS, PERSONA_STATUS_MAX_TOKENS, buildPersonaStatusPrompt,
+  FAST_INTERJECTION_MAX_TOKENS, PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE, buildPersonaStatusPrompt,
   PersonaStatusRequest, makeUIMessage } from '@amber/chat-domain';
-import type { AutoTitleDeps, BuiltSuggestionContext, ContextAwareSuggestionDeps, Conversation, ConversationStore, MemoryExtractionDeps,
+import type { AutoTitleDeps, BuiltSuggestionContext, ChatModel, ContextAwareSuggestionDeps, Conversation, ConversationStore, MemoryExtractionDeps,
   MemoryWorkerModelResolution, MessageChunk, OpenAIChatApi, ReasoningLevel, UIMessage, UIMessagePart } from '@amber/chat-domain';
 import type { ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { DetachedConversationContext, PreparedConversationSeed } from './ConversationRunService.ets';
@@ -66,10 +66,11 @@ export const createPersonaStatusRequest = (
 ): PersonaStatusRequest => new PersonaStatusRequest(
   (): EntryAbortController => new EntryAbortController(),
   async (prompt: string, signal: AbortSignalLike): Promise<string> => {
-    const references: TaskModelReference[] = [await ports.readSuggestionReference(), await ports.readTitleReference()];
+    const references: TaskModelReference[] = [await ports.readTitleReference(), await ports.readSuggestionReference()];
     if (signal.aborted) return '';
     const choice: ChatProviderChoice | null = await ports.resolveTaskChoiceChain(references, seed.runtime.resolvedChoice);
     if (choice === null || signal.aborted) return '';
+    if (choice.provider.type === 'openai' && choice.provider.authMode === 'chatgpt_siwc') return '';
     const headers: Record<string, string> = {};
     for (const header of choice.model.customHeaders) {
       const name: string = header.name.trim();
@@ -77,8 +78,21 @@ export const createPersonaStatusRequest = (
     }
     const api: OpenAIChatApi = await ports.prepareProviderApi(choice.provider, headers);
     if (signal.aborted) return '';
+    const baseModel: ChatModel = toChatModel(choice.model);
+    const toolFreeModel: ChatModel = makeChatModel({
+      modelId: baseModel.modelId,
+      displayName: baseModel.displayName,
+      abilities: baseModel.abilities,
+      inputModalities: baseModel.inputModalities,
+      outputModalities: baseModel.outputModalities,
+      tools: [],
+    });
     return chunkText(await api.generateText([makeUserMessage(prompt)], makeTextGenerationParams({
-      model: toChatModel(choice.model), maxTokens: PERSONA_STATUS_MAX_TOKENS, reasoningLevel: 'off',
+      model: toolFreeModel,
+      temperature: PERSONA_STATUS_TEMPERATURE,
+      maxTokens: PERSONA_STATUS_MAX_TOKENS,
+      tools: [],
+      reasoningLevel: 'off',
     }), { signal }));
   },
   onChange,

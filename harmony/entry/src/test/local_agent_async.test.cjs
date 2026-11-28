@@ -203,6 +203,7 @@ function createRuntimeEnvironment() {
     activeGuards,
     ConversationRunService: runServiceExports.ConversationRunService,
     ConversationTaskRunner: taskRunnerExports.ConversationTaskRunner,
+    createPersonaStatusRequest: auxiliary.createPersonaStatusRequest,
     LOCAL_ASYNC_TASKS_KEY: taskRunnerExports.LOCAL_ASYNC_TASKS_KEY,
     ChatCloudDialogueSession: cloudSessionExports.ChatCloudDialogueSession,
     formatCloudInputStateBadge: cloudSessionExports.formatCloudInputStateBadge,
@@ -1283,8 +1284,8 @@ test('local chat projects a fresh persona status after steering and keeps it out
   assert.equal(firstSignal.aborted, true);
   await replanned.promise;
   await headlineVisible.promise;
-  assert.match(prompts[0], /最新消息：赵大哥赵大哥/);
-  assert.match(prompts[1], /中途追加：哄我/);
+  assert.match(prompts[0], /用户最新消息：赵大哥赵大哥/);
+  assert.match(prompts[1], /用户刚刚追加：哄我/);
   const messages = domain.currentMessages(convMap.get(id));
   const projections = domain.projectAssistantTurns(messages, new Set([task.assistantMessageId]),
     new Set(), runner.personaHeadlines(id));
@@ -1295,6 +1296,80 @@ test('local chat projects a fresh persona status after steering and keeps it out
   assert.equal(runner.personaHeadlines(id).size, 0);
   assert.doesNotMatch(JSON.stringify(convMap.get(id)), /在哄着呢|旧状态/);
   off();
+});
+
+test('createPersonaStatusRequest follows v1 model priority, params, tool stripping, and SIWC skip', { timeout: 5000 }, async () => {
+  const env = createRuntimeEnvironment();
+  const captured = [];
+  const resolvedOrder = [];
+  const baseChoice = {
+    providerContainerId: 'p1',
+    provider: { type: 'google', id: 'p1', apiKey: 'k' },
+    model: {
+      id: 'm1',
+      modelId: 'gemini-2.5-flash',
+      displayName: 'Gemini Flash',
+      abilities: ['tool', 'reasoning'],
+      inputModalities: ['text'],
+      outputModalities: ['text'],
+      tools: ['search', 'url_context'],
+      customHeaders: [],
+      customBodies: [{ key: 'tools', value: ['should_not_pass'] }],
+    },
+  };
+  const seed = { runtime: { resolvedChoice: baseChoice } };
+  const ports = {
+    readTitleReference: async () => ({ providerId: 'p1', modelId: 'title-model' }),
+    readSuggestionReference: async () => ({ providerId: 'p1', modelId: 'suggestion-model' }),
+    resolveTaskChoiceChain: async (refs) => {
+      resolvedOrder.push(refs.map((r) => r.modelId));
+      return baseChoice;
+    },
+    prepareProviderApi: async () => ({
+      generateText: async (_msgs, params) => {
+        captured.push(params);
+        return { choices: [{ message: domain.makeAssistantMessage('「查GPT6.2」！😊'), delta: null, finishReason: 'stop' }], usage: null };
+      },
+    }),
+  };
+
+  const done = deferred();
+  const req = env.createPersonaStatusRequest(seed, ports, () => {
+    if (req.headline === '查GPT6.2') done.resolve();
+  });
+  req.refresh('查一下 GPT6.2', false);
+  await done.promise;
+  assert.deepEqual(resolvedOrder, [['title-model', 'suggestion-model']]);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].maxTokens, 24);
+  assert.equal(captured[0].temperature, 0.6);
+  assert.equal(captured[0].reasoningLevel, 'off');
+  assert.deepEqual(captured[0].tools, []);
+  assert.deepEqual(captured[0].model.tools, []);
+  assert.deepEqual(captured[0].customBody, []);
+  req.dispose();
+
+  let siwcCalls = 0;
+  const siwcChoice = {
+    providerContainerId: 'p-siwc',
+    provider: { type: 'openai', id: 'p-siwc', authMode: 'chatgpt_siwc', apiKey: '' },
+    model: baseChoice.model,
+  };
+  const siwcPorts = {
+    readTitleReference: async () => ({ providerId: '', modelId: '' }),
+    readSuggestionReference: async () => ({ providerId: '', modelId: '' }),
+    resolveTaskChoiceChain: async () => siwcChoice,
+    prepareProviderApi: async () => {
+      siwcCalls++;
+      return { generateText: async () => ({ choices: [], usage: null }) };
+    },
+  };
+  const siwcReq = env.createPersonaStatusRequest({ runtime: { resolvedChoice: siwcChoice } }, siwcPorts, () => {});
+  siwcReq.refresh('hello', false);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(siwcCalls, 0);
+  assert.equal(siwcReq.headline, '');
+  siwcReq.dispose();
 });
 
 test('live_interjection: 思考期抢占撤回未提交草稿、先回收到确认、并保持 provider role 交替', { timeout: 5000 }, async () => {

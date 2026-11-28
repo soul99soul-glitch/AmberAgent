@@ -1581,4 +1581,5 @@ export type {
 } from './chat/cloud_dialogue_contract.ts';
 
 export { buildPersonaStatusPrompt, cleanPersonaStatus, PersonaStatusRequest,
-  PERSONA_STATUS_MAX_TOKENS } from './chat/persona_status.ts';
+  PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE,
+  PERSONA_STATUS_TIMEOUT_MS, PERSONA_STATUS_APPEND_DEBOUNCE_MS } from './chat/persona_status.ts';
