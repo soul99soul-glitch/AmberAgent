@@ -72,9 +72,23 @@ internal class ScreenAppScopeTools(
         displaySessionFactory?.let { factory ->
             { r, p, m -> factory.open(r, p, m) }
         },
+    private val allowedPackages: () -> List<String> = {
+        settingsStore?.settingsFlow?.value?.agentRuntime?.screenAutomation?.allowedPackages.orEmpty()
+    },
     private val virtualLaunchObserveRetries: Int = 5,
     private val virtualLaunchObserveDelayMs: Long = 200L,
 ) {
+    private val directGuidance = "Use screen_open_app with display_mode=virtual, then screen_read_ui or screen_screenshot, screen_tap_text, screen_input_text and screen_swipe. Finish with screen_stop. Jev is optional."
+
+    private fun resolveMode(raw: String, runId: String?): PhoneDisplayMode? = when (raw) {
+        "auto" -> if (SharedScreenDisplays.expectsVirtual(runId) || (virtualDisplayAllowedProvider() &&
+            virtualDisplayEnabledProvider() && probeCompatibilityProvider() == VirtualDisplayCompatibility.VERIFIED &&
+            sessionOpener != null)) PhoneDisplayMode.VIRTUAL else PhoneDisplayMode.PHYSICAL
+        "virtual" -> PhoneDisplayMode.VIRTUAL
+        "physical" -> PhoneDisplayMode.PHYSICAL
+        else -> null
+    }
+
     fun screenStatusTool(runId: String?) = Tool(
         name = "screen_status",
         description = "Report AmberAgent screen-control readiness: whether the Accessibility " +
@@ -90,6 +104,9 @@ internal class ScreenAppScopeTools(
             val virtualEnabled = virtualDisplayEnabledProvider()
             val compatibility = probeCompatibilityProvider()
             textJson {
+                val jevReady = jevScreenGoalRunner?.canExecute() == true
+                put("jev_phone_actions_ready", jevReady)
+                if (!jevReady) put("single_step_guidance", directGuidance)
                 put("accessibility_enabled", serviceAvailable)
                 put("virtual_display_allowed", virtualAllowed)
                 put("virtual_display_enabled", virtualEnabled)
@@ -275,6 +292,7 @@ internal class ScreenAppScopeTools(
             } else {
                 val wasStopped = operations.isStopped(runId)
                 operations.stop(key)
+                SharedScreenDisplays.close(key, "screen_stop")
                 textJson {
                     put("stopped", true)
                     put("already_stopped", wasStopped)
@@ -284,9 +302,6 @@ internal class ScreenAppScopeTools(
             }
         },
     )
-
-    private fun allowedPackages(): List<String> =
-        settingsStore?.settingsFlow?.value?.agentRuntime?.screenAutomation?.allowedPackages.orEmpty()
 
     /** launcher 可见的应用：走 queryIntentActivities，与 screen_open_app 同一可见性面。 */
     private fun installedLaunchableApps(): List<Pair<String, String>> {
@@ -301,9 +316,117 @@ internal class ScreenAppScopeTools(
             .sortedBy { it.second.lowercase() }
     }
 
+    fun screenOpenAppTool(runId: String?) = Tool(
+        name = "screen_open_app",
+        description = "Open the target app for direct screen tools without Jev. Choose virtual for isolated background use.",
+        parameters = { InputSchema.Obj(properties = buildJsonObject {
+            put("package_name", screenStringProp("Exact installed Android package name."))
+            put("display_mode", screenStringProp("auto (device preference), virtual or physical"))
+        }, required = listOf("package_name")) },
+        needsApproval = true,
+        allowsAutoApproval = false,
+        mandatoryApproval = true,
+        execute = { input ->
+            operations.trackScreenTool("screen_open_app", "打开应用", input, runId = runId) {
+                val pkg = input.requiredString("package_name")
+                val raw = input.string("display_mode")?.trim()?.lowercase().orEmpty().ifEmpty { "auto" }
+                when (resolveMode(raw, runId)) {
+                    null -> displayUnavailableJson(pkg, raw, "invalid_display_mode:$raw")
+                    PhoneDisplayMode.PHYSICAL -> {
+                        SharedScreenDisplays.finish(runId, "physical_requested")
+                        val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: error("No launch intent for package: $pkg")
+                        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        screenActionResult(true)
+                    }
+                    PhoneDisplayMode.VIRTUAL -> if (runId.isNullOrBlank()) displayUnavailableJson(pkg, raw, "no_run_scope")
+                        else openSharedDisplay(runId, pkg, raw)
+                }
+            }
+        },
+    )
+
+    private suspend fun openSharedDisplay(id: String, pkg: String, mode: String): List<UIMessagePart> {
+        SharedScreenDisplays.reserve(id)
+        SharedScreenDisplays.close(id, "replace_target")
+        if (pkg !in allowedPackages()) return textJson {
+            put("status", "no_scope")
+            put("remedy", "call screen_add_app with the exact package name")
+        }
+        val opener = sessionOpener
+        if (!virtualDisplayAllowedProvider() || !virtualDisplayEnabledProvider() ||
+            probeCompatibilityProvider() != VirtualDisplayCompatibility.VERIFIED || opener == null)
+            return displayUnavailableJson(pkg, mode, "virtual_display_not_ready")
+        val opened = opener(id, pkg, PhoneDisplayMode.VIRTUAL)
+        if (opened is DisplaySessionOutcome.Unavailable) return displayUnavailableJson(pkg, mode, opened.reason)
+        val session = (opened as DisplaySessionOutcome.Ready).session
+        var published = false
+        try {
+            if (session !is VirtualDisplaySession || !session.launchTarget())
+                return displayUnavailableJson(pkg, mode, virtualSessionFault(session)?.second ?: "launch_failed")
+            var observed = false
+            for (attempt in 0 until virtualLaunchObserveRetries.coerceAtLeast(1)) {
+                virtualSessionFault(session)?.let { return virtualFaultJson(it.first, pkg, session, it.second) }
+                observed = withContext(Dispatchers.Main.immediate) { session.controller.observedTargetPackage() == pkg }
+                if (observed) break
+                delay(virtualLaunchObserveDelayMs)
+            }
+            if (!observed) return displayUnavailableJson(pkg, mode, "virtual_display_target_not_observed")
+            lateinit var live: ActiveVirtualDisplayRun
+            suspend fun stop(expected: ActiveVirtualDisplayRun) {
+                if (SharedScreenDisplays.get(id)?.live !== expected) return
+                operations.stop(id)
+                SharedScreenDisplays.close(id, "user_control", expected)
+            }
+            live = ActiveVirtualDisplayRun(id, pkg, pkg, session,
+                onPauseRequested = { session.userPaused = true; virtualDisplayRunNotifier?.showRunning(live, true) },
+                onResumeRequested = { session.userPaused = false; virtualDisplayRunNotifier?.showRunning(it) },
+                onTakeoverRequested = ::stop, onEmergencyStopRequested = ::stop,
+            )
+            val capture = buildVirtualScreenshotProvider(session)
+            SharedScreenDisplays.register(SharedScreenDisplay(live, session.width, session.height,
+                checkNotNull(buildVirtualOcrEngine(session)), screenshot = {
+                    when (val shot = capture("virtual_screen")) {
+                        is ScreenshotAttempt.Skipped -> screenFault("unavailable", shot.reason)
+                        is ScreenshotAttempt.Attached -> {
+                            val file = java.io.File.createTempFile("virtual-screen-", ".jpg", context.cacheDir)
+                            file.writeBytes(shot.asset.data)
+                            textJson {
+                                put("status", "captured")
+                                put("display_mode", "virtual")
+                                put("path", file.absolutePath)
+                                put("width", shot.asset.widthPx)
+                                put("height", shot.asset.heightPx)
+                                put("size_bytes", file.length())
+                            } + UIMessagePart.Image(android.net.Uri.fromFile(file).toString())
+                        }
+                    }
+                }, sessionFault = {
+                    if (pkg !in allowedPackages()) "SAFE_PAUSED" to "package_not_allowed" else virtualSessionFault(session)
+                }, notifier = virtualDisplayRunNotifier))
+            if (operations.isStopped(id)) return screenFault("SAFE_PAUSED", "screen_stop")
+            virtualDisplayRunNotifier?.showRunning(live)
+            published = true
+            return textJson {
+                put("status", "opened")
+                put("run_id", id)
+                put("package_name", pkg)
+                put("display_mode", "virtual")
+                put("display_id", session.displayId)
+                put("display_width", session.width)
+                put("display_height", session.height)
+                put("next", "screen_read_ui or screen_screenshot")
+            }
+        } finally {
+            if (!published) withContext(NonCancellable) {
+                SharedScreenDisplays.close(id, "open_failed")
+                session.close("open_failed")
+            }
+        }
+    }
+
     fun screenGoalTool(runId: String?) = Tool(
         name = "screen_run_goal",
-        description = "Use one bounded goal to open and browse the authorized app. Once approved, Jev can navigate, scroll " +
+        description = "Optional Jev acceleration. Without Jev, use screen_open_app and individual screen tools. Use one bounded goal to open and browse the authorized app. Once approved, Jev can navigate, scroll " +
             "and enter supplied search terms until completion or handback. Dry run never opens an app.",
         parameters = {
             InputSchema.Obj(properties = buildJsonObject {
@@ -331,7 +454,7 @@ internal class ScreenAppScopeTools(
                 "screen_run_goal", "Jev 无障碍目标执行", input,
                 runtime = "Jev + Android Accessibility", runId = runId,
             ) {
-                val runner = jevScreenGoalRunner ?: error("Jev screen runner unavailable")
+                val runner = jevScreenGoalRunner
                 val ownerRun = runId?.takeIf { it.isNotBlank() } ?: error("screen_run_goal requires a host-owned run")
                 val packageName = input.requiredString("package_name")
                 val allowed = allowedPackages()
@@ -359,25 +482,19 @@ internal class ScreenAppScopeTools(
                 val requestedDisplayModeRaw = input.string("display_mode")?.trim()?.lowercase().orEmpty().ifEmpty { "auto" }
                 val proposeNextAction = currentCoroutineContext()[ApprovedScreenGoal.Key] == null &&
                     settingsStore?.settingsFlow?.value?.agentRuntime?.autoApproveHighRiskToolCalls != true
-                val resolvedMode: PhoneDisplayMode = when (requestedDisplayModeRaw) {
-                    "physical" -> PhoneDisplayMode.PHYSICAL
-                    "auto" -> {
-                        val autoVirtualReady = virtualDisplayAllowedProvider() &&
-                            virtualDisplayEnabledProvider() &&
-                            probeCompatibilityProvider() == VirtualDisplayCompatibility.VERIFIED &&
-                            sessionOpener != null
-                        if (autoVirtualReady) PhoneDisplayMode.VIRTUAL else PhoneDisplayMode.PHYSICAL
-                    }
-                    "virtual" -> PhoneDisplayMode.VIRTUAL
-                    else -> {
-                        return@trackScreenTool displayUnavailableJson(
-                            packageName = packageName,
-                            requestedMode = requestedDisplayModeRaw,
-                            reason = "invalid_display_mode:$requestedDisplayModeRaw",
-                        )
+                val resolvedMode = resolveMode(requestedDisplayModeRaw, ownerRun)
+                    ?: return@trackScreenTool displayUnavailableJson(packageName, requestedDisplayModeRaw, "invalid_display_mode:$requestedDisplayModeRaw")
+                SharedScreenDisplays.close(ownerRun, "screen_run_goal")
+                if (resolvedMode == PhoneDisplayMode.PHYSICAL) SharedScreenDisplays.finish(ownerRun, "physical_requested")
+                else SharedScreenDisplays.reserve(ownerRun)
+
+                if (runner == null || (!runner.hasPhoneConfiguration() && !dryRun)) {
+                    return@trackScreenTool textJson {
+                        put("status", "disabled")
+                        put("reason", "enable_jev_phone_actions")
+                        put("remedy", directGuidance)
                     }
                 }
-
                 if (resolvedMode == PhoneDisplayMode.VIRTUAL) {
                     return@trackScreenTool executeVirtualScreenGoal(
                         runner = runner,
@@ -422,7 +539,10 @@ internal class ScreenAppScopeTools(
                     returnToHostLauncher = { hostPkg -> launchHostApp(service, hostPkg) },
                     ocrMode = ocrMode,
                 )
-                listOf(UIMessagePart.Text(outcome.toString()))
+                val result = if (outcome["status"] == JsonPrimitive("disabled")) {
+                    JsonObject(outcome + ("remedy" to JsonPrimitive(directGuidance)))
+                } else outcome
+                listOf(UIMessagePart.Text(result.toString()))
             }
         },
     )
@@ -692,6 +812,7 @@ internal class ScreenAppScopeTools(
             overrides["reason"] = JsonPrimitive(fault.second)
             overrides["goal_verified"] = JsonPrimitive(false)
         }
+        if (existingStatus == "disabled") overrides["remedy"] = JsonPrimitive(directGuidance)
         return JsonObject(outcome + overrides)
     }
 

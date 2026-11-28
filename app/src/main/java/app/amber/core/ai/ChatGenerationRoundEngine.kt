@@ -155,7 +155,7 @@ class ChatGenerationRoundEngine(
         suspend fun prepareInternalMessages(forceImageToText: Boolean = false): List<UIMessage> =
             buildList {
                 if (systemParts.isNotEmpty()) add(UIMessage(role = MessageRole.SYSTEM, parts = systemParts))
-                addAll(preparedContext.messages)
+                addAll(withScreenCaptureForModel(preparedContext.messages, Modality.IMAGE in model.inputModalities))
             }.transforms(
                 transformers = transformers,
                 context = context,
@@ -609,6 +609,25 @@ class ChatGenerationRoundEngine(
  * and merges consecutive USER messages (e.g. after thinking-phase draft retraction) so
  * provider role alternation stays strictly valid without altering timeline bubbles.
  */
+/** Tool-result image support varies by provider. Deliver the new frame through their shared vision input. */
+internal fun withScreenCaptureForModel(messages: List<UIMessage>, vision: Boolean): List<UIMessage> {
+    var latest: UIMessagePart.Image? = null
+    val prompt = messages.mapIndexed { index, message ->
+        if (message.role != MessageRole.ASSISTANT || message.getTools().none {
+            it.toolName == "screen_screenshot" && it.output.any { part -> part is UIMessagePart.Image }
+        }) return@mapIndexed message
+        message.copy(parts = message.parts.map { part ->
+            if (part !is UIMessagePart.Tool || part.toolName != "screen_screenshot") return@map part
+            if (index == messages.lastIndex) latest = part.output.filterIsInstance<UIMessagePart.Image>().lastOrNull()
+            part.copy(output = part.output.filterNot { it is UIMessagePart.Image })
+        })
+    }
+    val frame = latest ?: return prompt
+    return if (vision) prompt + UIMessage(role = MessageRole.USER, parts = listOf(
+        UIMessagePart.Text("Observation from screen_screenshot:"), frame,
+    )) else prompt
+}
+
 internal fun sanitizeMessagesForModelRound(messages: List<UIMessage>): List<UIMessage> {
     if (messages.isEmpty()) return emptyList()
     val result = ArrayList<UIMessage>(messages.size)

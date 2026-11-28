@@ -112,6 +112,8 @@ class DefaultRunKernel(
 ) : RunKernel {
 
     override fun run(session: GenerationRunSession): Flow<GenerationChunk> = flow {
+        var parked = false
+        try {
         coroutineScope {
         val settings = session.settings
         val model = session.model
@@ -134,6 +136,7 @@ class DefaultRunKernel(
         var completedToolsCount = 0
         var preemptedThinkingRounds = 0
         val runId = session.runId
+        app.amber.feature.tools.SharedScreenDisplays.restoreIntent(runId, session.messages)
         val onTerminal = session.onTerminal
         val responsesResume = session.responsesResume
         val runKernelMessages = RunKernelMessages.from(context)
@@ -179,7 +182,7 @@ class DefaultRunKernel(
             runId = runId,
             autoApprovalGate = autoApprovalGate,
             approvalTriage = approvalTriage,
-            captureTarget = toolDispatcher::captureApprovalTarget,
+            captureTarget = { toolDispatcher.captureApprovalTarget(it, runId) },
             resolveDecision = { toolDef, tool ->
                 toolDispatcher.resolveDecision(
                     toolDef = toolDef,
@@ -881,6 +884,10 @@ class DefaultRunKernel(
                 .onFailure { error -> Log.w(TAG, "onTerminal failed", error) }
         }
 
+        parked = terminal == GenerationTerminal.WaitingUser
+        }
+        } finally {
+            if (!parked) app.amber.feature.tools.SharedScreenDisplays.finish(session.runId, "run_finished")
         }
     }.flowOn(Dispatchers.IO)
 

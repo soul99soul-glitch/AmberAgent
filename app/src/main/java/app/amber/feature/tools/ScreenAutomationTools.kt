@@ -57,7 +57,6 @@ class ScreenAutomationTools(
     private val collection = ScreenListCollection(operations)
 
     fun getTools(runId: String? = null): List<Tool> {
-        operations.bindRun(runId)
         return listOf(
             scope.screenStatusTool(runId),
             scope.screenAppsTool,
@@ -71,7 +70,7 @@ class ScreenAutomationTools(
             primitives.screenInputTextTool,
             primitives.screenBackTool,
             primitives.screenHomeTool,
-            primitives.screenOpenAppTool,
+            scope.screenOpenAppTool(runId),
             primitives.screenOpenUrlTool,
             primitives.screenReadUiTool,
             primitives.screenFindTextTool,
@@ -82,6 +81,6 @@ class ScreenAutomationTools(
             collection.screenCollectListTool,
             primitives.screenScreenshotTool,
             primitives.vlmTaskTool,
-        )
+        ).map { it.bindScreenRun(runId) }
     }
 }

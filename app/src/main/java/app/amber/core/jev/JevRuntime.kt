@@ -26,6 +26,8 @@ class JevRuntime(
         backgroundScope.launch { runCatching { block() } }
     }
 
+    fun hasApiKey(): Boolean = coordinator.hasApiKey()
+
     fun currentSettings(): Settings = settingsProvider()
 
     fun configFor(purpose: JevPurpose): JevRuntimeConfig? {

@@ -656,6 +656,31 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
     )
 
     @Test
+    fun `run completion releases the shared screen session`() = runTest {
+        val id = "direct-end"
+        var closedReason: String? = null
+        val session = object : app.amber.core.automation.display.PhoneDisplaySession {
+            override val mode = app.amber.core.automation.display.PhoneDisplayMode.VIRTUAL
+            override val displayId = 7
+            override val generation = 1L
+            override val controller: app.amber.core.automation.AccessibilityController get() = error("unexpected input")
+            override suspend fun launchTarget() = true
+            override suspend fun close(reason: String) { closedReason = reason }
+        }
+        val live = app.amber.core.automation.display.ActiveVirtualDisplayRun(id, "test.app", "read", session)
+        val capture = app.amber.core.automation.ScreenCaptureManager(testContext())
+        val display = app.amber.feature.tools.SharedScreenDisplay(live, 720, 1600,
+            app.amber.core.automation.DefaultScreenOcrEngine(testContext(), capture),
+            screenshot = { error("unexpected capture") }, sessionFault = { null }, notifier = null)
+        app.amber.feature.tools.SharedScreenDisplays.register(display)
+        kernel(FakeRoundEngine(listOf({ textAssistant("完成") }))).run(
+            session(listOf(UIMessage.user("完成")), runId = id),
+        ).toList()
+        assertEquals("run_finished", closedReason)
+        assertEquals(null, app.amber.core.automation.display.VirtualDisplayRunRegistry.get(id))
+    }
+
+    @Test
     fun `plain answer completes the loop with no terminal signal`() = runTest {
         val engine = FakeRoundEngine(listOf({ textAssistant("你好，世界") }))
         val terminals = mutableListOf<GenerationTerminal>()

@@ -60,9 +60,11 @@ class VirtualDisplaySession internal constructor(
     private val _state = MutableStateFlow(VirtualDisplaySessionState.OPEN)
     val state: StateFlow<VirtualDisplaySessionState> = _state.asStateFlow()
 
+    @Volatile internal var userPaused = false
+
     val isGenerationValid: Boolean
         get() {
-            if (!generationValid.get() || closed.get()) return false
+            if (userPaused || !generationValid.get() || closed.get()) return false
             if (deviceReadyForInput()) return true
             invalidate("device_locked_or_screen_off")
             return false

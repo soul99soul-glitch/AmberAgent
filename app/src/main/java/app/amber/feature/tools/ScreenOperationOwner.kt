@@ -27,13 +27,6 @@ internal class ScreenOperationOwner(
      */
     private val stoppedRuns: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-    @Volatile
-    private var boundRunId: String? = null
-
-    fun bindRun(runId: String?) {
-        boundRunId = runKey(runId)
-    }
-
     fun runKey(runId: String?): String? = runId?.takeIf { it.isNotBlank() }
 
     fun isStopped(runId: String?): Boolean = runKey(runId)?.let { it in stoppedRuns } ?: false
@@ -48,14 +41,25 @@ internal class ScreenOperationOwner(
         input: JsonElement,
         runtime: String = "Android Accessibility",
         runId: String? = null,
-        block: suspend () -> List<UIMessagePart>,
+        block: suspend SharedScreenDisplay?.() -> List<UIMessagePart>,
     ): List<UIMessagePart> {
-        // 只有能界定"本次 run"的入口才受 screen_stop 约束；低级手势由每次审批把关。
-        check(!isStopped(runId)) {
-            "Screen control was ended by screen_stop for this run; no further action is dispatched."
-        }
+        val currentRunKey = runKey(runId) ?: kotlinx.coroutines.currentCoroutineContext()[ScreenRunBinding]?.runId
+        if (isStopped(currentRunKey) && SharedScreenDisplays.expectsVirtual(currentRunKey))
+            return screenFault("SAFE_PAUSED", "screen_stop")
+        check(!isStopped(runId) || toolName == "screen_open_app") { "Screen control was ended by screen_stop for this run." }
         check(screenOwner.tryLock()) { "Another screen operation is active; wait for it to finish before observing again." }
         try {
+            val display = SharedScreenDisplays.get(currentRunKey)
+            val switching = toolName == "screen_open_app" || toolName == "screen_run_goal"
+            if (display?.live?.controlState?.value == app.amber.core.automation.display.VirtualDisplayRunControlState.PAUSED)
+                return screenFault("SAFE_PAUSED", "user_control")
+            if (!switching) {
+                display?.fault()?.let { return screenFault(it.first, it.second) }
+                if (display == null && SharedScreenDisplays.expectsVirtual(currentRunKey))
+                    return screenFault("SAFE_PAUSED", "virtual_display_unavailable")
+                if (display != null && (toolName == "screen_home" || toolName == "screen_open_url"))
+                    return screenFault("unsupported", "use_screen_stop_to_end_virtual_session")
+            }
             val toolCallId = activityStore.startTool(
                 toolName = toolName,
                 title = title,
@@ -63,9 +67,8 @@ internal class ScreenOperationOwner(
                 runtime = runtime,
             )
             return try {
-                val result = if (toolName != "screen_run_goal" && takeoverController != null) {
+                val result = if (display == null && toolName != "screen_run_goal" && takeoverController != null) {
                     val controller = getActiveAccessibilityController()
-                    val currentRunKey = runKey(runId) ?: boundRunId
                     val initialSession = takeoverController.state.value
                     if (initialSession.isActive &&
                         (initialSession.pauseReason == "process_restart" ||
@@ -125,13 +128,14 @@ internal class ScreenOperationOwner(
                             put("reason", "user_takeover_paused")
                         }
                     } else {
-                        block()
+                        block(display)
                     }
                 } else {
-                    block()
+                    block(display)
                 }
-                activityStore.complete(toolCallId, result.previewText())
-                result
+                val settled = if (switching) result else display?.fault()?.let { screenFault(it.first, it.second) } ?: result
+                activityStore.complete(toolCallId, settled.previewText())
+                settled
             } catch (error: Throwable) {
                 activityStore.fail(toolCallId, error)
                 throw error

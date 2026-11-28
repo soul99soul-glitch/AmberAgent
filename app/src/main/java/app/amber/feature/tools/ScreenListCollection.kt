@@ -51,7 +51,7 @@ internal class ScreenListCollection(private val operations: ScreenOperationOwner
                 val direction = input.string("direction") ?: "down"
                 val maxSwipes = (input.int("max_swipes") ?: 1).coerceIn(0, MAX_COLLECT_SWIPES)
                 val maxItems = (input.int("max_items") ?: 50).coerceIn(1, 200)
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
                 val deadline = System.currentTimeMillis() + COLLECT_BUDGET_MS
                 val items = mutableListOf<kotlinx.serialization.json.JsonObject>()
                 // 上一屏的行身份；只有"两屏都唯一且完全一致"的行才视为重叠合并。

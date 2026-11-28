@@ -79,6 +79,8 @@ class JevDecisionCoordinator(
         cooldownRemainingMs = (cooldownUntil - clock()).coerceAtLeast(0),
     )
 
+    fun hasApiKey(): Boolean = sanitizeJevApiKey(apiKeyProvider()).isNotEmpty()
+
     suspend fun decide(
         purpose: JevPurpose,
         config: JevRuntimeConfig,

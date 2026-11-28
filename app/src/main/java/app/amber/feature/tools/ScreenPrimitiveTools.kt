@@ -53,8 +53,10 @@ internal class ScreenPrimitiveTools(
         mandatoryApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_click", "点击屏幕", input) {
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
+                val ocrEngine = this?.ocr ?: this@ScreenPrimitiveTools.ocrEngine
                 val point = requireDisplayPoint(
+                    this,
                     x = input.requiredFloat("x"),
                     y = input.requiredFloat("y"),
                     label = "screen_click"
@@ -85,8 +87,9 @@ internal class ScreenPrimitiveTools(
         mandatoryApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_long_click", "长按屏幕", input) {
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
                 val point = requireDisplayPoint(
+                    this,
                     x = input.requiredFloat("x"),
                     y = input.requiredFloat("y"),
                     label = "screen_long_click"
@@ -126,13 +129,16 @@ internal class ScreenPrimitiveTools(
         mandatoryApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_swipe", "滑动屏幕", input) {
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
+                val ocrEngine = this?.ocr ?: this@ScreenPrimitiveTools.ocrEngine
                 val from = requireDisplayPoint(
+                    this,
                     x = input.requiredFloat("from_x"),
                     y = input.requiredFloat("from_y"),
                     label = "screen_swipe.from"
                 )
                 val to = requireDisplayPoint(
+                    this,
                     x = input.requiredFloat("to_x"),
                     y = input.requiredFloat("to_y"),
                     label = "screen_swipe.to"
@@ -165,7 +171,7 @@ internal class ScreenPrimitiveTools(
         mandatoryApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_input_text", "输入文字", input) {
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
                 screenActionResult(service.setFocusedText(input.requiredString("text")))
             }
         }
@@ -180,7 +186,7 @@ internal class ScreenPrimitiveTools(
         mandatoryApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_back", "返回", input) {
-                screenActionResult(requireScreenAccessibility().back())
+                screenActionResult((this?.live?.session?.controller ?: requireScreenAccessibility()).back())
             }
         }
     )
@@ -195,32 +201,6 @@ internal class ScreenPrimitiveTools(
         execute = { input ->
             operations.trackScreenTool("screen_home", "回到桌面", input) {
                 screenActionResult(requireScreenAccessibility().home())
-            }
-        }
-    )
-
-    val screenOpenAppTool = Tool(
-        name = "screen_open_app",
-        description = "Open an installed Android app by package name.",
-        parameters = {
-            InputSchema.Obj(
-                properties = buildJsonObject {
-                    put("package_name", screenStringProp("Android package name to launch."))
-                },
-                required = listOf("package_name")
-            )
-        },
-        needsApproval = true,
-        allowsAutoApproval = false,
-        mandatoryApproval = true,
-        execute = { input ->
-            operations.trackScreenTool("screen_open_app", "打开应用", input) {
-                val packageName = input.requiredString("package_name")
-                val intent = context.packageManager.getLaunchIntentForPackage(packageName)
-                    ?: error("No launch intent for package: $packageName")
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
-                screenActionResult(true)
             }
         }
     )
@@ -253,7 +233,7 @@ internal class ScreenPrimitiveTools(
 
     val screenReadUiTool = Tool(
         name = "screen_read_ui",
-        description = "Read the current Accessibility UI tree for screen reasoning (with automatic compiled on-device OCR fallback for low-coverage/WebView/Canvas screens). OCR uses bundled ML Kit text recognition for Chinese (Simplified/Traditional) and Latin/English; `ocr_source`/`ocr_outcome` in the result distinguish real bitmap OCR from Accessibility-only metadata. For a multi-step phone goal, first discover screen_run_goal: when enabled it uses Jev to execute approved browsing steps within the target app. Use this raw tree tool for inspection or when that tool hands back.",
+        description = "Read the current Accessibility UI tree for screen reasoning (with automatic compiled on-device OCR fallback for low-coverage/WebView/Canvas screens). OCR uses bundled ML Kit text recognition for Chinese (Simplified/Traditional) and Latin/English; `ocr_source`/`ocr_outcome` in the result distinguish real bitmap OCR from Accessibility-only metadata. Use after screen_open_app to inspect the target and choose the next step directly; Jev is optional.",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -265,7 +245,8 @@ internal class ScreenPrimitiveTools(
         },
         execute = { input ->
             operations.trackScreenTool("screen_read_ui", "读取 UI 树", input) {
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
+                val ocrEngine = this?.ocr ?: this@ScreenPrimitiveTools.ocrEngine
                 val maxNodes = input.int("max_nodes") ?: 120
                 val uiTree = service.dumpUiTree(maxNodes)
                 val ocrMode = input.resolveOcrMode()
@@ -299,7 +280,8 @@ internal class ScreenPrimitiveTools(
         },
         execute = { input ->
             operations.trackScreenTool("screen_find_text", "查找屏幕文字", input) {
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
+                val ocrEngine = this?.ocr ?: this@ScreenPrimitiveTools.ocrEngine
                 val query = input.requiredString("text")
                 val ocrMode = input.resolveOcrMode()
                 val treeMatches = if (ocrMode == ScreenOcrMode.ON) {
@@ -359,7 +341,8 @@ internal class ScreenPrimitiveTools(
         mandatoryApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_tap_text", "点击文字", input) {
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
+                val ocrEngine = this?.ocr ?: this@ScreenPrimitiveTools.ocrEngine
                 val query = input.requiredString("text")
                 val ocrMode = input.resolveOcrMode()
                 val treeMatch = service.findTextNodes(
@@ -401,6 +384,7 @@ internal class ScreenPrimitiveTools(
                         }
                         ocrMatch != null -> {
                             val point = requireDisplayPoint(
+                                this,
                                 x = ocrMatch.centerX,
                                 y = ocrMatch.centerY,
                                 label = "screen_tap_text.ocr",
@@ -443,7 +427,8 @@ internal class ScreenPrimitiveTools(
                 val ocrMode = input.resolveOcrMode()
                 val deadline = System.currentTimeMillis() + (input.long("timeout_ms") ?: 10_000L).coerceIn(500L, 60_000L)
                 val interval = (input.long("interval_ms") ?: 500L).coerceIn(100L, 3_000L)
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
+                val ocrEngine = this?.ocr ?: this@ScreenPrimitiveTools.ocrEngine
                 var matches = emptyList<app.amber.core.automation.AccessibilityTextMatch>()
                 var ocrMatches = emptyList<ScreenOcrBlock>()
                 var lastOcrObservation: ScreenOcrObservation? = null
@@ -502,7 +487,8 @@ internal class ScreenPrimitiveTools(
         mandatoryApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_scroll_until", "滚动查找文字", input) {
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
+                val ocrEngine = this?.ocr ?: this@ScreenPrimitiveTools.ocrEngine
                 val direction = input.string("direction") ?: "down"
                 val query = input.requiredString("text")
                 val ocrMode = input.resolveOcrMode()
@@ -523,7 +509,7 @@ internal class ScreenPrimitiveTools(
                 var stalled = false
                 if (matches.isEmpty() && ocrMatches.isEmpty()) {
                     val before = service.dumpUiTree(maxNodes = 200)
-                    swipeByDirection(service, direction)
+                    swipeByDirection(this, service, direction)
                     swipes = 1
                     delay(450)
                     val tree = service.dumpUiTree(maxNodes = 200)
@@ -568,11 +554,12 @@ internal class ScreenPrimitiveTools(
      */
     val screenScreenshotTool = Tool(
         name = "screen_screenshot",
-        description = "Capture one screen frame for VLM reasoning using Android MediaProjection after user approval.",
+        description = "Capture one screen frame for VLM reasoning from the active virtual display, or via MediaProjection for the physical screen.",
         parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
         needsApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_screenshot", "截取屏幕", input, runtime = "MediaProjection") {
+                if (this != null) return@trackScreenTool screenshot()
                 val result = screenCaptureManager.capture()
                 textJson {
                     put("status", "captured")
@@ -609,13 +596,13 @@ internal class ScreenPrimitiveTools(
             }
         }
     )
-    private fun requireDisplayPoint(x: Float, y: Float, label: String): ScreenPoint {
+    private fun requireDisplayPoint(display: SharedScreenDisplay?, x: Float, y: Float, label: String): ScreenPoint {
         val metrics = context.resources.displayMetrics
         return requirePointInDisplayBounds(
             x = x,
             y = y,
-            width = metrics.widthPixels,
-            height = metrics.heightPixels,
+            width = display?.width ?: metrics.widthPixels,
+            height = display?.height ?: metrics.heightPixels,
             label = label
         )
     }
@@ -627,9 +614,9 @@ internal class ScreenPrimitiveTools(
         },
         required = listOf(xName, yName)
     )
-    private suspend fun swipeByDirection(service: AccessibilityController, direction: String): Boolean {
-        val width = context.resources.displayMetrics.widthPixels.toFloat()
-        val height = context.resources.displayMetrics.heightPixels.toFloat()
+    private suspend fun swipeByDirection(display: SharedScreenDisplay?, service: AccessibilityController, direction: String): Boolean {
+        val width = (display?.width ?: context.resources.displayMetrics.widthPixels).toFloat()
+        val height = (display?.height ?: context.resources.displayMetrics.heightPixels).toFloat()
         return when (direction) {
             "up" -> service.swipe(width * 0.5f, height * 0.35f, width * 0.5f, height * 0.75f)
             "left" -> service.swipe(width * 0.75f, height * 0.5f, width * 0.25f, height * 0.5f)

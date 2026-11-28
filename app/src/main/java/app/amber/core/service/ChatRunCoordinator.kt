@@ -1276,6 +1276,7 @@ class ChatRunCoordinator(
             Log.i(TAG, "stopGeneration: nothing to cancel conversation=$conversationId runId=$targetRunId")
             return
         }
+        if (cancelled) app.amber.feature.tools.SharedScreenDisplays.finish(targetRunId, "run_cancelled")
         if (cancelledPersistedWaitingRun) {
             // There is no flow completion left to stop the foreground
             // keep-alive after a persisted WAITING_USER pause is cancelled.

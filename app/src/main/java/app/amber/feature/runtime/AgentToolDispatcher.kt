@@ -103,11 +103,14 @@ class AgentToolDispatcher(
     private fun targetsForegroundScreen(name: String): Boolean = isAccessibilityL3ActionTool(name) &&
         name !in setOf("screen_open_app", "screen_add_app", "screen_run_flow", "screen_run_goal", "screen_open_url", "screen_home")
 
-    suspend fun captureApprovalTarget(tool: UIMessagePart.Tool): UIMessagePart.Tool {
+    suspend fun captureApprovalTarget(tool: UIMessagePart.Tool, runId: String? = null): UIMessagePart.Tool {
         val sshCaptured = sshApprovalTargetGuard?.capture(tool) ?: tool
         if (!targetsForegroundScreen(sshCaptured.toolName)) return sshCaptured
-        val activePackage = activeScreenPackage()
+        val display = app.amber.feature.tools.SharedScreenDisplays.get(runId)
+        val activePackage = display?.live?.packageName ?: activeScreenPackage()
         val metadata = sshCaptured.metadata.orEmpty().toMutableMap()
+        metadata.remove("virtual_control_id")
+        if (display != null) metadata["virtual_control_id"] = JsonPrimitive(display.live.controlId)
         // Only the service's observation can identify the foreground app for an implicit action.
         if (activePackage.isNullOrEmpty()) metadata.remove(SCREEN_TARGET_PACKAGE)
         else metadata[SCREEN_TARGET_PACKAGE] = JsonPrimitive(activePackage)
@@ -390,7 +393,7 @@ class AgentToolDispatcher(
                         )
                     )
                 )
-            } else if (targetsForegroundScreen(tool.toolName) && !isApprovedScreenTargetCurrent(tool)) {
+            } else if (targetsForegroundScreen(tool.toolName) && !isApprovedScreenTargetCurrent(tool, permissionContext?.sessionId)) {
                 recordDeniedEffect(ledgerContext, tool, errorCategory = "approvedTargetChanged")
                 tracedTool.copy(output = listOf(UIMessagePart.Text(
                     """{"status":"failed","code":"approvedTargetChanged","error":"Foreground app changed or could not be identified. Issue a fresh call.","recoverable":true}""",
@@ -456,8 +459,12 @@ class AgentToolDispatcher(
         )
     }
 
-    private suspend fun isApprovedScreenTargetCurrent(tool: UIMessagePart.Tool): Boolean {
+    private suspend fun isApprovedScreenTargetCurrent(tool: UIMessagePart.Tool, runId: String?): Boolean {
         val expected = (tool.metadata?.get(SCREEN_TARGET_PACKAGE) as? JsonPrimitive)?.contentOrNull ?: return false
+        val display = app.amber.feature.tools.SharedScreenDisplays.get(runId)
+        val controlId = (tool.metadata?.get("virtual_control_id") as? JsonPrimitive)?.content
+        if (display != null || controlId != null) return display != null &&
+            controlId == display.live.controlId && expected == display.live.packageName
         return expected == activeScreenPackage()
     }
 

@@ -91,7 +91,7 @@ internal class ScreenFlowTools(
                         put("reason", "steps_must_be_1_to_${MAX_FLOW_STEPS}")
                     }
                 }
-                val service = requireScreenAccessibility()
+                val service = this?.live?.session?.controller ?: requireScreenAccessibility()
                 val deadline = System.currentTimeMillis() + FLOW_BUDGET_MS
                 val executed = mutableListOf<kotlinx.serialization.json.JsonObject>()
 

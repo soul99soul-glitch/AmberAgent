@@ -45,7 +45,10 @@ class JevScreenGoalRunner(
 ) {
     private val owner = Mutex()
 
-    fun canExecute(): Boolean = runtime.configFor(JevPurpose.PHONE_ACTIONS)?.let {
+    fun hasPhoneConfiguration(): Boolean = runtime.hasApiKey() && (runtime.configFor(JevPurpose.PHONE_ACTIONS) != null ||
+        runtime.configFor(JevPurpose.PHONE_VERIFICATION) != null)
+
+    fun canExecute(): Boolean = runtime.hasApiKey() && runtime.configFor(JevPurpose.PHONE_ACTIONS)?.let {
         it.mode == JevMode.ACTIVE && it.allowedScopes.containsAll(ACTION_SCOPES)
     } == true
 

@@ -186,6 +186,76 @@ class ScreenRunGoalDisplayModeTest {
     }
 
     @Test
+    fun directToolsShareVirtualWindowWithoutJevAndStopReleasesIt() = runTest {
+        val pkg = "com.example.target"
+        val id = "direct"
+        val width = 720
+        val height = 1600
+        val ctx = RecordingLaunchContext(baseContext, pkg)
+        val owner = ScreenOperationOwner(AgentToolActivityStore())
+        val frame = VirtualDisplayFrameSource(width, height,
+            SinglePlaneFrameReaderPort(width, height, 0xff000000.toInt(), 0xffffffff.toInt()), ownWorkerThread = false)
+        val bridge = FakeConnectedBridge()
+        val virtual = VirtualDisplaySession(id, pkg, 7, 1L, width, height, 320, bridge, frame,
+            windowsProvider = { display -> listOf(app.amber.core.automation.display.appWindow(display, if (display == 0) "amber" else pkg)) })
+        val scope = ScreenAppScopeTools(ctx, null, null, owner,
+            virtualDisplayAllowedProvider = { true }, virtualDisplayEnabledProvider = { true },
+            probeCompatibilityProvider = { VirtualDisplayCompatibility.VERIFIED },
+            allowedPackages = { listOf(pkg) }, sessionOpener = { _, _, _ -> DisplaySessionOutcome.Ready(virtual) })
+        val primitives = ScreenPrimitiveTools(ctx, app.amber.core.automation.ScreenCaptureManager(ctx), owner)
+        suspend fun invoke(tool: app.amber.ai.core.Tool, args: String = "{}") =
+            tool.bindScreenRun(id).execute(Json.parseToJsonElement(args))
+        suspend fun result(tool: app.amber.ai.core.Tool, args: String = "{}") = Json.parseToJsonElement(
+            invoke(tool, args).filterIsInstance<UIMessagePart.Text>().first().text).jsonObject
+        try {
+            frame.onImageAvailable()
+            val opened = result(scope.screenOpenAppTool(id), """{"package_name":"$pkg"}""")
+            assertEquals("virtual", opened["display_mode"]?.jsonPrimitive?.content)
+            assertEquals("7", opened["display_id"]?.jsonPrimitive?.content)
+            val live = checkNotNull(VirtualDisplayRunRegistry.get(id))
+            assertTrue(result(primitives.screenReadUiTool, """{"ocr_mode":"off"}""").isNotEmpty())
+            val tap = """{"x":500,"y":1500}"""
+            assertTrue(result(primitives.screenClickTool, tap).getValue("success").jsonPrimitive.boolean)
+            assertTrue(result(primitives.screenSwipeTool, """{"from_x":220,"from_y":1500,"to_x":230,"to_y":400}""").getValue("success").jsonPrimitive.boolean)
+            assertTrue(runCatching { invoke(primitives.screenClickTool, """{"x":730,"y":500}""") }.isFailure)
+            assertTrue(bridge.motionEvents > 0)
+            val image = invoke(primitives.screenScreenshotTool).filterIsInstance<UIMessagePart.Image>().single()
+            assertTrue(java.io.File(java.net.URI(image.url)).isFile)
+            val toolMessage = app.amber.ai.ui.UIMessage(role = app.amber.ai.core.MessageRole.ASSISTANT, parts = listOf(
+                UIMessagePart.Tool(toolCallId = "shot", toolName = "screen_screenshot", input = "{}", output = listOf(image))))
+            assertEquals(image, app.amber.core.ai.withScreenCaptureForModel(listOf(toolMessage), true).last().parts.last())
+            assertEquals(1, app.amber.core.ai.withScreenCaptureForModel(listOf(toolMessage), false).size)
+            live.pause()
+            assertEquals("SAFE_PAUSED", result(primitives.screenClickTool, tap)["status"]?.jsonPrimitive?.content)
+            live.resume()
+            assertTrue(result(primitives.screenClickTool, tap).getValue("success").jsonPrimitive.boolean)
+            assertEquals("unsupported", result(primitives.screenHomeTool)["status"]?.jsonPrimitive?.content)
+            result(scope.screenStopTool(id))
+            assertNull(VirtualDisplayRunRegistry.get(id))
+            assertEquals(1, bridge.releaseCount)
+            assertTrue(frame.isClosed)
+            assertEquals("SAFE_PAUSED", result(primitives.screenClickTool, tap)["status"]?.jsonPrimitive?.content)
+            assertEquals(0, ctx.startActivityCount.get())
+        } finally {
+            SharedScreenDisplays.finish(id, "test")
+            virtual.close("test")
+        }
+    }
+
+    @Test
+    fun explicitVirtualOpenFailsClosedAndMissingJevGoalPointsToDirectTools() = runTest {
+        val ctx = RecordingLaunchContext(baseContext, "target")
+        val scope = ScreenAppScopeTools(ctx, null, null, ScreenOperationOwner(AgentToolActivityStore()),
+            allowedPackages = { listOf("target") }, virtualDisplayAllowedProvider = { false })
+        val args = Json.parseToJsonElement("""{"package_name":"target","display_mode":"virtual","goal":"read feed"}""")
+        try {
+            assertTrue(scope.screenOpenAppTool("r").execute(args).toString().contains("display_unavailable"))
+            assertTrue(scope.screenGoalTool("r").execute(args).toString().contains("screen_open_app"))
+            assertEquals(0, ctx.startActivityCount.get())
+        } finally { SharedScreenDisplays.finish("r", "test") }
+    }
+
+    @Test
     fun autoModeWithSwitchOffOrUnverifiedUsesPhysicalPathUnchanged() = runTest {
         val targetPkg = "com.example.target"
         val recordingContext = RecordingLaunchContext(baseContext, targetPkg)
@@ -836,7 +906,12 @@ class ScreenRunGoalDisplayModeTest {
             return 0
         }
 
-        override fun injectMotion(generation: Long, displayId: Int, observedPackageName: String, event: MotionEvent): Boolean = true
+        var motionEvents = 0
+        override fun injectMotion(generation: Long, displayId: Int, observedPackageName: String, event: MotionEvent): Boolean {
+            assertTrue(displayId > 0)
+            motionEvents++
+            return true
+        }
         override fun injectKey(generation: Long, displayId: Int, observedPackageName: String, event: KeyEvent): Boolean = true
 
         override fun release(generation: Long, reason: String) {
