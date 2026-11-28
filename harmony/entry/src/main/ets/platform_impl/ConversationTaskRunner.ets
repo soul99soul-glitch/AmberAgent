@@ -4,7 +4,7 @@ import type {
   Conversation, MessageNode, UIMessage, UIMessagePart,
   UIMessagePartTool, KeyValueStore,
   ChatTurnDeps, ToolLoopExecutionStage, ToolLoopOptions, ChatKernelHost, SandboxActivityUiState,
-  FastInterjectionClassifier, LiveInterjectionDecision,
+  FastInterjectionClassifier, LiveInterjectionDecision, PersonaStatusRequest,
 } from '@amber/chat-domain';
 import {
   newId, nowIso, currentMessages, makeUIMessage, makeMessageNode, toMessageNode,
@@ -15,6 +15,7 @@ import {
   classifyInboundTurnFastLocal, resolveLiveInterjection, buildLocalInterjectionReply,
   type FollowupReceiptState,
 } from '@amber/chat-domain';
+import { refreshPersonaStatus } from './ConversationRunAuxiliary.ets';
 import { EntryAbortController } from './EntryAbortController.ets';
 import { beginConversationRun } from './ConversationRunGuard.ets';
 import { reportGenerationProgress } from './BackgroundGenerationKeepAlive.ets';
@@ -111,6 +112,8 @@ interface ActiveLocalTaskExecution {
   activeToolName: string;
   steerListeners: Array<() => void>;
   draftWithdrawn: boolean;
+  personaStatus: PersonaStatusRequest | null;
+  refreshPersona: ((parts: UIMessagePart[]) => void) | null;
   releaseGuard: () => void;
   unsubscribeActivity: (() => void) | null;
   done: Promise<void>;
@@ -347,9 +350,20 @@ export class ConversationTaskRunner {
     };
   }
 
-  private notifySteerSignal(taskId: string): void {
+  personaHeadlines(conversationId: string): Map<string, string> {
+    const headlines: Map<string, string> = new Map<string, string>();
+    for (const task of this.tasks) {
+      if (task.conversationId !== conversationId || task.status !== 'running' || task.stopRequested) continue;
+      const headline: string = this.activeExecutions.get(task.taskId)?.personaStatus?.headline ?? '';
+      if (headline.length > 0) headlines.set(task.assistantMessageId, headline);
+    }
+    return headlines;
+  }
+
+  private notifySteerSignal(taskId: string, parts: UIMessagePart[]): void {
     const active: ActiveLocalTaskExecution | undefined = this.activeExecutions.get(taskId);
     if (active === undefined || active.controller.signal.aborted) return;
+    active.refreshPersona?.(parts);
     for (const listener of active.steerListeners.slice()) {
       try { listener(); } catch (_e) { /* Listener isolation. */ }
     }
@@ -801,7 +815,7 @@ export class ConversationTaskRunner {
     focusedTask.updatedAt = now;
     await this.persistState();
     this.emit();
-    this.notifySteerSignal(focusedTask.taskId);
+    this.notifySteerSignal(focusedTask.taskId, baseParts);
     return { route: 'steer', decision, taskId: focusedTask.taskId };
   }
 
@@ -867,7 +881,7 @@ export class ConversationTaskRunner {
       this.pendingFollowups.set(targetTaskId, queue);
       task.progressText = sanitizeSingleLineProgress('已收到补充说明，正在调整计划…');
       task.updatedAt = now;
-      this.notifySteerSignal(targetTaskId);
+      this.notifySteerSignal(targetTaskId, baseParts);
     }
     await this.persistState();
     this.emit();
@@ -881,6 +895,7 @@ export class ConversationTaskRunner {
     if (task === undefined || (task.status !== 'running' && task.status !== 'queued')) return false;
     const now: number = Date.now();
     task.stopRequested = true;
+    this.activeExecutions.get(taskId)?.personaStatus?.dispose();
     task.updatedAt = now;
 
     const cancelledFollowups: LocalTaskInputRecord[] = [];
@@ -988,7 +1003,7 @@ export class ConversationTaskRunner {
       taskId: task.taskId, conversationId: task.conversationId, controller, kernel: null,
       tracker: new GenerationProgressTracker(),
       startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [], draftWithdrawn: false,
-      releaseGuard, unsubscribeActivity: null, done, resolveDone,
+      personaStatus: null, refreshPersona: null, releaseGuard, unsubscribeActivity: null, done, resolveDone,
     };
     this.activeExecutions.set(task.taskId, active);
     this.reportTaskKeepAlive(active, task.title, true);
@@ -999,6 +1014,7 @@ export class ConversationTaskRunner {
         active.unsubscribeActivity();
         active.unsubscribeActivity = null;
       }
+      active.personaStatus?.dispose();
       active.steerListeners.length = 0;
       this.reportTaskKeepAlive(active, task.title, false);
       this.activeExecutions.delete(task.taskId);
@@ -1178,6 +1194,19 @@ export class ConversationTaskRunner {
       const rawUserParts: UIMessagePart[] = this.initialTaskParts.get(task.taskId) ?? [
         { type: 'text', text: task.title, metadata: null },
       ];
+      active.personaStatus = execution.createPersonaStatus?.(seed, (): void => { this.emit(); }) ?? null;
+      active.refreshPersona = (parts: UIMessagePart[]): void => {
+        if (task.stopRequested) return;
+        refreshPersonaStatus(active.personaStatus, seed, currentMessages(workingConversation ?? loaded), parts, true);
+      };
+      const pending: PendingFollowupPayload | undefined = this.pendingFollowups.get(task.taskId)?.slice().pop();
+      if (pending !== undefined) active.refreshPersona(pending.parts);
+      else {
+        const initialIndex: number = loaded.messageNodes.findIndex((node: MessageNode): boolean => node.id === task.userNodeId);
+        const recent: UIMessage[] = initialIndex < 0 ? [] : loaded.messageNodes.slice(0, initialIndex)
+          .map((node: MessageNode): UIMessage => node.messages[node.selectIndex]);
+        refreshPersonaStatus(active.personaStatus, seed, recent, rawUserParts, false);
+      }
       const acceptedUserParts: UIMessagePart[] = await execution.materializeDocumentParts(
         applyUserInputRegexes(rawUserParts, seed.runtime.assistant.regexes));
       if (active.controller.signal.aborted || task.stopRequested) throw new Error('任务已取消');
@@ -1222,6 +1251,7 @@ export class ConversationTaskRunner {
         onExecutionStageChange: (stage: ToolLoopExecutionStage): void => {
           active.stageKind = stage.kind;
           active.activeToolName = stage.toolName ?? '';
+          active.personaStatus?.setStage(stage.kind);
           if (stage.kind === 'executing_tools' && stage.toolName !== undefined && stage.toolName.length > 0) {
             task.progressText = sanitizeSingleLineProgress(`正在执行 ${stage.toolName}`);
             task.updatedAt = Date.now();
@@ -1246,6 +1276,7 @@ export class ConversationTaskRunner {
         const isReadableTitle: boolean = rawTitle.length > 0 && !/^[a-z0-9_.:/-]+$/i.test(rawTitle);
         if (activity.toolName !== undefined && activity.toolName.trim().length > 0) {
           active.stageKind = 'executing_tools';
+          active.personaStatus?.setStage('executing_tools');
           active.activeToolName = activity.toolName.trim();
         }
         task.progressText = sanitizeSingleLineProgress(

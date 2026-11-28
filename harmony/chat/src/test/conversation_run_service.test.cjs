@@ -192,7 +192,7 @@ function loadEntry(filename, imports, storage, cache = new Map()) {
     if (Object.prototype.hasOwnProperty.call(imports, name)) return imports[name];
     if (name === './EntryAbortController.ets' || name === './ConversationRunGuard.ets'
       || name === './GenerationProgressTracker.ets' || name === './ChatVisualWeatherFixture.ets'
-      || name === './ChatSmartUiComponentFixture.ets') {
+      || name === './ChatSmartUiComponentFixture.ets' || name === './ConversationRunAuxiliary.ets') {
       return loadEntry(name, imports, storage, cache);
     }
     if (name === './SSHForegroundApproval.ets') {
@@ -295,7 +295,8 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
       autoApproveTools: options.autoReviewFactory !== undefined, autoApproveHighRiskTools: options.autoReviewFactory !== undefined,
       consumeSteerMessages: () => context.consumeSteer(),
       makeProviderForStep: () => providerFor(context.conversationId) }) },
-    './ConversationRunAuxiliary.ets': { completeConversationAuxiliary: () => {} },
+    '@kit.PerformanceAnalysisKit': { hilog: {} },
+    './AgentRuntimePrefs.ets': {},
   };
   const entryCache = new Map();
   const { ConversationRunService } = loadEntry('ConversationRunService.ets', imports, storage, entryCache);
@@ -307,7 +308,7 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
     prepareSeed: imports['./ConversationRunDependencies.ets'].prepareConversationSeed,
     buildTurnDeps: imports['./ConversationRunDependencies.ets'].buildConversationTurnDeps,
     buildToolLoop: imports['./ConversationRunTools.ets'].buildConversationToolLoop,
-    completeAuxiliary: imports['./ConversationRunAuxiliary.ets'].completeConversationAuxiliary,
+    completeAuxiliary: () => {},
     compactConversation: compactPort.compactConversationNow,
     evaluateCompletion: imports['./JevCompletionSupport.ets'].evaluateJevCompletion,
     scheduleApprovalTriage: imports['./JevApprovalTriage.ets'].scheduleJevApprovalTriage,

@@ -51,6 +51,12 @@ export class ChatConversationPresentation {
   restoreReloadFailed: boolean = false;
   conversation: Conversation | null = null;
   runConversationId: string = '';
+  thinkingHeadline: string = '';
+  get waitingHeadline(): string {
+    return this.sending && this.regenTail === null &&
+      !this.streamingTail.some((message: UIMessage): boolean => message.role === 'assistant')
+      ? this.thinkingHeadline : '';
+  }
   currentRunId: string = '';
   unsubscribeRun: (() => void) | null = null;
   unsubscribeRunNavigation: (() => void) | null = null;
@@ -187,6 +193,7 @@ export class ChatConversationPresentation {
       this.deps.refreshOcr();
     }
     this.sending = snapshot.sending;
+    this.thinkingHeadline = snapshot.thinkingHeadline ?? '';
     this.syncStreamingFrameRate();
     this.streamingTail = snapshot.streamingTail;
     this.regenTail = snapshot.regenTail;

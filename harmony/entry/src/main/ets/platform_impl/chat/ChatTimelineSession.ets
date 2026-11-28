@@ -1,7 +1,7 @@
 import { window, KeyboardAvoidMode, LengthMetrics } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { Conversation, ConversationRepository, MessageNode, UIMessage, ChatTimelineRow, ConversationTimelineLoadState, FollowMode, ChatEpisodeLedger } from '@amber/chat-domain';
+import type { Conversation, ConversationRepository, MessageNode, UIMessage, ChatTimelineRow, ConversationTimelineLoadState, FollowMode, ChatEpisodeLedger, MessageTurnProjection } from '@amber/chat-domain';
 import { buildChatTimelineRows, createInitialTimelineLoadState, applyTailWindow, beginLoadOlder, applyOlderPage, canLoadOlder, coversIndex, nextOlderPageOffset, mergeOlderNodes, isCloseEnoughToBottom, FOLLOW_BOTTOM_TOLERANCE_VP, transitionOnUserScroll, transitionOnStreamUpdate, transitionOnGenerateEnd, transitionOnJumpToBottom, shouldScrollOnStreamUpdate, shouldScrollOnAppend, projectAssistantTurns } from '@amber/chat-domain';
 import { NativeTimelineFollow } from '../../components/NativeTimelineFollow.ets';
 import { ChatTimelineDataSource } from './ChatTimelineDataSource.ets';
@@ -27,6 +27,8 @@ export interface ChatTimelineCallbacks {
   compactBoundaryCount: (messageId: string) => number;
   episodeLedger?: () => ChatEpisodeLedger | null;
   activeStreamingMessageIds?: () => ReadonlySet<string>;
+  personaHeadlines?: () => Map<string, string>;
+  waitingHeadline?: () => string;
 }
 
 interface TimelinePrependAnchor {
@@ -112,7 +114,10 @@ export class ChatTimelineSession {
     this.dataSource.sync(this.rows, this.streamingTail, this.regenTail,
       this.callbacks?.currentRegenNodeId?.() ?? '',
       (messageId: string): number => this.compactBoundaryCount(messageId),
-      ledger, projectAssistantTurns, activeStreamingIds);
+      ledger, (messages: UIMessage[], streamingIds: ReadonlySet<string>,
+        boundaryIds: ReadonlySet<string>): MessageTurnProjection[] =>
+        projectAssistantTurns(messages, streamingIds, boundaryIds, this.callbacks?.personaHeadlines?.()),
+      activeStreamingIds);
   }
 
   private loaderItemCount(): number {
@@ -433,6 +438,7 @@ export class ChatTimelineSession {
 
   activeListItemCount(): number {
     return this.dataSource.totalCount() + this.loaderItemCount() +
+      ((this.callbacks?.waitingHeadline?.() ?? '').length > 0 ? 1 : 0) +
       ((this.hasBottomSpacer || this.suggestions.length > 0) ? 1 : 0);
   }
 

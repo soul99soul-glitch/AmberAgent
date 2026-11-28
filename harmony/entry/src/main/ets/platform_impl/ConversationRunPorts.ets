@@ -2,7 +2,7 @@ import type { AbortSignalLike } from '@amber/deepread-domain';
 import type {
   AgentTool, Assistant, AutoApprovalReview, ChatStreamProvider, ChatTurnDeps, CompactStore,
   Conversation, ConversationRepository, JevCompletionFacts, KeyValueStore, RecipeLoopAdapter,
-  TerminalApprovalGuard, ToolLoopOptions, UIMessagePart,
+  TerminalApprovalGuard, ToolLoopOptions, UIMessagePart, PersonaStatusRequest,
 } from '@amber/chat-domain';
 import type { DetachedConversationContext, PreparedConversationSeed } from './ConversationRunService.ets';
 import type { ManualCompactionOutcome } from './ContextCompactionSupport.ets';
@@ -28,6 +28,7 @@ export interface ConversationRunExecution {
   cancelApprovalTriage: (conversationId: string) => void;
   materializeDocumentParts: (parts: UIMessagePart[]) => Promise<UIMessagePart[]>;
   materializeConversationDocuments: (conversation: Conversation) => Promise<Conversation>;
+  createPersonaStatus?: (seed: PreparedConversationSeed, onChange: () => void) => PersonaStatusRequest;
   classifyLiveInterjection?: (
     conversationId: string, prompt: string, timeoutMs: number, signal?: AbortSignalLike,
   ) => Promise<string>;

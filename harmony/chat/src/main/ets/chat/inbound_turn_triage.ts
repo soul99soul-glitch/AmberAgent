@@ -222,7 +222,7 @@ export const buildFastInterjectionPrompt = (
     '{"route":"status|steer|independent|stop","stop_all":false,"reply":"1-2句简短中文回复，不超过70字"}',
     '分类规则：',
     '- status：询问进度/状况（如“怎么了”“卡住了吗”“做到哪了”）。reply 如实播报下方真实阶段、工具与耗时，不编造进展，说明任务仍在继续。',
-    '- steer：补充要求、改方向、纠偏、附带新资料。reply 简短确认“收到”并说明将如何调整计划（若正在执行工具则说明等当前工具完成后立刻调整）。',
+    '- steer：补充要求、改方向、纠偏、附带新资料，或承接上一句的短续话（如连续呼唤角色后说“哄我”）。reply 简短确认“收到”并说明将如何调整计划（若正在执行工具则说明等当前工具完成后立刻调整）。',
     '- independent：与当前任务无关的新问题/新任务。reply 留空字符串 ""。',
     '- stop：要求停止当前任务或全部任务（stop_all=true）。reply 简短确认停止。',
     `当前任务：${summary.title || '当前任务'}`,

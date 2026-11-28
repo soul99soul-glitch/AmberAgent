@@ -126,21 +126,29 @@ export struct ChatTurnProgressRow {
             .backgroundColor(ERROR)
         }
 
-        Text(this.headline)
-          .fontSize(13.5)
-          .fontFamily(FONT_SANS)
-          .fontWeight(this.isLive() ? FontWeight.Medium : FontWeight.Normal)
-          .fontColor(this.isErrorState() ? ERROR : (this.isLive() ? INK : INK2))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .constraintSize({ maxWidth: '86%' })
+        Stack({ alignContent: Alignment.Start }) {
+          ForEach([this.headline], (headline: string): void => {
+            Text(headline)
+              .fontSize(13.5)
+              .fontFamily(FONT_SANS)
+              .fontWeight(this.isLive() ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.isErrorState() ? ERROR : (this.isLive() ? INK : INK2))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .transition(TransitionEffect.OPACITY.animation({
+                duration: this.reduceMotion || this.appBackgrounded ? 0 : 150, curve: Curve.EaseInOut,
+              }))
+          }, (headline: string): string => headline)
+        }
+        .height(20)
+        .constraintSize({ maxWidth: '86%' })
 
         if (this.isErrorState()) {
           Icon({ name: 'chevron_right', iconSize: 11, color: INK3 })
         }
       }
       .width('100%')
-      .constraintSize({ minHeight: 26 })
+      .height(26)
       .padding({ top: 2, bottom: 4 })
       .margin({ bottom: 4 })
       .alignItems(VerticalAlign.Center)

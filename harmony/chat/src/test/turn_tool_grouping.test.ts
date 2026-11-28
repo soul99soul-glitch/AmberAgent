@@ -103,6 +103,9 @@ test('single-line turn status stays alive in plain human Chinese until final rep
   const [_, p0] = projectAssistantTurns([u1, emptyLive], new Set(['a1']));
   assert.equal(p0.turnProgress?.statusKind, 'thinking');
   assert.equal(p0.turnProgress?.headline, '正在思考');
+  const persona = new Map([['a1', '在看看呢']]);
+  const live = (message: UIMessage) => projectAssistantTurns([u1, message], new Set(['a1']), new Set(), persona)[1];
+  assert.equal(live(emptyLive).turnProgress?.headline, '在看看呢');
 
   // 2) 调用 search_web / 未知工具时：只展示人话动作，不泄露原始工具名
   const searchPart: UIMessagePartTool = {
@@ -118,6 +121,7 @@ test('single-line turn status stays alive in plain human Chinese until final rep
   const [, p1] = projectAssistantTurns([u1, searching], new Set(['a1']));
   assert.equal(p1.turnProgress?.statusKind, 'tool');
   assert.equal(p1.turnProgress?.headline, '正在搜索「mc高分游戏」…');
+  assert.equal(live(searching).turnProgress?.headline, p1.turnProgress?.headline);
 
   const unknownTool: UIMessagePartTool = {
     type: 'tool',
@@ -149,6 +153,7 @@ test('single-line turn status stays alive in plain human Chinese until final rep
   const [, p3] = projectAssistantTurns([u1, writing], new Set(['a1']));
   assert.equal(p3.turnProgress?.statusKind, 'writing');
   assert.equal(p3.turnProgress?.headline, '正在回复');
+  assert.equal(live(writing).turnProgress?.headline, '正在回复');
 
   // 5) 最终回复完成后：状态收敛为 completed
   const finished: UIMessage = textMsg('a1', 'assistant', '这几年高分游戏有…', [doneSearch]);

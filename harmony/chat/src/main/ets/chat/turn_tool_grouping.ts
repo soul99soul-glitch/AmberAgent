@@ -6,6 +6,7 @@
 import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartTool, UIMessagePartReasoning } from './message.ts';
 import { toolInputAsJson } from './message.ts';
+import { readInterjectionKind } from './inbound_turn_triage.ts';
 import { toolInputDisplayTitle, toolStaticLabel } from './tool_display.ts';
 import type { ToolActivityStatus } from './tool_activity.ts';
 import { toolActivityStatus, toolOutputJson } from './tool_activity.ts';
@@ -288,6 +289,7 @@ const summarizeAssistantTurn = (
   turnMessages: UIMessage[],
   isStreamingTurn: boolean,
   standaloneToolIds: Set<string>,
+  personaHeadline: string,
 ): TurnProgressSummary | null => {
   const allTools: UIMessagePartTool[] = [];
   const reasoning: string[] = [];
@@ -337,13 +339,13 @@ const summarizeAssistantTurn = (
     headline = phrase.endsWith('…') ? phrase : `${phrase}…`;
   } else if (isStreamingTurn && activeReasoning && !hasOutputText) {
     statusKind = 'thinking';
-    headline = '正在思考';
+    headline = personaHeadline || '正在思考';
   } else if (isStreamingTurn && hasOutputText) {
     statusKind = 'writing';
     headline = '正在回复';
   } else if (isStreamingTurn) {
     statusKind = 'thinking';
-    headline = allTools.length > 0 ? '正在整理查到的内容' : '正在思考';
+    headline = personaHeadline || (allTools.length > 0 ? '正在整理查到的内容' : '正在思考');
   } else if (lastFailure !== null) {
     statusKind = 'error';
     headline = humanToolErrorHeadline(lastFailure);
@@ -372,13 +374,14 @@ export const projectAssistantTurns = (
   messages: UIMessage[],
   streamingTailIds: ReadonlySet<string> = new Set<string>(),
   episodeBoundaryAfterIds: ReadonlySet<string> = new Set<string>(),
+  personaHeadlines?: ReadonlyMap<string, string>,
 ): MessageTurnProjection[] => {
   const result: MessageTurnProjection[] = [];
   let i: number = 0;
 
   while (i < messages.length) {
     const msg: UIMessage = messages[i];
-    if (msg.role !== 'assistant') {
+    if (msg.role !== 'assistant' || readInterjectionKind(msg) === 'ack') {
       result.push({
         isAssistantContinuation: false, turnRole: 'none', isTurnTail: false,
         turnProgress: null, tailTurnProgress: null, standaloneToolIds: [],
@@ -390,16 +393,20 @@ export const projectAssistantTurns = (
     // 收集同一连续助手回合（遇到 user/system 或跨过 episode 分割边界即切段）
     const turnMsgs: UIMessage[] = [];
     let isStreamingTurn: boolean = false;
-    while (i < messages.length && messages[i].role === 'assistant') {
+    let personaHeadline: string = '';
+    while (i < messages.length && messages[i].role === 'assistant' && readInterjectionKind(messages[i]) !== 'ack') {
       const cur: UIMessage = messages[i];
       turnMsgs.push(cur);
-      if (streamingTailIds.has(cur.id)) isStreamingTurn = true;
+      if (streamingTailIds.has(cur.id)) {
+        isStreamingTurn = true;
+        personaHeadline = personaHeadlines?.get(cur.id) ?? personaHeadline;
+      }
       i++;
       if (episodeBoundaryAfterIds.has(cur.id)) break;
     }
 
     const standaloneToolIds: Set<string> = new Set<string>();
-    const summary: TurnProgressSummary | null = summarizeAssistantTurn(turnMsgs, isStreamingTurn, standaloneToolIds);
+    const summary: TurnProgressSummary | null = summarizeAssistantTurn(turnMsgs, isStreamingTurn, standaloneToolIds, personaHeadline);
     for (let k: number = 0; k < turnMsgs.length; k++) {
       const isHead: boolean = k === 0;
       const isTail: boolean = k === turnMsgs.length - 1;

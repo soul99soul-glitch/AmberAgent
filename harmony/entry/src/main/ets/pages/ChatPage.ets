@@ -707,6 +707,18 @@ struct ChatPage {
       currentStreamingTail: (): UIMessage[] => this.presentation.streamingTail,
       currentRegenTail: (): UIMessage | null => this.presentation.regenTail,
       currentRegenNodeId: (): string => this.presentation.regenNodeId,
+      waitingHeadline: (): string => this.presentation.waitingHeadline,
+      personaHeadlines: (): Map<string, string> => {
+        const id: string = this.presentation.conversation?.id ?? '';
+        const headlines: Map<string, string> = getConversationTaskRunner().personaHeadlines(id);
+        const headline: string = this.presentation.thinkingHeadline;
+        if (headline.length > 0 && headline !== '正在思考') {
+          const tail: UIMessage[] = this.presentation.streamingTail;
+          const message: UIMessage | undefined = tail[tail.length - 1];
+          if (message?.role === 'assistant') headlines.set(message.id, headline);
+        }
+        return headlines;
+      },
       isSending: (): boolean => this.presentation.sending,
       currentSuggestions: (): string[] => this.presentation.suggestions,
       headerHeight: (): number => this.chatHeaderHeight,

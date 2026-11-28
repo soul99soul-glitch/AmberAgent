@@ -2,7 +2,7 @@ import type { Context } from '@kit.AbilityKit';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import BuildProfile from 'BuildProfile';
 import type {
-  ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState,
+  ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState, PersonaStatusRequest,
   Conversation, UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool,
   PendingUserMessage, PendingUserMessageMode, ConversationCompact, KernelPhase,
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
@@ -27,6 +27,7 @@ import type { ConversationRunStorage, ConversationRunExecution } from './Convers
 import type { AgentRuntimeSnapshot } from './AgentRuntimePrefs.ets';
 import type { OcrSeed } from './OcrSupport.ets';
 import { assertSSHForegroundApproval } from './SSHForegroundApproval.ets';
+import { refreshPersonaStatus } from './ConversationRunAuxiliary.ets';
 import { EntryAbortController } from './EntryAbortController.ets';
 import { beginConversationRun, beginConversationCompaction, isConversationCompacting } from './ConversationRunGuard.ets';
 import { reportGenerationProgress } from './BackgroundGenerationKeepAlive.ets';
@@ -39,6 +40,7 @@ export interface ConversationRunSnapshot {
   conversationId: string; runId: string; phase: KernelPhase; sending: boolean;
   conversation: Conversation | null; visualConversation: Conversation | null; conversationDeleted: boolean;
   streamingTail: UIMessage[]; regenTail: UIMessage | null; regenNodeId: string;
+  thinkingHeadline?: string;
   retryStatus: string; errorMsg: string; liveActivity: SandboxActivityUiState | null;
   pendingQueue: PendingUserMessage[]; contextCompacts: ConversationCompact[];
   contextWindowTokens: number | null; compactActiveCount: number;
@@ -194,6 +196,7 @@ interface ActiveRun {
   kernel: ChatKernelHost | null;
   context: DetachedConversationContext | null;
   tracker: GenerationProgressTracker;
+  personaStatus: PersonaStatusRequest | null;
   raw: UIMessage[];
   checkpointAt: number;
   checkpointLen: number;
@@ -255,7 +258,7 @@ const copySnapshot = (s: ConversationRunSnapshot): ConversationRunSnapshot => ({
   conversationId: s.conversationId, runId: s.runId, phase: s.phase, sending: s.sending,
   conversation: s.conversation, visualConversation: s.visualConversation, conversationDeleted: s.conversationDeleted,
   streamingTail: s.streamingTail.slice(), regenTail: s.regenTail,
-  regenNodeId: s.regenNodeId, retryStatus: s.retryStatus, errorMsg: s.errorMsg, liveActivity: s.liveActivity,
+  regenNodeId: s.regenNodeId, thinkingHeadline: s.thinkingHeadline, retryStatus: s.retryStatus, errorMsg: s.errorMsg, liveActivity: s.liveActivity,
   pendingQueue: s.pendingQueue.slice(), contextCompacts: s.contextCompacts.slice(),
   contextWindowTokens: s.contextWindowTokens, compactActiveCount: s.compactActiveCount,
   modelLabel: s.modelLabel, awaitingTools: s.awaitingTools, jsSandboxNeeded: s.jsSandboxNeeded,
@@ -300,6 +303,10 @@ export class ConversationRunService {
     return created;
   }
   private emit(session: ConversationSession): void {
+    const record: ActiveRun | null = session.record;
+    session.state.thinkingHeadline = record !== null && record.personaStatus !== null &&
+      record.inputCommitted && !record.controller.signal.aborted && record.stageKind === 'thinking'
+      ? (record.personaStatus.headline || '正在思考') : '';
     session.state.pendingQueue = session.queue.slice();
     const value: ConversationRunSnapshot = copySnapshot(session.state);
     for (const listener of session.listeners.slice()) {
@@ -619,7 +626,7 @@ export class ConversationRunService {
     const id: string = newId();
     const record: ActiveRun = {
       id: id, controller: new EntryAbortController(), kernel: null, context: null,
-      tracker: new GenerationProgressTracker(), raw: [],
+      tracker: new GenerationProgressTracker(), personaStatus: null, raw: [],
       checkpointAt: 0, checkpointLen: 0, historyCount: 0, regenerateNodeId: '', visualNodeId: '', branchBase: null,
       resumeMode: command.kind !== 'send' && command.kind !== 'wakeup', writeError: null, inputCommitted: false, cancelQueue: null,
       startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [],
@@ -952,6 +959,15 @@ export class ConversationRunService {
       this.emit(session);
       if (record.controller.signal.aborted) throw new Error('会话运行已取消');
       if (finalized === null) {
+        if (command.kind === 'send' && !record.resumeMode) {
+          record.personaStatus = this.execution.createPersonaStatus?.(seed, (): void => { this.emit(session); }) ?? null;
+          const pending: PendingUserMessage | undefined = session.queue.filter(
+            (message: PendingUserMessage): boolean => message.mode === 'STEER').pop();
+          const recent: UIMessage[] = currentMessages(context.conversation);
+          if (pending !== undefined) recent.push(makeUIMessage('user', command.parts));
+          refreshPersonaStatus(record.personaStatus, seed, recent, pending?.parts ?? command.parts, pending !== undefined);
+          this.emit(session);
+        }
         const deps: ChatTurnDeps = this.execution.buildTurnDeps(context);
         deps.onUpdate = (messages: UIMessage[]): void => this.updateVisual(session, record, messages);
         deps.onRawFlushSnapshot = (messages: UIMessage[]): void => this.captureRaw(session, record, messages);
@@ -1017,6 +1033,9 @@ export class ConversationRunService {
         if (saved !== null) this.applyConversation(session, saved);
       } catch (reloadError) { failure = reloadError instanceof Error ? reloadError : new Error(String(reloadError)); }
     } finally {
+      const personaStatus: PersonaStatusRequest | null = record.personaStatus;
+      record.personaStatus = null;
+      personaStatus?.dispose();
       await session.writeTail;
       if (record.cancelQueue !== null) {
         try { await record.cancelQueue; }
@@ -1094,6 +1113,8 @@ export class ConversationRunService {
     if (session !== undefined) this.clearCompletion(session);
     if (session === undefined || record === null || record.id !== runId || record.controller.signal.aborted) return;
     record.kernel?.cancel('user'); record.controller.abort();
+    record.personaStatus?.dispose();
+    this.emit(session);
     if (DEBUG_VISUAL_CONVERSATION_PATTERN.test(conversationId)) return;
     record.cancelQueue = this.queueOperation(session, async (): Promise<void> => {
       const converted = convertSteerToFollowup(session.queue);
@@ -1155,6 +1176,7 @@ export class ConversationRunService {
     if (session === undefined || record === null || record.id !== context.runId) return;
     record.stageKind = stage.kind;
     record.activeToolName = stage.toolName ?? '';
+    record.personaStatus?.setStage(stage.kind);
   }
   handleStepPreemptedForContext(context: DetachedConversationContext): void {
     const session: ConversationSession | undefined = this.sessions.get(context.conversationId);
@@ -1201,8 +1223,9 @@ export class ConversationRunService {
     mode: PendingUserMessageMode = 'FOLLOWUP'): Promise<void> {
     const session: ConversationSession = this.session(conversationId);
     return this.queueOperation(session, async (): Promise<void> => {
+      const record: ActiveRun | null = session.record;
       const message: PendingUserMessage = makePendingUserMessage({
-        parts: parts, answer: answer, mode: session.record === null ? 'FOLLOWUP' : mode,
+        parts: parts, answer: answer, mode: record === null ? 'FOLLOWUP' : mode,
       });
       const result = enqueuePendingUserMessage(session.queue, message);
       const previous: PendingUserMessage[] = session.queue; session.queue = result.messages;
@@ -1211,6 +1234,11 @@ export class ConversationRunService {
           event: 'enqueue', messageId: message.id, detail: message.mode.toLowerCase(),
         });
       } catch (error) { session.queue = previous; throw error instanceof Error ? error : new Error(String(error)); }
+      if (message.mode === 'STEER' && session.record === record && record !== null &&
+        !record.controller.signal.aborted && record.context !== null) {
+        const context: DetachedConversationContext = record.context;
+        refreshPersonaStatus(record.personaStatus, context.seed, currentMessages(context.conversation), parts, true);
+      }
       this.emit(session);
     }).then((): void => this.drain(session));
   }

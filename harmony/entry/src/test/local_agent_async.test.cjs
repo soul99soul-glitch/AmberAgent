@@ -117,6 +117,12 @@ function createRuntimeEnvironment() {
     },
   );
 
+  const auxiliary = loadEntry('platform_impl/ConversationRunAuxiliary.ets', {
+    '@kit.PerformanceAnalysisKit': { hilog: {} },
+    './EntryAbortController.ets': { EntryAbortController: MockEntryAbortController },
+    './AgentRuntimePrefs.ets': {},
+    './ConversationRunGuard.ets': guardMod,
+  });
   const runServiceExports = {};
   new Function('exports', 'require', transpileEts('platform_impl/ConversationRunService.ets'))(
     runServiceExports,
@@ -126,6 +132,7 @@ function createRuntimeEnvironment() {
       if (id.endsWith('SSHForegroundApproval.ets')) return { assertSSHForegroundApproval: async () => {} };
       if (id.endsWith('EntryAbortController.ets')) return { EntryAbortController: MockEntryAbortController };
       if (id.endsWith('ConversationRunGuard.ets')) return guardMod;
+      if (id.endsWith('ConversationRunAuxiliary.ets')) return auxiliary;
       if (id.endsWith('BackgroundGenerationKeepAlive.ets')) return keepAliveMod;
       if (id.endsWith('GenerationProgressTracker.ets')) return { GenerationProgressTracker: MockGenerationProgressTracker };
       if (id.endsWith('ConversationBrowserGuard.ets')) return { releaseConversationBrowserRun: () => {} };
@@ -155,6 +162,7 @@ function createRuntimeEnvironment() {
       if (id === '@amber/chat-domain') return domain;
       if (id.endsWith('EntryAbortController.ets')) return { EntryAbortController: MockEntryAbortController };
       if (id.endsWith('ConversationRunGuard.ets')) return guardMod;
+      if (id.endsWith('ConversationRunAuxiliary.ets')) return auxiliary;
       if (id.endsWith('BackgroundGenerationKeepAlive.ets')) return keepAliveMod;
       if (id.endsWith('GenerationProgressTracker.ets')) return { GenerationProgressTracker: MockGenerationProgressTracker };
       if (id.endsWith('ConversationRunService.ets')) return runServiceExports;
@@ -1222,6 +1230,71 @@ test('live_interjection: 问进度不打断原任务（快通道与超时回退�
   assert.ok(msgs.some((m) => m.role === 'assistant' && domain.toText(m).includes('没有卡住')));
   // 不重复消息
   assert.equal(msgs.filter((m) => m.role === 'user' && domain.toText(m) === '怎么了，卡住了吗？').length, 1);
+});
+
+test('local chat projects a fresh persona status after steering and keeps it out of storage', { timeout: 5000 }, async () => {
+  const env = createRuntimeEnvironment();
+  const id = 'conv-persona-steer';
+  const { storage, convMap } = createInMemoryStorage([domain.makeConversation(id)]);
+  const firstStatus = deferred();
+  const replanned = deferred();
+  const reply = deferred();
+  const headlineVisible = deferred();
+  const prompts = [];
+  let firstSignal;
+  let calls = 0;
+  const execution = makeFakeExecution({
+    streamHandler: async (_ctx, messages, onChunk, opts) => {
+      if (++calls === 1) {
+        await new Promise((_resolve, reject) =>
+          opts.signal.addEventListener('abort', () => reject(new Error('preempted'))));
+        return;
+      }
+      assert.ok(messages.some(message => domain.toText(message).includes('哄我')));
+      replanned.resolve();
+      await reply.promise;
+      emitAssistantText(onChunk, '来，先抱抱你。');
+    },
+  });
+  execution.createPersonaStatus = (_seed, changed) => new domain.PersonaStatusRequest(
+    () => new AbortController(),
+    async (prompt, signal) => {
+      prompts.push(prompt);
+      if (prompts.length === 1) {
+        firstSignal = signal;
+        firstStatus.resolve();
+        return new Promise(resolve => signal.addEventListener('abort', () => resolve('旧状态')));
+      }
+      return '在哄着呢';
+    },
+    changed,
+  );
+  const service = new env.ConversationRunService(storage, execution);
+  const runner = new env.ConversationTaskRunner(service);
+  const off = runner.subscribe(() => {
+    if ([...runner.personaHeadlines(id).values()].includes('在哄着呢')) headlineVisible.resolve();
+  });
+
+  const task = await runner.submitQuestion(id, domain.makeUserMessage('赵大哥赵大哥').parts, '赵大哥赵大哥');
+  await firstStatus.promise;
+  assert.equal(calls, 1, 'main response started without waiting for persona status');
+  const interjection = await runner.submitLiveInterjection(id, domain.makeUserMessage('哄我').parts, '哄我');
+  assert.equal(interjection.route, 'steer');
+  assert.equal(firstSignal.aborted, true);
+  await replanned.promise;
+  await headlineVisible.promise;
+  assert.match(prompts[0], /最新消息：赵大哥赵大哥/);
+  assert.match(prompts[1], /中途追加：哄我/);
+  const messages = domain.currentMessages(convMap.get(id));
+  const projections = domain.projectAssistantTurns(messages, new Set([task.assistantMessageId]),
+    new Set(), runner.personaHeadlines(id));
+  assert.equal(projections[messages.length - 1].turnProgress?.headline, '在哄着呢');
+  assert.doesNotMatch(JSON.stringify(convMap.get(id)), /在哄着呢|旧状态/);
+  reply.resolve();
+  await runner.waitForTask(task.taskId);
+  assert.equal(runner.personaHeadlines(id).size, 0);
+  assert.doesNotMatch(JSON.stringify(convMap.get(id)), /在哄着呢|旧状态/);
+  off();
 });
 
 test('live_interjection: 思考期抢占撤回未提交草稿、先回收到确认、并保持 provider role 交替', { timeout: 5000 }, async () => {

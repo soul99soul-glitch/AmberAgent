@@ -1579,3 +1579,6 @@ export type {
   CloudDialogueReceipt, CloudDialogueEvent, CloudDialogueEventsPage,
   CloudDialogueCardKind, CloudDialogueCardStatus, CloudDialogueCardModel,
 } from './chat/cloud_dialogue_contract.ts';
+
+export { buildPersonaStatusPrompt, cleanPersonaStatus, PersonaStatusRequest,
+  PERSONA_STATUS_MAX_TOKENS } from './chat/persona_status.ts';

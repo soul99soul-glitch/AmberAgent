@@ -2,6 +2,7 @@ import type { UIMessage, UIMessagePartDocument, UIMessagePartTool, ChatTimelineR
 import { ChatTimelineSession } from '../../platform_impl/chat/ChatTimelineSession.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
 import { ChatSmartUiSession } from '../../platform_impl/chat/ChatSmartUiSession.ets';
+import { ChatTurnProgressRow } from './ChatTurnProgressRow.ets';
 import { ChatTimelineMessageItem } from './ChatTimelineMessageItem.ets';
 import { ChatTimelineItem } from '../../platform_impl/chat/ChatTimelineDataSource.ets';
 import { InteractiveMessageTimeline } from '../InteractiveMessageTimeline.ets';
@@ -114,7 +115,11 @@ export struct ChatTimelineView {
 
   @Builder
   chatTimelineActiveTail(): void {
-    // 活动尾已在 chatTimelineRows 内；共用壳仍保留此 slot 给其他宿主。
+    if (this.presentation.waitingHeadline.length > 0) {
+      ListItem() {
+        ChatTurnProgressRow({ headline: this.presentation.waitingHeadline, statusKind: 'thinking', streaming: true })
+      }
+    }
   }
 
   @Builder

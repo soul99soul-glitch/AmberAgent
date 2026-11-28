@@ -3,11 +3,12 @@ import type { AbortSignalLike } from '@amber/deepread-domain';
 import { conversationHasPendingOrUnexecutedTools, currentMessages, makeTextGenerationParams,
   makeUserMessage, memoryWorkerModelReferences, patchConversation, recapEligible, runAutoTitle, runMemoryExtraction,
   buildLocalSuggestionContext, runContextAwareSuggestions, toChatModel, toText, readMemoryCitationIds,
-  FAST_INTERJECTION_MAX_TOKENS } from '@amber/chat-domain';
+  FAST_INTERJECTION_MAX_TOKENS, PERSONA_STATUS_MAX_TOKENS, buildPersonaStatusPrompt,
+  PersonaStatusRequest, makeUIMessage } from '@amber/chat-domain';
 import type { AutoTitleDeps, BuiltSuggestionContext, ContextAwareSuggestionDeps, Conversation, ConversationStore, MemoryExtractionDeps,
-  MemoryWorkerModelResolution, MessageChunk, OpenAIChatApi, ReasoningLevel, UIMessage } from '@amber/chat-domain';
+  MemoryWorkerModelResolution, MessageChunk, OpenAIChatApi, ReasoningLevel, UIMessage, UIMessagePart } from '@amber/chat-domain';
 import type { ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
-import type { DetachedConversationContext } from './ConversationRunService.ets';
+import type { DetachedConversationContext, PreparedConversationSeed } from './ConversationRunService.ets';
 import { EntryAbortController } from './EntryAbortController.ets';
 import { systemLanguage } from './AgentRuntimePrefs.ets';
 import { beginConversationRun } from './ConversationRunGuard.ets';
@@ -58,6 +59,43 @@ const generateAuxiliaryText = async (
   return chunkText(await api.generateText([makeUserMessage(prompt)], makeTextGenerationParams({
     model: toChatModel(choice.model), reasoningLevel, customBody: choice.model.customBodies,
   })));
+};
+
+export const createPersonaStatusRequest = (
+  seed: PreparedConversationSeed, ports: ConversationAuxiliaryPorts, onChange: () => void,
+): PersonaStatusRequest => new PersonaStatusRequest(
+  (): EntryAbortController => new EntryAbortController(),
+  async (prompt: string, signal: AbortSignalLike): Promise<string> => {
+    const references: TaskModelReference[] = [await ports.readSuggestionReference(), await ports.readTitleReference()];
+    if (signal.aborted) return '';
+    const choice: ChatProviderChoice | null = await ports.resolveTaskChoiceChain(references, seed.runtime.resolvedChoice);
+    if (choice === null || signal.aborted) return '';
+    const headers: Record<string, string> = {};
+    for (const header of choice.model.customHeaders) {
+      const name: string = header.name.trim();
+      if (name.length > 0) headers[name] = header.value.trim();
+    }
+    const api: OpenAIChatApi = await ports.prepareProviderApi(choice.provider, headers);
+    if (signal.aborted) return '';
+    return chunkText(await api.generateText([makeUserMessage(prompt)], makeTextGenerationParams({
+      model: toChatModel(choice.model), maxTokens: PERSONA_STATUS_MAX_TOKENS, reasoningLevel: 'off',
+    }), { signal }));
+  },
+  onChange,
+);
+
+export const refreshPersonaStatus = (
+  status: PersonaStatusRequest | null, seed: PreparedConversationSeed,
+  recent: UIMessage[], parts: UIMessagePart[], interjection: boolean,
+): void => {
+  if (status === null) return;
+  const latest: string = toText(makeUIMessage('user', parts)).trim();
+  const soul = seed.agentSoulPersona;
+  const assistant = seed.runtime.assistant;
+  const name: string = soul !== undefined && !soul.isDefault ? soul.displayName : assistant.name;
+  const persona: string = soul !== undefined && !soul.isDefault
+    ? `${soul.soulMarkdown}\n${assistant.systemPrompt}` : assistant.systemPrompt;
+  status.refresh(buildPersonaStatusPrompt(name, persona, recent, latest, interjection), interjection);
 };
 
 export const classifyLiveInterjectionText = async (
