@@ -93,42 +93,80 @@ export const getMessageNodeByMessageId = (conv: Conversation, messageId: string)
     n.messages.some((m: UIMessage): boolean => m.id === messageId)) ?? null;
 
 // updateCurrentMessages(Conversation.kt:55):
-//   - 新 index → 追加新 node
-//   - 同 id → 原位替换,selectIndex 不变
-//   - 未知 id → 追加为新分支,selectIndex 指向新分支
-//   - 同引用同 selectIndex → 跳过(引用保持短路,流式刷新时历史节点引用稳定,
-//     对应 Android @Immutable 跳过重组的语义;ArkUI 侧配合扁平快照使用)
-//   - 全部无变化 → 返回 this(Conversation 引用保持)
+//   两阶段节点对齐，避免草稿撤回导致下标前移时跨角色/跨消息误分叉（< 2/2 >）：
+//   1. 先按稳定 message.id 认领已有节点（哪怕下标前移也复用原节点）；
+//   2. 对全新 message.id，仅当原同下标节点未被认领且角色相同时追加为变体，
+//      否则创建干净单版本节点，并按 messages.length 截断尾部不再存在的残留节点；
+//   3. 全部节点与顺序均无变化时保持引用短路返回 conv。
 export const updateCurrentMessages = (conv: Conversation, messages: UIMessage[]): Conversation => {
-  const newNodes: MessageNode[] = [...conv.messageNodes];
-  let anyNodeChanged = false;
+  const existingNodes: MessageNode[] = conv.messageNodes;
+  const nodeIndexByMessageId: Map<string, number> = new Map<string, number>();
+  for (let nodeIdx: number = 0; nodeIdx < existingNodes.length; nodeIdx++) {
+    const node: MessageNode = existingNodes[nodeIdx];
+    for (const m of node.messages) {
+      if (!nodeIndexByMessageId.has(m.id)) {
+        nodeIndexByMessageId.set(m.id, nodeIdx);
+      }
+    }
+  }
 
-  messages.forEach((message: UIMessage, index: number): void => {
-    const existingNode: MessageNode | undefined = newNodes[index];
-    if (existingNode === undefined) {
-      newNodes.push(toMessageNode(message));
+  const claimedOldIndices: Set<number> = new Set<number>();
+  const matchedOldIndex: number[] = new Array<number>(messages.length).fill(-1);
+  for (let i: number = 0; i < messages.length; i++) {
+    const found: number | undefined = nodeIndexByMessageId.get(messages[i].id);
+    if (found !== undefined && !claimedOldIndices.has(found)) {
+      claimedOldIndices.add(found);
+      matchedOldIndex[i] = found;
+    }
+  }
+
+  const newNodes: MessageNode[] = [];
+  let anyNodeChanged: boolean = messages.length !== existingNodes.length;
+
+  for (let i: number = 0; i < messages.length; i++) {
+    const message: UIMessage = messages[i];
+    const matchedIdx: number = matchedOldIndex[i];
+
+    if (matchedIdx >= 0) {
+      const existingNode: MessageNode = existingNodes[matchedIdx];
+      const existingMsgIdx: number = existingNode.messages.findIndex((m: UIMessage): boolean => m.id === message.id);
+      if (existingMsgIdx >= 0
+        && existingNode.messages[existingMsgIdx] === message
+        && existingNode.selectIndex === existingMsgIdx) {
+        newNodes.push(existingNode);
+        if (matchedIdx !== i) anyNodeChanged = true;
+      } else {
+        const updatedMessages: UIMessage[] = [...existingNode.messages];
+        let nextSelectIndex: number = existingNode.selectIndex;
+        if (existingMsgIdx >= 0) {
+          updatedMessages[existingMsgIdx] = message;
+          nextSelectIndex = existingMsgIdx;
+        } else {
+          updatedMessages.push(message);
+          nextSelectIndex = updatedMessages.length - 1;
+        }
+        newNodes.push({ ...existingNode, messages: updatedMessages, selectIndex: nextSelectIndex });
+        anyNodeChanged = true;
+      }
+      continue;
+    }
+
+    const samePosNode: MessageNode | undefined = i < existingNodes.length ? existingNodes[i] : undefined;
+    if (samePosNode !== undefined
+      && !claimedOldIndices.has(i)
+      && nodeRole(samePosNode) === message.role) {
+      claimedOldIndices.add(i);
+      const updatedMessages: UIMessage[] = [...samePosNode.messages, message];
+      newNodes.push({ ...samePosNode, messages: updatedMessages, selectIndex: updatedMessages.length - 1 });
       anyNodeChanged = true;
-      return;
+      continue;
     }
-    const existingIdx: number = existingNode.messages.findIndex((m: UIMessage): boolean => m.id === message.id);
-    if (existingIdx >= 0
-      && existingNode.messages[existingIdx] === message
-      && existingNode.selectIndex === existingIdx) {
-      return; // 引用短路:node 无任何可观察变化
-    }
-    const newMessages: UIMessage[] = [...existingNode.messages];
-    let newMessageIndex: number = existingNode.selectIndex;
-    if (existingIdx >= 0) {
-      newMessages[existingIdx] = message;
-    } else {
-      newMessages.push(message);
-      newMessageIndex = newMessages.length - 1;
-    }
-    newNodes[index] = { ...existingNode, messages: newMessages, selectIndex: newMessageIndex };
-    anyNodeChanged = true;
-  });
 
-  if (!anyNodeChanged && newNodes.length === conv.messageNodes.length) {
+    newNodes.push(toMessageNode(message));
+    anyNodeChanged = true;
+  }
+
+  if (!anyNodeChanged) {
     return conv;
   }
   return { ...conv, messageNodes: newNodes };

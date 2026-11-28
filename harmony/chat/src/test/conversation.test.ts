@@ -84,6 +84,36 @@ test('updateCurrentMessages: 同引用同 selectIndex → 节点引用保持不�
   assert.equal(c2, c, '全部未变化时 Conversation 引用也保持');
 });
 
+test('updateCurrentMessages: steer 撤回未提交草稿 [U1, A1, U2] → [U1, U2, A2] 不产生 2/2 误分叉，且同位置同角色重试仍保留 2 变体', () => {
+  const u1 = makeUserMessage('还有什么肉可以吃');
+  const a1Draft = makeAssistantMessage('草稿前半段');
+  const u2 = makeUserMessage('在哪有记载？');
+  const u2Node = toMessageNode(u2);
+  const c = makeConversation('c1', [toMessageNode(u1), toMessageNode(a1Draft), u2Node]);
+
+  const a2 = makeAssistantMessage('《东京梦华录》里有记载');
+  const c2 = updateCurrentMessages(c, [u1, u2, a2]);
+
+  assert.equal(c2.messageNodes.length, 3);
+  assert.equal(c2.messageNodes[0].messages.length, 1);
+  assert.equal(c2.messageNodes[1].messages.length, 1, '追加用户气泡不得与旧草稿混成 2/2');
+  assert.equal(c2.messageNodes[1].id, u2Node.id, '前移后的 U2 应复用原节点');
+  assert.equal(c2.messageNodes[2].messages.length, 1, '重规划助手气泡不得与 U2 混成 2/2');
+  assert.deepEqual(currentMessages(c2).map((m) => m.id), [u1.id, u2.id, a2.id]);
+
+  // 尾部缩短时截断残留节点
+  const cShort = updateCurrentMessages(c, [u1, u2]);
+  assert.equal(cShort.messageNodes.length, 2);
+  assert.deepEqual(currentMessages(cShort).map((m) => m.id), [u1.id, u2.id]);
+
+  // 同位置同角色重试（regenerate）仍追加为 2 个变体
+  const a2Retry = makeAssistantMessage('《东京梦华录》重试版');
+  const cRetry = updateCurrentMessages(c2, [u1, u2, a2Retry]);
+  assert.equal(cRetry.messageNodes[2].messages.length, 2);
+  assert.equal(cRetry.messageNodes[2].selectIndex, 1);
+  assert.equal(nodeCurrentMessage(cRetry.messageNodes[2]).id, a2Retry.id);
+});
+
 // ===== limitContext =====
 
 test('limitContext: size<=0 或列表不足 → 原样返回', () => {
