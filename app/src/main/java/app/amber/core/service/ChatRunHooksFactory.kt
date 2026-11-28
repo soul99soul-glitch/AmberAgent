@@ -171,6 +171,13 @@ class ChatRunHooksFactory(
             onStreamingMessages = { runId, messages ->
                 messages.forEach { streamedMessageIds.add(it.id) }
                 localAsyncTaskCoordinator?.onStreamingMessages(runId, anchorNodeId, messages)
+                if (managedTask == null) {
+                    messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.let { assistantMessage ->
+                        conversationStore.sessionOrNull(conversationId)
+                            ?.livingStatus
+                            ?.onStreamingAssistantMessage(assistantMessage)
+                    }
+                }
                 runPresenter.updateLiveStatus(
                     conversationId = conversationId,
                     messages = messages,
@@ -187,6 +194,9 @@ class ChatRunHooksFactory(
                 }
             },
             onRunFinished = { runId, cause ->
+                if (managedTask == null) {
+                    conversationStore.sessionOrNull(conversationId)?.livingStatus?.clear()
+                }
                 finalizeChatGeneration {
                     runCatching { runOwnershipRegistry?.unregister(runId) }
                     if (restoreWriteGate?.isWriteAllowed(generationRestoreEpoch) == false) {

@@ -140,6 +140,10 @@ class ConversationStore(
         return session(conversationId).processingStatus
     }
 
+    fun getLivingStatusFlow(conversationId: Uuid): StateFlow<String?> {
+        return session(conversationId).livingStatusText
+    }
+
     fun getPendingUserMessagesFlow(conversationId: Uuid): StateFlow<List<PendingUserMessage>> {
         return session(conversationId).pendingUserMessages
     }

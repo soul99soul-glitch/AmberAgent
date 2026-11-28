@@ -33,6 +33,7 @@ import app.amber.feature.macgateway.CloudDialogueUiState
 import app.amber.feature.macgateway.CloudInputDisposition
 import app.amber.feature.macgateway.CloudSubmissionKind
 import app.amber.feature.macgateway.CloudTaskSession
+import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.runtime.PauseReason
 import app.amber.feature.runtime.RunOwnershipRegistry
 import app.amber.feature.runtime.RunTerminalState
@@ -115,6 +116,7 @@ internal class ManagedLocalTask(
 ) {
     val anchorUserNodeId: Uuid = anchorUserNode.id
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null)
+    val livingStatus: LivingStatusSlot = LivingStatusSlot()
     val settled: CompletableDeferred<Unit> = CompletableDeferred()
     val followups: CopyOnWriteArrayList<LocalTaskFollowup> = CopyOnWriteArrayList()
     val streamedMessageIds: MutableSet<Uuid> = ConcurrentHashMap.newKeySet()
@@ -157,6 +159,8 @@ class LocalAsyncTaskCoordinator(
     private val recoveryFileOverride: File? = null,
     private val liveInterjectionTriager: LiveInterjectionTriager = LiveInterjectionTriager(),
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val personaLivingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
+    private val agentSoulStore: AgentSoulStore? = null,
 ) {
     private val slotLock = Any()
     private val tasksById = ConcurrentHashMap<String, ManagedLocalTask>()
@@ -485,6 +489,15 @@ class LocalAsyncTaskCoordinator(
         if (attachedToActiveTask) {
             publishUiState()
             targetTask.steerSignalFlow.tryEmit(Unit)
+            val appendedText = userNode.currentMessage.toText().trim()
+                .ifEmpty {
+                    if (userNode.currentMessage.parts.any { it !is UIMessagePart.Text }) "发送了新附件" else ""
+                }
+            triggerAppendedLivingStatus(
+                task = targetTask,
+                latestUserMessage = appendedText,
+                excludeMessageId = userNode.currentMessage.id,
+            )
         } else {
             // Terminal-boundary handoff: target task already completed while triage was in flight.
             // Seamlessly launch a continuation turn anchored on the already-visible user node.
@@ -607,10 +620,22 @@ class LocalAsyncTaskCoordinator(
         }
 
         val statusCollectorJob = appScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var hadEngineStatus = false
             task.processingStatus.collect { statusText ->
                 if (!statusText.isNullOrBlank() && task.status == LocalTaskStatus.RUNNING) {
+                    hadEngineStatus = true
                     task.progressText = statusText.lineSequence().firstOrNull()?.trim()?.take(72)
                     publishUiState()
+                } else if (statusText.isNullOrBlank() && hadEngineStatus && task.status == LocalTaskStatus.RUNNING) {
+                    hadEngineStatus = false
+                    if (task.phase == RunExecutionPhase.THINKING) {
+                        val fallback = task.livingStatus.currentText?.takeIf { canDisplayLivingStatus(task) }
+                            ?: "正在思考…"
+                        if (fallback != task.progressText) {
+                            task.progressText = fallback
+                            publishUiState()
+                        }
+                    }
                 }
             }
         }
@@ -673,6 +698,14 @@ class LocalAsyncTaskCoordinator(
         if (!attached) return false
         publishUiState()
         task.steerSignalFlow.tryEmit(Unit)
+        val appendedText = text.ifEmpty {
+            if (processed.any { it !is UIMessagePart.Text }) "发送了新附件" else ""
+        }
+        triggerAppendedLivingStatus(
+            task = task,
+            latestUserMessage = appendedText,
+            excludeMessageId = followupMessage.id,
+        )
         return true
     }
 
@@ -760,6 +793,7 @@ class LocalAsyncTaskCoordinator(
                 task.phase = phase
                 task.activeToolName = activeToolName
                 task.completedToolCount = completedToolCount
+                task.livingStatus.onPhaseChanged(phase)
                 if (task.status == LocalTaskStatus.RUNNING) {
                     val derived = when (phase) {
                         RunExecutionPhase.EXECUTING_TOOLS ->
@@ -767,7 +801,9 @@ class LocalAsyncTaskCoordinator(
                         RunExecutionPhase.WAITING_APPROVAL ->
                             activeToolName?.let { "等待工具审批：$it" } ?: "等待工具审批…"
                         RunExecutionPhase.THINKING ->
-                            task.processingStatus.value?.takeIf { it.isNotBlank() } ?: "正在思考…"
+                            task.processingStatus.value?.takeIf { it.isNotBlank() }
+                                ?: task.livingStatus.currentText?.takeIf { canDisplayLivingStatus(task) }
+                                ?: "正在思考…"
                     }
                     if (!derived.isNullOrBlank() && derived != task.progressText) {
                         task.progressText = derived
@@ -810,11 +846,19 @@ class LocalAsyncTaskCoordinator(
         ownedSlice.forEach { task.streamedMessageIds.add(it.id) }
 
         val lastAssistant = ownedSlice.lastOrNull { it.role == MessageRole.ASSISTANT }
-        if (lastAssistant != null && task.processingStatus.value.isNullOrBlank()) {
-            val singleLine = deriveSingleLineProgress(lastAssistant)
-            if (!singleLine.isNullOrBlank() && singleLine != task.progressText) {
-                task.progressText = singleLine
-                publishUiState()
+        if (lastAssistant != null) {
+            task.livingStatus.onStreamingAssistantMessage(lastAssistant)
+            if (task.processingStatus.value.isNullOrBlank()) {
+                val singleLine = deriveSingleLineProgress(lastAssistant)
+                val resolved = if (lastAssistant.hasUnexecutedTool()) {
+                    singleLine
+                } else {
+                    task.livingStatus.currentText?.takeIf { canDisplayLivingStatus(task) } ?: singleLine
+                }
+                if (!resolved.isNullOrBlank() && resolved != task.progressText) {
+                    task.progressText = resolved
+                    publishUiState()
+                }
             }
         }
     }
@@ -864,6 +908,7 @@ class LocalAsyncTaskCoordinator(
 
     private suspend fun stopSpecificTask(task: ManagedLocalTask) {
         task.cancelledByUser = true
+        task.livingStatus.clear()
         val wasQueuedOnly: Boolean
         var nextToLaunch: ManagedLocalTask? = null
         synchronized(slotLock) {
@@ -915,6 +960,7 @@ class LocalAsyncTaskCoordinator(
     }
 
     private fun launchTaskExecution(task: ManagedLocalTask, statusCollectorJob: Job?) {
+        triggerInitialLivingStatus(task)
         val job = appScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var terminalStatus = LocalTaskStatus.COMPLETED
             try {
@@ -978,6 +1024,7 @@ class LocalAsyncTaskCoordinator(
         task: ManagedLocalTask,
         finalStatus: LocalTaskStatus,
     ) {
+        task.livingStatus.clear()
         var nextToLaunch: ManagedLocalTask? = null
         var unconsumedFollowupsAtTerminal: List<LocalTaskFollowup> = emptyList()
         synchronized(slotLock) {
@@ -1318,6 +1365,78 @@ class LocalAsyncTaskCoordinator(
 
     internal fun deriveSingleLineProgress(assistantMessage: UIMessage): String? =
         deriveLocalTaskSingleLineProgress(assistantMessage)
+
+    private fun canDisplayLivingStatus(task: ManagedLocalTask): Boolean =
+        task.status == LocalTaskStatus.RUNNING &&
+            task.phase == RunExecutionPhase.THINKING &&
+            task.processingStatus.value.isNullOrBlank() &&
+            !task.cancelledByUser &&
+            task.livingStatus.canDisplay()
+
+    private fun canApplyLivingStatus(task: ManagedLocalTask): Boolean =
+        task.status == LocalTaskStatus.RUNNING &&
+            task.phase == RunExecutionPhase.THINKING &&
+            task.processingStatus.value.isNullOrBlank() &&
+            !task.cancelledByUser
+
+    private fun triggerInitialLivingStatus(task: ManagedLocalTask) {
+        if (!personaLivingStatusGenerator.isEnabled) return
+        val latestText = task.anchorUserNode.currentMessage.toText().trim()
+            .ifEmpty {
+                if (task.anchorUserNode.currentMessage.parts.any { it !is UIMessagePart.Text }) "发送了新附件" else ""
+            }
+        if (latestText.isEmpty()) return
+        val request = buildPersonaLivingStatusRequest(
+            conversationId = task.conversationId,
+            soulState = agentSoulStore?.state?.value,
+            settings = settingsStore.settingsFlow.value,
+            conversation = conversationStore.getConversationFlowOrNull(task.conversationId)?.value,
+            latestUserMessage = latestText,
+            isAppendedMidRun = false,
+            excludeMessageId = task.anchorUserNode.currentMessage.id,
+        )
+        task.livingStatus.beginInitial(
+            scope = appScope,
+            generator = personaLivingStatusGenerator,
+            request = request,
+            canApply = { canApplyLivingStatus(task) },
+            onApplied = { phrase ->
+                if (canDisplayLivingStatus(task) && task.progressText != phrase) {
+                    task.progressText = phrase
+                    publishUiState()
+                }
+            },
+        )
+    }
+
+    private fun triggerAppendedLivingStatus(
+        task: ManagedLocalTask,
+        latestUserMessage: String,
+        excludeMessageId: Uuid? = null,
+    ) {
+        if (!personaLivingStatusGenerator.isEnabled || latestUserMessage.isBlank()) return
+        val request = buildPersonaLivingStatusRequest(
+            conversationId = task.conversationId,
+            soulState = agentSoulStore?.state?.value,
+            settings = settingsStore.settingsFlow.value,
+            conversation = conversationStore.getConversationFlowOrNull(task.conversationId)?.value,
+            latestUserMessage = latestUserMessage,
+            isAppendedMidRun = true,
+            excludeMessageId = excludeMessageId,
+        )
+        task.livingStatus.triggerAppended(
+            scope = appScope,
+            generator = personaLivingStatusGenerator,
+            request = request,
+            canApply = { canApplyLivingStatus(task) },
+            onApplied = { phrase ->
+                if (canDisplayLivingStatus(task) && task.progressText != phrase) {
+                    task.progressText = phrase
+                    publishUiState()
+                }
+            },
+        )
+    }
 
     private fun cancelToolByUser(tool: UIMessagePart.Tool): UIMessagePart.Tool {
         val cancellation = UIMessagePart.Text(

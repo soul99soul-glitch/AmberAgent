@@ -193,8 +193,10 @@ internal fun ChatPageScaffold(
             .distinctUntilChanged()
     }
     val activeTaskProgressText by activeTaskProgressFlow.collectAsStateWithLifecycle(initialValue = null)
+    val livingStatus by vm.livingStatus.collectAsStateWithLifecycle()
     val effectiveProcessingStatus = processingStatus?.trim()?.takeIf { it.isNotEmpty() }
         ?: activeTaskProgressText
+        ?: if (!isCloudDialogueActive) livingStatus?.trim()?.takeIf { it.isNotEmpty() } else null
     val liveSandboxActivity by activityStore.sandboxActivity.collectAsStateWithLifecycle()
     val sandboxProjection = rememberChatSandboxProjection(
         conversation = conversation,

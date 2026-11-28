@@ -145,6 +145,10 @@ class ChatVM(
         chatService
             .getProcessingStatusFlow(_conversationId)
 
+    val livingStatus: StateFlow<String?> =
+        chatService
+            .getLivingStatusFlow(_conversationId)
+
     val pendingUserMessages: StateFlow<List<PendingUserMessage>> =
         chatService
             .getPendingUserMessagesFlow(_conversationId)
