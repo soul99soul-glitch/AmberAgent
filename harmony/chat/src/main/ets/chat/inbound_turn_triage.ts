@@ -286,10 +286,21 @@ export const resolveLiveInterjection = async (
     input.rawText, input.hasAttachments, hasExplicitTarget,
   );
   if (fast.decided) {
+    const silentSteer: boolean = fast.route === 'steer' && input.summary.phase !== 'executing_tools';
     return {
       route: fast.route,
       stopAll: fast.stopAll,
-      replyText: buildLocalInterjectionReply(fast.route, fast.stopAll, input.summary),
+      replyText: silentSteer ? '' : buildLocalInterjectionReply(fast.route, fast.stopAll, input.summary),
+      source: 'local_fast',
+    };
+  }
+
+  // 无真实工具执行（纯聊天/等待首字/思考/流式）时，非显式停止/独立任务的普通连发直接静默 steer，不插机器人分流/模板气泡。
+  if (input.summary.phase !== 'executing_tools') {
+    return {
+      route: 'steer',
+      stopAll: false,
+      replyText: '',
       source: 'local_fast',
     };
   }

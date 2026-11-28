@@ -115,12 +115,36 @@ describe('inbound_turn_triage 快通道分流与回退', () => {
     const steerFallback = await resolveLiveInterjection({
       rawText: '改成只看鸿蒙模块',
       hasAttachments: false,
-      summary: sampleSummary({ phase: 'thinking', activeToolName: '', stageText: '正在思考分析' }),
+      summary: sampleSummary({ phase: 'executing_tools', activeToolName: 'file_search', stageText: '正在执行 file_search' }),
       classifier: failingClassifier,
     });
     assert.equal(steerFallback.route, 'steer');
     assert.equal(steerFallback.source, 'local_fallback');
     assert.match(steerFallback.replyText, /收到/);
+  });
+
+  it('无工具运行期（纯思考/等待首字/纯聊天）普通连发与疑似问进度直接静默 steer，不调用分类器、不回机器人模板文案', async () => {
+    let llmCalls = 0;
+    const classifier = {
+      classify: async (): Promise<string> => {
+        llmCalls++;
+        return '{"route":"status","reply":"我正在准备你刚才的请求，目前还没有开始执行任何工具"}';
+      },
+    };
+    for (const phase of ['thinking', 'streaming', 'queued'] as const) {
+      for (const text of ['哄我', '怎么了', '在吗', '改成只看鸿蒙模块']) {
+        const decision = await resolveLiveInterjection({
+          rawText: text,
+          hasAttachments: false,
+          summary: sampleSummary({ phase, activeToolName: '', stageText: '正在思考分析' }),
+          classifier,
+        });
+        assert.equal(decision.route, 'steer', `${phase}:${text}`);
+        assert.equal(decision.replyText, '', `${phase}:${text}`);
+        assert.equal(decision.source, 'local_fast', `${phase}:${text}`);
+      }
+    }
+    assert.equal(llmCalls, 0);
   });
 
   it('parseFastInterjectionResponse 支持 markdown fence 与非法 JSON 降级', () => {

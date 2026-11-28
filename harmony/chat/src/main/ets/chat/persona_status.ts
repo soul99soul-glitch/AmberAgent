@@ -6,8 +6,9 @@ import { readInterjectionKind } from './inbound_turn_triage.ts';
 
 export const PERSONA_STATUS_MAX_TOKENS: number = 24;
 export const PERSONA_STATUS_TEMPERATURE: number = 0.6;
-export const PERSONA_STATUS_TIMEOUT_MS: number = 2500;
+export const PERSONA_STATUS_TIMEOUT_MS: number = 4000;
 export const PERSONA_STATUS_APPEND_DEBOUNCE_MS: number = 150;
+export const PERSONA_STATUS_STREAM_MAX_CHARS: number = 32;
 
 const DEFAULT_ASSISTANT_NAME: string = 'Amber';
 const ASSISTANT_NAME_MAX_CHARS: number = 60;

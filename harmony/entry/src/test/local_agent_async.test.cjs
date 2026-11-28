@@ -1298,10 +1298,12 @@ test('local chat projects a fresh persona status after steering and keeps it out
   off();
 });
 
-test('createPersonaStatusRequest follows v1 model priority, params, tool stripping, and SIWC skip', { timeout: 5000 }, async () => {
+test('createPersonaStatusRequest follows v2 streaming early-abort, model priority, tool stripping, and SIWC support', { timeout: 5000 }, async () => {
   const env = createRuntimeEnvironment();
   const captured = [];
   const resolvedOrder = [];
+  let abortedEarly = false;
+  let chunksDelivered = 0;
   const baseChoice = {
     providerContainerId: 'p1',
     provider: { type: 'google', id: 'p1', apiKey: 'k' },
@@ -1326,10 +1328,22 @@ test('createPersonaStatusRequest follows v1 model priority, params, tool strippi
       return baseChoice;
     },
     prepareProviderApi: async () => ({
-      generateText: async (_msgs, params) => {
+      streamText: async (_msgs, params, onChunk, opts) => {
         captured.push(params);
-        return { choices: [{ message: domain.makeAssistantMessage('「查GPT6.2」！😊'), delta: null, finishReason: 'stop' }], usage: null };
+        for (const piece of ['\n', '「查GPT6.2」！😊', '\n这段多余解释不应继续消费']) {
+          if (opts?.signal?.aborted) {
+            abortedEarly = true;
+            throw new Error('Generation cancelled');
+          }
+          chunksDelivered++;
+          onChunk({ choices: [{ delta: domain.makeAssistantMessage(piece), message: null, finishReason: null }], usage: null });
+          if (opts?.signal?.aborted) {
+            abortedEarly = true;
+            throw new Error('Generation cancelled');
+          }
+        }
       },
+      generateText: async () => { throw new Error('generateText should not be called'); },
     }),
   };
 
@@ -1347,9 +1361,13 @@ test('createPersonaStatusRequest follows v1 model priority, params, tool strippi
   assert.deepEqual(captured[0].tools, []);
   assert.deepEqual(captured[0].model.tools, []);
   assert.deepEqual(captured[0].customBody, []);
+  assert.equal(abortedEarly, true, 'stream must abort immediately after first non-empty line');
+  assert.equal(chunksDelivered, 3);
   req.dispose();
 
+  // chatgpt_siwc 不再被一刀切跳过：正常短词可流式返回；无换行跑长 >32 字符立即 abort 并静默回退
   let siwcCalls = 0;
+  let siwcRunawayAborted = false;
   const siwcChoice = {
     providerContainerId: 'p-siwc',
     provider: { type: 'openai', id: 'p-siwc', authMode: 'chatgpt_siwc', apiKey: '' },
@@ -1360,19 +1378,43 @@ test('createPersonaStatusRequest follows v1 model priority, params, tool strippi
     readSuggestionReference: async () => ({ providerId: '', modelId: '' }),
     resolveTaskChoiceChain: async () => siwcChoice,
     prepareProviderApi: async () => {
-      siwcCalls++;
-      return { generateText: async () => ({ choices: [], usage: null }) };
+      const callNo = ++siwcCalls;
+      return {
+        streamText: async (_msgs, _params, onChunk, opts) => {
+          if (callNo === 1) {
+            onChunk({ choices: [{ delta: domain.makeAssistantMessage('在哄着呢\n多余解释'), message: null, finishReason: null }], usage: null });
+            if (opts?.signal?.aborted) throw new Error('Generation cancelled');
+            return;
+          }
+          for (let i = 0; i < 10; i++) {
+            onChunk({ choices: [{ delta: domain.makeAssistantMessage('这是一段停不下来的长文本'), message: null, finishReason: null }], usage: null });
+            if (opts?.signal?.aborted) {
+              siwcRunawayAborted = true;
+              throw new Error('Generation cancelled');
+            }
+          }
+        },
+        generateText: async () => { throw new Error('generateText should not be called'); },
+      };
     },
   };
-  const siwcReq = env.createPersonaStatusRequest({ runtime: { resolvedChoice: siwcChoice } }, siwcPorts, () => {});
-  siwcReq.refresh('hello', false);
+  const siwcDone = deferred();
+  const siwcReq = env.createPersonaStatusRequest({ runtime: { resolvedChoice: siwcChoice } }, siwcPorts, () => {
+    if (siwcReq.headline === '在哄着呢') siwcDone.resolve();
+  });
+  siwcReq.refresh('哄我', false);
+  await siwcDone.promise;
+  assert.equal(siwcCalls, 1);
+
+  siwcReq.refresh('跑长测试', false);
   await new Promise((r) => setTimeout(r, 30));
-  assert.equal(siwcCalls, 0);
+  assert.equal(siwcCalls, 2);
+  assert.equal(siwcRunawayAborted, true, 'runaway stream >32 chars must abort early');
   assert.equal(siwcReq.headline, '');
   siwcReq.dispose();
 });
 
-test('live_interjection: 思考期抢占撤回未提交草稿、先回收到确认、并保持 provider role 交替', { timeout: 5000 }, async () => {
+test('live_interjection: 无工具思考期抢占撤回未提交草稿、静默 steer 不插机器人气泡、并保持 provider role 交替', { timeout: 5000 }, async () => {
   const env = createRuntimeEnvironment();
   const convId = 'conv-live-preempt';
   const initialConv = domain.patchConversation(domain.makeConversation(convId), { title: '思考期抢占' });
@@ -1382,6 +1424,7 @@ test('live_interjection: 思考期抢占撤回未提交草稿、先回收到确�
   const step1Aborted = deferred();
   const capturedProviderCalls = [];
   let callIndex = 0;
+  let classifyCalls = 0;
 
   const execution = makeFakeExecution({
     streamHandler: async (_ctx, messages, onChunk, opts) => {
@@ -1402,11 +1445,14 @@ test('live_interjection: 思考期抢占撤回未提交草稿、先回收到确�
       emitAssistantText(onChunk, '已按 Python 方案给出最终结果。');
     },
   });
-  execution.classifyLiveInterjection = async () => JSON.stringify({
-    route: 'steer',
-    stop_all: false,
-    reply: '收到，立刻改为 Python 实现。',
-  });
+  execution.classifyLiveInterjection = async () => {
+    classifyCalls++;
+    return JSON.stringify({
+      route: 'status',
+      stop_all: false,
+      reply: '我正在准备你刚才的请求，目前还没有开始执行任何工具',
+    });
+  };
 
   const runService = new env.ConversationRunService(storage, execution);
   const runner = new env.ConversationTaskRunner(runService, 3);
@@ -1414,13 +1460,15 @@ test('live_interjection: 思考期抢占撤回未提交草稿、先回收到确�
   const task = await runner.submitQuestion(convId, domain.makeUserMessage('用 Java 写个脚本').parts, '用 Java 写个脚本');
   await step1Started.promise;
 
-  // 思考/流式期插话改向：无需等待 step 1 结束，立刻抢占并重规划
+  // 纯思考/流式期（无工具执行）插话改向：零延迟静默 steer，不调分类器、不插机器人 ack/status 气泡
   const interjection = await runner.submitLiveInterjection(
     convId,
     domain.makeUserMessage('改成用 Python').parts,
     '改成用 Python',
   );
   assert.equal(interjection.route, 'steer');
+  assert.equal(interjection.decision?.replyText, '');
+  assert.equal(classifyCalls, 0);
   await step1Aborted.promise;
   await runner.waitForTask(task.taskId);
 
@@ -1437,15 +1485,14 @@ test('live_interjection: 思考期抢占撤回未提交草稿、先回收到确�
   assert.match(secondUserJoined, /改成用 Python/);
 
   const finalMsgs = domain.currentMessages(convMap.get(convId));
-  // 未提交草稿已撤回，不留在最终时间线中
+  // 未提交草稿已撤回，不留在最终时间线中，也不插入任何机器人 ack/status 假气泡
   assert.equal(finalMsgs.some((m) => domain.toText(m).includes('未提交的旧草稿内容')), false);
-  // 时间线顺序：原始提问 -> 改向插话 -> 收到即时确认 -> 最终重规划回答
+  assert.equal(finalMsgs.some((m) => domain.readInterjectionKind(m) !== null), false);
   const texts = finalMsgs.map((m) => `${m.role}:${domain.toText(m)}`);
   const idxOrig = texts.findIndex((t) => t === 'user:用 Java 写个脚本');
   const idxSteer = texts.findIndex((t) => t === 'user:改成用 Python');
-  const idxAck = texts.findIndex((t) => t === 'assistant:收到，立刻改为 Python 实现。');
   const idxFinal = texts.findIndex((t) => t === 'assistant:已按 Python 方案给出最终结果。');
-  assert.ok(idxOrig >= 0 && idxSteer > idxOrig && idxAck === idxSteer + 1 && idxFinal === idxAck + 1,
+  assert.ok(idxOrig >= 0 && idxSteer === idxOrig + 1 && idxFinal === idxSteer + 1,
     `Unexpected timeline order: ${JSON.stringify(texts)}`);
 });
 
@@ -1539,18 +1586,33 @@ test('live_interjection: 终态边界插话自动发起续答且不重复用户�
   const initialConv = domain.patchConversation(domain.makeConversation(convId), { title: '终态边界续答' });
   const { storage, convMap } = createInMemoryStorage([initialConv]);
 
-  const task1Started = deferred();
-  const finishTask1 = deferred();
+  const toolStarted = deferred();
+  const finishTool = deferred();
   const classifyGate = deferred();
   const classifyEntered = deferred();
   let calls = 0;
 
+  const analyzeTool = domain.makeAgentTool({
+    name: 'analyze_state',
+    description: 'analyze current state',
+    execute: async () => {
+      toolStarted.resolve();
+      await finishTool.promise;
+      return [{ type: 'text', text: JSON.stringify({ status: 'ok' }), metadata: null }];
+    },
+  });
+
   const execution = makeFakeExecution({
+    tools: [analyzeTool],
     streamHandler: async (_ctx, messages, onChunk) => {
       calls++;
       if (calls === 1) {
-        task1Started.resolve();
-        await finishTask1.promise;
+        emitAssistantParts(onChunk, [
+          { type: 'tool', toolCallId: 't-term', toolName: 'analyze_state', input: '{}', output: [], approvalState: { type: 'auto' }, metadata: null },
+        ]);
+        return;
+      }
+      if (calls === 2) {
         emitAssistantText(onChunk, '第一轮答案已收尾。');
         return;
       }
@@ -1576,9 +1638,9 @@ test('live_interjection: 终态边界插话自动发起续答且不重复用户�
   }
   await runService.clearPending('conv-no-cap');
 
-  // 2. 启动任务 A，并在快通道分流窗口内让任务 A 进入 completed 终态
+  // 2. 启动工具任务 A，并在快通道分流窗口内让任务 A 进入 completed 终态
   const taskA = await runner.submitQuestion(convId, domain.makeUserMessage('先分析现状').parts, '先分析现状');
-  await task1Started.promise;
+  await toolStarted.promise;
 
   let persistedBeforeClassify = false;
   const interjectionPromise = runner.submitLiveInterjection(
@@ -1591,7 +1653,7 @@ test('live_interjection: 终态边界插话自动发起续答且不重复用户�
   assert.equal(persistedBeforeClassify, true, 'User interjection must persist and clear composer before triage finishes');
 
   // 任务 A 恰好在此终态边界自然完成
-  finishTask1.resolve();
+  finishTool.resolve();
   await runner.waitForTask(taskA.taskId);
   assert.equal(taskA.status, 'completed');
 

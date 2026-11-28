@@ -9,17 +9,19 @@ import {
   makeUserMessage,
   PERSONA_STATUS_APPEND_DEBOUNCE_MS,
   PERSONA_STATUS_MAX_TOKENS,
+  PERSONA_STATUS_STREAM_MAX_CHARS,
   PERSONA_STATUS_TEMPERATURE,
   PERSONA_STATUS_TIMEOUT_MS,
   PersonaStatusRequest,
   withInterjectionMetadata,
 } from '../main/ets/index.ts';
 
-test('persona status constants match canonical v1 spec', () => {
+test('persona status constants match canonical v2 spec', () => {
   assert.equal(PERSONA_STATUS_MAX_TOKENS, 24);
   assert.equal(PERSONA_STATUS_TEMPERATURE, 0.6);
-  assert.equal(PERSONA_STATUS_TIMEOUT_MS, 2500);
+  assert.equal(PERSONA_STATUS_TIMEOUT_MS, 4000);
   assert.equal(PERSONA_STATUS_APPEND_DEBOUNCE_MS, 150);
+  assert.equal(PERSONA_STATUS_STREAM_MAX_CHARS, 32);
 });
 
 test('status prompt matches v1 verbatim template, input clipping, and filtering rules', () => {

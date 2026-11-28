@@ -751,21 +751,24 @@ export class ConversationTaskRunner {
       return { route: 'independent', decision, taskId: created.taskId };
     }
 
-    // decision.route === 'steer'：先落盘极简即时确认气泡，再向目标任务注入抢占/吸收；若目标刚结束则自动续答。
+    // decision.route === 'steer'：仅在确实有工具执行且有确认文案时才落盘 ack 气泡；
+    // 纯聊天/无工具运行期静默 steer，不插机器人模板气泡，由单行活人状态词与角色正文自然衔接。
     const requestId: string = newId();
-    const ackText: string = decision.replyText.length > 0
-      ? decision.replyText
-      : buildLocalInterjectionReply('steer', false, summary);
-    const ackMsg: UIMessage = makeUIMessage(
-      'assistant',
-      withInterjectionMetadata([{ type: 'text', text: ackText, metadata: null }], 'ack'),
-      { finishedAt: nowIso() },
-    );
-    const ackNode: MessageNode = toMessageNode(ackMsg);
+    const shouldEmitAck: boolean = summary.phase === 'executing_tools' && decision.replyText.length > 0;
+    const ackNode: MessageNode | null = shouldEmitAck
+      ? toMessageNode(makeUIMessage(
+        'assistant',
+        withInterjectionMetadata([{ type: 'text', text: decision.replyText, metadata: null }], 'ack'),
+        { finishedAt: nowIso() },
+      ))
+      : null;
+    const anchorNodeId: string = ackNode !== null ? ackNode.id : userNode.id;
     await this.runService.mutateStoredConversation(conversationId, (latest: Conversation): Conversation => {
       let nextConv: Conversation = updateFollowupReceiptById(
         latest, userMsg.id, 'queued', requestId, focusedTask.taskId);
-      nextConv = insertNodesAfterId(nextConv, userNode.id, [ackNode]);
+      if (ackNode !== null) {
+        nextConv = insertNodesAfterId(nextConv, userNode.id, [ackNode]);
+      }
       return nextConv;
     });
 
@@ -792,7 +795,7 @@ export class ConversationTaskRunner {
         conversationId,
         baseParts,
         cleanText,
-        { userNodeId: userNode.id, userMessageId: userMsg.id, insertAfterNodeId: ackNode.id },
+        { userNodeId: userNode.id, userMessageId: userMsg.id, insertAfterNodeId: anchorNodeId },
         inputRecord,
         focusedTask.taskId,
       );
@@ -808,7 +811,7 @@ export class ConversationTaskRunner {
       text: cleanText,
       userNodeId: userNode.id,
       userMessageId: userMsg.id,
-      anchorNodeId: ackNode.id,
+      anchorNodeId,
     });
     this.pendingFollowups.set(focusedTask.taskId, queue);
     focusedTask.progressText = sanitizeSingleLineProgress('已收到补充，正在调整计划…');

@@ -3,10 +3,10 @@ import type { AbortSignalLike } from '@amber/deepread-domain';
 import { conversationHasPendingOrUnexecutedTools, currentMessages, makeChatModel, makeTextGenerationParams,
   makeUserMessage, memoryWorkerModelReferences, patchConversation, recapEligible, runAutoTitle, runMemoryExtraction,
   buildLocalSuggestionContext, runContextAwareSuggestions, toChatModel, toText, readMemoryCitationIds,
-  FAST_INTERJECTION_MAX_TOKENS, PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE, buildPersonaStatusPrompt,
-  PersonaStatusRequest, makeUIMessage } from '@amber/chat-domain';
+  FAST_INTERJECTION_MAX_TOKENS, PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE,
+  PERSONA_STATUS_STREAM_MAX_CHARS, buildPersonaStatusPrompt, PersonaStatusRequest, makeUIMessage } from '@amber/chat-domain';
 import type { AutoTitleDeps, BuiltSuggestionContext, ChatModel, ContextAwareSuggestionDeps, Conversation, ConversationStore, MemoryExtractionDeps,
-  MemoryWorkerModelResolution, MessageChunk, OpenAIChatApi, ReasoningLevel, UIMessage, UIMessagePart } from '@amber/chat-domain';
+  MemoryWorkerModelResolution, MessageChunk, OpenAIChatApi, ReasoningLevel, TextGenerationParams, UIMessage, UIMessagePart } from '@amber/chat-domain';
 import type { ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { DetachedConversationContext, PreparedConversationSeed } from './ConversationRunService.ets';
 import { EntryAbortController } from './EntryAbortController.ets';
@@ -61,6 +61,13 @@ const generateAuxiliaryText = async (
   })));
 };
 
+const streamChunkText = (chunk: MessageChunk): string => {
+  if (chunk.choices.length === 0) return '';
+  const first = chunk.choices[0];
+  if (first.delta !== null) return toText(first.delta);
+  if (first.message !== null) return toText(first.message);
+  return '';
+};
 export const createPersonaStatusRequest = (
   seed: PreparedConversationSeed, ports: ConversationAuxiliaryPorts, onChange: () => void,
 ): PersonaStatusRequest => new PersonaStatusRequest(
@@ -70,7 +77,6 @@ export const createPersonaStatusRequest = (
     if (signal.aborted) return '';
     const choice: ChatProviderChoice | null = await ports.resolveTaskChoiceChain(references, seed.runtime.resolvedChoice);
     if (choice === null || signal.aborted) return '';
-    if (choice.provider.type === 'openai' && choice.provider.authMode === 'chatgpt_siwc') return '';
     const headers: Record<string, string> = {};
     for (const header of choice.model.customHeaders) {
       const name: string = header.name.trim();
@@ -87,13 +93,47 @@ export const createPersonaStatusRequest = (
       outputModalities: baseModel.outputModalities,
       tools: [],
     });
-    return chunkText(await api.generateText([makeUserMessage(prompt)], makeTextGenerationParams({
+    const params: TextGenerationParams = makeTextGenerationParams({
       model: toolFreeModel,
       temperature: PERSONA_STATUS_TEMPERATURE,
       maxTokens: PERSONA_STATUS_MAX_TOKENS,
       tools: [],
       reasoningLevel: 'off',
-    }), { signal }));
+    });
+    const streamController: EntryAbortController = new EntryAbortController();
+    const onOuterAbort = (): void => { streamController.abort(); };
+    signal.addEventListener?.('abort', onOuterAbort);
+    let collected: string = '';
+    let firstSegment: string = '';
+    let earlyStopped: boolean = false;
+    try {
+      await api.streamText([makeUserMessage(prompt)], params, (chunk: MessageChunk): void => {
+        if (earlyStopped || streamController.signal.aborted) return;
+        const piece: string = streamChunkText(chunk);
+        if (piece.length === 0) return;
+        collected += piece;
+        const trimmedStart: string = collected.replace(/^[\r\n]+/, '');
+        if (trimmedStart.length === 0) return;
+        const nlIndex: number = trimmedStart.search(/[\r\n]/);
+        if (nlIndex >= 0) {
+          firstSegment = trimmedStart.slice(0, nlIndex);
+          earlyStopped = true;
+          streamController.abort();
+          return;
+        }
+        if (trimmedStart.length > PERSONA_STATUS_STREAM_MAX_CHARS) {
+          firstSegment = trimmedStart;
+          earlyStopped = true;
+          streamController.abort();
+        }
+      }, { signal: streamController.signal });
+    } catch (error) {
+      if (!earlyStopped) throw error as Error;
+    } finally {
+      signal.removeEventListener?.('abort', onOuterAbort);
+    }
+    if (signal.aborted) return '';
+    return earlyStopped ? firstSegment : collected;
   },
   onChange,
 );
