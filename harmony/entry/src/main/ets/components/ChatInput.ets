@@ -25,10 +25,10 @@ import type { MentionRoleItem } from '@amber/chat-domain';
 import { detectMentionContext, replaceMention, filterMentionRoleItems } from '@amber/chat-domain';
 import type { MentionContext } from '@amber/chat-domain';
 
-// 附件托盘尺寸:图标统一 20(同加号/发送);三个附件钮均 40 宽
+// 附件托盘尺寸:子项图标 20(主加号/发送 21);三个附件钮均 40 宽
 const ATTACH_ICON_SIZE: number = 20;
 const ATTACH_BTN_W: number = 40;
-// 末端让位 8:胶囊右端是 r22 半圆,末钮贴边会显得挤
+// 末端让位 8:胶囊右端是 r27 半圆,末钮贴边会显得挤
 const ATTACH_TRAY_END_INSET: number = 8;
 const ATTACH_TRAY_W: number = ATTACH_BTN_W * 3 + ATTACH_TRAY_END_INSET;
 
@@ -201,19 +201,19 @@ export struct ChatInput {
       }
 
       // Composer 沉浸式(原型验收规格):无底盘底色、无顶部分隔线,
-      //   + / 胶囊 / 发送键严格等高 44(amber-zhenji 规格),胶囊 bg surface、圆角随输入增高 999↔24。
+      //   + / 胶囊 / 发送键严格等高 54(amber-zhenji 规格),胶囊 bg surface、圆角随输入增高 999↔24。
       Stack() {
         Row() {
-        // Attach capsule:rest 44 纯圆;展开时动作组以宽度+透明度推入(220ms),
+        // Attach capsule:rest 54 纯圆;展开时动作组以宽度+透明度推入(220ms),
         //   组件常驻(不做 if 增删),避免宽度跳变无动效、收起无动画。
         if (this.showAttachments) {
           Row() {
             Row() {
-              Icon({ name: 'plus', iconSize: 20, color: INK2 })
+              Icon({ name: 'plus', iconSize: 21, color: INK2 })
                 .rotate({ angle: this.attachExpanded ? 45 : 0 })
                 .animation({ duration: 220, curve: Curve.EaseOut })
             }
-            .width(44).height(44)
+            .width(54).height(54)
             .borderRadius(999)
             .justifyContent(FlexAlign.Center)
             .alignItems(VerticalAlign.Center)
@@ -224,7 +224,7 @@ export struct ChatInput {
               Row() {
                 Icon({ name: 'hi_camera', iconSize: ATTACH_ICON_SIZE, color: INK2 })
               }
-              .width(ATTACH_BTN_W).height(44).borderRadius(999)
+              .width(ATTACH_BTN_W).height(54).borderRadius(999)
               .justifyContent(FlexAlign.Center)
               .onClick((): void => { this.attachExpanded = false; this.onTakePhoto(); })
               .accessibilityText('拍照')
@@ -232,7 +232,7 @@ export struct ChatInput {
               Row() {
                 Icon({ name: 'hi_photos', iconSize: ATTACH_ICON_SIZE, color: INK2 })
               }
-              .width(ATTACH_BTN_W).height(44).borderRadius(999)
+              .width(ATTACH_BTN_W).height(54).borderRadius(999)
               .justifyContent(FlexAlign.Center)
               .onClick((): void => { this.attachExpanded = false; this.onPickImage(); })
               .accessibilityText('选择图片')
@@ -240,7 +240,7 @@ export struct ChatInput {
               Row() {
                 Icon({ name: 'hi_files', iconSize: ATTACH_ICON_SIZE, color: INK2 })
               }
-              .width(ATTACH_BTN_W).height(44).borderRadius(999)
+              .width(ATTACH_BTN_W).height(54).borderRadius(999)
               .justifyContent(FlexAlign.Center)
               .onClick((): void => { this.attachExpanded = false; this.onPickFile(); })
               .accessibilityText('选择文件')
@@ -252,13 +252,13 @@ export struct ChatInput {
             .alignItems(VerticalAlign.Center)
             .animation({ duration: 220, curve: Curve.EaseOut })
           }
-          // 外宽 = 1px 描边×2 + 44 加号 + 动作组(须计描边,否则动作组溢出 1vp 被裁)
-          .width(this.attachExpanded ? 44 + ATTACH_TRAY_W + 2 : 44).height(44)
+          // 外宽 = 1vp 描边×2 + 54 加号 + 动作组(须计描边,否则动作组溢出 1vp 被裁)
+          .width(this.attachExpanded ? 54 + ATTACH_TRAY_W + 2 : 54).height(54)
           .animation({ duration: 220, curve: Curve.EaseOut })
           .borderRadius(999)
           .backgroundColor(SURFACE)
-          .border({ width: 0.9, color: LINE })
-          .shadow({ radius: 10, color: HOME_GLASS_SHADOW, offsetY: 2 })
+          .border({ width: 1, color: LINE })
+          .shadow({ radius: 12, color: HOME_GLASS_SHADOW, offsetY: 3 })
           .alignItems(VerticalAlign.Center)
           .opacity(this.sending ? 0.4 : 1)
           .scale({ x: this.attachScale, y: this.attachScale })
@@ -267,7 +267,7 @@ export struct ChatInput {
           .margin({ right: 8 })
         }
 
-        // Center pill:flex 1, radius 26, min-height 48, bg SURFACE2, border 1px LINE
+        // Center pill:flex 1, radius 27, min-height 54, bg SURFACE, border 1vp LINE
         Row() {
           TextArea({ text: this.text,
             controller: this.inputController,
@@ -328,7 +328,7 @@ export struct ChatInput {
         .border({ width: 1, color: LINE })
         .shadow({ radius: 12, color: HOME_GLASS_SHADOW, offsetY: 3 })
         // 托盘展开时收窄内边距,给占位文字留足宽度(避免「输…」)
-        .padding({ left: this.attachExpanded ? 12 : 18, right: this.attachExpanded ? 12 : 18 })
+        .padding({ left: this.attachExpanded ? 8 : 18, right: this.attachExpanded ? 8 : 18 })
         .alignItems(VerticalAlign.Center)
         .margin({ right: 8 })
 
@@ -354,10 +354,10 @@ export struct ChatInput {
           .width(54).height(54)
           .borderRadius(999)
           .backgroundColor(this.canSend() ? this.accentColorStore : SURFACE)
-          .border({ width: 0.9, color: this.canSend() ? this.accentColorStore : LINE })
+          .border({ width: 1, color: this.canSend() ? this.accentColorStore : LINE })
           .shadow(this.canSend()
             ? { radius: 12, color: this.accentShadow(), offsetY: 4 }
-            : { radius: 10, color: HOME_GLASS_SHADOW, offsetY: 2 })
+            : { radius: 12, color: HOME_GLASS_SHADOW, offsetY: 3 })
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
           .scale({ x: this.sendScale, y: this.sendScale })
