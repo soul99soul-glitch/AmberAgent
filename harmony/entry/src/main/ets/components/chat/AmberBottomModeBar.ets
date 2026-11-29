@@ -2,7 +2,8 @@
 // - 静息态：黄金配重 3+1（[ 对话 | 任务 [N] | 中心 ] + [ 本机 ⇄ 云端 ]）
 // - 聚焦态：150ms 淡变切为写作元控制栏（[ 模型名 ] + [ ✦ 新话题 | 💭 思考强度 | 上下文环 ]）
 
-import { formatContextTokens } from '@amber/chat-domain';
+import { formatContextTokens, formatTargetModelPillLabel } from '@amber/chat-domain';
+import type { CloudExecutionTarget } from '@amber/chat-domain';
 import {
   ACCENT, ACCENT_INK, BG_GLASS, ERROR, HOME_GLASS_EDGE, HOME_GLASS_SHADOW, INK, INK2, INK3, LINE,
   STATUS_AMBER, SURFACE, SURFACE2, accentEdge, accentSoftBg,
@@ -106,12 +107,42 @@ export struct AmberBottomModeBar {
     return this.attentionTaskCount + this.runningTaskCount;
   }
 
+  private activeTarget(): CloudExecutionTarget {
+    if (this.cloudDialogue.uiTick < 0) return 'local';
+    return this.cloudDialogue.activeExecutionTarget();
+  }
+
   private shortModelTitle(): string {
-    const raw: string = this.modelContext.modelLabel.trim();
-    if (raw.length === 0) return '选择模型';
-    const slashIdx: number = raw.lastIndexOf('/');
-    const shortName: string = slashIdx >= 0 ? raw.substring(slashIdx + 1).trim() : raw;
-    return shortName.length > 0 ? shortName : raw;
+    const target: CloudExecutionTarget = this.activeTarget();
+    const cloudModelId: string = this.cloudDialogue.cloudConfig?.model.modelId ?? '';
+    return formatTargetModelPillLabel(
+      target,
+      this.modelContext.modelLabel,
+      cloudModelId,
+      this.cloudDialogue.cloudConfigLoading,
+    );
+  }
+
+  private isModelPillConfigured(): boolean {
+    const target: CloudExecutionTarget = this.activeTarget();
+    if (target === 'cloud') {
+      return (this.cloudDialogue.cloudConfig?.model.modelId ?? '').trim().length > 0;
+    }
+    if (target === 'mac') return true;
+    return this.modelContext.modelLabel.trim().length > 0;
+  }
+
+  private handleModelPillTap(): void {
+    const target: CloudExecutionTarget = this.activeTarget();
+    if (target === 'cloud') {
+      this.cloudDialogue.openCloudModelMenu();
+      return;
+    }
+    if (target === 'mac') {
+      this.onOpenGatewaySettings();
+      return;
+    }
+    this.modelContext.toggleModelMenu();
   }
 
   private reasoningLabel(): string {
@@ -237,15 +268,15 @@ export struct AmberBottomModeBar {
   @Builder
   FocusedComposerBar(): void {
     Row({ space: 6 }) {
-      // 左：[ 当前模型名 ] 快捷切换胶囊
+      // 左：[ 当前模型名 ] 快捷切换胶囊（按执行目标联动：本机→本机模型、云端→云端模型、Mac→Mac 端模型）
       Row({ space: 4 }) {
         Text(this.shortModelTitle())
           .fontSize(12)
           .fontFamily(FONT_MONO)
-          .fontColor(this.modelContext.modelLabel.length > 0 ? INK : this.accentColorStore)
+          .fontColor(this.isModelPillConfigured() ? INK : this.accentColorStore)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .constraintSize({ maxWidth: 132 })
+          .constraintSize({ maxWidth: 152 })
         Icon({ name: 'chevron_down', iconSize: 11, color: INK3 })
       }
       .height(34)
@@ -255,14 +286,17 @@ export struct AmberBottomModeBar {
       .border({ width: 0.75, color: LINE })
       .alignItems(VerticalAlign.Center)
       .onClick((): void => {
-        this.modelContext.toggleModelMenu();
+        this.handleModelPillTap();
       })
-      .accessibilityText('切换当前模型')
+      .accessibilityText(this.activeTarget() === 'cloud'
+        ? '切换云端模型'
+        : (this.activeTarget() === 'mac' ? '查看 Mac 端模型配置' : '切换当前模型'))
 
       Blank()
 
-      // 右：[ 💭 思考强度 ] + [ 上下文环 ]（对齐 iOS FocusedComposerBar，不含新话题按钮）
-      Row({ space: 6 }) {
+      // 右：[ 💭 思考强度 ] + [ 上下文环 ]（仅本机目标显示，避免在云端/Mac 目标下误改本机参数）
+      if (this.activeTarget() === 'local') {
+        Row({ space: 6 }) {
         if (this.modelContext.reasoningLevels.length > 0) {
           Row({ space: 3 }) {
             Icon({ name: 'brain', iconSize: 12, color: INK2 })
@@ -304,8 +338,9 @@ export struct AmberBottomModeBar {
           this.modelContext.contextMeterOpen = !this.modelContext.contextMeterOpen;
         })
         .accessibilityText('查看上下文用量')
+        }
+        .alignItems(VerticalAlign.Center)
       }
-      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .height(38)
@@ -315,7 +350,8 @@ export struct AmberBottomModeBar {
 
   build(): void {
     Column() {
-      if (this.inputFocused || this.hasDraftText || this.modelContext.modelMenuOpen || this.modelContext.contextMeterOpen) {
+      if (this.inputFocused || this.hasDraftText || this.modelContext.modelMenuOpen
+        || this.modelContext.contextMeterOpen || this.cloudDialogue.cloudModelMenuOpen) {
         this.FocusedComposerBar()
       } else {
         this.RestingSwitcherRow()

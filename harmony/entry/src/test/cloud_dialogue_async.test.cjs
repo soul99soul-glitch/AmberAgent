@@ -969,3 +969,121 @@ test('P0-2: unknown task_result outcome stays non-terminal, upfront ack: does no
   assert.deepEqual(suggestionTriggers, ['result:done-1']);
   session.dispose();
 });
+
+test('unified cloud UX: auto-fetches cloudConfig on cloud switch, sorts out-of-order events ascending, and tags cloud vs Mac replies', async () => {
+  const kv = createMemoryKv({
+    mac_gateway_connection_v1: JSON.stringify({
+      gatewayId: 'gw-ux',
+      name: 'My Mac',
+      addrs: ['127.0.0.1'],
+      port: 8443,
+      fingerprint: 'fp',
+      deviceId: 'dev-1',
+      token: 'tok-1',
+    }),
+    mac_gateway_cloud_dialogue_enabled_v1: 'false',
+  });
+  const { mod: gatewayMod } = loadMacGatewayModule(async () => ({ statusCode: 200, toString: () => '{}' }), kv);
+  const { ChatCloudDialogueSession } = loadCloudDialogueModule(gatewayMod);
+
+  let conversation = domain.makeConversation('conv-ux-1', []);
+  let configFetches = 0;
+  const fakeClient = {
+    async messages(requestId, text, conversationId) {
+      return {
+        eventId: `ev-${requestId}`,
+        seq: 1,
+        state: 'received',
+        topicId: 'topic-ux',
+        workItemIds: ['work-ux-1'],
+        conversationId,
+      };
+    },
+    async inputs() { throw new Error('unused'); },
+    async stop() { throw new Error('unused'); },
+    async receipts(requestId, conversationId) {
+      return { eventId: `ev-${requestId}`, seq: 1, state: 'received', topicId: 'topic-ux', workItemIds: ['work-ux-1'], conversationId };
+    },
+    async events() {
+      return {
+        items: [
+          {
+            seq: 12,
+            id: 'reply-mac-2',
+            kind: 'assistant_reply',
+            role: 'assistant',
+            text: '第二条（Mac 执行）',
+            topicId: 'topic-ux',
+            workItemId: 'work-ux-1',
+            conversationId: 'conv-ux-1',
+            executorKind: 'mac',
+            createdAt: '2026-11-29T01:00:02Z',
+          },
+          {
+            seq: 11,
+            id: 'reply-cloud-1',
+            kind: 'assistant_reply',
+            role: 'assistant',
+            text: '第一条（云端执行）',
+            topicId: 'topic-ux',
+            workItemId: 'work-ux-1',
+            conversationId: 'conv-ux-1',
+            executorKind: 'cloud',
+            createdAt: '2026-11-29T01:00:01Z',
+          },
+        ],
+        nextCursor: 12,
+      };
+    },
+    async fetchCloudConfiguration() {
+      configFetches++;
+      return {
+        revision: 3,
+        model: { provider: 'openai', modelId: 'gpt-5.4-cloud', baseUrl: 'https://api.openai.com/v1' },
+        search: { mode: 'auto', sources: ['exa'] },
+        credentials: { modelApiKey: { configured: true }, searchApiKey: { configured: false } },
+      };
+    },
+  };
+
+  const session = new ChatCloudDialogueSession();
+  session.start({
+    kvStore: kv,
+    currentConversation: () => conversation,
+    mutateConversation: async (id, update) => {
+      if (id !== conversation.id) return null;
+      const next = update(conversation);
+      if (next !== null) conversation = next;
+      return conversation;
+    },
+    error: () => {},
+    autoScrollEnabled: () => false,
+    jumpToBottom: () => {},
+    clientFactory: () => fakeClient,
+  });
+
+  await session.refreshConfigAndStart();
+  assert.equal(session.isActiveMode(), false);
+  assert.equal(configFetches, 0);
+
+  // 切到云端自动触发一次 cloudConfig 刷新，并保持同一主对话流
+  await session.setCloudModeEnabled(true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(session.isActiveMode(), true);
+  assert.equal(configFetches, 1);
+  assert.equal(session.cloudConfig?.model.modelId, 'gpt-5.4-cloud');
+
+  // 服务端倒序返回的 seq 12 / 11 事件必须严格按正向时间序落盘，并正确标记云端与 Mac 来源
+  const msgs = domain.currentMessages(conversation);
+  assert.equal(msgs.length, 2);
+  assert.equal(domain.toText(msgs[0]), '第一条（云端执行）');
+  assert.equal(domain.toText(msgs[1]), '第二条（Mac 执行）');
+  assert.equal(domain.formatAssistantSenderLabel('赵匡胤', msgs[0]), '赵匡胤·云端');
+  assert.equal(domain.formatAssistantSenderLabel('赵匡胤', msgs[1]), '赵匡胤·Mac');
+
+  session.openCloudModelMenu();
+  assert.equal(session.cloudModelMenuOpen, true);
+  session.closeCloudModelMenu();
+  assert.equal(session.cloudModelMenuOpen, false);
+  session.dispose();
+});

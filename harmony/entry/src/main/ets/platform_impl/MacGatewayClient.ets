@@ -189,6 +189,7 @@ export interface CloudDialogueClientLike {
   ): Promise<void>;
   getSoul?(): Promise<CloudAgentSoulPayload>;
   putSoul?(req: CloudAgentSoulPutRequest): Promise<CloudAgentSoulPayload>;
+  fetchCloudConfiguration?(): Promise<CloudConfigViewDto>;
 }
 
 export const isValidCloudRequestId = (requestId: string): boolean => {

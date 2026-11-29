@@ -9,6 +9,7 @@
 //   静止助手行不再各自空转 525ms 定时器;aboutToDisappear 对称清理。
 // F16:showModelName / showModelIcon 消费显示设置(默认保持现状:显示名称、不显示图标)。
 import type { UIMessage } from '@amber/chat-domain';
+import { formatAssistantSenderLabel } from '@amber/chat-domain';
 import { ACCENT, SURFACE2 } from '../design/tokens.ets';
 import { FONT_MONO } from '../design/fonts.ets';
 
@@ -72,13 +73,9 @@ export struct ChatMessageAvatar {
     return '';
   }
 
-  // C-SOUL-V1 + Muse: 仅在回合首条显示当前角色名（displayName），不再每条显示底层模型 ID
+  // C-SOUL-V1 + 跨端云端统一规范: 仅在回合首条显示当前角色名，按来源标注本机 / ·云端 / ·Mac
   private modelLabel(): string {
-    const personaName: string = this.agentSoulDisplayName.trim();
-    if (personaName.length > 0) return personaName;
-    const id: string | null = this.message.modelId;
-    const cleanId: string = id !== null ? id.trim() : '';
-    return cleanId.length > 0 ? cleanId : 'Amber';
+    return formatAssistantSenderLabel(this.agentSoulDisplayName, this.message);
   }
 
   build(): void {

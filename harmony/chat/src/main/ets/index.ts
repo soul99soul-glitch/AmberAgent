@@ -1571,8 +1571,11 @@ export {
   extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
   updateCloudDialogueCardStatus, buildCloudDialogueCardMetadata,
   readCloudDialogueCardFromMetadata,
+  isMacExecutorKind, resolveAssistantMessageSource, formatAssistantSenderLabel,
+  resolveCloudComposerPlaceholder, formatTargetModelPillLabel, sortCloudDialogueEventsAscending,
 } from './chat/cloud_dialogue_contract.ts';
 export type {
+  CloudExecutionTarget,
   CloudDialogueInputState, CloudDialogueKnownEventKind, CloudDialogueEventKind,
   CloudDialogueEventRole, CloudDialogueRiskLevel, CloudDialogueSourceRefInput,
   CloudDialogueSourceRefEntry, CloudDialogueSourceChip, CloudDialogueApprovalPayload,

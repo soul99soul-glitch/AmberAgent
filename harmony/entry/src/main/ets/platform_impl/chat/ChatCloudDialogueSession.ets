@@ -1,6 +1,6 @@
 import type {
   Conversation, MessageNode, UIMessage, UIMessagePart, KeyValueStore, JsonObject,
-  MacDecisionTrustContext, CloudDialogueCardModel,
+  MacDecisionTrustContext, CloudDialogueCardModel, CloudConfigViewDto, CloudExecutionTarget,
 } from '@amber/chat-domain';
 import {
   makeUIMessage, makeMessageNode, toMessageNode,
@@ -12,6 +12,7 @@ import {
   normalizeCloudDialogueReceipt, normalizeCloudDialogueEvent,
   extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
   updateCloudDialogueCardStatus, buildCloudDialogueCardMetadata, readCloudDialogueCardFromMetadata,
+  isMacExecutorKind, sortCloudDialogueEventsAscending,
 } from '@amber/chat-domain';
 import {
   MacGatewayClient, MacGatewayError, describeMacGatewayError, sameApprovalPairing,
@@ -168,6 +169,11 @@ export class ChatCloudDialogueSession {
   tasks: CloudDialogueTaskRecord[] = [];
   inputs: CloudDialogueInputRecord[] = [];
   smartCards: CloudDialogueCardModel[] = [];
+  cloudConfig: CloudConfigViewDto | null = null;
+  cloudConfigLoading: boolean = false;
+  cloudConfigUnsupported: boolean = false;
+  cloudConfigError: string = '';
+  cloudModelMenuOpen: boolean = false;
   uiTick: number = 0;
 
   private ports: ChatCloudDialoguePorts | null = null;
@@ -230,6 +236,64 @@ export class ChatCloudDialogueSession {
 
   isActiveMode(): boolean {
     return this.enabled && this.paired && this.connection !== null;
+  }
+
+  currentConnection(): MacGatewayConnection | null {
+    return this.connection;
+  }
+
+  activeExecutionTarget(): CloudExecutionTarget {
+    if (!this.isActiveMode()) return 'local';
+    const target: CloudDialogueTaskRecord | null = this.followupTargetTask();
+    if (target !== null && isMacExecutorKind(target.executorKind)) return 'mac';
+    return 'cloud';
+  }
+
+  openCloudModelMenu(): void {
+    if (!this.isActiveMode()) return;
+    this.cloudModelMenuOpen = true;
+    this.uiTick++;
+    this.refreshCloudConfiguration(false).catch((): void => {});
+  }
+
+  closeCloudModelMenu(): void {
+    if (this.cloudModelMenuOpen) {
+      this.cloudModelMenuOpen = false;
+      this.uiTick++;
+    }
+  }
+
+  async refreshCloudConfiguration(force: boolean = false): Promise<void> {
+    const conn: MacGatewayConnection | null = this.connection;
+    if (!this.paired || conn === null) return;
+    if (!force && (this.cloudConfig !== null || this.cloudConfigLoading || this.cloudConfigUnsupported)) return;
+    const cli: CloudDialogueClientLike = this.client();
+    if (cli.fetchCloudConfiguration === undefined) return;
+    this.cloudConfigLoading = true;
+    this.cloudConfigError = '';
+    this.uiTick++;
+    try {
+      const view: CloudConfigViewDto = await cli.fetchCloudConfiguration();
+      if (this.connection !== conn) return;
+      this.cloudConfig = view;
+      this.cloudConfigUnsupported = false;
+      this.cloudConfigError = '';
+    } catch (e) {
+      if (this.connection !== conn) return;
+      const err: Error = e as Error;
+      if (err instanceof MacGatewayError && err.statusCode === 404) {
+        this.cloudConfig = null;
+        this.cloudConfigUnsupported = true;
+        this.cloudConfigError = '';
+      } else {
+        this.cloudConfigError = describeMacGatewayError(err);
+      }
+    } finally {
+      if (this.connection === conn) {
+        this.cloudConfigLoading = false;
+        this.uiTick++;
+      }
+    }
   }
 
   isLocalAsyncReady(): boolean {
@@ -404,10 +468,16 @@ export class ChatCloudDialogueSession {
       if (nextScope.length === 0) {
         this.resetMemoryState();
       } else if (prevScope !== nextScope) {
+        this.cloudConfig = null;
+        this.cloudConfigUnsupported = false;
+        this.cloudConfigError = '';
         await this.restorePersistedSlice(nextScope);
       }
       if (!nextEnabled) this.clearFollowupTarget();
       this.uiTick++;
+      if (nextEnabled) {
+        this.refreshCloudConfiguration(false).catch((): void => {});
+      }
       if (this.shouldPollCloud()) {
         this.ensurePolling();
         await this.pollOnce();
@@ -459,6 +529,11 @@ export class ChatCloudDialogueSession {
     this.tasks = [];
     this.smartCards = [];
     this.followupTargetWorkItemId = '';
+    this.cloudConfig = null;
+    this.cloudConfigLoading = false;
+    this.cloudConfigUnsupported = false;
+    this.cloudConfigError = '';
+    this.cloudModelMenuOpen = false;
     this.uiTick++;
   }
 
@@ -1211,8 +1286,8 @@ export class ChatCloudDialogueSession {
       }
       let changed: boolean = false;
       if (Array.isArray(page.items) && page.items.length > 0) {
-        for (const rawEv of page.items) {
-          const ev: CloudDialogueEvent = normalizeCloudDialogueEvent(rawEv);
+        const orderedEvents: CloudDialogueEvent[] = sortCloudDialogueEventsAscending(page.items);
+        for (const ev of orderedEvents) {
           if (this.seenEventIds.indexOf(ev.id) >= 0) {
             if (ev.seq > this.cursor) this.cursor = ev.seq;
             continue;
@@ -1338,6 +1413,7 @@ export class ChatCloudDialogueSession {
     const executorKind: string | undefined = typeof ev.executorKind === 'string' ? ev.executorKind : undefined;
     const executorId: string | undefined = typeof ev.executorId === 'string' ? ev.executorId : undefined;
     const epoch: number | undefined = typeof ev.epoch === 'number' ? ev.epoch : undefined;
+    const remoteSource: 'cloud' | 'mac' = isMacExecutorKind(executorKind) ? 'mac' : 'cloud';
 
     if (ev.kind === 'user_message' || ev.kind === 'followup') {
       if (wid.length > 0) {
@@ -1449,7 +1525,7 @@ export class ChatCloudDialogueSession {
           ? ev.text.trim()
           : (card.targetSummary.length > 0 ? card.targetSummary : card.title);
         await this.appendOrUpdateConversationMessage(
-          owner, msgId, 'assistant', summaryText, buildCloudDialogueCardMetadata(card),
+          owner, msgId, 'assistant', summaryText, buildCloudDialogueCardMetadata(card), remoteSource,
         );
       }
       return;
@@ -1486,7 +1562,7 @@ export class ChatCloudDialogueSession {
       if (card !== null) {
         meta = buildCloudDialogueCardMetadata(card);
       }
-      await this.appendOrUpdateConversationMessage(owner, msgId, 'assistant', ev.text, meta);
+      await this.appendOrUpdateConversationMessage(owner, msgId, 'assistant', ev.text, meta, remoteSource);
       if (!isAck) this.emitSuggestionEvent(ev, owner);
       return;
     }
@@ -1558,7 +1634,7 @@ export class ChatCloudDialogueSession {
       if (card !== null) {
         meta = buildCloudDialogueCardMetadata(card);
       }
-      await this.appendOrUpdateConversationMessage(owner, msgId, 'assistant', body, meta);
+      await this.appendOrUpdateConversationMessage(owner, msgId, 'assistant', body, meta, remoteSource);
       if (finalStatus === 'completed') this.emitSuggestionEvent(ev, owner);
     }
   }
@@ -1701,6 +1777,7 @@ export class ChatCloudDialogueSession {
     role: 'user' | 'assistant',
     text: string,
     metadata: JsonObject | null = null,
+    remoteSource: 'cloud' | 'mac' = 'cloud',
   ): Promise<void> {
     if (this.ports === null) return;
     if (convId.length === 0) return;
@@ -1738,7 +1815,7 @@ export class ChatCloudDialogueSession {
         id: messageId,
         createdAt: nowIso(),
         finishedAt: role === 'assistant' ? nowIso() : null,
-        modelId: role === 'assistant' ? 'cloud-gateway' : null,
+        modelId: role === 'assistant' ? (remoteSource === 'mac' ? 'mac-gateway' : 'cloud-gateway') : null,
       });
       const nextNodes: MessageNode[] = [...nodes, toMessageNode(createdMsg)];
       const nextTitle: string = latest.title.trim().length === 0 && role === 'user'

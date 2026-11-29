@@ -2,6 +2,9 @@
 // 严格遵循 ArkTS V1 / strict mode 规范：无 any、无对象展开未知字段、API 12 兼容。
 
 import type { JsonObject } from '@amber/deepread-domain';
+import type { UIMessage } from './message.ts';
+
+export type CloudExecutionTarget = 'local' | 'cloud' | 'mac';
 
 export const CLOUD_DIALOGUE_VERSION_HEADER: string = 'X-Amber-Dialogue-Version';
 export const CLOUD_DIALOGUE_CONTRACT_VERSION: string = '1';
@@ -677,4 +680,97 @@ export const readCloudDialogueCardFromMetadata = (metadata: JsonObject | null | 
   } catch (_e) {
     return null;
   }
+};
+
+export const isMacExecutorKind = (executorKind?: string | null): boolean => {
+  if (typeof executorKind !== 'string') return false;
+  const normalized: string = executorKind.trim().toLowerCase();
+  if (normalized.length === 0) return false;
+  return normalized === 'mac'
+    || normalized === 'macos'
+    || normalized === 'mac_gateway'
+    || normalized === 'local_mac'
+    || normalized.startsWith('mac_')
+    || normalized.startsWith('mac-')
+    || normalized.startsWith('mac:');
+};
+
+export const resolveAssistantMessageSource = (message: UIMessage): CloudExecutionTarget => {
+  const modelId: string = (message.modelId ?? '').trim().toLowerCase();
+  if (modelId === 'mac-gateway' || modelId === 'mac' || modelId.startsWith('mac:')) return 'mac';
+  if (modelId === 'cloud-gateway' || modelId === 'cloud' || modelId.startsWith('cloud:')) return 'cloud';
+  const id: string = message.id.trim().toLowerCase();
+  if (id.startsWith('mac-')) return 'mac';
+  if (id.startsWith('cloud-')) return 'cloud';
+  return 'local';
+};
+
+export const formatAssistantSenderLabel = (displayName: string, message: UIMessage): string => {
+  const trimmed: string = displayName.trim();
+  const base: string = trimmed.length > 0 ? trimmed : 'Amber';
+  const source: CloudExecutionTarget = resolveAssistantMessageSource(message);
+  if (source === 'cloud') return `${base}·云端`;
+  if (source === 'mac') return `${base}·Mac`;
+  return base;
+};
+
+export const resolveCloudComposerPlaceholder = (
+  target: CloudExecutionTarget,
+  hasFollowupTarget: boolean,
+  localDefault: string = '输入消息…',
+): string => {
+  if (target === 'cloud') {
+    return hasFollowupTarget ? '补充给 云端任务...' : '发消息给 云端...';
+  }
+  if (target === 'mac') {
+    return hasFollowupTarget ? '补充给 Mac任务...' : '发消息给 Mac...';
+  }
+  return localDefault;
+};
+
+const shortModelDisplayName = (raw: string): string => {
+  const trimmed: string = raw.trim();
+  if (trimmed.length === 0) return '';
+  const slashIdx: number = trimmed.lastIndexOf('/');
+  const tail: string = slashIdx >= 0 ? trimmed.substring(slashIdx + 1).trim() : trimmed;
+  return tail.length > 0 ? tail : trimmed;
+};
+
+export const formatTargetModelPillLabel = (
+  target: CloudExecutionTarget,
+  localModelLabel: string,
+  cloudModelId: string,
+  cloudLoading: boolean,
+  macModelId: string = '',
+): string => {
+  if (target === 'cloud') {
+    const cleanCloud: string = shortModelDisplayName(cloudModelId);
+    if (cleanCloud.length > 0) return cleanCloud;
+    return cloudLoading ? '云端模型…' : '未配置云端模型';
+  }
+  if (target === 'mac') {
+    const cleanMac: string = shortModelDisplayName(macModelId);
+    return cleanMac.length > 0 ? cleanMac : 'Mac 端模型';
+  }
+  const cleanLocal: string = shortModelDisplayName(localModelLabel);
+  return cleanLocal.length > 0 ? cleanLocal : '选择模型';
+};
+
+interface IndexedCloudEvent {
+  index: number;
+  event: CloudDialogueEvent;
+}
+
+export const sortCloudDialogueEventsAscending = (items: CloudDialogueEvent[]): CloudDialogueEvent[] => {
+  const indexed: IndexedCloudEvent[] = items.map(
+    (raw: CloudDialogueEvent, index: number): IndexedCloudEvent => ({
+      index,
+      event: normalizeCloudDialogueEvent(raw),
+    }),
+  );
+  indexed.sort((a: IndexedCloudEvent, b: IndexedCloudEvent): number => {
+    if (a.event.seq !== b.event.seq) return a.event.seq - b.event.seq;
+    return a.index - b.index;
+  });
+  return indexed.map((entry: IndexedCloudEvent): CloudDialogueEvent => entry.event);
 };

@@ -200,6 +200,16 @@ export class ChatTimelineDataSource implements IDataSource {
     const next: ChatTimelineItem[] = [];
     const positions: Map<string, number> = new Map<string, number>();
     const streamingIds: Set<string> = new Set<string>();
+    // 仅对“追加在已有尾部之后”的全新消息播放入场动效；冷加载、切会话、向上加载历史与轮询刷新均不重播。
+    let lastKnownRowIndex: number = -1;
+    if (hadItems) {
+      for (let index: number = rows.length - 1; index >= 0; index--) {
+        if (this.byKey.has(`message:${rows[index].message.id}`)) {
+          lastKnownRowIndex = index;
+          break;
+        }
+      }
+    }
     for (let index: number = 0; index < rows.length; index++) {
       const row: ChatTimelineRow = rows[index];
       const regenerating: boolean = regenTail !== null && row.nodeId === regenNodeId;
@@ -211,7 +221,7 @@ export class ChatTimelineDataSource implements IDataSource {
       const count: number = compactCount(row.message.id);
       positions.set(message.id, next.length);
       const msgKey: string = `message:${message.id}`;
-      const isTailNew: boolean = hadItems && index === rows.length - 1 && !this.byKey.has(msgKey);
+      const isTailNew: boolean = hadItems && lastKnownRowIndex >= 0 && index > lastKnownRowIndex && !this.byKey.has(msgKey);
       next.push(this.itemFor(msgKey, 'message', row, message, rowStreaming, count, index, isTailNew));
       if (count > 0) {
         next.push(this.itemFor(`compact:${row.message.id}`, 'compact', row,

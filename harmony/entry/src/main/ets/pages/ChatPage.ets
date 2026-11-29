@@ -174,6 +174,7 @@ import { isRemoteApprovalForbidden } from '@amber/chat-domain';
 import { authenticateForMacDecision, isMacDecisionUnlockedForeground } from '../platform_impl/MacGatewayTrustAuth.ets';
 import { ChatModelContextSession } from '../platform_impl/chat/ChatModelContextSession.ets';
 import { ChatModelMenuOverlay, ChatContextMeterOverlay, ChatCompactSummaryHost } from '../components/chat/ChatModelContextView.ets';
+import { CloudModelPickerOverlay } from '../components/chat/CloudModelPickerSheet.ets';
 import { ChatRunDetailsSession } from '../platform_impl/chat/ChatRunDetailsSession.ets';
 import { ChatRunDetailsView, ChatSandboxStrip, ChatRunActivityStrip, ChatToolDenyOverlay } from '../components/chat/ChatRunDetailsView.ets';
 import { ChatMessageActionsSession } from '../platform_impl/chat/ChatMessageActionsSession.ets';
@@ -1792,6 +1793,12 @@ struct ChatPage {
     ChatModelMenuOverlay({ session: this.modelContext,
       onOpenFullPicker: (assistantId: string): void => { router.pushUrl({ url: 'pages/ChatModelPickerPage', params: { assistantId: assistantId } }); },
       onOpenProviderSettings: (): void => { router.pushUrl({ url: 'pages/ChatProviderSettingsPage' }); },
+    })
+
+    // 云端目标下的独立模型切换面板（严禁改写本机聊天模型）
+    CloudModelPickerOverlay({
+      session: this.cloudDialogue,
+      onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
     })
 
     if (this.presentation.recapOpen) {

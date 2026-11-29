@@ -1,3 +1,4 @@
+import { resolveCloudComposerPlaceholder } from '@amber/chat-domain';
 import { ChatComposerSession } from '../../platform_impl/chat/ChatComposerSession.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
 import { ChatCloudDialogueSession } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
@@ -153,6 +154,13 @@ export struct ChatComposerPane {
 
   private effectiveSending(): boolean {
     return this.presentation.sending || (!this.cloudDialogue.isActiveMode() && this.cloudDialogue.runningTasks().length > 0);
+  }
+
+  private composerPlaceholder(): string {
+    if (this.cloudDialogue.uiTick < 0) return '输入消息…';
+    const target = this.cloudDialogue.activeExecutionTarget();
+    const hasFollowup: boolean = this.cloudDialogue.followupTargetTask() !== null;
+    return resolveCloudComposerPlaceholder(target, hasFollowup, '输入消息…');
   }
 
   private stopActiveGeneration(): void {
@@ -325,6 +333,7 @@ export struct ChatComposerPane {
           ChatInput({
             disabled: ((this.storageDegraded || !this.presentation.conversationLoaded) && !this.effectiveSending()) || this.manualCompacting,
             text: this.composer.inputText,
+            placeholder: this.composerPlaceholder(),
             sending: this.effectiveSending(),
             editing: this.composer.editingNodeId.length > 0,
             hasImages: this.composer.pendingImages.length > 0 || this.composer.pendingDocs.length > 0,
