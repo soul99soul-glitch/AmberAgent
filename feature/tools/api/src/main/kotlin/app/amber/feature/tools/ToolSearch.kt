@@ -14,7 +14,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import app.amber.ai.core.InputSchema
+import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
+import app.amber.ai.ui.ToolApprovalState
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.MainAgentToolProfile
 import java.util.Locale
@@ -24,6 +27,10 @@ const val TOOL_SEARCH_AUTO_THRESHOLD = 40
 const val TOOL_SEARCH_DEFAULT_LIMIT = 5
 /** 语义重排的候选上限；与判断服务的候选上限一致，超限按词面+类别优先截断。 */
 const val TOOL_SEARCH_SEMANTIC_CANDIDATE_CAP = 64
+/** 同会话跨轮自动延续最近已展开按需工具的上限（不含常驻工具），防止上下文膨胀。 */
+const val TOOL_SEARCH_CARRYOVER_MAX_TOOLS = 16
+/** 跨轮延续时向前最多回看的已完成助手轮次数。 */
+const val TOOL_SEARCH_CARRYOVER_HISTORY_TURNS = 2
 
 private val toolSearchJson = Json { ignoreUnknownKeys = true }
 
@@ -440,6 +447,64 @@ class ToolExposureState private constructor(
         exposeToolNames(expandedNames)
     }
 
+    /**
+     * Restores recently expanded/used non-resident tools from the current conversation's
+     * recent assistant turns so follow-up turns do not immediately fail `tool_lookup`.
+     *
+     * Tools that are no longer present in [allTools] or disallowed by [isToolAllowed]
+     * (e.g. disabled capabilities or narrowed profiles) are filtered out. Emitted tool
+     * ordering remains deterministic because [toolsForStep] filters [allTools] in place.
+     */
+    fun restoreFromHistory(
+        messages: List<UIMessage>,
+        maxHistoryTurns: Int = TOOL_SEARCH_CARRYOVER_HISTORY_TURNS,
+        maxCarriedTools: Int = TOOL_SEARCH_CARRYOVER_MAX_TOOLS,
+        isToolAllowed: (Tool) -> Boolean = { true },
+    ) {
+        if (!lazyMode || maxCarriedTools <= 0 || messages.isEmpty()) return
+        val lastUserIndex = messages.indexOfLast { it.role == MessageRole.USER }
+        val currentTurnAssistants = if (lastUserIndex >= 0 && lastUserIndex + 1 < messages.size) {
+            messages.subList(lastUserIndex + 1, messages.size)
+                .filter { it.role == MessageRole.ASSISTANT }
+        } else {
+            emptyList()
+        }
+        val priorAssistants = if (maxHistoryTurns > 0) {
+            val historyScope = if (lastUserIndex >= 0) messages.subList(0, lastUserIndex) else messages
+            historyScope
+                .filter { it.role == MessageRole.ASSISTANT }
+                .takeLast(maxHistoryTurns)
+        } else {
+            emptyList()
+        }
+
+        val carried = LinkedHashSet<String>()
+        val recentAssistants = (priorAssistants + currentTurnAssistants).asReversed()
+        for (message in recentAssistants) {
+            for (tool in message.getTools().asReversed()) {
+                if (!tool.isExecuted || tool.approvalState is ToolApprovalState.Denied || tool.isFailedCarryoverToolOutput()) {
+                    continue
+                }
+                val candidateNames = if (tool.toolName == TOOL_SEARCH_TOOL_NAME) {
+                    tool.expandedToolNames()
+                } else {
+                    listOf(tool.toolName)
+                }
+                for (name in candidateNames) {
+                    if (name in exposedNames || name in carried) continue
+                    val toolDef = toolsByName[name] ?: continue
+                    if (!isToolAllowed(toolDef)) continue
+                    carried += name
+                    if (carried.size >= maxCarriedTools) {
+                        exposedNames.addAll(carried)
+                        return
+                    }
+                }
+            }
+        }
+        exposedNames.addAll(carried)
+    }
+
     companion object {
         fun from(tools: List<Tool>): ToolExposureState {
             val toolCount = tools.count { it.name !in DISCOVERY_UTILITY_TOOLS }
@@ -531,6 +596,37 @@ private fun UIMessagePart.Tool.expandedToolNames(): List<String> =
             val names = payload["expanded_tools"] as? JsonArray ?: return@runCatching emptyList()
             names.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
         }.getOrDefault(emptyList())
+    }
+
+private val CARRYOVER_FAILED_STATUSES = setOf(
+    "failed",
+    "error",
+    "denied",
+    "timed_out",
+    "interrupted",
+    "policy_denied",
+    "disabled",
+    "busy",
+    "stale_snapshot",
+    "cancelled",
+    "rejected",
+    "no_scope",
+)
+
+private fun UIMessagePart.Tool.isFailedCarryoverToolOutput(): Boolean =
+    output.filterIsInstance<UIMessagePart.Text>().any { part ->
+        val payload = runCatching { toolSearchJson.parseToJsonElement(part.text) as? JsonObject }.getOrNull()
+            ?: return@any false
+        val status = (payload["status"] as? JsonPrimitive)?.contentOrNull?.lowercase(Locale.ROOT)
+        val error = (payload["error"] as? JsonPrimitive)?.contentOrNull
+        val failed = (payload["failed"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull() == true
+        val successFalse = (payload["success"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull() == false
+        val exitCode = (payload["exit_code"] as? JsonPrimitive)?.intOrNull
+        !error.isNullOrBlank() ||
+            failed ||
+            successFalse ||
+            (exitCode != null && exitCode != 0) ||
+            status in CARRYOVER_FAILED_STATUSES
     }
 
 private fun Tool.schemaFootprintChars(): Int =

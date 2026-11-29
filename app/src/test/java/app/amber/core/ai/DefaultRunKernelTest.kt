@@ -19,6 +19,9 @@ import app.amber.feature.runtime.AgentToolDispatcher
 import app.amber.feature.runtime.DurableRuntimeTestBase
 import app.amber.feature.runtime.PermissionDecisionResolver
 import app.amber.feature.runtime.ToolEffectStatus
+import app.amber.feature.tools.TOOL_SEARCH_TOOL_NAME
+import app.amber.feature.tools.ToolRegistry
+import app.amber.feature.tools.createToolSearchTool
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -1984,6 +1987,85 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         )).toList()
         assertEquals(listOf("terminal_execute"), executions)
         assertEquals(0, transport.calls)
+    }
+
+    @Test
+    fun `follow up turn carries over previous turn expanded tools without tool lookup failure`() = runTest {
+        val executions = mutableListOf<String>()
+        val hiddenTools = (0 until 45).map { idx ->
+            Tool(
+                name = "hidden_tool_$idx",
+                description = "Hidden tool $idx",
+                needsApproval = false,
+                allowsAutoApproval = true,
+                execute = {
+                    executions += "hidden_tool_$idx"
+                    listOf(UIMessagePart.Text("""{"status":"ok"}"""))
+                },
+            )
+        }
+        val screenReadTool = Tool(
+            name = "screen_read_ui",
+            description = "Read screen UI.",
+            needsApproval = false,
+            allowsAutoApproval = true,
+            execute = {
+                executions += "screen_read_ui"
+                listOf(UIMessagePart.Text("""{"status":"ok","nodes":[]}"""))
+            },
+        )
+        val registry = ToolRegistry.from(hiddenTools + screenReadTool)
+        val catalog = hiddenTools + screenReadTool + createToolSearchTool(registry)
+
+        // Same conversation: Turn 1 expanded screen_read_ui via tool_search, Turn 2 directly invokes it.
+        val followUpEngine = FakeRoundEngine(
+            listOf(
+                { toolCallAssistant("call-screen-read", "screen_read_ui") },
+                { textAssistant("已读取原帖内容") },
+            )
+        )
+        val priorHistory = listOf(
+            UIMessage.user("刷 X"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Tool(
+                        toolCallId = "prev-search",
+                        toolName = TOOL_SEARCH_TOOL_NAME,
+                        input = """{"query":"screen_read_ui"}""",
+                        output = listOf(
+                            UIMessagePart.Text("""{"status":"ok","expanded_tools":["screen_read_ui"]}""")
+                        ),
+                    ),
+                    UIMessagePart.Text("刷完了"),
+                ),
+            ),
+            UIMessage.user("看看那条吐槽降智的原帖"),
+        )
+        val followUpChunks = kernel(followUpEngine).run(
+            session(messages = priorHistory, tools = catalog),
+        ).toList()
+
+        assertTrue("screen_read_ui" in followUpEngine.requests.first().tools.map { it.name })
+        assertEquals(listOf("screen_read_ui"), executions)
+        assertEquals("已读取原帖内容", (lastMessages(followUpChunks).last().parts.last() as UIMessagePart.Text).text)
+
+        // Fresh conversation: no history -> direct hidden tool call is still rejected by tool_lookup.
+        val freshEngine = FakeRoundEngine(
+            listOf(
+                { toolCallAssistant("fresh-call", "screen_read_ui") },
+                { textAssistant("需要先搜索工具") },
+            )
+        )
+        val freshChunks = kernel(freshEngine).run(
+            session(messages = listOf(UIMessage.user("新会话直接调用")), tools = catalog),
+        ).toList()
+
+        assertTrue("screen_read_ui" !in freshEngine.requests.first().tools.map { it.name })
+        val freshToolOutput = freshEngine.requests[1].messages.last().getTools().single()
+            .output.filterIsInstance<UIMessagePart.Text>().single().text
+        assertTrue(freshToolOutput.contains("\"source\":\"tool_lookup\""))
+        assertEquals("需要先搜索工具", (lastMessages(freshChunks).last().parts.last() as UIMessagePart.Text).text)
     }
 
 }

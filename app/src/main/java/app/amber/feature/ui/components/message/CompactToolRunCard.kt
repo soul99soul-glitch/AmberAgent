@@ -79,6 +79,7 @@ internal data class CompactToolRunSummary(
     val overallState: CompactToolRunOverallState,
     val stepCountLabel: String,
     val subtitleHint: String?,
+    val recoveredToolLookupStepKeys: Set<String> = emptySet(),
 )
 
 private val CompactCardPlatformTextStyle = PlatformTextStyle(includeFontPadding = false)
@@ -131,17 +132,35 @@ internal fun summarizeCompactToolRun(
     loading: Boolean,
 ): CompactToolRunSummary {
     require(toolSteps.isNotEmpty())
-    val statuses = toolSteps.map { step ->
-        val content = if (step.tool.isExecuted) {
+    val contents = toolSteps.map { step ->
+        if (step.tool.isExecuted) {
             MessageRenderCache.toolOutputJson(step.tool.output)
         } else {
             null
         }
+    }
+    val statuses = toolSteps.mapIndexed { idx, step ->
         toolStatusFromMessagePart(
             tool = step.tool,
             loading = loading && !step.tool.isExecuted,
-            content = content,
+            content = contents[idx],
         )
+    }
+
+    val recoveredIndices = buildSet {
+        for (idx in toolSteps.indices) {
+            if (statuses[idx] != AgentToolStatus.FAILED) continue
+            val tool = toolSteps[idx].tool
+            if (!isToolLookupDenial(tool, contents[idx])) continue
+            val recoveredLater = ((idx + 1)..toolSteps.lastIndex).any { laterIdx ->
+                toolSteps[laterIdx].tool.toolName == tool.toolName &&
+                    statuses[laterIdx] == AgentToolStatus.SUCCEEDED
+            }
+            if (recoveredLater) add(idx)
+        }
+    }
+    val recoveredStepKeys = recoveredIndices.mapTo(HashSet()) { idx ->
+        toolSteps[idx].tool.stableStepKey()
     }
 
     val pendingIdx = statuses.indexOfLast { it == AgentToolStatus.WAITING_FOR_PERMISSION }
@@ -152,9 +171,11 @@ internal fun summarizeCompactToolRun(
         else -> toolSteps.lastIndex
     }
     val activeStep = toolSteps[activeIdx]
-    val activeStatus = statuses[activeIdx]
     val completedCount = statuses.count { it == AgentToolStatus.SUCCEEDED }
-    val hasFailed = statuses.any { it == AgentToolStatus.FAILED || it == AgentToolStatus.TIMED_OUT }
+    val hasUnrecoveredFailure = statuses.indices.any { idx ->
+        idx !in recoveredIndices &&
+            (statuses[idx] == AgentToolStatus.FAILED || statuses[idx] == AgentToolStatus.TIMED_OUT)
+    }
     val hasAttention = statuses.any {
         it == AgentToolStatus.INTERRUPTED || it == AgentToolStatus.CANCELLED || it == AgentToolStatus.UNKNOWN
     }
@@ -162,8 +183,7 @@ internal fun summarizeCompactToolRun(
     val overallState = when {
         pendingIdx >= 0 -> CompactToolRunOverallState.WAITING_FOR_PERMISSION
         runningIdx >= 0 -> CompactToolRunOverallState.RUNNING
-        activeStatus == AgentToolStatus.FAILED || activeStatus == AgentToolStatus.TIMED_OUT || hasFailed ->
-            CompactToolRunOverallState.FAILED
+        hasUnrecoveredFailure -> CompactToolRunOverallState.FAILED
         hasAttention -> CompactToolRunOverallState.ATTENTION
         else -> CompactToolRunOverallState.SUCCEEDED
     }
@@ -188,6 +208,7 @@ internal fun summarizeCompactToolRun(
         overallState = overallState,
         stepCountLabel = stepCountLabel,
         subtitleHint = hint,
+        recoveredToolLookupStepKeys = recoveredStepKeys,
     )
 }
 
@@ -481,6 +502,7 @@ internal fun CompactToolRunCard(
                                         onToolAnswer = onToolAnswer,
                                         onOpenWorkspaceFile = onOpenWorkspaceFile,
                                         themeTryOnCardTarget = themeTryOnCardTarget,
+                                        recoveredToolLookup = step.tool.stableStepKey() in summary.recoveredToolLookupStepKeys,
                                     )
                                 }
                             }

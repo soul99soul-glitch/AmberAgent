@@ -36,8 +36,10 @@ import app.amber.feature.runtime.ToolEffectLedger
 import app.amber.feature.runtime.ToolEffectProtocolMismatchException
 import app.amber.feature.runtime.ToolEffectStatus
 import app.amber.feature.runtime.ToolLedgerContext
+import app.amber.feature.tools.CapabilityPolicy
 import app.amber.feature.tools.ToolEffectClass
 import app.amber.feature.tools.ToolExposureState
+import app.amber.feature.tools.capability
 import app.amber.feature.tools.effectClass
 import app.amber.core.utils.withSettledCredentialsRedacted
 import app.amber.core.settings.Capability
@@ -198,7 +200,16 @@ class DefaultRunKernel(
             },
         )
 
-        val toolExposure = ToolExposureState.from(session.tools)
+        val toolExposure = ToolExposureState.from(session.tools).apply {
+            restoreFromHistory(
+                messages = messages,
+                isToolAllowed = { tool ->
+                    val capability = capabilityState?.let { tool.capability() }
+                    capability == null ||
+                        capabilityState.policyFor(capability, permissionContext)?.policy != CapabilityPolicy.DISABLED
+                },
+            )
+        }
         // A setting change can resume a run that was already parked at the
         // approval gate. Keep the original Pending set separate from tools
         // emitted by the current provider round: only this persisted assistant

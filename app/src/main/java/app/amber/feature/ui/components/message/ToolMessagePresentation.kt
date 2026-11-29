@@ -228,6 +228,21 @@ private fun JsonElement.pathDisplayName(key: String = "path"): String =
         ?.compactToolPreview(18)
         .orEmpty()
 
+private const val TOOL_LOOKUP_SOURCE = "tool_lookup"
+
+internal fun isToolLookupDenial(
+    tool: UIMessagePart.Tool,
+    content: JsonElement?,
+): Boolean {
+    if (!tool.isExecuted) return false
+    val jsonObject = content?.jsonObjectOrNull
+    val source = jsonObject?.getStringContent("source")
+        ?: jsonObject?.get("permission_trace")?.jsonObjectOrNull?.getStringContent("source")
+        ?: tool.metadata?.get("permission_trace")?.jsonObjectOrNull?.getStringContent("source")
+    if (source != TOOL_LOOKUP_SOURCE) return false
+    return toolStatusFromMessagePart(tool = tool, loading = false, content = content) == AgentToolStatus.FAILED
+}
+
 private fun toolHasFailure(content: JsonElement?, output: List<UIMessagePart>): Boolean {
     val jsonObject = content?.jsonObjectOrNull
     val error = jsonObject?.getStringContent("error")

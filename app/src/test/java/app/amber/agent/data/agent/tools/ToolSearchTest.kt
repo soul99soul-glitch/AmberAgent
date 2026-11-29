@@ -9,7 +9,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import app.amber.ai.core.InputSchema
+import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
+import app.amber.ai.ui.ToolApprovalState
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.MainAgentToolProfile
 import org.junit.Assert.assertEquals
@@ -277,6 +280,160 @@ class ToolSearchTest {
         exposure.exposeToolNames(listOf("hidden_tool_7"))
 
         assertTrue("hidden_tool_7" in exposure.toolsForStep().map { it.name })
+    }
+
+    @Test
+    fun exposureRestoresExpandedAndUsedToolsFromRecentTurnsWithDeterministicOrder() {
+        val screenTools = listOf(
+            tool("screen_open_app", "Open an app."),
+            tool("screen_read_ui", "Read screen UI."),
+            tool("screen_swipe", "Swipe screen."),
+            tool("screen_stop", "Stop screen session."),
+        )
+        val hiddenTools = (0 until 45).map { tool("hidden_tool_$it", "Hidden capability $it") }
+        val catalog = hiddenTools + screenTools + tool("file_read", "Read workspace file.") + tool(TOOL_SEARCH_TOOL_NAME)
+
+        // Turn 1 expanded screen tools via tool_search; Turn 2 followed up directly without another tool_search.
+        val history = listOf(
+            UIMessage.user("刷一下 X"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Tool(
+                        toolCallId = "search-1",
+                        toolName = TOOL_SEARCH_TOOL_NAME,
+                        input = """{"query":"screen"}""",
+                        output = listOf(
+                            UIMessagePart.Text(
+                                """{"status":"ok","expanded_tools":["screen_stop","screen_open_app","screen_read_ui","screen_swipe"]}"""
+                            )
+                        ),
+                    ),
+                    UIMessagePart.Tool(
+                        toolCallId = "open-1",
+                        toolName = "screen_open_app",
+                        input = "{}",
+                        output = listOf(UIMessagePart.Text("""{"status":"ok"}""")),
+                    ),
+                ),
+            ),
+            UIMessage.user("看看那条吐槽降智的原帖"),
+        )
+
+        val exposureA = ToolExposureState.from(catalog).apply { restoreFromHistory(history) }
+        val visibleNamesA = exposureA.toolsForStep().map { it.name }
+        assertTrue(listOf("screen_open_app", "screen_read_ui", "screen_swipe", "screen_stop").all { it in visibleNamesA })
+        // Output order follows catalog order deterministically, not expanded_tools JSON order.
+        val screenOrder = visibleNamesA.filter { it.startsWith("screen_") }
+        assertEquals(listOf("screen_open_app", "screen_read_ui", "screen_swipe", "screen_stop"), screenOrder)
+
+        // Turn 3: even if Turn 1 aged out (3 turns later), Turn 2's successfully used screen tools still carry over.
+        val multiTurnHistory = listOf(
+            UIMessage.user("轮次1"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Tool(
+                        toolCallId = "old-search",
+                        toolName = TOOL_SEARCH_TOOL_NAME,
+                        input = "{}",
+                        output = listOf(UIMessagePart.Text("""{"status":"ok","expanded_tools":["hidden_tool_0"]}""")),
+                    ),
+                ),
+            ),
+            UIMessage.user("轮次2"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Tool(
+                        toolCallId = "t2-open",
+                        toolName = "screen_open_app",
+                        input = "{}",
+                        output = listOf(UIMessagePart.Text("""{"status":"ok"}""")),
+                    ),
+                ),
+            ),
+            UIMessage.user("轮次3"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Text("总结完成")),
+            ),
+            UIMessage.user("轮次4"),
+        )
+        val exposureB = ToolExposureState.from(catalog).apply { restoreFromHistory(multiTurnHistory) }
+        val visibleNamesB = exposureB.toolsForStep().map { it.name }
+        assertTrue("screen_open_app" in visibleNamesB)
+        // Older than the 2-turn history window -> aged out.
+        assertFalse("hidden_tool_0" in visibleNamesB)
+    }
+
+    @Test
+    fun exposureCarryoverEnforcesCapPermissionFilterFailureExclusionAndSessionIsolation() {
+        val hiddenTools = (0 until 45).map { tool("hidden_tool_$it", "Hidden capability $it") }
+        val catalog = hiddenTools + tool("file_read", "Read workspace file.") + tool(TOOL_SEARCH_TOOL_NAME) + tool("tools_list")
+
+        // 20 expanded tools + 1 failed tool_lookup attempt + 1 denied call + 1 missing tool + 1 resident tool.
+        val expandedJson = (0 until 20).joinToString(",") { "\"hidden_tool_$it\"" }
+        val history = listOf(
+            UIMessage.user("上一轮"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Tool(
+                        toolCallId = "search-many",
+                        toolName = TOOL_SEARCH_TOOL_NAME,
+                        input = "{}",
+                        output = listOf(UIMessagePart.Text("""{"status":"ok","expanded_tools":["file_read","removed_tool",$expandedJson]}""")),
+                    ),
+                    UIMessagePart.Tool(
+                        toolCallId = "lookup-denied",
+                        toolName = "hidden_tool_40",
+                        input = "{}",
+                        output = listOf(UIMessagePart.Text("""{"status":"failed","source":"tool_lookup","message":"not exposed"}""")),
+                    ),
+                    UIMessagePart.Tool(
+                        toolCallId = "user-denied",
+                        toolName = "hidden_tool_41",
+                        input = "{}",
+                        output = listOf(UIMessagePart.Text("""{"status":"ok"}""")),
+                        approvalState = ToolApprovalState.Denied("no"),
+                    ),
+                    UIMessagePart.Tool(
+                        toolCallId = "tools-list-only",
+                        toolName = "tools_list",
+                        input = "{}",
+                        output = listOf(UIMessagePart.Text("""{"tools":[{"name":"hidden_tool_42"}]}""")),
+                    ),
+                ),
+            ),
+            UIMessage.user("追问"),
+        )
+
+        val disallowed = setOf("hidden_tool_1", "hidden_tool_2")
+        val exposure = ToolExposureState.from(catalog).apply {
+            restoreFromHistory(
+                messages = history,
+                maxCarriedTools = 12,
+                isToolAllowed = { it.name !in disallowed },
+            )
+        }
+        val carriedHidden = exposure.toolsForStep().map { it.name }.filter { it.startsWith("hidden_tool_") }
+
+        // Cap enforced at 12 non-resident tools (resident file_read did not consume quota).
+        assertEquals(12, carriedHidden.size)
+        // Disallowed, missing, failed tool_lookup, user-denied, and tools_list-only tools are excluded.
+        assertFalse("hidden_tool_1" in carriedHidden)
+        assertFalse("hidden_tool_2" in carriedHidden)
+        assertFalse("hidden_tool_40" in carriedHidden)
+        assertFalse("hidden_tool_41" in carriedHidden)
+        assertFalse("hidden_tool_42" in carriedHidden)
+        assertFalse("removed_tool" in exposure.toolsForStep().map { it.name })
+
+        // New conversation (independent messages without prior assistant turns) gets zero leakage.
+        val freshConversation = ToolExposureState.from(catalog).apply {
+            restoreFromHistory(listOf(UIMessage.user("新会话第一句")))
+        }
+        assertTrue(freshConversation.toolsForStep().none { it.name.startsWith("hidden_tool_") })
     }
 
     private fun tool(

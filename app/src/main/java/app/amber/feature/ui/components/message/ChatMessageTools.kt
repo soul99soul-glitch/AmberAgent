@@ -65,6 +65,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onOpenWorkspaceFile: ((String) -> Unit)? = null,
     themeTryOnCardTarget: ThemeTryOnCardTarget? = null,
+    recoveredToolLookup: Boolean = false,
 ) {
     val isAskUser = tool.toolName == ToolNames.ASK_USER
 
@@ -192,7 +193,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             )
         }
 
-        if (shouldShowInlineScreenToolReceipt(tool.toolName, screenReceipt) && !isDenied && !isPending) {
+        if (!recoveredToolLookup && shouldShowInlineScreenToolReceipt(tool.toolName, screenReceipt) && !isDenied && !isPending) {
             ScreenToolReceiptInlineSummary(
                 receipt = screenReceipt!!,
                 onClick = { showResult = true },

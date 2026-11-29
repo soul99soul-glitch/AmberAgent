@@ -168,4 +168,128 @@ class CompactToolRunCardTest {
         compose.waitForIdle()
         compose.onNodeWithTag("compact-tool-run-card-steps").assertIsDisplayed()
     }
+
+    @Test
+    fun summarizeCompactToolRun_treatsRecoveredToolLookupDenialsAsSucceeded() {
+        val topLevelSourceLookup = makeTool(
+            id = "t1",
+            toolName = "screen_open_app",
+            outputJson = """{"status":"failed","source":"tool_lookup","message":"未找到或未公开该工具。"}""",
+        )
+        val traceSourceLookup = makeTool(
+            id = "t2",
+            toolName = "screen_read_ui",
+            outputJson = """{"status":"failed","message":"未找到或未公开该工具。","recoverable":false,"permission_trace":{"source":"tool_lookup","action":"deny"}}""",
+        )
+        val searchStep = makeTool(
+            id = "t3",
+            toolName = "tool_search",
+            outputJson = """{"status":"ok","expanded_tools":["screen_open_app","screen_read_ui","screen_stop"]}""",
+        )
+        val retryOpen = makeTool(
+            id = "t4",
+            toolName = "screen_open_app",
+            outputJson = """{"status":"ok","dispatched":true}""",
+        )
+        val retryRead = makeTool(
+            id = "t5",
+            toolName = "screen_read_ui",
+            outputJson = """{"status":"ok","nodes":[]}""",
+        )
+        val stopStep = makeTool(
+            id = "t6",
+            toolName = "screen_stop",
+            outputJson = """{"status":"ok"}""",
+        )
+
+        val steps = listOf(topLevelSourceLookup, traceSourceLookup, searchStep, retryOpen, retryRead, stopStep)
+        val summary = summarizeCompactToolRun(toolSteps = steps, loading = false)
+
+        assertEquals(CompactToolRunOverallState.SUCCEEDED, summary.overallState)
+        assertEquals("已完成 · 6 步", summary.stepCountLabel)
+        assertEquals(
+            setOf(topLevelSourceLookup.tool.stableStepKey(), traceSourceLookup.tool.stableStepKey()),
+            summary.recoveredToolLookupStepKeys,
+        )
+
+        // UI check: header shows green completed label and expanding suppresses redundant "未完成" screen receipt boxes.
+        compose.setContent {
+            CompositionLocalProvider(LocalAmberTokens provides AmberLight) {
+                MaterialTheme {
+                    CompactToolRunCard(toolSteps = steps, loading = false)
+                }
+            }
+        }
+        compose.onNodeWithText("已完成 · 6 步", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("compact-tool-run-card-header").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("compact-tool-run-card-steps").assertIsDisplayed()
+        compose.onNodeWithText("未完成", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun summarizeCompactToolRun_keepsFailedForUnrecoveredLookupOrRealFailures() {
+        val lookupFailure = makeTool(
+            id = "t1",
+            toolName = "screen_open_app",
+            outputJson = """{"status":"failed","source":"tool_lookup","message":"not exposed"}""",
+        )
+        val searchStep = makeTool(
+            id = "t2",
+            toolName = "tool_search",
+            outputJson = """{"status":"ok","expanded_tools":["screen_open_app"]}""",
+        )
+        val succeededOpen = makeTool(
+            id = "t3",
+            toolName = "screen_open_app",
+            outputJson = """{"status":"ok"}""",
+        )
+
+        // 1) tool_lookup failure without a later succeeded retry of the same tool stays FAILED.
+        val unrecoveredSummary = summarizeCompactToolRun(
+            toolSteps = listOf(lookupFailure, searchStep),
+            loading = false,
+        )
+        assertEquals(CompactToolRunOverallState.FAILED, unrecoveredSummary.overallState)
+        assertEquals("失败 · 2 步", unrecoveredSummary.stepCountLabel)
+        assertTrue(unrecoveredSummary.recoveredToolLookupStepKeys.isEmpty())
+
+        // 2) Recovered tool_lookup + real execution failure later still reports FAILED.
+        val realExecutionError = makeTool(
+            id = "t4",
+            toolName = "screen_swipe",
+            outputJson = """{"status":"failed","error":"accessibility_disabled"}""",
+        )
+        val mixedFailureSummary = summarizeCompactToolRun(
+            toolSteps = listOf(lookupFailure, searchStep, succeededOpen, realExecutionError),
+            loading = false,
+        )
+        assertEquals(CompactToolRunOverallState.FAILED, mixedFailureSummary.overallState)
+        assertEquals("失败 · 4 步", mixedFailureSummary.stepCountLabel)
+
+        // 3) Permission denial (source != tool_lookup) even followed by later success stays FAILED.
+        val capabilityDenied = makeTool(
+            id = "t1-cap",
+            toolName = "screen_open_app",
+            outputJson = """{"status":"failed","permission_trace":{"source":"capability","action":"deny"}}""",
+        )
+        val capabilitySummary = summarizeCompactToolRun(
+            toolSteps = listOf(capabilityDenied, succeededOpen),
+            loading = false,
+        )
+        assertEquals(CompactToolRunOverallState.FAILED, capabilitySummary.overallState)
+        assertTrue(capabilitySummary.recoveredToolLookupStepKeys.isEmpty())
+
+        // 4) Non-tool_lookup runtime failure followed by a same-tool retry stays FAILED.
+        val runtimeFailure = makeTool(
+            id = "t1-rt",
+            toolName = "screen_open_app",
+            outputJson = """{"status":"failed","error":"app_crash"}""",
+        )
+        val runtimeSummary = summarizeCompactToolRun(
+            toolSteps = listOf(runtimeFailure, succeededOpen),
+            loading = false,
+        )
+        assertEquals(CompactToolRunOverallState.FAILED, runtimeSummary.overallState)
+    }
 }
