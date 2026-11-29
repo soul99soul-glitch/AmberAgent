@@ -21,7 +21,7 @@ export interface MemoryTopicPruneResult {
 }
 
 export const isMemoryTopicSource = (record: MemoryRecord, now: number): boolean =>
-  record.kind !== 'topic' && record.scope !== 'core' && !record.archived && record.invalidatedAt == null
+  record.kind !== 'topic' && record.scope !== 'core' && !(record.deleted ?? false) && !record.archived && record.invalidatedAt == null
   && (record.expiresAt === null || record.expiresAt > now);
 
 const titleKey = (title: string): string => title.replace(/\s/g, '').toLowerCase();

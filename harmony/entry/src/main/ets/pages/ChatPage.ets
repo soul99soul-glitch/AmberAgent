@@ -187,6 +187,7 @@ import { ChatTimelineSession, buildRows, buildRowsFromNodes, TIMELINE_PAGE_SIZE 
 import { getChatSmartUiDraftStore } from '../platform_impl/SmartUiDraftSupport.ets';
 import { mimeByName, readUriBytes, loadAttachDataUrl } from '../platform_impl/chat/ChatAttachmentIO.ets';
 import { observeGatewaySoulRevision, syncAgentSoulFromCloud } from '../platform_impl/AgentSoulSync.ets';
+import { observeGatewayMemoryRev, syncMemoryNow } from '../platform_impl/MemorySync.ets';
 import { AgentEmbodimentSheet } from '../components/soul/AgentEmbodimentSheet.ets';
 import {
   consecutiveTurnToolFailures, projectEpisodeLedger, PersonaMoodStabilizer,
@@ -596,8 +597,12 @@ struct ChatPage {
       jumpToBottom: (): void => { this.timeline.jumpToBottom(); },
       taskRunner: getConversationTaskRunner,
       onLocalTasksChanged: (): void => { this.timeline.syncDataSource(); },
-      onDialogueConnected: (c): void => { syncAgentSoulFromCloud(c); },
+      onDialogueConnected: (c): void => {
+        syncAgentSoulFromCloud(c);
+        syncMemoryNow('dialogue_connected', c).catch((): void => {});
+      },
       onSoulRevision: (rev, c): void => { observeGatewaySoulRevision(rev, c); },
+      onMemoryRev: (rev, c): void => { observeGatewayMemoryRev(rev, c); },
       onCloudSuggestionEligible: (events, replyId, conversationId): void => {
         this.refreshCloudSuggestionsAsync(events, replyId, conversationId);
       },

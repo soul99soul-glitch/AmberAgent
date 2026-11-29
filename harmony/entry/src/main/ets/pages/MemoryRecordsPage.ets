@@ -80,7 +80,7 @@ struct MemoryRecordsPage {
     Column({ space: 8 }) {
       Column({ space: 8 }) {
         Row({ space: 8 }) {
-          Text(`#${record.id} · ${memoryScopeLabel(record.scope)} · ${memoryKindLabel(record.kind)}`)
+          Text(`#${record.id} · ${memoryScopeLabel(record.scope)} · ${memoryKindLabel(record.kind)}${record.localOnly === true ? ' · 仅本机' : ''}`)
             .fontSize(12).fontColor(this.colors.secondary).layoutWeight(1)
           if (!isActiveMemoryRecord(record, this.now)) {
             Text((record.invalidatedAt ?? null) !== null ? '已作废' : record.archived ? '已归档' : '已过期').fontSize(12).fontColor('#C27A2E')
@@ -138,7 +138,7 @@ struct MemoryRecordsPage {
             } else {
               ForEach(this.filtered, (record: MemoryRecord): void => {
                 CardGroup({ radius: 18, stroke: true, content: (): void => { this.RecordCard(record); } })
-              }, (record: MemoryRecord): string => `${record.id}-${record.updatedAt}-${record.archived}`)
+              }, (record: MemoryRecord): string => `${record.id}-${record.updatedAt}-${record.archived}-${record.localOnly === true}`)
             }
             PageSpacer()
           }.width('100%').padding({ left: 16, right: 16, bottom: 16 + this.navBarHeight })

@@ -4,6 +4,7 @@
 // 视觉骨架:iOS 二级页设计语言(CenteredTitleBar + PlainSection + CardGroup r18 描边 + StatusChip + FooterNote)
 import type { MemoryRecord, MemoryEvent } from '@amber/chat-domain';
 import { getMemoryLibraryOps, MemoryLibraryOps } from '../platform_impl/MemoryStore.ets';
+import { loadMemoryCloudSyncEnabled, setMemoryCloudSyncEnabled } from '../platform_impl/MemorySync.ets';
 import { getChatKvStore } from '../di/AppContainer.ets';
 import { loadAgentRuntimeSnapshot, updateAgentSoulMarkdown, updateRecallToggles } from '../platform_impl/AgentRuntimePrefs.ets';
 import type { AgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
@@ -43,6 +44,7 @@ struct SettingAgentMemoryPageFull {
   @State soulSaving: boolean = false;
   @State soulSaveError: string = '';
   @State autoMemory: boolean = true;
+  @State memoryCloudSyncEnabled: boolean = true;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @StorageProp('navBarHeight') navBarHeight: number = 0;
   @StorageProp('agentSoulDisplayName') agentSoulDisplayName: string = 'Amber';
@@ -89,6 +91,9 @@ struct SettingAgentMemoryPageFull {
     }).catch((): void => { this.soulLoaded = true; });
     readPreviousSoulMarkdown().then((previous: string | null): void => {
       this.soulRollbackAvailable = previous !== null;
+    }).catch((): void => {});
+    loadMemoryCloudSyncEnabled().then((enabled: boolean): void => {
+      this.memoryCloudSyncEnabled = enabled;
     }).catch((): void => {});
   }
 
@@ -245,7 +250,9 @@ struct SettingAgentMemoryPageFull {
           .transition(TransitionEffect.OPACITY.animation({ duration: MOTION_OVERLAY, curve: Curve.EaseOut }))
       }
       Row() {
-        StatusChip({ text: `${memoryKindLabel(m.kind)}${m.pinned ? ' · 置顶' : ''}` })
+        StatusChip({
+          text: `${memoryKindLabel(m.kind)}${m.pinned ? ' · 置顶' : ''}${m.localOnly === true ? ' · 仅本机' : ''}`,
+        })
         Blank()
         Row() { Icon({ name: 'trash', iconSize: 15, color: ERROR }) }
           .width(44).height(44).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
@@ -285,7 +292,7 @@ struct SettingAgentMemoryPageFull {
     Column() {
       ForEach(this.memories, (m: MemoryRecord, idx: number): void => {
         this.MemoryItem(m, idx);
-      }, (m: MemoryRecord): string => `${m.id}`)
+      }, (m: MemoryRecord): string => `${m.id}-${m.updatedAt}-${m.localOnly === true ? 'local' : 'sync'}`)
     }
     .width('100%')
   }
@@ -298,12 +305,25 @@ struct SettingAgentMemoryPageFull {
       .catch((): void => { this.reloadSoul(); });
   }
 
-  // 自动积累卡(对齐 iOS 自动积累区;后端 = recall enableCoreMemory)
+  private toggleMemoryCloudSync(): void {
+    const next: boolean = !this.memoryCloudSyncEnabled;
+    this.memoryCloudSyncEnabled = next;
+    setMemoryCloudSyncEnabled(next)
+      .then((actual: boolean): void => { this.memoryCloudSyncEnabled = actual; })
+      .catch((): void => {
+        this.memoryCloudSyncEnabled = !next;
+      });
+  }
+
+  // 自动积累卡(对齐 iOS 自动积累区;后端 = recall enableCoreMemory + 记忆云同步)
   @Builder
   private AutoMemoryCard(): void {
     CardToggleRow({ label: '召回核心记忆', desc: '在对话中使用已保存的核心记忆',
-      checked: this.autoMemory, isLast: true,
+      checked: this.autoMemory, isLast: false,
       onToggle: (): void => { this.toggleAutoMemory(); } })
+    CardToggleRow({ label: '记忆云同步', desc: '与已配对的 Mac Gateway 自动双向同步核心与长期记忆',
+      checked: this.memoryCloudSyncEnabled, isLast: true,
+      onToggle: (): void => { this.toggleMemoryCloudSync(); } })
   }
 
   // 专题与文档入口(此前 MemoryPage 下线后两页失去入口);iOS 族 CardRow(28 着色方座)

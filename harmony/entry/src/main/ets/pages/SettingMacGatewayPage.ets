@@ -31,6 +31,9 @@ import { createHarmonyCloudConfigCryptoPort } from '../platform_impl/MacGatewayT
 import {
   handleAgentSoulGatewayUnpaired, observeGatewaySoulRevision, syncAgentSoulFromCloud,
 } from '../platform_impl/AgentSoulSync.ets';
+import {
+  handleMemorySyncGatewayUnpaired, observeGatewayMemoryRev,
+} from '../platform_impl/MemorySync.ets';
 
 interface LocalCloudImportOption {
   id: string;
@@ -125,6 +128,7 @@ struct SettingMacGatewayPage {
       this.status = status;
       this.reachable = 1;
       observeGatewaySoulRevision(status.soulRevision, c);
+      observeGatewayMemoryRev(status.memoryRev, c);
     } catch (e) {
       // 请求期间已取消/重新配对:旧连接的结果(包括 401)不能作用到新状态上
       if (this.connection !== c) return;
@@ -155,6 +159,7 @@ struct SettingMacGatewayPage {
       // 本地存储删除失败也要退出已配对界面;残留记录下次打开时会因 401 再次被清理
     }
     await handleAgentSoulGatewayUnpaired(this.connection?.gatewayId).catch((): void => {});
+    handleMemorySyncGatewayUnpaired(this.connection?.gatewayId);
     this.connection = null;
     this.cloudDialogueEnabled = false;
     this.cloudConfig = null;

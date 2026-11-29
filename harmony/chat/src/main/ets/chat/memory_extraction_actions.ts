@@ -100,7 +100,7 @@ export const isGroundedMemoryRewrite = (
   const tokens: string[] = content.match(/[A-Za-z][A-Za-z0-9._+-]+|\d+(?:\.\d+)?/g) ?? [];
   return tokens.every((token: string): boolean => source.includes(token.toLowerCase()));
 };
-const liveTarget = (record: MemoryRecord, now: number): boolean => !record.archived
+const liveTarget = (record: MemoryRecord, now: number): boolean => !(record.deleted ?? false) && !record.archived
   && record.invalidatedAt == null && record.kind !== 'topic'
   && (record.expiresAt === null || record.expiresAt > now);
 
@@ -165,7 +165,9 @@ export const applyMemoryExtractionActions = (
     if (item.action !== 'invalidate' && written.has(item.content)) continue;
     if (target !== undefined) {
       handled.add(target.id);
-      const archived: MemoryRecord = { ...target, archived: true, invalidatedAt: now, updatedAt: now };
+      const shouldDirty: boolean = !(target.localOnly ?? false) && (target.scope === 'core' || target.scope === 'long_term');
+      const archived: MemoryRecord = { ...target, archived: true, invalidatedAt: now, updatedAt: now,
+        dirty: target.dirty === true || shouldDirty };
       records = records.map((record: MemoryRecord): MemoryRecord => record.id === target?.id ? archived : record);
       records = invalidateMemoryTopicsForSource(records, target.id, now);
       if (item.action === 'invalidate') { result.invalidated.push(archived); continue; }

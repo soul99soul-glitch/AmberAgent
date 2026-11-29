@@ -28,6 +28,11 @@ import type {
   CloudDialogueReceipt,
   CloudDialogueEvent,
   CloudDialogueEventsPage,
+  SyncMemory,
+  MemorySyncChangesResponse,
+  MemorySyncBatchRequest,
+  MemorySyncBatchResultItem,
+  MemorySyncBatchResponse,
 } from '@amber/chat-domain';
 import {
   normalizePendingApproval,
@@ -41,6 +46,11 @@ import {
   buildCloudDialogueHeaders,
   normalizeCloudDialogueReceipt,
   normalizeCloudDialogueEvent,
+  MEMORY_SYNC_BATCH_MAX_OPS,
+  MEMORY_SYNC_BATCH_MAX_BYTES,
+  MEMORY_SYNC_CHANGES_MAX_LIMIT,
+  utf8ByteLength,
+  normalizeSyncMemory,
 } from '@amber/chat-domain';
 
 export {
@@ -140,6 +150,8 @@ export interface MacGatewayStatus {
   sessions: MacGatewaySession[];
   // C-SOUL-V1:可选的云端形象人设修订号,大于本地已同步 revision 时拉取 /v2/soul
   soulRevision?: number;
+  // C-MEM-V1:可选的云端记忆高水位版本号（默认 0，兼容老服务端）
+  memoryRev?: number;
 }
 
 export type CloudAgentSoulWriteSource = 'harmony_ui' | 'harmony_chat';
@@ -196,6 +208,8 @@ export interface CloudDialogueClientLike {
   ): Promise<void>;
   getSoul?(): Promise<CloudAgentSoulPayload>;
   putSoul?(req: CloudAgentSoulPutRequest): Promise<CloudAgentSoulPayload>;
+  getMemoryChanges?(since?: number, limit?: number): Promise<MemorySyncChangesResponse>;
+  postMemoryBatch?(req: MemorySyncBatchRequest): Promise<MemorySyncBatchResponse>;
   fetchCloudConfiguration?(): Promise<CloudConfigViewDto>;
 }
 
@@ -340,6 +354,8 @@ export class MacGatewayClient implements CloudDialogueClientLike {
           };
         });
       }
+      parsed.memoryRev = typeof parsed.memoryRev === 'number' && Number.isFinite(parsed.memoryRev) && parsed.memoryRev >= 0
+        ? Math.floor(parsed.memoryRev) : 0;
       return parsed;
     } catch (_e) {
       throw new MacGatewayError('invalid', 'invalid response');
@@ -445,6 +461,8 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       nextCursor: typeof page.nextCursor === 'number' && Number.isFinite(page.nextCursor) ? page.nextCursor : safeAfter,
     };
     if (typeof page.soulRevision === 'number') normalized.soulRevision = page.soulRevision;
+    normalized.memoryRev = typeof page.memoryRev === 'number' && Number.isFinite(page.memoryRev) && page.memoryRev >= 0
+      ? Math.floor(page.memoryRev) : 0;
     if (typeof page.conversationId === 'string' && page.conversationId.trim().length > 0) {
       normalized.conversationId = page.conversationId.trim();
     }
@@ -468,6 +486,8 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       nextCursor: typeof page.nextCursor === 'number' && Number.isFinite(page.nextCursor) ? page.nextCursor : 0,
     };
     if (typeof page.soulRevision === 'number') normalized.soulRevision = page.soulRevision;
+    normalized.memoryRev = typeof page.memoryRev === 'number' && Number.isFinite(page.memoryRev) && page.memoryRev >= 0
+      ? Math.floor(page.memoryRev) : 0;
     if (typeof page.conversationId === 'string' && page.conversationId.trim().length > 0) {
       normalized.conversationId = page.conversationId.trim();
     }
@@ -517,6 +537,75 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     return this.parseJson<CloudAgentSoulPayload>(
       await this.send('PUT', '/v2/soul', JSON.stringify(req)),
     );
+  }
+
+  async getMemoryChanges(
+    since: number = 0,
+    limit: number = MEMORY_SYNC_CHANGES_MAX_LIMIT,
+  ): Promise<MemorySyncChangesResponse> {
+    const safeSince: number = Number.isFinite(since) && since >= 0 ? Math.floor(since) : 0;
+    const safeLimit: number = Number.isFinite(limit)
+      ? Math.max(1, Math.min(MEMORY_SYNC_CHANGES_MAX_LIMIT, Math.floor(limit)))
+      : MEMORY_SYNC_CHANGES_MAX_LIMIT;
+    const path: string = `/v2/memory/changes?since=${safeSince}&limit=${safeLimit}`;
+    const raw: MemorySyncChangesResponse = this.parseJson<MemorySyncChangesResponse>(
+      await this.send('GET', path, undefined),
+    );
+    const items: SyncMemory[] = [];
+    if (Array.isArray(raw.items)) {
+      for (const entry of raw.items) {
+        const normalized: SyncMemory | null = normalizeSyncMemory(entry);
+        if (normalized !== null) items.push(normalized);
+      }
+    }
+    const nextRev: number = typeof raw.nextRev === 'number' && Number.isFinite(raw.nextRev) && raw.nextRev >= 0
+      ? Math.floor(raw.nextRev) : safeSince;
+    return {
+      items,
+      nextRev,
+      hasMore: raw.hasMore === true,
+      resetRequired: raw.resetRequired === true,
+    };
+  }
+
+  async postMemoryBatch(req: MemorySyncBatchRequest): Promise<MemorySyncBatchResponse> {
+    if (!Array.isArray(req.ops) || req.ops.length > MEMORY_SYNC_BATCH_MAX_OPS) {
+      throw new MacGatewayError('invalid', '记忆同步批次超过 50 条上限');
+    }
+    const payload: string = JSON.stringify(req);
+    if (utf8ByteLength(payload) > MEMORY_SYNC_BATCH_MAX_BYTES) {
+      throw new MacGatewayError('invalid', '记忆同步批次超过 128 KiB 上限');
+    }
+    const raw: MemorySyncBatchResponse = this.parseJson<MemorySyncBatchResponse>(
+      await this.send('POST', '/v2/memory/batch', payload),
+    );
+    const results: MemorySyncBatchResultItem[] = [];
+    if (Array.isArray(raw.results)) {
+      for (const item of raw.results) {
+        if (item === null || item === undefined) continue;
+        const normalizedCurrent: SyncMemory | null = normalizeSyncMemory(item.current);
+        const normalizedItem: MemorySyncBatchResultItem = {
+          opId: typeof item.opId === 'string' ? item.opId : '',
+          uid: typeof item.uid === 'string' ? item.uid : '',
+          status: item.status,
+          rev: typeof item.rev === 'number' && Number.isFinite(item.rev) && item.rev >= 0
+            ? Math.floor(item.rev) : 0,
+        };
+        if (typeof item.canonicalUid === 'string' && item.canonicalUid.trim().length > 0) {
+          normalizedItem.canonicalUid = item.canonicalUid.trim();
+        }
+        if (normalizedCurrent !== null) {
+          normalizedItem.current = normalizedCurrent;
+        }
+        if (typeof item.reason === 'string' && item.reason.length > 0) {
+          normalizedItem.reason = item.reason;
+        }
+        results.push(normalizedItem);
+      }
+    }
+    const memoryRev: number = typeof raw.memoryRev === 'number' && Number.isFinite(raw.memoryRev) && raw.memoryRev >= 0
+      ? Math.floor(raw.memoryRev) : 0;
+    return { results, memoryRev };
   }
 
   private parseJson<T>(raw: string): T {

@@ -22,6 +22,7 @@ struct MemoryRecordPage {
   @State saving: boolean = false;
   @State removing: boolean = false;
   @State restoring: boolean = false;
+  @State togglingLocalOnly: boolean = false;
   @State error: string = '';
   @State notice: string = '';
   @State sourceStatus: string = '';
@@ -52,7 +53,11 @@ struct MemoryRecordPage {
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET);
   }
   private refreshColors(): void { this.colors = new SSHUIColors(); }
-  private memoryChanged(): void { if (this.alive && this.visible && !this.saving && !this.removing && !this.restoring) this.reload(true); }
+  private memoryChanged(): void {
+    if (this.alive && this.visible && !this.saving && !this.removing && !this.restoring && !this.togglingLocalOnly) {
+      this.reload(true);
+    }
+  }
 
   private async reload(preserveDraft: boolean = false): Promise<boolean> {
     const seq: number = ++this.loadSeq;
@@ -153,10 +158,30 @@ struct MemoryRecordPage {
     } catch (error) { if (this.alive) this.error = error instanceof Error ? error.message : String(error); }
   }
 
+  private async toggleLocalOnly(nextValue: boolean): Promise<void> {
+    if (this.record === null || this.record.kind === 'topic' || this.saving || this.removing || this.restoring || this.togglingLocalOnly) return;
+    if ((this.record.localOnly === true) === nextValue) return;
+    this.togglingLocalOnly = true; this.notice = ''; this.error = '';
+    let failure: string = '';
+    try {
+      await getMemoryLibraryOps().updateLocalOnly(this.memoryId, nextValue);
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    }
+    const refreshed: boolean = await this.reload(true);
+    if (!this.alive) return;
+    if (refreshed && this.record !== null && (this.record.localOnly === true) === nextValue) {
+      this.notice = nextValue ? '已标记为仅本机保存，不会上传至云端。' : '已取消仅本机标记，将参与云端同步。';
+    }
+    if (failure.length > 0) this.error = failure;
+    this.togglingLocalOnly = false;
+  }
+
   private recordLabel(): string {
     if (this.record === null) return '';
     const status: string = (this.record.invalidatedAt ?? null) !== null ? '已作废' : this.record.archived ? '已归档' : this.record.expiresAt !== null && this.record.expiresAt <= Date.now() ? '已过期' : '有效';
-    return `#${this.record.id} · ${memoryScopeLabel(this.record.scope)} / ${memoryKindLabel(this.record.kind)} · ${status}`;
+    const localTag: string = this.record.localOnly === true ? ' · 仅本机' : '';
+    return `#${this.record.id} · ${memoryScopeLabel(this.record.scope)} / ${memoryKindLabel(this.record.kind)} · ${status}${localTag}`;
   }
 
   // 编辑卡:标识行 + 圆角文本域(r12 内边距)+ 时间戳 + 文本动作(保存/删除)
@@ -191,6 +216,16 @@ struct MemoryRecordPage {
           Text(`取代旧版本：${this.record?.supersedesIds.map((id: number): string => '#' + id).join('、') ?? ''}`)
             .fontSize(12).fontColor(this.colors.secondary).width('100%')
         }
+        Row({ space: 12 }) {
+          Column({ space: 2 }) {
+            Text('仅本机保存').fontSize(14).fontFamily(FONT_SANS_MEDIUM).fontColor(this.colors.ink)
+            Text('开启后此记忆不会同步到云端或其他设备').fontSize(12).fontColor(this.colors.secondary)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Toggle({ type: ToggleType.Switch, isOn: this.record?.localOnly === true })
+            .selectedColor(this.accentColor)
+            .enabled(!this.saving && !this.removing && !this.restoring && !this.togglingLocalOnly)
+            .onChange((isOn: boolean): void => { this.toggleLocalOnly(isOn); })
+        }.width('100%').padding({ top: 4, bottom: 4 }).alignItems(VerticalAlign.Center)
         if (this.record !== null && !isActiveMemoryRecord(this.record, Date.now())) {
           Row() {
             Text(this.restoring ? '恢复中…' : '恢复记忆').fontSize(14).fontColor(this.accentColor)

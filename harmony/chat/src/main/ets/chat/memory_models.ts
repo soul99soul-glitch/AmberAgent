@@ -95,6 +95,14 @@ export interface MemoryRecord {
   evidence?: string | null;
   topicTitle: string | null;
   memberIds: number[];
+  // C-MEM-V1 双向同步元数据（老数据无损迁移，默认兼容值）
+  uid?: string;
+  syncedRev?: number;
+  dirty?: boolean;
+  localOnly?: boolean;
+  deleted?: boolean;
+  deletedSyncedAt?: number | null;
+  agentId?: string;
 }
 
 export const makeMemoryRecord = (
@@ -122,6 +130,15 @@ export const makeMemoryRecord = (
   evidence: opts.evidence ?? null,
   topicTitle: opts.topicTitle ?? null,
   memberIds: opts.memberIds ?? [],
+  uid: typeof opts.uid === 'string' ? opts.uid : '',
+  syncedRev: typeof opts.syncedRev === 'number' && Number.isFinite(opts.syncedRev) && opts.syncedRev >= 0
+    ? Math.floor(opts.syncedRev) : 0,
+  dirty: opts.dirty === true,
+  localOnly: opts.localOnly === true,
+  deleted: opts.deleted === true,
+  deletedSyncedAt: typeof opts.deletedSyncedAt === 'number' && Number.isFinite(opts.deletedSyncedAt)
+    ? opts.deletedSyncedAt : null,
+  agentId: typeof opts.agentId === 'string' && opts.agentId.trim().length > 0 ? opts.agentId.trim() : undefined,
 });
 
 // ===== MemoryCandidate(MemoryModels.kt:90-105)=====

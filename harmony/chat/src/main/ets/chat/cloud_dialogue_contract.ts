@@ -133,6 +133,8 @@ export interface CloudDialogueEventsPage {
   nextCursor: number;
   // C-SOUL-V1: 轮询顺带返回最新 soulRevision
   soulRevision?: number;
+  // C-MEM-V1: 轮询顺带返回最新 memoryRev（默认 0，兼容老服务端）
+  memoryRev?: number;
   conversationId?: string | null;
   epoch?: number | null;
 }

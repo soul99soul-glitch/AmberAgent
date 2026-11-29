@@ -364,7 +364,7 @@ const runMemoryExtractionGuarded = async (
     const sources = collectMemoryExtractionSources(messages, sourceIds);
     if (sources.length === 0) return;
     const related: MemoryRecord[] = (await deps.getAllActiveRecords(nowFn()))
-      .filter((record: MemoryRecord): boolean => record.kind !== 'topic' && !record.archived
+      .filter((record: MemoryRecord): boolean => record.kind !== 'topic' && !(record.deleted ?? false) && !record.archived
         && record.invalidatedAt == null && (record.expiresAt === null || record.expiresAt > nowFn()))
       .slice(-24);
     const sourceMessages: UIMessage[] = messages.filter((message: UIMessage): boolean => sourceIds.includes(message.id));

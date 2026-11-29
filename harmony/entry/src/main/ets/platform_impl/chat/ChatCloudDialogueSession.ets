@@ -108,6 +108,7 @@ export interface ChatCloudDialoguePorts {
   onLocalTasksChanged?: () => void;
   onDialogueConnected?: (connection: MacGatewayConnection) => void;
   onSoulRevision?: (soulRevision: number, connection: MacGatewayConnection) => void;
+  onMemoryRev?: (memoryRev: number, connection: MacGatewayConnection) => void;
   onCloudSuggestionEligible?: (events: CloudDialogueEvent[], replyId: string, conversationId: string) => void;
   onRequestRevision?: (prompt: string, card: CloudDialogueCardModel) => void;
 }
@@ -1283,6 +1284,10 @@ export class ChatCloudDialogueSession {
       const page: CloudDialogueEventsPage = await this.client().events(this.cursor, 100, convId);
       if (typeof page.soulRevision === 'number' && this.connection !== null && this.ports.onSoulRevision !== undefined) {
         this.ports.onSoulRevision(page.soulRevision, this.connection);
+      }
+      if (typeof page.memoryRev === 'number' && page.memoryRev > 0
+        && this.connection !== null && this.ports.onMemoryRev !== undefined) {
+        this.ports.onMemoryRev(page.memoryRev, this.connection);
       }
       let changed: boolean = false;
       if (Array.isArray(page.items) && page.items.length > 0) {

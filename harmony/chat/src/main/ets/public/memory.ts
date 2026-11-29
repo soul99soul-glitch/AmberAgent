@@ -60,12 +60,29 @@ export type {
   AssistantMemory, MemoryToolDeps, MemoryToolWriteRequest,
 } from '../chat/builtin_memory_tools.ts';
 export {
-  appendMemoryRecord, deleteMemoryRecord, memoriesOfAssistant,
+  appendMemoryRecord, deleteMemoryRecord, tombstoneMemoryRecord, memoriesOfAssistant,
   memoryBucketForScope, memoryKindForBucketAdd, memoryRecordToAssistantMemory,
   memoryScopeForBucket, nextMemoryId, updateMemoryRecordContent,
   MEMORY_BUCKET_GLOBAL, MEMORY_BUCKET_LONG_TERM, MEMORY_BUCKET_SHORT_TERM,
 } from '../chat/memory_write.ts';
 export type { MemoryAddParams, MemoryWriteResult } from '../chat/memory_write.ts';
+
+// ===== C-MEM-V1: 记忆双向同步纯协议与算法 =====
+export {
+  GLOBAL_MEMORY_AGENT_ID, MEMORY_SYNC_BATCH_MAX_OPS, MEMORY_SYNC_BATCH_MAX_BYTES,
+  MEMORY_SYNC_CHANGES_MAX_LIMIT, MEMORY_TOMBSTONE_RETENTION_MS, MEMORY_SYNC_LOCAL_WRITE_DEBOUNCE_MS,
+  utf8ByteLength, isSyncableMemoryScope, isSyncableMemoryKind, isGlobalMemoryRecord,
+  isMemoryInSyncScope, isMemoryEligibleForCloudPush, prepareLegacyRecordsForCloudSync,
+  toSyncMemoryPayload, normalizeSyncMemory, buildMemorySyncPushBatches,
+  applyMemoryBatchPushResults, applyRemoteMemoryChanges,
+  markUnknownUidsDirtyAfterReset, purgeExpiredConfirmedTombstones,
+} from '../chat/memory_sync.ts';
+export type {
+  SyncMemory, MemorySyncChangesResponse, MemorySyncBatchOpType, MemorySyncBatchOp,
+  MemorySyncBatchRequest, MemorySyncOpStatus, MemorySyncBatchResultItem, MemorySyncBatchResponse,
+  MemorySyncOpSnapshot, MemorySyncPushBatch, MemoryLegacyMigrationResult,
+  MemoryBatchApplyResult, MemoryRemoteApplyResult, MemoryResetMarkResult, MemoryTombstonePurgeResult,
+} from '../chat/memory_sync.ts';
 
 // ===== D-085d:记忆抽取(MemoryExtractionPrompt/MemoryExtractor) =====
 export { buildMemoryExtractionPrompt } from '../chat/memory_extraction_prompt.ts';

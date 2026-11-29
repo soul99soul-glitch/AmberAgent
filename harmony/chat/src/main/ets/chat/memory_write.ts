@@ -14,6 +14,7 @@
 // 全部为数组变换(存储无关);entry JSON 文件层读写 + 串行化在 MemoryStore.ets。
 
 import type { AssistantMemory } from './builtin_memory_tools.ts';
+import { newId } from './ids.ts';
 import type { MemoryKind, MemoryRecord, MemoryScope } from './memory_models.ts';
 import { makeMemoryRecord } from './memory_models.ts';
 import { invalidateMemoryTopicsForSource, pruneMemoryTopics } from './memory_topics.ts';
@@ -56,6 +57,9 @@ export interface MemoryAddParams {
   reinforcementCount?: number;
   lastReinforcedAt?: number | null;
   lastReinforcementSource?: string | null;
+  localOnly?: boolean;
+  uid?: string;
+  agentId?: string;
 }
 
 export interface MemoryWriteResult {
@@ -84,12 +88,21 @@ export const appendMemoryRecord = (
   for (const id of (params.supersedesIds ?? [])) {
     if (supersedes.indexOf(id) < 0) supersedes.push(id);
   }
+  const resolvedAssistantId: string = params.assistantId ?? memoryBucketForScope(params.scope);
+  const localOnly: boolean = params.localOnly === true;
+  const resolvedUid: string = typeof params.uid === 'string' && params.uid.trim().length > 0
+    ? params.uid.trim() : newId();
+  const isGlobalScope: boolean = (params.scope === 'core' || params.scope === 'long_term')
+    && (params.agentId === undefined || params.agentId.trim().length === 0 || params.agentId.trim() === 'global')
+    && (resolvedAssistantId === '' || resolvedAssistantId === 'global'
+      || resolvedAssistantId === MEMORY_BUCKET_GLOBAL || resolvedAssistantId === MEMORY_BUCKET_LONG_TERM
+      || resolvedAssistantId === '0950e2dc-9bd5-4801-afa3-aa887aa36b4e');
   const record: MemoryRecord = makeMemoryRecord({
     id: allocatedId,
     content: params.content,
     scope: params.scope,
     kind: params.kind,
-    assistantId: params.assistantId ?? memoryBucketForScope(params.scope),
+    assistantId: resolvedAssistantId,
     sourceConversationId: params.sourceConversationId ?? null,
     sourceMessageIds: params.sourceMessageIds ?? [],
     supersedesIds: supersedes,
@@ -104,6 +117,13 @@ export const appendMemoryRecord = (
     createdAt: now,
     updatedAt: now,
     lastUsedAt: null,
+    uid: resolvedUid,
+    syncedRev: 0,
+    dirty: !localOnly && isGlobalScope,
+    localOnly,
+    deleted: false,
+    deletedSyncedAt: null,
+    agentId: params.agentId,
   });
   return { records: [...records, record], record };
 };
@@ -112,13 +132,24 @@ export const appendMemoryRecord = (
 export const updateMemoryRecordContent = (
   records: MemoryRecord[], id: number, content: string, now: number,
 ): MemoryWriteResult => {
-  const index: number = records.findIndex((r: MemoryRecord): boolean => r.id === id);
+  const index: number = records.findIndex((r: MemoryRecord): boolean => r.id === id && !(r.deleted ?? false));
   if (index < 0) throw new Error(`Memory record #${id} not found`);
   if (records[index].kind === 'topic') throw new Error('主题摘要只读，请重新聚合');
-  const updated: MemoryRecord = { ...records[index], content, updatedAt: now };
+  const existing: MemoryRecord = records[index];
+  const uid: string = (existing.uid ?? '').trim().length > 0 ? (existing.uid ?? '') : newId();
+  const changed: boolean = existing.content !== content;
+  const shouldDirty: boolean = changed && !(existing.localOnly ?? false)
+    && (existing.scope === 'core' || existing.scope === 'long_term');
+  const updated: MemoryRecord = {
+    ...existing,
+    content,
+    updatedAt: now,
+    uid,
+    dirty: existing.dirty === true || shouldDirty,
+  };
   const next: MemoryRecord[] = [...records];
   next[index] = updated;
-  return { records: records[index].content === content ? next
+  return { records: !changed ? next
     : invalidateMemoryTopicsForSource(next, id, now), record: updated };
 };
 
@@ -130,6 +161,31 @@ export const deleteMemoryRecord = (
     throw new Error('删除主题请使用主题专用操作');
   }
   const next: MemoryRecord[] = records.filter((record: MemoryRecord): boolean => record.id !== id);
+  return pruneMemoryTopics(invalidateMemoryTopicsForSource(next, id, now), now).records;
+};
+
+// C-MEM-V1: UI 与写路径删除改为墓碑（deleted=true, dirty=true），云端确认满 30 天后再物理清理
+export const tombstoneMemoryRecord = (
+  records: MemoryRecord[], id: number, now: number = Date.now(),
+): MemoryRecord[] => {
+  const index: number = records.findIndex((record: MemoryRecord): boolean => record.id === id);
+  if (index < 0) return records;
+  const existing: MemoryRecord = records[index];
+  if (existing.kind === 'topic') {
+    throw new Error('删除主题请使用主题专用操作');
+  }
+  if (existing.deleted === true) return records;
+  const uid: string = (existing.uid ?? '').trim().length > 0 ? (existing.uid ?? '') : newId();
+  const tombstoned: MemoryRecord = {
+    ...existing,
+    uid,
+    deleted: true,
+    dirty: true,
+    deletedSyncedAt: null,
+    updatedAt: now,
+  };
+  const next: MemoryRecord[] = [...records];
+  next[index] = tombstoned;
   return pruneMemoryTopics(invalidateMemoryTopicsForSource(next, id, now), now).records;
 };
 
@@ -149,7 +205,7 @@ export const memoryRecordToAssistantMemory = (record: MemoryRecord): AssistantMe
 export const memoriesOfAssistant = (
   records: MemoryRecord[], assistantId: string,
 ): AssistantMemory[] => records
-  .filter((r: MemoryRecord): boolean => r.assistantId === assistantId && r.kind !== 'topic')
+  .filter((r: MemoryRecord): boolean => r.assistantId === assistantId && r.kind !== 'topic' && !(r.deleted ?? false))
   .map(memoryRecordToAssistantMemory);
 
 // upsertRecord(:135-143)+ toEntity(:247-263)映射 —
@@ -191,6 +247,13 @@ export const upsertMemoryRecord = (
     invalidatedAt: record.invalidatedAt ?? null,
     topicTitle: record.topicTitle ?? null,
     memberIds: record.memberIds ?? [],
+    uid: (record.uid ?? '').trim().length > 0 ? record.uid : (original?.uid ?? newId()),
+    syncedRev: record.syncedRev ?? original?.syncedRev ?? 0,
+    dirty: record.dirty ?? true,
+    localOnly: record.localOnly ?? original?.localOnly ?? false,
+    deleted: record.deleted ?? original?.deleted ?? false,
+    deletedSyncedAt: record.deletedSyncedAt ?? original?.deletedSyncedAt ?? null,
+    agentId: record.agentId ?? original?.agentId,
   });
   if (record.id === 0) {
     const withId: MemoryRecord = { ...mapped, id: allocatedId };

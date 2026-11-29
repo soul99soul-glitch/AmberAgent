@@ -4,7 +4,7 @@ export const MEMORY_PROMOTION_AGE_MS: number = 14 * 86400000;
 export const MEMORY_IDLE_ARCHIVE_AGE_MS: number = 30 * 86400000;
 
 export const isMemoryActive = (record: MemoryRecord, now: number): boolean =>
-  !record.archived && (record.invalidatedAt ?? null) === null
+  !(record.deleted ?? false) && !record.archived && (record.invalidatedAt ?? null) === null
   && (record.expiresAt === null || record.expiresAt > now);
 
 export const canPromoteMemory = (record: MemoryRecord, now: number): boolean => {

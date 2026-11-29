@@ -3,7 +3,8 @@ import type { MemoryRecord } from '@amber/chat-domain';
 export type MemoryListFilter = 'active' | 'archived' | 'all';
 
 export const isActiveMemoryRecord = (record: MemoryRecord, now: number): boolean =>
-  !record.archived && (record.invalidatedAt ?? null) === null && (record.expiresAt === null || record.expiresAt > now);
+  !(record.deleted ?? false) && !record.archived && (record.invalidatedAt ?? null) === null
+  && (record.expiresAt === null || record.expiresAt > now);
 
 export const countActiveMemories = (records: MemoryRecord[], now: number): number =>
   records.filter((record: MemoryRecord): boolean => record.kind !== 'topic' && isActiveMemoryRecord(record, now)).length;
@@ -34,7 +35,7 @@ export const filterMemoryRecords = (records: MemoryRecord[], filter: MemoryListF
   now: number): MemoryRecord[] => {
   const term: string = query.trim().toLowerCase();
   return records.filter((record: MemoryRecord): boolean => {
-    if (record.kind === 'topic') return false;
+    if (record.kind === 'topic' || record.deleted === true) return false;
     const active: boolean = isActiveMemoryRecord(record, now);
     if (filter === 'active' && !active || filter === 'archived' && active) return false;
     const searchable: string = `${record.content} ${record.evidence ?? ''} ${record.id} ${record.scope} ${record.kind} ` +

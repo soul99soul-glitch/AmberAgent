@@ -61,6 +61,7 @@ const normalizeForDedup = (text: string): string => {
 };
 
 const isPortraitEligibleRecord = (record: MemoryRecord, nowMs: number): boolean => {
+  if (record.deleted === true) return false;
   if (record.archived) return false;
   if (record.invalidatedAt !== undefined && record.invalidatedAt !== null && record.invalidatedAt > 0) {
     return false;

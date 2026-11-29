@@ -11,12 +11,12 @@ import type {
 } from '@amber/chat-domain';
 
 import {
-  appendMemoryRecord, deleteMemoryRecord, filterActiveMemoryRecords, memoriesOfAssistant,
+  appendMemoryRecord, deleteMemoryRecord, tombstoneMemoryRecord, filterActiveMemoryRecords, memoriesOfAssistant,
   memoryRecordToAssistantMemory, touchMemoryRecords, updateMemoryRecordContent,
   applyMemoryExtractionActions, reinforceMemoryRecords, restoreMemoryRecord, isMemoryActive, makeMemoryEvent,
   applyMemoryTopicSuggestions, makeMemoryRecord, pruneMemoryTopics, memoryProfileSources, buildMemoryProfile,
   nearDuplicateCandidates, planConfirmedMemoryMerges, remapMemoryProfileItems, invalidateMemoryTopicsForSource,
-  nextMemoryId,
+  nextMemoryId, newId, isMemoryInSyncScope,
 } from '@amber/chat-domain';
 import { writeTextFileAtomic, readGuardedJson } from './AtomicJsonFile.ets';
 import type { GuardedJsonRead } from './AtomicJsonFile.ets';
@@ -179,6 +179,76 @@ const enqueueWrite = <T>(op: () => Promise<T>): Promise<T> => {
   return next;
 };
 
+// C-MEM-V1 本地变更监听（I2：仅本地写路径触发；fromSync 写库绝不触发，且不引入循环依赖）
+const localMutationListeners: Array<() => void> = [];
+
+export const registerMemoryLocalMutationListener = (listener: () => void): (() => void) => {
+  if (localMutationListeners.indexOf(listener) < 0) {
+    localMutationListeners.push(listener);
+  }
+  return (): void => {
+    const idx: number = localMutationListeners.indexOf(listener);
+    if (idx >= 0) localMutationListeners.splice(idx, 1);
+  };
+};
+
+const notifyLocalMemoryMutation = (): void => {
+  const snapshot: Array<() => void> = localMutationListeners.slice();
+  for (const listener of snapshot) {
+    try {
+      listener();
+    } catch (_e) {
+      // 监听异常不阻断本地写盘
+    }
+  }
+};
+
+export interface MemorySyncStoreMutation<T> {
+  records: MemoryRecord[];
+  changed: boolean;
+  result: T;
+}
+
+export interface MemorySyncStorePort {
+  readAllIncludingTombstones: () => Promise<MemoryRecord[]>;
+  mutateFromSync: <T>(
+    mutator: (records: MemoryRecord[], allocateId: () => number) => MemorySyncStoreMutation<T>,
+  ) => Promise<T>;
+}
+
+const readAllLive = async (): Promise<MemoryRecord[]> =>
+  (await readAll()).filter((record: MemoryRecord): boolean => !(record.deleted ?? false));
+
+const readAllLiveForWrite = async (): Promise<MemoryRecord[]> =>
+  (await readAllForWrite()).filter((record: MemoryRecord): boolean => !(record.deleted ?? false));
+
+// I2: fromSync 专用的静默写库通道，不置 dirty、不触发本地变更监听
+const saveRecordsFromSync = async (snapshot: MemorySnapshot, records: MemoryRecord[]): Promise<void> => {
+  const next: MemoryRecord[] = pruneMemoryTopics(records, Date.now()).records;
+  await writeAll(snapshot, next);
+  publishMemoryRevision();
+  try {
+    const profile: MemoryProfile | null = await refreshMemoryProfile(next, Date.now());
+    await syncMemoryDocuments(next, Date.now(), profile);
+  } catch (_e) {
+    // 同步落盘的派生文档刷新失败不回滚、不阻断同步游标推进
+  }
+};
+
+export const getMemorySyncStorePort = (): MemorySyncStorePort => ({
+  readAllIncludingTombstones: readAll,
+  mutateFromSync: <T>(
+    mutator: (records: MemoryRecord[], allocateId: () => number) => MemorySyncStoreMutation<T>,
+  ): Promise<T> => enqueueWrite(async (): Promise<T> => {
+    const snapshot: MemorySnapshot = await readSnapshotForWrite();
+    const out: MemorySyncStoreMutation<T> = mutator(snapshot.records, (): number => allocateMemoryId(snapshot));
+    if (out.changed) {
+      await saveRecordsFromSync(snapshot, out.records);
+    }
+    return out.result;
+  }),
+});
+
 // MemoryReadRepository 实现(MemoryRepository.kt:69-72 getActiveRecords +
 //   :149-153 touchMemories 空 ids no-op)
 export const getMemoryReadRepository = (): MemoryReadRepository => ({
@@ -209,6 +279,7 @@ const addMemory = (params: MemoryAddParams): Promise<MemoryRecord> =>
     const snapshot: MemorySnapshot = await readSnapshotForWrite();
     const out = appendMemoryRecord(snapshot.records, params, Date.now(), allocateMemoryId(snapshot));
     await saveRecords(snapshot, out.records);
+    notifyLocalMemoryMutation();
     return out.record;
   });
 
@@ -218,24 +289,32 @@ const updateContent = (id: number, content: string): Promise<MemoryRecord> =>
     const snapshot: MemorySnapshot = await readSnapshotForWrite();
     const out = updateMemoryRecordContent(snapshot.records, id, content, Date.now());
     await saveRecords(snapshot, out.records);
+    notifyLocalMemoryMutation();
     return out.record;
   });
 
-// deleteMemory(:145-147)— 未命中 no-op
+// C-MEM-V1: UI / 写路径硬删除改为墓碑（deleted=true, dirty=true），云端确认满 30 天后再本地物理清理
 const deleteMemory = (id: number): Promise<void> =>
   enqueueWrite(async (): Promise<void> => {
     const snapshot: MemorySnapshot = await readSnapshotForWrite();
-    await saveRecords(snapshot, deleteMemoryRecord(snapshot.records, id));
+    const next: MemoryRecord[] = tombstoneMemoryRecord(snapshot.records, id, Date.now());
+    if (next !== snapshot.records) {
+      await saveRecords(snapshot, next);
+      notifyLocalMemoryMutation();
+    }
   });
 
 const updatePinned = (id: number, pinned: boolean): Promise<MemoryRecord> =>
   enqueueWrite(async (): Promise<MemoryRecord> => {
     const snapshot: MemorySnapshot = await readSnapshotForWrite();
     const all: MemoryRecord[] = snapshot.records;
-    const index: number = all.findIndex((r: MemoryRecord): boolean => r.id === id);
+    const index: number = all.findIndex((r: MemoryRecord): boolean => r.id === id && !(r.deleted ?? false));
     if (index < 0) throw new Error(`Memory record #${id} not found`);
     const row: MemoryRecord = all[index];
     if (row.kind === 'topic') throw new Error('主题为自动生成的只读记忆');
+    const changed: boolean = row.pinned !== pinned;
+    const uid: string = (row.uid ?? '').trim().length > 0 ? (row.uid ?? '') : newId();
+    const shouldDirty: boolean = changed && !(row.localOnly ?? false) && isMemoryInSyncScope(row);
     const updated: MemoryRecord = {
       id: row.id, content: row.content, scope: row.scope, kind: row.kind,
       assistantId: row.assistantId, sourceConversationId: row.sourceConversationId,
@@ -247,10 +326,46 @@ const updatePinned = (id: number, pinned: boolean): Promise<MemoryRecord> =>
       evidence: row.evidence, invalidatedAt: row.invalidatedAt,
       reinforcementCount: row.reinforcementCount, lastReinforcedAt: row.lastReinforcedAt,
       lastReinforcementSource: row.lastReinforcementSource,
+      uid, syncedRev: row.syncedRev ?? 0, dirty: row.dirty === true || shouldDirty,
+      localOnly: row.localOnly === true, deleted: false, deletedSyncedAt: null, agentId: row.agentId,
     };
     const next: MemoryRecord[] = [...all];
     next[index] = updated;
     await saveRecords(snapshot, next);
+    if (changed) notifyLocalMemoryMutation();
+    return updated;
+  });
+
+const updateLocalOnly = (id: number, localOnly: boolean): Promise<MemoryRecord> =>
+  enqueueWrite(async (): Promise<MemoryRecord> => {
+    const snapshot: MemorySnapshot = await readSnapshotForWrite();
+    const all: MemoryRecord[] = snapshot.records;
+    const index: number = all.findIndex((r: MemoryRecord): boolean => r.id === id && !(r.deleted ?? false));
+    if (index < 0) throw new Error(`Memory record #${id} not found`);
+    const row: MemoryRecord = all[index];
+    if (row.kind === 'topic') throw new Error('主题为自动生成的只读记忆');
+    const wasLocalOnly: boolean = row.localOnly === true;
+    if (wasLocalOnly === localOnly) return row;
+    const uid: string = (row.uid ?? '').trim().length > 0 ? (row.uid ?? '') : newId();
+    const shouldDirty: boolean = !localOnly && isMemoryInSyncScope(row);
+    const updated: MemoryRecord = {
+      id: row.id, content: row.content, scope: row.scope, kind: row.kind,
+      assistantId: row.assistantId, sourceConversationId: row.sourceConversationId,
+      sourceMessageIds: row.sourceMessageIds, supersedesIds: row.supersedesIds,
+      expiresAt: row.expiresAt, confidence: row.confidence, pinned: row.pinned,
+      archived: row.archived, createdAt: row.createdAt, updatedAt: Date.now(),
+      lastUsedAt: row.lastUsedAt,
+      topicTitle: row.topicTitle, memberIds: row.memberIds,
+      evidence: row.evidence, invalidatedAt: row.invalidatedAt,
+      reinforcementCount: row.reinforcementCount, lastReinforcedAt: row.lastReinforcedAt,
+      lastReinforcementSource: row.lastReinforcementSource,
+      uid, syncedRev: row.syncedRev ?? 0, dirty: localOnly ? false : (row.dirty === true || shouldDirty),
+      localOnly, deleted: false, deletedSyncedAt: null, agentId: row.agentId,
+    };
+    const next: MemoryRecord[] = [...all];
+    next[index] = updated;
+    await saveRecords(snapshot, next);
+    if (!localOnly && shouldDirty) notifyLocalMemoryMutation();
     return updated;
   });
 
@@ -356,7 +471,10 @@ const applyExtractionActions = (actions: MemoryExtractionAction[], now: number, 
     if (beforeCommit !== undefined) await beforeCommit();
     const out: MemoryExtractionApplyResult = applyMemoryExtractionActions(snapshot.records, actions,
       Math.max(now, Date.now()), (): number => allocateMemoryId(snapshot));
-    if (out.changed) await saveRecords(snapshot, out.records);
+    if (out.changed) {
+      await saveRecords(snapshot, out.records);
+      notifyLocalMemoryMutation();
+    }
     return out;
   });
 
@@ -402,6 +520,7 @@ const restoreMemory = (id: number): Promise<void> => enqueueWrite(async (): Prom
   const now: number = Date.now();
   const next: MemoryRecord[] = restoreMemoryRecord(snapshot.records, id, now);
   await saveRecords(snapshot, next);
+  notifyLocalMemoryMutation();
   const events: MemoryEvent[] = await requireArrayForWrite<MemoryEvent>(memoryPath(EVENTS_FILE));
   const fields: MemoryChangeEventFields = {
     type: 'memory_restored', memoryId: id, message: '用户恢复记忆', createdAt: now,
@@ -423,18 +542,20 @@ export interface MemoryLibraryOps {
   getRecentEvents: (limit: number) => Promise<MemoryEvent[]>;
   listBucketRecords: (bucket: string) => Promise<MemoryRecord[]>;
   updatePinned: (id: number, pinned: boolean) => Promise<MemoryRecord>;
+  updateLocalOnly: (id: number, localOnly: boolean) => Promise<MemoryRecord>;
 }
 
 export const getMemoryLibraryOps = (): MemoryLibraryOps => ({
-  getAllRecords: readAllForWrite,
+  getAllRecords: readAllLiveForWrite,
   restoreMemory,
   listBucket: listMemoriesOfAssistant,
   listBucketRecords: async (bucket: string): Promise<MemoryRecord[]> =>
-    (await readAll()).filter((record: MemoryRecord): boolean => record.assistantId === bucket),
+    (await readAllLive()).filter((record: MemoryRecord): boolean => record.assistantId === bucket),
   addMemory,
   updateContent,
   deleteMemory,
   updatePinned,
+  updateLocalOnly,
   getRecentEvents,
 });
 
@@ -470,7 +591,10 @@ const applyMemoryOptimization = (baseline: MemoryRecord[], suggestions: MemoryTo
       changed: topic.changed || merges.length > 0, staleCount: topic.staleCount,
       rejectedReasons: topic.rejectedReasons, profileUpdated: profile !== null,
       mergedIds: merges.map((merge: MemorySemanticMerge): number => merge.loser.id) };
-    if (out.changed) await saveRecords(snapshot, out.records, out);
+    if (out.changed) {
+      await saveRecords(snapshot, out.records, out);
+      if (merges.length > 0) notifyLocalMemoryMutation();
+    }
     if (profile !== null) {
       await writeMemoryProfile(profile);
       publishMemoryRevision();

@@ -22,6 +22,11 @@ import type { ThemePack } from '../design/theme_packs.ets';
 import { registerAmberFonts, registerAmberFontsFor } from '../design/fonts.ets';
 import { syncMacGatewayPushTokenOnLaunch } from '../platform_impl/MacGatewayClient.ets';
 import { hydrateAgentSoulOnForeground, notifyAgentSoulNetworkRecovered } from '../platform_impl/AgentSoulSync.ets';
+import {
+  ensureMemorySyncInitialized,
+  notifyMemorySyncNetworkRecovered,
+  syncMemoryOnForeground,
+} from '../platform_impl/MemorySync.ets';
 import { setGenerationKeepAliveBackground, disposeGenerationKeepAlive } from '../platform_impl/BackgroundGenerationKeepAlive.ets';
 import { hydrateWorkspaceCustomDir, activateWorkspaceCustomDir, currentWorkspaceCustomDir } from '../platform_impl/WorkspaceStore.ets';
 import { warmMediaCache } from '../platform_impl/MediaCache.ets';
@@ -149,6 +154,7 @@ export default class EntryAbility extends UIAbility {
       const netCon: connection.NetConnection = connection.createNetConnection();
       netCon.on('netAvailable', (): void => {
         notifyAgentSoulNetworkRecovered();
+        notifyMemorySyncNetworkRecovered();
       });
       netCon.register((error: BusinessError): void => {
         if (error !== undefined && error !== null) {
@@ -213,6 +219,7 @@ export default class EntryAbility extends UIAbility {
       // D-130:AmberAgentApp.kt:216-224 — 启动 fire-and-forget 重排 cron 任务
       //   (内部已 catch + hilog;应用存活期定时器重新武装)
       rescheduleCronTasksOnStartup();
+      ensureMemorySyncInitialized();
     }
   }
 
@@ -391,6 +398,7 @@ export default class EntryAbility extends UIAbility {
     if (getProductKind() === 'agent') {
       getMemoryTopicCoordinator().foreground();
       hydrateAgentSoulOnForeground();
+      syncMemoryOnForeground();
     }
     // 后台生成保活对称释放(回到前台即不需要长时任务;desired 先行再串行停止)
     setGenerationKeepAliveBackground(this.context, false).catch((): void => {});

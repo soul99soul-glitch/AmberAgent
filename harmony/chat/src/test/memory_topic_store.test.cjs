@@ -249,7 +249,10 @@ test('actual topic source/model/document chain is durable, idempotent, guarded a
       else await restartedLibrary.deleteMemory(row.id);
     }
     const empty = JSON.parse(await fsp.readFile(sourcePath, 'utf8'));
-    assert.deepEqual(empty.records, []); assert.equal(empty.lastId, replacement.id);
+    // C-MEM-V1: UI/写路径删除改为墓碑（deleted=true, dirty=true），对读取面隐藏并保留 lastId 高水位
+    assert.equal((await restartedLibrary.getAllRecords()).length, 0);
+    assert.ok(empty.records.every(row => row.deleted === true && row.dirty === true));
+    assert.equal(empty.lastId, replacement.id);
     cache.delete('./MemoryStore.ets');
     const emptyRestart = load('./MemoryStore.ets');
     const sourceSnapshot = await fsp.readFile(sourcePath, 'utf8');

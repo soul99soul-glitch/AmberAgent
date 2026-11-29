@@ -110,6 +110,12 @@ export const planConfirmedMemoryMerges = (
     const archived: MemoryRecord = makeMemoryRecord(loser);
     archived.archived = true;
     archived.updatedAt = now;
+    if (!(archived.localOnly ?? false) && (archived.scope === 'core' || archived.scope === 'long_term')) {
+      archived.dirty = true;
+    }
+    if (!(merged.localOnly ?? false) && (merged.scope === 'core' || merged.scope === 'long_term')) {
+      merged.dirty = true;
+    }
     merges.push({ winner: merged, loser: archived });
     consumed.add(a.id);
     consumed.add(b.id);
