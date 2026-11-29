@@ -48,7 +48,6 @@ import com.composables.icons.lucide.Sparkles
 import app.amber.agent.R
 import app.amber.agent.Screen
 import app.amber.feature.ui.components.ds.amberCanvas
-import app.amber.core.settings.AgentOperationPreviewMode
 import app.amber.core.settings.MAX_AGENT_TOOL_LOOP_STEPS
 import app.amber.core.settings.MIN_AGENT_TOOL_LOOP_STEPS
 import app.amber.feature.ui.components.nav.BackButton
@@ -78,7 +77,6 @@ fun SettingAgentExecutionPage(vm: SettingVM = koinViewModel()) {
     // 384 保留：已有用户可能正停在该值，删掉会让 Select 找不到选项。
     val toolLoopStepOptions = remember { listOf(64, 128, 256, 384, 512, 1024, 2048, 8192) }
     val retryCountOptions = remember { listOf(1, 2, 3, 5) }
-    val operationPreviewModeOptions = remember { AgentOperationPreviewMode.entries }
     val liveRefreshOptions = remember { listOf(1_000L, 1_500L, 2_000L, 3_000L) }
     val liveMaxNodeOptions = remember { listOf(80, 120, 180, 240) }
     // 手机自控白名单是 screen_run_goal 唯一可进入的应用集合，用户必须能看见并撤销。
@@ -156,44 +154,6 @@ fun SettingAgentExecutionPage(vm: SettingVM = koinViewModel()) {
                 SettingCardGroup(
                     title = stringResource(R.string.setting_agent_execution_display_section),
                 ) {
-                    item(
-                        leadingContent = { SettingTileIcon(Lucide.SearchCheck) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_agent_operation_preview)) },
-                        supportingContent = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(stringResource(R.string.setting_page_agent_operation_preview_desc))
-                                SettingSegmentedChoice(
-                                    options = operationPreviewModeOptions,
-                                    selected = settings.agentRuntime.operationPreviewMode,
-                                    onSelected = { mode ->
-                                        vm.updateSettings { current ->
-                                            current.copy(
-                                                agentRuntime = current.agentRuntime.copy(
-                                                    operationPreviewMode = mode
-                                                )
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    label = { mode ->
-                                        Text(
-                                            when (mode) {
-                                                AgentOperationPreviewMode.ALWAYS ->
-                                                    stringResource(R.string.setting_page_agent_operation_preview_always)
-
-                                                AgentOperationPreviewMode.AUTO ->
-                                                    stringResource(R.string.setting_page_agent_operation_preview_auto)
-
-                                                AgentOperationPreviewMode.HIDDEN ->
-                                                    stringResource(R.string.setting_page_agent_operation_preview_hidden)
-                                            },
-                                            maxLines = 1,
-                                        )
-                                    },
-                                )
-                            }
-                        },
-                    )
                     item(
                         leadingContent = { SettingTileIcon(Lucide.Sparkles) },
                         supportingContent = { Text(stringResource(R.string.setting_page_agent_generative_ui_desc)) },

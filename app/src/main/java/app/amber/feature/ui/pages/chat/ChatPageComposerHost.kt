@@ -283,7 +283,12 @@ internal fun ChatPageComposerHost(
     val visibleConfigurationIssue = configurationIssue?.takeIf {
         !loading && (inputState.isEditing() || !inputActions.canSendWithoutChatModel())
     }
+    val visibleSandboxActivity = sandboxActivity?.takeUnless {
+        (it.toolName == "agent_idle") ||
+            (it.runtime == "WebMount" && conversationWebMountSessions.isNotEmpty())
+    }
     val suggestionsEligible = visibleConfigurationIssue == null &&
+        visibleSandboxActivity == null &&
         !loading && !suggestionsPaused && !modelPickerOpen &&
         !inputHasContent && !inputState.isEditing()
 
@@ -399,10 +404,7 @@ internal fun ChatPageComposerHost(
             onToggleSearch = {
                 onUpdateSettings(setting.copy(enableWebSearch = !enableWebSearch))
             },
-            sandboxActivity = sandboxActivity?.takeUnless {
-                (it.toolName == "agent_idle") ||
-                    (it.runtime == "WebMount" && conversationWebMountSessions.isNotEmpty())
-            },
+            sandboxActivity = visibleSandboxActivity,
             onOpenSandbox = onOpenSandbox,
             onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
             onPreviousSandbox = onPreviousSandbox,

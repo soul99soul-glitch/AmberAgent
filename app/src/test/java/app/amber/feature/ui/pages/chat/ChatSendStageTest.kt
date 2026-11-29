@@ -275,6 +275,29 @@ class ChatSendStageTest {
         assertEquals(160, stage.updateViewportHeight(1000))
         stage.onUserDrag()
         assertFalse(stage.isActive)
+        // Spacer stays frozen during the active drag frame, then clears once scroll settles.
+        assertEquals(160, stage.spacerPx)
+        stage.clearFrozenSpacer()
+        assertEquals(0, stage.spacerPx)
+    }
+
+    @Test
+    fun clearFrozenSpacerDoesNotDropActiveStageSpacerAndReclaimsInactiveSpacer() {
+        val stage = ChatSendStageState()
+        stage.onSubmitAccepted(SendStageIntent("local", "conv-1", 1L, Uuid.random()))
+        stage.onUserNodeAppeared("u1")
+        stage.updateViewportHeight(800)
+        assertEquals(600, stage.updateTurnHeight(200))
+
+        // Active stage keeps spacer intact.
+        stage.clearFrozenSpacer()
+        assertEquals(600, stage.spacerPx)
+
+        // After user drag exits stage, clearing frozen spacer immediately reclaims bottom height.
+        stage.onUserDrag()
+        assertFalse(stage.isActive)
+        stage.clearFrozenSpacer()
+        assertEquals(0, stage.spacerPx)
     }
 
     @Test

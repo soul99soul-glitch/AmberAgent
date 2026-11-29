@@ -54,11 +54,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.amber.agent.R
 import app.amber.ai.ui.UIMessagePart
-import app.amber.core.automation.PhoneAutomationTakeoverController
 import app.amber.core.utils.JsonInstant
 import app.amber.feature.runtime.SandboxActivityUiState
 import app.amber.feature.runtime.ToolActivityStatus
-import app.amber.feature.ui.components.ai.SandboxPhoneTakeoverBanner
 import app.amber.feature.ui.components.ai.SandboxSheetHeader
 import app.amber.feature.ui.components.ai.SandboxToolActivityContent
 import app.amber.feature.ui.components.message.AgentToolCallCapsule
@@ -293,28 +291,6 @@ class Phase5UiAccessibilityMatrixScreenshotTest {
     private fun ChatMainSurfacePreview() {
         val tokens = LocalAmberTokens.current
         val chatTheme = LocalChatTheme.current
-        val takeoverController = remember {
-            PhoneAutomationTakeoverController().apply {
-                startSession(
-                    runId = "run-p5",
-                    packageName = "com.tencent.mm",
-                    goal = "发送项目进度报告",
-                    maxSteps = 4,
-                )
-                confirmPaused(
-                    interceptedSensitiveAction = "点击「确认转账并发送回执」",
-                    controller = null,
-                )
-            }
-        }
-        val runningScreenActivity = remember {
-            SandboxActivityUiState(
-                toolCallId = "call-p5",
-                toolName = "screen_run_goal",
-                title = "执行屏幕目标：发送项目进度报告",
-                status = ToolActivityStatus.RUNNING,
-            )
-        }
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -336,13 +312,7 @@ class Phase5UiAccessibilityMatrixScreenshotTest {
                 summaryPreview = "上下文已自动压缩 · 保留最近 4 轮完整工具调用与关键决策",
             )
 
-            // 4. Phone Takeover Banner (responsive stacked layout at >= 1.3x font scale or < 280dp)
-            SandboxPhoneTakeoverBanner(
-                activity = runningScreenActivity,
-                takeoverController = takeoverController,
-            )
-
-            // 5. Composer bar with >= 48dp touch targets
+            // 4. Composer bar with >= 48dp touch targets
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,

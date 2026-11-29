@@ -35,7 +35,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
 import app.amber.core.settings.AgentBubbleWidthMode
-import app.amber.core.settings.AgentOperationPreviewMode
 import app.amber.core.settings.DisplaySetting
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.nav.BackButton
@@ -189,29 +188,6 @@ fun SettingAppearancePage(vm: SettingVM = koinViewModel()) {
                             )
                         },
                     )
-                    item(
-                        modifier = Modifier.settingTwoLine(),
-                        headlineContent = { Text(stringResource(R.string.setting_page_agent_operation_preview)) },
-                        supportingContent = { Text(stringResource(R.string.setting_appearance_operation_preview_desc)) },
-                        trailingContent = {
-                            OperationPreviewModeChoice(
-                                selected = settings.agentRuntime.operationPreviewMode,
-                                onSelected = { mode ->
-                                    vm.updateSettings { current ->
-                                        if (current.agentRuntime.operationPreviewMode == mode) {
-                                            current
-                                        } else {
-                                            current.copy(
-                                                agentRuntime = current.agentRuntime.copy(
-                                                    operationPreviewMode = mode,
-                                                ),
-                                            )
-                                        }
-                                    }
-                                },
-                            )
-                        },
-                    )
                 }
             }
             item("themeLibrary") {
@@ -253,53 +229,6 @@ private fun AgentBubbleWidthModeChoice(
                         shape = CircleShape,
                     )
                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                CompositionLocalProvider(
-                    LocalContentColor provides if (active) {
-                        MaterialTheme.colorScheme.onPrimary
-                    } else {
-                        colors.muted
-                    },
-                ) {
-                    Text(label, style = app.amber.feature.ui.theme.LocalAmberType.current.meta)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun OperationPreviewModeChoice(
-    selected: AgentOperationPreviewMode,
-    onSelected: (AgentOperationPreviewMode) -> Unit,
-) {
-    val colors = workspaceColors()
-    val options = listOf(
-        AgentOperationPreviewMode.HIDDEN to stringResource(R.string.setting_page_agent_operation_preview_hidden),
-        AgentOperationPreviewMode.AUTO to stringResource(R.string.setting_page_agent_operation_preview_auto),
-        AgentOperationPreviewMode.ALWAYS to stringResource(R.string.setting_page_agent_operation_preview_always),
-    )
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        options.forEach { (mode, label) ->
-            val active = mode == selected
-            Box(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .testTag("operation-preview-mode-${mode.name}")
-                    .clickable { onSelected(mode) }
-                    .background(
-                        if (active) MaterialTheme.colorScheme.primary else colors.row,
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = if (active) MaterialTheme.colorScheme.primary else colors.hairline,
-                        shape = CircleShape,
-                    )
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 CompositionLocalProvider(

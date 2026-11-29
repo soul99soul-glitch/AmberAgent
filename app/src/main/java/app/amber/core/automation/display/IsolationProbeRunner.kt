@@ -183,7 +183,7 @@ internal object IsolationProbeChannel {
  * Orchestrates the device-local dual-display isolation self-test (R3 L12).
  *
  * Procedure:
- * 1. Create a virtual display (720x1600 / 320dpi) via the active UID 2000 helper with all mandatory flags.
+ * 1. Create a virtual display (720x1280 / 320dpi) via the active UID 2000 helper with all mandatory flags.
  * 2. Launch [IsolationProbeTargetActivity] onto that virtual display.
  * 3. Verify rendered frame marker color via [VirtualDisplayFrameSource].
  * 4. Inject 20 taps, Chinese `ACTION_SET_TEXT`, and BACK into the virtual display while Display 0 holds focus.
@@ -216,7 +216,9 @@ class IsolationProbeRunner(
         val (token, expectedRgb) = IsolationProbeChannel.resetForNewRun()
         val runId = "isolation-probe-$token"
         if (!hostActivity.hasMainInputFocus()) IsolationProbeChannel.recordMainFocusLost("initial_no_focus")
-        onProgress("1/6 创建虚拟屏 (720x1600 / 320dpi)...")
+        onProgress(
+            "1/6 创建虚拟屏 (${AmberDisplayUserService.DEFAULT_WIDTH}x${AmberDisplayUserService.DEFAULT_HEIGHT} / ${AmberDisplayUserService.DEFAULT_DPI}dpi)...",
+        )
 
         val targetToken = AmberDisplayUserService.probeTargetToken(context.packageName)
         val outcome = sessionFactory.openForProbe(

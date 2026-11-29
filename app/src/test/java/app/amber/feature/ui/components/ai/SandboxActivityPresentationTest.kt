@@ -19,6 +19,7 @@ import app.amber.feature.runtime.ToolActivityStatus
 import app.amber.feature.ui.pages.chat.SandboxToolsSnapshot
 import app.amber.feature.ui.pages.chat.deriveSandboxActivities
 import app.amber.feature.ui.pages.chat.resolveSandboxProjectionTimeline
+import app.amber.feature.ui.pages.chat.shouldShowDockedVirtualDisplaySlot
 import app.amber.feature.ui.pages.phoneuse.shouldShowFloatingVirtualDisplayWindow
 import app.amber.feature.webview.WebViewOperationState
 import app.amber.feature.webview.WebViewOperationStore
@@ -202,6 +203,12 @@ class SandboxActivityPresentationTest {
         val decoded = JsonInstant.decodeFromString(AgentRuntimeSetting.serializer(), encoded)
         assertEquals(VirtualDisplayWindowMode.DOCKED, decoded.virtualDisplayWindowMode)
 
+        // Legacy AgentOperationPreviewMode still deserializes cleanly for stored configs.
+        val legacyAlwaysJson = """{"operationPreviewMode":"always","virtualDisplayWindowMode":"floating"}"""
+        val legacyDecoded = JsonInstant.decodeFromString(AgentRuntimeSetting.serializer(), legacyAlwaysJson)
+        assertEquals(AgentOperationPreviewMode.ALWAYS, legacyDecoded.operationPreviewMode)
+        assertEquals(VirtualDisplayWindowMode.FLOATING, legacyDecoded.virtualDisplayWindowMode)
+
         val run = ActiveVirtualDisplayRun(
             runId = "vd-1",
             packageName = "com.xingin.xhs",
@@ -220,17 +227,47 @@ class SandboxActivityPresentationTest {
             onEmergencyStopRequested = {},
         )
 
-        // FLOATING: shows floating PiP unless minimized into preview dock.
+        // FLOATING (not docked): shows ONLY floating window; bottom docked slot stays completely hidden
+        // even if legacy saved previewMode is ALWAYS (never two windows at once).
         assertTrue(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.FLOATING, emptySet()))
+        assertFalse(shouldShowDockedVirtualDisplaySlot(run, VirtualDisplayWindowMode.FLOATING, emptySet()))
+        val floatingNotDockedTimeline = resolveSandboxProjectionTimeline(
+            rawSandboxTimeline = listOf(activity("screen_read_ui")),
+            hasMessages = true,
+            previewMode = AgentOperationPreviewMode.ALWAYS,
+            virtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
+            activeVirtualDisplayRun = run,
+            dockedVirtualDisplayRunIds = emptySet(),
+            conversationId = "conv-1",
+            idleActivityProvider = { activity("agent_idle") },
+        )
+        assertTrue(floatingNotDockedTimeline.isEmpty())
+
+        // FLOATING manually minimized into dock: hides floating window, shows bottom docked slot,
+        // and tapping opens enlarged live view (never engineering JSON sheet).
         assertFalse(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.FLOATING, setOf("vd-1")))
+        assertTrue(shouldShowDockedVirtualDisplaySlot(run, VirtualDisplayWindowMode.FLOATING, setOf("vd-1")))
         assertEquals(
-            VirtualDisplayPreviewTapAction.UNDOCK_TO_FLOATING,
+            VirtualDisplayPreviewTapAction.OPEN_LIVE,
             resolveVirtualDisplayPreviewTapAction(run, VirtualDisplayWindowMode.FLOATING, setOf("vd-1")),
         )
+        val manuallyDockedTimeline = resolveSandboxProjectionTimeline(
+            rawSandboxTimeline = emptyList(),
+            hasMessages = true,
+            previewMode = AgentOperationPreviewMode.HIDDEN,
+            virtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
+            activeVirtualDisplayRun = run,
+            dockedVirtualDisplayRunIds = setOf("vd-1"),
+            conversationId = "conv-1",
+            idleActivityProvider = { activity("agent_idle") },
+        )
+        assertEquals(1, manuallyDockedTimeline.size)
+        assertEquals("正在翻看最新消息", manuallyDockedTimeline.single().title)
 
-        // DOCKED: suppresses floating PiP, renders live thumbnail in Operation Preview even in AUTO mode,
-        // and tapping preview opens full live view.
+        // DOCKED: suppresses floating PiP, renders live thumbnail in docked slot,
+        // and tapping opens full live view (never engineering JSON sheet).
         assertFalse(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.DOCKED, emptySet()))
+        assertTrue(shouldShowDockedVirtualDisplaySlot(run, VirtualDisplayWindowMode.DOCKED, emptySet()))
         assertTrue(shouldRenderVirtualDisplayInPreview(run, VirtualDisplayWindowMode.DOCKED, emptySet(), "agent_idle"))
         assertEquals(
             VirtualDisplayPreviewTapAction.OPEN_LIVE,
@@ -250,18 +287,60 @@ class SandboxActivityPresentationTest {
         assertEquals(1, dockedTimeline.size)
         assertEquals("正在翻看最新消息", dockedTimeline.single().title)
 
-        // HIDDEN without docked virtual display suppresses the preview bar completely.
-        val hiddenTimeline = resolveSandboxProjectionTimeline(
+        // Once virtual display ends (activeVirtualDisplayRun == null), docked slot vanishes immediately
+        // even if legacy previewMode == ALWAYS or DOCKED mode is selected.
+        assertFalse(shouldShowDockedVirtualDisplaySlot(null, VirtualDisplayWindowMode.DOCKED, emptySet()))
+        assertEquals(
+            VirtualDisplayPreviewTapAction.NONE,
+            resolveVirtualDisplayPreviewTapAction(null, VirtualDisplayWindowMode.DOCKED, emptySet()),
+        )
+        val endedDockedTimeline = resolveSandboxProjectionTimeline(
             rawSandboxTimeline = listOf(activity("screen_read_ui")),
             hasMessages = true,
-            previewMode = AgentOperationPreviewMode.HIDDEN,
-            virtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
+            previewMode = AgentOperationPreviewMode.ALWAYS,
+            virtualDisplayWindowMode = VirtualDisplayWindowMode.DOCKED,
             activeVirtualDisplayRun = null,
             dockedVirtualDisplayRunIds = emptySet(),
             conversationId = "conv-1",
             idleActivityProvider = { activity("agent_idle") },
         )
-        assertTrue(hiddenTimeline.isEmpty())
+        assertTrue(endedDockedTimeline.isEmpty())
+    }
+
+    @Test
+    fun formatDockedVirtualDisplayAppLabelHandlesCjkEnglishSuffixesAndPackageFallback() {
+        // Short Chinese app names remain intact.
+        assertEquals("小红书", formatDockedVirtualDisplayAppLabel("小红书"))
+        assertEquals("哔哩哔哩", formatDockedVirtualDisplayAppLabel("哔哩哔哩"))
+        assertEquals("京东", formatDockedVirtualDisplayAppLabel("京东"))
+        assertEquals("淘宝", formatDockedVirtualDisplayAppLabel("淘宝"))
+        assertEquals("QQ音乐", formatDockedVirtualDisplayAppLabel("QQ音乐"))
+
+        // Long Chinese names strip edition suffixes/subtitles/parens and keep at most 4 core chars without ellipsis.
+        assertEquals("小米办公", formatDockedVirtualDisplayAppLabel("小米办公 Pro"))
+        assertEquals("小米办公", formatDockedVirtualDisplayAppLabel("小米办公Pro"))
+        assertEquals("小米办公", formatDockedVirtualDisplayAppLabel("小米办公 专业版"))
+        assertEquals("支付宝", formatDockedVirtualDisplayAppLabel("支付宝（中国）"))
+        assertEquals("抖音", formatDockedVirtualDisplayAppLabel("抖音极速版"))
+        assertEquals("高德地图", formatDockedVirtualDisplayAppLabel("高德地图导航"))
+        assertEquals("高德地图", formatDockedVirtualDisplayAppLabel("高德地图 - 导航打车"))
+        assertEquals("中国工商", formatDockedVirtualDisplayAppLabel("中国工商银行"))
+
+        // Pure English names display cleanly in single line.
+        assertEquals("Chrome", formatDockedVirtualDisplayAppLabel("Chrome"))
+        assertEquals("Slack", formatDockedVirtualDisplayAppLabel("Slack"))
+        assertEquals("Settings", formatDockedVirtualDisplayAppLabel("Settings"))
+        assertEquals("WhatsApp", formatDockedVirtualDisplayAppLabel("WhatsApp"))
+        assertEquals("Instagr…", formatDockedVirtualDisplayAppLabel("Instagram"))
+
+        // Package names and blank/null values never leak raw package IDs and fall back cleanly.
+        assertEquals("虚拟屏", formatDockedVirtualDisplayAppLabel("com.xiaomi.work"))
+        assertEquals("虚拟屏", formatDockedVirtualDisplayAppLabel("com.xingin.xhs"))
+        assertEquals("虚拟屏", formatDockedVirtualDisplayAppLabel("app.amber.agent"))
+        assertEquals("虚拟屏", formatDockedVirtualDisplayAppLabel(""))
+        assertEquals("虚拟屏", formatDockedVirtualDisplayAppLabel("   "))
+        assertEquals("虚拟屏", formatDockedVirtualDisplayAppLabel(null))
+        assertEquals("Virtual", formatDockedVirtualDisplayAppLabel("com.xiaomi.work", fallback = "Virtual"))
     }
 
     private fun activity(tool: String, input: String = "", output: String = "") = SandboxActivityUiState(

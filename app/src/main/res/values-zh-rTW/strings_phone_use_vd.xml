@@ -9,6 +9,7 @@
     <string name="phone_use_vd_notif_action_emergency_stop">急停</string>
 
     <string name="phone_use_vd_live_title">虛擬螢幕即時預覽</string>
+    <string name="phone_use_vd_dock_label_fallback">虛擬螢幕</string>
     <string name="phone_use_vd_live_no_active_run">目前沒有對應的活躍虛擬螢幕工作。</string>
     <string name="phone_use_vd_live_status_running">執行中</string>
     <string name="phone_use_vd_live_status_paused">已暫停</string>
