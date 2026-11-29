@@ -61,6 +61,8 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
@@ -97,6 +99,35 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
     fun closeOwners() {
         fixtures.forEach { it.close() }
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun `cold task waits for persisted settings and explains a missing chat model before dispatch`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = fixture(durable = false)
+            val settings = fixture.settings.settingsFlow as MutableStateFlow<Settings>
+            val configured = settings.value
+            settings.value = Settings.dummy()
+            val conversationId = Uuid.random()
+            val content = listOf(UIMessagePart.Text("Check in"))
+            val admission = async(start = CoroutineStart.UNDISPATCHED) {
+                runCatching { fixture.coordinator.startTaskMessage(conversationId, content) }
+            }
+            assertFalse(admission.isCompleted)
+            settings.value = configured.copy(providers = emptyList())
+            assertEquals(
+                context.getString(app.amber.agent.R.string.chat_page_select_model_first),
+                admission.await().exceptionOrNull()?.message,
+            )
+            assertTrue(fixture.runner.handles.isEmpty())
+
+            settings.value = configured
+            val run = fixture.coordinator.startTaskMessage(conversationId, content)
+            fixture.runner.firstLaunched.await()
+            fixture.runner.publish(0, RunStatus.COMPLETED)
+            fixture.runner.firstSettled.complete(Unit)
+            assertEquals(RunStatus.COMPLETED, run.awaitTerminal().status)
+        }
     }
 
     @Test

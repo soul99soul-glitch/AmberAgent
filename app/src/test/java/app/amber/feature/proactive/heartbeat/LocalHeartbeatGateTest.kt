@@ -1,8 +1,11 @@
 package app.amber.feature.proactive.heartbeat
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneId
@@ -255,70 +258,73 @@ class LocalHeartbeatGateTest {
         assertEquals(5, exec.remainingBudgetToday)
     }
 
+    private fun tickInput(now: Long, snapshot: LocalHeartbeatSnapshot) = LocalHeartbeatGateInput(
+        config = snapshot.config,
+        state = snapshot.state,
+        nowEpochMs = now,
+        zoneId = zone,
+        batteryPercent = 85,
+        isCharging = false,
+        isNetworkAvailable = true,
+        dueCronTaskIds = emptyList(),
+    )
+
     @Test
-    fun `periodic check-in respects interval and store tracks budget deduction and cross-day reset`() = runTest {
-        val store = LocalHeartbeatStore(InMemoryLocalHeartbeatStorage())
-        val t1 = epochAt(2026, 11, 29, 10, 0)
-        val config = baseConfig(
-            periodicCheckInEnabled = true,
-            periodicCheckInPrompt = "Check pending items",
-            periodicCheckInIntervalMinutes = 180,
-        )
+    fun `overlapping wakes and a failed check-in spend one trigger and respect the interval`() = runTest {
+        val config = baseConfig(periodicCheckInEnabled = true, periodicCheckInPrompt = "Check pending items")
+        val store = LocalHeartbeatStore(InMemoryLocalHeartbeatStorage(LocalHeartbeatSnapshot(config)))
+        val now = epochAt(2026, 11, 29, 10, 0)
+        val input = tickInput(now, store.readSnapshot())
+        val claims = List(2) { async { store.reserveTrigger(input, periodicCheckIn = true) } }.awaitAll()
+        assertEquals(1, claims.count { it != null })
+        store.recordTick(now, LocalHeartbeatDecisionCode.EXECUTION_FAILED, "timeout")
+        val state = store.readSnapshot().state
+        assertEquals(1, state.budgetUsedToday)
+        assertEquals(now, state.lastPeriodicCheckInAtMs)
+        assertEquals("timeout", state.lastSummary)
+        val next = input.copy(nowEpochMs = epochAt(2026, 11, 29, 11, 0), state = state)
+        assertTrue(LocalHeartbeatGate.evaluate(next) is LocalHeartbeatGateDecision.SilentNoWork)
+        assertNull(store.reserveTrigger(next, periodicCheckIn = true))
+    }
 
-        val firstDecision = LocalHeartbeatGate.evaluate(
-            LocalHeartbeatGateInput(
-                config = config,
-                state = store.readSnapshot().state,
-                nowEpochMs = t1,
-                zoneId = zone,
-                batteryPercent = 85,
-                isCharging = false,
-                isNetworkAvailable = true,
-                dueCronTaskIds = emptyList(),
-            ),
-        )
-        assertTrue(firstDecision is LocalHeartbeatGateDecision.Execute)
-        assertTrue((firstDecision as LocalHeartbeatGateDecision.Execute).runPeriodicCheckIn)
+    @Test
+    fun `competing dispatches cannot overspend or overwrite the new day on completion`() = runTest {
+        val config = baseConfig(dailyBudget = 1, quietHoursEnabled = false)
+        val store = LocalHeartbeatStore(InMemoryLocalHeartbeatStorage(LocalHeartbeatSnapshot(config)))
+        val first = tickInput(epochAt(2026, 11, 29, 23, 59), store.readSnapshot()).copy(dueCronTaskIds = listOf("one"))
+        val claim = requireNotNull(store.reserveTrigger(first, periodicCheckIn = false))
+        assertNull(store.reserveTrigger(first, periodicCheckIn = false))
+        store.releaseUndispatchedTrigger(claim.state.budgetDateIso)
+        assertEquals(0, store.readSnapshot().state.budgetUsedToday)
+        requireNotNull(store.reserveTrigger(first, periodicCheckIn = false))
+        val second = first.copy(nowEpochMs = epochAt(2026, 11, 30, 0, 0))
+        requireNotNull(store.reserveTrigger(second, periodicCheckIn = false))
+        store.recordTick(first.nowEpochMs, LocalHeartbeatDecisionCode.EXECUTED, "Dispatched")
+        store.releaseUndispatchedTrigger(claim.state.budgetDateIso)
+        val state = store.readSnapshot().state
+        assertEquals("2026-11-30", state.budgetDateIso)
+        assertEquals(1, state.budgetUsedToday)
+    }
 
-        store.recordExecutionOutcome(
-            nowEpochMs = t1,
-            budgetDateIso = "2026-11-29",
-            succeeded = true,
-            consumedBudgetDelta = 1,
-            periodicCheckInRan = true,
-            summary = "Checked ok",
-        )
-        assertEquals(1, store.readSnapshot().state.budgetUsedToday)
+    @Test
+    fun `turning off the switch after preflight vetoes model admission`() = runTest {
+        val config = baseConfig(periodicCheckInEnabled = true, periodicCheckInPrompt = "Check pending items")
+        val store = LocalHeartbeatStore(InMemoryLocalHeartbeatStorage(LocalHeartbeatSnapshot(config)))
+        val input = tickInput(epochAt(2026, 11, 29, 10, 0), store.readSnapshot())
+        assertTrue(LocalHeartbeatGate.evaluate(input) is LocalHeartbeatGateDecision.Execute)
+        store.updateConfig { it.copy(enabled = false) }
+        assertNull(store.reserveTrigger(input, periodicCheckIn = true))
+        assertEquals(0, store.readSnapshot().state.budgetUsedToday)
+    }
 
-        // 1 hour later: periodic check-in is not due yet -> zero-token silent exit
-        val oneHourLater = epochAt(2026, 11, 29, 11, 0)
-        val midDecision = LocalHeartbeatGate.evaluate(
-            LocalHeartbeatGateInput(
-                config = config,
-                state = store.readSnapshot().state,
-                nowEpochMs = oneHourLater,
-                zoneId = zone,
-                batteryPercent = 85,
-                isCharging = false,
-                isNetworkAvailable = true,
-                dueCronTaskIds = emptyList(),
-            ),
-        )
-        assertTrue(midDecision is LocalHeartbeatGateDecision.SilentNoWork)
-
-        // Next day: recording a new execution resets the counter from 0 -> 1
-        val nextDay = epochAt(2026, 11, 30, 10, 0)
-        store.recordExecutionOutcome(
-            nowEpochMs = nextDay,
-            budgetDateIso = "2026-11-30",
-            succeeded = true,
-            consumedBudgetDelta = 1,
-            periodicCheckInRan = true,
-            summary = "Day 2",
-        )
-        val afterReset = store.readSnapshot().state
-        assertEquals("2026-11-30", afterReset.budgetDateIso)
-        assertEquals(1, afterReset.budgetUsedToday)
-        assertFalse(afterReset.lastSummary.isNullOrBlank())
+    @Test
+    fun `foreground denial permits bounded work but cancellation propagates`() = runTest {
+        val denied = SecurityException("background service denied")
+        var observed: Throwable? = null
+        tryProactiveForeground({ throw denied }, { observed = it })
+        assertEquals(denied, observed)
+        val cancelled = CancellationException("stopped by WorkManager")
+        val thrown = runCatching { tryProactiveForeground({ throw cancelled }, { error("unexpected denial") }) }
+        assertEquals(cancelled, thrown.exceptionOrNull())
     }
 }

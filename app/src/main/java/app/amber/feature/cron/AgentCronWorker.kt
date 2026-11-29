@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
@@ -13,13 +14,13 @@ import androidx.work.WorkerParameters
 import app.amber.agent.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
 import app.amber.agent.R
 import app.amber.agent.RouteActivity
-import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.runtime.RunStatus
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.service.ChatService
 import app.amber.core.utils.appLocale
 import app.amber.core.utils.sendNotification
+import app.amber.feature.proactive.heartbeat.tryProactiveForeground
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -48,8 +49,11 @@ class AgentCronWorker(
     private suspend fun executeTask(taskId: String, manualRun: Boolean, manager: AgentCronManager): Result {
         val task = manager.prepareTriggeredRun(taskId, id, manual = manualRun) ?: return Result.success()
         if (!manager.markRunStarted(taskId, id)) return Result.success()
-        return try {
-            setForeground(createForegroundInfo(task))
+        try {
+            tryProactiveForeground(
+                promote = { setForeground(createForegroundInfo(task)) },
+                onDenied = { Log.w(TAG, "Continuing scheduled task without foreground promotion", it) },
+            )
             val conversationId = Uuid.parse(task.conversationId)
             val prompt = buildString {
                 appendLine("This is an AmberAgent on-device scheduled proactive task trigger.")
@@ -73,17 +77,15 @@ class AgentCronWorker(
                     result.error,
                 )
             }
-            val summary = extractLatestAssistantSummary(conversationId)
+            val summary = readProactiveRunSummary(get<ConversationRepository>(), conversationId, result)
             if (manager.markRunCompleted(taskId, id, resultSummary = summary)) {
                 sendCronNotification(task, success = true, summary = summary)
             }
-            Result.success()
         } catch (error: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             if (manager.markRunFailed(taskId, id, error.message ?: error::class.simpleName.orEmpty())) {
                 sendCronNotification(task, success = false, error = error)
             }
-            Result.failure()
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
@@ -91,35 +93,16 @@ class AgentCronWorker(
             if (manager.markRunFailed(taskId, id, error.message ?: error::class.simpleName.orEmpty())) {
                 sendCronNotification(task, success = false, error = error)
             }
-            Result.failure()
         } finally {
-            // Enqueueing the next occurrence under the same unique work name while
-            // this run is still active would REPLACE-cancel it, so schedule on the
-            // way out. Skip when stopped: an external REPLACE (e.g. manual trigger)
-            // must not be clobbered by this run's own reschedule.
             if (!isStopped) {
                 withContext(NonCancellable) {
-                    runCatching { manager.scheduleNextRun(taskId, id) }
+                    manager.scheduleNextRun(taskId, id)
                 }
             }
         }
-    }
-
-    private suspend fun extractLatestAssistantSummary(conversationId: Uuid): String? {
-        return runCatching {
-            val repo = get<ConversationRepository>()
-            val conversation = repo.getConversationById(conversationId) ?: return null
-            val lastAssistant = conversation.currentMessages
-                .lastOrNull { it.role == MessageRole.ASSISTANT }
-                ?: return null
-            lastAssistant.parts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString("\n") { it.text }
-                .replace(Regex("\\s+"), " ")
-                .trim()
-                .take(180)
-                .takeIf { it.isNotBlank() }
-        }.getOrNull()
+        // Model failures are persisted on the task. Completing this WorkManager
+        // dependency releases its next scheduled occurrence in either case.
+        return Result.success()
     }
 
     private fun sendCronNotification(
@@ -144,26 +127,30 @@ class AgentCronWorker(
                     ?: applicationContext.getString(R.string.cron_notification_unknown_error)).take(160)
             }
         }
-        applicationContext.sendNotification(
-            channelId = CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
-            notificationId = cronResultNotificationId(task.id),
-        ) {
-            this.title = title
-            this.content = content
-            smallIcon = R.drawable.amberagent_live_status_icon
-            autoCancel = true
-            useDefaults = success
-            useBigTextStyle = true
-            category = if (success) NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_ERROR
-            priority = if (success) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH
-            contentIntent = buildConversationPendingIntent(task.conversationId)
+        try {
+            applicationContext.sendNotification(
+                channelId = CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
+                notificationId = cronResultNotificationId(task.id),
+            ) {
+                this.title = title
+                this.content = content
+                smallIcon = R.drawable.amberagent_live_status_icon
+                autoCancel = true
+                useDefaults = success
+                useBigTextStyle = true
+                category = if (success) NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_ERROR
+                priority = if (success) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH
+                contentIntent = buildConversationPendingIntent(task.conversationId)
+            }
+        } catch (notificationError: RuntimeException) {
+            Log.w(TAG, "Unable to post scheduled task result", notificationError)
         }
     }
 
     private fun createForegroundInfo(task: AgentCronTask): ForegroundInfo {
         val notification = buildRunningNotification(task)
         val id = cronForegroundNotificationId(task.id)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ForegroundInfo(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             ForegroundInfo(id, notification)
@@ -196,6 +183,7 @@ class AgentCronWorker(
     }
 
     companion object {
+        private const val TAG = "AgentCronWorker"
         const val KEY_TASK_ID = "task_id"
         const val KEY_MANUAL_RUN = "manual_run"
         private const val CRON_GENERATION_TIMEOUT_MS = 9 * 60 * 1000L

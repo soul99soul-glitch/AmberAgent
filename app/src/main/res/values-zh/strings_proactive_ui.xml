@@ -179,7 +179,7 @@
 
     <string name="local_heartbeat_card_title">本机自驱心跳（纯后台）</string>
     <string name="local_heartbeat_master_title">开启本机自驱心跳</string>
-    <string name="local_heartbeat_master_desc">先在本地做 0 Token 门禁检查，仅在有到期任务或巡检条件时才唤醒模型，绝不空跑。</string>
+    <string name="local_heartbeat_master_desc">想收到结果，可以在上方新建定时任务，或在下方开启定期巡检。没有到期事项时，心跳会安静跳过，不调用模型，也不发通知。</string>
     <string name="local_heartbeat_interval_title">心跳检测间隔</string>
     <string name="local_heartbeat_interval_30m">30 分钟</string>
     <string name="local_heartbeat_interval_1h">1 小时</string>
@@ -192,9 +192,12 @@
     <string name="local_heartbeat_require_charging_title">仅充电时运行</string>
     <string name="local_heartbeat_require_charging_desc">开启后仅在连接电源时才允许自驱心跳执行</string>
     <string name="local_heartbeat_periodic_title">定期自驱巡检（可选）</string>
-    <string name="local_heartbeat_periodic_desc">关闭时仅检查到期定时任务；开启后每隔 3 小时按下方指令主动巡检一次</string>
+    <string name="local_heartbeat_periodic_desc">填写指令并保存后，首次符合条件的心跳会执行巡检，此后至少间隔 3 小时。</string>
     <string name="local_heartbeat_periodic_prompt_label">定期巡检指令</string>
     <string name="local_heartbeat_periodic_prompt_placeholder">例如：检查我今天是否还有未完成的待办并给出简短提示</string>
+    <string name="local_heartbeat_prompt_required">请填写巡检指令后再启用定期巡检。</string>
+    <string name="local_heartbeat_check_requested">已请求检测，可在上方“最近心跳”查看结果。</string>
+    <string name="local_heartbeat_open_conversation">打开巡检对话</string>
     <string name="local_heartbeat_save_config">保存本机心跳设置</string>
     <string name="local_heartbeat_check_now">立即检测一次</string>
     <string name="local_heartbeat_mode_exact">精确闹钟调度</string>
@@ -217,7 +220,7 @@
     <string name="local_heartbeat_dispatched_due_tasks_summary">已唤醒 %1$d 个到期本机任务</string>
 
     <string name="local_bg_health_title">后台稳定运行检查</string>
-    <string name="local_bg_health_desc">确保定时任务与本机自驱心跳在息屏后台可靠唤醒</string>
+    <string name="local_bg_health_desc">精确闹钟有助于准点运行；未授权时，系统仍会安排后台任务，但可能延后。开启结果通知即可收到提醒。</string>
     <string name="local_bg_health_battery_title">忽略电池优化</string>
     <string name="local_bg_health_alarm_title">精确闹钟权限</string>
     <string name="local_bg_health_notification_title">通知权限</string>

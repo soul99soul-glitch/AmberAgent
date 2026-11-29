@@ -21,7 +21,7 @@ class LocalHeartbeatReceiver : BroadcastReceiver(), KoinComponent {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                get<LocalHeartbeatScheduler>().triggerNow(reason = "exact_alarm")
+                get<LocalHeartbeatScheduler>().dispatchScheduledTick()
             } catch (error: Throwable) {
                 Log.w(TAG, "Failed to dispatch local heartbeat tick", error)
             } finally {

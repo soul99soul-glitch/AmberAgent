@@ -30,22 +30,23 @@ class LocalHeartbeatSchedulerTest {
         var cancelFallbackCount = 0
         val immediateReasons = mutableListOf<String>()
 
-        override fun scheduleDelayedFallback(delayMs: Long) {
+        override suspend fun scheduleDelayedFallback(delayMs: Long) {
             fallbackDelays += delayMs
         }
 
-        override fun cancelFallback() {
+        override suspend fun cancelFallback() {
             cancelFallbackCount++
         }
 
-        override fun enqueueImmediateTick(reason: String) {
+        override suspend fun enqueueImmediateTick(reason: String) {
             immediateReasons += reason
         }
     }
 
     @Test
-    fun `enabled heartbeat uses exact alarm when permitted and cancels fallback work`() = runTest {
+    fun `fallback can wake after exact permission is revoked without an app launch`() = runTest {
         var now = 1_000_000L
+        var exactAllowed = true
         val store = LocalHeartbeatStore(
             InMemoryLocalHeartbeatStorage(
                 LocalHeartbeatSnapshot(
@@ -59,7 +60,7 @@ class LocalHeartbeatSchedulerTest {
             store = store,
             alarmOperations = alarms,
             workOperations = works,
-            exactAlarmAllowed = { true },
+            exactAlarmAllowed = { exactAllowed },
             nowProvider = { now },
         )
 
@@ -68,9 +69,19 @@ class LocalHeartbeatSchedulerTest {
         assertEquals(LocalHeartbeatScheduleMode.EXACT_ALARM, outcome.mode)
         assertEquals(now + 60 * 60_000L, outcome.nextTriggerAtEpochMs)
         assertEquals(listOf(now + 60 * 60_000L), alarms.scheduledTriggers)
-        assertEquals(1, works.cancelFallbackCount)
-        assertEquals(emptyList<Long>(), works.fallbackDelays)
+        assertEquals(0, works.cancelFallbackCount)
+        assertEquals(listOf(60 * 60_000L), works.fallbackDelays)
         assertEquals(LocalHeartbeatScheduleMode.EXACT_ALARM, store.readSnapshot().state.scheduleMode)
+
+        exactAllowed = false
+        now += works.fallbackDelays.single()
+        scheduler.dispatchScheduledTick()
+        assertEquals(listOf("scheduled"), works.immediateReasons)
+        assertEquals(LocalHeartbeatScheduleMode.WORK_MANAGER_FALLBACK, scheduler.scheduleNextAfterTick().mode)
+
+        // A late callback for the completed tick must not start another execution.
+        scheduler.dispatchScheduledTick()
+        assertEquals(listOf("scheduled"), works.immediateReasons)
     }
 
     @Test
@@ -164,10 +175,13 @@ class LocalHeartbeatSchedulerTest {
         assertEquals(savedTarget, restored.nextTriggerAtEpochMs)
         assertEquals(listOf(savedTarget), alarms.scheduledTriggers)
 
-        // Simulate reboot after the previous trigger timestamp has expired -> recomputes fresh future target
+        // A cold start at the deadline must let the due tick run immediately.
         now = savedTarget + 5_000L
-        val recomputed = scheduler.reschedule()
-        assertEquals(now + 60 * 60_000L, recomputed.nextTriggerAtEpochMs)
+        val overdue = scheduler.reschedule()
+        assertEquals(savedTarget, overdue.nextTriggerAtEpochMs)
+        assertEquals(0L, works.fallbackDelays.last())
+        scheduler.dispatchScheduledTick()
+        assertEquals(listOf("scheduled"), works.immediateReasons)
     }
 
     @Test
@@ -196,5 +210,7 @@ class LocalHeartbeatSchedulerTest {
         assertEquals(1, alarms.cancelCount)
         assertEquals(1, works.cancelFallbackCount)
         assertNull(store.readSnapshot().state.nextScheduledAtMs)
+        scheduler.dispatchScheduledTick()
+        assertEquals(emptyList<String>(), works.immediateReasons)
     }
 }

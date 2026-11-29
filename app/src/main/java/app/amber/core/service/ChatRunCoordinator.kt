@@ -274,6 +274,9 @@ class ChatRunCoordinator(
     ): ChatTaskRun = admitChatTaskRun {
         require(!content.isEmptyInputMessage()) { "Task message cannot be empty" }
         val runner = requireNotNull(agentRunner) { "Agent runtime is unavailable" }
+        // A scheduled wake can start a fresh process before its model settings have loaded.
+        val settings = settingsStore.settingsFlow.first { !it.init }
+        check(settings.getCurrentChatModel() != null) { context.getString(R.string.chat_page_select_model_first) }
         coldStartRecoveryGate?.awaitReady()
         val session = getOrCreateSession(conversationId)
         ensureFullConversationLoaded(conversationId)
