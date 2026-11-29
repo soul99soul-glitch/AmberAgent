@@ -346,7 +346,10 @@ internal class AndroidDisplayServiceBackend(
 ) : DisplayServiceBackend {
 
     private val resolvedContext: Context? by lazy {
-        context ?: resolveSystemContextReflectively()
+        resolveShellContext(
+            base = context ?: resolveSystemContextReflectively(),
+            uid = uid(),
+        )
     }
 
     override fun uid(): Int = Os.getuid()
@@ -417,7 +420,10 @@ internal class AndroidDisplayServiceBackend(
     }
 
     override fun launchPackageOnDisplay(displayId: Int, target: String): Boolean {
-        val ctx = resolvedContext ?: return false
+        val ctx = resolvedContext ?: run {
+            Log.w(TAG, "launchPackageOnDisplay aborted: resolvedContext is null for target=$target display=$displayId")
+            return false
+        }
         val intent = if (target.endsWith(AmberDisplayUserService.PROBE_TARGET_SUFFIX)) {
             val appPkg = target.removeSuffix(AmberDisplayUserService.PROBE_TARGET_SUFFIX)
             Intent().apply {
@@ -427,12 +433,113 @@ internal class AndroidDisplayServiceBackend(
         } else {
             ctx.packageManager.getLaunchIntentForPackage(target)?.apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            } ?: return false
+            } ?: run {
+                Log.w(TAG, "launchPackageOnDisplay aborted: no launch intent for target=$target display=$displayId")
+                return false
+            }
         }
-        val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+        val optionsBundle = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
+        if (uid() == AmberDisplayUserService.SHELL_UID) {
+            val binderResult = startActivityViaActivityTaskManager(ctx, intent, optionsBundle, displayId, target)
+            if (binderResult != null) {
+                return binderResult
+            }
+        }
         return runCatching {
-            ctx.startActivity(intent, options.toBundle())
+            ctx.startActivity(intent, optionsBundle)
             true
+        }.onFailure {
+            Log.w(
+                TAG,
+                "launchPackageOnDisplay startActivity failed: target=$target display=$displayId opPkg=${ctx.opPackageName}",
+                it,
+            )
+        }.getOrDefault(false)
+    }
+
+    /**
+     * In a UID 2000 process bootstrapped via `ActivityThread.systemMain()` (no AMS-registered
+     * `IApplicationThread`), `ContextImpl.startActivity()` passes a non-null unregistered caller
+     * thread that `ActivityStarter` can reject with `START_PERMISSION_DENIED`. Invoking
+     * `IActivityTaskManager.startActivityAsUser` directly with `caller = null` and
+     * `callingPackage = "com.android.shell"` mirrors Android's own `am start --display` IPC
+     * without spawning any shell subprocess.
+     *
+     * Returns `true`/`false` when the Binder call ran, or `null` only if the hidden method could
+     * not be reflected so the caller may fall back to `Context.startActivity`.
+     */
+    private fun startActivityViaActivityTaskManager(
+        ctx: Context,
+        intent: Intent,
+        optionsBundle: Bundle?,
+        displayId: Int,
+        target: String,
+    ): Boolean? {
+        val atm = runCatching {
+            Class.forName("android.app.ActivityTaskManager")
+                .getMethod("getService")
+                .invoke(null)
+        }.onFailure {
+            Log.w(TAG, "ActivityTaskManager.getService lookup failed", it)
+        }.getOrNull() ?: return null
+
+        val startMethod = runCatching {
+            val atmClass = Class.forName("android.app.IActivityTaskManager")
+            val appThreadClass = Class.forName("android.app.IApplicationThread")
+            val profilerInfoClass = Class.forName("android.app.ProfilerInfo")
+            atmClass.getMethod(
+                "startActivityAsUser",
+                appThreadClass,
+                String::class.java,
+                String::class.java,
+                Intent::class.java,
+                String::class.java,
+                android.os.IBinder::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                profilerInfoClass,
+                Bundle::class.java,
+                Int::class.javaPrimitiveType,
+            )
+        }.onFailure {
+            Log.w(TAG, "IActivityTaskManager.startActivityAsUser lookup failed", it)
+        }.getOrNull() ?: return null
+
+        val userId = runCatching {
+            Class.forName("android.app.ActivityManager")
+                .getMethod("getCurrentUser")
+                .invoke(null) as Int
+        }.getOrDefault(0)
+        val resolvedType = runCatching { intent.resolveTypeIfNeeded(ctx.contentResolver) }.getOrNull()
+
+        return runCatching {
+            val resultCode = startMethod.invoke(
+                atm,
+                null,
+                SHELL_PACKAGE,
+                null,
+                intent,
+                resolvedType,
+                null,
+                null,
+                0,
+                0,
+                null,
+                optionsBundle,
+                userId,
+            ) as Int
+            if (resultCode >= 0) {
+                true
+            } else {
+                Log.w(
+                    TAG,
+                    "IActivityTaskManager.startActivityAsUser rejected: code=$resultCode target=$target display=$displayId userId=$userId",
+                )
+                false
+            }
+        }.onFailure {
+            Log.w(TAG, "IActivityTaskManager.startActivityAsUser threw: target=$target display=$displayId", it)
         }.getOrDefault(false)
     }
 
@@ -487,6 +594,24 @@ internal class AndroidDisplayServiceBackend(
 
     companion object {
         private const val TAG = "AmberDisplayUserService"
+        internal const val SHELL_PACKAGE = "com.android.shell"
         private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1
+
+        /**
+         * Ensures a UID 2000 process never uses `ActivityThread.getSystemContext()` (`opPackageName == "android"`)
+         * when calling system services or starting activities, which `ActivityTaskManager` rejects with
+         * `Permission Denial: package=android does not belong to uid=2000`.
+         */
+        internal fun resolveShellContext(base: Context?, uid: Int): Context? {
+            if (base == null) return null
+            if (uid != AmberDisplayUserService.SHELL_UID) return base
+            val opPkg = runCatching { base.opPackageName }.getOrNull()
+            if (opPkg == SHELL_PACKAGE) return base
+            return runCatching {
+                base.createPackageContext(SHELL_PACKAGE, Context.CONTEXT_IGNORE_SECURITY)
+            }.onFailure {
+                Log.w(TAG, "createPackageContext($SHELL_PACKAGE) failed from opPkg=$opPkg", it)
+            }.getOrDefault(base)
+        }
     }
 }

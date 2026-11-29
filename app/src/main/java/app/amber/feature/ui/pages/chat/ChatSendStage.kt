@@ -1,6 +1,7 @@
 package app.amber.feature.ui.pages.chat
 
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Immutable
@@ -288,11 +289,21 @@ internal class SendStageContentPaddingValues(
     private val baseBottom: Dp,
     private val density: Density,
     private val sendStage: ChatSendStageState?,
+    private val imeInsets: WindowInsets? = null,
+    private val navInsets: WindowInsets? = null,
+    private val imeTargetInsets: WindowInsets? = null,
 ) : PaddingValues {
     override fun calculateLeftPadding(layoutDirection: LayoutDirection): Dp =
         if (layoutDirection == LayoutDirection.Ltr) start else end
 
-    override fun calculateTopPadding(): Dp = top
+    override fun calculateTopPadding(): Dp {
+        if (sendStage?.isActive == true || imeTargetInsets == null || navInsets == null) {
+            return top
+        }
+        val extraTopPx = (imeTargetInsets.getBottom(density) - navInsets.getBottom(density)).coerceAtLeast(0)
+        if (extraTopPx <= 0) return top
+        return top + with(density) { extraTopPx.toDp() }
+    }
 
     override fun calculateRightPadding(layoutDirection: LayoutDirection): Dp =
         if (layoutDirection == LayoutDirection.Ltr) end else start
@@ -300,7 +311,14 @@ internal class SendStageContentPaddingValues(
     override fun calculateBottomPadding(): Dp {
         val extraPx = sendStage?.spacerPx ?: 0
         if (extraPx <= 0) return baseBottom
-        val extraDp = with(density) { extraPx.toDp() }
+        val imeLiftPx = if (imeInsets != null && navInsets != null) {
+            (imeInsets.getBottom(density) - navInsets.getBottom(density)).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val effectiveExtraPx = (extraPx - imeLiftPx).coerceAtLeast(0)
+        if (effectiveExtraPx <= 0) return baseBottom
+        val extraDp = with(density) { effectiveExtraPx.toDp() }
         return baseBottom + extraDp
     }
 
@@ -312,7 +330,10 @@ internal class SendStageContentPaddingValues(
             end == other.end &&
             baseBottom == other.baseBottom &&
             density == other.density &&
-            sendStage === other.sendStage
+            sendStage === other.sendStage &&
+            imeInsets == other.imeInsets &&
+            navInsets == other.navInsets &&
+            imeTargetInsets == other.imeTargetInsets
     }
 
     override fun hashCode(): Int {
@@ -322,6 +343,9 @@ internal class SendStageContentPaddingValues(
         result = 31 * result + baseBottom.hashCode()
         result = 31 * result + density.hashCode()
         result = 31 * result + System.identityHashCode(sendStage)
+        result = 31 * result + (imeInsets?.hashCode() ?: 0)
+        result = 31 * result + (navInsets?.hashCode() ?: 0)
+        result = 31 * result + (imeTargetInsets?.hashCode() ?: 0)
         return result
     }
 }

@@ -7,6 +7,7 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.settings.ReplyDeliveryMode
@@ -17,8 +18,11 @@ import app.amber.feature.ui.components.message.AssistantBubbleEntranceSlideDista
 import app.amber.feature.ui.components.message.AssistantBubbleEntranceSpringDampingRatio
 import app.amber.feature.ui.components.message.AssistantBubbleEntranceSpringStiffness
 import app.amber.feature.ui.components.message.AssistantBubbleEntranceStaggerStepMs
+import app.amber.feature.ui.components.message.ThinkingStep
 import app.amber.feature.ui.components.message.computeAssistantBubbleEntranceDelayMs
 import app.amber.feature.ui.components.message.computeBatchBubbleStaggerIndex
+import app.amber.feature.ui.components.message.filterVisibleThinkingSteps
+import app.amber.feature.ui.components.message.hasVisibleChatMessageContent
 import app.amber.feature.ui.components.message.resolveAgentPersonaDisplayName
 import app.amber.feature.ui.components.message.splitConversationalAssistantBubbles
 import app.amber.feature.ui.theme.AmberAccents
@@ -166,8 +170,8 @@ class ChatListIndicatorsTest {
             ),
         )
 
-        // Once a paragraph boundary commits (or a reasoning/tool block is present, or streaming ends),
-        // ChatMessage owns the persona header and the indicator yields immediately.
+        // Once a paragraph boundary commits (or a real tool card appears, or streaming ends with text),
+        // ChatMessage owns the persona header; pure Reasoning + uncommitted text must NOT claim header in SEGMENTED_BLOCKS.
         assertTrue(
             hasRenderedAssistantMessageHeader(
                 lastMessage = committedParagraph,
@@ -177,9 +181,30 @@ class ChatListIndicatorsTest {
                 replyDeliveryMode = ReplyDeliveryMode.SEGMENTED_BLOCKS,
             ),
         )
-        assertTrue(
+        assertFalse(
             hasRenderedAssistantMessageHeader(
                 lastMessage = thinkingTurn,
+                hasResolvedModel = true,
+                showModelName = true,
+                loading = true,
+                replyDeliveryMode = ReplyDeliveryMode.SEGMENTED_BLOCKS,
+            ),
+        )
+        val toolTurn = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Reasoning("先查一下虚拟屏"),
+                UIMessagePart.Tool(
+                    toolCallId = "call-1",
+                    toolName = "screen_status",
+                    input = "{}",
+                    approvalState = ToolApprovalState.Auto,
+                ),
+            ),
+        )
+        assertTrue(
+            hasRenderedAssistantMessageHeader(
+                lastMessage = toolTurn,
                 hasResolvedModel = true,
                 showModelName = true,
                 loading = true,
@@ -195,13 +220,77 @@ class ChatListIndicatorsTest {
                 replyDeliveryMode = ReplyDeliveryMode.SEGMENTED_BLOCKS,
             ),
         )
-        // LIVE_STREAMING still renders immediately on first character.
+        // LIVE_STREAMING still renders immediately on first character and shows reasoning pills.
         assertTrue(
             hasRenderedAssistantMessageHeader(
                 lastMessage = uncommittedDraft,
                 hasResolvedModel = true,
                 showModelName = true,
                 loading = true,
+                replyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
+            ),
+        )
+        assertTrue(
+            hasRenderedAssistantMessageHeader(
+                lastMessage = thinkingTurn,
+                hasResolvedModel = true,
+                showModelName = true,
+                loading = true,
+                replyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
+            ),
+        )
+    }
+
+    @Test
+    fun `segmented delivery hides reasoning steps while keeping tool steps and preserving streaming reasoning`() {
+        val reasoningPart = UIMessagePart.Reasoning("思考了4秒")
+        val toolPart = UIMessagePart.Tool(
+            toolCallId = "call-xhs",
+            toolName = "screen_open_app",
+            input = "{}",
+            approvalState = ToolApprovalState.Auto,
+        )
+        val steps = listOf(
+            ThinkingStep.ReasoningStep(reasoningPart),
+            ThinkingStep.ToolStep(toolPart),
+        )
+
+        val segmentedVisible = filterVisibleThinkingSteps(
+            steps = steps,
+            role = MessageRole.ASSISTANT,
+            replyDeliveryMode = ReplyDeliveryMode.SEGMENTED_BLOCKS,
+        )
+        assertEquals(1, segmentedVisible.size)
+        assertTrue(segmentedVisible.single() is ThinkingStep.ToolStep)
+
+        val streamingVisible = filterVisibleThinkingSteps(
+            steps = steps,
+            role = MessageRole.ASSISTANT,
+            replyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
+        )
+        assertEquals(2, streamingVisible.size)
+
+        // Pure reasoning message has no visible content in SEGMENTED_BLOCKS (both loading and settled),
+        // but remains visible in LIVE_STREAMING.
+        val reasoningOnlyParts = listOf<UIMessagePart>(reasoningPart)
+        assertFalse(
+            reasoningOnlyParts.hasVisibleChatMessageContent(
+                role = MessageRole.ASSISTANT,
+                loading = true,
+                replyDeliveryMode = ReplyDeliveryMode.SEGMENTED_BLOCKS,
+            ),
+        )
+        assertFalse(
+            reasoningOnlyParts.hasVisibleChatMessageContent(
+                role = MessageRole.ASSISTANT,
+                loading = false,
+                replyDeliveryMode = ReplyDeliveryMode.SEGMENTED_BLOCKS,
+            ),
+        )
+        assertTrue(
+            reasoningOnlyParts.hasVisibleChatMessageContent(
+                role = MessageRole.ASSISTANT,
+                loading = false,
                 replyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
             ),
         )

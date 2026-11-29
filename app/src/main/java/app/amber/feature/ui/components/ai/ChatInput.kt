@@ -12,6 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -172,6 +173,7 @@ internal fun ChatInput(
     modelPickerOpen: Boolean,
     modelPickerTransitioning: Boolean = false,
     keyboardDismissRequested: Boolean = false,
+    onRequestDismissKeyboard: () -> Unit = {},
     modeOverlayOpen: Boolean = false,
     inputFocused: Boolean,
     onInputFocusChanged: (Boolean) -> Unit,
@@ -293,8 +295,7 @@ internal fun ChatInput(
 
     fun sendMessage() {
         if (loading && state.isEmpty()) {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
+            onRequestDismissKeyboard()
             onCancelClick()
         } else if (showUnresolvedAttachmentImport()) {
             return
@@ -307,8 +308,7 @@ internal fun ChatInput(
 
     fun sendMessageWithoutAnswer() {
         if (loading && state.isEmpty()) {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
+            onRequestDismissKeyboard()
             onCancelClick()
         } else if (showUnresolvedAttachmentImport()) {
             return
@@ -396,14 +396,10 @@ internal fun ChatInput(
     }
 
     val tokens = LocalAmberTokens.current
-    // Continue the conversation paper under the composer and navigation inset.
-    // Standard chat keeps the fine accent rule; Amber Duet Personal Agent uses a seamless floating tray.
-    // Use a single union of IME + navigationBars so the composer stays locked 1:1 to the native IME
-    // animation edge without double-counting the navigation bar height while the keyboard is up.
+    // Keep resting layout padded by navigationBars only; IME translation is applied on the GPU
+    // layer in ChatPageComposerHost so Scaffold.bottomBar never re-measures per 120Hz IME frame.
     Column(
-        modifier = modifier.windowInsetsPadding(
-            WindowInsets.ime.union(WindowInsets.navigationBars),
-        ),
+        modifier = modifier.windowInsetsPadding(WindowInsets.navigationBars),
     ) {
         aboveComposerContent()
         Surface(
@@ -762,7 +758,7 @@ internal fun ChatInput(
                                 (
                                     fadeIn(tween(durationMillis = 160, easing = FastOutSlowInEasing)) togetherWith
                                         fadeOut(tween(durationMillis = 115, easing = FastOutSlowInEasing))
-                                ).using(SizeTransform(clip = false))
+                                ).using(SizeTransform(clip = false) { _, _ -> snap() })
                             },
                             label = "Personal Agent bottom controls",
                         ) { showTools ->

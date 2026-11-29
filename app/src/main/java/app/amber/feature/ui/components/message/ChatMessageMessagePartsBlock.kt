@@ -97,6 +97,20 @@ import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.pages.miniapp.components.MiniAppChatCard
 import kotlin.time.Duration.Companion.milliseconds
 
+/**
+ * Filters `ThinkingStep` entries for rendering: segmented block delivery hides inline
+ * reasoning pills (`思考了X秒`) while preserving tool, subagent, and council cards.
+ */
+internal fun filterVisibleThinkingSteps(
+    steps: List<ThinkingStep>,
+    role: MessageRole,
+    replyDeliveryMode: ReplyDeliveryMode,
+): List<ThinkingStep> = if (role == MessageRole.ASSISTANT && replyDeliveryMode == ReplyDeliveryMode.SEGMENTED_BLOCKS) {
+    steps.filterNot { it is ThinkingStep.ReasoningStep }
+} else {
+    steps
+}
+
 @OptIn(FlowPreview::class)
 @Composable
 internal fun MessagePartsBlock(
@@ -163,20 +177,26 @@ internal fun MessagePartsBlock(
     // it's streaming; if it's a Tool/Thinking block, the Text branch never
     // reads isStreamingText anyway (the `when (block)` doesn't enter Text).
     val lastBlockIdx = groupedParts.lastIndex
+    val replyDeliveryMode = settings.displaySetting.replyDeliveryMode
     groupedParts.fastForEachIndexed { blockIdx, block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
-                if (block.steps.isNotEmpty()) {
-                    val isReasoningOnlyBlock = block.steps.fastAll { it is ThinkingStep.ReasoningStep }
+                val visibleSteps = filterVisibleThinkingSteps(
+                    steps = block.steps,
+                    role = role,
+                    replyDeliveryMode = replyDeliveryMode,
+                )
+                if (visibleSteps.isNotEmpty()) {
+                    val isReasoningOnlyBlock = visibleSteps.fastAll { it is ThinkingStep.ReasoningStep }
                     val isPersonalAgentStage =
                         app.amber.feature.ui.pages.chat.LocalChatStageMode.current is
                             app.amber.feature.ui.pages.chat.ChatStageMode.PersonalAgent
                     val useCompactToolCard = shouldUseCompactToolRunCard(
-                        steps = block.steps,
+                        steps = visibleSteps,
                         isPersonalAgentStage = isPersonalAgentStage,
                     )
                     val themeTryOnTool = themeTryOnCardTarget?.let { target ->
-                        block.steps.asSequence().flatMap { step ->
+                        visibleSteps.asSequence().flatMap { step ->
                             when (step) {
                                 is ThinkingStep.ToolStep -> sequenceOf(step.tool)
                                 is ThinkingStep.SubAgentTaskStep -> step.tools.asSequence()
@@ -193,8 +213,8 @@ internal fun MessagePartsBlock(
                     // free win — it stacked on top of the inner one with no added value.
                     AmberTraceSection("Amber chain of thought") {
                     if (useCompactToolCard) {
-                        val nonToolSteps = block.steps.filterNot { it is ThinkingStep.ToolStep }
-                        val toolSteps = block.steps.filterIsInstance<ThinkingStep.ToolStep>()
+                        val nonToolSteps = visibleSteps.filterNot { it is ThinkingStep.ToolStep }
+                        val toolSteps = visibleSteps.filterIsInstance<ThinkingStep.ToolStep>()
                         if (nonToolSteps.isNotEmpty()) {
                             val nonToolReasoningOnly = nonToolSteps.fastAll { it is ThinkingStep.ReasoningStep }
                             ChainOfThought(
@@ -251,7 +271,7 @@ internal fun MessagePartsBlock(
                         )
                     } else {
                         ChainOfThought(
-                            steps = block.steps,
+                            steps = visibleSteps,
                             collapsedAdaptiveWidth = isReasoningOnlyBlock,
                             animateContentChanges = loading,
                             // V3: wrapper 不画 timeline. 改由 ReasoningContent 内部自带 quote

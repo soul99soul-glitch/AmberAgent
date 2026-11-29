@@ -15,11 +15,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,8 +49,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
@@ -79,6 +86,7 @@ import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 import org.koin.compose.koinInject
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatListNormal(
     innerPadding: PaddingValues,
@@ -298,7 +306,19 @@ internal fun ChatListNormal(
                     ),
                 exit = fadeOut(animationSpec = tween(80)),
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
+                val imeInsets = WindowInsets.ime
+                val navInsets = WindowInsets.navigationBars
+                val imeTargetInsets = WindowInsets.imeAnimationTarget
+                Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val imeBottom = imeInsets.getBottom(this)
+                            val navBottom = navInsets.getBottom(this)
+                            translationY = -(imeBottom - navBottom).coerceAtLeast(0).toFloat()
+                        },
+                ) {
                     // Centred as padding rather than a narrower list, so the gutters still scroll.
                     val readingGutter = app.amber.feature.ui.adaptive.chatReadingGutter(
                         app.amber.feature.ui.adaptive.currentChatPaneWidth(),
@@ -336,6 +356,9 @@ internal fun ChatListNormal(
                         timelineBottomPadding,
                         density,
                         sendStage,
+                        imeInsets,
+                        navInsets,
+                        imeTargetInsets,
                     ) {
                         SendStageContentPaddingValues(
                             start = TimelineHorizontalPadding + readingGutter,
@@ -344,6 +367,9 @@ internal fun ChatListNormal(
                             baseBottom = timelineBottomPadding,
                             density = density,
                             sendStage = sendStage,
+                            imeInsets = imeInsets,
+                            navInsets = navInsets,
+                            imeTargetInsets = imeTargetInsets,
                         )
                     }
                     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.beginSection("Amber chatlist lazy column")
@@ -526,6 +552,7 @@ internal fun ChatListNormal(
                         }
                     }
                     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.endSection()
+                }
                 }
             }
         }

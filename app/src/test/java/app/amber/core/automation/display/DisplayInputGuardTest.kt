@@ -297,6 +297,47 @@ class DisplayInputGuardTest {
         }
     }
 
+    @Test
+    fun shellUidUpgradesSystemAndroidContextToComAndroidShellPackageContext() {
+        var requestedPackage: String? = null
+        var requestedFlags: Int? = null
+        val shellContext = object : android.content.ContextWrapper(null) {
+            override fun getOpPackageName(): String = AndroidDisplayServiceBackend.SHELL_PACKAGE
+        }
+        val systemContext = object : android.content.ContextWrapper(null) {
+            override fun getOpPackageName(): String = "android"
+            override fun createPackageContext(packageName: String?, flags: Int): android.content.Context {
+                requestedPackage = packageName
+                requestedFlags = flags
+                return shellContext
+            }
+        }
+
+        val resolved = AndroidDisplayServiceBackend.resolveShellContext(
+            base = systemContext,
+            uid = AmberDisplayUserService.SHELL_UID,
+        )
+        assertEquals(AndroidDisplayServiceBackend.SHELL_PACKAGE, requestedPackage)
+        assertEquals(android.content.Context.CONTEXT_IGNORE_SECURITY, requestedFlags)
+        assertEquals(shellContext, resolved)
+
+        // Already-shell context is returned as-is without redundant createPackageContext.
+        requestedPackage = null
+        val reused = AndroidDisplayServiceBackend.resolveShellContext(
+            base = shellContext,
+            uid = AmberDisplayUserService.SHELL_UID,
+        )
+        assertEquals(shellContext, reused)
+        assertEquals(null, requestedPackage)
+
+        // Non-shell UID does not rewrite context.
+        val untouched = AndroidDisplayServiceBackend.resolveShellContext(
+            base = systemContext,
+            uid = 10_123,
+        )
+        assertEquals(systemContext, untouched)
+    }
+
     private class FakeDisplayServiceBackend(
         private val uidValue: Int = AmberDisplayUserService.SHELL_UID,
         private val apiLevel: Int = 34,

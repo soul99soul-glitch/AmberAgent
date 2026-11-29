@@ -76,7 +76,7 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
     replyDeliveryMode: ReplyDeliveryMode,
     regexes: List<AssistantRegex> = emptyList(),
 ): Boolean {
-    if (role != MessageRole.ASSISTANT || !loading || replyDeliveryMode != ReplyDeliveryMode.SEGMENTED_BLOCKS) {
+    if (role != MessageRole.ASSISTANT || replyDeliveryMode != ReplyDeliveryMode.SEGMENTED_BLOCKS) {
         return hasRenderableChatMessageContent()
     }
     val grouped = groupMessageParts()
@@ -84,7 +84,7 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
     val lastIdx = grouped.lastIndex
     return grouped.withIndex().any { (idx, block) ->
         when (block) {
-            is MessagePartBlock.ThinkingBlock -> block.steps.isNotEmpty()
+            is MessagePartBlock.ThinkingBlock -> block.steps.any { it !is ThinkingStep.ReasoningStep }
             is MessagePartBlock.SubAgentBlock,
             is MessagePartBlock.CouncilBlock -> true
             is MessagePartBlock.ContentBlock -> when (val part = block.part) {
@@ -94,7 +94,7 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
                         regexes = regexes,
                         role = MessageRole.ASSISTANT,
                     )
-                    if (idx == lastIdx) {
+                    if (loading && idx == lastIdx) {
                         committedSegmentedReplyPrefix(
                             text = displayText,
                             isStreaming = true,
@@ -108,7 +108,7 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
                 is UIMessagePart.Video -> part.url.isNotBlank()
                 is UIMessagePart.Audio -> part.url.isNotBlank()
                 is UIMessagePart.MiniApp -> part.appId.isNotBlank()
-                is UIMessagePart.Reasoning -> part.reasoning.isNotBlank()
+                is UIMessagePart.Reasoning -> false
                 is UIMessagePart.Tool -> true
             }
         }

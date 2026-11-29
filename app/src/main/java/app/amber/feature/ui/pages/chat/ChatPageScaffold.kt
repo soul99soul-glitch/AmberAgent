@@ -219,6 +219,20 @@ internal fun ChatPageScaffold(
     val canCancelSandbox = sandboxActivity?.canCancel == true && loadingJob != null
     val canPreviewPrevious = currentSandboxIndex > 0
     val canPreviewNext = currentSandboxIndex >= 0 && currentSandboxIndex < latestSandboxIndex
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    var keyboardDismissRequested by remember(conversation.id) { mutableStateOf(false) }
+    fun requestDismissKeyboard() {
+        if (imeInsets.getBottom(density) > 0) {
+            // Hide via native WindowInsetsController first; clearFocus() runs silently
+            // once !imeVisible so Android/HyperOS native IME close spring never stutters.
+            keyboardDismissRequested = true
+            keyboardController?.hide()
+        } else {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
     val inputActions = ChatPageInputActions(
         input = inputState,
         submission = inputSubmissionOwner,
@@ -236,10 +250,7 @@ internal fun ChatPageScaffold(
             }
         },
         nextSendRevision = { sendRevisionCounter.incrementAndGet() },
-        hideKeyboard = {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
-        },
+        hideKeyboard = ::requestDismissKeyboard,
         showError = { messageRes ->
             toaster.show(context.getString(messageRes), type = ToastType.Error)
         },
@@ -339,18 +350,15 @@ internal fun ChatPageScaffold(
     val canChooseChatModel = !isCloudDialogueActive || inputState.isEditing()
     val composerFocusRequester = remember(conversation.id) { FocusRequester() }
     var composerInputFocused by remember(conversation.id) { mutableStateOf(false) }
-    var keyboardDismissRequested by remember(conversation.id) { mutableStateOf(false) }
     var modelPickerOpen by remember(conversation.id, dialogueRole, canChooseChatModel) { mutableStateOf(false) }
     var modelPickerOpening by remember(conversation.id, dialogueRole, canChooseChatModel) { mutableStateOf(false) }
     var restoreKeyboardAfterModelPicker by remember(conversation.id, dialogueRole, canChooseChatModel) { mutableStateOf(false) }
     var modelSelectedDuringPicker by remember(conversation.id, dialogueRole, canChooseChatModel) { mutableStateOf(false) }
     var pendingRestoreKeyboard by remember(conversation.id, dialogueRole, canChooseChatModel) { mutableStateOf(false) }
-    val density = LocalDensity.current
     val windowInfo = LocalWindowInfo.current
     val imeVisible = WindowInsets.isImeVisible
-    // Keep only the stable WindowInsets reference here; NEVER call imeInsets.getBottom(density)
+    // Keep only the stable WindowInsets reference above; NEVER call imeInsets.getBottom(density)
     // in composition or the entire ChatPageScaffold will recompose on every 120Hz IME frame.
-    val imeInsets = WindowInsets.ime
     val latestWindowFocused = rememberUpdatedState(windowInfo.isWindowFocused)
     // Header island: recap panel, shelf panel, and timeline jumps they trigger.
     var recapOpen by remember(conversation.id) { mutableStateOf(false) }
@@ -434,8 +442,7 @@ internal fun ChatPageScaffold(
         } else {
             recapOpen = false
             activityOpen = false
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
+            requestDismissKeyboard()
             shelfOpen = true
         }
     }
@@ -631,6 +638,7 @@ internal fun ChatPageScaffold(
                         modelPickerOpen = modelPickerOpen,
                         modelPickerTransitioning = modelPickerOpening || pendingRestoreKeyboard,
                         keyboardDismissRequested = keyboardDismissRequested,
+                        onRequestDismissKeyboard = ::requestDismissKeyboard,
                         modeOverlayOpen = modeOverlayOpen,
                         inputFocused = composerInputFocused,
                         onInputFocusChanged = { focused ->
@@ -681,16 +689,7 @@ internal fun ChatPageScaffold(
                                         if (up != null && !down.isConsumed && !up.isConsumed &&
                                             (up.position - down.position).getDistance() <= viewConfiguration.touchSlop
                                         ) {
-                                            if (imeInsets.getBottom(density) > 0) {
-                                                // Hide via native WindowInsetsController first;
-                                                // clearFocus() runs silently once !imeVisible so
-                                                // the native IME close animation never stutters.
-                                                keyboardDismissRequested = true
-                                                keyboardController?.hide()
-                                            } else {
-                                                focusManager.clearFocus(force = true)
-                                                keyboardController?.hide()
-                                            }
+                                            requestDismissKeyboard()
                                         }
                                     }
                                 }

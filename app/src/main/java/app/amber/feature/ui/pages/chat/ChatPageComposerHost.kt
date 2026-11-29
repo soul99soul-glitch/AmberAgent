@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
@@ -39,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.PlatformTextStyle
@@ -188,6 +191,7 @@ internal fun ChatPageComposerHost(
     modelPickerOpen: Boolean,
     modelPickerTransitioning: Boolean = false,
     keyboardDismissRequested: Boolean = false,
+    onRequestDismissKeyboard: () -> Unit = {},
     modeOverlayOpen: Boolean = false,
     inputFocused: Boolean = false,
     onInputFocusChanged: (Boolean) -> Unit = {},
@@ -255,10 +259,19 @@ internal fun ChatPageComposerHost(
         emptyList()
     }
 
+    val imeInsets = WindowInsets.ime
+    val navInsets = WindowInsets.navigationBars
     // Same reading column as the timeline on tablets; phones are narrower than it.
+    // Translate the composer stack on the GPU layer so 120Hz IME show/hide frames stay locked
+    // 1:1 to Android/HyperOS's native spring without triggering Scaffold SubcomposeLayout re-measures.
     Column(
         Modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                val imeBottom = imeInsets.getBottom(this)
+                val navBottom = navInsets.getBottom(this)
+                translationY = -(imeBottom - navBottom).coerceAtLeast(0).toFloat()
+            }
             .wrapContentWidth(Alignment.CenterHorizontally)
             .widthIn(max = app.amber.feature.ui.adaptive.ChatReadingWidth),
     ) {
@@ -398,6 +411,7 @@ internal fun ChatPageComposerHost(
             modelPickerOpen = modelPickerOpen,
             modelPickerTransitioning = modelPickerTransitioning,
             keyboardDismissRequested = keyboardDismissRequested,
+            onRequestDismissKeyboard = onRequestDismissKeyboard,
             modeOverlayOpen = modeOverlayOpen,
             inputFocused = inputFocused,
             onInputFocusChanged = onInputFocusChanged,
