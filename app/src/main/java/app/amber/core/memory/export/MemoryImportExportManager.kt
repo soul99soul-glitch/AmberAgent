@@ -120,7 +120,8 @@ class MemoryImportExportManager(
         decoded.filter { it.kind != MemoryKind.TOPIC }.forEach { record ->
             val existing = currentRecords
                 .filter { candidate ->
-                    candidate.scope == record.scope &&
+                    candidate.assistantId == record.assistantId &&
+                        candidate.scope == record.scope &&
                         candidate.kind == record.kind &&
                         normalize(candidate.content) == normalize(record.content)
                 }
@@ -149,7 +150,8 @@ class MemoryImportExportManager(
                 ?.takeIf { it.isNotEmpty() }
             val existing = currentRecords
                 .filter { candidate ->
-                    candidate.kind == MemoryKind.TOPIC &&
+                    candidate.assistantId == record.assistantId &&
+                        candidate.kind == MemoryKind.TOPIC &&
                         candidate.archived == record.archived &&
                         titleKey != null &&
                         candidate.topicTitle?.let(::normalizeTopicTitle) == titleKey
@@ -208,6 +210,7 @@ class MemoryImportExportManager(
             copy(
                 id = existing.id,
                 revision = existing.revision,
+                localOnly = existing.localOnly || localOnly,
                 createdAt = minOf(existing.createdAt, createdAt),
                 lastUsedAt = existing.lastUsedAt ?: lastUsedAt,
                 // The codec never exports useCount; keep the accumulated

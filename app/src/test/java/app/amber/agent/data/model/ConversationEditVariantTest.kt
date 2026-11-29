@@ -2,6 +2,9 @@ package app.amber.core.model
 
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReactionState
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.core.service.blockedReason
 import kotlin.uuid.Uuid
 import org.junit.Assert.assertEquals
@@ -55,6 +58,30 @@ class ConversationEditVariantTest {
             newParts = listOf(UIMessagePart.Text("edited")),
         )
         assertSame(conversation, edited)
+    }
+
+    @Test
+    fun editingQuotedVariantRetainsItsOwnReferenceAndStartsANewLocalIdentity() {
+        val id = Uuid.random()
+        val quote = MessageReplyTo(id.toString(), "cloud", "quoted", preview = "Quoted", targetGatewayId = "home")
+        val source = UIMessage.user("Original").copy(
+            originRef = MessageOriginRef(id.toString(), "cloud", "original"),
+            originGatewayId = "home",
+            replyTo = quote,
+            reactions = mapOf("agent" to MessageReactionState("👍")),
+        )
+        val selected = UIMessage.user("Another variant")
+        val conversation = conversationWith(MessageNode(messages = listOf(source, selected), selectIndex = 1)).copy(id = id)
+
+        val node = conversation.withEditedUserVariant(source.id, listOf(UIMessagePart.Text("Edited"))).messageNodes.single()
+
+        assertEquals(listOf(source, selected), node.messages.take(2))
+        val edited = node.currentMessage
+        assertTrue(edited.id != source.id)
+        assertEquals(quote, edited.replyTo)
+        assertNull(edited.originRef)
+        assertNull(edited.originGatewayId)
+        assertTrue(edited.reactions.isEmpty())
     }
 
     @Test

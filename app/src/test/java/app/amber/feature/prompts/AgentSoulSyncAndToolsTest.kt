@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -292,7 +293,8 @@ class AgentSoulSyncAndToolsTest {
             assertEquals(1L, store.lastSyncedRevision)
             assertEquals(1L, store.state.value.revision)
 
-            // 2. Simulate remote update (e.g. from iOS/Mac) bumping server soulRevision to 5
+            // 2. Receive a 20,000-character persona written by another platform.
+            val remoteMarkdown = "云端长正文".repeat(4_000)
             observedRequests.clear()
             serverSoulJson.set(
                 """
@@ -301,7 +303,7 @@ class AgentSoulSyncAndToolsTest {
                   "updatedAtMs": 1700000099000,
                   "displayName": "Nova",
                   "tagline": "跨端同步的新人设",
-                  "soulMarkdown": "来自 iOS 端塑造的性格。",
+                  "soulMarkdown": "$remoteMarkdown",
                   "isDefault": false,
                   "source": "ios_chat",
                   "history": [
@@ -356,9 +358,7 @@ class AgentSoulSyncAndToolsTest {
             // 3. Local mutation triggers async PUT /v2/soul
             observedRequests.clear()
             store.update(
-                displayName = "阿狸",
                 tagline = "安卓端对话修改",
-                soulMarkdown = "机敏灵动。",
                 source = AgentSoulStore.SOURCE_ANDROID_CHAT,
             )
             withTimeout(2_000L) {
@@ -367,6 +367,11 @@ class AgentSoulSyncAndToolsTest {
                 }
             }
             assertEquals(1, observedRequests.count { it.first == "PUT" && it.second == "/v2/soul" })
+            val putBody = observedRequests.single { it.first == "PUT" }.third
+            val request = Json.parseToJsonElement(putBody).jsonObject
+            assertEquals(5L, request["baseRevision"]!!.jsonPrimitive.long)
+            assertEquals(remoteMarkdown, request["soulMarkdown"]!!.jsonPrimitive.content)
+            assertEquals(remoteMarkdown, store.state.value.soulMarkdown)
             assertEquals(6L, store.state.value.revision)
             assertEquals(6L, store.lastSyncedRevision)
 
@@ -593,6 +598,7 @@ class AgentSoulSyncAndToolsTest {
 
             // Initial sync pulls rev=2
             val store1 = AgentSoulStore(storageFile = storageFile, clock = { 1700000301000L })
+            store1.bindActiveGateway("gw-1")
             val coord1 = AgentSoulCloudSyncCoordinator(
                 store = store1,
                 scope = scope,
@@ -823,7 +829,7 @@ class AgentSoulSyncAndToolsTest {
                 scheme = "http",
             )
             val store = AgentSoulStore(storageFile = null, clock = { 1700000500000L })
-            store.bindActiveGateway("gw-1")
+            store.applyRemoteSoul(AgentSoulState(revision = 2), "gw-1")
             val revoked = AtomicBoolean(false)
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val coord = AgentSoulCloudSyncCoordinator(
@@ -903,6 +909,9 @@ class AgentSoulSyncAndToolsTest {
                 gatewayId = "gw-a",
             )
             storeForeign.update(tagline = "在A下离线改过", source = AgentSoulStore.SOURCE_ANDROID_UI)
+            storeForeign.bindActiveGateway("gw-b")
+            storeForeign.update(tagline = "配对 B 后首次 GET 前的修改")
+            assertEquals("gw-a", storeForeign.originGatewayId)
             val coordForeign = AgentSoulCloudSyncCoordinator(
                 store = storeForeign,
                 scope = scope,
@@ -913,14 +922,22 @@ class AgentSoulSyncAndToolsTest {
             assertEquals(listOf("GET"), observedRequests)
             assertEquals("网关B云端人设", storeForeign.state.value.displayName)
             assertEquals("gw-b", storeForeign.originGatewayId)
+            assertTrue(storeForeign.state.value.history.isEmpty())
+            assertEquals("配对 B 后首次 GET 前的修改", storeForeign.conflictBackup.value?.tagline)
             assertEquals("网关A旧人设", storeForeign.conflictBackup.value?.displayName)
             assertEquals(AgentSoulStore.CONFLICT_REASON_DIFFERENT_GATEWAY, storeForeign.conflictBackup.value?.reason)
 
-            // Rule 3: local custom persona never synced with gw-b (origin==null, pendingPush==false) & cloud rev > 0 -> adopt cloud + conflictBackup
+            storeForeign.bindActiveGateway("gw-c")
+            assertNull(storeForeign.conflictBackup.value)
+            assertFalse(storeForeign.restoreConflictBackup())
+            storeForeign.bindActiveGateway("gw-b")
+            assertNotNull(storeForeign.conflictBackup.value)
+
+            // Rule 3: local custom persona never synced with gw-b (origin==null, with an unpaired pending edit) & cloud rev > 0 -> adopt cloud + conflictBackup
             observedRequests.clear()
             val storeFresh = AgentSoulStore(storageFile = null, clock = { 1700000602000L })
             storeFresh.update(displayName = "本地未同步自定义", tagline = "local", soulMarkdown = "local md")
-            storeFresh.clearPendingPush()
+            storeFresh.bindActiveGateway("gw-b")
             val coordFresh = AgentSoulCloudSyncCoordinator(
                 store = storeFresh,
                 scope = scope,
@@ -934,6 +951,155 @@ class AgentSoulSyncAndToolsTest {
             assertEquals(AgentSoulStore.CONFLICT_REASON_FIRST_CONNECT, storeFresh.conflictBackup.value?.reason)
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun legacyUnacknowledgedEditsMigrateWithTheLastServerRevision() {
+        val dir = Files.createTempDirectory("soul-v1").toFile()
+        try {
+            val file = File(dir, "soul.json")
+            file.writeText("""{"state":{"revision":9,"displayName":"离线人设","isDefault":false},"lastSyncedRevision":7}""")
+            val orphanFile = File(dir, "unpaired.json")
+            file.copyTo(orphanFile)
+            val orphan = AgentSoulStore(orphanFile)
+            orphan.bindActiveGateway(null)
+            orphan.bindActiveGateway("new")
+            orphan.update(tagline = "仍来自旧网关")
+            assertTrue(orphan.isForeignOriginFor("new"))
+            assertFalse(orphan.isPendingPushFor("new"))
+            assertNull(orphan.acceptPull(AgentSoulState(), "new"))
+            assertEquals("离线人设", orphan.conflictBackup.value?.displayName)
+
+            val store = AgentSoulStore(file)
+            store.bindActiveGateway("g", restoreLegacyPairing = true)
+            assertEquals(2L, store.localRevision)
+            assertEquals(7L, store.state.value.revision)
+            assertEquals(7L, store.syncedRevision)
+            assertTrue(store.pendingPush)
+            val reloaded = AgentSoulStore(file)
+            assertTrue(reloaded.pendingPush)
+            assertEquals("离线人设", reloaded.state.value.displayName)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoringCloudHistoryPreservesOversizedFields() {
+        val text = "远".repeat(35_000)
+        val store = AgentSoulStore()
+        store.applyRemoteSoul(
+            AgentSoulState(
+                revision = 8,
+                history = listOf(AgentSoulSnapshot("previous", displayName = "old", soulMarkdown = text)),
+            ),
+            gatewayId = "g",
+        )
+        assertTrue(store.restoreSnapshot("previous"))
+        assertEquals(text, store.toPutRequest().soulMarkdown)
+        assertEquals(8L, store.syncedRevision)
+        assertTrue(store.pendingPush)
+    }
+
+    @Test
+    fun pullAndPutResponsesPreserveEditsMadeWhileRequestWasInFlight() = runBlocking {
+        val store = AgentSoulStore()
+        store.applyRemoteSoul(AgentSoulState(revision = 4, displayName = "基线", isDefault = false), "g")
+        val puts = mutableListOf<JsonObject>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/soul") { exchange ->
+            val (code, response) = if (exchange.requestMethod == "GET") {
+                store.update(tagline = "GET 在途时编辑")
+                200 to """{"revision":5,"displayName":"云端改名","isDefault":false}"""
+            } else {
+                val body = Json.parseToJsonElement(exchange.requestBody.bufferedReader().readText()).jsonObject
+                puts.add(body)
+                if (puts.size == 1) {
+                    store.update(tagline = "400 返回前编辑")
+                    400 to """{"error":"invalid_soul_payload"}"""
+                } else {
+                    store.update(tagline = "200 返回前编辑")
+                    200 to """{"revision":6,"tagline":"已接收","isDefault":false}"""
+                }
+            }
+            val bytes = response.toByteArray()
+            exchange.sendResponseHeaders(code, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "unused", "token", scheme = "http")
+            val sync = AgentSoulCloudSyncCoordinator(
+                store, scope, targetProvider = { SoulSyncTarget("g", client) }, debounceMs = 60_000L,
+            )
+            sync.syncOnce()
+            assertEquals("GET 在途时编辑", puts.single()["tagline"]!!.jsonPrimitive.content)
+            assertEquals(4L, puts.single()["baseRevision"]!!.jsonPrimitive.long)
+            assertEquals("400 返回前编辑", store.state.value.tagline)
+            assertTrue(store.pendingPush)
+            sync.syncOnce()
+            assertEquals("400 返回前编辑", puts.last()["tagline"]!!.jsonPrimitive.content)
+            assertEquals("200 返回前编辑", store.state.value.tagline)
+            assertEquals(6L, store.state.value.revision)
+            assertEquals(6L, store.syncedRevision)
+            assertTrue(store.pendingPush)
+        } finally {
+            scope.cancel()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun soulSyncTreatsGatewayRedirectAsAnError() = runBlocking {
+        val paths = CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            paths += exchange.requestURI.path
+            exchange.requestBody.use { it.readBytes() }
+            if (exchange.requestURI.path == "/v2/soul") {
+                exchange.responseHeaders.add("Location", "/moved")
+                exchange.sendResponseHeaders(307, -1)
+            } else {
+                exchange.sendResponseHeaders(204, -1)
+            }
+            exchange.close()
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "unused", "token", scheme = "http")
+            val readError = runCatching { client.getSoul() }.exceptionOrNull() as? MacGatewayException.Server
+            val writeError = runCatching { client.putSoul(AgentSoulStore().toPutRequest(baseRevision = 0L)) }
+                .exceptionOrNull() as? MacGatewayException.Server
+            assertEquals(307, readError?.statusCode)
+            assertEquals(307, writeError?.statusCode)
+            assertEquals(listOf("/v2/soul", "/v2/soul"), paths)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun rejectedSeedIsNotRetriedAcrossRestartUntilAnotherEdit() {
+        val dir = Files.createTempDirectory("soul-rejected-seed").toFile()
+        try {
+            val file = File(dir, "soul.json")
+            val store = AgentSoulStore(file)
+            store.bindActiveGateway("g")
+            store.update(soulMarkdown = "seed")
+            assertEquals(0L, store.acceptPull(AgentSoulState(), "g"))
+            store.rejectPendingRequest("g", store.localRevision)
+            val reloaded = AgentSoulStore(file)
+            reloaded.bindActiveGateway("g")
+            assertNull(reloaded.acceptPull(AgentSoulState(), "g"))
+            assertFalse(reloaded.pendingPush)
+            assertEquals("seed", reloaded.state.value.soulMarkdown)
+            reloaded.update(soulMarkdown = "corrected")
+            assertEquals(0L, reloaded.acceptPull(AgentSoulState(), "g"))
+            assertTrue(reloaded.pendingPush)
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
@@ -977,6 +1143,7 @@ class AgentSoulSyncAndToolsTest {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
             // Simulate lazy singleton MacGatewayRepository warmed up by AmberAgentApp.onCreate
+            store.applyRemoteSoul(AgentSoulState(), "gw-cold")
             val lazyCoordinator = lazy {
                 AgentSoulCloudSyncCoordinator(
                     store = store,
@@ -1002,7 +1169,7 @@ class AgentSoulSyncAndToolsTest {
                 source = AgentSoulStore.SOURCE_ANDROID_UI,
             )
             withTimeout(2_000L) {
-                while (observedPuts.isEmpty()) {
+                while (store.isPendingPushFor("gw-cold")) {
                     delay(10L)
                 }
             }

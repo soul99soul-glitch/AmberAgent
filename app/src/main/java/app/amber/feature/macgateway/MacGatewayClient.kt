@@ -15,7 +15,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import app.amber.ai.ui.MESSAGE_REACTION_WHITELIST
+import app.amber.ai.ui.PROACTIVE_MESSAGE_REACTION_WHITELIST
 import app.amber.ai.ui.MessageOriginRef
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -466,7 +466,6 @@ class MacGatewayClient(
             segments = listOf("v2", "dialogue", "receipts", requestId),
             headers = dialogueHeaders(normalizedConversationId),
         )
-        recordNegotiatedDialogueFeatures(response.headers)
         return decode(response.body)
     }
 
@@ -475,6 +474,7 @@ class MacGatewayClient(
         after: Long = 0L,
         limit: Int = 100,
         conversationId: String? = null,
+        scoped: Boolean = false,
     ): CloudDialogueEventsPage {
         require(after >= 0L) { "after cursor must be non-negative" }
         val clampedLimit = limit.coerceIn(1, 100)
@@ -482,7 +482,11 @@ class MacGatewayClient(
         val response = sendWithHeaders(
             method = "GET",
             segments = listOf("v2", "dialogue", "events"),
-            queryParameters = mapOf("after" to after.toString(), "limit" to clampedLimit.toString()),
+            queryParameters = buildMap {
+                put("after", after.toString())
+                put("limit", clampedLimit.toString())
+                if (scoped) put("conversationId", requireNotNull(normalizedConversationId))
+            },
             headers = dialogueHeaders(normalizedConversationId),
         )
         recordNegotiatedDialogueFeatures(response.headers)
@@ -500,12 +504,13 @@ class MacGatewayClient(
         emoji: String?,
     ): CloudDialogueReactionResult {
         require(target.isValid() && !target.isLocalLedger()) { "invalid cloud reaction target" }
-        val validEventId = ProactiveContract.requireValidResourceId(target.eventId, "eventId")
+        val validEventId = target.eventId.trim()
+        require(validEventId.length in 1..160 && validEventId != "." && validEventId != "..") { "invalid eventId" }
         CloudDialogueContract.requireValidRequestId(requestId)
         require(baseSeq >= 0L) { "baseSeq must be non-negative" }
-        val normalizedEmoji = emoji?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedEmoji = emoji
         if (normalizedEmoji != null) {
-            require(normalizedEmoji in MESSAGE_REACTION_WHITELIST) {
+            require(normalizedEmoji in PROACTIVE_MESSAGE_REACTION_WHITELIST) {
                 "emoji must be in allowed reaction whitelist"
             }
         }
@@ -533,7 +538,8 @@ class MacGatewayClient(
         val raw = conflict.rawBody?.takeIf { it.isNotBlank() } ?: return null
         return runCatching {
             val obj = MacGatewayJson.parseToJsonElement(raw).jsonObject
-            val candidate = obj["current"] ?: obj
+            if (obj["error"]?.jsonPrimitive?.content != "reaction_conflict") return null
+            val candidate = obj["current"] ?: return null
             MacGatewayJson.decodeFromJsonElement(CloudDialogueReactionResult.serializer(), candidate)
         }.getOrNull()
     }
@@ -561,6 +567,7 @@ class MacGatewayClient(
             send(
                 method = "GET",
                 segments = listOf("v2", "soul"),
+                requireFixedPeer = true,
             ),
         )
 
@@ -570,6 +577,7 @@ class MacGatewayClient(
             send(
                 method = "PUT",
                 segments = listOf("v2", "soul"),
+                requireFixedPeer = true,
                 body = buildMap<String, Any> {
                     put("displayName", request.displayName)
                     put("tagline", request.tagline)
@@ -600,6 +608,7 @@ class MacGatewayClient(
             send(
                 method = "GET",
                 segments = listOf("v2", "memory", "changes"),
+                requireFixedPeer = true,
                 queryParameters = mapOf(
                     "since" to since.coerceAtLeast(0L).toString(),
                     "limit" to limit.coerceIn(1, 200).toString(),
@@ -613,6 +622,7 @@ class MacGatewayClient(
             send(
                 method = "POST",
                 segments = listOf("v2", "memory", "batch"),
+                requireFixedPeer = true,
                 rawJsonBody = MemorySyncWireJson.encodeToString(MemoryBatchRequestDto.serializer(), request),
             ),
         )
@@ -679,13 +689,15 @@ class MacGatewayClient(
     /** `PATCH /v2/proactive/restraint` — partially update restraint, heartbeat, or auto-reaction settings (changed keys only). */
     suspend fun proactivePatchRestraint(patch: CloudProactiveRestraintPatch): CloudProactiveRestraintSnapshot {
         val payload = ProactiveHeartbeatConfig.buildRestraintPatchPayload(patch)
-        return decode<ProactiveRestraintEnvelopeDto>(
+        val updated = decode<ProactiveRestraintEnvelopeDto>(
             send(
                 method = "PATCH",
                 segments = listOf("v2", "proactive", "restraint"),
                 body = payload,
             ),
         ).restraint
+        if (!updated.confirmsHeartbeatPatch(patch)) throw MacGatewayException.MutationUnconfirmed()
+        return updated
     }
 
     /** `PATCH /v2/proactive/monitors/{id}` — toggle enabled state of a Watchtower monitor. */

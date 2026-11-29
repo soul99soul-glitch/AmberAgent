@@ -29,6 +29,30 @@ class MemoryImportExportTest {
     val temp = TemporaryFolder()
 
     @Test
+    fun exportImportKeepsLocalOnlyAndIsolatedOwnership() = runBlocking {
+        val source = MemoryRepository(ExportFakeMemoryDao(), ExportFakeCandidateDao(), ExportFakeEventDao())
+        source.addMemory(MemoryScope.LONG_TERM, MemoryKind.USER, "Private preference", localOnly = true)
+        source.addMemory(MemoryScope.LONG_TERM, MemoryKind.PROJECT, "Shared words", assistantId = "hub-secret")
+        val path = temp.newFolder("private-roundtrip")
+        val exported = MemoryImportExportManager(source).exportTo(path)
+        val destination = MemoryRepository(ExportFakeMemoryDao(), ExportFakeCandidateDao(), ExportFakeEventDao())
+        destination.addMemory(MemoryScope.LONG_TERM, MemoryKind.PROJECT, "Shared words")
+        val manager = MemoryImportExportManager(destination)
+        manager.importFrom(exported.root)
+        val records = destination.getAllRecords()
+        assertTrue(records.single { it.content == "Private preference" }.localOnly)
+        assertEquals(setOf("hub-secret", MemoryRepository.LONG_TERM_MEMORY_ID),
+            records.filter { it.content == "Shared words" }.map { it.assistantId }.toSet())
+        assertEquals(listOf("Shared words"), destination.getDirtyMemories().map { it.content })
+
+        // A matching legacy file did not carry a privacy flag.
+        val file = File(exported.root, "memories/user").listFiles()!!.single()
+        file.writeText(file.readLines().filterNot { it.startsWith("local_only:") }.joinToString("\n"))
+        manager.importFrom(exported.root)
+        assertTrue(destination.getAllRecords().single { it.content == "Private preference" }.localOnly)
+    }
+
+    @Test
     fun importRemapsSupersessionAfterAllRowsExistAndDropsMissingForeignReferences() = runBlocking {
         val repository = MemoryRepository(
             ExportFakeMemoryDao(listOf(exportEntity(41, "Unrelated destination record", MemoryKind.USER))),
@@ -437,13 +461,18 @@ private class ExportFakeMemoryDao(
         )
         return 1
     }
+    override suspend fun confirmTombstone(id: Int, rev: Long, confirmedAt: Long) {
+        val row = getMemoryByIdIncludingDeleted(id) ?: return
+        if (row.deleted) updateMemory(row.copy(content = "", dirty = false, syncedRev = rev, updatedAt = confirmedAt))
+    }
+
     override suspend fun resetAllSyncedRev(): Int {
         memories.replaceAll { it.copy(syncedRev = 0L) }
         return memories.size
     }
     override suspend fun purgeConfirmedTombstones(cutoffMs: Long): Int {
         val before = memories.size
-        memories.removeAll { it.deleted && !it.dirty && ((it.syncedRev > 0L && it.updatedAt <= cutoffMs) || it.syncedRev == 0L) }
+        memories.removeAll { it.deleted && !it.dirty && it.updatedAt <= cutoffMs }
         return before - memories.size
     }
 }

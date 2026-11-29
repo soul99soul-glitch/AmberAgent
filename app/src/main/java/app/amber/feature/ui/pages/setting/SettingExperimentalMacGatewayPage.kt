@@ -275,7 +275,9 @@ private fun GatewayEndpointSettings(
                             perform {
                                 repository.pair(payload)
                                 pending = null
-                                notice = null
+                                notice = if (role == GatewayEndpointRole.CLOUD && repository.state.value.cloudMemorySyncEnabled) {
+                                    Notice(context.getString(R.string.memory_cloud_sync_desc), error = false)
+                                } else null
                                 if (!notificationPermission.allPermissionsGranted) notificationPermission.requestPermissions()
                             }
                         }

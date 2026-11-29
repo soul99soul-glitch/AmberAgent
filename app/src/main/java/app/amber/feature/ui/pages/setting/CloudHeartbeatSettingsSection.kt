@@ -75,20 +75,25 @@ internal fun CloudGatewayHeartbeatSettingsHost(
     var deliveriesDraft by remember(connection.gatewayId, connection.deviceId, state.generation) {
         mutableStateOf(ProactiveHeartbeatConfig.DEFAULT_MAX_DELIVERIES_PER_DAY.toString())
     }
-    var intervalInvalid by remember { mutableStateOf(false) }
-    var limitsInvalid by remember { mutableStateOf(false) }
+    var intervalInvalid by remember(connection.gatewayId, connection.deviceId, state.generation) { mutableStateOf(false) }
+    var limitsInvalid by remember(connection.gatewayId, connection.deviceId, state.generation) { mutableStateOf(false) }
 
-    fun syncDrafts(next: CloudProactiveRestraintSnapshot) {
-        customIntervalDraft = if (next.heartbeatIntervalMinutes > 0) {
-            next.heartbeatIntervalMinutes.toString()
-        } else {
-            ""
-        }
-        digsDraft = next.heartbeatMaxDigsPerDay.toString()
-        tokensDraft = next.heartbeatMaxTokensPerDay.toString()
-        deliveriesDraft = next.heartbeatMaxDeliveriesPerDay.toString()
-        intervalInvalid = false
-        limitsInvalid = false
+    fun syncDrafts(next: CloudProactiveRestraintSnapshot, patch: CloudProactiveRestraintPatch? = null) {
+        val previous = snapshot
+        customIntervalDraft = ProactiveHeartbeatConfig.updatedDraft(
+            customIntervalDraft, previous?.heartbeatIntervalMinutes, next.heartbeatIntervalMinutes,
+            patch?.heartbeatIntervalMinutes, blankWhenOff = true,
+        )
+        digsDraft = ProactiveHeartbeatConfig.updatedDraft(
+            digsDraft, previous?.heartbeatMaxDigsPerDay, next.heartbeatMaxDigsPerDay, patch?.heartbeatMaxDigsPerDay,
+        )
+        tokensDraft = ProactiveHeartbeatConfig.updatedDraft(
+            tokensDraft, previous?.heartbeatMaxTokensPerDay, next.heartbeatMaxTokensPerDay, patch?.heartbeatMaxTokensPerDay,
+        )
+        deliveriesDraft = ProactiveHeartbeatConfig.updatedDraft(
+            deliveriesDraft, previous?.heartbeatMaxDeliveriesPerDay, next.heartbeatMaxDeliveriesPerDay, patch?.heartbeatMaxDeliveriesPerDay,
+        )
+        snapshot = next
     }
 
     LaunchedEffect(connection.gatewayId, connection.deviceId, state.generation, state.reachable) {
@@ -97,7 +102,6 @@ internal fun CloudGatewayHeartbeatSettingsHost(
             ?: return@LaunchedEffect
         try {
             val summary = client.proactiveSummary()
-            snapshot = summary.restraint
             unsupportedOnServer = false
             syncDrafts(summary.restraint)
         } catch (cancelled: CancellationException) {
@@ -124,8 +128,8 @@ internal fun CloudGatewayHeartbeatSettingsHost(
 
     fun submitPatch(key: String, patch: CloudProactiveRestraintPatch) {
         if (busyKey != null) return
-        val payload = runCatching { ProactiveHeartbeatConfig.buildRestraintPatchPayload(patch) }.getOrNull()
-        if (payload.isNullOrEmpty()) {
+        val payload = ProactiveHeartbeatConfig.buildRestraintPatchPayload(patch)
+        if (payload.isEmpty()) {
             statusNotice = savedText to false
             return
         }
@@ -136,8 +140,7 @@ internal fun CloudGatewayHeartbeatSettingsHost(
                 val client = repository.clientForPairing(connection.gatewayId, connection.deviceId, state.generation)
                     ?: throw MacGatewayException.Unreachable()
                 val updated = client.proactivePatchRestraint(patch)
-                snapshot = updated
-                syncDrafts(updated)
+                syncDrafts(updated, patch)
                 statusNotice = savedText to false
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -217,10 +220,10 @@ internal fun CloudGatewayHeartbeatSettingsHost(
             }
         },
         onAutoReactionToggle = { enabled ->
-            if (enabled != current.autoReactionEnabled) {
+            if (enabled != current.autoReactionsEnabled) {
                 submitPatch(
                     key = "autoReaction",
-                    patch = CloudProactiveRestraintPatch(autoReactionEnabled = enabled),
+                    patch = CloudProactiveRestraintPatch(autoReactionsEnabled = enabled),
                 )
             }
         },
@@ -241,6 +244,8 @@ internal fun CloudHeartbeatSettingsCard(
     intervalValidationError: Boolean,
     limitsValidationError: Boolean,
     busy: Boolean,
+    heartbeatAvailable: Boolean = true,
+    autoReactionAvailable: Boolean = true,
     noticeText: String? = null,
     noticeIsError: Boolean = false,
     onSelectPresetInterval: (Int) -> Unit,
@@ -252,10 +257,23 @@ internal fun CloudHeartbeatSettingsCard(
     onSaveLimits: () -> Unit,
     onAutoReactionToggle: (Boolean) -> Unit,
 ) {
+    val showHeartbeat = heartbeatAvailable && restraint.supportsHeartbeat
+    val autoReaction = restraint.autoReactionsEnabled.takeIf { autoReactionAvailable }
+    if (!showHeartbeat && autoReaction == null) return
     val workspace = workspaceColors()
-    ExperimentSectionCard(title = stringResource(R.string.proactive_heartbeat_section)) {
+    val title = when {
+        !showHeartbeat -> R.string.proactive_auto_reaction_title
+        autoReaction == null -> R.string.proactive_heartbeat_section_only
+        else -> R.string.proactive_heartbeat_section
+    }
+    ExperimentSectionCard(title = stringResource(title)) {
         if (!noticeText.isNullOrBlank()) {
             ExperimentNote(text = noticeText, error = noticeIsError)
+        }
+
+        if (!showHeartbeat) {
+            AutoReactionSetting(requireNotNull(autoReaction), busy, onAutoReactionToggle)
+            return@ExperimentSectionCard
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -307,6 +325,7 @@ internal fun CloudHeartbeatSettingsCard(
                 onValueChange = onCustomIntervalChanged,
                 label = { Text(stringResource(R.string.proactive_heartbeat_custom_label)) },
                 singleLine = true,
+                enabled = !busy,
                 isError = intervalValidationError,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier
@@ -339,11 +358,12 @@ internal fun CloudHeartbeatSettingsCard(
                     stringResource(
                         R.string.proactive_heartbeat_digs_usage,
                         restraint.heartbeatDigsToday,
-                        restraint.heartbeatMaxDigsPerDay,
+                        requireNotNull(restraint.heartbeatMaxDigsPerDay),
                     ),
                 )
             },
             singleLine = true,
+            enabled = !busy,
             isError = limitsValidationError,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier
@@ -360,11 +380,12 @@ internal fun CloudHeartbeatSettingsCard(
                     stringResource(
                         R.string.proactive_heartbeat_tokens_usage,
                         restraint.heartbeatTokensUsedToday,
-                        restraint.heartbeatMaxTokensPerDay,
+                        requireNotNull(restraint.heartbeatMaxTokensPerDay),
                     ),
                 )
             },
             singleLine = true,
+            enabled = !busy,
             isError = limitsValidationError,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier
@@ -381,11 +402,12 @@ internal fun CloudHeartbeatSettingsCard(
                     stringResource(
                         R.string.proactive_heartbeat_deliveries_usage,
                         restraint.heartbeatDeliveriesToday,
-                        restraint.heartbeatMaxDeliveriesPerDay,
+                        requireNotNull(restraint.heartbeatMaxDeliveriesPerDay),
                     ),
                 )
             },
             singleLine = true,
+            enabled = !busy,
             isError = limitsValidationError,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier
@@ -412,35 +434,41 @@ internal fun CloudHeartbeatSettingsCard(
             }
         }
 
-        ExperimentDivider(startPadding = 0.dp)
+        if (autoReaction != null) {
+            ExperimentDivider(startPadding = 0.dp)
+            AutoReactionSetting(autoReaction, busy, onAutoReactionToggle)
+        }
+    }
+}
 
-        // Agent auto-reaction master toggle (default ON, restrained tier)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+@Composable
+private fun AutoReactionSetting(enabled: Boolean, busy: Boolean, onToggle: (Boolean) -> Unit) {
+    val workspace = workspaceColors()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.proactive_auto_reaction_title),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = workspace.ink,
-                )
-                Text(
-                    text = stringResource(R.string.proactive_auto_reaction_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = workspace.muted,
-                )
-            }
-            Switch(
-                checked = restraint.autoReactionEnabled,
-                enabled = !busy,
-                onCheckedChange = onAutoReactionToggle,
-                modifier = Modifier.testTag("proactive-auto-reaction-switch"),
+            Text(
+                text = stringResource(R.string.proactive_auto_reaction_title),
+                style = MaterialTheme.typography.bodyLarge,
+                color = workspace.ink,
+            )
+            Text(
+                text = stringResource(R.string.proactive_auto_reaction_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = workspace.muted,
             )
         }
+        Switch(
+            checked = enabled,
+            enabled = !busy,
+            onCheckedChange = onToggle,
+            modifier = Modifier.testTag("proactive-auto-reaction-switch"),
+        )
     }
 }

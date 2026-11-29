@@ -25,7 +25,6 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -142,6 +141,122 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
     }
 
     @Test
+    fun upgradingReplaysFilteredReactionsWithoutDuplicatingMessagesOrAnimatingHistory() = runBlocking {
+        val conv = Uuid.random().toString()
+        val target = MessageOriginRef(conv, "cloud-main", "original")
+        val requests = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val query = exchange.requestURI.rawQuery.orEmpty()
+            requests += query
+            val resp = if ("conversationId=" in query && "after=0&" in query) {
+                """
+                {"items":[
+                    {"seq":1,"id":"original","kind":"assistant_reply","text":"existing","conversationId":"$conv"},
+                    {"seq":2,"id":"rx","kind":"message_reaction","originLedgerId":"cloud-main","conversationId":"$conv",
+                     "target":{"conversationId":"$conv","originLedgerId":"cloud-main","eventId":"original"},
+                     "actor":"user","emoji":"👎","updatedAtMs":1000},
+                    {"seq":3,"id":"rx-invalid","kind":"message_reaction","originLedgerId":"cloud-main","conversationId":"$conv",
+                     "target":{"conversationId":"$conv","originLedgerId":"cloud-main","eventId":"original"},
+                     "actor":"agent","emoji":"👎","updatedAtMs":1001}],
+                 "nextCursor":3}
+                """.trimIndent()
+            } else """{"items":[],"nextCursor":5}"""
+            val bytes = resp.toByteArray()
+            exchange.responseHeaders.add(CloudDialogueContract.FEATURES_HEADER, "reply-ref-v1,reaction-v1")
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "tok", scheme = "http")
+            val sink = InMemoryM3TimelineSink()
+            sink.messages += UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("existing")),
+                originRef = target, originGatewayId = "gw", hasProactiveSignal = true)
+            var ui = CloudDialogueUiState()
+            val coordinator = CloudDialogueCoordinator(clientProvider = { client }, timelineSink = sink,
+                persistState = {}, onStateChanged = { ui = it })
+            val connection = MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev")
+            coordinator.restore(true, connection, CloudDialoguePersistedState(gatewayId = "gw", deviceId = "dev",
+                cursor = 5L, privateCursors = mapOf(conv to 5L), negotiatedFeatures = listOf("reply-ref-v1")))
+            coordinator.bindActiveConversation(conv)
+            coordinator.pollOnce(reportFailure = true)
+            assertEquals(mapOf("user" to "👎"), sink.messages.single().reactions.mapValues { it.value.emoji })
+            assertTrue(ui.recentlyAnimatedReactionKeys.isEmpty())
+            val saved = coordinator.persistedStateSnapshotForTest()
+            assertEquals(5L, saved.privateCursors[conv])
+            assertEquals(3L, saved.reactionCursors[conv])
+            coordinator.restore(true, connection, saved)
+            coordinator.bindActiveConversation(conv)
+            coordinator.pollOnce(reportFailure = true)
+            assertTrue(requests.last().contains("after=3&"))
+            assertEquals(1, sink.messages.size)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun oldServerCannotSilentlyAcceptAQuoteAndPrivateSupplementsUseASeparateConversationCursor() = runBlocking {
+        val conv = Uuid.random().toString()
+        val target = MessageOriginRef(conv, "cloud-main", "source")
+        var modern = false
+        val writes = mutableListOf<String>()
+        val scopedReads = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val query = exchange.requestURI.rawQuery.orEmpty()
+            if (exchange.requestMethod != "GET") writes += exchange.requestMethod
+            val payload = if ("conversationId=" in query) {
+                scopedReads += query
+                if ("after=0&" in query) """
+                    {"items":[{"id":"private-item","kind":"proactive_message","seq":3,
+                    "privateAudienceOnly":true,"conversationId":"$conv","text":"private body",
+                    "replyTo":{"conversationId":"$conv","originLedgerId":"cloud-main","eventId":"source","preview":"source"},
+                    "proactive":{"signalId":"sig-private","topicKey":"watch","category":"MAIL_WATCH","title":"mail"}}],
+                    "nextCursor":3}
+                """.trimIndent() else """{"items":[],"nextCursor":3}"""
+            } else {
+                """{"items":[{"seq":90,"id":"public","kind":"unknown"}],"nextCursor":90}"""
+            }
+            if (modern) exchange.responseHeaders.add(CloudDialogueContract.FEATURES_HEADER, "reply-ref-v1")
+            val bytes = payload.toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "tok", scheme = "http")
+            val sink = InMemoryM3TimelineSink()
+            val conn = MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev")
+            val coordinator = CloudDialogueCoordinator(clientProvider = { client }, timelineSink = sink,
+                persistState = {}, onProactiveCard = { error("private event entered shared card store") })
+            coordinator.restore(true, conn, CloudDialoguePersistedState(gatewayId = "gw", deviceId = "dev",
+                negotiatedFeatures = listOf("reply-ref-v1", "reaction-v1")))
+            val reply = MessageReplyTo(conv, "cloud-main", "source", targetGatewayId = "gw")
+            assertTrue(runCatching { coordinator.sendMessage(conv, "new", "req", replyTo = reply) }.isFailure)
+            assertTrue(runCatching { coordinator.setReaction(target, "👍", "req-r") }.isFailure)
+            assertTrue(writes.isEmpty())
+            assertTrue(sink.messages.isEmpty())
+            modern = true
+            coordinator.bindActiveConversation(conv)
+            coordinator.pollOnce(reportFailure = true)
+            val saved = coordinator.persistedStateSnapshotForTest()
+            assertEquals(90L, saved.cursor)
+            assertEquals(3L, saved.privateCursors[conv])
+            assertEquals(target, sink.messages.single().replyTo?.toOriginRef())
+            assertTrue(sink.messages.single().hasProactiveSignal)
+            coordinator.restore(true, conn, saved)
+            coordinator.bindActiveConversation(conv)
+            coordinator.pollOnce(reportFailure = true)
+            assertTrue(scopedReads.last().contains("after=3&"))
+            assertEquals(1, sink.messages.size)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun quoteSendUploadsOnlyThreeCanonicalIdsAndAlignsPendingBubbleOnAckAndEcho() = runBlocking {
         val convId = Uuid.random().toString()
         val reqId = Uuid.random().toString()
@@ -182,6 +297,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                 eventId = "evt-orig-7",
                 role = "assistant",
                 preview = "不应该被上传的原消息正文预览",
+                targetGatewayId = "gw",
             )
             coordinator.sendMessage(
                 conversationId = convId,
@@ -238,6 +354,40 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             val afterEcho = sink.messages.single()
             assertEquals("服务端脱敏预览", afterEcho.replyTo?.preview)
             assertEquals(MessageOriginRef(convId, "cloud-main", "evt-ack-42"), afterEcho.originRef)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun lostPostAckReconcilesRealDaemonEchoByReceiptBeforeProjectingOtherDevicesIdenticalText() = runBlocking {
+        val conv = Uuid.random().toString()
+        val req = Uuid.random().toString()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val response = if (exchange.requestURI.path.endsWith("/events")) """
+                {"items":[{"id":"remote","seq":3,"kind":"user_message","text":"same","conversationId":"$conv"},
+                {"id":"ours","seq":4,"kind":"user_message","text":"same","conversationId":"$conv"}],"nextCursor":4}
+                """.trimIndent() else """{"eventId":"ours","requestId":"$req","topicId":"t","conversationId":"$conv","state":"consumed"}"""
+            val bytes = response.toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "tok", scheme = "http")
+            val sink = InMemoryM3TimelineSink()
+            val localId = sink.appendLocalUserMessageWithMeta(conv, "same", null, req)
+            val pending = CloudDialogueSubmission(requestId = req, conversationId = conv, text = "same",
+                kind = CloudSubmissionKind.MESSAGE, localMessageId = localId, localEchoed = true)
+            val coordinator = CloudDialogueCoordinator(clientProvider = { client }, timelineSink = sink, persistState = {})
+            val conn = MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev")
+            coordinator.restore(true, conn, CloudDialoguePersistedState(gatewayId = "gw", deviceId = "dev", submissions = listOf(pending)))
+            coordinator.pollOnce(reportFailure = true)
+            assertEquals(2, sink.messages.size)
+            assertEquals("ours", sink.messages.single { it.id.toString() == localId }.originRef?.eventId)
+            assertEquals("remote", sink.messages.single { it.id.toString() != localId }.originRef?.eventId)
+            assertEquals("ours", coordinator.persistedStateSnapshotForTest().submissions.single().eventId)
         } finally {
             server.stop(0)
         }
@@ -305,10 +455,10 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                 },
                 {
                   "seq": 13,
-                  "id": "evt-shared-mac-wrap",
+                  "id": "evt-shared",
                   "kind": "assistant_reply",
                   "role": "assistant",
-                  "text": "占位",
+                  "text": "来自 Mac 账本的同形 ID 消息",
                   "topicId": "t-2",
                   "conversationId": "$convId",
                   "originLedgerId": "mac-ledger-2"
@@ -383,19 +533,11 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             assertEquals(11L, persistedSnapshot?.cursor)
             assertEquals(2, persistedSnapshot?.foldedReactions?.size)
 
-            // Also simulate a second ledger message with the exact same eventId="evt-shared" arriving directly via sink + reconcile.
-            val macMsg = UIMessage(
-                role = MessageRole.ASSISTANT,
-                parts = listOf(UIMessagePart.Text("来自 Mac 账本的同形 ID 消息")),
-                originRef = MessageOriginRef(convId, "mac-ledger-2", "evt-shared"),
-            )
-            sink.messages += macMsg
-            coordinator.reconcileLoadedConversation(convId)
-
             // Page 2: cloud-main evt-shared arrives -> auto-attaches its folded 🫶 without cross-contaminating mac-ledger-2's 🎉.
             coordinator.pollOnce(reportFailure = true)
             val cloudBubble = sink.messages.first { it.originRef == MessageOriginRef(convId, "cloud-main", "evt-shared") }
-            val macBubble = sink.messages.first { it.originRef == MessageOriginRef(convId, "mac-ledger-2", "evt-shared") }
+            val macBubble = sink.messages.single { it.originRef == MessageOriginRef(convId, "mac-ledger-2", "evt-shared") }
+            assertEquals(2, sink.messages.size)
             assertEquals("🫶", cloudBubble.reactions[MESSAGE_REACTION_ACTOR_AGENT]?.emoji)
             assertEquals("🎉", macBubble.reactions[MESSAGE_REACTION_ACTOR_AGENT]?.emoji)
 
@@ -403,11 +545,11 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             val nodes = sink.messages.map { it.toMessageNode() }
             assertEquals(
                 cloudBubble.id,
-                findLoadedReplyTargetNode(nodes, MessageReplyTo(convId, "cloud-main", "evt-shared"))?.currentMessage?.id,
+                findLoadedReplyTargetNode(nodes, MessageReplyTo(convId, "cloud-main", "evt-shared", targetGatewayId = "gw"), convId)?.currentMessage?.id,
             )
             assertEquals(
                 macBubble.id,
-                findLoadedReplyTargetNode(nodes, MessageReplyTo(convId, "mac-ledger-2", "evt-shared"))?.currentMessage?.id,
+                findLoadedReplyTargetNode(nodes, MessageReplyTo(convId, "mac-ledger-2", "evt-shared", targetGatewayId = "gw"), convId)?.currentMessage?.id,
             )
 
             // Page 3: live visible reaction triggers animation key.
@@ -434,7 +576,8 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
     @Test
     fun putReactionHandlesReplayUnchangedWithdrawStaleSeqAnd409ConflictConvergence() = runBlocking {
         val convId = Uuid.random().toString()
-        val target = MessageOriginRef(convId, "cloud-main", "evt-99")
+        val target = MessageOriginRef(convId, "cloud-main", "a".repeat(160))
+        val targetFields = """"target":{"conversationId":"$convId","originLedgerId":"cloud-main","eventId":"${target.eventId}"},"conversationId":"$convId","originLedgerId":"cloud-main","eventId":"${target.eventId}""""
         val putBodies = CopyOnWriteArrayList<String>()
         var putStep = 0
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -443,11 +586,14 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             if (exchange.requestMethod == "PUT") {
                 putBodies += body
                 putStep++
-                val (status, resp) = when (putStep) {
-                    1 -> 200 to """{"actor":"user","emoji":"👍","seq":5,"updatedAtMs":1000,"replayed":false,"unchanged":false,"reactionEventId":"rx-put-1"}"""
-                    2 -> 200 to """{"actor":"user","emoji":"👍","seq":5,"updatedAtMs":1000,"replayed":true,"unchanged":true,"reactionEventId":"rx-put-1"}"""
-                    3 -> 200 to """{"actor":"user","emoji":null,"seq":8,"updatedAtMs":2000,"replayed":false,"unchanged":false,"reactionEventId":"rx-put-2"}"""
-                    else -> 409 to """{"error":"reaction_conflict","current":{"actor":"user","emoji":"❤️","seq":11,"updatedAtMs":3000}}"""
+                val validPath = exchange.requestURI.path == "/v2/dialogue/messages/${target.eventId}/reaction"
+                val (status, resp) = if (!validPath) 404 to "{}" else when (putStep) {
+                    1 -> 200 to """{$targetFields,"actor":"user","emoji":"👎","seq":5,"updatedAtMs":1000,"replayed":false,"unchanged":false,"reactionEventId":"rx-put-1"}"""
+                    2 -> 200 to """{$targetFields,"actor":"user","emoji":"👎","seq":5,"updatedAtMs":1000,"replayed":true,"unchanged":true,"reactionEventId":"rx-put-1"}"""
+                    3 -> 200 to """{$targetFields,"actor":"user","emoji":null,"seq":8,"updatedAtMs":2000,"replayed":false,"unchanged":false,"reactionEventId":"rx-put-2"}"""
+                    4 -> 409 to """{"error":"reaction_conflict","current":{$targetFields,"actor":"user","emoji":"❤️","seq":11,"updatedAtMs":3000}}"""
+                    5 -> 200 to """{$targetFields,"actor":"user","emoji":null,"seq":8,"replayed":true}"""
+                    else -> 409 to """{"error":"request_id_conflict"}"""
                 }
                 val bytes = resp.toByteArray()
                 exchange.responseHeaders.add("Content-Type", "application/json")
@@ -468,7 +614,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                           "conversationId": "$convId",
                           "originLedgerId": "cloud-main",
                           "reaction": {
-                            "target": {"conversationId": "$convId", "originLedgerId": "cloud-main", "eventId": "evt-99"},
+                            "target": {"conversationId": "$convId", "originLedgerId": "cloud-main", "eventId": "${target.eventId}"},
                             "actor": "user",
                             "emoji": "🎉",
                             "updatedAtMs": 1500
@@ -504,14 +650,14 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             coordinator.restore(true, MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev"), null)
 
             // 1. Set reaction (baseSeq = 0)
-            val first = coordinator.setReaction(target, "👍", "req-r1") as CloudDialogueReactionOutcome.Applied
-            assertEquals("👍", first.emoji)
+            val first = coordinator.setReaction(target, "👎", "req-r1") as CloudDialogueReactionOutcome.Applied
+            assertEquals("👎", first.emoji)
             assertEquals(5L, first.seq)
-            assertEquals("👍", sink.messages.single().reactions[MESSAGE_REACTION_ACTOR_USER]?.emoji)
+            assertEquals("👎", sink.messages.single().reactions[MESSAGE_REACTION_ACTOR_USER]?.emoji)
             assertEquals(0, wireJson.parseToJsonElement(putBodies[0]).jsonObject["baseSeq"]?.jsonPrimitive?.int)
 
             // 2. Replay / unchanged
-            val replay = coordinator.setReaction(target, "👍", "req-r1") as CloudDialogueReactionOutcome.Applied
+            val replay = coordinator.setReaction(target, "👎", "req-r1") as CloudDialogueReactionOutcome.Applied
             assertTrue(replay.replayed)
             assertTrue(replay.unchanged)
             assertEquals(5, wireJson.parseToJsonElement(putBodies[1]).jsonObject["baseSeq"]?.jsonPrimitive?.int)
@@ -523,6 +669,12 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             assertNull(sink.messages.single().reactions[MESSAGE_REACTION_ACTOR_USER])
             assertTrue(wireJson.parseToJsonElement(putBodies[2]).jsonObject["emoji"] is JsonNull)
 
+            // A stale Room window can still contain the value seen before the withdrawal.
+            val row = sink.messages.single()
+            sink.messages[0] = row.copy(reactions = mapOf("user" to MessageReactionState("👎", 5L)))
+            coordinator.reconcileLoadedConversation(convId)
+            assertNull(sink.messages.single().reactions["user"])
+
             // 4. Stale seq=6 reaction from same ledger cannot resurrect withdrawn state at seq=8
             coordinator.pollOnce(reportFailure = true)
             assertNull(sink.messages.single().reactions[MESSAGE_REACTION_ACTOR_USER])
@@ -533,6 +685,13 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             assertEquals(11L, conflict.currentSeq)
             assertEquals("❤️", sink.messages.single().reactions[MESSAGE_REACTION_ACTOR_USER]?.emoji)
             assertEquals(11L, sink.messages.single().reactions[MESSAGE_REACTION_ACTOR_USER]?.seq)
+            val oldAck = coordinator.setReaction(target, null, "req-r2") as CloudDialogueReactionOutcome.Applied
+            assertEquals(11L, oldAck.seq)
+            assertEquals("❤️", sink.messages.single().reactions["user"]?.emoji)
+            val otherConflict = runCatching { coordinator.setReaction(target, "🫶", "req-r4") }.exceptionOrNull()
+            assertTrue(otherConflict is MacGatewayException.Conflict)
+            assertEquals("❤️", sink.messages.single().reactions["user"]?.emoji)
+
         } finally {
             server.stop(0)
         }
@@ -550,6 +709,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             role = MessageRole.ASSISTANT,
             parts = listOf(UIMessagePart.Text("云端回答")),
             originRef = MessageOriginRef(convId, DEFAULT_CLOUD_ORIGIN_LEDGER_ID, "evt-cloud-1"),
+            originGatewayId = "gw",
         )
 
         // Pure local quote allowed in local mode
@@ -558,13 +718,13 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
         assertEquals(LOCAL_ORIGIN_LEDGER_ID, localDraft.replyTo.originLedgerId)
         assertEquals(
             ReplySendGuardResult.ALLOWED,
-            evaluateReplySendGuard(localDraft, convId, isCloudHost = false, cloudSupportsReplyRef = false),
+            evaluateReplySendGuard(localDraft, convId, isCloudHost = false, cloudSupportsReplyRef = false, gatewayId = "gw"),
         )
 
         // Switching to cloud host with unmirrored local quote MUST block (keep draft, require explicit cancel)
         assertEquals(
             ReplySendGuardResult.BLOCKED_LOCAL_QUOTE_ON_CLOUD,
-            evaluateReplySendGuard(localDraft, convId, isCloudHost = true, cloudSupportsReplyRef = true),
+            evaluateReplySendGuard(localDraft, convId, isCloudHost = true, cloudSupportsReplyRef = true, gatewayId = "gw"),
         )
 
         // Cloud-anchored quote allowed on reply-ref-v1 server, blocked on old server without feature
@@ -572,21 +732,30 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
         assertTrue(cloudDraft.isCloudAnchored)
         assertEquals(
             ReplySendGuardResult.ALLOWED,
-            evaluateReplySendGuard(cloudDraft, convId, isCloudHost = true, cloudSupportsReplyRef = true),
+            evaluateReplySendGuard(cloudDraft, convId, isCloudHost = true, cloudSupportsReplyRef = true, gatewayId = "gw"),
         )
         assertEquals(
             ReplySendGuardResult.BLOCKED_CLOUD_SERVER_UNSUPPORTED,
-            evaluateReplySendGuard(cloudDraft, convId, isCloudHost = true, cloudSupportsReplyRef = false),
+            evaluateReplySendGuard(cloudDraft, convId, isCloudHost = true, cloudSupportsReplyRef = false, gatewayId = "gw"),
         )
 
+        assertEquals(
+            ReplySendGuardResult.BLOCKED_LOCAL_QUOTE_ON_CLOUD,
+            evaluateReplySendGuard(cloudDraft, convId, true, true, gatewayId = "another-gateway"),
+        )
+        assertFalse(canOfferBubbleReaction(cloudMsg, true, true, convId, "another-gateway"))
+        assertFalse(canOfferQuoteReply(cloudMsg, true, true, "fork", "gw"))
+        assertFalse(ChatReplyDraft.fromMessage("fork", cloudMsg).isCloudAnchored)
+        assertFalse(ChatReplyDraft.fromMessage(convId, cloudMsg.copy(originGatewayId = null)).isCloudAnchored)
+
         // UI action visibility gating
-        assertTrue(canOfferQuoteReply(localMsg, isCloudHost = false, cloudSupportsReplyRef = false))
-        assertFalse(canOfferQuoteReply(localMsg, isCloudHost = true, cloudSupportsReplyRef = true))
-        assertTrue(canOfferQuoteReply(cloudMsg, isCloudHost = true, cloudSupportsReplyRef = true))
-        assertFalse(canOfferQuoteReply(cloudMsg, isCloudHost = true, cloudSupportsReplyRef = false))
-        assertTrue(canOfferBubbleReaction(cloudMsg, isCloudHost = true, cloudSupportsReaction = true))
-        assertFalse(canOfferBubbleReaction(cloudMsg, isCloudHost = true, cloudSupportsReaction = false))
-        assertFalse(canOfferBubbleReaction(localMsg, isCloudHost = false, cloudSupportsReaction = true))
+        assertTrue(canOfferQuoteReply(localMsg, isCloudHost = false, cloudSupportsReplyRef = false, conversationId = convId, gatewayId = "gw"))
+        assertFalse(canOfferQuoteReply(localMsg, isCloudHost = true, cloudSupportsReplyRef = true, conversationId = convId, gatewayId = "gw"))
+        assertTrue(canOfferQuoteReply(cloudMsg, isCloudHost = true, cloudSupportsReplyRef = true, conversationId = convId, gatewayId = "gw"))
+        assertFalse(canOfferQuoteReply(cloudMsg, isCloudHost = true, cloudSupportsReplyRef = false, conversationId = convId, gatewayId = "gw"))
+        assertTrue(canOfferBubbleReaction(cloudMsg, isCloudHost = true, cloudSupportsReaction = true, conversationId = convId, gatewayId = "gw"))
+        assertFalse(canOfferBubbleReaction(cloudMsg, isCloudHost = true, cloudSupportsReaction = false, conversationId = convId, gatewayId = "gw"))
+        assertFalse(canOfferBubbleReaction(localMsg, isCloudHost = false, cloudSupportsReaction = true, conversationId = convId, gatewayId = "gw"))
     }
 
     @Test
@@ -644,8 +813,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                     "heartbeatMaxDeliveriesPerDay": 3,
                     "heartbeatDigsToday": 2,
                     "heartbeatTokensUsedToday": 4500,
-                    "heartbeatDeliveriesToday": 1,
-                    "autoReactionEnabled": false
+                    "heartbeatDeliveriesToday": 1
                   }
                 }
             """.trimIndent()
@@ -670,12 +838,12 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             assertEquals(1, snap1.heartbeatDeliveriesToday)
 
             val snap2 = client.proactivePatchRestraint(
-                CloudProactiveRestraintPatch(autoReactionEnabled = false),
+                CloudProactiveRestraintPatch(heartbeatMaxDigsPerDay = 12),
             )
             val body2 = wireJson.parseToJsonElement(recordedBodies[1]).jsonObject
-            assertEquals(setOf("autoReactionEnabled"), body2.keys)
-            assertEquals(false, body2["autoReactionEnabled"]?.jsonPrimitive?.boolean)
-            assertFalse(snap2.autoReactionEnabled)
+            assertEquals(setOf("heartbeatMaxDigsPerDay"), body2.keys)
+            assertEquals(12, body2["heartbeatMaxDigsPerDay"]?.jsonPrimitive?.int)
+            assertNull(snap2.autoReactionsEnabled)
         } finally {
             server.stop(0)
         }
@@ -683,6 +851,12 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
 
     private class InMemoryM3TimelineSink : RichCloudDialogueTimelineSink {
         val messages = mutableListOf<UIMessage>()
+        private var gatewayId: String? = null
+
+        override fun scopedToGateway(gatewayId: String): RichCloudDialogueTimelineSink {
+            this.gatewayId = gatewayId
+            return this
+        }
 
         override suspend fun appendUserMessage(conversationId: String, text: String, eventId: String?) = Unit
         override suspend fun appendAssistantReply(conversationId: String, text: String, eventId: String, topicId: String) = Unit
@@ -713,6 +887,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                 role = MessageRole.USER,
                 parts = listOf(UIMessagePart.Text(text)),
                 originRef = originRef,
+                originGatewayId = gatewayId,
                 replyTo = replyTo,
             )
             return id.toString()
@@ -730,6 +905,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                 role = MessageRole.USER,
                 parts = listOf(UIMessagePart.Text(text)),
                 originRef = originRef,
+                originGatewayId = gatewayId,
                 replyTo = replyTo,
                 reactions = initialReactions,
             )
@@ -743,13 +919,16 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             originRef: MessageOriginRef?,
             replyTo: MessageReplyTo?,
             initialReactions: Map<String, MessageReactionState>,
+            hasProactiveSignal: Boolean,
         ) {
             messages += UIMessage(
                 role = MessageRole.ASSISTANT,
                 parts = listOf(UIMessagePart.Text(text)),
                 originRef = originRef,
+                originGatewayId = gatewayId,
                 replyTo = replyTo,
                 reactions = initialReactions,
+                hasProactiveSignal = hasProactiveSignal,
             )
         }
 
@@ -772,6 +951,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                 role = MessageRole.ASSISTANT,
                 parts = listOf(UIMessagePart.Text(text)),
                 originRef = originRef,
+                originGatewayId = gatewayId,
                 replyTo = replyTo,
                 reactions = initialReactions,
             )
@@ -789,6 +969,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             val cur = messages[idx]
             messages[idx] = cur.copy(
                 originRef = originRef,
+                originGatewayId = gatewayId,
                 replyTo = replyTo ?: cur.replyTo,
                 reactions = cur.reactions + foldedReactions,
             )
@@ -825,7 +1006,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
                 val cur = messages[idx]
                 val origin = cur.originRef ?: return@forEach
                 val folded = foldedByCanonicalKey[origin.canonicalKey()] ?: return@forEach
-                messages[idx] = cur.copy(reactions = cur.reactions + folded)
+                messages[idx] = cur.copy(reactions = (cur.reactions + folded).filterValues { it.emoji.isNotEmpty() })
                 changed = true
             }
             return changed

@@ -497,8 +497,10 @@ class ChatVM(
     }
 
     fun deleteMessage(message: UIMessage) {
+        val conversationId = _conversationId
         viewModelScope.launch {
-            chatService.deleteMessage(_conversationId, message)
+            chatService.deleteMessage(conversationId, message)
+            inputState.removeQuoteToDeletedMessage(conversationId.toString(), message)
         }
     }
 

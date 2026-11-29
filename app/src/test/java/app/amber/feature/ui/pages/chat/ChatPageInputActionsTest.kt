@@ -94,7 +94,7 @@ class ChatPageInputActionsTest {
             configurationIssue = ChatConfigurationIssue.MissingModel,
             generating = false,
             showError = { errors += it },
-            sendMessage = { _, answer, mode, _ ->
+            sendMessage = { _, answer, mode, _, _ ->
                 assertTrue(answer)
                 assertEquals(PendingUserMessageMode.FOLLOWUP, mode)
                 sends++
@@ -121,7 +121,7 @@ class ChatPageInputActionsTest {
         configurationIssue = ChatConfigurationIssue.MissingModel,
         generating = false,
         showError = { errors += it },
-        sendMessage = { _, _, _, _ -> error("Edit confirmation must not submit a new message") },
+        sendMessage = { _, _, _, _, _ -> error("Edit confirmation must not submit a new message") },
         editMessage = edit,
     )
 }

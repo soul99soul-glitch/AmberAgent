@@ -173,6 +173,7 @@ class DefaultRunKernel(
         )
 
         var messages: List<UIMessage> = session.messages
+        val firstTurnUserId = messages.lastOrNull { it.role == MessageRole.USER }?.id
         fun currentPermissions() = permissionContext.copy(
             approvedScreenPackages = approvedScreenPackagesForTurn(runId, messages),
         )
@@ -409,6 +410,7 @@ class DefaultRunKernel(
                     stepIndex = stepIndex,
                     events = session.toolLifecycleEvents,
                     durablePath = durablePath,
+                    firstTurnUserId = firstTurnUserId,
                 )
                 val transformRoundUpdate: suspend (GenerationUpdate) -> GenerationChunk.Messages = { update ->
                     messages = update.messages.transforms(

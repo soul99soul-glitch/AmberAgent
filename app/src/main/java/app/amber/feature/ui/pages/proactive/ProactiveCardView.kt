@@ -55,6 +55,7 @@ import com.composables.icons.lucide.EyeOff
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Sparkles
 import com.composables.icons.lucide.Zap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.koin.core.context.GlobalContext
 
@@ -288,9 +289,34 @@ fun ProactiveCardView(
 
     var pendingAction by remember(card.eventId) { mutableStateOf<ProactiveCardActionKind?>(null) }
     var lastOutcome by remember(card.eventId) { mutableStateOf<ProactiveCardActionOutcome?>(null) }
-    var selectedReactionEmoji by remember(card.signalId) { mutableStateOf<String?>(null) }
-    var submittedFeedbackActions by remember(card.signalId) { mutableStateOf(emptySet<String>()) }
-    var reactionWithdrawnNoteVisible by remember(card.signalId) { mutableStateOf(false) }
+    var selectedReactionEmoji by remember(card.gatewayId, card.deviceId, card.signalId) { mutableStateOf<String?>(null) }
+    var reactionPending by remember(card.gatewayId, card.deviceId, card.signalId) { mutableStateOf(false) }
+    var reactionFailed by remember(card.gatewayId, card.deviceId, card.signalId) { mutableStateOf(false) }
+    var reactionWithdrawnNoteVisible by remember(card.gatewayId, card.deviceId, card.signalId) { mutableStateOf(false) }
+
+    fun react(emoji: String, submit: suspend (ProactiveCard) -> Boolean) {
+        if (reactionPending) return
+        reactionFailed = false
+        if (selectedReactionEmoji == emoji) {
+            selectedReactionEmoji = null
+            reactionWithdrawnNoteVisible = true
+            return
+        }
+        reactionPending = true
+        reactionWithdrawnNoteVisible = false
+        scope.launch {
+            try {
+                // Re-selecting after a withdrawal is idempotent on the server by (signalId, action).
+                if (submit(card)) selectedReactionEmoji = emoji else reactionFailed = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                reactionFailed = true
+            } finally {
+                reactionPending = false
+            }
+        }
+    }
 
     val sourceBadgeText = localizedSourceLabel(presentation)
     val borderColor = if (presentation.isUrgent) {
@@ -580,18 +606,8 @@ fun ProactiveCardView(
                                 .defaultMinSize(minWidth = 44.dp, minHeight = 36.dp)
                                 .semantics { contentDescription = thumbsUpA11y }
                                 .testTag("proactive-card-react-up")
-                                .clickable(role = Role.Button) {
-                                    if (selected) {
-                                        selectedReactionEmoji = null
-                                        reactionWithdrawnNoteVisible = true
-                                    } else {
-                                        selectedReactionEmoji = "👍"
-                                        reactionWithdrawnNoteVisible = false
-                                        if ("positive" !in submittedFeedbackActions) {
-                                            submittedFeedbackActions = submittedFeedbackActions + "positive"
-                                            scope.launch { runCatching { onPositiveReaction(card) } }
-                                        }
-                                    }
+                                .clickable(enabled = !reactionPending, role = Role.Button) {
+                                    react("👍", onPositiveReaction)
                                 },
                             shape = RoundedCornerShape(999.dp),
                             color = if (selected) chatTheme.accentTint else chatTheme.surface,
@@ -615,18 +631,8 @@ fun ProactiveCardView(
                                 .defaultMinSize(minWidth = 44.dp, minHeight = 36.dp)
                                 .semantics { contentDescription = thumbsDownA11y }
                                 .testTag("proactive-card-react-down")
-                                .clickable(role = Role.Button) {
-                                    if (selected) {
-                                        selectedReactionEmoji = null
-                                        reactionWithdrawnNoteVisible = true
-                                    } else {
-                                        selectedReactionEmoji = "👎"
-                                        reactionWithdrawnNoteVisible = false
-                                        if ("negative" !in submittedFeedbackActions) {
-                                            submittedFeedbackActions = submittedFeedbackActions + "negative"
-                                            scope.launch { runCatching { onNegativeReaction(card) } }
-                                        }
-                                    }
+                                .clickable(enabled = !reactionPending, role = Role.Button) {
+                                    react("👎", onNegativeReaction)
                                 },
                             shape = RoundedCornerShape(999.dp),
                             color = if (selected) scheme.errorContainer else chatTheme.surface,
@@ -643,6 +649,13 @@ fun ProactiveCardView(
                             }
                         }
                     }
+                }
+                if (reactionFailed) {
+                    Text(
+                        text = stringResource(R.string.chat_reaction_failed),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.error,
+                    )
                 }
                 if (reactionWithdrawnNoteVisible) {
                     Text(

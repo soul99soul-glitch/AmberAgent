@@ -246,13 +246,18 @@ class MemoryCasTest {
             )
             return 1
         }
+        override suspend fun confirmTombstone(id: Int, rev: Long, confirmedAt: Long) {
+            val row = getMemoryByIdIncludingDeleted(id) ?: return
+            if (row.deleted) updateMemory(row.copy(content = "", dirty = false, syncedRev = rev, updatedAt = confirmedAt))
+        }
+
         override suspend fun resetAllSyncedRev(): Int {
             rows.keys.toList().forEach { id -> rows[id]?.let { rows[id] = it.copy(syncedRev = 0L) } }
             return rows.size
         }
         override suspend fun purgeConfirmedTombstones(cutoffMs: Long): Int {
             val before = rows.size
-            rows.entries.removeAll { (_, it) -> it.deleted && !it.dirty && ((it.syncedRev > 0L && it.updatedAt <= cutoffMs) || it.syncedRev == 0L) }
+            rows.entries.removeAll { (_, it) -> it.deleted && !it.dirty && it.updatedAt <= cutoffMs }
             return before - rows.size
         }
     }

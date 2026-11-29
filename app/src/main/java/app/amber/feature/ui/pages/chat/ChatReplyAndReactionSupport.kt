@@ -6,11 +6,9 @@ import app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID
 import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
-import app.amber.ai.ui.UIMessagePart
+import app.amber.core.context.quotePreview
 import app.amber.core.model.MessageNode
 import kotlin.uuid.Uuid
-
-internal const val MAX_REPLY_PREVIEW_CHARS = 80
 
 /**
  * Structured quote-reply draft held by [app.amber.feature.ui.hooks.ChatInputState].
@@ -31,20 +29,24 @@ data class ChatReplyDraft(
             message: UIMessage,
             nodeId: Uuid? = null,
         ): ChatReplyDraft {
-            val preview = sanitizeReplyPreview(message)
+            val preview = message.quotePreview()
             val roleWire = when (message.role) {
                 MessageRole.USER -> "user"
                 MessageRole.ASSISTANT -> "assistant"
                 MessageRole.SYSTEM -> "system"
                 MessageRole.TOOL -> "assistant"
             }
-            val cloudRef = message.originRef?.takeIf { it.isValid() && !it.isLocalLedger() }
+            val cloudRef = message.originRef?.takeIf {
+                it.isValid() && !it.isLocalLedger() && it.conversationId == conversationId &&
+                    !message.originGatewayId.isNullOrBlank()
+            }
             return if (cloudRef != null) {
                 ChatReplyDraft(
                     replyTo = MessageReplyTo(
                         conversationId = cloudRef.conversationId,
                         originLedgerId = cloudRef.originLedgerId,
                         eventId = cloudRef.eventId,
+                        targetGatewayId = message.originGatewayId,
                         role = roleWire,
                         preview = preview,
                         unavailable = false,
@@ -66,16 +68,6 @@ data class ChatReplyDraft(
                     targetNodeId = nodeId,
                 )
             }
-        }
-
-        fun sanitizeReplyPreview(message: UIMessage, maxChars: Int = MAX_REPLY_PREVIEW_CHARS): String {
-            val raw = message.parts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString(" ") { it.text }
-                .replace(Regex("\\s+"), " ")
-                .trim()
-            if (raw.isEmpty()) return ""
-            return if (raw.length <= maxChars) raw else raw.take(maxChars - 1).trimEnd() + "…"
         }
     }
 }
@@ -99,6 +91,7 @@ fun evaluateReplySendGuard(
     conversationId: String,
     isCloudHost: Boolean,
     cloudSupportsReplyRef: Boolean,
+    gatewayId: String?,
 ): ReplySendGuardResult {
     if (draft == null) return ReplySendGuardResult.ALLOWED
     if (draft.replyTo.conversationId != conversationId) {
@@ -106,35 +99,41 @@ fun evaluateReplySendGuard(
     }
     if (!isCloudHost) return ReplySendGuardResult.ALLOWED
     if (!cloudSupportsReplyRef) return ReplySendGuardResult.BLOCKED_CLOUD_SERVER_UNSUPPORTED
-    if (!draft.isCloudAnchored || draft.replyTo.toOriginRef().isLocalLedger()) {
+    if (!draft.isCloudAnchored || draft.replyTo.toOriginRef().isLocalLedger() ||
+        gatewayId.isNullOrBlank() || gatewayId != draft.replyTo.targetGatewayId
+    ) {
         return ReplySendGuardResult.BLOCKED_LOCAL_QUOTE_ON_CLOUD
     }
     return ReplySendGuardResult.ALLOWED
 }
 
-/** Whether the quote-reply menu action should be shown for [message] on the active host. */
+private fun UIMessage.hasCloudAnchor(conversationId: String, gatewayId: String?): Boolean {
+    val ref = originRef ?: return false
+    return ref.isValid() && !ref.isLocalLedger() && ref.conversationId == conversationId &&
+        !gatewayId.isNullOrBlank() && originGatewayId == gatewayId
+}
+
 fun canOfferQuoteReply(
     message: UIMessage,
     isCloudHost: Boolean,
     cloudSupportsReplyRef: Boolean,
+    conversationId: String,
+    gatewayId: String?,
 ): Boolean {
     if (message.role != MessageRole.USER && message.role != MessageRole.ASSISTANT) return false
-    if (!isCloudHost) return true
-    if (!cloudSupportsReplyRef) return false
-    val origin = message.originRef ?: return false
-    return origin.isValid() && !origin.isLocalLedger()
+    return !isCloudHost || (cloudSupportsReplyRef && message.hasCloudAnchor(conversationId, gatewayId))
 }
 
-/** Whether the emoji reaction picker should be shown for [message] on the active host. */
 fun canOfferBubbleReaction(
     message: UIMessage,
     isCloudHost: Boolean,
     cloudSupportsReaction: Boolean,
+    conversationId: String,
+    gatewayId: String?,
 ): Boolean {
-    if (!isCloudHost || !cloudSupportsReaction) return false
-    if (message.role != MessageRole.USER && message.role != MessageRole.ASSISTANT) return false
-    val origin = message.originRef ?: return false
-    return origin.isValid() && !origin.isLocalLedger()
+    return isCloudHost && cloudSupportsReaction &&
+        (message.role == MessageRole.USER || message.role == MessageRole.ASSISTANT) &&
+        message.hasCloudAnchor(conversationId, gatewayId)
 }
 
 /**
@@ -145,21 +144,14 @@ fun canOfferBubbleReaction(
 fun findLoadedReplyTargetNode(
     nodes: List<MessageNode>,
     replyTo: MessageReplyTo,
+    conversationId: String,
 ): MessageNode? {
-    if (replyTo.unavailable) return null
+    if (replyTo.unavailable || replyTo.conversationId != conversationId) return null
     val targetRef: MessageOriginRef = replyTo.toOriginRef()
     if (!targetRef.isValid()) return null
-    nodes.firstOrNull { node ->
-        node.messages.any { msg -> msg.originRef == targetRef }
-    }?.let { return it }
-
-    if (targetRef.isLocalLedger()) {
-        return nodes.firstOrNull { node ->
-            node.messages.any { msg ->
-                (msg.originRef == null || msg.originRef?.isLocalLedger() == true) &&
-                    msg.id.toString() == targetRef.eventId
-            }
-        }
+    return nodes.singleOrNull { node ->
+        val visible = node.messages.getOrNull(node.selectIndex) ?: return@singleOrNull false
+        if (targetRef.isLocalLedger()) visible.id.toString() == targetRef.eventId
+        else visible.originRef == targetRef && visible.originGatewayId == replyTo.targetGatewayId
     }
-    return null
 }

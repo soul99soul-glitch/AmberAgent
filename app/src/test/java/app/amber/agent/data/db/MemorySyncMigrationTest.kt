@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import app.amber.core.memory.model.MemoryCandidate
 import app.amber.core.memory.model.MemoryKind
 import app.amber.core.memory.model.MemoryScope
 import app.amber.core.memory.store.MemoryRepository
@@ -130,6 +131,78 @@ class MemorySyncMigrationTest {
     }
 
     @Test
+    fun privateEditWithdrawsPreviousUidAndPreservesLocalIdOnReshare() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val repo = MemoryRepository(db.memoryDao(), db.memoryCandidateDao(), db.memoryEventDao(), db)
+            val shared = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.USER, "Likes tea")
+            val firstUpload = repo.getDirtyMemories().single()
+            val privateMemory = repo.updateMemoryCas(repo.getMemoryById(shared.id)!!.copy(
+                localOnly = true, content = "A personal preference",
+            )).memory
+            // Response to the first upload arrives after the user chose Local only.
+            repo.markPushResultApplied(firstUpload, newRev = 9L)
+            val local = db.memoryDao().getMemoryById(shared.id)!!
+            assertEquals(privateMemory.revision, local.revision)
+            assertNull(local.uid)
+            assertFalse(local.dirty)
+            assertTrue(local.localOnly)
+            val withdrawal = repo.getDirtyMemories().single()
+            assertEquals(firstUpload.uid, withdrawal.uid)
+            assertTrue(withdrawal.deleted)
+            assertEquals("", withdrawal.content)
+            assertEquals(listOf(shared.id), repo.getAllActiveRecords().map { it.id })
+
+            repo.markPushResultApplied(withdrawal, newRev = 10L)
+            val published = repo.updateMemoryCas(privateMemory.copy(localOnly = false, content = "Likes coffee")).memory
+            val republished = repo.getDirtyMemories().single()
+            assertEquals(shared.id, published.id)
+            assertTrue(republished.uid != null && republished.uid != firstUpload.uid)
+            assertEquals(0L, republished.syncedRev)
+
+            // The blind legacy content editor has the same privacy boundary.
+            repo.updateContent(shared.id, "My passport is private")
+            assertTrue(repo.getDirtyMemories().single().deleted)
+            assertEquals(republished.uid, repo.getDirtyMemories().single().uid)
+            assertFalse(db.memoryDao().getMemoryById(shared.id)!!.dirty)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun privateDerivedMemoriesAndHubSettingsEditsRetainTheirPrivacy() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val repo = MemoryRepository(db.memoryDao(), db.memoryCandidateDao(), db.memoryEventDao(), db)
+            val privateMemory = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.USER, "Private preference", localOnly = true)
+            val replacement = repo.supersedeMemory(privateMemory.id, "Revised preference", privateMemory.revision)
+            assertTrue(replacement.localOnly)
+            val core = repo.addMemory(MemoryScope.CORE, MemoryKind.USER, "Initial preference", localOnly = true)
+            val candidate = MemoryCandidate(
+                content = "Reviewed preference", scope = MemoryScope.LONG_TERM, kind = MemoryKind.USER,
+                reason = "updates memory #${core.id}: revised wording",
+            )
+            repo.addCandidate(candidate)
+            assertTrue(repo.acceptCandidate(candidate.id)!!.localOnly)
+            val sharedMemory = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.USER, "Public preference")
+            val merged = repo.applyDreamMerge(sharedMemory, listOf(replacement), "Combined preference").first()
+            assertTrue(merged.localOnly)
+            val superseded = repo.applyDreamSupersede(
+                listOf(merged), null, "Updated preference", MemoryScope.LONG_TERM, MemoryKind.USER, 0.9f,
+            ).first()
+            assertTrue(superseded.localOnly)
+            val hub = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.PROJECT, "Isolated plan", assistantId = "hub-isolated")
+            repo.updateMemoryCas(repo.getMemoryById(hub.id)!!.copy(content = "Revised plan"))
+            assertEquals("hub-isolated", db.memoryDao().getMemoryById(hub.id)!!.assistantId)
+            assertEquals(listOf(sharedMemory.uid), repo.getDirtyMemories().map { it.uid })
+            assertTrue(repo.getDirtyMemories().single().deleted)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun roomDaoEnforcesTombstoneVisibilityAndPreservesRevisionAcrossSyncWrites() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
@@ -198,10 +271,12 @@ class MemorySyncMigrationTest {
             assertEquals(3L, tombstone.revision)
 
             // Confirm tombstone sync and verify 30-day purge gate
-            repo.markPushResultApplied(tombstone, newRev = 25L)
+            val confirmedAt = tombstone.updatedAt + 45L * 24 * 60 * 60 * 1000
+            repo.markPushResultApplied(tombstone, newRev = 25L, confirmedAtMs = confirmedAt)
             val confirmed = repo.getMemoryByUidIncludingDeleted(created.uid!!)!!
             assertFalse(confirmed.dirty)
             assertEquals(25L, confirmed.syncedRev)
+            assertEquals(confirmedAt, confirmed.updatedAt)
 
             // Not yet older than cutoff -> preserved
             assertEquals(0, repo.purgeConfirmedTombstones(cutoffMs = confirmed.updatedAt - 1_000L))

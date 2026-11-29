@@ -33,6 +33,7 @@ const val DEFAULT_MAC_ORIGIN_LEDGER_ID = "mac-main"
 const val MESSAGE_REACTION_ACTOR_USER = "user"
 const val MESSAGE_REACTION_ACTOR_AGENT = "agent"
 val MESSAGE_REACTION_WHITELIST: List<String> = listOf("👍", "🫶", "🎉", "❤️")
+val PROACTIVE_MESSAGE_REACTION_WHITELIST = MESSAGE_REACTION_WHITELIST + "👎"
 
 /**
  * Canonical cross-device message anchor `(conversationId, originLedgerId, eventId)` within
@@ -68,6 +69,7 @@ data class MessageReplyTo(
     val role: String = "user",
     val preview: String = "",
     val unavailable: Boolean = false,
+    val targetGatewayId: String? = null,
 ) {
     fun toOriginRef(): MessageOriginRef = MessageOriginRef(
         conversationId = conversationId,
@@ -113,6 +115,8 @@ data class UIMessage(
     val usage: TokenUsage? = null,
     val translation: String? = null,
     val originRef: MessageOriginRef? = null,
+    val originGatewayId: String? = null,
+    val hasProactiveSignal: Boolean = false,
     val replyTo: MessageReplyTo? = null,
     val reactions: Map<String, MessageReactionState> = emptyMap(),
 ) {

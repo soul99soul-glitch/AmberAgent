@@ -109,6 +109,13 @@ object ProactiveHeartbeatConfig {
     const val MIN_MAX_DELIVERIES_PER_DAY = 0
     const val MAX_MAX_DELIVERIES_PER_DAY = 5
 
+    /** Keep an unsaved edit when another setting changes, and follow the server for untouched fields. */
+    fun updatedDraft(draft: String, previous: Int?, next: Int?, submitted: Int?, blankWhenOff: Boolean = false): String {
+        fun display(value: Int?) = value?.takeUnless { blankWhenOff && it == INTERVAL_OFF }?.toString().orEmpty()
+        val unchanged = draft == display(previous) || draft.trim().toIntOrNull() == previous
+        return if (submitted != null || previous == null || unchanged) display(next) else draft
+    }
+
     fun isValidIntervalMinutes(value: Int): Boolean =
         value == INTERVAL_OFF || value in MIN_CUSTOM_INTERVAL_MINUTES..MAX_CUSTOM_INTERVAL_MINUTES
 
@@ -158,7 +165,7 @@ object ProactiveHeartbeatConfig {
             patch.heartbeatMaxDigsPerDay?.let { put("heartbeatMaxDigsPerDay", it) }
             patch.heartbeatMaxTokensPerDay?.let { put("heartbeatMaxTokensPerDay", it) }
             patch.heartbeatMaxDeliveriesPerDay?.let { put("heartbeatMaxDeliveriesPerDay", it) }
-            patch.autoReactionEnabled?.let { put("autoReactionEnabled", it) }
+            patch.autoReactionsEnabled?.let { put("autoReactionsEnabled", it) }
         }
     }
 }
@@ -200,10 +207,10 @@ data class CloudProactiveRestraintSnapshot(
     val pulseTime: String = "08:30",
     val commitmentExtractionEnabled: Boolean = true,
     val mutedTopics: List<CloudProactiveMutedTopic> = emptyList(),
-    val heartbeatIntervalMinutes: Int = ProactiveHeartbeatConfig.INTERVAL_OFF,
-    val heartbeatMaxDigsPerDay: Int = ProactiveHeartbeatConfig.DEFAULT_MAX_DIGS_PER_DAY,
-    val heartbeatMaxTokensPerDay: Int = ProactiveHeartbeatConfig.DEFAULT_MAX_TOKENS_PER_DAY,
-    val heartbeatMaxDeliveriesPerDay: Int = ProactiveHeartbeatConfig.DEFAULT_MAX_DELIVERIES_PER_DAY,
+    val heartbeatIntervalMinutes: Int? = null,
+    val heartbeatMaxDigsPerDay: Int? = null,
+    val heartbeatMaxTokensPerDay: Int? = null,
+    val heartbeatMaxDeliveriesPerDay: Int? = null,
     val heartbeatDigsToday: Int = 0,
     val heartbeatTokensUsedToday: Int = 0,
     val heartbeatTokensReservedToday: Int = 0,
@@ -211,8 +218,20 @@ data class CloudProactiveRestraintSnapshot(
     val heartbeatLastCheckAtMs: Long? = null,
     val heartbeatNextEligibleAtMs: Long? = null,
     val heartbeatConfigVersion: Long = 0L,
-    val autoReactionEnabled: Boolean = true,
-)
+    val autoReactionsEnabled: Boolean? = null,
+) {
+    // The daemon includes default-valued fields in snapshots. Older routes omit this whole group.
+    val supportsHeartbeat: Boolean
+        get() = heartbeatIntervalMinutes != null && heartbeatMaxDigsPerDay != null &&
+            heartbeatMaxTokensPerDay != null && heartbeatMaxDeliveriesPerDay != null
+
+    internal fun confirmsHeartbeatPatch(patch: CloudProactiveRestraintPatch): Boolean =
+        (patch.heartbeatIntervalMinutes == null || patch.heartbeatIntervalMinutes == heartbeatIntervalMinutes) &&
+            (patch.heartbeatMaxDigsPerDay == null || patch.heartbeatMaxDigsPerDay == heartbeatMaxDigsPerDay) &&
+            (patch.heartbeatMaxTokensPerDay == null || patch.heartbeatMaxTokensPerDay == heartbeatMaxTokensPerDay) &&
+            (patch.heartbeatMaxDeliveriesPerDay == null || patch.heartbeatMaxDeliveriesPerDay == heartbeatMaxDeliveriesPerDay) &&
+            (patch.autoReactionsEnabled == null || patch.autoReactionsEnabled == autoReactionsEnabled)
+}
 
 @Serializable
 data class CloudProactiveMonitorRecord(
@@ -293,7 +312,7 @@ data class CloudProactiveRestraintPatch(
     val heartbeatMaxDigsPerDay: Int? = null,
     val heartbeatMaxTokensPerDay: Int? = null,
     val heartbeatMaxDeliveriesPerDay: Int? = null,
-    val autoReactionEnabled: Boolean? = null,
+    val autoReactionsEnabled: Boolean? = null,
 )
 
 @Serializable

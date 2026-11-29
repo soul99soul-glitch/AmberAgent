@@ -1,12 +1,15 @@
 package app.amber.core.service
 
 import android.content.Context
+import app.amber.ai.core.MessageRole
 import kotlinx.serialization.Serializable
 import app.amber.agent.R
 import app.amber.ai.ui.MessageReplyTo
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.utils.appLocale
 import java.util.Locale
+import kotlin.uuid.Uuid
 
 const val MAX_PENDING_USER_MESSAGES = 20
 
@@ -28,7 +31,14 @@ data class PendingUserMessage(
 )
 
 val PendingUserMessage.isCollectable: Boolean
-    get() = mode == PendingUserMessageMode.COLLECT && parts.all { it is UIMessagePart.Text }
+    get() = mode == PendingUserMessageMode.COLLECT && replyTo == null && parts.all { it is UIMessagePart.Text }
+
+internal fun PendingUserMessage.toUserMessage() = UIMessage(
+    id = runCatching { Uuid.parse(id) }.getOrElse { Uuid.random() },
+    role = MessageRole.USER,
+    parts = parts,
+    replyTo = replyTo,
+)
 
 fun PendingUserMessage.asFollowup(): PendingUserMessage {
     return if (mode == PendingUserMessageMode.FOLLOWUP) this else copy(mode = PendingUserMessageMode.FOLLOWUP)

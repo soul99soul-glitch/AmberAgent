@@ -170,29 +170,19 @@ data class Conversation(
      * 未找到 [messageId] 时返回 `this`（引用相等，调用方可据此判定无变化）。
      */
     fun withEditedUserVariant(messageId: Uuid, newParts: List<UIMessagePart>): Conversation {
-        var edited = false
-        val updatedNodes = messageNodes.map { node ->
-            if (!node.messages.any { it.id == messageId }) {
-                return@map node
-            }
-            edited = true
-            node.copy(
-                messages = node.messages + UIMessage(
-                    role = node.role,
-                    parts = newParts,
-                ),
-                selectIndex = node.messages.size,
-            )
-        }
-        if (!edited) return this
-
-        val editedIndex = updatedNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
-        val finalNodes = if (editedIndex >= 0 && editedIndex < updatedNodes.lastIndex) {
-            updatedNodes.subList(0, editedIndex + 1)
-        } else {
-            updatedNodes
-        }
-        return copy(messageNodes = finalNodes)
+        val index = messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+        if (index < 0) return this
+        val node = messageNodes[index]
+        val original = node.messages.first { it.id == messageId }
+        val edited = UIMessage(
+            role = original.role,
+            parts = newParts,
+            replyTo = original.replyTo?.let { reply ->
+                if (reply.unavailable || reply.conversationId != id.toString()) reply.asUnavailable() else reply
+            },
+        )
+        val updatedNode = node.copy(messages = node.messages + edited, selectIndex = node.messages.size)
+        return copy(messageNodes = messageNodes.take(index) + updatedNode)
     }
 
     /**

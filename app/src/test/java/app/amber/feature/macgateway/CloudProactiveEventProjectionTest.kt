@@ -208,7 +208,7 @@ class CloudProactiveEventProjectionTest {
     }
 
     @Test
-    fun duplicatePagesAndRestartReplayStoreProactiveCardOnlyOnceAndDoNotTriggerSoul() = runBlocking {
+    fun duplicatePagesAndRestartReplayPersistCardOnceAndExposePageRevisionToItsSyncOwner() = runBlocking {
         val pageJson = """
             {
               "nextCursor": 10,
@@ -247,7 +247,10 @@ class CloudProactiveEventProjectionTest {
                 clientProvider = { client },
                 timelineSink = CloudDialogueTimelineSink.NoOp,
                 persistState = { persisted = it },
-                onSoulRevision = { _, _ -> soulCalls.incrementAndGet() },
+                onSoulRevision = { revision, _ ->
+                    assertEquals(99L, revision)
+                    soulCalls.incrementAndGet()
+                },
                 persistCoalesceWindowMs = 0L,
                 onProactiveCard = { cardStore.insert(it) },
             )
@@ -260,7 +263,7 @@ class CloudProactiveEventProjectionTest {
 
             assertEquals(1, cardStore.all().size)
             assertEquals(1, cardStore.insertAttempts)
-            assertEquals(0, soulCalls.get())
+            assertEquals(2, soulCalls.get())
 
             // Simulate process restart losing persisted cursor (replaying from cursor 0):
             // composite PK in Room (IGNORE) guarantees only 1 stored card.
@@ -270,7 +273,7 @@ class CloudProactiveEventProjectionTest {
 
             assertEquals(1, cardStore.all().size)
             assertEquals(10L, persisted?.cursor)
-            assertEquals(0, soulCalls.get())
+            assertEquals(3, soulCalls.get())
         } finally {
             server.stop(0)
         }

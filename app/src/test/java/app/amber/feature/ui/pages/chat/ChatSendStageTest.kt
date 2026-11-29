@@ -125,7 +125,7 @@ class ChatSendStageTest {
             nextSendRevision = { ++rev },
             hideKeyboard = { hideCount++ },
             showError = { errors += it },
-            sendMessage = { _, _, _, messageId ->
+            sendMessage = { _, _, _, messageId, _ ->
                 submittedMessageId = messageId
                 if (sendAccepted) CompletableDeferred(true) else null
             },
@@ -213,10 +213,10 @@ class ChatSendStageTest {
             input = input, submission = owner, configurationIssue = null, generating = false,
             cloudDialogueMode = true, conversationId = "conv", sendStage = stage,
             hideKeyboard = { hidden++ }, showError = {}, editMessage = { _, _, _ -> false },
-            sendMessage = { _, _, _, _ -> calls++; echo },
+            sendMessage = { _, _, _, _, _ -> calls++; echo },
         )
-        suspend fun submit() = owner.submit("conv", validate = { true }) { parts, edit ->
-            actions.send(PendingUserMessageMode.FOLLOWUP, parts, edit)
+        suspend fun submit() = owner.submit("conv", validate = { true }) { parts, edit, reply ->
+            actions.send(PendingUserMessageMode.FOLLOWUP, parts, edit, reply)
         }
 
         val rejected = async(start = CoroutineStart.UNDISPATCHED) { submit() }

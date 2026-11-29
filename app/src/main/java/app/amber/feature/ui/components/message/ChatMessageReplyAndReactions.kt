@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
+import app.amber.ai.ui.PROACTIVE_MESSAGE_REACTION_WHITELIST
 import app.amber.ai.ui.MESSAGE_REACTION_WHITELIST
 import app.amber.ai.ui.MessageReactionState
 import app.amber.ai.ui.MessageReplyTo
@@ -329,6 +330,7 @@ internal fun ChatMessageReactionRow(
  */
 @Composable
 internal fun ChatMessageReactionPickerBar(
+    hasProactiveSignal: Boolean,
     currentUserEmoji: String?,
     onSelectEmoji: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -349,7 +351,8 @@ internal fun ChatMessageReactionPickerBar(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            MESSAGE_REACTION_WHITELIST.forEach { emoji ->
+            val choices = if (hasProactiveSignal) PROACTIVE_MESSAGE_REACTION_WHITELIST else MESSAGE_REACTION_WHITELIST
+            choices.forEach { emoji ->
                 val selected = currentUserEmoji == emoji
                 val description = if (selected) {
                     stringResource(R.string.chat_reaction_withdraw_a11y, emoji)

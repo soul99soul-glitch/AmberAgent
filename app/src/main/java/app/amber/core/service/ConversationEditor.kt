@@ -3,12 +3,16 @@ package app.amber.core.service
 import android.content.Context
 import androidx.core.net.toUri
 import app.amber.agent.R
+import app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEmptyInputMessage
 import app.amber.core.context.ConversationContextRepository
 import app.amber.core.files.FilesManager
 import app.amber.core.model.Conversation
+import app.amber.core.model.MessageNode
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import kotlin.coroutines.coroutineContext
@@ -66,12 +70,18 @@ class ConversationEditor(
         val forkedId = Uuid.random()
         val forked = try {
             val sourceNodes = currentConversation.messageNodes.take(targetNodeIndex + 1)
+            val targets = indexForkTargets(sourceNodes, conversationId.toString())
             val copiedNodes = sourceNodes.map { sourceNode ->
                 sourceNode.copy(
                     id = Uuid.random(),
                     messages = sourceNode.messages.map { sourceMessage ->
                         sourceMessage.copy(
                             parts = sourceMessage.parts.map { part -> part.copyWithForkedFileUrl(copiedFiles) },
+                            originRef = null,
+                            originGatewayId = null,
+                            hasProactiveSignal = false,
+                            replyTo = sourceMessage.replyTo?.forFork(forkedId, targets),
+                            reactions = emptyMap(),
                         )
                     },
                 )
@@ -168,6 +178,8 @@ class ConversationEditor(
             node.messages.any { message -> message.id == messageId }
         }.takeIf { it >= 0 } ?: return null
         val targetNode = conversation.messageNodes[nodeIndex]
+        val deletedMessage = targetNode.messages.first { it.id == messageId }
+        val localRef = MessageOriginRef(conversation.id.toString(), LOCAL_ORIGIN_LEDGER_ID, messageId.toString())
         val remainingMessages = targetNode.messages.filterNot { message -> message.id == messageId }
         val nextNodes = conversation.messageNodes.toMutableList()
 
@@ -179,7 +191,52 @@ class ConversationEditor(
                 selectIndex = targetNode.selectIndex.coerceAtMost(remainingMessages.lastIndex),
             )
         }
-        return conversation.copy(messageNodes = nextNodes)
+        // The source and cached previews (including unselected variants) leave Room in one save.
+        val redactedNodes = nextNodes.map { node ->
+            val messages = node.messages.map redact@{ message ->
+                val reply = message.replyTo ?: return@redact message
+                val ref = reply.toOriginRef()
+                val matchesCloud = ref == deletedMessage.originRef &&
+                    (reply.targetGatewayId == null || deletedMessage.originGatewayId == null ||
+                        reply.targetGatewayId == deletedMessage.originGatewayId)
+                if (ref == localRef || matchesCloud) message.copy(replyTo = reply.asUnavailable()) else message
+            }
+            if (messages == node.messages) node else node.copy(messages = messages)
+        }
+        return conversation.copy(messageNodes = redactedNodes)
+    }
+
+    private fun indexForkTargets(
+        nodes: List<MessageNode>,
+        conversationId: String,
+    ): Map<MessageOriginRef, List<UIMessage>> {
+        val targets = mutableMapOf<MessageOriginRef, MutableList<UIMessage>>()
+        for (node in nodes) {
+            for (message in node.messages) {
+                val localRef = MessageOriginRef(conversationId, LOCAL_ORIGIN_LEDGER_ID, message.id.toString())
+                targets.getOrPut(localRef) { mutableListOf() }.add(message)
+                val origin = message.originRef ?: continue
+                if (origin.isValid() && !origin.isLocalLedger() && origin.conversationId == conversationId) {
+                    targets.getOrPut(origin) { mutableListOf() }.add(message)
+                }
+            }
+        }
+        return targets
+    }
+
+    private fun MessageReplyTo.forFork(forkId: Uuid, targets: Map<MessageOriginRef, List<UIMessage>>): MessageReplyTo {
+        val target = targets[toOriginRef()].orEmpty().singleOrNull {
+            originLedgerId == LOCAL_ORIGIN_LEDGER_ID || it.originGatewayId == targetGatewayId
+        }
+        val available = !unavailable && target != null
+        return copy(
+            conversationId = forkId.toString(),
+            originLedgerId = LOCAL_ORIGIN_LEDGER_ID,
+            eventId = target?.id?.toString().orEmpty(),
+            targetGatewayId = null,
+            preview = if (available) preview else "",
+            unavailable = !available,
+        )
     }
 
     private suspend fun UIMessagePart.copyWithForkedFileUrl(copiedFiles: MutableList<android.net.Uri>): UIMessagePart {

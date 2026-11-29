@@ -142,6 +142,7 @@ fun ChatMessageActionsSheet(
         ) {
             if (canReact && onSelectReaction != null) {
                 ChatMessageReactionPickerBar(
+                    hasProactiveSignal = message.hasProactiveSignal,
                     currentUserEmoji = message.reactions[MESSAGE_REACTION_ACTOR_USER]?.emoji,
                     onSelectEmoji = { emoji -> dismissThen { onSelectReaction(emoji) } },
                 )

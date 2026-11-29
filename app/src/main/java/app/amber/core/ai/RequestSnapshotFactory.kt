@@ -126,7 +126,9 @@ private fun renderRequestPreview(messages: List<UIMessage>, cap: Int): RenderedP
         }
         for (part in message.parts) {
             val rendered = when (part) {
-                is UIMessagePart.Text -> part.text
+                is UIMessagePart.Text -> if (part.metadata?.containsKey(LOCAL_REPLY_CONTEXT_METADATA) == true) {
+                    "<reply_context>"
+                } else part.text
                 is UIMessagePart.Image -> "<image>"
                 is UIMessagePart.Video -> "<video>"
                 is UIMessagePart.Audio -> "<audio>"

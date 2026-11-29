@@ -49,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -179,8 +180,8 @@ internal fun ChatInput(
     onUpdateSettings: (Settings) -> Unit,
     onUpdateSearchService: (Int) -> Unit,
     onCancelClick: () -> Unit,
-    onSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?) -> Boolean,
-    onLongSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?) -> Boolean,
+    onSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
+    onLongSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
     onCompactContext: () -> Unit = {},
 ) {
     val toaster = LocalToaster.current
@@ -263,7 +264,7 @@ internal fun ChatInput(
         return true
     }
 
-    fun prepareSend(onSubmit: suspend (List<UIMessagePart>, Uuid?) -> Boolean) {
+    fun prepareSend(onSubmit: suspend (List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean) {
         ChatSendTransitionTracker.start(
             conversationId = conversation.id.toString(),
             preSendLatestMessageId = conversation.currentMessages.lastOrNull()?.id?.toString(),
@@ -297,8 +298,8 @@ internal fun ChatInput(
         } else if (showUnresolvedAttachmentImport()) {
             return
         } else {
-            prepareSend { parts, editingMessage ->
-                onSendClick(PendingUserMessageMode.FOLLOWUP, parts, editingMessage)
+            prepareSend { parts, editingMessage, replyDraft ->
+                onSendClick(PendingUserMessageMode.FOLLOWUP, parts, editingMessage, replyDraft)
             }
         }
     }
@@ -310,8 +311,8 @@ internal fun ChatInput(
             return
         } else {
             val queueMode = if (loading) PendingUserMessageMode.STEER else PendingUserMessageMode.FOLLOWUP
-            prepareSend { parts, editingMessage ->
-                onLongSendClick(queueMode, parts, editingMessage)
+            prepareSend { parts, editingMessage, replyDraft ->
+                onLongSendClick(queueMode, parts, editingMessage, replyDraft)
             }
         }
     }

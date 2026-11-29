@@ -109,7 +109,7 @@
     <string name="chat_reply_unavailable">Original message unavailable</string>
     <string name="chat_reply_unloaded_preview_hint">Short preview (original message is outside the loaded window)</string>
     <string name="chat_reply_card_a11y">Quoting %1$s: %2$s</string>
-    <string name="chat_reply_cloud_local_blocked">This local message is not synced to the cloud yet. Cancel the quote before sending to the cloud.</string>
+    <string name="chat_reply_cloud_local_blocked">This quote is unavailable on the selected gateway. Remove it to send your message.</string>
     <string name="chat_reply_cloud_unsupported">This cloud server version does not support quote replies yet. Cancel the quote before sending.</string>
     <string name="chat_reaction_add_a11y">React with %1$s</string>
     <string name="chat_reaction_withdraw_a11y">Remove %1$s reaction</string>
@@ -122,6 +122,7 @@
     <string name="proactive_reaction_withdrawn_note">Reaction removed locally. Any applied mute rule stays active.</string>
 
     <!-- M3 Heartbeat & Auto-Reaction Settings -->
+    <string name="proactive_heartbeat_section_only">Heartbeat checks</string>
     <string name="proactive_heartbeat_section">Heartbeat &amp; Auto-Reactions</string>
     <string name="proactive_heartbeat_interval_title">Heartbeat check interval</string>
     <string name="proactive_heartbeat_interval_desc">Eligibility interval for background follow-up checks (off disables heartbeat)</string>

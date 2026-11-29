@@ -3,6 +3,8 @@ package app.amber.core.service
 import android.content.ContextWrapper
 import android.net.Uri
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessagePart
 import app.amber.agent.data.db.fts.MessageFtsManager
 import app.amber.core.files.FileFolders
@@ -17,6 +19,7 @@ import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.sync.core.SyncRestoreWriteRejectedException
+import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.ConversationStoreCloudDialogueSink
 import app.amber.feature.runtime.DurableRuntimeTestBase
 import app.amber.review.ReflectionFixture
@@ -179,6 +182,41 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         sink.appendUserMessage(id, "late remote echo", "old-event")
         assertSame(before, flow.value)
         assertNull(fixture.repo.getConversationById(original.id))
+    }
+
+    @Test
+    fun `gateway namespaces isolate matching UUIDs and ACKs bind offscreen Room messages without restoring deleted previews`() = runBlocking {
+        val fixture = fixture()
+        val initial = conversation(100)
+        val conv = initial.id.toString()
+        val target = MessageOriginRef(conv, "cloud-main", "source")
+        val quote = MessageReplyTo(conv, "cloud-main", target.eventId, preview = "private preview", targetGatewayId = "a")
+        val pending = UIMessage.user("queued").copy(replyTo = quote.asUnavailable(), originGatewayId = "a")
+        val other = UIMessage.user("references the same ID").copy(replyTo = MessageReplyTo(conv, "local", pending.id.toString()))
+        val seeded = initial.copy(messageNodes = listOf(MessageNode.of(other), MessageNode.of(pending)) + initial.messageNodes)
+        fixture.repo.insertConversation(seeded)
+        fixture.store.ensureInitialized(seeded.id)
+        val cloud = ConversationStoreCloudDialogueSink(fixture.store).scopedToGateway("a")
+        val cloudB = ConversationStoreCloudDialogueSink(fixture.store).scopedToGateway("b")
+        val mac = ConversationStoreCloudDialogueSink(fixture.store, GatewayEndpointRole.MAC).scopedToGateway("mac")
+        assertFalse(fixture.store.getConversationFlow(seeded.id).value.currentMessages.any { it.id == pending.id })
+        val event = Uuid.random().toString()
+        val cloudOrigin = MessageOriginRef(conv, "cloud-main", event)
+        val macOrigin = MessageOriginRef(conv, "mac-main", event)
+        assertTrue(cloud.bindMessageOrigin(conv, pending.id.toString(), MessageOriginRef(conv, "cloud-main", "receipt"), quote))
+        cloud.appendAssistantReplyWithMeta(conv, "one", event, "topic", cloudOrigin)
+        mac.appendAssistantReplyWithMeta(conv, "two", event, "topic", macOrigin)
+        cloudB.appendAssistantReplyWithMeta(conv, "three", event, "topic", cloudOrigin)
+        cloud.applyMessageReaction(cloudOrigin, "user", "👍", 1, 42, "cloud-main")
+        val durable = fixture.repo.getConversationById(initial.id)!!.currentMessages
+        assertEquals(other, durable.first { it.id == other.id })
+        val acknowledged = durable.first { it.id == pending.id }
+        assertEquals("receipt", acknowledged.originRef?.eventId)
+        assertEquals(quote.asUnavailable(), acknowledged.replyTo)
+        val arrivals = durable.takeLast(3)
+        assertEquals(listOf("a", "mac", "b"), arrivals.map { it.originGatewayId })
+        assertEquals(3, arrivals.map { it.id }.distinct().size)
+        assertEquals(listOf("👍", null, null), arrivals.map { it.reactions["user"]?.emoji })
     }
 
     @Test

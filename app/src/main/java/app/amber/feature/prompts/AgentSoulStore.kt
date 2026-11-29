@@ -183,16 +183,21 @@ class AgentSoulStore(
 
     init {
         val loaded = loadFromDisk()
-        val normalized = normalizeWithoutTruncation(loaded.state)
+        // V1 incremented state.revision locally but changed lastSyncedRevision only on a server response.
+        val legacyBase = loaded.lastSyncedRevision?.coerceAtLeast(0L)
+        val legacyEdits = legacyBase?.let { (loaded.state.revision - it).coerceAtLeast(0L) } ?: 0L
+        val normalized = normalizeWithoutTruncation(
+            if (legacyBase != null) loaded.state.copy(revision = legacyBase) else loaded.state,
+        )
         _state = MutableStateFlow(normalized)
         state = _state.asStateFlow()
 
-        _localRevision = loaded.localRevision.coerceAtLeast(0L)
+        _localRevision = maxOf(loaded.localRevision, legacyEdits)
         val migratedSyncedRev = loaded.syncedRevision.takeIf { it > 0L }
             ?: loaded.lastSyncedRevision?.coerceAtLeast(0L)
             ?: 0L
         _syncedRevision = migratedSyncedRev.coerceAtLeast(0L)
-        _pendingPush = loaded.pendingPush
+        _pendingPush = loaded.pendingPush || legacyEdits > 0
         _syncedGatewayId = loaded.syncedGatewayId?.takeIf { it.isNotBlank() }
         _originGatewayId = loaded.originGatewayId?.takeIf { it.isNotBlank() }
         _activeGatewayId = _syncedGatewayId
@@ -202,7 +207,7 @@ class AgentSoulStore(
                 _gatewayStates[gwId] = gs.copy(syncedRevision = gs.syncedRevision.coerceAtLeast(0L))
             }
         }
-        val initialBackup = _activeGatewayId?.let { _gatewayStates[it]?.conflictBackup } ?: _topConflictBackup
+        val initialBackup = currentConflictBackupLocked()
         _conflictBackup = MutableStateFlow(initialBackup)
         conflictBackup = _conflictBackup.asStateFlow()
     }
@@ -215,13 +220,13 @@ class AgentSoulStore(
      * Binds the currently active paired [gatewayId] (or `null` when unpaired).
      * Migrates legacy V1 `lastSyncedRevision` onto the active gateway when `syncedGatewayId` was unset.
      */
-    fun bindActiveGateway(gatewayId: String?) {
+    fun bindActiveGateway(gatewayId: String?, restoreLegacyPairing: Boolean = false) {
         synchronized(lock) {
             val clean = gatewayId?.takeIf { it.isNotBlank() }
-            if (clean != null && _syncedGatewayId == null && _syncedRevision > 0L) {
+            if (restoreLegacyPairing && clean != null && hasUnboundLegacyOriginLocked()) {
                 // Legacy V1 upgrade: previous lastSyncedRevision came from the already-paired gateway.
                 _syncedGatewayId = clean
-                if (_originGatewayId == null && !_state.value.isDefault) {
+                if (_originGatewayId == null) {
                     _originGatewayId = clean
                 }
                 val existing = _gatewayStates[clean] ?: GatewaySoulSyncState()
@@ -247,7 +252,7 @@ class AgentSoulStore(
 
     fun isForeignOriginFor(gatewayId: String): Boolean = synchronized(lock) {
         val origin = _originGatewayId
-        origin != null && origin != gatewayId
+        (origin != null && origin != gatewayId) || hasUnboundLegacyOriginLocked()
     }
 
     fun hasPendingPush(gatewayId: String? = null): Boolean = synchronized(lock) {
@@ -358,30 +363,32 @@ class AgentSoulStore(
         snapshotId: String,
         source: String = SOURCE_ANDROID_UI,
     ): Boolean {
-        val snapshot = synchronized(lock) {
-            _state.value.history.firstOrNull { it.id == snapshotId }
-        } ?: return false
-
-        val isTargetDefault = computeIsDefault(
-            displayName = snapshot.displayName,
-            tagline = snapshot.tagline,
-            soulMarkdown = snapshot.soulMarkdown,
-            userAddressing = snapshot.userAddressing,
-            avatarPresetId = snapshot.avatarPresetId,
-        )
-        return if (isTargetDefault) {
-            resetToDefault(source = source)
-        } else {
-            update(
+        val restored = synchronized(lock) {
+            val current = _state.value
+            val snapshot = current.history.firstOrNull { it.id == snapshotId } ?: return false
+            val next = current.copy(
+                updatedAtMs = clock(),
                 displayName = snapshot.displayName,
                 tagline = snapshot.tagline,
                 soulMarkdown = snapshot.soulMarkdown,
                 userAddressing = snapshot.userAddressing,
                 avatarPresetId = snapshot.avatarPresetId,
-                resetToDefault = false,
-                source = source,
+                isDefault = computeIsDefault(
+                    snapshot.displayName, snapshot.tagline, snapshot.soulMarkdown,
+                    snapshot.userAddressing, snapshot.avatarPresetId,
+                ),
+                source = source.ifBlank { SOURCE_ANDROID_UI },
+                history = pushSnapshot(current),
             )
+            if (contentEquals(current, next)) return false
+            _state.value = next
+            _localRevision++
+            markLocalEditOriginAndPendingLocked(isResetToDefault = next.isDefault)
+            persistLocked()
+            next
         }
+        localMutationListener?.invoke(restored)
+        return true
     }
 
     /**
@@ -442,6 +449,55 @@ class AgentSoulStore(
         )
     }
 
+    /** Both the body and its revision must describe the same pending edit. */
+    internal fun pendingRequest(gatewayId: String, baseRevision: Long): Pair<Long, AgentSoulPutRequest>? =
+        synchronized(lock) {
+            if (_activeGatewayId != gatewayId || !isPendingPushForLocked(gatewayId)) return null
+            _localRevision to toPutRequest(_state.value, baseRevision)
+        }
+
+    /** Returns the base for an immediate PUT, or null when the pull has been handled. */
+    internal fun acceptPull(remote: AgentSoulState, gatewayId: String): Long? = synchronized(lock) {
+        if (_activeGatewayId != gatewayId) return null
+        val current = _state.value
+        val base = syncedRevisionForLocked(gatewayId)
+        val firstConnect = _syncedGatewayId != gatewayId
+        when {
+            isForeignOriginFor(gatewayId) -> applyConflictAndBackup(
+                remote, gatewayId, CONFLICT_REASON_DIFFERENT_GATEWAY,
+                backupLocal = !current.isDefault && !contentEquals(current, remote),
+            )
+            firstConnect && base == 0L && remote.revision > 0L -> {
+                if (!current.isDefault && !contentEquals(current, remote)) {
+                    applyConflictAndBackup(remote, gatewayId, CONFLICT_REASON_FIRST_CONNECT)
+                } else {
+                    applyRemoteSoulLocked(remote, gatewayId, clearPending = true)
+                }
+            }
+            remote.revision == 0L && !current.isDefault && (firstConnect || base != 0L) -> {
+                // Persist the observed seed base before attempting PUT. A network failure retries the
+                // pending draft first. A definitive 400 clears it without turning later GETs into new seeds.
+                _state.value = current.copy(revision = 0L)
+                _syncedRevision = 0L
+                _syncedGatewayId = gatewayId
+                _originGatewayId = gatewayId
+                val existing = _gatewayStates[gatewayId] ?: GatewaySoulSyncState()
+                _gatewayStates[gatewayId] = existing.copy(syncedRevision = 0L)
+                markPendingPush(gatewayId)
+                return 0L
+            }
+            isPendingPushForLocked(gatewayId) -> return base // An edit arrived during GET.
+            remote.revision != base || firstConnect ->
+                applyRemoteSoulLocked(remote, gatewayId, clearPending = true)
+        }
+        null
+    }
+
+    internal fun rejectPendingRequest(gatewayId: String, localRevision: Long) = synchronized(lock) {
+        if (_activeGatewayId != gatewayId || _localRevision != localRevision) return@synchronized
+        clearPendingPush(gatewayId)
+    }
+
     /**
      * Records a successful `PUT /v2/soul` response for [gatewayId].
      *
@@ -454,8 +510,10 @@ class AgentSoulStore(
         gatewayId: String,
         expectedLocalRevision: Long,
     ): Boolean = synchronized(lock) {
+        if (_activeGatewayId != gatewayId) return false
         val remoteRev = remote.revision.coerceAtLeast(0L)
         if (_localRevision != expectedLocalRevision) {
+            _state.value = _state.value.copy(revision = remoteRev)
             _syncedRevision = remoteRev
             _syncedGatewayId = gatewayId
             _originGatewayId = gatewayId
@@ -482,6 +540,7 @@ class AgentSoulStore(
         reason: String = CONFLICT_REASON_REVISION,
         backupLocal: Boolean = true,
     ): Boolean = synchronized(lock) {
+        if (_activeGatewayId != gatewayId) return false
         val current = _state.value
         if (backupLocal) {
             val backup = AgentSoulDraft(
@@ -517,8 +576,7 @@ class AgentSoulStore(
     ): Boolean {
         val mutated: AgentSoulState? = synchronized(lock) {
             val gw = _activeGatewayId
-            val backup = gw?.let { _gatewayStates[it]?.conflictBackup } ?: _topConflictBackup
-                ?: return@synchronized null
+            val backup = currentConflictBackupLocked() ?: return@synchronized null
             val current = _state.value
             val nextHistory = pushSnapshot(current)
             val now = clock()
@@ -571,7 +629,7 @@ class AgentSoulStore(
 
     fun dismissConflictBackup() {
         synchronized(lock) {
-            val gw = _activeGatewayId
+            val gw = _activeGatewayId ?: _syncedGatewayId
             _topConflictBackup = null
             if (gw != null) {
                 val existing = _gatewayStates[gw]
@@ -643,13 +701,8 @@ class AgentSoulStore(
         clearPending: Boolean,
     ): Boolean {
         val current = _state.value
-        val normalizedRemote = normalizeWithoutTruncation(remote)
-        val mergedHistory = when {
-            normalizedRemote.history.isNotEmpty() -> normalizedRemote.history.take(MAX_HISTORY)
-            !current.isDefault && !contentEquals(current, normalizedRemote) -> pushSnapshot(current)
-            else -> current.history
-        }
-        val next = normalizedRemote.copy(history = mergedHistory)
+        // Even an empty remote history is authoritative. A conflicting local draft belongs only in its backup slot.
+        val next = normalizeWithoutTruncation(remote)
         val remoteRev = next.revision.coerceAtLeast(0L)
         val previousSyncedRev = if (gatewayId != null) syncedRevisionForLocked(gatewayId) else _syncedRevision
         val previousPending = if (gatewayId != null) isPendingPushForLocked(gatewayId) else _pendingPush
@@ -684,7 +737,12 @@ class AgentSoulStore(
     }
 
     private fun markLocalEditOriginAndPendingLocked(isResetToDefault: Boolean) {
-        val targetGw = _activeGatewayId ?: _syncedGatewayId
+        // Until the new gateway's first pull completes, the visible persona still belongs to its origin.
+        if (hasUnboundLegacyOriginLocked()) {
+            _pendingPush = true
+            return
+        }
+        val targetGw = _originGatewayId ?: _activeGatewayId ?: _syncedGatewayId
         if (targetGw != null) {
             if (_activeGatewayId != null) {
                 _originGatewayId = targetGw
@@ -704,6 +762,11 @@ class AgentSoulStore(
         }
     }
 
+    // V1 recorded a server revision but no gateway ID. Only a restored, pre-existing pairing
+    // can claim it. A newly paired gateway must first adopt its own cloud state.
+    private fun hasUnboundLegacyOriginLocked(): Boolean =
+        _originGatewayId == null && _syncedGatewayId == null && _syncedRevision > 0L
+
     private fun syncedRevisionForLocked(gatewayId: String): Long {
         _gatewayStates[gatewayId]?.let { return it.syncedRevision }
         if (_syncedGatewayId == gatewayId) return _syncedRevision
@@ -711,15 +774,18 @@ class AgentSoulStore(
     }
 
     private fun isPendingPushForLocked(gatewayId: String): Boolean {
-        val origin = _originGatewayId
-        if (origin != null && origin != gatewayId) return false
+        if (isForeignOriginFor(gatewayId)) return false
         if (_gatewayStates[gatewayId]?.pendingPush == true) return true
         return _pendingPush && (_syncedGatewayId == null || _syncedGatewayId == gatewayId)
     }
 
+    private fun currentConflictBackupLocked(): AgentSoulDraft? {
+        val gw = _activeGatewayId ?: _syncedGatewayId ?: return _topConflictBackup
+        return _gatewayStates[gw]?.conflictBackup
+    }
+
     private fun publishConflictBackupLocked() {
-        val gw = _activeGatewayId
-        _conflictBackup.value = gw?.let { _gatewayStates[it]?.conflictBackup } ?: _topConflictBackup
+        _conflictBackup.value = currentConflictBackupLocked()
     }
 
     private fun pushSnapshot(current: AgentSoulState): List<AgentSoulSnapshot> {

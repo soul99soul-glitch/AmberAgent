@@ -217,6 +217,25 @@ class ConversationRepository(
         )
     }
 
+    /** Update a single off-screen message's metadata without loading or rewriting its conversation. */
+    internal suspend fun updateStoredMessageMetadata(
+        conversationId: Uuid,
+        messageId: Uuid,
+        transform: (UIMessage) -> UIMessage,
+    ): Boolean = database.withTransaction {
+        // Older platform SQLite builds lack json_each. A quote may also mention the ID,
+        // so verify the message's own ID before changing the candidate node.
+        for (node in messageNodeDAO.getNodesMentioningId(conversationId.toString(), "\"$messageId\"")) {
+            val messages = JsonInstant.decodeFromString<List<UIMessage>>(node.messages)
+            if (messages.none { it.id == messageId }) continue
+            val next = messages.map { if (it.id == messageId) transform(it) else it }
+            if (next == messages) return@withTransaction false
+            messageNodeDAO.update(node.copy(messages = JsonInstant.encodeToString(next)))
+            return@withTransaction true
+        }
+        false
+    }
+
     suspend fun findNodeIdContainingToolCall(
         conversationId: Uuid,
         toolCallId: String,

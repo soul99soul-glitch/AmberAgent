@@ -6,6 +6,7 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import kotlin.uuid.Uuid
@@ -47,6 +48,7 @@ internal data class ChatInputSubmissionSnapshot(
     val parts: List<UIMessagePart>,
     val text: String,
     val editingMessage: Uuid?,
+    val replyDraft: ChatReplyDraft?,
     val imports: List<ChatInputAttachmentImport>,
     val historicalAttachmentUrls: Set<String>,
 )
@@ -110,6 +112,7 @@ class ChatInputState {
             parts = parts,
             text = textContent.text.toString(),
             editingMessage = editingMessage,
+            replyDraft = replyDraft,
             imports = attachmentImports.filter {
                 it.status == ChatInputAttachmentImportStatus.READY && it.part != null && it.part in parts
             },
@@ -143,7 +146,7 @@ class ChatInputState {
         val capturedIds = snapshot.imports.mapTo(mutableSetOf()) { it.id }
         val remainingImports = attachmentImports.filterNot { it.id in capturedIds }
         val sameEditTarget = editingMessage == snapshot.editingMessage
-        if (sameEditTarget && getContents() == snapshot.parts && remainingImports.isEmpty()) {
+        if (sameEditTarget && replyDraft == snapshot.replyDraft && getContents() == snapshot.parts && remainingImports.isEmpty()) {
             clearInput()
             return
         }
@@ -156,7 +159,16 @@ class ChatInputState {
         if (textContent.text.toString() == snapshot.text) {
             textContent.setTextAndPlaceCursorAtEnd("")
         }
-        replyDraft = null
+        if (replyDraft == snapshot.replyDraft) replyDraft = null
+    }
+
+    fun removeQuoteToDeletedMessage(conversationId: String, message: UIMessage) {
+        val reply = replyDraft?.replyTo ?: return
+        if (!isCurrentConversation(conversationId) || reply.conversationId != conversationId) return
+        val ref = reply.toOriginRef()
+        if ((ref.isLocalLedger() && ref.eventId == message.id.toString()) ||
+            (ref == message.originRef && reply.targetGatewayId == message.originGatewayId)
+        ) replyDraft = null
     }
 
     fun clearInput() {

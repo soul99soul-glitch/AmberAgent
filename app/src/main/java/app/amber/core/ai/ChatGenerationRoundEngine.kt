@@ -37,6 +37,7 @@ import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withGenerativeUiVis
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withLocalGenerativeUiFallbackWidget
 import app.amber.core.context.ConversationContextEngine
 import app.amber.core.context.ConversationContextPlanner
+import app.amber.core.context.quotePreview
 import app.amber.core.utils.appLocale
 import app.amber.core.memory.recall.MemoryRecallStore
 import app.amber.core.repository.ConversationRepository
@@ -47,6 +48,7 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "GenerationRoundEngine"
 private const val PERF_TAG = "AmberChatPerf"
+internal const val LOCAL_REPLY_CONTEXT_METADATA = "local_reply_context"
 // 2026-05-15 — flush cadence rationale.
 //
 // Was 200ms historically. User feedback after that: "一坨一坨蹦出来", not
@@ -117,7 +119,15 @@ class ChatGenerationRoundEngine(
         val generativeWidgetCopy = GenerativeWidgetCopy.from(context)
 
         var messages: List<UIMessage> = request.messages
-        val promptMessages = sanitizeMessagesForModelRound(messages)
+        val quotedInputs = mutableMapOf<Uuid, MutableList<UIMessage>>()
+        var inCurrentTurn = false
+        val promptMessages = sanitizeMessagesForModelRound(messages) { user, providerUserId ->
+            if (user.id == request.firstTurnUserId) inCurrentTurn = true
+            val reply = user.replyTo
+            if (inCurrentTurn && reply != null && !reply.unavailable && reply.conversationId == conversation?.id?.toString()) {
+                quotedInputs.getOrPut(providerUserId) { mutableListOf() }.add(user)
+            }
+        }
         val sessionDefaults = settings.defaults
         val memoryStartedAt = if (perfEnabled) System.nanoTime() else 0L
         val memoryContextPrompt = memoryRecallStore.buildPrompt(
@@ -180,6 +190,18 @@ class ChatGenerationRoundEngine(
             events = request.events,
             durablePath = request.durablePath,
             perfEnabled = perfEnabled,
+            withReplyContext = { providerMessages ->
+                if (quotedInputs.isEmpty() || conversation == null) providerMessages
+                else {
+                    // Recheck the selected targets on every wire attempt, including retries after deletion.
+                    val visible = conversationRepo.getConversationById(conversation.id)?.currentMessages.orEmpty()
+                    providerMessages.map { message ->
+                        val inputs = quotedInputs[message.id]
+                        if (inputs == null || message.role != MessageRole.USER) message
+                        else message.copy(parts = message.parts + inputs.mapNotNull { it.replyContextPart(visible) })
+                    }
+                }
+            },
         )
 
         val baseMessages: List<UIMessage> = messages
@@ -628,7 +650,33 @@ internal fun withScreenCaptureForModel(messages: List<UIMessage>, vision: Boolea
     )) else prompt
 }
 
-internal fun sanitizeMessagesForModelRound(messages: List<UIMessage>): List<UIMessage> {
+private fun UIMessage.replyContextPart(visible: List<UIMessage>): UIMessagePart.Text? {
+    val reply = replyTo ?: return null
+    val ref = reply.toOriginRef()
+    if (!ref.isValid()) return null
+    val stored = visible.singleOrNull { it.id == id }
+    if (stored != null) {
+        val current = stored.replyTo ?: return null
+        if (current.unavailable || current.toOriginRef() != ref || current.targetGatewayId != reply.targetGatewayId) return null
+    }
+    val target = visible.singleOrNull {
+        if (ref.isLocalLedger()) it.id.toString() == ref.eventId
+        else !reply.targetGatewayId.isNullOrBlank() && it.originGatewayId == reply.targetGatewayId && it.originRef == ref
+    } ?: return null
+    if (target.role != MessageRole.USER && target.role != MessageRole.ASSISTANT) return null
+    val data = buildJsonObject {
+        put("replyTo", buildJsonObject {
+            put("role", target.role.name.lowercase())
+            put("preview", target.quotePreview())
+        })
+    }
+    return UIMessagePart.Text("\n\n$data", metadata = buildJsonObject { put(LOCAL_REPLY_CONTEXT_METADATA, true) })
+}
+
+internal fun sanitizeMessagesForModelRound(
+    messages: List<UIMessage>,
+    onUser: (UIMessage, Uuid) -> Unit = { _, _ -> },
+): List<UIMessage> {
     if (messages.isEmpty()) return emptyList()
     val result = ArrayList<UIMessage>(messages.size)
     for (message in messages) {
@@ -654,6 +702,8 @@ internal fun sanitizeMessagesForModelRound(messages: List<UIMessage>): List<UIMe
         } else {
             result += message
         }
+        // Adjacent user inputs share a provider message, including steer arriving mid-run.
+        if (message.role == MessageRole.USER) onUser(message, result.last().id)
     }
     return result
 }

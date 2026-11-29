@@ -14,11 +14,15 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -169,6 +173,9 @@ class MemoryCloudSyncTest {
                             status = "duplicate",
                             rev = 11L,
                             canonicalUid = "canonical-uid-shanghai",
+                            current = op.record!!.copy(
+                                uid = "canonical-uid-shanghai", rev = 11L, pinned = true, confidence = 0.98f,
+                            ),
                         )
                         conflictLocal.uid -> MemoryBatchResultItemDto(
                             opId = op.opId,
@@ -261,6 +268,8 @@ class MemoryCloudSyncTest {
             assertEquals(11L, dupResolved.syncedRev)
             assertEquals(2L, dupResolved.revision)
             assertFalse(dupResolved.dirty)
+            assertTrue(dupResolved.pinned)
+            assertEquals(0.98f, dupResolved.confidence, 0.0001f)
 
             // 3. conflict: overwritten by cloud current, syncedRev=12, local CAS revision stays 3!
             val conflictResolved = repo.getMemoryByUidIncludingDeleted(conflictLocal.uid!!)!!
@@ -430,6 +439,8 @@ class MemoryCloudSyncTest {
                 nowMs = { clockMs.get() },
             )
 
+            repo.setLocalMutationListener(null) // Each sync boundary in this retention test is explicit.
+
             // Initial sync pushes both upserts
             assertTrue(coordinator.syncMemory("initial"))
             val syncedBeforeDelete = repo.getMemoryByUidIncludingDeleted(localDeleteTarget.uid!!)!!
@@ -517,6 +528,7 @@ class MemoryCloudSyncTest {
             ),
         )
 
+        val failSecondPage = AtomicBoolean(true)
         val server = FakeMemorySyncServer(
             batchHandler = { req ->
                 val results = req.ops.map { op ->
@@ -533,6 +545,17 @@ class MemoryCloudSyncTest {
                         MemoryChangesResponseDto.serializer(),
                         MemoryChangesResponseDto(items = emptyList(), nextRev = 0L, hasMore = false, resetRequired = true),
                     )
+                } else if (since == 0L) {
+                    200 to MemorySyncWireJson.encodeToString(
+                        MemoryChangesResponseDto.serializer(),
+                        MemoryChangesResponseDto(
+                            items = listOf(SyncMemoryDto("first-page", 60L, "core", "user", "First page")),
+                            nextRev = 60L,
+                            hasMore = true,
+                        ),
+                    )
+                } else if (failSecondPage.getAndSet(false)) {
+                    503 to "{}"
                 } else {
                     200 to MemorySyncWireJson.encodeToString(
                         MemoryChangesResponseDto.serializer(),
@@ -576,10 +599,12 @@ class MemoryCloudSyncTest {
                 debounceMs = 0L,
             )
 
-            assertTrue(coordinator.syncMemory("foreground"))
+            assertFalse(coordinator.syncMemory("foreground"))
+            assertEquals(50L, stateStore.cursorFor("gw-1"))
+            assertTrue(server.batches.isEmpty())
 
-            // First requested since=50 -> got resetRequired -> requested since=0
-            assertEquals(listOf(50L to 200, 0L to 200), server.changesQueries.toList())
+            assertTrue(coordinator.syncMemory("network_recovered"))
+            assertEquals(listOf(50L, 0L, 60L, 50L, 0L, 60L), server.changesQueries.map { it.first })
             assertEquals(101L, stateStore.cursorFor("gw-1"))
 
             // Known record updated from cloud without touching revision=4
@@ -683,6 +708,259 @@ class MemoryCloudSyncTest {
             server.close()
             scope.cancel()
             db.close()
+        }
+    }
+
+    @Test
+    fun eachBatchUsesCurrentPrivacyAndStopsWhenSyncIsDisabled() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        val settings = InMemoryMemorySyncStateStore()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val text = "长".repeat(6_000)
+        val rows = (1..24).map { index ->
+            repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, "$index $text")
+        }
+        val privateRow = rows[10]
+        val batchCount = AtomicInteger()
+        val server = FakeMemorySyncServer(batchHandler = { request ->
+            runBlocking {
+                when (batchCount.incrementAndGet()) {
+                    1 -> {
+                        val memory = repo.getMemoryById(privateRow.id)!!
+                        repo.updateMemoryCas(memory.copy(localOnly = true))
+                    }
+                    2 -> settings.setEnabledFor("gw", false)
+                    else -> Unit
+                }
+            }
+            val results = request.ops.map { op ->
+                MemoryBatchResultItemDto(op.opId, op.uid, "applied", rev = 1L)
+            }
+            200 to MemorySyncWireJson.encodeToString(
+                MemoryBatchResponseDto.serializer(), MemoryBatchResponseDto(results),
+            )
+        })
+
+        try {
+            val client = server.client()
+            val coordinator = MemoryCloudSyncCoordinator(repo, settings, scope, { MemorySyncTarget("gw", "dev", client) })
+            repo.setLocalMutationListener(null)
+            assertFalse(coordinator.syncMemory())
+            assertEquals(2, server.batches.size)
+            assertTrue(server.changesQueries.isEmpty())
+            assertTrue(repo.hasDirtyMemories())
+            settings.setEnabledFor("gw", true)
+            assertTrue(coordinator.syncMemory())
+
+            assertTrue(server.batches.all { it.rawBody.toByteArray(Charsets.UTF_8).size <= 128 * 1024 })
+            assertTrue(server.batches.first().request.ops.size < 24)
+            assertFalse(server.batches.flatMap { it.request.ops }.any { it.record?.uid == privateRow.uid })
+        } finally {
+            server.close()
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun newerLocalEditSurvivesConflictAcknowledgementAndEchoedPull() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val local = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.NOTE, "Initial draft")
+        val cloud = SyncMemoryDto(local.uid!!, 8, "long_term", "note", "Other device")
+        val first = AtomicBoolean(true)
+        val server = FakeMemorySyncServer(
+            batchHandler = { request ->
+                val op = request.ops.single()
+                val result = if (first.getAndSet(false)) {
+                    runBlocking { repo.updateContentCas(local.id, "Edited during request", expectedRevision = 1L) }
+                    MemoryBatchResultItemDto(op.opId, op.uid, "conflict", rev = 8, current = cloud)
+                } else {
+                    MemoryBatchResultItemDto(op.opId, op.uid, "applied", rev = 9, current = op.record!!.copy(rev = 9))
+                }
+                200 to MemorySyncWireJson.encodeToString(
+                    MemoryBatchResponseDto.serializer(), MemoryBatchResponseDto(listOf(result)),
+                )
+            },
+            changesHandler = { since, _ ->
+                val items = if (since < 8) listOf(cloud) else emptyList()
+                200 to MemorySyncWireJson.encodeToString(
+                    MemoryChangesResponseDto.serializer(), MemoryChangesResponseDto(items, nextRev = 8),
+                )
+            },
+        )
+        try {
+            val client = server.client()
+            val coordinator = MemoryCloudSyncCoordinator(
+                repo, InMemoryMemorySyncStateStore(), scope, { MemorySyncTarget("gw", "dev", client) },
+            )
+            repo.setLocalMutationListener(null)
+            assertTrue(coordinator.syncMemory())
+            val pending = repo.getDirtyMemories().single()
+            assertEquals("Edited during request", pending.content)
+            assertEquals(0L, pending.syncedRev)
+            assertTrue(coordinator.syncMemory())
+            val retry = server.batches.last().request.ops.single()
+            assertEquals("Edited during request", retry.record!!.content)
+            assertEquals(0L, retry.baseRev)
+            assertFalse(repo.hasDirtyMemories())
+        } finally {
+            server.close()
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun localMutationDebouncePreservesAnInFlightAcknowledgement() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val first = AtomicBoolean(true)
+        val finished = CompletableDeferred<Unit>()
+        val server = FakeMemorySyncServer(
+            batchHandler = { request ->
+                val op = request.ops.single()
+                val rev = if (first.getAndSet(false)) {
+                    runBlocking {
+                        val row = repo.getMemoryByUidIncludingDeleted(op.uid)!!
+                        repo.updateContentCas(row.id, "New edit", expectedRevision = row.revision)
+                    }
+                    1L
+                } else 2L
+                val result = MemoryBatchResultItemDto(op.opId, op.uid, "applied", rev)
+                200 to MemorySyncWireJson.encodeToString(
+                    MemoryBatchResponseDto.serializer(), MemoryBatchResponseDto(listOf(result)),
+                )
+            },
+            changesHandler = { _, _ ->
+                if (runBlocking { !repo.hasDirtyMemories() }) finished.complete(Unit)
+                200 to """{"items":[],"nextRev":0,"hasMore":false}"""
+            },
+        )
+        try {
+            val client = server.client()
+            MemoryCloudSyncCoordinator(
+                repo, InMemoryMemorySyncStateStore(), scope, { MemorySyncTarget("gw", "dev", client) },
+                debounceMs = 1,
+            )
+            repo.addMemory(MemoryScope.CORE, MemoryKind.NOTE, "First edit")
+            withTimeout(15_000) { finished.await() }
+            assertEquals(listOf(0L, 1L), server.batches.map { it.request.ops.single().baseRev })
+            assertEquals("New edit", server.batches.last().request.ops.single().record!!.content)
+        } finally {
+            scope.coroutineContext[Job]!!.cancelAndJoin()
+            server.close()
+            db.close()
+        }
+    }
+
+    @Test
+    fun lostFirstUpsertResponseStillSendsBodylessDelete() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val local = repo.addMemory(MemoryScope.CORE, MemoryKind.USER, "Former preference")
+        val server = FakeMemorySyncServer(batchHandler = { request ->
+            val op = request.ops.single()
+            if (op.op == "upsert") {
+                // The request arrived, but the client never received a successful acknowledgement.
+                503 to "{}"
+            } else {
+                val result = MemoryBatchResultItemDto(op.opId, op.uid, "applied", rev = 2)
+                200 to MemorySyncWireJson.encodeToString(
+                    MemoryBatchResponseDto.serializer(), MemoryBatchResponseDto(listOf(result)),
+                )
+            }
+        })
+        try {
+            val client = server.client()
+            val coordinator = MemoryCloudSyncCoordinator(
+                repo, InMemoryMemorySyncStateStore(), scope, { MemorySyncTarget("gw", "dev", client) },
+            )
+            repo.setLocalMutationListener(null)
+            assertFalse(coordinator.syncMemory())
+            repo.deleteMemoryCas(local.id, expectedRevision = 1L)
+            assertTrue(coordinator.syncMemory())
+            val delete = server.batches.last().request.ops.single()
+            assertEquals("delete", delete.op)
+            assertEquals(local.uid, delete.uid)
+            assertNull(delete.record)
+            assertEquals(0L, delete.baseRev)
+            assertFalse(repo.hasDirtyMemories())
+        } finally {
+            server.close()
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun returningToAPreviouslyInitializedGatewayUsesItsOwnRevisionHistory() = runBlocking {
+        val db = openInMemoryDb()
+        val repo = newRepository(db)
+        val settings = InMemoryMemorySyncStateStore()
+        settings.setInitializedFor("A", true)
+        settings.setLastSyncedGatewayId("B")
+        settings.setCursor("A", 99L)
+        val local = repo.addMemory(MemoryScope.LONG_TERM, MemoryKind.USER, "Last synced to B")
+        repo.markPushResultApplied(repo.getDirtyMemories().single(), newRev = 500L)
+        val deleted = repo.addMemory(MemoryScope.CORE, MemoryKind.NOTE, "Deleted on B")
+        repo.markPushResultApplied(repo.getDirtyMemories().single(), newRev = 501L)
+        repo.deleteMemoryCas(deleted.id, expectedRevision = 1L)
+        repo.markPushResultApplied(repo.getDirtyMemories().single(), newRev = 502L)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = FakeMemorySyncServer(batchHandler = { request ->
+            val results = request.ops.map { op ->
+                MemoryBatchResultItemDto(op.opId, op.uid, "applied", rev = 100L)
+            }
+            200 to MemorySyncWireJson.encodeToString(
+                MemoryBatchResponseDto.serializer(), MemoryBatchResponseDto(results),
+            )
+        })
+        try {
+            val client = server.client()
+            val coordinator = MemoryCloudSyncCoordinator(repo, settings, scope, { MemorySyncTarget("A", "dev", client) })
+            assertTrue(coordinator.syncMemory())
+            val operations = server.batches.single().request.ops
+            assertEquals(setOf(local.uid, deleted.uid), operations.map { it.uid }.toSet())
+            assertTrue(operations.all { it.baseRev == 0L })
+            val deletion = operations.single { it.uid == deleted.uid }
+            assertEquals("delete", deletion.op)
+            assertNull(deletion.record)
+            assertEquals(0L, server.changesQueries.single().first)
+            assertEquals(100L, repo.getMemoryByUidIncludingDeleted(local.uid!!)!!.syncedRev)
+        } finally {
+            server.close()
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun memoryEndpointsReturnRedirectAsAnHttpError() = runBlocking {
+        val http = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        http.createContext("/v2/memory/") { exchange ->
+            exchange.requestBody.use { it.readBytes() }
+            exchange.responseHeaders.add("Location", "/moved")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        http.start()
+        try {
+            val client = MacGatewayClient(
+                addrs = listOf("127.0.0.1"), port = http.address.port,
+                fingerprint = "unused", token = null, scheme = "http",
+            )
+            val pull = runCatching { client.getMemoryChanges(0) }.exceptionOrNull()
+            val push = runCatching { client.postMemoryBatch(MemoryBatchRequestDto(emptyList())) }.exceptionOrNull()
+            assertEquals(302, (pull as? MacGatewayException.Server)?.statusCode)
+            assertEquals(302, (push as? MacGatewayException.Server)?.statusCode)
+        } finally {
+            http.stop(0)
         }
     }
 

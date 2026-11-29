@@ -110,6 +110,10 @@ class CloudProactiveCenterVMTest {
                 quietHoursStart = patch.quietHoursStart ?: current.quietHoursStart,
                 quietHoursEnd = patch.quietHoursEnd ?: current.quietHoursEnd,
                 dailyMaxPushes = patch.dailyMaxPushes ?: current.dailyMaxPushes,
+                heartbeatIntervalMinutes = patch.heartbeatIntervalMinutes ?: current.heartbeatIntervalMinutes,
+                heartbeatMaxDigsPerDay = patch.heartbeatMaxDigsPerDay ?: current.heartbeatMaxDigsPerDay,
+                heartbeatMaxTokensPerDay = patch.heartbeatMaxTokensPerDay ?: current.heartbeatMaxTokensPerDay,
+                heartbeatMaxDeliveriesPerDay = patch.heartbeatMaxDeliveriesPerDay ?: current.heartbeatMaxDeliveriesPerDay,
                 pulseEnabled = if (ignoreP2RestraintPatch) current.pulseEnabled else (patch.pulseEnabled ?: current.pulseEnabled),
                 pulseTime = if (ignoreP2RestraintPatch) current.pulseTime else (patch.pulseTime ?: current.pulseTime),
                 commitmentExtractionEnabled = if (ignoreP2RestraintPatch) {
@@ -284,6 +288,44 @@ class CloudProactiveCenterVMTest {
         assertEquals("22:30", vm.uiState.value.summary?.restraint?.quietHoursStart)
         assertEquals("07:15", vm.uiState.value.summary?.restraint?.quietHoursEnd)
         assertEquals("09:00", vm.uiState.value.summary?.restraint?.pulseTime)
+    }
+
+    @Test
+    fun heartbeatIntervalSavePreservesBudgetEditAndAdoptsOtherDevicesBudgetForUntouchedFields() = runTest(testDispatcher) {
+        val gateway = FakeCenterGateway()
+        val summary = gateway.summaryResponse
+        gateway.summaryResponse = summary.copy(
+            restraint = summary.restraint.copy(
+                heartbeatIntervalMinutes = 0,
+                heartbeatMaxDigsPerDay = 8,
+                heartbeatMaxTokensPerDay = 60_000,
+                heartbeatMaxDeliveriesPerDay = 2,
+            ),
+        )
+        val vm = createVm(gateway)
+        advanceUntilIdle()
+        vm.onHeartbeatDigsChanged("12")
+        gateway.summaryResponse = gateway.summaryResponse.copy(
+            restraint = gateway.summaryResponse.restraint.copy(heartbeatMaxTokensPerDay = 30_000),
+        )
+        vm.setHeartbeatIntervalMinutes(30)
+        advanceUntilIdle()
+
+        assertEquals("12", vm.uiState.value.heartbeatDigsDraft)
+        assertEquals("30000", vm.uiState.value.heartbeatTokensDraft)
+        vm.saveHeartbeatLimits()
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                CloudProactiveRestraintPatch(heartbeatIntervalMinutes = 30),
+                CloudProactiveRestraintPatch(heartbeatMaxDigsPerDay = 12),
+            ),
+            gateway.appliedRestraintPatches,
+        )
+        vm.setAutoReactionEnabled(false)
+        advanceUntilIdle()
+        assertEquals(2, gateway.appliedRestraintPatches.size)
     }
 
     @Test

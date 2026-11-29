@@ -483,10 +483,8 @@ class ChatService(
     suspend fun deleteMessage(conversationId: Uuid, messageId: Uuid, failIfMissing: Boolean = true) =
         conversationEditor.deleteMessage(conversationId, messageId, failIfMissing)
 
-    suspend fun deleteMessage(conversationId: Uuid, message: UIMessage) {
-        conversationEditor.deleteMessage(conversationId, message.id, failIfMissing = false)
-        conversationStore.markReplyReferencesUnavailable(conversationId, message)
-    }
+    suspend fun deleteMessage(conversationId: Uuid, message: UIMessage) =
+        deleteMessage(conversationId, message.id, failIfMissing = false)
 
     internal fun createDebugRunTools(settings: Settings): List<Tool> =
         toolCatalogFactory.createDebugRunTools(settings)

@@ -3,6 +3,10 @@ package app.amber.core.service
 import android.content.ContextWrapper
 import androidx.core.net.toFile
 import androidx.core.net.toUri
+import app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReactionState
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.agent.data.db.fts.MessageFtsManager
@@ -132,6 +136,92 @@ class ConversationEditorTest : DurableRuntimeTestBase() {
         assertEquals(listOf(reply), fixture.repo.getConversationById(original.id)!!.messageNodes)
         fixture.editor.deleteMessage(original.id, Uuid.random(), failIfMissing = false)
         assertEquals(listOf(reply), fixture.repo.getConversationById(original.id)!!.messageNodes)
+    }
+
+    @Test
+    fun `deletion writes the source and every quoted preview in one Room transaction`() = runBlocking {
+        val fixture = fixture()
+        val id = Uuid.random()
+        val origin = MessageOriginRef(id.toString(), "cloud-main", "shared")
+        val target = UIMessage.user("Original").copy(originRef = origin, originGatewayId = "gateway-A")
+        val canonical = MessageReplyTo(id.toString(), "cloud-main", "shared", preview = "erase-this-preview")
+        val local = canonical.copy(originLedgerId = LOCAL_ORIGIN_LEDGER_ID, eventId = target.id.toString())
+        val otherLedger = canonical.copy(originLedgerId = "mac-2", preview = "Other ledger")
+        val otherGateway = canonical.copy(targetGatewayId = "gateway-B", preview = "Other gateway")
+        val replies = listOf(canonical, local, canonical.copy(unavailable = true), otherLedger, otherGateway)
+            .map { UIMessage.assistant("Answer").copy(replyTo = it) }
+        val nodes = listOf(MessageNode.of(target), MessageNode(messages = replies)) +
+            List(85) { MessageNode.of(UIMessage.user("Later $it")) }
+        fixture.repo.insertConversation(conversation(nodes).copy(id = id))
+        fixture.store.ensureInitialized(id)
+        assertEquals(80, fixture.store.getConversationFlow(id).value.messageNodes.size)
+        // Fail even if a second save would have removed the leaked preview afterwards.
+        database.openHelper.writableDatabase.execSQL(
+            """CREATE TRIGGER reject_stale_preview BEFORE INSERT ON message_node
+                WHEN instr(NEW.messages, 'erase-this-preview') > 0
+                BEGIN SELECT RAISE(ABORT, 'stale preview saved during deletion'); END""",
+        )
+
+        fixture.editor.deleteMessage(id, target.id)
+
+        val persisted = fixture.repo.getConversationById(id)!!
+        assertEquals(nodes.drop(2), persisted.messageNodes.drop(1))
+        assertEquals(
+            listOf(canonical.asUnavailable(), local.asUnavailable(), canonical.asUnavailable(), otherLedger, otherGateway),
+            persisted.messageNodes.first().messages.map { it.replyTo },
+        )
+        assertEquals(persisted.messageNodes, fixture.store.getConversationFlow(id).value.messageNodes)
+    }
+
+    @Test
+    fun `a fork keeps only uniquely copied quote targets as local references`() = runBlocking {
+        val fixture = fixture()
+        val id = Uuid.random()
+        val origin = MessageOriginRef(id.toString(), "cloud-main", "shared")
+        val first = UIMessage.user("First").copy(
+            originRef = origin,
+            originGatewayId = "gateway-A",
+            reactions = mapOf("agent" to MessageReactionState("👍")),
+        )
+        val second = UIMessage.user("Second").copy(originRef = origin, originGatewayId = "gateway-B")
+        val exact = MessageReplyTo(id.toString(), "cloud-main", "shared", preview = "First", targetGatewayId = "gateway-A")
+        val local = exact.copy(
+            originLedgerId = LOCAL_ORIGIN_LEDGER_ID,
+            eventId = second.id.toString(),
+            preview = "Second",
+            targetGatewayId = null,
+        )
+        val unresolved = listOf(
+            exact.copy(targetGatewayId = null),
+            exact.copy(originLedgerId = "mac-2"),
+            exact.copy(conversationId = Uuid.random().toString()),
+            exact.copy(unavailable = true),
+        )
+        val replies = (listOf(exact, local) + unresolved).map { UIMessage.assistant("Answer").copy(replyTo = it) }
+        val original = conversation(listOf(MessageNode.of(first), MessageNode.of(second), MessageNode(messages = replies)))
+            .copy(id = id)
+        fixture.repo.insertConversation(original)
+
+        val fork = fixture.editor.forkConversationAtMessage(id, replies.first().id)
+
+        val persisted = fixture.repo.getConversationById(fork.id)!!
+        assertTrue(persisted.messageNodes.flatMap { it.messages }.all {
+            it.originRef == null && it.originGatewayId == null && it.reactions.isEmpty()
+        })
+        val forkReplies = persisted.messageNodes.last().messages.map { it.replyTo!! }
+        val forkedExact = exact.copy(
+            conversationId = fork.id.toString(),
+            originLedgerId = LOCAL_ORIGIN_LEDGER_ID,
+            eventId = first.id.toString(),
+            targetGatewayId = null,
+        )
+        assertEquals(forkedExact, forkReplies.first())
+        assertEquals(local.copy(conversationId = fork.id.toString()), forkReplies[1])
+        assertTrue(forkReplies.drop(2).all {
+            it.unavailable && it.preview.isEmpty() && it.conversationId == fork.id.toString() &&
+                it.originLedgerId == LOCAL_ORIGIN_LEDGER_ID && it.targetGatewayId == null
+        })
+        assertEquals(original.messageNodes, fixture.repo.getConversationById(id)!!.messageNodes)
     }
 
     @Test

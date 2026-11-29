@@ -800,12 +800,7 @@ class ChatRunCoordinator(
         if (!session.timelineLoadState.value.initialized) {
             initializeConversation(conversationId)
         }
-        val userNode = UIMessage(
-            id = runCatching { Uuid.parse(message.id) }.getOrElse { Uuid.random() },
-            role = MessageRole.USER,
-            parts = message.parts,
-            replyTo = message.replyTo,
-        ).toMessageNode()
+        val userNode = message.toUserMessage().toMessageNode()
         ChatSendTransitionTracker.markSentUserMessage(
             conversationId = conversationId.toString(),
             messageId = userNode.currentMessage.id.toString(),

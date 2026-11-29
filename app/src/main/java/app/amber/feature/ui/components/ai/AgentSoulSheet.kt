@@ -184,11 +184,10 @@ fun AgentSoulSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var editing by rememberSaveable { mutableStateOf(false) }
-    var draftName by rememberSaveable { mutableStateOf("") }
-    var draftUserAddressing by rememberSaveable { mutableStateOf("") }
-    var draftTagline by rememberSaveable { mutableStateOf("") }
-    var draftSoul by rememberSaveable { mutableStateOf("") }
-    var textEdited by rememberSaveable { mutableStateOf(false) }
+    var draftName by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftUserAddressing by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftTagline by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftSoul by rememberSaveable { mutableStateOf<String?>(null) }
     var draftAvatar by remember { mutableStateOf<ByteArray?>(null) }
     var avatarEdited by remember { mutableStateOf(false) }
     var pickingPhoto by remember { mutableStateOf(false) }
@@ -200,12 +199,10 @@ fun AgentSoulSheet(
 
     fun beginEditing() {
         if (editing) return
-        val current = agentSoulStore.state.value
-        draftName = current.displayName
-        draftUserAddressing = current.userAddressing
-        draftTagline = current.tagline
-        draftSoul = current.soulMarkdown
-        textEdited = false
+        draftName = null
+        draftUserAddressing = null
+        draftTagline = null
+        draftSoul = null
         editing = true
     }
 
@@ -542,11 +539,10 @@ fun AgentSoulSheet(
                                         unfocusedTextColor = tokens.ink,
                                     )
                                     OutlinedTextField(
-                                        value = draftName,
+                                        value = draftName ?: soulState.displayName,
                                         enabled = editing && !saving,
                                         onValueChange = {
                                             draftName = it.take(AgentSoulStore.MAX_NAME_LENGTH)
-                                            textEdited = true
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -556,11 +552,10 @@ fun AgentSoulSheet(
                                         colors = fieldColors,
                                     )
                                     OutlinedTextField(
-                                        value = draftUserAddressing,
+                                        value = draftUserAddressing ?: soulState.userAddressing,
                                         enabled = editing && !saving,
                                         onValueChange = {
                                             draftUserAddressing = it.take(AgentSoulStore.MAX_USER_ADDRESSING_LENGTH)
-                                            textEdited = true
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -570,11 +565,10 @@ fun AgentSoulSheet(
                                         colors = fieldColors,
                                     )
                                     OutlinedTextField(
-                                        value = draftTagline,
+                                        value = draftTagline ?: soulState.tagline,
                                         enabled = editing && !saving,
                                         onValueChange = {
                                             draftTagline = it.take(AgentSoulStore.MAX_TAGLINE_LENGTH)
-                                            textEdited = true
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -584,11 +578,10 @@ fun AgentSoulSheet(
                                         colors = fieldColors,
                                     )
                                     OutlinedTextField(
-                                        value = draftSoul,
+                                        value = draftSoul ?: soulState.soulMarkdown,
                                         enabled = editing && !saving,
                                         onValueChange = {
-                                            draftSoul = it.take(maxOf(AgentSoulStore.MAX_SOUL_LENGTH, draftSoul.length))
-                                            textEdited = true
+                                            draftSoul = it.take(AgentSoulStore.MAX_SOUL_LENGTH)
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -622,16 +615,13 @@ fun AgentSoulSheet(
                                                     } finally {
                                                         saving = false
                                                     }
-                                                    if (textEdited) {
-                                                        val current = agentSoulStore.state.value
-                                                        agentSoulStore.update(
-                                                            displayName = draftName.takeIf { it != current.displayName },
-                                                            tagline = draftTagline.takeIf { it != current.tagline },
-                                                            soulMarkdown = draftSoul.takeIf { it != current.soulMarkdown },
-                                                            userAddressing = draftUserAddressing.takeIf { it != current.userAddressing },
-                                                            source = AgentSoulStore.SOURCE_ANDROID_UI,
-                                                        )
-                                                    }
+                                                    agentSoulStore.update(
+                                                        displayName = draftName,
+                                                        tagline = draftTagline,
+                                                        soulMarkdown = draftSoul,
+                                                        userAddressing = draftUserAddressing,
+                                                        source = AgentSoulStore.SOURCE_ANDROID_UI,
+                                                    )
                                                     closeEditor()
                                                 }
                                             },

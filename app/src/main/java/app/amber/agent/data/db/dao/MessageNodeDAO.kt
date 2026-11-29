@@ -38,6 +38,9 @@ interface MessageNodeDAO {
         endIndex: Int
     ): List<MessageNodeEntity>
 
+    @Query("SELECT * FROM message_node WHERE conversation_id = :conversationId AND instr(messages, :quotedId) > 0")
+    suspend fun getNodesMentioningId(conversationId: String, quotedId: String): List<MessageNodeEntity>
+
     @Query("SELECT node_index FROM message_node WHERE conversation_id = :conversationId AND id = :nodeId LIMIT 1")
     suspend fun getNodeIndex(
         conversationId: String,

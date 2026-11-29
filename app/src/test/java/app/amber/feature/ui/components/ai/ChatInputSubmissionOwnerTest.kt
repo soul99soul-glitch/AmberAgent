@@ -2,7 +2,12 @@ package app.amber.feature.ui.components.ai
 
 import android.app.Application
 import android.net.Uri
+import app.amber.ai.core.MessageRole
+import app.amber.core.context.quotePreview
+import app.amber.ai.ui.MessageReplyTo
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import app.amber.feature.ui.hooks.ChatInputAttachmentKind
 import app.amber.feature.ui.hooks.ChatInputState
 import kotlinx.coroutines.CompletableDeferred
@@ -31,6 +36,54 @@ class ChatInputSubmissionOwnerTest {
     }
 
     @Test
+    fun selectingAnotherQuoteWhileAwaitingAdmissionPreservesTheNewQuote() = runTest {
+        val input = input()
+        fun quote(id: String) = ChatReplyDraft(
+            MessageReplyTo("conversation-a", "local", id), isCloudAnchored = false,
+        )
+        input.replyDraft = quote("first")
+        val admitted = CompletableDeferred<Boolean>()
+        val sent = async(start = CoroutineStart.UNDISPATCHED) {
+            ChatInputSubmissionOwner(input).submit("conversation-a", validate = { true }) { _, _, _ ->
+                admitted.await()
+            }
+        }
+        input.replyDraft = quote("second")
+        admitted.complete(true)
+
+        assertTrue(sent.await())
+        assertEquals(quote("second"), input.replyDraft)
+        assertEquals("", input.textContent.text.toString())
+    }
+
+    @Test
+    fun deletedQuoteDuringValidationCancelsAdmissionAndPreservesBody() = runTest {
+        val input = input()
+        val message = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("private draft")))
+        input.replyDraft = ChatReplyDraft.fromMessage("conversation-a", message)
+        val ready = CompletableDeferred<Unit>()
+        val sent = async(start = CoroutineStart.UNDISPATCHED) {
+            ChatInputSubmissionOwner(input).submit("conversation-a", validate = { ready.await(); true }) { _, _, _ ->
+                error("deleted quote reached send")
+            }
+        }
+        input.removeQuoteToDeletedMessage("conversation-a", message)
+        ready.complete(Unit)
+        assertFalse(sent.await())
+        assertNull(input.replyDraft)
+        assertEquals("first draft", input.textContent.text.toString())
+    }
+
+    @Test
+    fun quotePreviewRedactsCredentialsBeforeClippingAndPreservesEmojiBoundaries() {
+        fun preview(text: String, size: Int) =
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(text))).quotePreview(size)
+        assertEquals("OTP ******", preview("OTP 123456", 80))
+        assertEquals("a🎉…", preview("a🎉bc", 3))
+        assertEquals("a🎉b", preview("a🎉b", 3))
+    }
+
+    @Test
     fun secondSendDuringValidationDoesNotValidateOrSubmitAgain() = runTest {
         val input = input()
         val owner = ChatInputSubmissionOwner(input)
@@ -45,7 +98,7 @@ class ChatInputSubmissionOwnerTest {
                     releaseValidation.await()
                     true
                 },
-                send = { _, _ ->
+                send = { _, _, _ ->
                     submissions++
                     true
                 },
@@ -59,7 +112,7 @@ class ChatInputSubmissionOwnerTest {
                 validations++
                 true
             },
-            send = { _, _ ->
+            send = { _, _, _ ->
                 submissions++
                 true
             },
@@ -86,7 +139,7 @@ class ChatInputSubmissionOwnerTest {
             owner.submit(
                 conversationId = "conversation-a",
                 validate = { releaseValidation.await(); true },
-                send = { parts, target ->
+                send = { parts, target, _ ->
                     assertEquals(messageId, target)
                     assertEquals(listOf(UIMessagePart.Text("edited historical message")), parts)
                     submissions++
@@ -120,7 +173,7 @@ class ChatInputSubmissionOwnerTest {
                     releaseValidation.await()
                     true
                 },
-                send = { parts, editingMessage ->
+                send = { parts, editingMessage, _ ->
                     assertNull(editingMessage)
                     submitted = parts
                     true
@@ -154,7 +207,7 @@ class ChatInputSubmissionOwnerTest {
                     releaseValidation.await()
                     true
                 },
-                send = { parts, editingMessage ->
+                send = { parts, editingMessage, _ ->
                     submittedMessage = editingMessage
                     submittedParts = parts
                     true
@@ -185,7 +238,7 @@ class ChatInputSubmissionOwnerTest {
                     releaseValidation.await()
                     true
                 },
-                send = { _, _ -> true },
+                send = { _, _, _ -> true },
             )
         }
         val added = input.beginAttachmentImport(
@@ -217,7 +270,7 @@ class ChatInputSubmissionOwnerTest {
                     releaseValidation.await()
                     true
                 },
-                send = { _, _ ->
+                send = { _, _, _ ->
                     submissions++
                     true
                 },
@@ -242,7 +295,7 @@ class ChatInputSubmissionOwnerTest {
         assertFalse(owner.submit(
             conversationId = "conversation-a",
             validate = { false },
-            send = { _, _ ->
+            send = { _, _, _ ->
                 submissions++
                 true
             },
@@ -253,7 +306,7 @@ class ChatInputSubmissionOwnerTest {
         assertTrue(owner.submit(
             conversationId = "conversation-a",
             validate = { true },
-            send = { _, _ ->
+            send = { _, _, _ ->
                 submissions++
                 true
             },
@@ -270,14 +323,14 @@ class ChatInputSubmissionOwnerTest {
         assertFalse(owner.submit(
             conversationId = "conversation-a",
             validate = { true },
-            send = { _, _ -> false },
+            send = { _, _, _ -> false },
         ))
         assertEquals("first draft", input.textContent.text.toString())
 
         assertTrue(owner.submit(
             conversationId = "conversation-a",
             validate = { true },
-            send = { _, _ -> true },
+            send = { _, _, _ -> true },
         ))
         assertTrue(input.isEmpty())
     }
@@ -295,7 +348,7 @@ class ChatInputSubmissionOwnerTest {
                     releaseValidation.await()
                     true
                 },
-                send = { _, _ ->
+                send = { _, _, _ ->
                     submissions++
                     true
                 },
@@ -310,7 +363,7 @@ class ChatInputSubmissionOwnerTest {
         assertTrue(owner.submit(
             conversationId = "conversation-a",
             validate = { true },
-            send = { _, _ ->
+            send = { _, _, _ ->
                 submissions++
                 true
             },
@@ -328,7 +381,7 @@ class ChatInputSubmissionOwnerTest {
             val release = CompletableDeferred<Unit>()
             var submitted = false
             val sending = async(start = CoroutineStart.UNDISPATCHED) {
-                owner.submit("conversation-a", validate = { release.await(); true }, send = { _, _ ->
+                owner.submit("conversation-a", validate = { release.await(); true }, send = { _, _, _ ->
                     submitted = true
                     true
                 })
@@ -361,7 +414,7 @@ class ChatInputSubmissionOwnerTest {
             val sending = async(start = CoroutineStart.UNDISPATCHED) {
                 ChatInputSubmissionOwner(input).submit(
                     "conversation-a", validate = { release.await(); true },
-                    send = { _, _ -> submitted = true; true },
+                    send = { _, _, _ -> submitted = true; true },
                 )
             }
             input.messageContent = input.messageContent.filterNot { it == part }
@@ -388,7 +441,7 @@ class ChatInputSubmissionOwnerTest {
             val sending = async(start = CoroutineStart.UNDISPATCHED) {
                 ChatInputSubmissionOwner(input).submit(
                     "conversation-a", validate = { release.await(); true },
-                    send = { parts, _ -> received = parts; true },
+                    send = { parts, _, _ -> received = parts; true },
                 )
             }
             input.setMessageText("next draft")

@@ -378,6 +378,7 @@ internal fun ChatPageComposerHost(
                 conversationId = conversation.id.toString(),
                 isCloudHost = activeDialogueRole != null,
                 cloudSupportsReplyRef = remoteSupportsReplyRef,
+                gatewayId = activeDialogueRole?.let { macGatewayRepository.slot(it).state.value.connection?.gatewayId },
             )
             val warningText = when (guard) {
                 ReplySendGuardResult.BLOCKED_LOCAL_QUOTE_ON_CLOUD ->

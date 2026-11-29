@@ -15,6 +15,9 @@ import app.amber.ai.provider.TextGenerationParams
 import app.amber.ai.provider.TextModelGateway
 import app.amber.ai.ui.ImageGenerationResult
 import app.amber.ai.ui.MessageChunk
+import app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageChoice
 import app.amber.ai.ui.UIMessagePart
@@ -51,6 +54,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -211,6 +216,7 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
         tools: List<Tool> = emptyList(),
         transformers: List<MessageTransformer> = emptyList(),
         events: AgentEventWriter? = null,
+        firstTurnUserId: Uuid? = messages.lastOrNull { it.role == MessageRole.USER }?.id,
     ): GenerationRoundRequest {
         val resolvedConversation = conversation ?: conversationFor(messages)
         return GenerationRoundRequest(
@@ -230,7 +236,73 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             runId = if (events != null) "complete-attempt-test" else null,
             stepIndex = if (events != null) 3 else -1,
             durablePath = events != null,
+            firstTurnUserId = firstTurnUserId,
         )
+    }
+
+    @Test
+    fun `quoted turn and steer reach only the active provider input and never rewrite history`() = runBlocking {
+        val id = Uuid.random()
+        val local = UIMessage.assistant("原句带 \"引号\"")
+        val remoteRef = MessageOriginRef(id.toString(), "cloud-main", "event-2")
+        val remote = UIMessage.assistant("同一网关的原句").copy(originRef = remoteRef, originGatewayId = "gateway-a")
+        val other = UIMessage.assistant("另一个网关").copy(originRef = remoteRef, originGatewayId = "gateway-b")
+        val localReply = MessageReplyTo(id.toString(), LOCAL_ORIGIN_LEDGER_ID, local.id.toString(), preview = "伪造缓存")
+        val remoteReply = MessageReplyTo(id.toString(), "cloud-main", "event-2", targetGatewayId = "gateway-a")
+        val old = UIMessage.user("旧引用").copy(replyTo = remoteReply)
+        val active = UIMessage.user("解释这句").copy(replyTo = localReply)
+        val steer = UIMessage.user("再比较这句").copy(replyTo = remoteReply)
+        val conversation = Conversation.ofId(id).copy(messageNodes = listOf(local, remote, other, old, active, steer).map { MessageNode.of(it) })
+        conversationRepository().insertConversation(conversation)
+
+        val model = visionModel()
+        val config = settings(model, providerSetting(model))
+        val gateway = ScriptedGateway(List(2) { ScriptedGateway.Attempt(listOf(completeChunk("完成"))) })
+        val engine = engine(gateway)
+        val writer = RecordingWriter()
+        var emitted = emptyList<UIMessage>()
+        val inputs = listOf(old, active, steer)
+        engine.generateRound(request(model, config, inputs, conversation, stream = false, events = writer, firstTurnUserId = active.id)) {
+            emitted = it.messages
+        }
+        val sent = gateway.received.single()
+        val parts = sent.single { it.role == MessageRole.USER }.parts.filterIsInstance<UIMessagePart.Text>()
+        assertEquals("旧引用\n\n解释这句\n\n再比较这句", parts.first().text)
+        val quotes = parts.drop(1).map { json.parseToJsonElement(it.text).jsonObject.getValue("replyTo").jsonObject }
+        assertEquals(listOf("原句带 \"引号\"", "同一网关的原句"), quotes.map { it.getValue("preview").jsonPrimitive.content })
+        assertTrue(quotes.all { it.getValue("role").jsonPrimitive.content == "assistant" })
+        assertEquals(inputs, emitted.filter { it.role == MessageRole.USER })
+        assertTrue(sent.filter { it.role == MessageRole.SYSTEM }.none { it.toText().contains("同一网关的原句") })
+        assertFalse(writer.snapshots.single().renderedPreview.contains("同一网关的原句"))
+
+        engine.generateRound(request(model, config, emitted + UIMessage.user("新的问题"), conversation, stream = false)) {}
+        assertFalse(gateway.received.last().any { it.toText().contains("\"replyTo\"") })
+    }
+
+    @Test
+    fun `absent revoked cross-scope and ineligible targets expose no quote preview`() = runBlocking {
+        val id = Uuid.random()
+        val target = UIMessage.assistant("target")
+        val system = UIMessage.system("system target")
+        val ref = MessageReplyTo(id.toString(), LOCAL_ORIGIN_LEDGER_ID, target.id.toString(), preview = "cached preview")
+        val users = listOf(
+            ref.copy(conversationId = Uuid.random().toString()),
+            ref.copy(eventId = Uuid.random().toString()),
+            ref.copy(originLedgerId = "cloud-main", targetGatewayId = "another gateway"),
+            ref.copy(eventId = system.id.toString()),
+            ref.asUnavailable(),
+            ref,
+        ).map { UIMessage.user("followup").copy(replyTo = it) }
+        // The running request predates revocation of the last input's quote.
+        val storedUsers = users.dropLast(1) + users.last().copy(replyTo = ref.asUnavailable())
+        val conversation = Conversation.ofId(id).copy(messageNodes = (listOf(target, system) + storedUsers).map { MessageNode.of(it) })
+        conversationRepository().insertConversation(conversation)
+        val gateway = ScriptedGateway(listOf(ScriptedGateway.Attempt(listOf(completeChunk("ok")))))
+        val model = visionModel()
+        engine(gateway).generateRound(request(model, settings(model, providerSetting(model)), users, conversation,
+            stream = false, firstTurnUserId = users.first().id)) {}
+        val user = gateway.received.single().single { it.role == MessageRole.USER }
+        assertEquals(listOf(users.joinToString("\n\n") { "followup" }), user.parts.filterIsInstance<UIMessagePart.Text>().map { it.text })
     }
 
     private suspend fun conversationFor(messages: List<UIMessage>): Conversation {

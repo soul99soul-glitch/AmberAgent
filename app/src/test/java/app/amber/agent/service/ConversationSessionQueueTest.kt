@@ -2,16 +2,18 @@ package app.amber.core.service
 
 import android.app.Application
 import android.content.ContextWrapper
+import app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.Conversation
 import app.amber.core.sync.core.SyncRestoreWriteGate
+import app.amber.core.utils.JsonInstant
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,6 +69,29 @@ class ConversationSessionQueueTest {
         val consumed = queue.consumeSteerMessagesForRun(id)
         assertEquals(listOf("steer-1", "steer-2", "steer-3"), consumed.map { (it.parts.single() as UIMessagePart.Text).text })
         assertEquals(listOf("followup"), queue.flow(id).value.map { it.id })
+    }
+
+    @Test
+    fun restoredSteerAndCollectPreserveTheirOwnQuotedInput() = runBlocking {
+        val fixture = queue()
+        val id = Uuid.random()
+        val quote = MessageReplyTo(id.toString(), LOCAL_ORIGIN_LEDGER_ID, Uuid.random().toString())
+        val steer = pending(Uuid.random().toString(), PendingUserMessageMode.STEER).copy(replyTo = quote)
+        val quoted = pending(Uuid.random().toString(), PendingUserMessageMode.COLLECT).copy(replyTo = quote)
+        val plain = pending("plain", PendingUserMessageMode.COLLECT)
+        fixture.store.persistBlocking(id, listOf(steer, plain, quoted))
+
+        val consumed = fixture.queue.consumeSteerMessagesForRun(id).single()
+        assertEquals(steer.id, consumed.id.toString())
+        assertEquals(quote, consumed.replyTo)
+
+        suspend fun nextDispatch(): PendingUserMessage {
+            val next = requireNotNull(fixture.queue.dequeueNextPendingUserMessageDurably(id))
+            return fixture.queue.preparePendingMessageForDispatch(id, next, PendingUserMessageDisplayCopy.ENGLISH)
+        }
+        assertEquals(plain.asFollowup(), nextDispatch())
+        assertEquals(quoted, nextDispatch())
+        assertTrue(fixture.store.load(id).isEmpty())
     }
 
     @Test
@@ -168,7 +193,7 @@ class ConversationSessionQueueTest {
         val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
             override fun getFilesDir() = root
         }
-        val store = PendingMessageStore(context, Json)
+        val store = PendingMessageStore(context, JsonInstant)
         val gate = SyncRestoreWriteGate()
         val queue = PendingMessageQueue(scope, store, gate).also(queues::add)
         return Fixture(queue, store, gate)

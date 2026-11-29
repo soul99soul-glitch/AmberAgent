@@ -2,7 +2,6 @@ package app.amber.core.service
 
 import android.util.Log
 import app.amber.ai.core.InputSchema
-import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
@@ -363,7 +362,7 @@ class PendingMessageQueue(
             persistCurrentPendingMessagesDurably(conversationId)
             recordPendingMessageEvent(conversationId, event = "steer_consumed", count = consumed.size)
         }
-        return consumed.map { UIMessage(role = MessageRole.USER, parts = it.parts) }
+        return consumed.map { it.toUserMessage() }
     }
 
     suspend fun takePendingMessageForInput(conversationId: Uuid): List<UIMessagePart>? {

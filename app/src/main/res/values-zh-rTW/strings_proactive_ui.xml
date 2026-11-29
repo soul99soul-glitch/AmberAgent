@@ -109,7 +109,7 @@
     <string name="chat_reply_unavailable">原訊息不可用</string>
     <string name="chat_reply_unloaded_preview_hint">短預覽（原訊息不在目前載入視窗）</string>
     <string name="chat_reply_card_a11y">引用 %1$s：%2$s</string>
-    <string name="chat_reply_cloud_local_blocked">此本機訊息尚未同步到雲端，請先取消引用後再傳送。</string>
+    <string name="chat_reply_cloud_local_blocked">目前的閘道無法使用這則引用，請先取消引用再傳送。</string>
     <string name="chat_reply_cloud_unsupported">目前雲端版本暫不支援引用回覆，請先取消引用後再傳送。</string>
     <string name="chat_reaction_add_a11y">回應 %1$s</string>
     <string name="chat_reaction_withdraw_a11y">撤回 %1$s 回應</string>
@@ -122,6 +122,7 @@
     <string name="proactive_reaction_withdrawn_note">已撤回表情顯示，不會自動解除已執行的靜音規則。</string>
 
     <!-- M3 心跳與自動表情設定 -->
+    <string name="proactive_heartbeat_section_only">心跳檢查</string>
     <string name="proactive_heartbeat_section">心跳檢查與自動表情</string>
     <string name="proactive_heartbeat_interval_title">心跳檢查間隔</string>
     <string name="proactive_heartbeat_interval_desc">背景跟進的檢查資格間隔（設為關閉即停用心跳）</string>

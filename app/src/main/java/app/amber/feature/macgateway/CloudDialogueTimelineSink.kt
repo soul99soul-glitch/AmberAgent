@@ -89,6 +89,8 @@ interface CloudDialogueTimelineSink {
  * legacy Kotlin interface delegates (`by CloudDialogueTimelineSink.NoOp`) never bypass overrides.
  */
 interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
+    fun scopedToGateway(gatewayId: String): RichCloudDialogueTimelineSink = this
+
     suspend fun appendUserMessageWithMeta(
         conversationId: String,
         text: String,
@@ -115,6 +117,7 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
         originRef: MessageOriginRef? = null,
         replyTo: MessageReplyTo? = null,
         initialReactions: Map<String, MessageReactionState> = emptyMap(),
+        hasProactiveSignal: Boolean = false,
     )
 
     suspend fun appendTaskResultWithMeta(
@@ -159,9 +162,13 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
 class ConversationStoreCloudDialogueSink(
     private val conversationStore: ConversationStore,
     private val hostRole: GatewayEndpointRole = GatewayEndpointRole.CLOUD,
+    private val gatewayId: String? = null,
 ) : RichCloudDialogueTimelineSink {
     override fun scopedToHost(hostRole: GatewayEndpointRole): CloudDialogueTimelineSink =
         if (this.hostRole == hostRole) this else ConversationStoreCloudDialogueSink(conversationStore, hostRole)
+
+    override fun scopedToGateway(gatewayId: String): RichCloudDialogueTimelineSink =
+        ConversationStoreCloudDialogueSink(conversationStore, hostRole, gatewayId)
 
     private val hostSourceAnnotations: List<UIMessageAnnotation>
         get() = listOf(UIMessageAnnotation.DialogueHostSource(hostRole.dialogueSourceKey))
@@ -171,19 +178,10 @@ class ConversationStoreCloudDialogueSink(
         key: String?,
         originLedgerId: String? = null,
     ): Uuid {
-        val trimmed = key?.trim().orEmpty()
-        if (trimmed.isEmpty()) return Uuid.random()
-        val ledger = originLedgerId?.trim().orEmpty()
-        val isCustomLedger = ledger.isNotEmpty() && ledger != hostRole.defaultOriginLedgerId
-        if (!isCustomLedger) {
-            val parsed = runCatching { Uuid.parse(trimmed) }.getOrNull()
-            if (parsed != null) return parsed
-        }
-        val seed = if (isCustomLedger) {
-            "amber-remote-dialogue:${hostRole.dialogueSourceKey}:$ledger:$kind:$trimmed"
-        } else {
-            "amber-remote-dialogue:${hostRole.dialogueSourceKey}:$kind:$trimmed"
-        }
+        val eventId = key?.trim()?.takeIf { it.isNotEmpty() } ?: return Uuid.random()
+        val ledger = originLedgerId ?: hostRole.defaultOriginLedgerId
+        val seed = listOf(gatewayId.orEmpty(), hostRole.dialogueSourceKey, ledger, kind, eventId)
+            .joinToString("\u0000")
         return Uuid.parse(UUID.nameUUIDFromBytes(seed.toByteArray(Charsets.UTF_8)).toString())
     }
 
@@ -256,6 +254,7 @@ class ConversationStoreCloudDialogueSink(
             role = MessageRole.USER,
             parts = listOf(UIMessagePart.Text(text)),
             annotations = hostSourceAnnotations,
+            originGatewayId = gatewayId,
             originRef = originRef,
             replyTo = replyTo,
             reactions = initialReactions,
@@ -282,6 +281,7 @@ class ConversationStoreCloudDialogueSink(
         originRef: MessageOriginRef?,
         replyTo: MessageReplyTo?,
         initialReactions: Map<String, MessageReactionState>,
+        hasProactiveSignal: Boolean,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
         val messageId = deterministicEventMessageId("assistant", eventId, originRef?.originLedgerId)
@@ -290,9 +290,11 @@ class ConversationStoreCloudDialogueSink(
             role = MessageRole.ASSISTANT,
             parts = listOf(UIMessagePart.Text(text)),
             annotations = hostSourceAnnotations,
+            originGatewayId = gatewayId,
             originRef = originRef,
             replyTo = replyTo,
             reactions = initialReactions,
+            hasProactiveSignal = hasProactiveSignal,
         ).toMessageNode()
         if (conversationStore.appendCloudDialogueNode(conversationId = uuid, node = node)) {
             ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
@@ -358,6 +360,7 @@ class ConversationStoreCloudDialogueSink(
             role = MessageRole.ASSISTANT,
             parts = listOf(UIMessagePart.Text(formatted)),
             annotations = hostSourceAnnotations,
+            originGatewayId = gatewayId,
             originRef = originRef,
             replyTo = replyTo,
             reactions = initialReactions,
@@ -379,6 +382,7 @@ class ConversationStoreCloudDialogueSink(
         return conversationStore.bindCloudMessageOrigin(
             conversationId = convUuid,
             localMessageId = msgUuid,
+            gatewayId = gatewayId,
             originRef = originRef,
             replyTo = replyTo,
             foldedReactions = foldedReactions,
@@ -393,6 +397,7 @@ class ConversationStoreCloudDialogueSink(
         updatedAtMs: Long,
         sourceLedgerId: String,
     ): Boolean = conversationStore.applyMessageReaction(
+        gatewayId = gatewayId,
         target = target,
         actor = actor,
         emoji = emoji,
@@ -406,7 +411,7 @@ class ConversationStoreCloudDialogueSink(
         foldedByCanonicalKey: Map<String, Map<String, MessageReactionState>>,
     ): Boolean {
         val convUuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return false
-        return conversationStore.reconcileFoldedReactions(convUuid, foldedByCanonicalKey)
+        return conversationStore.reconcileFoldedReactions(convUuid, foldedByCanonicalKey, gatewayId)
     }
 
     companion object {

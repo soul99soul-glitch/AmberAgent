@@ -157,6 +157,7 @@ internal fun ChatPageScaffold(
     val stage = checkNotNull(LocalPersonalAgentStage.current)
     val dialogueRole = stage.dialogueRole
     val remoteGateway = dialogueRole?.let(macGatewayRepository::slot)
+    val activeGatewayId = remoteGateway?.state?.value?.connection?.gatewayId
     val isCloudDialogueActive = remoteGateway != null
     val composerGeneration = stage.dialogueGeneration
     val cloudScope = rememberCoroutineScope()
@@ -174,6 +175,11 @@ internal fun ChatPageScaffold(
             remoteGateway.bindActiveConversation(conversationIdString, composerGeneration)
         } else {
             localAsyncTaskCoordinator.bindActiveConversation(conversation.id)
+        }
+    }
+    LaunchedEffect(remoteGateway, composerGeneration, conversationIdString, timelineLoadState.initialized, timelineLoadState.oldestLoadedIndex) {
+        if (remoteGateway != null && timelineLoadState.initialized) {
+            remoteGateway.reconcileFoldedReactions(conversationIdString)
         }
     }
     val activeTaskProgressFlow = remember(conversationIdString, remoteGateway, localAsyncTaskCoordinator) {
@@ -263,14 +269,14 @@ internal fun ChatPageScaffold(
         showError = { messageRes ->
             toaster.show(context.getString(messageRes), type = ToastType.Error)
         },
-        sendMessage = send@{ parts, answer, queueMode, messageId ->
+        sendMessage = send@{ parts, answer, queueMode, messageId, activeReplyDraft ->
             if (dialogueRole != macGatewayRepository.selectedDialogueRole.value) return@send null
-            val activeReplyDraft = inputState.replyDraft
             val guardResult = evaluateReplySendGuard(
                 draft = activeReplyDraft,
                 conversationId = conversationIdString,
                 isCloudHost = remoteGateway != null,
                 cloudSupportsReplyRef = remoteSupportsReplyRef,
+                gatewayId = remoteGateway?.state?.value?.connection?.gatewayId,
             )
             when (guardResult) {
                 ReplySendGuardResult.BLOCKED_LOCAL_QUOTE_ON_CLOUD -> {
@@ -589,16 +595,19 @@ internal fun ChatPageScaffold(
         conversation.messageNodes,
         remoteGateway,
         composerGeneration,
+        activeGatewayId,
         remoteSupportsReplyRef,
         remoteSupportsReaction,
         animatedReactionKeys,
     ) {
         app.amber.feature.ui.components.message.ChatMessageInteractionCallbacks(
             canReply = { msg ->
-                canOfferQuoteReply(
+                !inputState.isEditing() && canOfferQuoteReply(
                     message = msg,
                     isCloudHost = remoteGateway != null,
                     cloudSupportsReplyRef = remoteSupportsReplyRef,
+                    conversationId = conversationIdString,
+                    gatewayId = activeGatewayId,
                 )
             },
             canReact = { msg ->
@@ -606,6 +615,8 @@ internal fun ChatPageScaffold(
                     message = msg,
                     isCloudHost = remoteGateway != null,
                     cloudSupportsReaction = remoteSupportsReaction,
+                    conversationId = conversationIdString,
+                    gatewayId = activeGatewayId,
                 )
             },
             onReplyToMessage = { msg, nodeId ->
@@ -619,7 +630,10 @@ internal fun ChatPageScaffold(
             onToggleReaction = { msg, emoji ->
                 val gateway = remoteGateway
                 val origin = msg.originRef
-                if (gateway != null && origin != null && origin.isValid() && !origin.isLocalLedger()) {
+                if (gateway != null && origin != null && canOfferBubbleReaction(
+                        msg, true, gateway.cloudDialogueState.value.supportsReaction,
+                        conversationIdString, gateway.state.value.connection?.gatewayId,
+                    )) {
                     val currentEmoji = msg.reactions[app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER]?.emoji
                     val nextEmoji = if (currentEmoji == emoji) null else emoji
                     cloudScope.launch {
@@ -638,7 +652,7 @@ internal fun ChatPageScaffold(
                 }
             },
             onTapReplyReference = { replyTo ->
-                val targetNode = findLoadedReplyTargetNode(conversation.messageNodes, replyTo)
+                val targetNode = findLoadedReplyTargetNode(conversation.messageNodes, replyTo, conversationIdString)
                 if (targetNode != null) {
                     jumpTarget = TimelineJumpTarget(targetNode.id, targetNode.currentMessage.id.toString())
                     true

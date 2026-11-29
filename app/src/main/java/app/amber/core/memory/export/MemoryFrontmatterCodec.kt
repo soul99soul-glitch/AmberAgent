@@ -14,6 +14,8 @@ class MemoryFrontmatterCodec {
         appendLine("id: ${quote(record.id.toString())}")
         appendLine("kind: ${quote(record.kind.wireName)}")
         appendLine("scope: ${quote(record.scope.wireName)}")
+        appendLine("assistant_id: ${quote(record.assistantId)}")
+        appendLine("local_only: ${record.localOnly}")
         appendLine("confidence: ${record.confidence}")
         appendLine("created_at: ${quote(formatTime(record.createdAt))}")
         appendLine("updated_at: ${quote(formatTime(record.updatedAt))}")
@@ -60,7 +62,8 @@ class MemoryFrontmatterCodec {
             content = content,
             scope = scope,
             kind = kind,
-            assistantId = bucketForScope(scope),
+            assistantId = frontmatter["assistant_id"]?.takeIf { it.isNotBlank() } ?: bucketForScope(scope),
+            localOnly = frontmatter["local_only"] == "true",
             sourceConversationId = frontmatter["source_conversation_id"],
             sourceMessageIds = parseInlineList(frontmatter["source_message_ids"].orEmpty()),
             supersedesIds = parseIntList(frontmatter["supersedes_ids"].orEmpty()),

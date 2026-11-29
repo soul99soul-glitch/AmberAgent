@@ -210,12 +210,15 @@ interface MemoryDAO {
         syncedRev: Long,
     ): Int
 
+    @Query("UPDATE memoryentity SET content = '', dirty = 0, synced_rev = :rev, updated_at = :confirmedAt WHERE id = :id AND deleted = 1")
+    suspend fun confirmTombstone(id: Int, rev: Long, confirmedAt: Long)
+
     @Query("UPDATE memoryentity SET synced_rev = 0")
     suspend fun resetAllSyncedRev(): Int
 
     @Query(
         "DELETE FROM memoryentity WHERE deleted = 1 AND dirty = 0 " +
-            "AND ((synced_rev > 0 AND updated_at <= :cutoffMs) OR synced_rev = 0)"
+            "AND updated_at <= :cutoffMs"
     )
     suspend fun purgeConfirmedTombstones(cutoffMs: Long): Int
 

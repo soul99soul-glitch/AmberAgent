@@ -45,6 +45,7 @@ internal class ProviderAttemptExecutor(
     private val events: AgentEventWriter?,
     private val durablePath: Boolean,
     private val perfEnabled: Boolean,
+    private val withReplyContext: suspend (List<UIMessage>) -> List<UIMessage> = { it },
 ) {
     private var nextAttempt = 0
     private var adoptedFinishReason: String? = null
@@ -111,7 +112,7 @@ internal class ProviderAttemptExecutor(
         val startedAt = if (perfEnabled) System.nanoTime() else 0L
         // This fit happens for every retry/repair/fallback, after all input transforms.
         val fit = TokenBudgetFitter.fit(
-            messages = messages,
+            messages = withReplyContext(messages),
             tools = params.tools,
             model = model,
             provider = provider,

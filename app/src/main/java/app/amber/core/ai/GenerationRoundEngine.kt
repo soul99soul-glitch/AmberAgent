@@ -1,5 +1,6 @@
 package app.amber.core.ai
 
+import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
 import app.amber.ai.provider.Model
 import app.amber.ai.ui.UIMessage
@@ -8,6 +9,7 @@ import app.amber.core.model.AssistantMemory
 import app.amber.core.model.Conversation
 import app.amber.feature.runtime.SpeculativeToolRunner
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.uuid.Uuid
 
 /**
  * The kernel's per-round SPI: everything one model round needs, decided by
@@ -69,4 +71,6 @@ class GenerationRoundRequest(
     // not merely on `events != null` — so a snapshot is only committed when
     // the run's durable boundary is genuinely on and the audit trail exists.
     val durablePath: Boolean = false,
+    /** First user input belonging to this run, followed by any live steer inputs. */
+    val firstTurnUserId: Uuid? = messages.lastOrNull { it.role == MessageRole.USER }?.id,
 )

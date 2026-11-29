@@ -577,13 +577,18 @@ private class FakeMemoryDao(
         )
         return 1
     }
+    override suspend fun confirmTombstone(id: Int, rev: Long, confirmedAt: Long) {
+        val row = getMemoryByIdIncludingDeleted(id) ?: return
+        if (row.deleted) updateMemory(row.copy(content = "", dirty = false, syncedRev = rev, updatedAt = confirmedAt))
+    }
+
     override suspend fun resetAllSyncedRev(): Int {
         memories.replaceAll { it.copy(syncedRev = 0L) }
         return memories.size
     }
     override suspend fun purgeConfirmedTombstones(cutoffMs: Long): Int {
         val before = memories.size
-        memories.removeAll { it.deleted && !it.dirty && ((it.syncedRev > 0L && it.updatedAt <= cutoffMs) || it.syncedRev == 0L) }
+        memories.removeAll { it.deleted && !it.dirty && it.updatedAt <= cutoffMs }
         return before - memories.size
     }
 }

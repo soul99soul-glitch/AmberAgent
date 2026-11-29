@@ -35,7 +35,7 @@ internal class ChatPageInputActions(
     private val nextSendRevision: () -> Long = { 1L },
     private val hideKeyboard: () -> Unit = {},
     private val showError: (messageRes: Int) -> Unit,
-    private val sendMessage: (parts: List<UIMessagePart>, answer: Boolean, queueMode: PendingUserMessageMode, messageId: Uuid) -> Deferred<Boolean>?,
+    private val sendMessage: (parts: List<UIMessagePart>, answer: Boolean, queueMode: PendingUserMessageMode, messageId: Uuid, replyDraft: ChatReplyDraft?) -> Deferred<Boolean>?,
     private val editMessage: (parts: List<UIMessagePart>, messageId: Uuid, regenerate: Boolean) -> Boolean,
 ) {
     fun canSendWithoutChatModel(): Boolean = cloudDialogueMode
@@ -65,6 +65,7 @@ internal class ChatPageInputActions(
         queueMode: PendingUserMessageMode,
         parts: List<UIMessagePart>,
         editingMessage: Uuid?,
+        replyDraft: ChatReplyDraft? = null,
     ): Boolean {
         if (!checkConfiguration(editingMessage)) return false
         if (editingMessage != null) {
@@ -79,7 +80,7 @@ internal class ChatPageInputActions(
         val messageId = Uuid.random()
         if (armStage) sendStage?.beginLocalAdmission(messageId)
         try {
-            val accepted = sendMessage(parts, true, queueMode, messageId)?.await() == true
+            val accepted = sendMessage(parts, true, queueMode, messageId, replyDraft)?.await() == true
             if (accepted && armStage && (sendStage == null || sendStage.admittingMessageId == messageId)) {
                 sendStage?.onSubmitAccepted(
                     SendStageIntent(
@@ -89,7 +90,7 @@ internal class ChatPageInputActions(
                         messageId = messageId,
                     ),
                 )
-                if (input.isCurrentConversation(conversationId) && input.getContents() == parts) hideKeyboard()
+                if (input.isCurrentConversation(conversationId) && input.getContents() == parts && input.replyDraft == replyDraft) hideKeyboard()
             }
             return accepted
         } finally {
@@ -101,12 +102,13 @@ internal class ChatPageInputActions(
         queueMode: PendingUserMessageMode,
         parts: List<UIMessagePart>,
         editingMessage: Uuid?,
+        replyDraft: ChatReplyDraft? = null,
     ): Boolean {
         if (!checkConfiguration(editingMessage)) return false
         return if (editingMessage != null) {
             editMessage(parts, editingMessage, true)
         } else {
-            sendMessage(parts, generating && queueMode == PendingUserMessageMode.STEER, queueMode, Uuid.random())?.await() == true
+            sendMessage(parts, generating && queueMode == PendingUserMessageMode.STEER, queueMode, Uuid.random(), replyDraft)?.await() == true
         }
     }
 
@@ -124,7 +126,7 @@ internal class ChatPageInputActions(
         )
         val messageId = Uuid.random()
         if (armStage) sendStage?.beginLocalAdmission(messageId)
-        val deferred = sendMessage(parts, true, PendingUserMessageMode.FOLLOWUP, messageId)
+        val deferred = sendMessage(parts, true, PendingUserMessageMode.FOLLOWUP, messageId, null)
         if (deferred == null) {
             sendStage?.endLocalAdmission(messageId)
             return false
@@ -159,7 +161,7 @@ internal class ChatPageInputActions(
         val parts = listOf(UIMessagePart.Text(text))
         if (!checkConfiguration(null)) return false
         return submission.sendWidgetAction(parts) { actionParts ->
-            sendMessage(actionParts, true, PendingUserMessageMode.FOLLOWUP, Uuid.random()) != null
+            sendMessage(actionParts, true, PendingUserMessageMode.FOLLOWUP, Uuid.random(), null) != null
         }
     }
 

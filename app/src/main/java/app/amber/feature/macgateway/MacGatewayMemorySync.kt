@@ -8,7 +8,6 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import app.amber.agent.data.db.entity.MemoryEntity
-import app.amber.core.memory.safety.isSensitiveMemoryContent
 import app.amber.core.memory.store.MemoryRepository
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -217,12 +216,11 @@ class MemoryCloudSyncCoordinator(
                 if (debounceMs > 0L) {
                     delay(debounceMs)
                 }
-                syncMemory(trigger = trigger)
+                // A later edit should debounce its own pass without cancelling an in-flight acknowledgement.
+                scope.launch { syncMemory(trigger = trigger) }
             }
         }
     }
-
-    suspend fun hasDirtyMemories(): Boolean = repository.hasDirtyMemories()
 
     suspend fun onRemoteMemoryRev(serverMemoryRev: Long, source: MacGatewayClient? = null) {
         if (serverMemoryRev <= 0L) return
@@ -248,15 +246,15 @@ class MemoryCloudSyncCoordinator(
         if (!stateStore.isEnabledFor(gatewayId)) return@withLock false
 
         // First-enable backfill (and gateway-switch hygiene).
-        if (!stateStore.isInitializedFor(gatewayId)) {
-            val previousGateway = stateStore.lastSyncedGatewayId()
-            val switchedGateway = previousGateway != null && previousGateway != gatewayId
+        val previousGateway = stateStore.lastSyncedGatewayId()
+        val switchedGateway = previousGateway != null && previousGateway != gatewayId
+        if (switchedGateway || !stateStore.isInitializedFor(gatewayId)) {
+            // Room has one syncedRev per row, including when returning to an already paired gateway.
+            if (switchedGateway) stateStore.setCursor(gatewayId, 0L)
             repository.backfillSyncEligibleRecordsForFirstSync(resetSyncedRev = switchedGateway)
             stateStore.setInitializedFor(gatewayId, true)
-            stateStore.setLastSyncedGatewayId(gatewayId)
-        } else if (stateStore.lastSyncedGatewayId() != gatewayId) {
-            stateStore.setLastSyncedGatewayId(gatewayId)
         }
+        if (previousGateway != gatewayId) stateStore.setLastSyncedGatewayId(gatewayId)
 
         // Purge confirmed tombstones older than 30 days.
         repository.purgeConfirmedTombstones(cutoffMs = nowMs() - TOMBSTONE_RETENTION_MS)
@@ -273,21 +271,11 @@ class MemoryCloudSyncCoordinator(
         }
 
         // Phase 2: Pull incremental changes until hasMore == false (handling resetRequired).
-        val pullOutcome = pullChangesLocked(target, trigger)
-        if (!pullOutcome.succeeded) {
-            return@withLock false
-        }
-
-        // If resetRequired occurred, re-push any active local sync-eligible records unknown to cloud.
-        val knownRemoteUids = pullOutcome.resetKnownRemoteUids
-        if (knownRemoteUids != null) {
-            val reMarked = repository.markUnknownLocalMemoriesDirtyForReset(knownRemoteUids)
-            if (reMarked > 0) {
-                return@withLock pushDirtyLocked(target, TRIGGER_RESET_RECOVER_PUSH)
-            }
-        }
-        true
+        pullChangesLocked(target)
     }
+
+    private suspend fun canSync(target: MemorySyncTarget): Boolean =
+        targetProvider()?.client === target.client && stateStore.isEnabledFor(target.gatewayId)
 
     private data class PlannedPushOp(
         val entity: MemoryEntity,
@@ -300,65 +288,34 @@ class MemoryCloudSyncCoordinator(
         trigger: String,
     ): Boolean {
         val dirtyEntities = repository.getDirtyMemories()
-        if (dirtyEntities.isEmpty()) return true
+        var index = 0
+        while (index < dirtyEntities.size) {
+            if (!canSync(target)) return false
+            val batch = mutableListOf<PlannedPushOp>()
+            var bytes = BATCH_ENVELOPE_BYTES
+            while (index < dirtyEntities.size && batch.size < MAX_BATCH_OPS) {
+                // Privacy and deletion may change while an earlier HTTP batch is in flight.
+                val entity = repository.ensureUidForSync(dirtyEntities[index])
+                if (entity == null || !entity.dirty) {
+                    index++
+                    continue
+                }
+                val planned = planPush(entity, target.deviceId)
+                if (planned == null) {
+                    repository.clearDirtyWithoutSync(entity)
+                    index++
+                    continue
+                }
+                val cost = planned.encodedBytes + if (batch.isEmpty()) 0 else 1
+                if (bytes + cost > MAX_BATCH_BYTES) break
+                batch += planned
+                bytes += cost
+                index++
+            }
+            if (batch.isEmpty()) continue
 
-        val planned = mutableListOf<PlannedPushOp>()
-        for (raw in dirtyEntities) {
-            if (raw.localOnly) {
-                repository.clearDirtyWithoutSync(raw.id)
-                continue
-            }
-            if (!MemoryRepository.isSyncEligibleBucketAndClassification(raw.assistantId, raw.scope, raw.kind)) {
-                repository.clearDirtyWithoutSync(raw.id)
-                continue
-            }
-            if (!raw.deleted && isSensitiveMemoryContent(raw.content)) {
-                Log.w(TAG, "Skipping sensitive memory #${raw.id} during cloud sync push ($trigger)")
-                repository.clearDirtyWithoutSync(raw.id)
-                continue
-            }
-            if (raw.deleted && (raw.uid.isNullOrBlank() || raw.syncedRev <= 0L)) {
-                // Deleted locally before cloud ever saw it; no remote tombstone needed.
-                repository.clearDirtyWithoutSync(raw.id)
-                continue
-            }
-            val entity = repository.ensureUidForSync(raw)
-            val uid = entity.uid ?: continue
-            val opId = UUID.randomUUID().toString()
-            val opDto = if (entity.deleted) {
-                MemoryBatchOpDto(
-                    opId = opId,
-                    uid = uid,
-                    baseRev = entity.syncedRev,
-                    op = OP_DELETE,
-                    record = null,
-                )
-            } else {
-                MemoryBatchOpDto(
-                    opId = opId,
-                    uid = uid,
-                    baseRev = entity.syncedRev,
-                    op = OP_UPSERT,
-                    record = entity.toSyncMemoryDto(originDeviceId = target.deviceId),
-                )
-            }
-            val encodedBytes = MemorySyncWireJson
-                .encodeToString(MemoryBatchOpDto.serializer(), opDto)
-                .toByteArray(Charsets.UTF_8)
-                .size
-            if (BATCH_ENVELOPE_BYTES + encodedBytes > MAX_BATCH_BYTES) {
-                Log.w(TAG, "Memory #${entity.id} exceeds 128 KiB batch limit ($encodedBytes bytes); clearing dirty")
-                repository.clearDirtyWithoutSync(entity.id)
-                continue
-            }
-            planned += PlannedPushOp(entity = entity, op = opDto, encodedBytes = encodedBytes)
-        }
-
-        if (planned.isEmpty()) return true
-
-        val batches = chunkPushOps(planned)
-        for (batch in batches) {
             val request = MemoryBatchRequestDto(ops = batch.map { it.op })
+            if (!canSync(target)) return false
             val response = try {
                 target.client.postMemoryBatch(request)
             } catch (cancelled: CancellationException) {
@@ -382,180 +339,150 @@ class MemoryCloudSyncCoordinator(
 
             if (targetProvider()?.client !== target.client) return false
 
-            val byOpId = batch.associateBy { it.op.opId }
-            val byUid = batch.associateBy { it.op.uid }
-            for (result in response.results) {
-                val matched = byOpId[result.opId] ?: byUid[result.uid] ?: continue
-                applyPushResultItem(matched.entity, result, trigger)
+            val results = response.results.associateBy { it.opId }
+            for (item in batch) {
+                val result = results[item.op.opId] ?: return false
+                if (result.uid != item.op.uid || !applyPushResultItem(item.entity, result, trigger)) return false
             }
         }
         return true
     }
 
-    private fun chunkPushOps(items: List<PlannedPushOp>): List<List<PlannedPushOp>> {
-        val batches = mutableListOf<List<PlannedPushOp>>()
-        var current = mutableListOf<PlannedPushOp>()
-        var currentBytes = BATCH_ENVELOPE_BYTES
-        for (item in items) {
-            val additionalBytes = if (current.isEmpty()) item.encodedBytes else item.encodedBytes + 1
-            if (current.isNotEmpty() &&
-                (current.size >= MAX_BATCH_OPS || currentBytes + additionalBytes > MAX_BATCH_BYTES)
-            ) {
-                batches += current
-                current = mutableListOf()
-                currentBytes = BATCH_ENVELOPE_BYTES
-            }
-            current += item
-            currentBytes += if (current.size == 1) item.encodedBytes else item.encodedBytes + 1
+    private fun planPush(entity: MemoryEntity, deviceId: String): PlannedPushOp? {
+        if (!MemoryRepository.isSyncEligibleForUpload(entity)) return null
+        val uid = entity.uid?.takeIf { it.isNotBlank() } ?: return null
+        // The cloud may have accepted an upsert even when its response was lost (baseRev still zero).
+        val op = MemoryBatchOpDto(
+            opId = UUID.randomUUID().toString(),
+            uid = uid,
+            baseRev = entity.syncedRev,
+            op = if (entity.deleted) OP_DELETE else OP_UPSERT,
+            record = if (entity.deleted) null else entity.toSyncMemoryDto(originDeviceId = deviceId),
+        )
+        val bytes = MemorySyncWireJson.encodeToString(MemoryBatchOpDto.serializer(), op)
+            .toByteArray(Charsets.UTF_8).size
+        if (bytes + BATCH_ENVELOPE_BYTES > MAX_BATCH_BYTES) {
+            Log.w(TAG, "Memory #${entity.id} exceeds the 128 KiB batch limit")
+            return null
         }
-        if (current.isNotEmpty()) {
-            batches += current
-        }
-        return batches
+        return PlannedPushOp(entity, op, bytes)
     }
 
     private suspend fun applyPushResultItem(
         pushed: MemoryEntity,
         result: MemoryBatchResultItemDto,
         trigger: String,
-    ) {
+    ): Boolean {
         when (result.status) {
             STATUS_APPLIED, STATUS_UNCHANGED -> {
-                repository.markPushResultApplied(pushed = pushed, newRev = result.rev)
-            }
-
-            STATUS_DUPLICATE -> {
-                val canonicalUid = result.canonicalUid?.takeIf { it.isNotBlank() }
-                    ?: result.uid.takeIf { it.isNotBlank() }
-                    ?: pushed.uid
-                    ?: return
-                repository.markPushResultDuplicate(
-                    pushed = pushed,
-                    canonicalUid = canonicalUid,
-                    newRev = result.rev,
-                )
-            }
-
-            STATUS_CONFLICT -> {
                 val current = result.current
                 if (current != null) {
-                    repository.applyRemoteMemoryFromSync(
-                        uid = current.uid,
-                        rev = maxOf(current.rev, result.rev),
-                        scopeWire = current.scope,
-                        kindWire = current.kind,
-                        content = current.content,
-                        pinned = current.pinned,
-                        archived = current.archived,
-                        deleted = current.deleted,
-                        expiresAt = current.expiresAt,
-                        confidence = current.confidence,
-                        createdAtMs = current.createdAtMs,
-                        updatedAtMs = current.updatedAtMs,
-                        fallbackLocalId = pushed.id,
-                    )
+                    applyRemote(current, expectedPush = pushed, pushAccepted = true)
                 } else {
-                    repository.clearDirtyWithoutSync(pushed.id)
+                    repository.markPushResultApplied(pushed, result.rev, confirmedAtMs = nowMs())
                 }
             }
 
-            STATUS_REJECTED -> {
-                Log.w(
-                    TAG,
-                    "Memory uid=${pushed.uid} rejected by cloud on $trigger (reason=${result.reason}); clearing dirty",
-                )
-                repository.clearDirtyWithoutSync(pushed.id)
+            STATUS_DUPLICATE -> {
+                val canonicalUid = result.canonicalUid?.takeIf { it.isNotBlank() } ?: return false
+                val current = result.current
+                if (current != null) {
+                    // A canonical row predating the pull cursor must be applied with its UID remap.
+                    if (current.uid != canonicalUid) return false
+                    applyRemote(current, duplicateOf = pushed)
+                } else {
+                    repository.markPushResultDuplicate(pushed, canonicalUid, result.rev)
+                }
             }
 
-            else -> {
-                Log.w(TAG, "Unknown memory batch status '${result.status}' for uid=${pushed.uid}; preserving dirty")
+            STATUS_CONFLICT -> {
+                val current = result.current ?: return false
+                applyRemote(current, expectedPush = pushed)
             }
+
+            STATUS_REJECTED -> {
+                Log.w(TAG, "Memory #${pushed.id} rejected by cloud on $trigger (reason=${result.reason})")
+                repository.clearDirtyWithoutSync(pushed)
+            }
+
+            else -> return false
         }
+        return true
     }
 
-    private data class PullOutcome(
-        val succeeded: Boolean,
-        val resetKnownRemoteUids: Set<String>? = null,
-    )
+    private suspend fun applyRemote(
+        item: SyncMemoryDto,
+        expectedPush: MemoryEntity? = null,
+        pushAccepted: Boolean = false,
+        duplicateOf: MemoryEntity? = null,
+    ) {
+        repository.applyRemoteMemoryFromSync(
+            uid = item.uid,
+            rev = item.rev,
+            scopeWire = item.scope,
+            kindWire = item.kind,
+            content = item.content,
+            pinned = item.pinned,
+            archived = item.archived,
+            deleted = item.deleted,
+            expiresAt = item.expiresAt,
+            confidence = item.confidence,
+            createdAtMs = item.createdAtMs,
+            updatedAtMs = item.updatedAtMs,
+            expectedPush = expectedPush,
+            pushAccepted = pushAccepted,
+            duplicateOf = duplicateOf,
+            confirmedAtMs = nowMs(),
+        )
+    }
 
-    private suspend fun pullChangesLocked(
-        target: MemorySyncTarget,
-        trigger: String,
-    ): PullOutcome {
+    private suspend fun pullChangesLocked(target: MemorySyncTarget): Boolean {
         var cursor = stateStore.cursorFor(target.gatewayId)
-        var resetTriggered = false
         var seenRemoteUids: MutableSet<String>? = null
-        var pages = 0
 
-        while (pages < MAX_PULL_PAGES) {
-            pages++
+        while (canSync(target)) {
             val page = try {
                 target.client.getMemoryChanges(since = cursor, limit = pullPageLimit)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (auth: MacGatewayException.Unauthorized) {
                 onAuthFailure(target.client, auth)
-                return PullOutcome(succeeded = false)
+                return false
             } catch (forbidden: MacGatewayException.Forbidden) {
                 onAuthFailure(target.client, forbidden)
-                return PullOutcome(succeeded = false)
+                return false
             } catch (_: MacGatewayException.NotFound) {
                 // Older gateway without /v2/memory/changes; degrade silently.
-                return PullOutcome(succeeded = false)
+                return false
             } catch (_: Throwable) {
-                return PullOutcome(succeeded = false)
+                return false
             }
 
-            if (targetProvider()?.client !== target.client) {
-                return PullOutcome(succeeded = false)
-            }
-
+            if (!canSync(target)) return false
             if (page.resetRequired) {
-                if (resetTriggered) {
-                    Log.w(TAG, "Repeated resetRequired on /v2/memory/changes ($trigger); aborting pull loop")
-                    return PullOutcome(succeeded = false)
-                }
-                resetTriggered = true
+                if (seenRemoteUids != null) return false
+                // Keep the expired cursor durable until every page and the orphan requeue are committed.
+                // After interruption the same cursor will request a fresh full snapshot.
                 cursor = 0L
-                stateStore.setCursor(target.gatewayId, 0L)
                 seenRemoteUids = mutableSetOf()
                 continue
             }
-
+            if (page.hasMore && page.nextRev <= cursor) return false
             for (item in page.items) {
                 seenRemoteUids?.add(item.uid)
-                repository.applyRemoteMemoryFromSync(
-                    uid = item.uid,
-                    rev = item.rev,
-                    scopeWire = item.scope,
-                    kindWire = item.kind,
-                    content = item.content,
-                    pinned = item.pinned,
-                    archived = item.archived,
-                    deleted = item.deleted,
-                    expiresAt = item.expiresAt,
-                    confidence = item.confidence,
-                    createdAtMs = item.createdAtMs,
-                    updatedAtMs = item.updatedAtMs,
-                )
+                applyRemote(item)
             }
-
-            val previousCursor = cursor
-            val nextCursor = maxOf(cursor, page.nextRev)
-            if (nextCursor != cursor || resetTriggered) {
-                cursor = nextCursor
+            cursor = maxOf(cursor, page.nextRev)
+            if (seenRemoteUids == null) {
                 stateStore.setCursor(target.gatewayId, cursor)
-            }
-
-            if (!page.hasMore) {
-                return PullOutcome(succeeded = true, resetKnownRemoteUids = seenRemoteUids)
-            }
-            if (page.items.isEmpty() && page.nextRev <= previousCursor) {
-                // Defensive break against malformed server pagination.
-                return PullOutcome(succeeded = true, resetKnownRemoteUids = seenRemoteUids)
+                if (!page.hasMore) return true
+            } else if (!page.hasMore) {
+                val requeued = repository.markUnknownLocalMemoriesDirtyForReset(seenRemoteUids)
+                stateStore.setCursor(target.gatewayId, cursor)
+                return requeued == 0 || pushDirtyLocked(target, TRIGGER_RESET_RECOVER_PUSH)
             }
         }
-        return PullOutcome(succeeded = true, resetKnownRemoteUids = seenRemoteUids)
+        return false
     }
 
     private fun MemoryEntity.toSyncMemoryDto(originDeviceId: String): SyncMemoryDto = SyncMemoryDto(
@@ -580,8 +507,7 @@ class MemoryCloudSyncCoordinator(
         const val DEFAULT_PULL_PAGE_LIMIT = 200
         const val MAX_BATCH_OPS = 50
         const val MAX_BATCH_BYTES = 128 * 1024
-        private const val BATCH_ENVELOPE_BYTES = 12 // {"ops":[]} + margin
-        private const val MAX_PULL_PAGES = 500
+        private const val BATCH_ENVELOPE_BYTES = 10 // {"ops":[]}
         const val TOMBSTONE_RETENTION_MS = 30L * 24L * 60L * 60L * 1_000L
 
         const val OP_UPSERT = "upsert"

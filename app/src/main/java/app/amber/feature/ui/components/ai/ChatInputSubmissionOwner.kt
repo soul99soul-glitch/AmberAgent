@@ -2,6 +2,7 @@ package app.amber.feature.ui.components.ai
 
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEmptyInputMessage
+import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import app.amber.feature.ui.hooks.ChatInputState
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -39,7 +40,7 @@ internal class ChatInputSubmissionOwner(private val input: ChatInputState) {
     suspend fun submit(
         conversationId: String,
         validate: suspend (List<UIMessagePart>) -> Boolean,
-        send: suspend (parts: List<UIMessagePart>, editingMessageId: Uuid?) -> Boolean,
+        send: suspend (parts: List<UIMessagePart>, editingMessageId: Uuid?, replyDraft: ChatReplyDraft?) -> Boolean,
     ): Boolean {
         if (inFlight || !input.isCurrentConversation(conversationId)) return false
         currentCoroutineContext().ensureActive()
@@ -50,8 +51,10 @@ internal class ChatInputSubmissionOwner(private val input: ChatInputState) {
             if (!validate(snapshot.parts)) return false
             currentCoroutineContext().ensureActive()
             if (!input.canSubmitCapturedAttachments(snapshot)) return false
+            // The selected target may have been deleted or explicitly removed during validation.
+            if (snapshot.replyDraft != null && input.replyDraft != snapshot.replyDraft) return false
 
-            val accepted = send(snapshot.parts, snapshot.editingMessage)
+            val accepted = send(snapshot.parts, snapshot.editingMessage, snapshot.replyDraft)
             if (accepted) input.consumeAcceptedSubmission(snapshot)
             accepted
         } finally {

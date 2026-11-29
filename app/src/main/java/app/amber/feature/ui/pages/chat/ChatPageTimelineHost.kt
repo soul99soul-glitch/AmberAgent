@@ -297,6 +297,7 @@ internal fun ChatPageTimelineHost(
                         }
                     },
                     onEdit = {
+                        inputState.replyDraft = null
                         inputState.editingMessage = it.id
                         vm.replaceInputContents(it.parts)
                     },

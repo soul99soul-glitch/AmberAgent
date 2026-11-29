@@ -37,7 +37,9 @@ class MemoryDreamApplier(
         withContext(captureWriteContext()) { applyInternal(plan) }
 
     private suspend fun applyInternal(plan: MemoryDreamPlan): MemoryDreamPlan = applyMutex.withLock {
-        val records = memoryRepository.getAllRecords().associateBy { it.id }.toMutableMap()
+        val records = memoryRepository.getAllRecords()
+            .filter { MemoryRepository.isGlobalLibraryBucket(it.assistantId) }
+            .associateBy { it.id }.toMutableMap()
         val applicablePlan = plan.onlyApplicableToManagedMemories(records)
         if (!applicablePlan.hasChanges) return@withLock applicablePlan
 

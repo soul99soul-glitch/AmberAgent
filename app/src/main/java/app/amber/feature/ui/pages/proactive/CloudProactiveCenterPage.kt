@@ -252,6 +252,8 @@ internal fun CloudProactiveCenterBody(
                     item("heartbeat") {
                         CloudHeartbeatSettingsCard(
                             restraint = summary.restraint,
+                            heartbeatAvailable = ProactiveFeature.HEARTBEAT !in state.unsupportedFeatures,
+                            autoReactionAvailable = ProactiveFeature.AUTO_REACTION !in state.unsupportedFeatures,
                             customIntervalDraft = state.heartbeatCustomIntervalDraft,
                             digsDraft = state.heartbeatDigsDraft,
                             tokensDraft = state.heartbeatTokensDraft,
@@ -261,7 +263,7 @@ internal fun CloudProactiveCenterBody(
                             busy = state.mutatingKeys.any {
                                 it == "restraint:heartbeatInterval" ||
                                     it == "restraint:heartbeatLimits" ||
-                                    it == "restraint:autoReactionEnabled"
+                                    it == "restraint:autoReactionsEnabled"
                             },
                             onSelectPresetInterval = vm::setHeartbeatIntervalMinutes,
                             onCustomIntervalChanged = vm::onHeartbeatCustomIntervalChanged,
