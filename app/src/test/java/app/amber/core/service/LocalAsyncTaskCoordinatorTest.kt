@@ -12,6 +12,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVirtualScreenHandoffTrigger
 import app.amber.core.agent.runtime.AgentDescriptorId
 import app.amber.core.agent.runtime.AgentInput
 import app.amber.core.agent.runtime.AgentRunHandle
@@ -94,7 +95,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
     }
 
     @Test
-    fun `virtual worker releases chat and writes its result at the original anchor`() = runBlocking {
+    fun `virtual worker exposes live status to main agent and hands off completion after interleaved chat`() = runBlocking {
         withTimeout(15_000) {
             val fixture = createFixture(maxConcurrentTasks = 3)
             val id = Uuid.random()
@@ -102,31 +103,156 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             fixture.store.ensureInitialized(id)
             val ready = CompletableDeferred<Unit>()
             val finish = CompletableDeferred<Unit>()
+            var statusSeenByMainAgent: String? = null
+            var handoffPromptSeen: String? = null
             fixture.runner.onTurn("翻笔记") { session ->
                 val task = fixture.coordinator.uiState.value.activeTasksForConversation(id.toString()).single()
                 fixture.coordinator.backgroundVirtualScreen(task.workItemId)
                 val activity = UIMessage.assistant("查看下一页")
                 emit(GenerationChunk.Messages(session.messages + activity))
+                fixture.coordinator.updateTaskProgress(task.workItemId, "正在翻看第 3 页")
                 ready.complete(Unit)
                 finish.await()
-                emit(GenerationChunk.Messages(session.messages + activity + UIMessage.assistant("整理好了")))
+                emit(GenerationChunk.Messages(session.messages + activity + UIMessage.assistant("整理好了：共找到 3 条要点")))
             }
+            fixture.runner.onTurn("现在进展如何？") { session ->
+                val summaries = fixture.coordinator.activeBackgroundScreenSummaries(id)
+                statusSeenByMainAgent = formatBackgroundScreenStatusContext(summaries)
+                emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("后台还在翻笔记，目前正在翻看第 3 页。")))
+            }
+            fixture.runner.onPredicateTurn("handoff") { userText, session ->
+                if (!userText.contains("【后台虚拟屏任务汇报】")) return@onPredicateTurn false
+                handoffPromptSeen = userText
+                assertTrue(session.messages.any { it.toText().contains("后台还在翻笔记") })
+                emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("翻笔记刚跑完，我把 3 条要点汇报给你了。")))
+                true
+            }
+
             assertTrue(fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("翻笔记"))))
             ready.await()
             val background = fixture.coordinator.uiState.value.activeTasksForConversation(id.toString()).single()
             assertEquals(VIRTUAL_SCREEN_EXECUTOR, background.executorKind)
             assertNull(fixture.store.session(id).getJob())
-            // An ordinary status question would be intercepted by the live-interjection fast path.
+
+            // Main agent stays unblocked and receives live background virtual-screen status summary.
             assertTrue(fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("现在进展如何？"))))
             fixture.runner.awaitTurnCompleted("现在进展如何？")
+            assertTrue(statusSeenByMainAgent.orEmpty().contains("<background_virtual_screen_status>"))
+            assertTrue(statusSeenByMainAgent.orEmpty().contains("翻笔记"))
+            assertTrue(statusSeenByMainAgent.orEmpty().contains("正在翻看第 3 页"))
+
             val live = fixture.store.getConversationFlow(id).value.currentMessages
-            assertTrue(live.any { it.toText() == "Reply:现在进展如何？" })
+            assertTrue(live.any { it.toText() == "后台还在翻笔记，目前正在翻看第 3 页。" })
             assertNull(live.single { it.toText() == "查看下一页" }.mainChatScreenProjection(true))
-            assertTrue(fixture.coordinator.uiState.value.activeTasksForConversation(id.toString()).any { it.active && it.workItemId == background.workItemId })
+
+            // When the background virtual screen finishes after interleaved chat, it hands off cleanly
+            // to the main agent at the bottom without duplicating the buried raw bubble.
             finish.complete(Unit)
             fixture.runner.awaitTurnCompleted("翻笔记")
-            val final = fixture.store.getConversationFlow(id).value.currentMessages.mapNotNull { it.mainChatScreenProjection(true)?.toText() }
-            assertEquals(listOf("翻笔记", "整理好了", "现在进展如何？", "Reply:现在进展如何？"), final)
+            fixture.runner.awaitPredicateCompleted("handoff")
+            fixture.coordinator.awaitTaskSettledByTitle("汇报：翻笔记")
+
+            assertTrue(handoffPromptSeen.orEmpty().contains("整理好了：共找到 3 条要点"))
+            val stored = fixture.store.getConversationFlow(id).value.currentMessages
+            val visibleTimeline = stored.mapNotNull { it.mainChatScreenProjection(true)?.toText() }
+            assertEquals(
+                listOf("翻笔记", "现在进展如何？", "后台还在翻笔记，目前正在翻看第 3 页。", "翻笔记刚跑完，我把 3 条要点汇报给你了。"),
+                visibleTimeline,
+            )
+            // Handoff trigger is hidden on UI timeline, and compacted on subsequent model turns.
+            val handoffTrigger = stored.single { it.isVirtualScreenHandoffTrigger }
+            assertNull(handoffTrigger.mainChatScreenProjection(showPending = true))
+            assertEquals(
+                "后台虚拟屏任务「翻笔记」已完成。",
+                handoffTrigger.mainChatScreenProjection(showPending = false)?.toText(),
+            )
+        }
+    }
+
+    @Test
+    fun `virtual worker without interleaved chat finishes in place without duplicate handoff`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture(maxConcurrentTasks = 3)
+            val id = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(id))
+            fixture.store.ensureInitialized(id)
+            var handoffTriggered = false
+            fixture.runner.onTurn("直接查完") { session ->
+                val task = fixture.coordinator.uiState.value.activeTasksForConversation(id.toString()).single()
+                fixture.coordinator.backgroundVirtualScreen(task.workItemId)
+                emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("查完直接给你")))
+            }
+            fixture.runner.onPredicateTurn("unexpected-handoff") { userText, _ ->
+                if (!userText.contains("【后台虚拟屏任务汇报】")) return@onPredicateTurn false
+                handoffTriggered = true
+                true
+            }
+            assertTrue(fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("直接查完"))))
+            fixture.runner.awaitTurnCompleted("直接查完")
+
+            val stored = fixture.store.getConversationFlow(id).value.currentMessages
+            assertFalse("Single-stream virtual screen completion must not spawn a duplicate handoff turn", handoffTriggered)
+            assertTrue(stored.none { it.isVirtualScreenHandoffTrigger })
+            assertEquals(
+                listOf("直接查完", "查完直接给你"),
+                stored.mapNotNull { it.mainChatScreenProjection(true)?.toText() },
+            )
+        }
+    }
+
+    @Test
+    fun `virtual screen completion handoff waits for active foreground turn to settle`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture(maxConcurrentTasks = 3)
+            val id = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(id))
+            fixture.store.ensureInitialized(id)
+            val screenReady = CompletableDeferred<Unit>()
+            val screenFinish = CompletableDeferred<Unit>()
+            val foregroundStarted = CompletableDeferred<Unit>()
+            val foregroundFinish = CompletableDeferred<Unit>()
+            var handoffSawForegroundReply = false
+
+            fixture.runner.onTurn("搜小红书") { session ->
+                val task = fixture.coordinator.uiState.value.activeTasksForConversation(id.toString()).single()
+                fixture.coordinator.backgroundVirtualScreen(task.workItemId)
+                screenReady.complete(Unit)
+                screenFinish.await()
+                emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("小红书口碑：手感圆润")))
+            }
+            fixture.runner.onTurn("先搭对比表") { session ->
+                foregroundStarted.complete(Unit)
+                foregroundFinish.await()
+                emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("对比表框架已搭好")))
+            }
+            fixture.runner.onPredicateTurn("table-handoff") { userText, session ->
+                if (!userText.contains("【后台虚拟屏任务汇报】")) return@onPredicateTurn false
+                handoffSawForegroundReply = session.messages.any { it.toText() == "对比表框架已搭好" }
+                emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("已把小红书口碑填进对比表")))
+                true
+            }
+
+            assertTrue(fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("搜小红书"))))
+            screenReady.await()
+            assertTrue(fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("先搭对比表"))))
+            foregroundStarted.await()
+
+            // Virtual screen finishes while the foreground turn is still in flight.
+            screenFinish.complete(Unit)
+            fixture.runner.awaitTurnCompleted("搜小红书")
+            // Now let the foreground turn finish -> handoff runs after it and sees the table reply.
+            foregroundFinish.complete(Unit)
+            fixture.runner.awaitTurnCompleted("先搭对比表")
+            fixture.runner.awaitPredicateCompleted("table-handoff")
+            fixture.coordinator.awaitTaskSettledByTitle("汇报：搜小红书")
+
+            assertTrue("Handoff must see the foreground reply before synthesizing", handoffSawForegroundReply)
+            val visibleTimeline = fixture.store.getConversationFlow(id).value.currentMessages
+                .mapNotNull { it.mainChatScreenProjection(true)?.toText() }
+            assertEquals(
+                listOf("搜小红书", "先搭对比表", "对比表框架已搭好", "已把小红书口碑填进对比表"),
+                visibleTimeline,
+            )
         }
     }
 
@@ -803,6 +929,8 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
     ) : AgentRunner {
         lateinit var coordinator: LocalAsyncTaskCoordinator
         private val scripts = ConcurrentHashMap<String, suspend kotlinx.coroutines.flow.FlowCollector<GenerationChunk>.(GenerationRunSession) -> Unit>()
+        private val predicateScripts = java.util.concurrent.CopyOnWriteArrayList<Pair<String, suspend kotlinx.coroutines.flow.FlowCollector<GenerationChunk>.(String, GenerationRunSession) -> Boolean>>()
+        private val predicateCompletedSignals = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
         private val startedSignals = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
         private val completedSignals = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
         private val snapshots = ConcurrentHashMap<AgentRunId, MutableStateFlow<AgentRunSnapshot>>()
@@ -815,6 +943,18 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             scripts[userText] = block
             startedSignals.putIfAbsent(userText, CompletableDeferred())
             completedSignals.putIfAbsent(userText, CompletableDeferred())
+        }
+
+        fun onPredicateTurn(
+            key: String,
+            block: suspend kotlinx.coroutines.flow.FlowCollector<GenerationChunk>.(String, GenerationRunSession) -> Boolean,
+        ) {
+            predicateScripts.add(key to block)
+            predicateCompletedSignals.putIfAbsent(key, CompletableDeferred())
+        }
+
+        suspend fun awaitPredicateCompleted(key: String) {
+            predicateCompletedSignals.computeIfAbsent(key) { CompletableDeferred() }.await()
         }
 
         suspend fun awaitTurnStarted(userText: String) {
@@ -846,6 +986,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             )
             snapshots[runId] = snapshotFlow
 
+            var matchedPredicateKey: String? = null
             val kernel = object : RunKernel {
                 override fun run(session: GenerationRunSession): Flow<GenerationChunk> = flow {
                     startedSignals.computeIfAbsent(turnInput.userMessageText) { CompletableDeferred() }.complete(Unit)
@@ -853,7 +994,17 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                     if (script != null) {
                         script(session)
                     } else {
-                        emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("Reply:${turnInput.userMessageText}")))
+                        var handled = false
+                        for ((key, predicateBlock) in predicateScripts) {
+                            if (predicateBlock(turnInput.userMessageText, session)) {
+                                matchedPredicateKey = key
+                                handled = true
+                                break
+                            }
+                        }
+                        if (!handled) {
+                            emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("Reply:${turnInput.userMessageText}")))
+                        }
                     }
                 }
             }
@@ -917,6 +1068,9 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                     snapshotFlow.value = snapshotFlow.value.copy(status = RunStatus.FAILED)
                 } finally {
                     completedSignals.computeIfAbsent(turnInput.userMessageText) { CompletableDeferred() }.complete(Unit)
+                    matchedPredicateKey?.let { key ->
+                        predicateCompletedSignals.computeIfAbsent(key) { CompletableDeferred() }.complete(Unit)
+                    }
                 }
             }
             jobs[runId] = job

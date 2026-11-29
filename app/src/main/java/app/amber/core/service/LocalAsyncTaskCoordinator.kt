@@ -10,6 +10,8 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.finishPendingTools
 import app.amber.ai.ui.finishReasoning
 import app.amber.ai.ui.isEmptyInputMessage
+import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVirtualScreenHandoffTrigger
 import app.amber.core.agent.runtime.AgentEventStore
 import app.amber.core.agent.runtime.AgentRunId
 import app.amber.core.agent.runtime.AgentRunner
@@ -18,6 +20,8 @@ import app.amber.core.agent.runtime.ConversationId
 import app.amber.core.agent.runtime.MessageNodeId
 import app.amber.core.ai.RunExecutionPhase
 import app.amber.core.ai.RunInterjectionController
+import app.amber.core.ai.transformers.InputMessageTransformer
+import app.amber.core.ai.transformers.TransformerContext
 import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
@@ -114,6 +118,8 @@ internal class ManagedLocalTask(
     val createdOrder: Long,
     val startedAtMs: Long = System.currentTimeMillis(),
     val userNodePersisted: CompletableDeferred<Unit> = CompletableDeferred(),
+    val isVirtualScreenHandoff: Boolean = false,
+    val handoffSourceTaskId: String? = null,
 ) {
     val anchorUserNodeId: Uuid = anchorUserNode.id
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null)
@@ -337,6 +343,41 @@ class LocalAsyncTaskCoordinator(
         }
         refreshConversationSessionJob(task.conversationId)
         publishUiState()
+    }
+
+    internal fun activeBackgroundScreenSummaries(
+        conversationId: Uuid,
+        excludingRunId: String? = null,
+    ): List<BackgroundScreenStatusSummary> {
+        val nowMs = clockMs()
+        return tasksById.values
+            .asSequence()
+            .filter { task ->
+                task.conversationId == conversationId &&
+                    task.backgroundScreen &&
+                    !task.cancelledByUser &&
+                    task.status in setOf(LocalTaskStatus.RUNNING, LocalTaskStatus.QUEUED, LocalTaskStatus.PAUSED) &&
+                    (excludingRunId == null || (task.taskId != excludingRunId && task.runId != excludingRunId))
+            }
+            .sortedBy { it.createdOrder }
+            .map { task ->
+                val waitingApproval = task.status == LocalTaskStatus.PAUSED ||
+                    task.phase == RunExecutionPhase.WAITING_APPROVAL
+                val progress = sanitizeSingleLineStatusText(task.progressText)
+                    ?: task.activeToolNaturalTitle?.takeIf { it.isNotBlank() }
+                    ?: task.activeToolName?.let { describeToolActivityNaturally(it) }
+                    ?: if (waitingApproval) "等待用户确认操作" else "后台执行中"
+                BackgroundScreenStatusSummary(
+                    taskId = task.taskId,
+                    title = task.title,
+                    status = task.status,
+                    progressText = progress,
+                    completedToolCount = task.completedToolCount,
+                    waitingApproval = waitingApproval,
+                    elapsedSeconds = ((nowMs - task.startedAtMs).coerceAtLeast(0L)) / 1000L,
+                )
+            }
+            .toList()
     }
 
     internal fun pendingScreenTask(conversationId: Uuid, toolCallId: String): ManagedLocalTask? {
@@ -656,7 +697,9 @@ class LocalAsyncTaskCoordinator(
         userNode: MessageNode,
         title: String,
         userNodePersisted: CompletableDeferred<Unit>,
-    ) {
+        isVirtualScreenHandoff: Boolean = false,
+        handoffSourceTaskId: String? = null,
+    ): ManagedLocalTask {
         val taskId = Uuid.random().toString()
         val task = ManagedLocalTask(
             taskId = taskId,
@@ -666,6 +709,8 @@ class LocalAsyncTaskCoordinator(
             createdOrder = orderCounter.incrementAndGet(),
             startedAtMs = clockMs(),
             userNodePersisted = userNodePersisted,
+            isVirtualScreenHandoff = isVirtualScreenHandoff,
+            handoffSourceTaskId = handoffSourceTaskId,
         )
         task.streamedMessageIds.add(userNode.currentMessage.id)
         task.runId = taskId
@@ -674,6 +719,9 @@ class LocalAsyncTaskCoordinator(
         runIdToTaskId[taskId] = taskId
 
         val startImmediately = synchronized(slotLock) { admitTaskLocked(task) }
+        if (isVirtualScreenHandoff && task.status == LocalTaskStatus.RUNNING) {
+            task.progressText = "正在整理后台结果"
+        }
 
         persistRecoverySnapshot()
         publishUiState()
@@ -683,6 +731,7 @@ class LocalAsyncTaskCoordinator(
         } else {
             refreshConversationSessionJob(conversationId)
         }
+        return task
     }
 
     private fun admitTaskLocked(task: ManagedLocalTask): Boolean {
@@ -1053,7 +1102,9 @@ class LocalAsyncTaskCoordinator(
                 }
             }
         }
-        triggerInitialLivingStatus(task)
+        if (!task.isVirtualScreenHandoff) {
+            triggerInitialLivingStatus(task)
+        }
         val job = appScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var terminalStatus = LocalTaskStatus.COMPLETED
             conversationStore.addConversationReference(task.conversationId)
@@ -1175,6 +1226,150 @@ class LocalAsyncTaskCoordinator(
                 conversationId = task.conversationId,
                 followups = unconsumedFollowupsAtTerminal,
             )
+            return
+        }
+
+        if (task.isVirtualScreenHandoff && task.handoffSourceTaskId != null) {
+            restoreBuriedVirtualScreenResultIfHandoffEmpty(task, task.handoffSourceTaskId)
+            return
+        }
+
+        if (task.backgroundScreen &&
+            !task.cancelledByUser &&
+            !task.isVirtualScreenHandoff &&
+            (task.status == LocalTaskStatus.COMPLETED || task.status == LocalTaskStatus.FAILED)
+        ) {
+            maybeHandoffVirtualScreenResult(task)
+        }
+    }
+
+    private suspend fun restoreBuriedVirtualScreenResultIfHandoffEmpty(
+        handoffTask: ManagedLocalTask,
+        sourceTaskId: String,
+    ) {
+        val conversation = conversationStore.getConversationFlow(handoffTask.conversationId).value
+        val handoffProducedReply = handoffTask.status == LocalTaskStatus.COMPLETED &&
+            conversation.currentMessages.any { msg ->
+                msg.id in handoffTask.streamedMessageIds &&
+                    msg.role == MessageRole.ASSISTANT &&
+                    msg.toText().isNotBlank()
+            }
+        if (handoffProducedReply) return
+        conversationStore.updateConversationState(handoffTask.conversationId) { current ->
+            val targetId = current.messageNodes
+                .lastOrNull { it.currentMessage.virtualScreenRunId == sourceTaskId && it.currentMessage.role == MessageRole.ASSISTANT }
+                ?.currentMessage?.id ?: return@updateConversationState current
+            current.copy(
+                messageNodes = current.messageNodes.map { node ->
+                    if (node.currentMessage.id != targetId) node
+                    else node.copy(messages = node.messages.map {
+                        if (it.id == targetId) it.copy(virtualScreenResult = true) else it
+                    })
+                },
+            )
+        }
+    }
+
+    private suspend fun maybeHandoffVirtualScreenResult(task: ManagedLocalTask) {
+        val conversation = conversationStore.getConversationFlow(task.conversationId).value
+        val nodes = conversation.messageNodes
+        val anchorIdx = nodes.indexOfFirst { it.id == task.anchorUserNodeId }
+        val hasInterleavedConversation = anchorIdx >= 0 && nodes.drop(anchorIdx + 1).any { node ->
+            val msg = node.currentMessage
+            msg.id !in task.streamedMessageIds &&
+                msg.virtualScreenRunId != task.taskId &&
+                !msg.isEphemeralInterjectionMessage &&
+                !msg.isVirtualScreenHandoffTrigger
+        }
+        val rawResultText = nodes
+            .asReversed()
+            .firstOrNull { node ->
+                val msg = node.currentMessage
+                msg.role == MessageRole.ASSISTANT &&
+                    (msg.virtualScreenRunId == task.taskId || msg.id in task.streamedMessageIds)
+            }
+            ?.currentMessage
+            ?.let { msg ->
+                val afterTools = msg.parts.drop(msg.parts.indexOfLast { it is UIMessagePart.Tool } + 1)
+                    .filterNot { it is UIMessagePart.Reasoning }
+                    .filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                    .trim()
+                afterTools.ifBlank { msg.toText().trim() }
+            }
+            .orEmpty()
+        val failedWithoutReply = task.status == LocalTaskStatus.FAILED && rawResultText.isBlank()
+        if (!hasInterleavedConversation && !failedWithoutReply) {
+            return
+        }
+
+        if (hasInterleavedConversation && task.status == LocalTaskStatus.COMPLETED) {
+            // Suppress the buried anchor-position duplicate so the main agent's synthesized
+            // report lands cleanly at the bottom in chronological order.
+            conversationStore.updateConversationState(task.conversationId) { current ->
+                var changed = false
+                val updated = current.messageNodes.map { node ->
+                    val msg = node.currentMessage
+                    if (msg.virtualScreenRunId == task.taskId && msg.virtualScreenResult) {
+                        changed = true
+                        node.copy(messages = node.messages.map {
+                            if (it.id == msg.id) it.copy(virtualScreenResult = false) else it
+                        })
+                    } else {
+                        node
+                    }
+                }
+                if (changed) current.copy(messageNodes = updated) else current
+            }
+        }
+
+        val outcome = if (task.status == LocalTaskStatus.FAILED) "failed" else "completed"
+        val boundedSummary = rawResultText.take(VIRTUAL_SCREEN_HANDOFF_SUMMARY_MAX_CHARS)
+        val prompt = buildVirtualScreenHandoffPrompt(
+            title = task.title,
+            outcome = outcome,
+            resultSummary = boundedSummary,
+        )
+        val handoffMessage = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(UIMessagePart.Text(prompt)),
+            annotations = listOf(
+                UIMessageAnnotation.VirtualScreenHandoff(
+                    sourceRunId = task.taskId,
+                    title = task.title,
+                    outcome = outcome,
+                ),
+            ),
+        )
+        val handoffNode = handoffMessage.toMessageNode()
+        val handoffTitle = "汇报：${task.title}".take(48)
+
+        appScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            awaitForegroundTasksSettled(task.conversationId)
+            val persisted = appendUserNodeImmediately(task.conversationId, handoffNode)
+            startManagedTask(
+                conversationId = task.conversationId,
+                userNode = handoffNode,
+                title = handoffTitle,
+                userNodePersisted = persisted,
+                isVirtualScreenHandoff = true,
+                handoffSourceTaskId = task.taskId,
+            )
+        }
+    }
+
+    private suspend fun awaitForegroundTasksSettled(conversationId: Uuid) {
+        while (true) {
+            val activeForeground = tasksById.values.filter { other ->
+                other.conversationId == conversationId &&
+                    !other.backgroundScreen &&
+                    other.status.isActiveOrQueued &&
+                    !other.cancelledByUser
+            }
+            if (activeForeground.isEmpty()) return
+            activeForeground.forEach { other ->
+                runCatching { other.settled.await() }
+            }
         }
     }
 
@@ -1579,4 +1774,76 @@ internal fun deriveLocalTaskSingleLineProgress(assistantMessage: UIMessage): Str
         return "正在整理回复"
     }
     return null
+}
+
+internal const val VIRTUAL_SCREEN_HANDOFF_SUMMARY_MAX_CHARS = 4_000
+
+internal data class BackgroundScreenStatusSummary(
+    val taskId: String,
+    val title: String,
+    val status: LocalTaskStatus,
+    val progressText: String,
+    val completedToolCount: Int,
+    val waitingApproval: Boolean,
+    val elapsedSeconds: Long,
+)
+
+internal fun formatBackgroundScreenStatusContext(
+    summaries: List<BackgroundScreenStatusSummary>,
+): String? {
+    if (summaries.isEmpty()) return null
+    val lines = summaries.map { summary ->
+        val statusLabel = when {
+            summary.waitingApproval -> "等待用户确认操作"
+            summary.status == LocalTaskStatus.QUEUED -> "排队等待执行"
+            else -> "运行中"
+        }
+        "- 任务「${summary.title}」：状态=$statusLabel，当前进度=${summary.progressText}，已完成 ${summary.completedToolCount} 步，已运行 ${summary.elapsedSeconds} 秒"
+    }
+    return buildString {
+        appendLine("<background_virtual_screen_status>")
+        appendLine("当前对话有后台虚拟屏任务正在进行（过程细节不写入主对话历史，完成后结果会自动汇报给你并衔接后续）：")
+        lines.forEach { appendLine(it) }
+        appendLine("如果用户询问后台进展，请结合以上状态直接如实答复；如状态为等待用户确认操作，可提醒用户在对话中确认。不要编造未完成的细节。")
+        append("</background_virtual_screen_status>")
+    }
+}
+
+internal class BackgroundScreenStatusTransformer(
+    private val summariesProvider: () -> List<BackgroundScreenStatusSummary>,
+) : InputMessageTransformer {
+    override suspend fun transform(
+        ctx: TransformerContext,
+        messages: List<UIMessage>,
+    ): List<UIMessage> {
+        val statusBlock = formatBackgroundScreenStatusContext(summariesProvider()) ?: return messages
+        val targetIndex = messages.indexOfLast { it.role == MessageRole.USER }
+        if (targetIndex < 0) return messages
+        val target = messages[targetIndex]
+        val updatedParts = buildList {
+            add(UIMessagePart.Text("$statusBlock\n\n"))
+            addAll(target.parts)
+        }
+        return messages.mapIndexed { idx, msg ->
+            if (idx == targetIndex) target.copy(parts = updatedParts) else msg
+        }
+    }
+}
+
+internal fun buildVirtualScreenHandoffPrompt(
+    title: String,
+    outcome: String,
+    resultSummary: String,
+): String {
+    val statusText = if (outcome == "failed") "执行失败" else "执行完成"
+    val body = resultSummary.ifBlank {
+        if (outcome == "failed") "（虚拟屏执行中途出错，未产出文字结果）" else "（虚拟屏已完成操作）"
+    }
+    return buildString {
+        appendLine("【后台虚拟屏任务汇报】")
+        appendLine("任务「$title」已$statusText。以下是后台虚拟屏的执行结果摘要：")
+        appendLine(body)
+        appendLine()
+        append("请结合当前对话的最新上下文，用你一贯的口吻自然向用户汇报结果；如果用户在刚才的对话中交代了需要基于此结果继续处理的后续事项（如整理对比表、补充总结等），请直接顺手续办。不要提及内部标签、队列或系统汇报机制。")
+    }
 }

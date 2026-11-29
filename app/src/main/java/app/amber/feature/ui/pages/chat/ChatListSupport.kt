@@ -57,6 +57,7 @@ private fun List<UIMessageAnnotation>.compactRenderToken(): String {
             is UIMessageAnnotation.GenerationInterrupted -> "interrupted:${annotation.reason}"
             is UIMessageAnnotation.LiveInterjection -> "interjection:${annotation.kind}:${annotation.targetTaskId}"
             is UIMessageAnnotation.DialogueHostSource -> "host:${annotation.host}"
+            is UIMessageAnnotation.VirtualScreenHandoff -> "screen_handoff:${annotation.sourceRunId}:${annotation.outcome}"
         }
     }.hashCode()
     return "$size:$annotationToken"

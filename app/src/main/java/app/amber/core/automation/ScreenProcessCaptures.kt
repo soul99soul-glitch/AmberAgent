@@ -4,6 +4,7 @@ import android.content.Context
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.isVirtualScreenHandoffTrigger
 import java.io.File
 import java.io.IOException
 import java.net.URI
@@ -44,6 +45,13 @@ internal fun String.localImageFile(): File? =
 
 /** Keep the full tool transcript in storage for approvals, resumption and the run detail. */
 internal fun UIMessage.mainChatScreenProjection(showPending: Boolean): UIMessage? {
+    if (isVirtualScreenHandoffTrigger) {
+        if (showPending) return null
+        val handoff = annotations.filterIsInstance<UIMessageAnnotation.VirtualScreenHandoff>().lastOrNull()
+        val label = handoff?.title?.trim().orEmpty().ifBlank { "后台任务" }
+        val statusText = if (handoff?.outcome == "failed") "失败" else "完成"
+        return copy(parts = listOf(UIMessagePart.Text("后台虚拟屏任务「$label」已$statusText。")))
+    }
     if (virtualScreenRunId == null) return this
     val pending = parts.filterIsInstance<UIMessagePart.Tool>().filter { it.isPending }
     if (pending.isNotEmpty()) return if (showPending) copy(parts = pending) else null

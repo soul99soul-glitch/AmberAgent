@@ -188,6 +188,7 @@ internal fun MessageAnnotations(
                             is UIMessageAnnotation.GenerationInterrupted -> Unit
                             is UIMessageAnnotation.LiveInterjection -> Unit
                             is UIMessageAnnotation.DialogueHostSource -> Unit
+                            is UIMessageAnnotation.VirtualScreenHandoff -> Unit
                         }
                     }
                 }

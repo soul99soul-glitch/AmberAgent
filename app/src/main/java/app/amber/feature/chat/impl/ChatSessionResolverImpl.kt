@@ -27,6 +27,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.canResumeToolExecution
 import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.core.model.Conversation
+import app.amber.core.service.BackgroundScreenStatusTransformer
 import app.amber.core.service.ChatRunCoordinator
 import app.amber.core.service.ChatRunHooksFactory
 import app.amber.core.service.ChatErrorStore
@@ -98,14 +99,24 @@ class ChatSessionResolverImpl(
             anchorNodeId = anchorNodeId,
         )
 
-        val inputTransformers = listOf(
-            TimeReminderTransformer,
-            PromptInjectionTransformer,
-            MiniAppPromptTransformer,
-            PlaceholderTransformer,
-            DocumentAsPromptTransformer,
-            OcrTransformer,
-        )
+        val inputTransformers = buildList {
+            add(TimeReminderTransformer)
+            add(PromptInjectionTransformer)
+            add(MiniAppPromptTransformer)
+            add(PlaceholderTransformer)
+            add(DocumentAsPromptTransformer)
+            add(OcrTransformer)
+            if (localAsyncTaskCoordinator != null && managedTask?.backgroundScreen != true) {
+                add(
+                    BackgroundScreenStatusTransformer {
+                        localAsyncTaskCoordinator.activeBackgroundScreenSummaries(
+                            conversationId = conversationId,
+                            excludingRunId = runId,
+                        )
+                    },
+                )
+            }
+        }
         val outputTransformers = listOf(
             ThinkTagTransformer,
             Base64ImageToLocalFileTransformer,

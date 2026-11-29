@@ -777,11 +777,28 @@ sealed class UIMessageAnnotation {
     data class DialogueHostSource(
         val host: String,
     ) : UIMessageAnnotation()
+
+    /**
+     * Marks an internal handoff trigger posted when a background virtual-screen task
+     * completes or fails so the main agent can report back and continue orchestration
+     * at the bottom of the conversation without showing a synthetic user bubble.
+     */
+    @Serializable
+    @SerialName("virtual_screen_handoff")
+    data class VirtualScreenHandoff(
+        val sourceRunId: String,
+        val title: String = "",
+        val outcome: String = "completed",
+    ) : UIMessageAnnotation()
 }
 
 /** True when this message is a timeline-only live-interjection auxiliary message. */
 val UIMessage.isEphemeralInterjectionMessage: Boolean
     get() = annotations.any { it is UIMessageAnnotation.LiveInterjection }
+
+/** True when this message is an internal virtual-screen completion handoff trigger. */
+val UIMessage.isVirtualScreenHandoffTrigger: Boolean
+    get() = role == MessageRole.USER && annotations.any { it is UIMessageAnnotation.VirtualScreenHandoff }
 
 /** Normalized remote dialogue host source ("cloud" or "mac") when present, else null for local. */
 val UIMessage.dialogueHostSource: String?
