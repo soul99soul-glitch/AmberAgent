@@ -92,6 +92,17 @@ class ChatShelfItemsTest {
         )
         assertEquals(emptyList<ShelfItem>(), disabledItems)
     }
+
+    @Test
+    fun `reading page without a cover is available on the conversation shelf`() {
+        val page = "```html-page\n<article><h1>群聊简报</h1><p>周五更新。</p></article>\n```"
+        val node = MessageNode(messages = listOf(UIMessage.assistant(page)))
+        val item = Conversation(assistantId = Uuid.random(), messageNodes = listOf(node)).collectShelfItems().single()
+        assertEquals(ShelfItemKind.HTML, item.kind)
+        assertEquals("群聊简报", item.label)
+        assertEquals(node.id, item.nodeId)
+    }
+
     @Test
     fun `collects video parts as VIDEO and markdown images from text`() {
         val video = MessageNode(

@@ -114,7 +114,7 @@ class GenerativeWidgetParserTest {
         assertEquals(2, segments.size)
         assertEquals("Intro", (segments[0] as GenerativeWidgetSegment.Text).content)
         val failure = (segments[1] as GenerativeWidgetSegment.Text).content
-        assertTrue(failure.contains("The visual preview was incomplete"))
+        assertEquals(GenerativeWidgetCopy.DEFAULT.incompleteFullHtmlMessage, failure)
         assertFalse(failure.contains("widget_code"))
         assertFalse(failure.contains("<section"))
     }
@@ -133,7 +133,7 @@ class GenerativeWidgetParserTest {
         assertEquals(2, segments.size)
         assertEquals("Intro", (segments[0] as GenerativeWidgetSegment.Text).content)
         val failure = (segments[1] as GenerativeWidgetSegment.Text).content
-        assertTrue(failure.contains("The visual preview was incomplete"))
+        assertEquals(GenerativeWidgetCopy.DEFAULT.incompleteFullHtmlMessage, failure)
         assertFalse(failure.contains("widget_code"))
         assertFalse(failure.contains("<section"))
     }
@@ -420,6 +420,104 @@ class GenerativeWidgetParserTest {
         val segment = GenerativeWidgetParser.parse(plainHtml, streaming = false).single()
 
         assertTrue(segment is GenerativeWidgetSegment.Text)
+    }
+
+    @Test
+    fun nativeDocumentFencesPreserveHtmlAndProseWithoutACoverOrJsonEscaping() {
+        val title = "本季度研发进展与用户反馈的一份很长的中文简报标题"
+        val html = """
+            <!DOCTYPE html>
+            <html><head><title>$title &amp; 数据</title>
+            <meta name="description" content="给读者的摘要"></head>
+            <body><main><h1>不同的标题</h1><p>原样保留 "双引号" 和 `代码`</p></main></body></html>
+        """.trimIndent()
+        for (tag in listOf("html-page", "amber-html")) {
+            val content = "前言\n```$tag\n$html\n```\n结语"
+            assertTrue(GenerativeWidgetParser.containsWidgetFence(content))
+            assertTrue(GenerativeWidgetParser.containsFullHtmlDeckPayload(content))
+            val segments = GenerativeWidgetParser.parse(content, streaming = false)
+            assertEquals(3, segments.size)
+            assertEquals(GenerativeWidgetSegment.Text("前言"), segments.first())
+            assertEquals(GenerativeWidgetSegment.Text("结语"), segments.last())
+            val widget = segments[1] as GenerativeWidgetSegment.Widget
+            assertEquals("full_html", widget.renderer)
+            assertTrue(widget.complete)
+            assertEquals("$title & 数据", widget.title)
+            assertEquals("给读者的摘要", widget.description)
+            assertEquals("", widget.widgetCode)
+            assertEquals(html, GuizangHtmlDeckValidator.normalizeSpecJson(widget.specJson!!)!!.html)
+        }
+    }
+
+    @Test
+    fun validatesRequestedDocumentShapeByContentForPageAndDeck() {
+        val page = "```html-page\n<article><h1><em>阅读</em>简报</h1><p>重点摘要</p></article>\n```"
+        val deck = "```html-deck\r\n<div id='deck'><section class='slide'><h1>月报</h1></section></div>\r\n```"
+        val pageRequirement = GenerativeUiWidgetRequirement(required = true, expectFullHtmlDeck = true)
+        val deckRequirement = pageRequirement.copy(expectSlides = true)
+
+        val widget = GenerativeWidgetParser.parse(page, streaming = false).single() as GenerativeWidgetSegment.Widget
+        assertEquals("阅读简报", widget.title)
+        assertEquals("重点摘要", widget.description)
+        assertNull(GenerativeWidgetParser.widgetQualityIssue(page, pageRequirement))
+        assertNull(GenerativeWidgetParser.widgetQualityIssue(deck, deckRequirement))
+        assertTrue(GenerativeWidgetParser.widgetQualityIssue(deck, pageRequirement)?.contains("reading page") == true)
+        assertTrue(GenerativeWidgetParser.widgetQualityIssue(page, deckRequirement)?.contains("at least one slide") == true)
+    }
+
+    @Test
+    fun waitsForClosingDocumentFenceAndKeepsSurroundingProse() {
+        val first = "```html-page\n<article><p>第一份</p></article>\n```\n"
+        for (partial in listOf("```amber-html", "```amber-html\n<main>第二份</main>")) {
+            val content = "前言\n" + first + "结论\n" + partial
+            val streaming = GenerativeWidgetParser.parse(content, streaming = true)
+            assertTrue(streaming[1] is GenerativeWidgetSegment.Widget)
+            assertEquals(GenerativeWidgetSegment.Loading, streaming.last())
+            val settled = GenerativeWidgetParser.parse(content, streaming = false)
+            assertEquals(GenerativeWidgetSegment.Text(GenerativeWidgetCopy.DEFAULT.incompleteFullHtmlMessage), settled.last())
+            assertEquals("前言\n结论\n", GenerativeWidgetParser.textOutsideWidgetFences(content))
+            assertFalse(GenerativeWidgetParser.containsFullHtmlDeckPayload(partial))
+        }
+    }
+
+    @Test
+    fun rejectsUnsafeFencedPageWithoutLosingTheFollowingTextOrOfferingACard() {
+        val content = "说明\n```html-page\n<main>摘要<iframe></iframe></main>\n```\n继续"
+        val segments = GenerativeWidgetParser.parse(content, streaming = false)
+        assertFalse(segments.any { it is GenerativeWidgetSegment.Widget })
+        assertEquals(GenerativeWidgetSegment.Text("继续"), segments.last())
+        assertFalse(segments.filterIsInstance<GenerativeWidgetSegment.Text>().any { "<iframe" in it.content })
+        assertTrue(GenerativeWidgetParser.widgetQualityIssue(content,
+            GenerativeUiWidgetRequirement(required = true, expectFullHtmlDeck = true))!!.contains("embedded frames"))
+    }
+
+    @Test
+    fun preservesProtocolExamplesAndOrdinaryMiniAppPayloadsAsText() {
+        val example = "````markdown\n```html-deck\n<section class='slide'>例子</section>\n```\n````"
+        val miniApp = """{"title":"小游戏","permissions":[],"html":"<!DOCTYPE html><html><body><main>游戏</main></body></html>"}"""
+        for (content in listOf(example, miniApp)) {
+            assertFalse(GenerativeWidgetParser.containsWidgetFence(content))
+            assertFalse(GenerativeWidgetParser.containsFullHtmlDeckPayload(content))
+            assertEquals(listOf(GenerativeWidgetSegment.Text(content)), GenerativeWidgetParser.parse(content, streaming = false))
+        }
+    }
+
+    @Test
+    fun oldLocalPlaceholderIsHiddenOnReplayWhileGenuineDecksRemainOpenable() {
+        val signature = "window.__pipeAdvance=function(){return false};window.__setLowPowerMode=function(){}"
+        val html = """<div id="deck"><section class="slide"><div class="kicker">FULL HTML DECK</div></section></div><script>$signature</script>"""
+        val legacy = "```show-widget\n" +
+            """{"renderer":"full_html","widget_code":"<svg><text>fallback live deck preview</text></svg>","spec":{"html":${jsonString(html)},"source":"amberagent-fallback"}}""" +
+            "\n```"
+        val reply = "群里的两条需求都和版本进度有关。"
+        assertEquals(listOf(GenerativeWidgetSegment.Text(reply)),
+            GenerativeWidgetParser.parse("$reply\n$legacy", streaming = false))
+        assertFalse(GenerativeWidgetParser.hasRenderableWidget(legacy))
+        assertFalse(GenerativeWidgetParser.containsFullHtmlDeckPayload(legacy))
+        assertTrue(GenerativeWidgetParser.widgetQualityIssue(legacy,
+            GenerativeUiWidgetRequirement(required = true, expectSlides = true, expectFullHtmlDeck = true)) != null)
+        assertTrue(GenerativeWidgetParser.hasRenderableWidget(legacy.replace("amberagent-fallback", "guizang-ppt-skill")))
+        assertTrue(GenerativeWidgetParser.hasRenderableWidget(legacy.replace(signature, "")))
     }
 
     @Test

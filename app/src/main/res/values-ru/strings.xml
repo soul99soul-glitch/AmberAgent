@@ -2034,7 +2034,6 @@
   <string name="generative_widget_low_power">Низкое энергопотребление</string>
   <string name="generative_widget_next_slide">Следующий слайд</string>
   <string name="generative_widget_open_interactive_chart">▶ Открыть интерактивную диаграмму</string>
-  <string name="generative_widget_open_live_presentation">▶ Открыть презентацию Live</string>
   <string name="generative_widget_open_presentation">▶ Открыть презентацию</string>
   <string name="generative_widget_pack_failed">Сбой упаковки</string>
   <string name="generative_widget_pack_full_html">Упаковка полного HTML…</string>
@@ -2506,11 +2505,12 @@
   <string name="council_room_debug_title">Отладка Council Room</string>
   <string name="generative_widget_core_chart_label">график</string>
   <string name="generative_widget_core_default_series_name">Значение</string>
-  <string name="generative_widget_core_full_html_deck_badge">ПОЛНАЯ HTML-ПРЕЗЕНТАЦИЯ</string>
-  <string name="generative_widget_core_full_html_deck_meta">Canvas · Motion · полноэкранная презентация</string>
-  <string name="generative_widget_core_full_html_deck_title">Полная HTML-презентация</string>
+  <string name="generative_widget_core_full_html_deck_title">HTML-документ</string>
+  <string name="generative_widget_html_slides">HTML-презентация</string>
+  <string name="generative_widget_html_page">Интерактивная страница</string>
+  <string name="generative_widget_fullscreen_read">Читать на весь экран</string>
   <string name="generative_widget_core_generating">Создание</string>
-  <string name="generative_widget_core_incomplete_full_html_message">Визуальный предпросмотр не был завершён, поэтому незавершённый HTML скрыт. Создайте заново или сократите содержимое.</string>
+  <string name="generative_widget_core_incomplete_full_html_message">Не удалось открыть предпросмотр страницы. Попробуйте создать её ещё раз.</string>
   <string name="generative_widget_core_invalid_spec_shape">%1$s: недопустимая форма spec</string>
   <string name="generative_widget_core_more_slides">Ещё %1$d стр.…</string>
   <string name="generative_widget_core_no_renderable_data">%1$s: нет данных для отображения</string>
@@ -2617,11 +2617,10 @@
   <string name="generative_widget_core_switching_to_visible_output">Переключение в режим видимого вывода для создания визуализации...</string>
   <string name="generative_widget_core_action_prompt_without_title">Продолжите работу на основе предыдущего генеративного интерфейса: %1$s</string>
   <string name="generative_widget_full_html_readme_cover_svg">- `cover.svg`: Необязательная обложка предпросмотра в чате.</string>
-  <string name="generative_widget_full_html_readme_index_html">- `index.html`: Полная HTML-презентация; URL Motion One и Lucide заменены на локальные файлы.</string>
+  <string name="generative_widget_full_html_readme_index_html">Откройте `index.html` в браузере, чтобы прочитать документ.</string>
   <string name="generative_widget_full_html_readme_lucide_js">- `assets/lucide.min.js`: Встроенная среда выполнения Lucide.</string>
   <string name="generative_widget_full_html_readme_motion_js">- `assets/motion.min.js`: Встроенная среда выполнения Motion One.</string>
   <string name="generative_widget_full_html_readme_three_js">- `assets/three.min.js`: Встроенная среда выполнения three.js (с OrbitControls).</string>
-  <string name="generative_widget_full_html_readme_remote_assets">- Удалённые изображения и шрифты могут загружаться, если колода ссылается на них, а у средства просмотра есть доступ к сети.</string>
   <string name="generative_widget_slides_default_title">Слайды AmberAgent</string>
   <string name="html_asset_markdown_title">Предпросмотр Markdown</string>
   <string name="tool_activity_bilibili_hot_videos">Показать популярные видео Bilibili</string>

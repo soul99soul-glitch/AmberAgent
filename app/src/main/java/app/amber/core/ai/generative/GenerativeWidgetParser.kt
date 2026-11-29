@@ -3,13 +3,13 @@ package app.amber.core.ai.generative
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.jsoup.Jsoup
 
 sealed interface GenerativeWidgetSegment {
     data class Text(val content: String) : GenerativeWidgetSegment
@@ -21,6 +21,7 @@ sealed interface GenerativeWidgetSegment {
         val renderer: String = "html",
         val actions: List<GenerativeWidgetAction> = emptyList(),
         val specJson: String? = null,
+        val description: String? = null,
     ) : GenerativeWidgetSegment
 
     data class TaskUi(
@@ -45,10 +46,11 @@ data class GenerativeWidgetAction(
 }
 
 object GenerativeWidgetParser {
-    private val markerRegex = Regex(
-        """(?m)^[ \t]*```[ \t]*(show-widget|widget|generative-ui|task-ui|task_ui|intelligent-ui|intelligent_ui|adaptive-ui)[^\r\n]*\r?\n""",
-        RegexOption.IGNORE_CASE,
-    )
+    private val fenceLine = Regex("""(?m)^[ \t]*(`{3,})[ \t]*([^`\r\n]*)\r?(?:\n|\z)""")
+    private val closingFence = Regex("""(?m)^[ \t]*(`{3,})[ \t]*\r?(?:\n|\z)""")
+    private val documentTags = setOf("html-page", "html-deck", "amber-html")
+    private val taskTags = setOf("task-ui", "task_ui", "intelligent-ui", "intelligent_ui", "adaptive-ui")
+    private val widgetTags = setOf("show-widget", "widget", "generative-ui") + taskTags + documentTags
     private val renderableTagRegex = Regex(
         """<\s*(?:svg|div|section|article|table|ul|ol|p|figure|main|aside|header|footer)\b""",
         RegexOption.IGNORE_CASE,
@@ -64,18 +66,21 @@ object GenerativeWidgetParser {
         "todo",
     )
     private val json = Json { ignoreUnknownKeys = true }
-    private val partialFenceEndRegex = Regex(
-        """(?m)^[ \t]*`{3}[ \t]*(?:show-widget|widget|generative-ui|task-ui|task_ui|intelligent-ui|intelligent_ui|adaptive-ui)[^\r\n]*$""",
-        RegexOption.IGNORE_CASE,
-    )
+    private fun MatchResult.fenceTag(): String = groupValues[2].takeWhile { !it.isWhitespace() }.lowercase()
 
-    private fun isTaskUiFenceTag(tag: String?): Boolean {
-        val lower = tag?.trim()?.lowercase() ?: return false
-        return lower == "task-ui" ||
-            lower == "task_ui" ||
-            lower == "intelligent-ui" ||
-            lower == "intelligent_ui" ||
-            lower == "adaptive-ui"
+    private fun closingFenceAfter(content: String, opening: MatchResult): MatchResult? =
+        closingFence.findAll(content, opening.range.last + 1)
+            .firstOrNull { it.groupValues[1].length >= opening.groupValues[1].length }
+
+    private fun nextWidgetFence(content: String, start: Int): MatchResult? {
+        var cursor = start
+        while (cursor < content.length) {
+            val opening = fenceLine.find(content, cursor) ?: return null
+            if (opening.fenceTag() in widgetTags) return opening
+            // A protocol example inside a Markdown code block is ordinary source text.
+            cursor = (closingFenceAfter(content, opening) ?: return null).range.last + 1
+        }
+        return null
     }
 
     private fun looksLikeTaskUiJsonFragment(fragment: String): Boolean {
@@ -85,24 +90,26 @@ object GenerativeWidgetParser {
             "\"quiz\"" in sample
     }
 
-    // Finds the LAST partial fence — if the model emits two ```show-widget markers
-    // the last one is the incomplete streaming fence. Also tolerates trailing CRLF/whitespace.
-    private fun hasPartialWidgetFenceAtEnd(text: String): Boolean {
-        val normalized = text.trimEnd()
-        return partialFenceEndRegex.findAll(normalized).lastOrNull()?.let {
-            it.range.last >= normalized.lastIndex - 2
-        } == true
+    fun containsWidgetFence(content: String): Boolean = nextWidgetFence(content, 0) != null
+
+    fun textOutsideWidgetFences(content: String): String = buildString {
+        var cursor = 0
+        while (cursor < content.length) {
+            val opening = nextWidgetFence(content, cursor) ?: break
+            append(content, cursor, opening.range.first)
+            cursor = closingFenceAfter(content, opening)?.range?.last?.plus(1) ?: content.length
+        }
+        append(content, cursor, content.length)
     }
-
-    private fun partialFenceMatch(text: String): String? =
-        partialFenceEndRegex.find(text)?.let { text.substring(it.range.first) }
-
-    fun containsWidgetFence(content: String): Boolean = markerRegex.containsMatchIn(content)
 
     fun containsFullHtmlDeckPayload(
         content: String,
         copy: GenerativeWidgetCopy = GenerativeWidgetCopy.DEFAULT,
-    ): Boolean = parseStandaloneFullHtmlWidget(content, copy) != null
+    ): Boolean = if (containsWidgetFence(content)) {
+        parse(content, streaming = false, copy = copy).any {
+            it is GenerativeWidgetSegment.Widget && it.renderer == GuizangHtmlDeckValidator.RENDERER
+        }
+    } else parseStandaloneFullHtmlWidget(content, copy) != null
 
     fun hasRenderableWidget(
         content: String,
@@ -116,7 +123,8 @@ object GenerativeWidgetParser {
         copy: GenerativeWidgetCopy = GenerativeWidgetCopy.DEFAULT,
     ): String? {
         if (!requirement.required) return null
-        val parsedSegments = parse(content, streaming = false, copy = copy)
+        var documentIssue: String? = null
+        val parsedSegments = parseSegments(content, streaming = false, copy = copy) { documentIssue = it }
         if (requirement.expectTaskUi) {
             if (parsedSegments.any { it is GenerativeWidgetSegment.TaskUi }) return null
             val widgets = parsedSegments.filterIsInstance<GenerativeWidgetSegment.Widget>()
@@ -132,7 +140,9 @@ object GenerativeWidgetParser {
             return null
         }
         val widgets = parsedSegments.filterIsInstance<GenerativeWidgetSegment.Widget>()
-        if (widgets.isEmpty()) return "missing required show-widget"
+        if (widgets.isEmpty()) {
+            return documentIssue ?: if (requirement.expectFullHtmlDeck) "missing HTML document" else "missing required show-widget"
+        }
         val issues = widgets.mapNotNull { widgetQualityIssue(it, requirement) }
         if (issues.size < widgets.size) return null
         return issues.lastOrNull() ?: "missing required show-widget"
@@ -148,18 +158,47 @@ object GenerativeWidgetParser {
         content: String,
         streaming: Boolean,
         copy: GenerativeWidgetCopy = GenerativeWidgetCopy.DEFAULT,
+    ): List<GenerativeWidgetSegment> = parseSegments(content, streaming, copy)
+
+    private fun parseSegments(
+        content: String,
+        streaming: Boolean,
+        copy: GenerativeWidgetCopy,
+        onDocumentIssue: (String) -> Unit = {},
     ): List<GenerativeWidgetSegment> {
         val segments = mutableListOf<GenerativeWidgetSegment>()
         var cursor = 0
         var foundWidgetMarker = false
 
         while (cursor < content.length) {
-            val marker = markerRegex.find(content, cursor) ?: break
+            val marker = nextWidgetFence(content, cursor) ?: break
             foundWidgetMarker = true
-            val isTaskUiFence = isTaskUiFenceTag(marker.groupValues.getOrNull(1))
+            val tag = marker.fenceTag()
+            val isTaskUiFence = tag in taskTags
             appendTextSegment(segments, content.substring(cursor, marker.range.first))
 
             val afterMarker = marker.range.last + 1
+            if (tag in documentTags) {
+                val end = closingFenceAfter(content, marker)
+                if (end == null) {
+                    if (streaming) segments += GenerativeWidgetSegment.Loading
+                    else {
+                        onDocumentIssue("incomplete HTML document fence")
+                        appendTextSegment(segments, copy.incompleteFullHtmlMessage)
+                    }
+                    return segments
+                }
+                val html = content.substring(afterMarker, end.range.first).trim()
+                val validation = GuizangHtmlDeckValidator.validateHtml(html)
+                if (validation.valid) {
+                    segments += buildFullHtmlWidget(html, copy, fenceTag = tag)
+                } else {
+                    onDocumentIssue(validation.reason ?: "invalid HTML document")
+                    appendTextSegment(segments, copy.incompleteFullHtmlMessage)
+                }
+                cursor = end.range.last + 1
+                continue
+            }
             val jsonStart = content.indexOf('{', afterMarker)
             if (jsonStart == -1 || jsonStart > afterMarker + 80) {
                 if (streaming) {
@@ -182,6 +221,10 @@ object GenerativeWidgetParser {
             val jsonEnd = findJsonEnd(content, jsonStart)
             if (jsonEnd >= 0) {
                 val jsonText = content.substring(jsonStart, jsonEnd + 1)
+                if (isRetiredLocalDeck(jsonText)) {
+                    cursor = skipTrailingFence(content, jsonEnd + 1)
+                    continue
+                }
                 if (isTaskUiFence) {
                     val taskDoc = IntelligentUiParser.parseDocument(jsonText, copy)
                     if (taskDoc != null) {
@@ -190,7 +233,16 @@ object GenerativeWidgetParser {
                         continue
                     }
                 }
-                val widget = parseWidgetJson(jsonText, copy)
+                var rejectedDocument = false
+                val widget = parseWidgetJson(jsonText, copy) { issue ->
+                    rejectedDocument = true
+                    onDocumentIssue(issue)
+                }
+                if (rejectedDocument) {
+                    appendTextSegment(segments, copy.incompleteFullHtmlMessage)
+                    cursor = skipTrailingFence(content, jsonEnd + 1)
+                    continue
+                }
                 if (widget != null) {
                     segments += widget.copy(complete = true)
                     cursor = skipTrailingFence(content, jsonEnd + 1)
@@ -244,19 +296,6 @@ object GenerativeWidgetParser {
         }
 
         val trailing = content.substring(cursor)
-        if (streaming && !foundWidgetMarker && hasPartialWidgetFenceAtEnd(trailing)) {
-            val match = partialFenceMatch(trailing)!!
-            appendTextSegment(segments, trailing.substringBefore(match))
-            val isTaskFence = Regex("""(?i)`{3}[ \t]*(?:task-ui|task_ui|intelligent-ui|intelligent_ui|adaptive-ui)""").containsMatchIn(match)
-            segments += if (isTaskFence) {
-                GenerativeWidgetSegment.TaskUiStreaming(
-                    IntelligentUiStreamingPreview(kind = null, title = null, subtitle = null),
-                )
-            } else {
-                GenerativeWidgetSegment.Loading
-            }
-            return segments
-        }
         appendTextSegment(segments, trailing)
         if (foundWidgetMarker) return segments
         parseStandaloneFullHtmlWidget(content, copy)?.let { return listOf(it) }
@@ -299,13 +338,33 @@ object GenerativeWidgetParser {
         }
     }
 
+    // Older clients persisted an automatically fabricated deck after the assistant's real reply.
+    // Match its provenance and exact template signature so legitimate saved slides remain readable.
+    private fun isRetiredLocalDeck(jsonText: String): Boolean {
+        if ("amberagent-fallback" !in jsonText) return false
+        val widget = runCatching { json.parseToJsonElement(jsonText).jsonObject }.getOrNull() ?: return false
+        val spec = widget.jsonObjectOrNull("spec") ?: return false
+        return GuizangHtmlDeckValidator.isRenderer(widget.stringOrNull("renderer")) &&
+            spec.stringOrNull("source") == "amberagent-fallback" &&
+            spec.stringOrNull("html")?.contains(
+                "window.__pipeAdvance=function(){return false};window.__setLowPowerMode=function(){}"
+            ) == true
+    }
+
     private fun parseWidgetJson(
         jsonText: String,
         copy: GenerativeWidgetCopy,
+        onDocumentIssue: (String) -> Unit = {},
     ): GenerativeWidgetSegment.Widget? {
         val parsed = runCatching { json.parseToJsonElement(jsonText).jsonObject }.getOrNull()
         val renderer = normalizeRenderer(parsed?.stringOrNull("renderer"))
         recoverFullHtmlWidget(parsed, jsonText, copy)?.let { return it }
+        if (renderer == GuizangHtmlDeckValidator.RENDERER) {
+            // A cover must never make a rejected document appear openable.
+            val reason = GuizangHtmlDeckValidator.validateSpecJson(parsed?.get("spec").toString()).reason
+            onDocumentIssue(reason ?: "invalid HTML document")
+            return null
+        }
         // If renderer field is present but unrecognized (e.g. model emits "svg" / "structure" /
         // "flowchart"), fall back to rendering widget_code as plain html instead of rejecting the
         // whole widget. The sanitizer still strips unsafe content; rejecting outright leaves the
@@ -322,15 +381,11 @@ object GenerativeWidgetParser {
             ?: extractJsonStringValue(jsonText, "widget_code", allowUnclosed = false)
         val title = parsed?.stringOrNull("title")
             ?: extractJsonStringValue(jsonText, "title", allowUnclosed = false)
-        val specJson = when (renderer) {
-            "slides" -> specElement?.let { VChartSpecValidator.normalizeSlidesDeckSpecJson(it.toString()) }
-            GuizangHtmlDeckValidator.RENDERER -> specElement?.toString()
-            else -> specElement?.toString()
-        }
+        val specJson = if (renderer == "slides") {
+            specElement?.let { VChartSpecValidator.normalizeSlidesDeckSpecJson(it.toString()) }
+        } else specElement?.toString()
         val code = when (renderer) {
-            "vchart", "slides", GuizangHtmlDeckValidator.RENDERER -> renderedCode ?: rawWidgetCode
-            "html" -> rawWidgetCode
-            null -> rawWidgetCode  // old widgets without renderer field
+            "html", null -> rawWidgetCode
             else -> renderedCode ?: rawWidgetCode
         }
         val renderableCode = code?.takeIf { isRenderableWidgetCode(it, complete = true) } ?: return null
@@ -442,19 +497,10 @@ object GenerativeWidgetParser {
             }
             return null
         }
-        return body
-            .takeIf(::looksLikeStandaloneHtml)
-            ?.takeIf { GuizangHtmlDeckValidator.validateHtml(it).valid }
-            ?.let { html ->
-                buildFullHtmlWidget(
-                    parsed = null,
-                    title = null,
-                    html = html,
-                    coverHtml = null,
-                    complete = true,
-                    copy = copy,
-                )
-            }
+        if (!body.startsWith('<') || !looksLikeStandaloneHtml(body)) return null
+        // Keep legacy bare decks openable without turning ordinary HTML code examples into cards.
+        if (GuizangHtmlDeckValidator.validateHtml(body).kind != GuizangHtmlDeckValidator.DocumentKind.SLIDES) return null
+        return buildFullHtmlWidget(body, copy)
     }
 
     private fun recoverFullHtmlWidget(
@@ -467,8 +513,12 @@ object GenerativeWidgetParser {
             ?: extractJsonStringValue(jsonText, "title", allowUnclosed = false)
         val rawWidgetCode = parsed.stringOrNull("widget_code")
             ?: extractJsonStringValue(jsonText, "widget_code", allowUnclosed = false)
+        val declaredDocument = GuizangHtmlDeckValidator.isRenderer(parsed.stringOrNull("renderer"))
         val html = fullHtmlCandidates(parsed, jsonText, rawWidgetCode)
-            .firstOrNull { candidate -> GuizangHtmlDeckValidator.validateHtml(candidate).valid }
+            .firstOrNull { candidate ->
+                val result = GuizangHtmlDeckValidator.validateHtml(candidate)
+                result.valid && (declaredDocument || result.kind == GuizangHtmlDeckValidator.DocumentKind.SLIDES)
+            }
             ?: return null
         val cover = rawWidgetCode?.takeIf(::isStaticWidgetCover)
 
@@ -477,7 +527,6 @@ object GenerativeWidgetParser {
             title = title,
             html = html,
             coverHtml = cover,
-            complete = true,
             copy = copy,
         )
     }
@@ -501,48 +550,38 @@ object GenerativeWidgetParser {
         .distinct()
 
     private fun buildFullHtmlWidget(
-        parsed: JsonObject?,
-        title: String?,
         html: String,
-        coverHtml: String?,
-        complete: Boolean,
         copy: GenerativeWidgetCopy,
+        parsed: JsonObject? = null,
+        title: String? = null,
+        coverHtml: String? = null,
+        fenceTag: String? = null,
     ): GenerativeWidgetSegment.Widget {
-        val normalizedTitle = normalizeWidgetTitle(title)
+        val document = Jsoup.parse(html)
+        val normalizedTitle = normalizeWidgetTitle(title) ?: normalizeWidgetTitle(document.title())
+            ?: normalizeWidgetTitle(document.selectFirst("h1")?.text())
+        val description = document.selectFirst("meta[name=description]")?.attr("content")
+            ?.takeIf { it.isNotBlank() } ?: document.selectFirst("body p")?.text()
         val specObject = buildJsonObject {
             normalizedTitle?.let { put("title", it) }
             put("html", html)
             put("source", parsed?.jsonObjectOrNull("spec")?.stringOrNull("source")
                 ?: parsed?.stringOrNull("source")
-                ?: "full-html-adapter")
-            put("allowRemoteImages", parsed.booleanOrDefaultFromSpec("allowRemoteImages", true))
-            put("allowRemoteFonts", parsed.booleanOrDefaultFromSpec("allowRemoteFonts", true))
+                ?: fenceTag ?: "full-html-adapter")
         }
-        val preview = coverHtml ?: GenerativeWidgetRenderer.render(
-            GuizangHtmlDeckValidator.RENDERER,
-            specObject,
-            copy,
-        ).orEmpty()
         return GenerativeWidgetSegment.Widget(
             title = normalizedTitle,
-            widgetCode = preview,
-            complete = complete,
+            widgetCode = coverHtml.orEmpty(),
+            complete = true,
             renderer = GuizangHtmlDeckValidator.RENDERER,
             actions = parseActions(parsed, copy),
             specJson = specObject.toString(),
+            description = description?.compactSpaces()?.takeIf { it.isNotEmpty() }?.take(160),
         )
     }
 
-    private fun JsonObject?.booleanOrDefaultFromSpec(key: String, default: Boolean): Boolean =
-        this?.jsonObjectOrNull("spec")?.booleanOrNull(key)
-            ?: this?.booleanOrNull(key)
-            ?: default
-
     private fun JsonObject.jsonObjectOrNull(key: String): JsonObject? =
         runCatching { this[key]?.jsonObject }.getOrNull()
-
-    private fun JsonObject.booleanOrNull(key: String): Boolean? =
-        runCatching { this[key]?.jsonPrimitive?.booleanOrNull }.getOrNull()
 
     private fun isStaticWidgetCover(code: String): Boolean {
         val compact = code.trimStart()
@@ -606,7 +645,14 @@ object GenerativeWidgetParser {
             }
             val specJson = widget.specJson ?: return "${GuizangHtmlDeckValidator.RENDERER} requires spec.html"
             val validation = GuizangHtmlDeckValidator.validateSpecJson(specJson)
-            return if (validation.valid) null else validation.reason ?: "invalid ${GuizangHtmlDeckValidator.RENDERER} spec"
+            if (!validation.valid) return validation.reason ?: "invalid ${GuizangHtmlDeckValidator.RENDERER} spec"
+            return when {
+                requirement.expectSlides && validation.kind != GuizangHtmlDeckValidator.DocumentKind.SLIDES ->
+                    "expected at least one slide in the requested presentation"
+                !requirement.expectSlides && validation.kind != GuizangHtmlDeckValidator.DocumentKind.PAGE ->
+                    "expected a scrollable reading page, got a slide presentation"
+                else -> null
+            }
         }
         if (requirement.expectSlides) {
             return when (renderer) {
@@ -619,7 +665,8 @@ object GenerativeWidgetParser {
                 GuizangHtmlDeckValidator.RENDERER -> {
                     val specJson = widget.specJson ?: return "${GuizangHtmlDeckValidator.RENDERER} requires spec.html"
                     val validation = GuizangHtmlDeckValidator.validateSpecJson(specJson)
-                    if (validation.valid) null else validation.reason ?: "invalid ${GuizangHtmlDeckValidator.RENDERER} spec"
+                    if (validation.kind == GuizangHtmlDeckValidator.DocumentKind.SLIDES) null
+                    else validation.reason ?: "expected at least one slide in the requested presentation"
                 }
 
                 else -> "expected renderer \"slides\" or \"${GuizangHtmlDeckValidator.RENDERER}\", got \"$renderer\""
@@ -716,13 +763,10 @@ object GenerativeWidgetParser {
         return slides
     }
 
-    private fun skipTrailingFence(text: String, start: Int): Int {
-        val trailing = Regex("""\s*\n?`{3}\s*""").find(text, start)
-        if (trailing != null && trailing.range.first == start) {
-            return trailing.range.last + 1
-        }
-        return start
-    }
+    private val trailingJsonFence = Regex("""\s*`{3,}[ \t]*\r?(?:\n|\z)""")
+
+    private fun skipTrailingFence(text: String, start: Int): Int =
+        trailingJsonFence.matchAt(text, start)?.range?.last?.plus(1) ?: start
 
     // Partial-stream string extraction. Malformed \u sequences (e.g. \u123 with 3 chars)
     // keep the literal 'u' — this is intentional: the partial value is a best-effort preview

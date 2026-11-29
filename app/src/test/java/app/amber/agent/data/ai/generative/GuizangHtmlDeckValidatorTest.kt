@@ -1,5 +1,6 @@
 package app.amber.core.ai.generative
 
+import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -160,7 +161,7 @@ class GuizangHtmlDeckValidatorTest {
         assertTrue(GuizangHtmlDeckValidator.validateHtml(orphanSlides).valid)
         val normalized = GuizangHtmlDeckValidator.prepareRuntimeHtml(orphanSlides)
         assertTrue(normalized.contains("""<div id="deck">"""))
-        assertTrue(normalized, normalized.contains("""<section class=slide"""))
+        assertEquals(2, Jsoup.parse(normalized).select("#deck > section.slide").size)
 
         val deckClass = """<main class="deck"><section class="slide">One</section></main>"""
         assertTrue(GuizangHtmlDeckValidator.prepareRuntimeHtml(deckClass).contains("id=\"deck\""))
@@ -213,7 +214,7 @@ class GuizangHtmlDeckValidatorTest {
         assertTrue(GuizangHtmlDeckValidator.validateHtml(html).valid)
         val normalized = GuizangHtmlDeckValidator.prepareRuntimeHtml(html)
 
-        assertTrue(normalized.contains("""<div id="card-set" data-guizang-deck>"""))
+        assertTrue(Jsoup.parse(normalized).selectFirst("div#card-set[data-guizang-deck]") != null)
         assertTrue(normalized.contains("""<section class="poster xhs slide social-card">Card</section>"""))
     }
 
@@ -251,10 +252,70 @@ class GuizangHtmlDeckValidatorTest {
     }
 
     @Test
-    fun doesNotPromotePlainArticleHtmlToDeck() {
-        val html = """<main><section>Article</section></main>"""
+    fun readablePagesUseNaturalFlowForSemanticFragmentsAndCompleteDocuments() {
+        listOf(
+            "<main><section>正文</section></main>",
+            "<article><h1>项目进展</h1><p>第一次会议纪要</p></article>",
+            "<section>简报</section>",
+            "<!DOCTYPE html><html><body><div><h1>会议纪要</h1></div></body></html>",
+        ).forEach { html ->
+            val result = GuizangHtmlDeckValidator.validateHtml(html)
+            assertTrue(result.reason, result.valid)
+            assertEquals(GuizangHtmlDeckValidator.DocumentKind.PAGE, result.kind)
+            val doc = Jsoup.parse(GuizangHtmlDeckValidator.prepareRuntimeHtml(html))
+            assertTrue(doc.select("#deck, .slide").isEmpty())
+            assertFalse(doc.selectFirst("#amber-mobile-base")!!.data().contains("scroll-snap-type"))
+        }
+        listOf("普通聊天文本", "<article></article>", "<!doctype html><title>只有标题</title>").forEach { empty ->
+            assertFalse(GuizangHtmlDeckValidator.validateHtml(empty).valid)
+        }
+    }
 
-        assertFalse(GuizangHtmlDeckValidator.validateHtml(html).valid)
+    @Test
+    fun deckAndPageShareOfflinePolicyAndViewportBeforeAuthoredStyles() {
+        val head = """<head><meta name=viewport content="width=1024"><style>body { color: green; }</style></head>"""
+        val article = "<article><p>正文</p></article>"
+        val slides = """<div id="deck"><section class=slide>首页</section><section>结论</section></div>"""
+        for (body in listOf(article, slides)) {
+            val html = "<html>$head<body>$body</body></html>"
+            for (prepared in listOf(
+                GuizangHtmlDeckValidator.prepareRuntimeHtml(html),
+                GuizangHtmlDeckValidator.rewriteRuntimeUrlsForArchive(html),
+            )) {
+                val doc = Jsoup.parse(prepared)
+                val policy = doc.head().children().first()!!
+                assertEquals("Content-Security-Policy", policy.attr("http-equiv"))
+                assertTrue(policy.attr("content").contains("connect-src 'none'"))
+                assertTrue(policy.attr("content").contains("img-src data:;"))
+                val viewport = doc.head().select("meta[name=viewport]").single().attr("content")
+                assertTrue(viewport.contains("width=device-width"))
+                assertTrue(viewport.contains("viewport-fit=cover"))
+                val styles = doc.head().select("style")
+                assertTrue(styles.first()!!.data().contains("overflow-wrap: anywhere"))
+                assertTrue(styles.first()!!.data().contains("safe-area-inset-top"))
+                assertTrue(styles.last()!!.data().contains("body { color: green; }"))
+                if (body == slides) {
+                    assertEquals(GuizangHtmlDeckValidator.DocumentKind.SLIDES, GuizangHtmlDeckValidator.validateHtml(html).kind)
+                    assertTrue(styles.first()!!.data().contains("scroll-snap-type: x"))
+                    assertEquals(2, doc.select("#deck > .slide").size)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun readingPagesHaveTheSameScriptAndNavigationRestrictionsAsDecks() {
+        val prefix = "<article><h1>阅读简报</h1></article>"
+        listOf(
+            "<script src='https://example.org/runtime.js'></script>",
+            "<iframe></iframe>",
+            "<meta http-equiv='refresh' content='0'>",
+            "<form action='/submit'></form>",
+        ).forEach { blocked ->
+            assertFalse(GuizangHtmlDeckValidator.validateHtml(prefix + blocked).valid)
+        }
+        assertTrue(GuizangHtmlDeckValidator.validateHtml(prefix +
+            "<script src='${GuizangHtmlDeckValidator.LOCAL_LUCIDE_URL}'></script>").valid)
     }
 
     @Test

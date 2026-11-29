@@ -3,8 +3,11 @@ package app.amber.core.ai.generative
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import org.jsoup.Jsoup
+import org.jsoup.nodes.DataNode
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 
 /**
  * Validator and runtime URL normalizer for the full-featured HTML deck path.
@@ -36,13 +39,14 @@ object GuizangHtmlDeckValidator {
     data class DeckSpec(
         val html: String,
         val source: String? = null,
-        val allowRemoteImages: Boolean = true,
-        val allowRemoteFonts: Boolean = true,
     )
+
+    enum class DocumentKind { SLIDES, PAGE }
 
     data class ValidationResult(
         val valid: Boolean,
         val reason: String? = null,
+        val kind: DocumentKind? = null,
     )
 
     enum class RuntimeAsset(
@@ -59,35 +63,11 @@ object GuizangHtmlDeckValidator {
         return lower == RENDERER || lower == LEGACY_RENDERER
     }
 
-    private val slideElementRegex = Regex(
-        """<(?:section|article|div)\b(?=[^>]*(?:\bclass\s*=\s*(?:"[^"]*\bslide\b[^"]*"|'[^']*\bslide\b[^']*'|[^\s>]*\bslide\b[^\s>]*)|\bdata-slide(?:\s|=|>)))[^>]*>""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val slideBlockRegex = Regex(
-        """(?is)<(?:section|article)\b(?=[^>]*(?:\bclass\s*=\s*(?:"[^"]*\bslide\b[^"]*"|'[^']*\bslide\b[^']*'|[^\s>]*\bslide\b[^\s>]*)|\bdata-slide(?:\s|=|>)))[^>]*>.*?</(?:section|article)>""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val deckContainerOpenTagRegex = Regex(
-        """<(div|main)\b(?=[^>]*(?:\bid\s*=\s*(?:"deck"|'deck')|\bclass\s*=\s*(?:"[^"]*\b(?:deck|slides)\b[^"]*"|'[^']*\b(?:deck|slides)\b[^']*'|[^\s>]*\b(?:deck|slides)\b[^\s>]*)|\bdata-(?:guizang-)?deck(?:\s|=|>)))[^>]*>""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val socialDeckContainerOpenTagRegex = Regex(
-        """<(div|main)\b(?=[^>]*(?:\bid\s*=\s*(?:"card-set"|'card-set')|\bclass\s*=\s*(?:"[^"]*\b(?:card-set|poster-set|social-card-set)\b[^"]*"|'[^']*\b(?:card-set|poster-set|social-card-set)\b[^']*'|[^\s>]*\b(?:card-set|poster-set|social-card-set)\b[^\s>]*)))[^>]*>""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val anyIdAttributeRegex = Regex("""\bid\s*=""", RegexOption.IGNORE_CASE)
-    private val classAttributeRegex = Regex(
-        """\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val dataGuizangDeckRegex = Regex("""\bdata-guizang-deck(?:\s|=|>)""", RegexOption.IGNORE_CASE)
-    private val socialPageOpenTagRegex = Regex("""<(section|article|div)\b[^>]*>""", RegexOption.IGNORE_CASE)
-    private val pageBoundaryTagRegex = Regex("""</?\s*(section|article|div)\b[^>]*>""", RegexOption.IGNORE_CASE)
-    private val socialPageIntentRegex = Regex("""\b(?:poster|xhs|wide|square|social-card)\b""", RegexOption.IGNORE_CASE)
-    private val socialCardBlockRegex = Regex(
-        """(?is)<(?:section|article)\b(?=[^>]*\bclass\s*=\s*(?:"[^"]*\b(?:poster|xhs|wide|square|social-card)\b[^"]*"|'[^']*\b(?:poster|xhs|wide|square|social-card)\b[^']*'|[^\s>]*\b(?:poster|xhs|wide|square|social-card)\b[^\s>]*))[^>]*>.*?</(?:section|article)>""",
-        RegexOption.IGNORE_CASE,
-    )
+    private const val DECK = "div#deck, main#deck, div.deck, main.deck, .slides, [data-deck], [data-guizang-deck]"
+    private const val SOCIAL_DECK = "#card-set, .card-set, .poster-set, .social-card-set"
+    private const val SLIDE = "section.slide, article.slide, div.slide, section[data-slide], article[data-slide], div[data-slide]"
+    private const val POSTER = ".poster, .xhs, .social-card"
+    private const val ORPHAN_POSTER = "section:is($POSTER), article:is($POSTER)"
     private val blockedPatterns = listOf(
         BlockedPattern(Regex("""file://""", RegexOption.IGNORE_CASE), "file:// is not allowed"),
         BlockedPattern(Regex("""content://""", RegexOption.IGNORE_CASE), "content:// is not allowed"),
@@ -104,6 +84,7 @@ object GuizangHtmlDeckValidator {
         BlockedPattern(Regex("""\bXMLHttpRequest\b""", RegexOption.IGNORE_CASE), "XMLHttpRequest is not allowed"),
         BlockedPattern(Regex("""\bWebSocket\s*\(""", RegexOption.IGNORE_CASE), "WebSocket is not allowed"),
         BlockedPattern(Regex("""\bEventSource\s*\(""", RegexOption.IGNORE_CASE), "EventSource is not allowed"),
+        BlockedPattern(Regex("""\b(?:webkit)?RTCPeerConnection\b|\bsendBeacon\s*\(""", RegexOption.IGNORE_CASE), "outbound communication is not allowed"),
         BlockedPattern(Regex("""\bnavigator\.serviceWorker\b""", RegexOption.IGNORE_CASE), "service workers are not allowed"),
         BlockedPattern(Regex("""\bnavigator\.geolocation\b""", RegexOption.IGNORE_CASE), "geolocation is not allowed"),
         BlockedPattern(Regex("""\bgetUserMedia\s*\(""", RegexOption.IGNORE_CASE), "camera/microphone access is not allowed"),
@@ -111,10 +92,6 @@ object GuizangHtmlDeckValidator {
         BlockedPattern(Regex("""\bmodulepreload\b""", RegexOption.IGNORE_CASE), "module preloads are not allowed"),
     )
 
-    private val scriptSrcRegex = Regex(
-        """<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
-        RegexOption.IGNORE_CASE,
-    )
     private val dynamicImportRegex = Regex(
         """\bimport\s*\(\s*(['"])(.*?)\1\s*\)""",
         RegexOption.IGNORE_CASE,
@@ -129,12 +106,6 @@ object GuizangHtmlDeckValidator {
         val reason: String,
     )
 
-    private data class OrphanPageBlock(
-        val range: IntRange,
-        val value: String,
-        val socialCard: Boolean,
-    )
-
     fun normalizeSpecJson(specJson: String): DeckSpec? {
         val obj = runCatching { json.parseToJsonElement(specJson) as? JsonObject }.getOrNull()
             ?: return null
@@ -144,8 +115,6 @@ object GuizangHtmlDeckValidator {
         return DeckSpec(
             html = html,
             source = obj.stringOrNull("source"),
-            allowRemoteImages = obj.booleanOrDefault("allowRemoteImages", true),
-            allowRemoteFonts = obj.booleanOrDefault("allowRemoteFonts", true),
         )
     }
 
@@ -160,27 +129,35 @@ object GuizangHtmlDeckValidator {
         if (html.toByteArray(Charsets.UTF_8).size > MAX_HTML_BYTES) {
             return ValidationResult(false, "html too large: max ${MAX_HTML_BYTES / 1000}KB")
         }
-        val runtimeHtml = prepareRuntimeHtml(html)
-        if (!hasSlideLikeContent(runtimeHtml)) {
-            return ValidationResult(false, "expected at least one slide element: <section class=\"slide ...\">")
-        }
-        blockedPatterns.firstOrNull { it.regex.containsMatchIn(runtimeHtml) }?.let {
+        blockedPatterns.firstOrNull { it.regex.containsMatchIn(html) }?.let {
             return ValidationResult(false, it.reason)
         }
-        validateExternalScripts(runtimeHtml).let { result ->
-            if (!result.valid) return result
+        val rewritten = rewriteRuntimeUrls(html)
+        val doc = parseDocument(rewritten)
+        val blockedElement = doc.selectFirst(
+            "base, meta[http-equiv=refresh], iframe, frame, object, embed, form, link[rel~=\\b(dns-prefetch|preconnect)\\b]"
+        )
+        if (blockedElement != null) {
+            return ValidationResult(false, "external navigation and embedded contexts are not allowed")
         }
-        return ValidationResult(true)
+        for (script in doc.select("script[src]")) {
+            if (runtimeAssetForUrl(script.attr("src")) == null) {
+                return ValidationResult(false, "external script is not an allowed full_html runtime asset")
+            }
+        }
+        val imports = validateExternalScripts(rewritten)
+        if (!imports.valid) return imports
+        val kind = classifyDocument(doc) ?: return ValidationResult(false, "expected slides or readable HTML content")
+        return ValidationResult(true, kind = kind)
     }
 
-    fun prepareRuntimeHtml(html: String): String =
-        normalizeDeckStructure(rewriteRuntimeUrls(html))
+    fun prepareRuntimeHtml(html: String): String = prepareDocument(rewriteRuntimeUrls(html), archive = false)
 
     fun rewriteRuntimeUrls(html: String): String =
         rewriteRuntimeUrls(html, LOCAL_MOTION_URL, LOCAL_LUCIDE_URL, LOCAL_THREE_URL)
 
     fun rewriteRuntimeUrlsForArchive(html: String): String =
-        normalizeDeckStructure(rewriteRuntimeUrls(html, "assets/motion.min.js", "assets/lucide.min.js", "assets/three.min.js"))
+        prepareDocument(rewriteRuntimeUrls(html, "assets/motion.min.js", "assets/lucide.min.js", "assets/three.min.js"), archive = true)
 
     fun runtimeAssetForUrl(url: String): RuntimeAsset? {
         val normalized = rewriteRuntimeUrls(url.trim())
@@ -188,20 +165,6 @@ object GuizangHtmlDeckValidator {
         if (isKnownLucideUrl(normalized)) return RuntimeAsset.LUCIDE
         if (isKnownThreeUrl(normalized)) return RuntimeAsset.THREE
         return null
-    }
-
-    fun isAllowedRemoteImage(url: String): Boolean {
-        val lower = url.substringBefore('?').lowercase()
-        return lower.startsWith("https://") &&
-            listOf(".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif").any(lower::endsWith)
-    }
-
-    fun isAllowedRemoteFontOrStylesheet(url: String): Boolean {
-        val lower = url.substringBefore('?').lowercase()
-        if (lower.startsWith("https://fonts.googleapis.com/")) return true
-        if (lower.startsWith("https://fonts.gstatic.com/")) return true
-        return lower.startsWith("https://") &&
-            listOf(".css", ".woff", ".woff2", ".ttf", ".otf").any(lower::endsWith)
     }
 
     private fun rewriteRuntimeUrls(
@@ -258,223 +221,97 @@ object GuizangHtmlDeckValidator {
             .replace(LOCAL_THREE_URL, threeUrl, ignoreCase = true)
             .replace(LEGACY_LOCAL_THREE_URL, threeUrl, ignoreCase = true)
 
-    private fun normalizeDeckStructure(html: String): String {
-        val normalizedContainers = normalizeDeckContainerSlides(normalizeSocialCardDeck(html))
-        if (normalizedContainers != html) return normalizedContainers
-        val orphanBlocks = collectOrphanPageBlocks(html)
-        if (orphanBlocks.isEmpty()) return html
-        val first = orphanBlocks.first().range.first
-        val last = orphanBlocks.last().range.last
-        val slides = orphanBlocks.joinToString(separator = "\n") { block ->
-            if (block.socialCard) {
-                normalizeSocialCardPageBlock(block.value)
-            } else {
-                block.value
+    private fun parseDocument(html: String): Document {
+        val doc = Jsoup.parse(html)
+        doc.outputSettings().prettyPrint(false)
+        val body = doc.body()
+        // Keep existing presentation styles and scripting anchors, including the social-card templates.
+        body.select(SOCIAL_DECK).forEach { container ->
+            container.attr("data-guizang-deck", "")
+            container.children().asSequence().filter { it.`is`("section, article, $POSTER, .wide, .square") }
+                .forEach { it.addClass("slide").addClass("social-card") }
+        }
+        body.select(DECK).forEach { container ->
+            if (!container.hasAttr("id")) container.attr("id", "deck")
+            container.children().asSequence().filter { it.`is`("section, article") }.forEach { it.addClass("slide") }
+        }
+        val orphans = body.select("$SLIDE, $ORPHAN_POSTER").filterTo(mutableListOf()) { page ->
+            page.parent()?.closest("$DECK, $SLIDE, $ORPHAN_POSTER") == null
+        }
+        if (orphans.isNotEmpty()) {
+            val container = Element("div").attr("id", "deck")
+            orphans.first().before(container)
+            orphans.forEach { page ->
+                if (page.`is`(POSTER)) page.addClass("slide").addClass("social-card")
+                container.appendChild(page)
             }
         }
-        return buildString {
-            append(html.substring(0, first))
-            append("<div id=\"deck\">\n")
-            append(slides)
-            append("\n</div>")
-            append(html.substring(last + 1))
-        }
+        return doc
     }
 
-    private fun hasSlideLikeContent(html: String): Boolean =
-        slideElementRegex.containsMatchIn(html)
-
-    private fun normalizeDeckContainerSlides(html: String): String =
-        replaceElementBlocks(html, deckContainerOpenTagRegex) { openTag, body, closeTag ->
-            val opening = addDeckIdIfMissing(openTag)
-            val normalizedBody = normalizeDirectChildPageOpenTags(body) { tagName, pageOpenTag ->
-                when (tagName) {
-                    "section", "article" -> addClassTokenToOpeningTag(pageOpenTag, "slide")
-                    else -> pageOpenTag
-                }
-            }
-            opening + normalizedBody + closeTag
-        }
-
-    private fun normalizeSocialCardDeck(html: String): String =
-        replaceElementBlocks(html, socialDeckContainerOpenTagRegex) { openTag, body, closeTag ->
-            val opening = addDataGuizangDeck(openTag)
-            val normalizedBody = normalizeDirectChildPageOpenTags(body) { tagName, pageOpenTag ->
-                val shouldNormalize = tagName != "div" || hasSocialPageIntent(pageOpenTag)
-                if (shouldNormalize) {
-                    addClassTokenToOpeningTag(pageOpenTag, "slide", "social-card")
-                } else {
-                    pageOpenTag
-                }
-            }
-            opening + normalizedBody + closeTag
-        }
-
-    private fun collectOrphanPageBlocks(html: String): List<OrphanPageBlock> {
-        val blocks = mutableListOf<OrphanPageBlock>()
-
-        fun add(candidate: OrphanPageBlock) {
-            val index = blocks.indexOfFirst { existing -> existing.range.overlaps(candidate.range) }
-            if (index < 0) {
-                blocks += candidate
-                return
-            }
-            val existing = blocks[index]
-            if (candidate.socialCard && !existing.socialCard) {
-                blocks[index] = existing.copy(socialCard = true)
-            }
-        }
-
-        slideBlockRegex.findAll(html).forEach { match ->
-            add(OrphanPageBlock(match.range, match.value, socialCard = false))
-        }
-        socialCardBlockRegex.findAll(html).forEach { match ->
-            add(OrphanPageBlock(match.range, match.value, socialCard = true))
-        }
-        return blocks.sortedBy { it.range.first }
+    private fun classifyDocument(doc: Document): DocumentKind? {
+        val body = doc.body()
+        if (body.selectFirst(SLIDE) != null) return DocumentKind.SLIDES
+        if (body.selectFirst("main, article, section") == null && !doc.documentType()?.name().equals("html", ignoreCase = true)) return null
+        return if (body.hasText() || body.selectFirst("img[src], svg, canvas, table") != null) DocumentKind.PAGE else null
     }
 
-    private fun IntRange.overlaps(other: IntRange): Boolean =
-        first <= other.last && other.first <= last
-
-    private fun normalizeDirectChildPageOpenTags(
-        html: String,
-        transform: (tagName: String, openTag: String) -> String,
-    ): String {
-        val output = StringBuilder()
-        var cursor = 0
-        var depth = 0
-        pageBoundaryTagRegex.findAll(html).forEach { match ->
-            val tag = match.value
-            val tagName = match.groupValues[1].lowercase()
-            val closing = tag.trimStart().startsWith("</")
-            output.append(html.substring(cursor, match.range.first))
-            if (closing) {
-                depth = (depth - 1).coerceAtLeast(0)
-                output.append(tag)
-            } else {
-                output.append(if (depth == 0) transform(tagName, tag) else tag)
-                if (!tag.trimEnd().endsWith("/>")) depth += 1
-            }
-            cursor = match.range.last + 1
-        }
-        if (output.isEmpty()) return html
-        output.append(html.substring(cursor))
-        return output.toString()
-    }
-
-    private fun replaceElementBlocks(
-        html: String,
-        openTagRegex: Regex,
-        transform: (openTag: String, body: String, closeTag: String) -> String,
-    ): String {
-        val output = StringBuilder()
-        var emitCursor = 0
-        var searchCursor = 0
-        while (searchCursor < html.length) {
-            val match = openTagRegex.find(html, searchCursor) ?: break
-            val tagName = match.groupValues[1]
-            val closeRange = findMatchingCloseTag(html, tagName, match.range.last + 1)
-            if (closeRange == null) {
-                searchCursor = match.range.last + 1
-                continue
-            }
-            output.append(html.substring(emitCursor, match.range.first))
-            output.append(
-                transform(
-                    match.value,
-                    html.substring(match.range.last + 1, closeRange.first),
-                    html.substring(closeRange.first, closeRange.last + 1),
-                )
-            )
-            emitCursor = closeRange.last + 1
-            searchCursor = emitCursor
-        }
-        if (output.isEmpty()) return html
-        output.append(html.substring(emitCursor))
-        return output.toString()
-    }
-
-    private fun findMatchingCloseTag(
-        html: String,
-        tagName: String,
-        startIndex: Int,
-    ): IntRange? {
-        val tagRegex = Regex("""</?\s*${Regex.escape(tagName)}\b[^>]*>""", RegexOption.IGNORE_CASE)
-        var depth = 1
-        var cursor = startIndex
-        while (cursor < html.length) {
-            val match = tagRegex.find(html, cursor) ?: return null
-            val value = match.value.trimStart()
-            if (value.startsWith("</")) {
-                depth -= 1
-                if (depth == 0) return match.range
-            } else if (!value.endsWith("/>")) {
-                depth += 1
-            }
-            cursor = match.range.last + 1
-        }
-        return null
-    }
-
-    private fun addClassTokenToOpeningTag(openTag: String, vararg classTokens: String): String {
-        val tokens = classTokens.filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return openTag
-        val classMatch = classAttributeRegex.find(openTag) ?: return appendAttribute(
-            openTag,
-            "class=\"${tokens.joinToString(" ")}\"",
+    private fun prepareDocument(html: String, archive: Boolean): String {
+        val doc = parseDocument(html)
+        val slides = classifyDocument(doc) == DocumentKind.SLIDES
+        val head = doc.head()
+        head.select("meta[name=viewport], meta#amber-offline-policy, style#amber-mobile-base").remove()
+        val css = MOBILE_CSS + if (slides) SLIDES_CSS else READING_CSS
+        head.prependElement("style").attr("id", "amber-mobile-base").appendChild(DataNode(css))
+        head.prependElement("meta").attr("name", "viewport")
+            .attr("content", "width=device-width, initial-scale=1, viewport-fit=cover")
+        // The policy must precede authored scripts and resource hints. The WebView also denies all
+        // non-bundled requests. ZIPs use relative asset URLs and retain this policy outside the app.
+        val scripts = if (archive) "'self'" else "$LOCAL_MOTION_URL $LOCAL_LUCIDE_URL $LOCAL_THREE_URL"
+        val fonts = if (archive) "data:" else "data: https://amberagent.local/builtin-fonts/"
+        head.prependElement("meta").attr("id", "amber-offline-policy").attr("http-equiv", "Content-Security-Policy").attr(
+            "content", "default-src 'none'; script-src 'unsafe-inline' $scripts; style-src 'unsafe-inline'; " +
+                "img-src data:; font-src $fonts; media-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; worker-src 'none'"
         )
-        val existingClass = classMatch.groupValues.drop(1).firstOrNull { it.isNotBlank() }.orEmpty()
-        val existingTokens = existingClass.split(Regex("""\s+""")).filter { it.isNotBlank() }
-        val missingTokens = tokens.filter { token ->
-            existingTokens.none { it.equals(token, ignoreCase = true) }
-        }
-        if (missingTokens.isEmpty()) return openTag
-        val updatedClass = (existingTokens + missingTokens).joinToString(" ")
-        return openTag.replaceRange(classMatch.range, "class=\"$updatedClass\"")
+        return doc.outerHtml()
     }
 
-    private fun addDeckIdIfMissing(openTag: String): String =
-        if (anyIdAttributeRegex.containsMatchIn(openTag)) {
-            openTag
-        } else {
-            appendAttribute(openTag, "id=\"deck\"")
+    private val MOBILE_CSS = """
+        :where(*, *::before, *::after) { box-sizing: border-box; }
+        :where(html) { -webkit-text-size-adjust: 100%; overflow-x: clip; }
+        :where(body) { margin: 0; overflow-wrap: anywhere; font-family: system-ui, sans-serif; background: #faf6ec; color: #30291f; }
+        :where(img, svg, video) { max-width: 100%; height: auto; }
+        :where(pre) { white-space: pre-wrap; }
+    """.trimIndent()
+
+    private val READING_CSS = """
+        :where(body) {
+            line-height: 1.75; font-size: clamp(1rem, 0.95rem + 0.6vw, 1.2rem);
+            max-width: 76ch; margin-inline: auto;
+            padding: max(1.5rem, env(safe-area-inset-top)) max(1.25rem, env(safe-area-inset-right))
+                     max(2.5rem, env(safe-area-inset-bottom)) max(1.25rem, env(safe-area-inset-left));
         }
+        :where(h1, h2, h3) { line-height: 1.28; text-wrap: balance; }
+        :where(h1) { font-size: clamp(1.8rem, 6vw, 3rem); }
+        :where(blockquote, .card) { margin-inline: 0; padding: .65em 1em; background: #f2ebdd; border-radius: .5em; }
+        :where(blockquote) { border-inline-start: .2em solid #b18050; }
+        :where(table) { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+        :where(th, td) { text-align: start; vertical-align: top; padding: .45em .65em; border-bottom: 1px solid #d8cbb7; }
+    """.trimIndent()
 
-    private fun addDataGuizangDeck(openTag: String): String =
-        if (dataGuizangDeckRegex.containsMatchIn(openTag)) {
-            openTag
-        } else {
-            appendAttribute(openTag, "data-guizang-deck")
+    private val SLIDES_CSS = """
+        :where(body) { overflow-x: clip; }
+        :where(#deck, .deck, .slides, [data-guizang-deck], [data-deck]) {
+            display: flex; width: 100%; height: 100vh; height: 100dvh; overflow-x: auto; scroll-snap-type: x mandatory;
         }
-
-    private fun appendAttribute(openTag: String, attribute: String): String {
-        val end = openTag.lastIndexOf('>')
-        if (end < 0) return openTag
-        val insertAt = if (end > 0 && openTag[end - 1] == '/') end - 1 else end
-        return openTag.substring(0, insertAt) + " " + attribute + openTag.substring(insertAt)
-    }
-
-    private fun hasSocialPageIntent(openTag: String): Boolean =
-        classAttributeRegex.find(openTag)
-            ?.groupValues
-            ?.drop(1)
-            ?.firstOrNull { it.isNotBlank() }
-            ?.let { socialPageIntentRegex.containsMatchIn(it) }
-            ?: false
-
-    private fun normalizeSocialCardPageBlock(block: String): String =
-        socialPageOpenTagRegex.find(block)?.let { match ->
-            block.replaceRange(match.range, addClassTokenToOpeningTag(match.value, "slide", "social-card"))
-        } ?: block
+        :where(.slide, [data-slide]) {
+            flex: 0 0 100vw; min-width: 0; height: 100%; overflow-y: auto; scroll-snap-align: start;
+            padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+                     max(4.5rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
+        }
+    """.trimIndent()
 
     private fun validateExternalScripts(html: String): ValidationResult {
-        scriptSrcRegex.findAll(html).forEach { match ->
-            val url = match.groupValues.drop(1).firstOrNull { it.isNotBlank() }.orEmpty()
-            if (runtimeAssetForUrl(url) == null) {
-                return ValidationResult(false, "external script is not an allowed full_html runtime asset: ${url.take(80)}")
-            }
-        }
         dynamicImportRegex.findAll(html).forEach { match ->
             val url = match.groupValues[2]
             if (looksLikeExternalScriptReference(url) && runtimeAssetForUrl(url) == null) {
@@ -525,7 +362,4 @@ object GuizangHtmlDeckValidator {
 
     private fun JsonObject.stringOrNull(key: String): String? =
         (this[key] as? JsonPrimitive)?.contentOrNull
-
-    private fun JsonObject.booleanOrDefault(key: String, default: Boolean): Boolean =
-        (this[key] as? JsonPrimitive)?.booleanOrNull ?: default
 }

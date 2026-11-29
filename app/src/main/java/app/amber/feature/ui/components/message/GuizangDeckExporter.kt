@@ -103,8 +103,8 @@ internal fun createGuizangDeckArchive(
                         ?: context.getString(R.string.generative_widget_core_full_html_deck_title),
                 )
                 .put("source", deck.source ?: GuizangHtmlDeckValidator.RENDERER)
-                .put("allow_remote_images", deck.allowRemoteImages)
-                .put("allow_remote_fonts", deck.allowRemoteFonts)
+                .put("allow_remote_images", false)
+                .put("allow_remote_fonts", false)
                 .put("created_at_ms", now)
                 .toString(2),
         )
@@ -125,7 +125,6 @@ internal fun createGuizangDeckArchive(
             ${context.getString(R.string.generative_widget_full_html_readme_lucide_js)}
             ${if (usesThree) context.getString(R.string.generative_widget_full_html_readme_three_js) else ""}
             ${context.getString(R.string.generative_widget_full_html_readme_cover_svg)}
-            ${context.getString(R.string.generative_widget_full_html_readme_remote_assets)}
             """.trimIndent(),
         )
         val cover = coverHtml.trim()
