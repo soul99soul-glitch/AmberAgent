@@ -881,6 +881,8 @@
   <string name="setting_agent_memory_long_term_desc">Store stable preferences, recurring interests, plans, and facts for future conversations.</string>
   <string name="setting_agent_memory_recent_chats_title">Recent Chat Reference</string>
   <string name="setting_agent_memory_recent_chats_desc">Allow AmberAgent to reference recent conversation titles for continuity.</string>
+  <string name="setting_agent_memory_inject_current_time_title">Inject Current Time Each Turn</string>
+  <string name="setting_agent_memory_inject_current_time_desc">Attach local date, time, weekday, and timezone to each turn automatically. When off, the assistant can still check time via local clock.</string>
   <string name="setting_agent_memory_time_reminder_title">Time Reminder</string>
   <string name="setting_agent_memory_time_reminder_desc">Inject elapsed-time reminders when conversation gaps are large.</string>
   <string name="setting_agent_memory_context_compaction_title">Automatic Context Compression</string>

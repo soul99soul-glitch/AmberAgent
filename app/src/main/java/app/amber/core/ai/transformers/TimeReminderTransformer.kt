@@ -3,10 +3,14 @@ package app.amber.core.ai.transformers
 import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
+import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
 import app.amber.core.utils.appLocale
 import app.amber.core.utils.toLocalDateTime
 import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
 import kotlin.time.toJavaInstant
@@ -68,5 +72,47 @@ private fun formatGap(seconds: Long): String {
         seconds < 3600 -> "${seconds / 60} min"
         seconds < 86400 -> "${seconds / 3600} h"
         else -> "${seconds / 86400} d"
+    }
+}
+
+private val CURRENT_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+
+/**
+ * 每轮向末尾用户消息瞬态附带当前本机时间（日期、时分秒、星期、时区），
+ * 不落库且不修改 SYSTEM 提示词缓存前缀，避免模型问时间时误去联网搜索。
+ */
+object CurrentTimeTransformer : InputMessageTransformer {
+    override suspend fun transform(
+        ctx: TransformerContext,
+        messages: List<UIMessage>,
+    ): List<UIMessage> {
+        if (!ctx.settings.injectCurrentTimePerTurn) return messages
+        return applyCurrentTimeContext(
+            messages = messages,
+            now = ZonedDateTime.now(),
+            locale = ctx.context.appLocale(),
+        )
+    }
+}
+
+internal fun applyCurrentTimeContext(
+    messages: List<UIMessage>,
+    now: ZonedDateTime = ZonedDateTime.now(),
+    locale: Locale = Locale.getDefault(),
+): List<UIMessage> {
+    val targetIndex = messages.indexOfLast { it.role == MessageRole.USER }
+    if (targetIndex < 0) return messages
+    val weekday = now.dayOfWeek.getDisplayName(TextStyle.FULL, locale)
+    val formatted = now.withNano(0).format(CURRENT_TIME_FORMATTER)
+    val zoneId = now.zone.id
+    val offset = now.offset.id
+    val timeTag = "<current_time>$formatted $weekday ($zoneId, UTC$offset)</current_time>\n\n"
+    val target = messages[targetIndex]
+    val updatedParts = buildList {
+        add(UIMessagePart.Text(timeTag))
+        addAll(target.parts)
+    }
+    return messages.mapIndexed { idx, msg ->
+        if (idx == targetIndex) target.copy(parts = updatedParts) else msg
     }
 }

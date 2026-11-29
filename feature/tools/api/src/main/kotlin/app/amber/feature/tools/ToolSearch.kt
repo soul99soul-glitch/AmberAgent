@@ -577,6 +577,7 @@ class ToolExposureState private constructor(
         )
 
         private val RESIDENT_EXACT_TOOLS = setOf(
+            "get_time_info",
             "ask_user",
             "permissions_status",
             "agent_runtime_status",

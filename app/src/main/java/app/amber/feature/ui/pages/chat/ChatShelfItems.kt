@@ -76,17 +76,19 @@ fun Conversation.collectShelfItems(
                     found += ShelfItem(ShelfItemKind.MINI_APP, part.title, part.appId, node.id, messageId)
                 }
                 is UIMessagePart.Text -> {
-                    // 模型常用 `![说明](url)` 内联展示图片，而不是 Image part；这些图在
-                    // timeline 里看得见，产物架也必须收录，否则就是"架子里没有这几张图"。
-                    // 工具输出里的图片同样算产物，所以这里不看 fromToolOutput。
-                    collectMarkdownImages(part.text).forEach { image ->
-                        found += ShelfItem(
-                            ShelfItemKind.IMAGE,
-                            image.alt.ifBlank { image.url.fileLabel() },
-                            image.url,
-                            node.id,
-                            messageId,
-                        )
+                    // 模型正文里 `![说明](url)` 内联展示的图片属于用户可见产物，收录进产物架；
+                    // 网页抓取/搜索等工具返回的原始文本（fromToolOutput == true）里常混杂大量
+                    // 网站 Logo、国旗、深浅色图标，不收录进产物架（真正的工具产图走 UIMessagePart.Image）。
+                    if (!fromToolOutput) {
+                        collectMarkdownImages(part.text).forEach { image ->
+                            found += ShelfItem(
+                                ShelfItemKind.IMAGE,
+                                image.alt.ifBlank { image.url.fileLabel() },
+                                image.url,
+                                node.id,
+                                messageId,
+                            )
+                        }
                     }
                     if (!fromToolOutput && message.role == MessageRole.ASSISTANT && generativeUiSetting.enabled) {
                         val currentPartIdx = textPartIndex++

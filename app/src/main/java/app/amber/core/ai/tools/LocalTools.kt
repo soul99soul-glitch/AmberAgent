@@ -111,9 +111,8 @@ class LocalTools(
         if (options.contains(LocalToolOption.JavascriptEngine)) {
             tools.add(javascriptTool)
         }
-        if (options.contains(LocalToolOption.TimeInfo)) {
-            tools.add(timeTool)
-        }
+        // Local read-only clock is always exposed regardless of legacy option flags.
+        tools.add(timeTool)
         if (options.contains(LocalToolOption.Clipboard)) {
             tools.add(clipboardTool)
         }

@@ -55,6 +55,16 @@ internal fun MemoryRecallSubpage(
             },
         )
         item(
+            headlineContent = { Text(stringResource(R.string.setting_agent_memory_inject_current_time_title)) },
+            supportingContent = { MemoryRowSubtitle(stringResource(R.string.setting_agent_memory_inject_current_time_desc)) },
+            trailingContent = {
+                Switch(
+                    checked = settings.agentRuntime.injectCurrentTimePerTurn,
+                    onCheckedChange = { enabled -> onUpdate { it.copy(injectCurrentTimePerTurn = enabled) } },
+                )
+            },
+        )
+        item(
             headlineContent = { Text(stringResource(R.string.setting_agent_memory_time_reminder_title)) },
             supportingContent = { MemoryRowSubtitle(stringResource(R.string.setting_agent_memory_time_reminder_desc)) },
             trailingContent = {

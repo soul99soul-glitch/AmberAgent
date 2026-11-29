@@ -480,6 +480,8 @@
   <string name="setting_agent_memory_long_term_desc">保存稳定偏好、长期关注点、计划和事实信息。</string>
   <string name="setting_agent_memory_recent_chats_title">参考最近会话</string>
   <string name="setting_agent_memory_recent_chats_desc">允许 AmberAgent 参考最近会话标题，保持任务连续性。</string>
+  <string name="setting_agent_memory_inject_current_time_title">每轮注入当前时间</string>
+  <string name="setting_agent_memory_inject_current_time_desc">每轮对话自动附带本机日期、时间、星期与时区；关闭后助手仍可通过本地时钟按需查询。</string>
   <string name="setting_agent_memory_time_reminder_title">时间提醒</string>
   <string name="setting_agent_memory_time_reminder_desc">当对话间隔较长时注入时间提醒，帮助 Agent 理解上下文变化。</string>
   <string name="setting_agent_memory_context_compaction_title">自动上下文压缩</string>

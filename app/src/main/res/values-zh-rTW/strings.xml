@@ -804,6 +804,8 @@
   <string name="setting_agent_memory_long_term_desc">儲存穩定偏好、重複興趣、計畫和事實，供未來對話使用。</string>
   <string name="setting_agent_memory_recent_chats_title">最近對話參考</string>
   <string name="setting_agent_memory_recent_chats_desc">允許 AmberAgent 參考最近的對話標題以保持連貫性。</string>
+  <string name="setting_agent_memory_inject_current_time_title">每輪注入目前時間</string>
+  <string name="setting_agent_memory_inject_current_time_desc">每輪對話自動附帶本機日期、時間、星期與時區；關閉後助手仍可透過本機時鐘按需查詢。</string>
   <string name="setting_agent_memory_time_reminder_title">時間提醒</string>
   <string name="setting_agent_memory_time_reminder_desc">當對話間隔較長時注入經過時間提醒。</string>
   <string name="setting_agent_memory_context_compaction_title">自動上下文壓縮</string>

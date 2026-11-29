@@ -157,4 +157,43 @@ class ChatShelfItemsTest {
         val items = Conversation(assistantId = Uuid.random(), messageNodes = listOf(node)).collectShelfItems()
         assertEquals(emptyList<ShelfItemKind>(), items.map { it.kind })
     }
+
+    @Test
+    fun `raw scraped markdown images inside tool output do not pollute artifact shelf`() {
+        val scrapedTool = UIMessagePart.Tool(
+            toolCallId = "scrape-1",
+            toolName = "scrape_web",
+            input = """{"url":"https://www.notebookcheck.net/review"}""",
+            output = listOf(
+                UIMessagePart.Text(
+                    """
+                    ![Image 8: Notebookcheck Logo](https://www.notebookcheck.net/logo.png)
+                    ![Image 10: dark mode](https://www.notebookcheck.net/dark.svg)
+                    ![Image 12: US Flag](https://www.notebookcheck.net/us.png)
+                    """.trimIndent(),
+                ),
+            ),
+        )
+        val generatedImageTool = UIMessagePart.Tool(
+            toolCallId = "gen-1",
+            toolName = "generate_image",
+            input = """{"prompt":"sunset"}""",
+            output = listOf(UIMessagePart.Image("file:///gen/sunset.png")),
+        )
+        val node = MessageNode(
+            messages = listOf(
+                UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(
+                        scrapedTool,
+                        generatedImageTool,
+                        UIMessagePart.Text("实拍图：\n![小米18实拍](https://example.com/mi18.jpg)"),
+                    ),
+                ),
+            ),
+        )
+        val items = Conversation(assistantId = Uuid.random(), messageNodes = listOf(node)).collectShelfItems()
+        assertEquals(listOf("sunset.png", "小米18实拍"), items.map { it.label })
+        assertEquals(listOf(ShelfItemKind.IMAGE, ShelfItemKind.IMAGE), items.map { it.kind })
+    }
 }

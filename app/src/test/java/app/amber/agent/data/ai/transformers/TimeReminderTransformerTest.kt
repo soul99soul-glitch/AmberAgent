@@ -106,4 +106,27 @@ class TimeReminderTransformerTest {
         val result = applyTimeReminder(emptyList())
         assertEquals(0, result.size)
     }
+
+    @Test
+    fun `current time context prepends device timestamp on last user message without touching system prompt`() {
+        val system = UIMessage.system("You are Amber")
+        val firstUser = UIMessage.user("早安")
+        val assistant = UIMessage.assistant("早")
+        val latestUser = UIMessage.user("现在几点啦")
+        val now = java.time.ZonedDateTime.of(2026, 11, 30, 0, 16, 42, 0, java.time.ZoneId.of("Asia/Shanghai"))
+
+        val result = applyCurrentTimeContext(
+            messages = listOf(system, firstUser, assistant, latestUser),
+            now = now,
+            locale = java.util.Locale.SIMPLIFIED_CHINESE,
+        )
+
+        assertEquals(4, result.size)
+        assertEquals("You are Amber", getMessageText(result[0]))
+        assertEquals("早安", getMessageText(result[1]))
+        val injected = getMessageText(result[3])
+        assertTrue(injected.contains("<current_time>2026-11-30 00:16:42 星期一 (Asia/Shanghai, UTC+08:00)</current_time>"))
+        assertTrue(injected.endsWith("现在几点啦"))
+        assertTrue(app.amber.feature.tools.ToolExposureState.isResidentTool("get_time_info", null))
+    }
 }

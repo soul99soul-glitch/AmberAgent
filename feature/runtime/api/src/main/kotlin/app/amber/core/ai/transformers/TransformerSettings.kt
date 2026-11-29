@@ -20,6 +20,7 @@ data class TransformerSettings(
     val modeInjections: List<PromptInjection.ModeInjection>,
     val lorebooks: List<Lorebook>,
     val timeReminderEnabled: Boolean,
+    val injectCurrentTimePerTurn: Boolean = true,
     val miniAppEnabled: Boolean,
     val ocr: OcrSettings,
 )
@@ -45,6 +46,7 @@ fun Settings.toTransformerSettings() = TransformerSettings(
     modeInjections = modeInjections,
     lorebooks = lorebooks,
     timeReminderEnabled = agentRuntime.enableTimeReminder,
+    injectCurrentTimePerTurn = agentRuntime.injectCurrentTimePerTurn,
     miniAppEnabled = agentRuntime.miniApp.enabled,
     ocr = toOcrSettings(),
 )

@@ -416,18 +416,18 @@ internal fun ChatInput(
         },
     ) {
         aboveComposerContent()
-        Surface(
-            color = tokens.bg,
-        ) {
+        var lastRenderedSandboxActivity by remember { mutableStateOf<SandboxActivityUiState?>(null) }
+        if (sandboxActivity != null) {
+            lastRenderedSandboxActivity = sandboxActivity
+        }
+        // Keep floating decks (WebMount / docked virtual screen) above the opaque composer Surface
+        // so the timeline cutoff always stays cleanly right above the input pill.
+        if (webMountSessions.isNotEmpty() || sandboxActivity != null || lastRenderedSandboxActivity != null) {
             Column(
                 modifier = Modifier
-                    // breathing room below the gesture/nav inset or keyboard top edge
-                    .padding(bottom = 6.dp)
-                    .padding(horizontal = 16.dp)
-                    .padding(top = 6.dp),
-                // spacedBy 控制 SandboxPeekBar 与 composer pill 之间的间距。
-                // 设计稿是预览卡紧贴输入框，2dp 足够留一条 hair 缝
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 if (webMountSessions.isNotEmpty()) {
                     WebMountTaskCard(
@@ -437,10 +437,6 @@ internal fun ChatInput(
                         onOpenSession = onOpenWebMountSession,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                }
-                var lastRenderedSandboxActivity by remember { mutableStateOf<SandboxActivityUiState?>(null) }
-                if (sandboxActivity != null) {
-                    lastRenderedSandboxActivity = sandboxActivity
                 }
                 AnimatedVisibility(
                     visible = sandboxActivity != null,
@@ -469,6 +465,19 @@ internal fun ChatInput(
                         modifier = Modifier.align(Alignment.Start),
                     )
                 }
+            }
+        }
+        Surface(
+            color = tokens.bg,
+        ) {
+            Column(
+                modifier = Modifier
+                    // breathing room below the gesture/nav inset or keyboard top edge
+                    .padding(bottom = 6.dp)
+                    .padding(horizontal = 16.dp)
+                    .padding(top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 val pulseFraction = suggestionFillPulse.value
                 val chatTheme = app.amber.feature.ui.pages.chat.LocalChatTheme.current
                 val attachmentsExpanded = expand == ExpandState.Files

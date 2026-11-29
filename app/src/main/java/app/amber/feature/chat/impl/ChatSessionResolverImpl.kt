@@ -16,6 +16,7 @@ import app.amber.core.ai.transformers.PlaceholderTransformer
 import app.amber.core.ai.transformers.PromptInjectionTransformer
 import app.amber.core.ai.transformers.RegexOutputTransformer
 import app.amber.core.ai.transformers.TemplateTransformer
+import app.amber.core.ai.transformers.CurrentTimeTransformer
 import app.amber.core.ai.transformers.ThinkTagTransformer
 import app.amber.core.ai.transformers.TimeReminderTransformer
 import app.amber.core.settings.getCurrentChatModel
@@ -101,6 +102,7 @@ class ChatSessionResolverImpl(
 
         val inputTransformers = buildList {
             add(TimeReminderTransformer)
+            add(CurrentTimeTransformer)
             add(PromptInjectionTransformer)
             add(MiniAppPromptTransformer)
             add(PlaceholderTransformer)

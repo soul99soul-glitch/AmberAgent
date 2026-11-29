@@ -193,6 +193,7 @@ data class AgentRuntimeSetting(
     val enableLongTermMemory: Boolean = true,
     val enableRecentChatsReference: Boolean = true,
     val enableTimeReminder: Boolean = false,
+    val injectCurrentTimePerTurn: Boolean = true,
     val agentSoulMarkdown: String = DEFAULT_AGENT_SOUL_MARKDOWN,
     val operationPreviewMode: AgentOperationPreviewMode = AgentOperationPreviewMode.ALWAYS,
     val virtualDisplayWindowMode: VirtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
