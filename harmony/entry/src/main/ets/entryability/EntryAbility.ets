@@ -9,6 +9,7 @@ import { window, display, Router } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { connection } from '@kit.NetworkKit';
 import BuildProfile from 'BuildProfile';
 import { getSkillManager, rescheduleCronTasksOnStartup, getChatKvStore, resetWorkspaceManager,
   interruptTerminalForBackground } from '../di/AppContainer.ets';
@@ -20,7 +21,7 @@ import { themePackStore, applyCurrentTheme, resolveThemeDark } from '../design/t
 import type { ThemePack } from '../design/theme_packs.ets';
 import { registerAmberFonts, registerAmberFontsFor } from '../design/fonts.ets';
 import { syncMacGatewayPushTokenOnLaunch } from '../platform_impl/MacGatewayClient.ets';
-import { hydrateAgentSoulOnForeground } from '../platform_impl/AgentSoulSync.ets';
+import { hydrateAgentSoulOnForeground, notifyAgentSoulNetworkRecovered } from '../platform_impl/AgentSoulSync.ets';
 import { setGenerationKeepAliveBackground, disposeGenerationKeepAlive } from '../platform_impl/BackgroundGenerationKeepAlive.ets';
 import { hydrateWorkspaceCustomDir, activateWorkspaceCustomDir, currentWorkspaceCustomDir } from '../platform_impl/WorkspaceStore.ets';
 import { warmMediaCache } from '../platform_impl/MediaCache.ets';
@@ -138,8 +139,38 @@ export const publishWantRoute = (conversationId: string): void => {
 export default class EntryAbility extends UIAbility {
   private motionPreferences: DeepReadMotionPreferences = new DeepReadMotionPreferences();
   private avoidAreaWindow: window.Window | null = null;
+  private soulNetConnection: connection.NetConnection | null = null;
   private displayDensity: number = 3;
   private systemDarkMode: boolean = false;
+
+  private startSoulNetworkMonitor(): void {
+    if (this.soulNetConnection !== null) return;
+    try {
+      const netCon: connection.NetConnection = connection.createNetConnection();
+      netCon.on('netAvailable', (): void => {
+        notifyAgentSoulNetworkRecovered();
+      });
+      netCon.register((error: BusinessError): void => {
+        if (error !== undefined && error !== null) {
+          hilog.warn(DOMAIN, TAG, 'soul net monitor register failed: %{public}s', error.message);
+        }
+      });
+      this.soulNetConnection = netCon;
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'soul net monitor init skipped: %{public}s', String(e));
+    }
+  }
+
+  private stopSoulNetworkMonitor(): void {
+    if (this.soulNetConnection === null) return;
+    const netCon: connection.NetConnection = this.soulNetConnection;
+    this.soulNetConnection = null;
+    try {
+      netCon.unregister((_error: BusinessError): void => {});
+    } catch (_e) {
+      // 忽略清理期异常
+    }
+  }
 
   private updateSystemAvoidArea(area: window.AvoidArea, preserveTopFallback: boolean = false): void {
     const topPx: number = area.topRect.height;
@@ -287,6 +318,7 @@ export default class EntryAbility extends UIAbility {
           if (getProductKind() === 'agent') {
             syncMacGatewayPushTokenOnLaunch(getChatKvStore());
             hydrateAgentSoulOnForeground();
+            this.startSoulNetworkMonitor();
           }
         }
       });
@@ -383,6 +415,7 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'onDestroy — 清理后台任务与进度发布');
+    this.stopSoulNetworkMonitor();
     this.motionPreferences.stop();
     disposeGenerationKeepAlive(this.context).catch((): void => {});
   }

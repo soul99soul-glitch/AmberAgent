@@ -331,7 +331,7 @@ struct SettingMacGatewayPage {
       this.pending = null;
       this.connection = c;
       this.showNotice('', false);
-      syncAgentSoulFromCloud(c);
+      syncAgentSoulFromCloud(c, 'pair');
       if (!(await this.notificationsAllowed())) {
         this.showNotice(NOTIFICATIONS_OFF, true);
       } else {

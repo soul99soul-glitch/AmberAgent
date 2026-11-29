@@ -8,12 +8,13 @@ import { fileIo } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import type {
-  AgentSoulHistoryEntry, AgentSoulMutationResult, AgentSoulState, AmberPersonaMood,
+  AgentSoulDraft, AgentSoulHistoryEntry, AgentSoulMutationResult, AgentSoulState, AmberPersonaMood,
   MemoryPortrait, MemoryPortraitBucketFilter, MemoryPortraitDimension,
   MemoryPortraitItem, MemoryRecord, SpriteSheetLayoutSpec,
 } from '@amber/chat-domain';
 import {
   DEFAULT_AGENT_SOUL_NAME, MAX_AGENT_SOUL_NAME_CHARS, MAX_AGENT_SOUL_TAGLINE_CHARS,
+  MAX_AGENT_SOUL_USER_ADDRESSING_CHARS,
   buildMemoryPortrait, computeIsAgentSoulDefault, detectPersonaSpriteSheetLayout,
   normalizeAgentSoulDisplayName,
 } from '@amber/chat-domain';
@@ -25,8 +26,9 @@ import { AmberPersonaMedallion } from '../chat/AmberPersonaMedallion.ets';
 import {
   APP_STORAGE_SOUL_AVATAR_PRESET, APP_STORAGE_SOUL_AVATAR_URI, APP_STORAGE_SOUL_AVATAR_SPRITE,
   APP_STORAGE_SOUL_REVISION,
+  dismissAgentSoulConflictBackupFromUi, formatSoulConflictBannerText,
   loadAgentSoulAvatarPrefs, loadAgentSoulState, resetAgentSoulFromUi,
-  restoreAgentSoulSnapshotFromUi, saveAgentSoulAvatarPrefs,
+  restoreAgentSoulConflictBackupFromUi, restoreAgentSoulSnapshotFromUi, saveAgentSoulAvatarPrefs,
   syncAgentSoulFromCloud, updateAgentSoulFromUi,
 } from '../../platform_impl/AgentSoulSync.ets';
 import { generatePersonaImage, imageGenToolAvailable, type PersonaImageGenResult } from '../../platform_impl/ImageGenTool.ets';
@@ -136,12 +138,15 @@ export struct AgentEmbodimentSheet {
   @State private revision: number = 0;
   @State private source: string = 'default';
   @State private history: AgentSoulHistoryEntry[] = [];
+  @State private conflictBackup: AgentSoulDraft | null = null;
   @State private draftName: string = DEFAULT_AGENT_SOUL_NAME;
+  @State private draftUserAddressing: string = '';
   @State private draftTagline: string = '';
   @State private draftMarkdown: string = '';
   @State private draftPreset: string = 'muse';
   @State private draftAvatarUri: string = '';
   @State private draftAvatarSprite: boolean = false;
+  private loadedMarkdown: string = '';
 
   @State private tabIndicatorX: number = 0;
   @State private tabIndicatorW: number = 96;
@@ -239,10 +244,13 @@ export struct AgentEmbodimentSheet {
       this.revision = state.revision;
       this.source = state.source;
       this.history = state.history;
+      this.conflictBackup = state.conflictBackup;
       if (overwriteDrafts && !this.dirty) {
         this.draftName = state.displayName;
+        this.draftUserAddressing = state.userAddressing;
         this.draftTagline = state.tagline;
         this.draftMarkdown = state.soulMarkdown;
+        this.loadedMarkdown = state.soulMarkdown;
         this.dirty = false;
       }
       this.loaded = true;
@@ -277,7 +285,10 @@ export struct AgentEmbodimentSheet {
   }
 
   private previewIsDefault(): boolean {
-    return computeIsAgentSoulDefault(this.draftName, this.draftTagline, this.draftMarkdown);
+    const syncPreset: string = this.draftPreset === 'muse' ? '' : this.draftPreset;
+    return computeIsAgentSoulDefault(
+      this.draftName, this.draftTagline, this.draftMarkdown, this.draftUserAddressing, syncPreset,
+    );
   }
 
   private resolvedSignatureText(): string {
@@ -487,21 +498,31 @@ export struct AgentEmbodimentSheet {
       });
   }
 
+  private applySoulMutationState(state: AgentSoulState): void {
+    this.isDefault = state.isDefault;
+    this.revision = state.revision;
+    this.source = state.source;
+    this.history = state.history;
+    this.conflictBackup = state.conflictBackup;
+    this.draftName = state.displayName;
+    this.draftUserAddressing = state.userAddressing;
+    this.draftTagline = state.tagline;
+    this.draftMarkdown = state.soulMarkdown;
+    this.loadedMarkdown = state.soulMarkdown;
+    this.dirty = false;
+  }
+
   private saveSoulSettings(): void {
     if (this.saving) return;
     this.saving = true;
     this.setFeedback('', false);
-    updateAgentSoulFromUi(this.draftName, this.draftTagline, this.draftMarkdown)
+    const markdownArg: string | undefined = this.draftMarkdown === this.loadedMarkdown
+      ? undefined
+      : this.draftMarkdown;
+    updateAgentSoulFromUi(this.draftName, this.draftTagline, markdownArg, this.draftUserAddressing)
       .then((res: AgentSoulMutationResult): void => {
         if (!this.mounted) return;
-        this.isDefault = res.state.isDefault;
-        this.revision = res.state.revision;
-        this.source = res.state.source;
-        this.history = res.state.history;
-        this.draftName = res.state.displayName;
-        this.draftTagline = res.state.tagline;
-        this.draftMarkdown = res.state.soulMarkdown;
-        this.dirty = false;
+        this.applySoulMutationState(res.state);
         this.setSoulEditing(false);
         this.setFeedback('灵魂设定已保存', false);
       })
@@ -520,14 +541,7 @@ export struct AgentEmbodimentSheet {
     resetAgentSoulFromUi()
       .then((res: AgentSoulMutationResult): void => {
         if (!this.mounted) return;
-        this.isDefault = res.state.isDefault;
-        this.revision = res.state.revision;
-        this.source = res.state.source;
-        this.history = res.state.history;
-        this.draftName = res.state.displayName;
-        this.draftTagline = res.state.tagline;
-        this.draftMarkdown = res.state.soulMarkdown;
-        this.dirty = false;
+        this.applySoulMutationState(res.state);
         this.setSoulEditing(false);
         this.setFeedback('已恢复默认 Amber 性格设定', false);
       })
@@ -546,14 +560,7 @@ export struct AgentEmbodimentSheet {
     restoreAgentSoulSnapshotFromUi(entry.id)
       .then((res: AgentSoulMutationResult): void => {
         if (!this.mounted) return;
-        this.isDefault = res.state.isDefault;
-        this.revision = res.state.revision;
-        this.source = res.state.source;
-        this.history = res.state.history;
-        this.draftName = res.state.displayName;
-        this.draftTagline = res.state.tagline;
-        this.draftMarkdown = res.state.soulMarkdown;
-        this.dirty = false;
+        this.applySoulMutationState(res.state);
         this.setFeedback(`已切回「${res.state.displayName}」`, false);
       })
       .catch((err: Error): void => {
@@ -562,6 +569,33 @@ export struct AgentEmbodimentSheet {
       .finally((): void => {
         if (this.mounted) this.saving = false;
       });
+  }
+
+  private restoreConflictBackup(): void {
+    if (this.saving || this.conflictBackup === null) return;
+    this.saving = true;
+    this.setFeedback('', false);
+    restoreAgentSoulConflictBackupFromUi()
+      .then((res: AgentSoulMutationResult): void => {
+        if (!this.mounted) return;
+        this.applySoulMutationState(res.state);
+        this.setFeedback('已恢复本机草稿并同步', false);
+      })
+      .catch((err: Error): void => {
+        if (this.mounted) this.setFeedback(`恢复失败：${err.message}`, true);
+      })
+      .finally((): void => {
+        if (this.mounted) this.saving = false;
+      });
+  }
+
+  private dismissConflictBackup(): void {
+    if (this.saving || this.conflictBackup === null) return;
+    dismissAgentSoulConflictBackupFromUi()
+      .then((state: AgentSoulState): void => {
+        if (this.mounted) this.conflictBackup = state.conflictBackup;
+      })
+      .catch((): void => {});
   }
 
   @Builder
@@ -1028,6 +1062,41 @@ export struct AgentEmbodimentSheet {
   @Builder
   private SoulTabContent(): void {
     Column({ space: 12 }) {
+      if (this.conflictBackup !== null) {
+        Column({ space: 10 }) {
+          Text(formatSoulConflictBannerText(this.conflictBackup))
+            .fontSize(12.5)
+            .lineHeight(18)
+            .fontColor(INK)
+            .width('100%')
+
+          Row({ space: 8 }) {
+            Text('使用本机版本')
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.accentColorStore)
+              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+              .borderRadius(999)
+              .backgroundColor(accentSoftBg(this.accentColorStore))
+              .onClick((): void => { this.restoreConflictBackup(); })
+
+            Text('忽略')
+              .fontSize(12.5)
+              .fontColor(INK3)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .borderRadius(999)
+              .backgroundColor(BG)
+              .onClick((): void => { this.dismissConflictBackup(); })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(16)
+        .backgroundColor(SURFACE)
+        .border({ width: 0.75, color: accentEdge(this.accentColorStore) })
+      }
+
       Column({ space: 10 }) {
         Row({ space: 8 }) {
           Text('灵魂设定')
@@ -1071,6 +1140,17 @@ export struct AgentEmbodimentSheet {
               .border({ width: 0.75, color: LINE })
               .padding({ left: 12, right: 12, top: 9, bottom: 9 })
               .onChange((v: string): void => { this.draftName = v; this.dirty = true; })
+
+            Text(`对你的称呼（最多 ${MAX_AGENT_SOUL_USER_ADDRESSING_CHARS} 字）`).fontSize(12).fontColor(INK3).width('100%')
+            TextInput({ text: this.draftUserAddressing, placeholder: '希望助手如何称呼你（选填）' })
+              .maxLength(MAX_AGENT_SOUL_USER_ADDRESSING_CHARS)
+              .fontSize(14)
+              .fontColor(INK)
+              .backgroundColor(BG)
+              .borderRadius(12)
+              .border({ width: 0.75, color: LINE })
+              .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+              .onChange((v: string): void => { this.draftUserAddressing = v; this.dirty = true; })
 
             Text(`一句话签名（最多 ${MAX_AGENT_SOUL_TAGLINE_CHARS} 字）`).fontSize(12).fontColor(INK3).width('100%')
             TextInput({ text: this.draftTagline, placeholder: '一句话描述你的角色定位' })

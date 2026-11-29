@@ -149,6 +149,8 @@ export interface CloudAgentSoulHistoryItem {
   displayName: string;
   tagline: string;
   soulMarkdown: string;
+  userAddressing?: string;
+  avatarPresetId?: string;
   updatedAtMs: number;
   source: string;
 }
@@ -159,6 +161,8 @@ export interface CloudAgentSoulPayload {
   displayName: string;
   tagline: string;
   soulMarkdown: string;
+  userAddressing?: string;
+  avatarPresetId?: string;
   isDefault: boolean;
   source: string;
   history: CloudAgentSoulHistoryItem[];
@@ -171,6 +175,9 @@ export interface CloudAgentSoulPutRequest {
   isDefault: boolean;
   updatedAtMs: number;
   source: CloudAgentSoulWriteSource;
+  baseRevision?: number;
+  userAddressing?: string;
+  avatarPresetId?: string;
 }
 
 export interface CloudDialogueClientLike {
@@ -215,6 +222,7 @@ interface ErrorBody {
   error?: string;
   requiresLocalApproval?: boolean;
   riskLevel?: string;
+  current?: CloudAgentSoulPayload;
 }
 
 export type MacGatewayErrorKind = 'unreachable' | 'certificate' | 'unauthorized' | 'server' | 'invalid';
@@ -224,10 +232,15 @@ export class MacGatewayError extends Error {
   statusCode: number;
   errorCode: string;
   localApprovalRequired?: boolean;
+  soulConflictCurrent?: CloudAgentSoulPayload;
 
   get requiresMacApproval(): boolean {
     return this.errorCode === 'local_approval_required' || this.errorCode === 'remote_approval_forbidden'
       || (this.statusCode === 403 && this.localApprovalRequired === true);
+  }
+
+  get isSoulRevisionConflict(): boolean {
+    return this.statusCode === 409 && this.errorCode === 'soul_revision_conflict';
   }
 
   constructor(kind: MacGatewayErrorKind, message: string, statusCode: number = 0, errorCode: string = '') {
@@ -568,6 +581,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       let message: string = `HTTP ${response.statusCode}`;
       let errorCode: string = '';
       let localApprovalRequired: boolean | undefined;
+      let soulConflictCurrent: CloudAgentSoulPayload | undefined;
       try {
         const parsed: ErrorBody = JSON.parse(text) as ErrorBody;
         localApprovalRequired = parsed.riskLevel === 'L3' ? true : parsed.requiresLocalApproval;
@@ -575,11 +589,22 @@ export class MacGatewayClient implements CloudDialogueClientLike {
           message = parsed.error;
           errorCode = parsed.error;
         }
+        if (
+          response.statusCode === 409
+          && errorCode === 'soul_revision_conflict'
+          && parsed.current !== undefined
+          && parsed.current !== null
+        ) {
+          soulConflictCurrent = parsed.current;
+        }
       } catch (_e) {
         // 非 JSON 错误体沿用 HTTP 状态码
       }
       const error = new MacGatewayError('server', message, response.statusCode, errorCode);
       error.localApprovalRequired = localApprovalRequired ?? (path === '/v1/amber/decision' && response.statusCode === 403);
+      if (soulConflictCurrent !== undefined) {
+        error.soulConflictCurrent = soulConflictCurrent;
+      }
       throw error;
     }
     throw sawPinMismatch ? new MacGatewayError('certificate', 'certificate mismatch')

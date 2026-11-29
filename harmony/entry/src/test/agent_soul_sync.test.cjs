@@ -336,6 +336,7 @@ test('C-SOUL-V1 bidirectional sync: MacGatewayClient /v2/soul + anti-loopback pu
     store,
     loadConnection: async () => TEST_CONN,
     clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    localEditDebounceMs: 0,
   });
 
   // 1) Remote soulRevision > localLastSyncedRevision -> pulls GET /v2/soul, updates AppStorage, ZERO PUT loopback
@@ -395,6 +396,7 @@ test('C-SOUL-V1 bidirectional sync: MacGatewayClient /v2/soul + anti-loopback pu
     store: storeSeed,
     loadConnection: async () => TEST_CONN,
     clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    localEditDebounceMs: 0,
   });
   await syncSeed.syncFromCloudOnce(TEST_CONN);
   assert.equal(rcpCalls.length, 2);
@@ -626,4 +628,630 @@ test('JWE 410 re-seals once with the same request ID and unpair clears the store
   await mod.forgetMacGatewayConnection(kv);
   assert.equal(await kv.get(pinnedKey), null);
   assert.equal(await mod.loadMacGatewayConnection(kv), null);
+});
+
+test('C-SOUL-V1.1: unified limits 64/200/32000 + userAddressing/avatarPresetId + never truncate remote content (I4)', async () => {
+  assert.equal(domain.MAX_AGENT_SOUL_NAME_CHARS, 64);
+  assert.equal(domain.MAX_AGENT_SOUL_TAGLINE_CHARS, 200);
+  assert.equal(domain.MAX_AGENT_SOUL_MARKDOWN_CHARS, 32000);
+  assert.equal(domain.MAX_AGENT_SOUL_USER_ADDRESSING_CHARS, 32);
+  assert.equal(domain.MAX_AGENT_SOUL_AVATAR_PRESET_CHARS, 48);
+
+  const kv = createMemoryKv();
+  const store = new domain.AgentSoulStore(kv);
+
+  // User input clamps to 64/200/32000/32/48
+  const clamped = await store.updateLocal({
+    displayName: 'A'.repeat(90),
+    tagline: 'B'.repeat(250),
+    soulMarkdown: 'C'.repeat(35000),
+    userAddressing: 'D'.repeat(50),
+    avatarPresetId: 'E'.repeat(70),
+    source: 'harmony_ui',
+  });
+  assert.equal(Array.from(clamped.state.displayName).length, 64);
+  assert.equal(Array.from(clamped.state.tagline).length, 200);
+  assert.equal(Array.from(clamped.state.soulMarkdown).length, 32000);
+  assert.equal(Array.from(clamped.state.userAddressing).length, 32);
+  assert.equal(Array.from(clamped.state.avatarPresetId).length, 48);
+  assert.equal(clamped.state.syncedRevision, 0);
+  assert.equal(clamped.state.pendingPush, true);
+
+  // Remote apply NEVER truncates (I4), even if > 32000 chars, and reload from KV preserves full length
+  const longRemoteName = '远'.repeat(80);
+  const longRemoteTagline = '签'.repeat(240);
+  const longRemoteMarkdown = '正'.repeat(36000);
+  const longRemoteAddressing = '称'.repeat(40);
+  const unknownRemotePreset = 'ios_custom_orbit_preset_v2';
+
+  const kvRemote = createMemoryKv();
+  const storeRemote = new domain.AgentSoulStore(kvRemote);
+  const applied = await storeRemote.applyRemoteSoul({
+    revision: 4,
+    updatedAtMs: 1700000100000,
+    displayName: longRemoteName,
+    tagline: longRemoteTagline,
+    soulMarkdown: longRemoteMarkdown,
+    userAddressing: longRemoteAddressing,
+    avatarPresetId: unknownRemotePreset,
+    isDefault: false,
+    source: 'macos_ui',
+    history: [],
+  }, 'gw-mac-1');
+  assert.equal(applied.applied, true);
+  assert.equal(applied.state.pendingPush, false);
+  assert.equal(applied.state.syncedRevision, 4);
+  assert.equal(Array.from(applied.state.displayName).length, 80);
+  assert.equal(Array.from(applied.state.tagline).length, 240);
+  assert.equal(Array.from(applied.state.soulMarkdown).length, 36000);
+  assert.equal(Array.from(applied.state.userAddressing).length, 40);
+  assert.equal(applied.state.avatarPresetId, unknownRemotePreset);
+
+  // Reloading from KV also never truncates
+  const reloaded = await new domain.AgentSoulStore(kvRemote).load(true);
+  assert.equal(Array.from(reloaded.soulMarkdown).length, 36000);
+  assert.equal(reloaded.avatarPresetId, unknownRemotePreset);
+
+  // Editing only tagline preserves full untouched 36000-char remote soulMarkdown & unknown avatarPresetId
+  const partialEdit = await storeRemote.updateLocal({
+    tagline: '鸿蒙端修改的一句话签名',
+    source: 'harmony_ui',
+  });
+  assert.equal(partialEdit.changed, true);
+  assert.equal(partialEdit.state.tagline, '鸿蒙端修改的一句话签名');
+  assert.equal(Array.from(partialEdit.state.soulMarkdown).length, 36000);
+  assert.equal(partialEdit.state.avatarPresetId, unknownRemotePreset);
+  assert.equal(partialEdit.state.syncedRevision, 4);
+  assert.equal(partialEdit.state.pendingPush, true);
+});
+
+test('C-SOUL-V1.1: userAddressing injects into persona prompt & unknown avatarPresetId falls back to default muse on display', async () => {
+  const custom = {
+    ...domain.defaultAgentSoulState(),
+    displayName: '船副',
+    userAddressing: '船长',
+    tagline: '破浪前行',
+    soulMarkdown: '沉着冷静。',
+    avatarPresetId: 'unknown_ios_preset_99',
+    isDefault: false,
+  };
+  const prompt = domain.buildAgentSoulPrompt(domain.DEFAULT_AGENT_SOUL_MARKDOWN, custom);
+  assert.ok(prompt.includes('角色称呼：船副'));
+  assert.ok(prompt.includes('对用户的称呼：船长'));
+
+  // Tool round-trip supports user_addressing & avatar_preset_id
+  const kv = createMemoryKv();
+  const store = new domain.AgentSoulStore(kv);
+  const tools = domain.createAgentSoulCoreTools({
+    getState: () => store.load(),
+    updateFromChat: (patch) => store.updateLocal(patch),
+    resetFromChat: () => store.resetToDefault('harmony_chat'),
+  });
+  const updateTool = tools.find((t) => t.name === 'agent_soul_update');
+  const updateParts = await updateTool.execute({
+    user_addressing: '老板',
+    avatar_preset_id: 'crystal',
+  });
+  const updatedJson = JSON.parse(updateParts[0].text);
+  assert.equal(updatedJson.user_addressing, '老板');
+  assert.equal(updatedJson.avatar_preset_id, 'crystal');
+  assert.equal(updatedJson.is_default, false);
+
+  // Unknown preset displays default 'muse' in AppStorage while keeping raw id in store
+  const appStorage = createAppStorageMock();
+  const { mod: gatewayMod } = loadMacGatewayModule(async () => ({
+    statusCode: 200,
+    body: new TextEncoder().encode(JSON.stringify({
+      revision: 2,
+      updatedAtMs: 1700000200000,
+      displayName: '远端角色',
+      tagline: '',
+      soulMarkdown: '',
+      userAddressing: '指挥官',
+      avatarPresetId: 'ios_orbit_unknown',
+      isDefault: false,
+      source: 'ios_ui',
+      history: [],
+    })).buffer,
+  }), kv);
+  const syncMod = loadAgentSoulSyncModule(gatewayMod, kv, appStorage);
+  const freshKv = createMemoryKv();
+  const freshStore = new domain.AgentSoulStore(freshKv);
+  const sync = new syncMod.AgentSoulCloudSynchronizer({
+    store: freshStore,
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    localEditDebounceMs: 0,
+  });
+  await sync.reconcile('launch', undefined, TEST_CONN);
+  assert.equal((await freshStore.load()).avatarPresetId, 'ios_orbit_unknown');
+  assert.equal(appStorage.get('agentSoulAvatarPreset'), 'muse');
+  assert.equal(appStorage.get('agentSoulUserAddressing'), '指挥官');
+});
+
+test('C-SOUL-V1.1: offline edit persists pendingPush across restart, foreground GET never overwrites, network recovery pushes with baseRevision', async () => {
+  const kv = createMemoryKv();
+  const appStorage = createAppStorageMock();
+  let networkOnline = true;
+  let remoteSoul = {
+    revision: 5,
+    updatedAtMs: 1700000005000,
+    displayName: '云端旧版',
+    tagline: 'v5',
+    soulMarkdown: '云端正文 v5',
+    userAddressing: '朋友',
+    avatarPresetId: 'fox',
+    isDefault: false,
+    source: 'macos_ui',
+    history: [],
+  };
+  const encodeJson = (obj) => new TextEncoder().encode(JSON.stringify(obj)).buffer;
+  const { mod: gatewayMod, rcpCalls } = loadMacGatewayModule(async (req) => {
+    if (!networkOnline) {
+      throw Object.assign(new Error('network down'), { code: 1007900007 });
+    }
+    if (req.method === 'GET' && req.url.endsWith('/v2/soul')) {
+      return { statusCode: 200, body: encodeJson(remoteSoul) };
+    }
+    if (req.method === 'PUT' && req.url.endsWith('/v2/soul')) {
+      const body = JSON.parse(req.body);
+      assert.equal(body.baseRevision, remoteSoul.revision);
+      remoteSoul = {
+        revision: remoteSoul.revision + 1,
+        updatedAtMs: body.updatedAtMs,
+        displayName: body.displayName,
+        tagline: body.tagline,
+        soulMarkdown: body.soulMarkdown,
+        userAddressing: body.userAddressing ?? '',
+        avatarPresetId: body.avatarPresetId ?? '',
+        isDefault: body.isDefault,
+        source: body.source,
+        history: remoteSoul.history,
+      };
+      return { statusCode: 200, body: encodeJson(remoteSoul) };
+    }
+    throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+  }, kv);
+  const syncMod = loadAgentSoulSyncModule(gatewayMod, kv, appStorage);
+
+  // Step 1: Initial sync to rev=5
+  const sync1 = new syncMod.AgentSoulCloudSynchronizer({
+    store: new domain.AgentSoulStore(kv),
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    localEditDebounceMs: 0,
+  });
+  await sync1.reconcile('launch', undefined, TEST_CONN);
+  assert.equal((await sync1.getStore().load()).syncedRevision, 5);
+  assert.equal((await sync1.getStore().load()).pendingPush, false);
+
+  // Step 2: Go offline and edit locally -> pendingPush persisted as true, syncedRevision stays 5
+  networkOnline = false;
+  await sync1.updateLocalAndSync({
+    displayName: '离线编辑版',
+    tagline: '断网改的',
+    soulMarkdown: '断网后的新正文',
+    userAddressing: '老大',
+    source: 'harmony_ui',
+    nowMs: 1700000010000,
+  }, 'harmony_ui');
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Step 3: Simulate process restart (brand-new store & synchronizer over same KV) while still offline
+  rcpCalls.length = 0;
+  const sync2 = new syncMod.AgentSoulCloudSynchronizer({
+    store: new domain.AgentSoulStore(kv),
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    localEditDebounceMs: 0,
+  });
+  const afterRestartOffline = await sync2.reconcile('foreground', undefined, TEST_CONN);
+  assert.equal(afterRestartOffline.displayName, '离线编辑版');
+  assert.equal(afterRestartOffline.pendingPush, true);
+  assert.equal(afterRestartOffline.syncedRevision, 5);
+  assert.equal(rcpCalls.filter((c) => c.method === 'GET').length, 0);
+  assert.equal(rcpCalls.filter((c) => c.method === 'PUT').length, 1);
+
+  // Step 4: Network recovers -> notifyNetworkRecovered pushes pending edit with baseRevision=5 -> rev=6
+  networkOnline = true;
+  rcpCalls.length = 0;
+  const synced = await sync2.notifyNetworkRecovered(TEST_CONN);
+  assert.equal(synced.displayName, '离线编辑版');
+  assert.equal(synced.userAddressing, '老大');
+  assert.equal(synced.syncedRevision, 6);
+  assert.equal(synced.pendingPush, false);
+  assert.equal(rcpCalls.length, 1);
+  assert.equal(rcpCalls[0].method, 'PUT');
+  const sentBody = JSON.parse(rcpCalls[0].body);
+  assert.equal(sentBody.baseRevision, 5);
+  assert.equal(sentBody.userAddressing, '老大');
+  assert.equal(sentBody.avatarPresetId, 'fox');
+});
+
+test('C-SOUL-V1.1: 409 soul_revision_conflict saves draft into isolated conflictBackup, never auto-repushes (I1), and supports one-tap restore', async () => {
+  const kv = createMemoryKv();
+  const appStorage = createAppStorageMock();
+  const fullRemoteHistory = Array.from({ length: 8 }, (_, idx) => ({
+    id: `cloud-h-${idx + 1}`,
+    displayName: `云端历史-${idx + 1}`,
+    tagline: `tag-${idx + 1}`,
+    soulMarkdown: `md-${idx + 1}`,
+    userAddressing: '',
+    avatarPresetId: '',
+    updatedAtMs: 1700000000000 + idx,
+    source: 'macos_ui',
+  }));
+  let remoteSoul = {
+    revision: 5,
+    updatedAtMs: 1700000005000,
+    displayName: '初始云端',
+    tagline: 'v5',
+    soulMarkdown: '初始内容',
+    userAddressing: '',
+    avatarPresetId: '',
+    isDefault: false,
+    source: 'macos_ui',
+    history: [],
+  };
+  let simulateRemoteAhead = false;
+  const encodeJson = (obj) => new TextEncoder().encode(JSON.stringify(obj)).buffer;
+  const { mod: gatewayMod, rcpCalls } = loadMacGatewayModule(async (req) => {
+    if (req.method === 'GET' && req.url.endsWith('/v2/soul')) {
+      return { statusCode: 200, body: encodeJson(remoteSoul) };
+    }
+    if (req.method === 'PUT' && req.url.endsWith('/v2/soul')) {
+      const body = JSON.parse(req.body);
+      if (body.baseRevision !== undefined && body.baseRevision !== remoteSoul.revision) {
+        return {
+          statusCode: 409,
+          body: encodeJson({ error: 'soul_revision_conflict', current: remoteSoul }),
+        };
+      }
+      remoteSoul = {
+        revision: remoteSoul.revision + 1,
+        updatedAtMs: body.updatedAtMs,
+        displayName: body.displayName,
+        tagline: body.tagline,
+        soulMarkdown: body.soulMarkdown,
+        userAddressing: body.userAddressing ?? '',
+        avatarPresetId: body.avatarPresetId ?? '',
+        isDefault: body.isDefault,
+        source: body.source,
+        history: fullRemoteHistory,
+      };
+      return { statusCode: 200, body: encodeJson(remoteSoul) };
+    }
+    throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+  }, kv);
+
+  const syncMod = loadAgentSoulSyncModule(gatewayMod, kv, appStorage);
+  const store = new domain.AgentSoulStore(kv);
+  const sync = new syncMod.AgentSoulCloudSynchronizer({
+    store,
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    localEditDebounceMs: 5000, // Keep edit pending until explicit reconcile
+  });
+
+  // Sync baseline rev=5
+  await sync.reconcile('launch', undefined, TEST_CONN);
+
+  // Another device updates cloud to rev=6 with full 8-item history
+  simulateRemoteAhead = true;
+  if (simulateRemoteAhead) {
+    remoteSoul = {
+      revision: 6,
+      updatedAtMs: 1700000006000,
+      displayName: 'Mac新版本',
+      tagline: '来自Mac',
+      soulMarkdown: 'Mac 刚修改的正文',
+      userAddressing: '老板',
+      avatarPresetId: 'crystal',
+      isDefault: false,
+      source: 'macos_ui',
+      history: fullRemoteHistory,
+    };
+  }
+
+  // Local device edits based on syncedRevision=5
+  await sync.updateLocalAndSync({
+    displayName: '鸿蒙离线草稿',
+    tagline: '我的本地版本',
+    soulMarkdown: '本机重要草稿内容',
+    userAddressing: '船长',
+    source: 'harmony_ui',
+  }, 'harmony_ui');
+
+  // Reconcile -> PUT(baseRevision=5) -> 409 soul_revision_conflict
+  rcpCalls.length = 0;
+  const afterConflict = await sync.reconcile('foreground', undefined, TEST_CONN);
+  assert.equal(rcpCalls.length, 1);
+  assert.equal(rcpCalls[0].method, 'PUT');
+  assert.equal(JSON.parse(rcpCalls[0].body).baseRevision, 5);
+
+  // Cloud state adopted, pending cleared, local draft preserved in isolated conflictBackup despite full 8-item remote history
+  assert.equal(afterConflict.displayName, 'Mac新版本');
+  assert.equal(afterConflict.syncedRevision, 6);
+  assert.equal(afterConflict.pendingPush, false);
+  assert.equal(afterConflict.history.length, 8);
+  assert.ok(afterConflict.conflictBackup !== null);
+  assert.equal(afterConflict.conflictBackup.displayName, '鸿蒙离线草稿');
+  assert.equal(afterConflict.conflictBackup.soulMarkdown, '本机重要草稿内容');
+  assert.equal(afterConflict.conflictBackup.userAddressing, '船长');
+  assert.equal(afterConflict.conflictBackup.reason, 'conflict_409');
+  assert.equal(appStorage.get('agentSoulHasConflictBackup'), true);
+  assert.ok(appStorage.get('agentSoulConflictBannerText').includes('鸿蒙离线草稿'));
+
+  // Invariant I1: steady-state reconcile NEVER auto-repushes conflictBackup
+  rcpCalls.length = 0;
+  await sync.reconcile('revision_hint', 6, TEST_CONN);
+  assert.equal(rcpCalls.length, 0);
+
+  // User taps "恢复本机版本" -> restores conflictBackup, clears slot, PUTs with latest baseRevision=6 -> rev=7
+  const restored = await sync.restoreConflictBackupAndSync('harmony_ui', TEST_CONN);
+  assert.equal(restored.changed, true);
+  assert.equal(restored.state.displayName, '鸿蒙离线草稿');
+  assert.equal(restored.state.soulMarkdown, '本机重要草稿内容');
+  assert.equal(restored.state.userAddressing, '船长');
+  assert.equal(restored.state.conflictBackup, null);
+  assert.equal(restored.state.syncedRevision, 7);
+  assert.equal(restored.state.pendingPush, false);
+  assert.equal(appStorage.get('agentSoulHasConflictBackup'), false);
+  assert.equal(rcpCalls.length, 1);
+  assert.equal(JSON.parse(rcpCalls[0].body).baseRevision, 6);
+});
+
+test('C-SOUL-V1.1: 400 clears pendingPush to prevent retry loop; 401/403 triggers revocation cleanup', async () => {
+  const kv = createMemoryKv({ mac_gateway_connection_v1: JSON.stringify(TEST_CONN) });
+  const appStorage = createAppStorageMock();
+  let mode = 'ok';
+  const encodeJson = (obj) => new TextEncoder().encode(JSON.stringify(obj)).buffer;
+  const { mod: gatewayMod, rcpCalls } = loadMacGatewayModule(async (req) => {
+    if (req.method === 'GET' && req.url.endsWith('/v2/soul')) {
+      return {
+        statusCode: 200,
+        body: encodeJson({
+          revision: 2, updatedAtMs: 1000, displayName: '基线', tagline: '', soulMarkdown: '',
+          isDefault: false, source: 'macos_ui', history: [],
+        }),
+      };
+    }
+    if (req.method === 'PUT' && req.url.endsWith('/v2/soul')) {
+      if (mode === '400') return { statusCode: 400, body: encodeJson({ error: 'placeholder_credential_rejected' }) };
+      if (mode === '401') return { statusCode: 401, body: encodeJson({ error: 'unauthorized' }) };
+      if (mode === '403') return { statusCode: 403, body: encodeJson({ error: 'device_revoked' }) };
+    }
+    throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+  }, kv);
+
+  const syncMod = loadAgentSoulSyncModule(gatewayMod, kv, appStorage);
+  let revokedCount = 0;
+  const store = new domain.AgentSoulStore(kv);
+  const sync = new syncMod.AgentSoulCloudSynchronizer({
+    store,
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    onGatewayRevoked: async () => {
+      revokedCount++;
+      await gatewayMod.forgetMacGatewayConnection(kv);
+    },
+    localEditDebounceMs: 5000,
+  });
+
+  await sync.reconcile('launch', undefined, TEST_CONN);
+
+  // 400 clears pendingPush so subsequent hint=2 does 0 requests
+  mode = '400';
+  await sync.updateLocalAndSync({ displayName: '含占位符的改动', source: 'harmony_ui' }, 'harmony_ui');
+  assert.equal((await store.load()).pendingPush, true);
+  const after400 = await sync.reconcile('manual', undefined, TEST_CONN);
+  assert.equal(after400.pendingPush, false);
+  rcpCalls.length = 0;
+  await sync.reconcile('revision_hint', 2, TEST_CONN);
+  assert.equal(rcpCalls.length, 0);
+
+  // 401 triggers revocation + unpair cleanup
+  mode = '401';
+  await sync.updateLocalAndSync({ displayName: '触发吊销的改动', source: 'harmony_ui' }, 'harmony_ui');
+  const after401 = await sync.reconcile('manual', undefined, TEST_CONN);
+  assert.equal(revokedCount, 1);
+  assert.equal(after401.syncedGatewayId, null);
+  assert.equal(after401.syncedRevision, 0);
+  assert.equal(after401.pendingPush, false);
+  assert.equal(await gatewayMod.loadMacGatewayConnection(kv), null);
+
+  // 403 also triggers revocation
+  const kv403 = createMemoryKv({ mac_gateway_connection_v1: JSON.stringify(TEST_CONN) });
+  const store403 = new domain.AgentSoulStore(kv403);
+  await store403.applyRemoteSoul({ revision: 2, displayName: '基线' }, TEST_CONN.gatewayId);
+  let revoked403 = 0;
+  const sync403 = new syncMod.AgentSoulCloudSynchronizer({
+    store: store403,
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    onGatewayRevoked: async () => { revoked403++; },
+    localEditDebounceMs: 5000,
+  });
+  mode = '403';
+  await sync403.updateLocalAndSync({ displayName: '403改动', source: 'harmony_ui' }, 'harmony_ui');
+  const after403 = await sync403.reconcile('manual', undefined, TEST_CONN);
+  assert.equal(revoked403, 1);
+  assert.equal(after403.syncedGatewayId, null);
+  assert.equal(after403.pendingPush, false);
+});
+
+test('C-SOUL-V1.1: first-connect rules (row 1 concurrent seed 409, row 2 other-gateway backup, row 3 rev>0 with unsynced custom local)', async () => {
+  const encodeJson = (obj) => new TextEncoder().encode(JSON.stringify(obj)).buffer;
+  const appStorage = createAppStorageMock();
+
+  // Row 3: local custom persona never synced (syncedRevision==0, origin==null), connects to cloud rev=3 with different content
+  const kvRow3 = createMemoryKv();
+  const storeRow3 = new domain.AgentSoulStore(kvRow3);
+  await storeRow3.updateLocal({
+    displayName: '本机先建的角色',
+    tagline: '未配对时写好',
+    soulMarkdown: '本机独特设定',
+    source: 'harmony_ui',
+  });
+  const { mod: gwMod3, rcpCalls: calls3 } = loadMacGatewayModule(async (req) => {
+    if (req.method === 'GET' && req.url.endsWith('/v2/soul')) {
+      return {
+        statusCode: 200,
+        body: encodeJson({
+          revision: 3, updatedAtMs: 2000, displayName: '云端已有人设', tagline: '来自云',
+          soulMarkdown: '云端设定', isDefault: false, source: 'macos_ui', history: [],
+        }),
+      };
+    }
+    throw new Error(`Unexpected ${req.method}`);
+  }, kvRow3);
+  const syncMod3 = loadAgentSoulSyncModule(gwMod3, kvRow3, appStorage);
+  const sync3 = new syncMod3.AgentSoulCloudSynchronizer({
+    store: storeRow3,
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gwMod3.MacGatewayClient.of(c),
+    localEditDebounceMs: 0,
+  });
+  const res3 = await sync3.reconcile('pair', undefined, TEST_CONN);
+  assert.equal(calls3.filter((c) => c.method === 'PUT').length, 0);
+  assert.equal(res3.displayName, '云端已有人设');
+  assert.equal(res3.syncedRevision, 3);
+  assert.equal(res3.pendingPush, false);
+  assert.ok(res3.conflictBackup !== null);
+  assert.equal(res3.conflictBackup.displayName, '本机先建的角色');
+  assert.equal(res3.conflictBackup.reason, 'first_connect');
+
+  // Row 1 concurrent seed: two devices seed rev=0 simultaneously -> second receives 409 -> backup + adopt winner
+  const kvRow1 = createMemoryKv();
+  const storeRow1 = new domain.AgentSoulStore(kvRow1);
+  await storeRow1.updateLocal({
+    displayName: '并发播种B',
+    soulMarkdown: '后到的种子',
+    source: 'harmony_ui',
+  });
+  const { mod: gwMod1, rcpCalls: calls1 } = loadMacGatewayModule(async (req) => {
+    if (req.method === 'GET' && req.url.endsWith('/v2/soul')) {
+      return {
+        statusCode: 200,
+        body: encodeJson({
+          revision: 0, updatedAtMs: 0, displayName: 'Amber', tagline: '', soulMarkdown: '',
+          isDefault: true, source: 'default', history: [],
+        }),
+      };
+    }
+    if (req.method === 'PUT' && req.url.endsWith('/v2/soul')) {
+      const body = JSON.parse(req.body);
+      assert.equal(body.baseRevision, 0);
+      return {
+        statusCode: 409,
+        body: encodeJson({
+          error: 'soul_revision_conflict',
+          current: {
+            revision: 1, updatedAtMs: 3000, displayName: '先到的种子A', tagline: '',
+            soulMarkdown: 'A赢了', isDefault: false, source: 'ios_ui', history: [],
+          },
+        }),
+      };
+    }
+    throw new Error(`Unexpected ${req.method}`);
+  }, kvRow1);
+  const syncMod1 = loadAgentSoulSyncModule(gwMod1, kvRow1, appStorage);
+  const sync1 = new syncMod1.AgentSoulCloudSynchronizer({
+    store: storeRow1,
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gwMod1.MacGatewayClient.of(c),
+    localEditDebounceMs: 0,
+  });
+  const res1 = await sync1.reconcile('pair', undefined, TEST_CONN);
+  assert.equal(calls1.length, 2);
+  assert.equal(res1.displayName, '先到的种子A');
+  assert.equal(res1.syncedRevision, 1);
+  assert.equal(res1.pendingPush, false);
+  assert.ok(res1.conflictBackup !== null);
+  assert.equal(res1.conflictBackup.displayName, '并发播种B');
+  assert.equal(res1.conflictBackup.reason, 'conflict_409');
+
+  // Row 2: persona from gw-A switches to gw-B -> never pushes, backs up gw-A persona into conflictBackup
+  const kvRow2 = createMemoryKv();
+  const storeRow2 = new domain.AgentSoulStore(kvRow2);
+  await storeRow2.applyRemoteSoul({
+    revision: 9, displayName: '网关A人设', soulMarkdown: '属于A', isDefault: false, source: 'macos_ui',
+  }, 'gw-A');
+  const applyB = await storeRow2.applyRemoteSoul({
+    revision: 2, displayName: '网关B人设', soulMarkdown: '属于B', isDefault: false, source: 'macos_ui',
+  }, 'gw-B');
+  assert.equal(applyB.shouldSeedRemote, false);
+  assert.equal(applyB.conflictBackedUp, true);
+  assert.equal(applyB.state.displayName, '网关B人设');
+  assert.ok(applyB.state.conflictBackup !== null);
+  assert.equal(applyB.state.conflictBackup.displayName, '网关A人设');
+  assert.equal(applyB.state.conflictBackup.reason, 'gateway_switch');
+});
+
+test('C-SOUL-V1.1: reconcile serializes concurrent calls (mutex) and debounces burst local edits', async () => {
+  const kv = createMemoryKv();
+  const appStorage = createAppStorageMock();
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let putCount = 0;
+  let rev = 1;
+  const encodeJson = (obj) => new TextEncoder().encode(JSON.stringify(obj)).buffer;
+  const { mod: gatewayMod } = loadMacGatewayModule(async (req) => {
+    inFlight++;
+    maxConcurrent = Math.max(maxConcurrent, inFlight);
+    await new Promise((r) => setTimeout(r, 25));
+    try {
+      if (req.method === 'GET') {
+        return {
+          statusCode: 200,
+          body: encodeJson({
+            revision: rev, updatedAtMs: 1000, displayName: '并发测试', tagline: '', soulMarkdown: '',
+            isDefault: false, source: 'macos_ui', history: [],
+          }),
+        };
+      }
+      if (req.method === 'PUT') {
+        putCount++;
+        const body = JSON.parse(req.body);
+        rev += 1;
+        return {
+          statusCode: 200,
+          body: encodeJson({
+            revision: rev, updatedAtMs: body.updatedAtMs, displayName: body.displayName,
+            tagline: body.tagline, soulMarkdown: body.soulMarkdown, isDefault: body.isDefault,
+            source: body.source, history: [],
+          }),
+        };
+      }
+      throw new Error(`Unexpected ${req.method}`);
+    } finally {
+      inFlight--;
+    }
+  }, kv);
+  const syncMod = loadAgentSoulSyncModule(gatewayMod, kv, appStorage);
+  const store = new domain.AgentSoulStore(kv);
+  const sync = new syncMod.AgentSoulCloudSynchronizer({
+    store,
+    loadConnection: async () => TEST_CONN,
+    clientFactory: (c) => gatewayMod.MacGatewayClient.of(c),
+    localEditDebounceMs: 40,
+  });
+
+  // Fire 3 concurrent reconciles -> mutex guarantees maxConcurrent === 1
+  await Promise.all([
+    sync.reconcile('launch', undefined, TEST_CONN),
+    sync.reconcile('foreground', undefined, TEST_CONN),
+    sync.reconcile('manual', undefined, TEST_CONN),
+  ]);
+  assert.equal(maxConcurrent, 1);
+
+  // Burst 3 rapid local edits within 40ms debounce -> coalesces into single PUT with final content
+  await sync.updateLocalAndSync({ displayName: '草稿1', source: 'harmony_ui' }, 'harmony_ui');
+  await sync.updateLocalAndSync({ displayName: '草稿2', source: 'harmony_ui' }, 'harmony_ui');
+  await sync.updateLocalAndSync({ displayName: '草稿最终版', source: 'harmony_ui' }, 'harmony_ui');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(putCount, 1);
+  assert.equal((await store.load()).displayName, '草稿最终版');
+  assert.equal((await store.load()).syncedRevision, 2);
+  assert.equal((await store.load()).pendingPush, false);
 });

@@ -41,7 +41,7 @@ You are AmberAgent, an agent assistant on HarmonyOS.
 export const AGENT_SOUL_SELF_SHAPING_RULE: string =
   '角色人设自塑规则：当用户要求更换人设、角色身份、性格、说话口吻或称呼时，'
   + '你拥有且必须直接调用 `agent_soul_update` 工具持久更新形象人设'
-  + '（角色称呼 display_name、一句话签名 tagline 与灵魂设定正文 soul_markdown；'
+  + '（角色称呼 display_name、对用户的称呼 user_addressing、一句话签名 tagline、灵魂设定正文 soul_markdown 与预设头像 avatar_preset_id；'
   + '若用户要求恢复默认则传 reset_to_default=true），切勿拒绝或让用户手动修改 SOUL.md。'
   + '如需先核对当前形象人设，可调用 `agent_soul_get`。'
   + '无论当前采用何种角色人设，上方 `<agents_md>` 中的底层诚实执行、工具真实回执与安全边界始终严格生效。';
@@ -63,11 +63,15 @@ export const buildAgentPersonaPrompt = (persona?: AgentSoulState | null): string
   if (persona === undefined || persona === null) return '';
   let block: string = '\n**形象人设与自塑授权 (Agent Soul Persona)**\n'
     + `${AGENT_SOUL_SELF_SHAPING_RULE}\n`;
-  if (persona.isDefault) {
+  const userAddressing: string = typeof persona.userAddressing === 'string' ? persona.userAddressing.trim() : '';
+  if (persona.isDefault && userAddressing.length === 0) {
     block += `当前形象人设：默认（角色称呼：${DEFAULT_AGENT_SOUL_NAME}）。\n`;
     return block;
   }
   const lines: string[] = [`角色称呼：${persona.displayName}`];
+  if (userAddressing.length > 0) {
+    lines.push(`对用户的称呼：${userAddressing}`);
+  }
   if (persona.tagline.trim().length > 0) {
     lines.push(`一句话签名：${persona.tagline.trim()}`);
   }

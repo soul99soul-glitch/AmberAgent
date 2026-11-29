@@ -1011,13 +1011,16 @@ export * from './public/memory.ts';
 export {
   AGENT_SOUL_STORAGE_KEY, DEFAULT_AGENT_SOUL_NAME, MAX_AGENT_SOUL_HISTORY,
   MAX_AGENT_SOUL_NAME_CHARS, MAX_AGENT_SOUL_TAGLINE_CHARS, MAX_AGENT_SOUL_MARKDOWN_CHARS,
+  MAX_AGENT_SOUL_USER_ADDRESSING_CHARS, MAX_AGENT_SOUL_AVATAR_PRESET_CHARS,
   AGENT_SOUL_GET_TOOL_NAME, AGENT_SOUL_UPDATE_TOOL_NAME,
   normalizeAgentSoulDisplayName, normalizeAgentSoulTagline, normalizeAgentSoulMarkdown,
+  normalizeAgentSoulUserAddressing, normalizeAgentSoulAvatarPresetId,
   computeIsAgentSoulDefault, defaultAgentSoulState, cloneAgentSoulState,
   parseAgentSoulState, serializeAgentSoulState, AgentSoulStore, createAgentSoulCoreTools,
 } from './chat/agent_soul.ts';
 export type {
-  AgentSoulHistoryEntry, RemoteAgentSoulPayload, AgentSoulState,
+  AgentSoulConflictReason, AgentSoulDraft, AgentSoulHistoryEntry,
+  RemoteAgentSoulHistoryEntry, RemoteAgentSoulPayload, AgentSoulState,
   AgentSoulUpdatePatch, AgentSoulMutationResult, AgentSoulRemoteApplyResult,
   AgentSoulCoreToolsDeps,
 } from './chat/agent_soul.ts';

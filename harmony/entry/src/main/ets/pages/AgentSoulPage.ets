@@ -7,11 +7,12 @@
 //   - 进入页面自动触发一次云端同步拉取(GET /v2/soul),保存/切回/恢复默认自动异步推送(PUT /v2/soul)
 
 import { KeyboardAvoidMode } from '@kit.ArkUI';
-import type { AgentSoulHistoryEntry, AgentSoulMutationResult, AgentSoulState } from '@amber/chat-domain';
+import type { AgentSoulDraft, AgentSoulHistoryEntry, AgentSoulMutationResult, AgentSoulState } from '@amber/chat-domain';
 import {
   DEFAULT_AGENT_SOUL_NAME, MAX_AGENT_SOUL_NAME_CHARS, MAX_AGENT_SOUL_TAGLINE_CHARS,
+  MAX_AGENT_SOUL_USER_ADDRESSING_CHARS,
   computeIsAgentSoulDefault, normalizeAgentSoulDisplayName, normalizeAgentSoulMarkdown,
-  normalizeAgentSoulTagline,
+  normalizeAgentSoulTagline, normalizeAgentSoulUserAddressing,
 } from '@amber/chat-domain';
 import {
   ACCENT, BG, ERROR, GUTTER, INK, INK2, INK3, INK4, LINE, META, SURFACE2,
@@ -22,7 +23,8 @@ import {
   BtnFill, BtnGhost, CardGroup, CenteredTitleBar, FooterNote, PageSpacer, PlainSection, StatusChip,
 } from '../components/PageTemplate.ets';
 import {
-  loadAgentSoulState, resetAgentSoulFromUi, restoreAgentSoulSnapshotFromUi,
+  dismissAgentSoulConflictBackupFromUi, formatSoulConflictBannerText, loadAgentSoulState,
+  resetAgentSoulFromUi, restoreAgentSoulConflictBackupFromUi, restoreAgentSoulSnapshotFromUi,
   syncAgentSoulFromCloud, updateAgentSoulFromUi,
 } from '../platform_impl/AgentSoulSync.ets';
 
@@ -61,8 +63,11 @@ struct AgentSoulPage {
   @State revision: number = 0;
   @State source: string = 'default';
   @State history: AgentSoulHistoryEntry[] = [];
+  @State conflictBackup: AgentSoulDraft | null = null;
+  @State pendingPush: boolean = false;
 
   @State draftName: string = DEFAULT_AGENT_SOUL_NAME;
+  @State draftUserAddressing: string = '';
   @State draftTagline: string = '';
   @State draftMarkdown: string = '';
   @State dirty: boolean = false;
@@ -71,6 +76,7 @@ struct AgentSoulPage {
   @State notice: string = '';
   @State noticeIsError: boolean = false;
 
+  private loadedMarkdown: string = '';
   private previousKeyboardMode: KeyboardAvoidMode | null = null;
 
   aboutToAppear(): void {
@@ -111,10 +117,14 @@ struct AgentSoulPage {
     this.revision = state.revision;
     this.source = state.source;
     this.history = state.history;
+    this.conflictBackup = state.conflictBackup;
+    this.pendingPush = state.pendingPush;
     if (overwriteDrafts) {
       this.draftName = state.displayName;
+      this.draftUserAddressing = state.userAddressing;
       this.draftTagline = state.tagline;
       this.draftMarkdown = state.soulMarkdown;
+      this.loadedMarkdown = state.soulMarkdown;
       this.dirty = false;
     }
     this.loaded = true;
@@ -141,7 +151,8 @@ struct AgentSoulPage {
     return computeIsAgentSoulDefault(
       normalizeAgentSoulDisplayName(this.draftName),
       normalizeAgentSoulTagline(this.draftTagline),
-      normalizeAgentSoulMarkdown(this.draftMarkdown),
+      this.draftMarkdown === this.loadedMarkdown ? this.draftMarkdown : normalizeAgentSoulMarkdown(this.draftMarkdown),
+      normalizeAgentSoulUserAddressing(this.draftUserAddressing),
     );
   }
 
@@ -154,7 +165,10 @@ struct AgentSoulPage {
     if (this.saving) return;
     this.saving = true;
     this.setFeedback('', false);
-    updateAgentSoulFromUi(this.draftName, this.draftTagline, this.draftMarkdown)
+    const markdownArg: string | undefined = this.draftMarkdown === this.loadedMarkdown
+      ? undefined
+      : this.draftMarkdown;
+    updateAgentSoulFromUi(this.draftName, this.draftTagline, markdownArg, this.draftUserAddressing)
       .then((res: AgentSoulMutationResult): void => {
         this.applyState(res.state, true);
         this.setFeedback(res.changed ? '形象人设已保存' : '当前内容未发生变化', false);
@@ -165,6 +179,32 @@ struct AgentSoulPage {
       .finally((): void => {
         this.saving = false;
       });
+  }
+
+  private restoreConflictBackup(): void {
+    if (this.saving || this.conflictBackup === null) return;
+    this.saving = true;
+    this.setFeedback('', false);
+    restoreAgentSoulConflictBackupFromUi()
+      .then((res: AgentSoulMutationResult): void => {
+        this.applyState(res.state, true);
+        this.setFeedback('已恢复本机草稿并同步', false);
+      })
+      .catch((err: Error): void => {
+        this.setFeedback(`恢复失败：${err.message}`, true);
+      })
+      .finally((): void => {
+        this.saving = false;
+      });
+  }
+
+  private dismissConflictBackup(): void {
+    if (this.saving || this.conflictBackup === null) return;
+    dismissAgentSoulConflictBackupFromUi()
+      .then((state: AgentSoulState): void => {
+        this.applyState(state, false);
+      })
+      .catch((): void => {});
   }
 
   private resetDefaultPersona(): void {
@@ -295,6 +335,44 @@ struct AgentSoulPage {
       .width('100%')
       .alignItems(HorizontalAlign.Start)
       .padding({ left: 16, right: 16, top: 14, bottom: 12 })
+
+      Row() {
+        Row().width('100%').height(1).backgroundColor(LINE)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16 })
+
+      // 字段 1b: 对用户的称呼
+      Column() {
+        Text('对你的称呼')
+          .fontSize(12)
+          .fontWeight(600)
+          .lineHeight(lineHeightForSize(12))
+          .fontFamily(FONT_SANS_SEMIBOLD)
+          .fontColor(INK2)
+        TextInput({ text: this.draftUserAddressing, placeholder: '希望助手如何称呼你（选填，最多 32 字）' })
+          .id('agent-soul-user-addressing-input')
+          .maxLength(MAX_AGENT_SOUL_USER_ADDRESSING_CHARS)
+          .fontSize(15)
+          .fontFamily(FONT_SANS)
+          .fontColor(INK)
+          .placeholderColor(INK4)
+          .backgroundColor(SURFACE2)
+          .borderRadius(10)
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 12, right: 12 })
+          .margin({ top: 6 })
+          .enabled(!this.saving)
+          .onChange((val: string): void => {
+            if (val !== this.draftUserAddressing) {
+              this.draftUserAddressing = val;
+              this.dirty = true;
+            }
+          })
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
 
       Row() {
         Row().width('100%').height(1).backgroundColor(LINE)
@@ -480,6 +558,53 @@ struct AgentSoulPage {
     .width('100%')
   }
 
+  @Builder
+  private ConflictBackupBanner(): void {
+    Column({ space: 10 }) {
+      Text(formatSoulConflictBannerText(this.conflictBackup))
+        .fontSize(13)
+        .lineHeight(lineHeightForSize(13))
+        .fontFamily(FONT_SANS_MEDIUM)
+        .fontColor(INK)
+        .width('100%')
+
+      Row({ space: 10 }) {
+        Row() {
+          Text('使用本机版本')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontFamily(FONT_SANS_SEMIBOLD)
+            .fontColor(this.accentColorStore)
+        }
+        .constraintSize({ minHeight: 36 })
+        .padding({ left: 14, right: 14 })
+        .borderRadius(8)
+        .backgroundColor(accentSoftBg(this.accentColorStore))
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .onClick((): void => { this.restoreConflictBackup(); })
+
+        Row() {
+          Text('忽略')
+            .fontSize(13)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK3)
+        }
+        .constraintSize({ minHeight: 36 })
+        .padding({ left: 12, right: 12 })
+        .borderRadius(8)
+        .backgroundColor(SURFACE2)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .onClick((): void => { this.dismissConflictBackup(); })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+  }
+
   build(): void {
     Stack() {
       ForEach([this.themeEpoch], (_e: number): void => {
@@ -492,6 +617,11 @@ struct AgentSoulPage {
             Column() {
               CardGroup({ radius: 18, stroke: true, content: (): void => { this.IdentitySummaryCard(); } })
                 .margin({ left: GUTTER, right: GUTTER, top: 6 })
+
+              if (this.conflictBackup !== null) {
+                CardGroup({ radius: 16, stroke: true, content: (): void => { this.ConflictBackupBanner(); } })
+                  .margin({ left: GUTTER, right: GUTTER, top: 10 })
+              }
 
               if (this.notice.length > 0) {
                 Text(this.notice)
