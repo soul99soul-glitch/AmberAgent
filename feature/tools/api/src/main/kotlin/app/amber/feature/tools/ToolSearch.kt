@@ -69,7 +69,7 @@ fun createToolSearchTool(
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("query", stringProp("Required. What capability you need, e.g. \"read PDF\", \"call Feishu MCP\", \"webview click\", \"截图\", or an exact tool name from tools_list."))
-                put("category", stringProp("Optional category filter, e.g. workspace, terminal, web, webview, webmount, screen, system, memory, context, subagent, model_council, mcp, office, skill."))
+                put("category", stringProp("Optional category filter, e.g. workspace, terminal, web, webview, webmount, screen, system, memory, context, cron, subagent, model_council, mcp, office, skill."))
                 put("limit", buildJsonObject {
                     put("type", "integer")
                     put("description", "Maximum tools to expose. Defaults to 5; capped at 20.")
@@ -98,6 +98,7 @@ fun createToolSearchTool(
         - `tools_list` is only a debug/catalog view. A hidden tool listed by `tools_list` is not callable until `$TOOL_SEARCH_TOOL_NAME` exposes it.
         - If you used `tools_list` to identify a tool name, call `$TOOL_SEARCH_TOOL_NAME` again with that exact tool name, then execute a name from `expanded_tools` on the next step.
         - For app theme generation or refinement (主题、换肤), search for theme_pack tools, read theme_pack_status, then prepare via theme_pack_import. Use base_id=current and only changed fields for refinements; the user confirms 套用 to save a try-on.
+        - For on-device proactive tasks (主动任务、定时任务、定时提醒、自动巡检、自驱心跳), search category `cron` to expose `cron_task_*` (fixed schedules) and `proactive_checkin_*` (interval auto check-in).
         - Resident tools currently stay visible without search: $residentCount core tools plus discovered tools.
         """.trimIndent()
     },
@@ -376,6 +377,36 @@ class ToolSearchIndex(
         }
         if (name.startsWith("agent_soul_")) {
             addAll(listOf("形象人设", "人设", "角色", "性格", "称呼", "口吻", "soul", "persona"))
+        }
+        if (name.startsWith("cron_task_")) {
+            addAll(
+                listOf(
+                    "主动任务", "定时任务", "定时提醒", "计划任务", "周期任务", "闹钟任务",
+                    "每天提醒", "定时执行", "定时汇报", "晨报", "简报", "复盘",
+                    "cron", "schedule", "scheduled task", "proactive", "recurring",
+                ),
+            )
+            when (name) {
+                "cron_task_list" -> addAll(listOf("查看定时任务", "列出定时任务", "定时任务列表"))
+                "cron_task_create" -> addAll(listOf("新建定时任务", "创建定时任务", "设置定时任务", "添加定时任务", "设个定时任务"))
+                "cron_task_update" -> addAll(listOf("修改定时任务", "更新定时任务", "暂停定时任务", "开启定时任务", "关闭定时任务"))
+                "cron_task_delete" -> addAll(listOf("删除定时任务", "移除定时任务", "取消定时任务"))
+                "cron_task_run_now" -> addAll(listOf("立即运行定时任务", "立刻执行定时任务", "手动运行定时任务", "run now"))
+            }
+        }
+        if (name.startsWith("proactive_checkin_")) {
+            addAll(
+                listOf(
+                    "主动任务", "自动巡检", "自驱心跳", "定时巡检", "后台巡检", "主动巡检", "定期巡检",
+                    "心跳", "免打扰", "静默时段", "每日上限", "电量保护", "巡检指令", "巡检频率",
+                    "proactive", "check-in", "checkin", "heartbeat", "auto check-in", "schedule",
+                ),
+            )
+            when (name) {
+                "proactive_checkin_status" -> addAll(listOf("查看自动巡检", "巡检状态", "自动巡检状态", "心跳状态"))
+                "proactive_checkin_configure" -> addAll(listOf("打开自动巡检", "开启自动巡检", "关闭自动巡检", "设置自动巡检", "配置自动巡检", "修改自动巡检", "调整自动巡检"))
+                "proactive_checkin_run_now" -> addAll(listOf("立即巡检", "马上巡检", "立即运行自动巡检", "触发自动巡检", "手动巡检", "run now"))
+            }
         }
     }
 

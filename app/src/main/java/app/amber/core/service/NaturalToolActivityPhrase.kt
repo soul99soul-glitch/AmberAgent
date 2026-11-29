@@ -154,6 +154,15 @@ internal fun describeToolActivityNaturally(
             "delete" -> "正在整理记忆"
             else -> "正在翻翻记忆"
         }
+        // Proactive tasks (scheduled cron tasks & automatic check-in)
+        "cron_task_list" -> "正在查看定时任务"
+        "cron_task_create" -> "正在设置定时任务"
+        "cron_task_update" -> "正在修改定时任务"
+        "cron_task_delete" -> "正在删除定时任务"
+        "cron_task_run_now" -> "正在运行定时任务"
+        "proactive_checkin_status" -> "正在查看自动巡检"
+        "proactive_checkin_configure" -> "正在调整自动巡检"
+        "proactive_checkin_run_now" -> "正在触发自动巡检"
         // Utilities
         "clipboard_tool" -> "正在查看剪贴板"
         "get_time_info" -> "正在核对时间"
@@ -182,6 +191,8 @@ internal fun describeToolActivityNaturally(
                 normalized.startsWith("bilibili_") ||
                 normalized.startsWith("zhihu_") ||
                 normalized.startsWith("feishu_docs_") -> "正在浏览网页内容"
+            normalized.startsWith("cron_task_") -> "正在处理定时任务"
+            normalized.startsWith("proactive_checkin_") -> "正在处理自动巡检"
             normalized.startsWith("file_") || normalized.startsWith("icloud_") -> "正在翻看资料"
             normalized.startsWith("terminal_") || normalized.startsWith("ssh_") -> "正在后台处理中"
             else -> "正在帮你处理中"

@@ -5,6 +5,7 @@ import app.amber.ai.core.Tool
 import app.amber.core.model.LocalToolOption
 import app.amber.feature.system.AgentPermissionBroker
 import app.amber.feature.tools.AgentCronTools
+import app.amber.feature.tools.LocalHeartbeatTools
 import app.amber.feature.tools.ICloudDriveTools
 import app.amber.feature.tools.ExternalFileTools
 import app.amber.feature.webmount.tools.WebMountLocalTools
@@ -35,6 +36,7 @@ class LocalTools(
     private val webViewOperationStore: WebViewOperationStore,
     private val iCloudDriveTools: ICloudDriveTools,
     private val agentCronTools: AgentCronTools,
+    private val localHeartbeatTools: LocalHeartbeatTools,
     private val webMountTools: WebMountLocalTools,
     private val settingsStore: SettingsAggregator,
     private val imageGenerationTools: ImageGenerationLocalTools,
@@ -151,6 +153,7 @@ class LocalTools(
         tools.add(healthSummaryTool)
         tools.addAll(reminderTools.getTools())
         tools.addAll(agentCronTools.getTools())
+        tools.addAll(localHeartbeatTools.getTools())
         tools.add(runPlanUpdateTool)
         tools.add(agentPromptConfigTool)
 

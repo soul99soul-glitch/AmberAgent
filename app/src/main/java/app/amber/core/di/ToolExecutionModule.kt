@@ -45,6 +45,7 @@ val toolExecutionModule = module {
             webViewOperationStore = get(),
             iCloudDriveTools = get(),
             agentCronTools = get(),
+            localHeartbeatTools = get(),
             webMountTools = get(),
             settingsStore = get(),
             imageGenerationTools = get(),

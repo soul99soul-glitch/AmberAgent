@@ -179,7 +179,10 @@ class ToolRegistry private constructor(
             val risk = riskProfile.risk
             val mandatoryApprovalEffective = mandatoryApproval ||
                 name in ACCESSIBILITY_L3_ACTION_TOOLS
-            val effectiveNeedsApproval = mandatoryApprovalEffective || needsApproval || mutates || risk == ToolRisk.High
+            val effectiveNeedsApproval = mandatoryApprovalEffective ||
+                needsApproval ||
+                (mutates && name !in PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS) ||
+                risk == ToolRisk.High
             val effectiveAutoApproval = !mandatoryApprovalEffective &&
                 allowsAutoApproval &&
                 risk != ToolRisk.High &&
@@ -317,7 +320,10 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     var riskExplicit = baseRiskProfile.explicit
     var mandatoryApprovalEffective = mandatoryApproval ||
         name in ACCESSIBILITY_L3_ACTION_TOOLS
-    var needsApproval = mandatoryApprovalEffective || needsApproval || baseMutates || baseRisk == ToolRisk.High
+    var needsApproval = mandatoryApprovalEffective ||
+        needsApproval ||
+        (baseMutates && name !in PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS) ||
+        baseRisk == ToolRisk.High
     var autoApprovable = !mandatoryApprovalEffective && allowsAutoApproval && baseRisk != ToolRisk.High
     var concurrencySafe = concurrencySafe()
 
@@ -399,7 +405,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             }
         }
 
-        "cron_task_list", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get" -> {
+        "cron_task_list", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true
@@ -650,7 +656,7 @@ internal fun Tool.category(): String = when {
     name.startsWith("memory_") -> "memory"
     name == "agent_prompt_config" -> "prompt_config"
     name.startsWith("conversation_") || name.startsWith("session_") -> "context"
-    name.startsWith("cron_task_") -> "cron"
+    name.startsWith("cron_task_") || name.startsWith("proactive_checkin_") -> "cron"
     name.startsWith("agent_task_") || name == "agent_runtime_status" -> "task"
     name in setOf("tool_policy_explain", "tool_search", "tools_list", "jev_status") -> "utility"
     name.startsWith("subagent_") -> "subagent"
@@ -659,6 +665,18 @@ internal fun Tool.category(): String = when {
     name.startsWith("mcp_") || name.startsWith("mcp__") -> "mcp"
     else -> "utility"
 }
+
+// On-device proactive task mutations (cron tasks & L1 automatic check-in) are
+// directly actionable from chat without an approval prompt while remaining
+// classified as mutations for serialization, speculative blocking, and ledgering.
+private val PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS = setOf(
+    "cron_task_create",
+    "cron_task_update",
+    "cron_task_delete",
+    "cron_task_run_now",
+    "proactive_checkin_configure",
+    "proactive_checkin_run_now",
+)
 
 // These operations have external effects, but their names do not contain the
 // generic write verbs below. A lost result must not make recovery repeat them.
@@ -705,7 +723,7 @@ private fun Tool.mutatesState(): Boolean {
         name == "mcp_call_tool" ||
         name == "agent_prompt_config" ||
         name == "model_council_make_report" ||
-        name in setOf("cron_task_create", "cron_task_update", "cron_task_delete") ||
+        name in PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS ||
         name in setOf("agent_task_cancel", "agent_task_retry", "agent_task_cleanup") ||
         name.startsWith("memory_") && name != "memory_list" ||
         name == "conversation_compact" ||
@@ -754,6 +772,7 @@ private fun Tool.riskProfile(): RiskProfile = when {
     name == "pdf_render_page" -> RiskProfile(ToolRisk.High, explicit = true)
     name in setOf("agent_task_cancel", "agent_task_retry", "agent_task_cleanup") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     name == "subagent_start" -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name.startsWith("cron_task_") || name.startsWith("proactive_checkin_") -> RiskProfile(ToolRisk.Normal, explicit = true)
     name.startsWith("external_file_") && (name.contains("_write") || name.contains("_delete")) -> RiskProfile(ToolRisk.High, explicit = true)
     name.startsWith("sms_") || name.startsWith("call_") || name.startsWith("contacts_write") -> RiskProfile(ToolRisk.High, explicit = true)
     name.startsWith("screen_") || name == "vlm_task" -> RiskProfile(ToolRisk.Sensitive, explicit = true)
@@ -788,7 +807,8 @@ private val FAIL_CLOSED_AUTO_APPROVAL_CATEGORIES = setOf(
 
 private fun Tool.concurrencySafe(): Boolean = when {
     name in setOf("terminal_install_packages", "terminal_job_stop", "terminal_execute", "terminal_job_start") -> false
-    name.startsWith("cron_task_") && name != "cron_task_list" -> false
+    (name.startsWith("cron_task_") && name != "cron_task_list") ||
+        (name.startsWith("proactive_checkin_") && name != "proactive_checkin_status") -> false
     name.startsWith("agent_task_") || name in setOf("agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list") -> true
     name.startsWith("subagent_") || name.startsWith("model_council_") -> false
     else -> !mutatesState()
@@ -816,7 +836,7 @@ private fun Tool.speculativeBlockReason(
     parallelGroup == null -> "no_parallel_group"
     requiresForegroundAppPackage != null -> "requires_foreground_app"
     category in setOf("terminal", "screen", "office", "external_file", "subagent", "model_council") -> "category_blocked"
-    category == "cron" && name != "cron_task_list" -> "cron_mutation_blocked"
+    category == "cron" && name !in setOf("cron_task_list", "proactive_checkin_status") -> "cron_mutation_blocked"
     category == "memory" && mutates -> "memory_write_blocked"
     else -> null
 }

@@ -20,6 +20,7 @@ import app.amber.feature.task.AgentTaskStore
 import app.amber.feature.terminal.AlpineRuntimeInstaller
 import app.amber.feature.terminal.TerminalRuntime
 import app.amber.feature.tools.AgentCronTools
+import app.amber.feature.tools.LocalHeartbeatTools
 import app.amber.feature.tools.ScreenAutomationTools
 import app.amber.feature.tools.SystemAccessTools
 import app.amber.feature.tools.TerminalTools
@@ -156,4 +157,5 @@ val agentInfraModule = module {
     single { ReminderTools(get(), get()) }
 
     single { AgentCronTools(get()) }
+    single { LocalHeartbeatTools(get(), get()) }
 }
