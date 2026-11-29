@@ -40,6 +40,7 @@ import app.amber.feature.ui.theme.LocalThemeDesign
 internal fun SettingSectionTitle(
     text: String,
     modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     val colors = workspaceColors()
     Row(
@@ -56,6 +57,7 @@ internal fun SettingSectionTitle(
                 .height(1.dp)
                 .background(colors.hairline),
         )
+        trailing?.invoke()
     }
 }
 
@@ -68,6 +70,7 @@ internal fun SettingSectionTitle(
 internal fun SettingCardGroup(
     title: String,
     modifier: Modifier = Modifier,
+    headerTrailing: (@Composable () -> Unit)? = null,
     content: @Composable CardGroupScope.() -> Unit,
 ) {
     val colors = workspaceColors()
@@ -95,6 +98,7 @@ internal fun SettingCardGroup(
         SettingSectionTitle(
             text = title,
             modifier = Modifier.padding(top = 10.dp),
+            trailing = headerTrailing,
         )
         CardGroup(
             modifier = shadowModifier,

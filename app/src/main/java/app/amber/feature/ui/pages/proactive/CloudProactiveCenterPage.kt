@@ -1,5 +1,6 @@
 package app.amber.feature.ui.pages.proactive
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,8 +35,8 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -66,17 +67,22 @@ import app.amber.feature.ui.components.ui.WorkspaceTopBar
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.pages.setting.CloudHeartbeatSettingsCard
-import app.amber.feature.ui.pages.setting.ExperimentNote
-import app.amber.feature.ui.pages.setting.ExperimentSectionCard
-import com.composables.icons.lucide.AlarmClock
+import app.amber.feature.ui.pages.setting.SettingCardGroup
+import app.amber.feature.ui.pages.setting.SettingPageHorizontalInset
+import app.amber.feature.ui.pages.setting.SettingTileIcon
+import app.amber.feature.ui.pages.setting.settingSingleLine
+import app.amber.feature.ui.pages.setting.settingTwoLine
+import app.amber.feature.ui.theme.LocalAmberTokens
+import app.amber.feature.ui.theme.LocalAmberType
+import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.Cloud
 import com.composables.icons.lucide.Github
-import com.composables.icons.lucide.Info
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.RefreshCw
 import com.composables.icons.lucide.Trash2
+import org.koin.androidx.compose.koinViewModel
 import java.text.DateFormat
 import java.util.Date
-import org.koin.androidx.compose.koinViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -151,67 +157,45 @@ internal fun CloudProactiveCenterBody(
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("proactive-center-list"),
-                contentPadding = contentPadding + PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = contentPadding + PaddingValues(
+                    horizontal = SettingPageHorizontalInset,
+                    vertical = 8.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // Part 1: On-device Proactive Tasks & L1 Self-Driven Heartbeat (always available, paired or not)
-                item("local_group_header") {
-                    ProactiveGroupHeader(title = stringResource(R.string.proactive_section_local_group))
-                }
+                // Part 1: On-device Scheduled Tasks & Auto Check-in
                 localProactiveTasksItems(
                     onOpenConversation = { conversationId ->
                         navController.navigate(Screen.Chat(conversationId))
                     },
                 )
 
-                // Part 2: Cloud Proactive Heartbeat & Follow-Ups
-                item("cloud_group_header") {
-                    ProactiveGroupHeader(
-                        title = stringResource(R.string.proactive_section_cloud_group),
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-
+                // Part 2: Cloud Proactive Follow-Ups
                 if (!state.isPaired) {
                     item("cloud_unpaired") {
-                        ExperimentSectionCard(title = stringResource(R.string.proactive_center_unpaired_title)) {
-                            ExperimentNote(text = stringResource(R.string.proactive_center_unpaired_body))
-                            Button(
-                                onClick = {
-                                    navController.navigate(Screen.SettingExperimentalMacGateway)
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
-                                Text(stringResource(R.string.proactive_center_go_pair))
-                            }
-                        }
+                        CloudUnpairedEntryCard(
+                            onPair = { navController.navigate(Screen.SettingExperimentalMacGateway) },
+                        )
                     }
                     return@LazyColumn
                 }
 
-                // Top guidance banner for cloud proactive
-                item("chat_hint") {
-                    ChatCreationHintBanner()
-                }
-
-                // Inline notice / unsupported warning
                 state.notice?.let { notice ->
                     item("notice") {
                         NoticeBanner(notice = notice)
                     }
                 }
 
-                // Initial loading or blocking load error
                 val summary = state.summary
                 if (state.loading && summary == null) {
                     item("loading") {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 36.dp),
+                                .padding(vertical = 28.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            CircularProgressIndicator()
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                         }
                     }
                     return@LazyColumn
@@ -220,16 +204,27 @@ internal fun CloudProactiveCenterBody(
                 val loadError = state.loadError
                 if (summary == null && loadError != null) {
                     item("load_error") {
-                        ExperimentSectionCard(title = stringResource(R.string.proactive_center_title)) {
-                            ExperimentNote(
-                                text = describeProactiveError(loadError),
-                                error = true,
-                            )
-                            Button(
-                                onClick = { vm.loadSummary(isRefresh = false) },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
-                                Text(stringResource(R.string.proactive_detail_retry))
+                        SettingCardGroup(title = stringResource(R.string.proactive_section_cloud_group)) {
+                            rawItem {
+                                val workspace = workspaceColors()
+                                val type = LocalAmberType.current
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = describeProactiveError(loadError),
+                                        style = type.secondary,
+                                        color = workspace.red,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { vm.loadSummary(isRefresh = false) }) {
+                                        Text(stringResource(R.string.proactive_detail_retry))
+                                    }
+                                }
                             }
                         }
                     }
@@ -238,7 +233,6 @@ internal fun CloudProactiveCenterBody(
 
                 if (summary == null) return@LazyColumn
 
-                // 1. P2 Upcoming Reminders (Wakeups)
                 item("wakeups") {
                     WakeupsSection(
                         wakeups = summary.wakeups,
@@ -248,7 +242,6 @@ internal fun CloudProactiveCenterBody(
                     )
                 }
 
-                // 2. P1+P2 Restraint & Daily Pulse
                 item("restraint") {
                     RestraintAndPulseSection(
                         restraint = summary.restraint,
@@ -270,7 +263,6 @@ internal fun CloudProactiveCenterBody(
                     )
                 }
 
-                // 2b. M3 Heartbeat & Auto-Reaction Settings
                 item("heartbeat") {
                     CloudHeartbeatSettingsCard(
                         restraint = summary.restraint,
@@ -298,7 +290,6 @@ internal fun CloudProactiveCenterBody(
                     )
                 }
 
-                // 3. P1+P3 Monitors + GitHub Release quick subscribe
                 item("monitors") {
                     MonitorsSection(
                         monitors = summary.monitors,
@@ -318,7 +309,6 @@ internal fun CloudProactiveCenterBody(
                     )
                 }
 
-                // 4. P1 Webhooks
                 item("webhooks") {
                     WebhooksSection(
                         webhooks = summary.webhooks,
@@ -329,7 +319,6 @@ internal fun CloudProactiveCenterBody(
                     )
                 }
 
-                // 5. P1 Muted Topics
                 item("muted_topics") {
                     MutedTopicsSection(
                         mutedTopics = summary.restraint.mutedTopics,
@@ -339,9 +328,21 @@ internal fun CloudProactiveCenterBody(
                     )
                 }
 
-                // 6. P1-P3 Recent Runs
                 item("recent_runs") {
                     RecentRunsSection(runs = summary.recentRuns)
+                }
+
+                item("chat_hint") {
+                    val workspace = workspaceColors()
+                    val type = LocalAmberType.current
+                    Text(
+                        text = stringResource(R.string.proactive_center_chat_hint),
+                        style = type.meta,
+                        color = workspace.faint,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                    )
                 }
             }
         }
@@ -378,7 +379,7 @@ internal fun CloudProactiveCenterBody(
                         pendingDeleteMonitor = null
                         vm.deleteMonitor(monitor.id)
                     },
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.proactive_center_monitor_delete),
@@ -389,7 +390,7 @@ internal fun CloudProactiveCenterBody(
             dismissButton = {
                 TextButton(
                     onClick = { pendingDeleteMonitor = null },
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text(stringResource(R.string.proactive_center_cancel))
                 }
@@ -415,7 +416,7 @@ internal fun CloudProactiveCenterBody(
                         pendingDeleteWebhook = null
                         vm.deleteWebhook(webhook.id)
                     },
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.proactive_center_monitor_delete),
@@ -426,7 +427,7 @@ internal fun CloudProactiveCenterBody(
             dismissButton = {
                 TextButton(
                     onClick = { pendingDeleteWebhook = null },
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text(stringResource(R.string.proactive_center_cancel))
                 }
@@ -436,37 +437,50 @@ internal fun CloudProactiveCenterBody(
 }
 
 @Composable
-private fun ChatCreationHintBanner() {
-    val scheme = MaterialTheme.colorScheme
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = scheme.primaryContainer.copy(alpha = 0.55f),
-        contentColor = scheme.onPrimaryContainer,
-        border = BorderStroke(1.dp, scheme.primary.copy(alpha = 0.2f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.Top,
-        ) {
-            Icon(
-                imageVector = Lucide.Info,
-                contentDescription = null,
-                modifier = Modifier
-                    .padding(top = 2.dp)
-                    .size(16.dp),
-            )
-            Text(
-                text = stringResource(R.string.proactive_center_chat_hint),
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
+private fun CloudUnpairedEntryCard(onPair: () -> Unit) {
+    val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
+
+    SettingCardGroup(title = stringResource(R.string.proactive_section_cloud_group)) {
+        item(
+            onClick = onPair,
+            modifier = Modifier.settingTwoLine(),
+            leadingContent = { SettingTileIcon(Lucide.Cloud) },
+            headlineContent = { Text(stringResource(R.string.proactive_center_unpaired_title)) },
+            supportingContent = {
+                Text(
+                    text = stringResource(R.string.proactive_center_unpaired_body),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            trailingContent = {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.proactive_center_go_pair),
+                        style = type.meta.copy(fontWeight = FontWeight.Medium),
+                        color = tokens.accentLabel,
+                    )
+                    Icon(
+                        imageVector = Lucide.ChevronRight,
+                        contentDescription = null,
+                        tint = workspace.faint,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            },
+        )
     }
 }
 
 @Composable
 private fun NoticeBanner(notice: ProactiveCenterNotice) {
+    val workspace = workspaceColors()
+    val type = LocalAmberType.current
     val isError = notice is ProactiveCenterNotice.Error || notice is ProactiveCenterNotice.UnsupportedFeature
     val text = when (notice) {
         ProactiveCenterNotice.Saved -> stringResource(R.string.proactive_center_saved)
@@ -480,7 +494,18 @@ private fun NoticeBanner(notice: ProactiveCenterNotice) {
             stringResource(R.string.proactive_center_error_unsupported)
         is ProactiveCenterNotice.Error -> describeProactiveError(notice.error)
     }
-    ExperimentNote(text = text, error = isError)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = if (isError) workspace.redContainer else workspace.greenContainer,
+    ) {
+        Text(
+            text = text,
+            style = type.secondary,
+            color = if (isError) workspace.red else workspace.green,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        )
+    }
 }
 
 @Composable
@@ -491,13 +516,27 @@ private fun WakeupsSection(
     onCancelWakeup: (String) -> Unit,
 ) {
     val workspace = workspaceColors()
-    ExperimentSectionCard(title = stringResource(R.string.proactive_center_section_wakeups)) {
+    val type = LocalAmberType.current
+    SettingCardGroup(title = stringResource(R.string.proactive_center_section_wakeups)) {
         if (unsupported) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_error_unsupported), error = true)
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_error_unsupported),
+                    style = type.secondary,
+                    color = workspace.red,
+                )
+            }
         }
         if (wakeups.isEmpty()) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_wakeups_empty))
-            return@ExperimentSectionCard
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_wakeups_empty),
+                    style = type.secondary,
+                    color = workspace.muted,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
+            return@SettingCardGroup
         }
         wakeups.forEach { wakeup ->
             val busy = "wakeup:${wakeup.id}" in mutatingKeys
@@ -509,68 +548,51 @@ private fun WakeupsSection(
                     stringResource(R.string.proactive_center_wakeup_source_agent)
                 }
             }
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = workspace.row,
-                border = BorderStroke(1.dp, workspace.hairline),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Lucide.AlarmClock,
-                            contentDescription = null,
-                            tint = workspace.muted,
-                            modifier = Modifier.size(16.dp),
-                        )
+            item(
+                modifier = Modifier.settingTwoLine(),
+                headlineContent = {
+                    Text(
+                        text = wakeup.title.ifBlank { wakeup.id },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                supportingContent = {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = wakeup.title.ifBlank { wakeup.id },
-                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                            color = workspace.ink,
-                            modifier = Modifier.weight(1f),
+                            text = buildString {
+                                append(sourceLabel)
+                                if (wakeup.triggerAtEpochMs > 0L) {
+                                    append(" · ")
+                                    append(formatDateTime(wakeup.triggerAtEpochMs))
+                                }
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        SmallTagPill(text = sourceLabel)
-                        if (wakeup.triggerAtEpochMs > 0L) {
-                            SmallTagPill(text = formatDateTime(wakeup.triggerAtEpochMs))
+                        if (wakeup.detail.isNotBlank()) {
+                            Text(
+                                text = wakeup.detail,
+                                style = type.meta,
+                                color = workspace.faint,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
-                    if (wakeup.detail.isNotBlank()) {
-                        Text(
-                            text = wakeup.detail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = workspace.muted,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
+                },
+                trailingContent = {
+                    TextButton(
+                        onClick = { onCancelWakeup(wakeup.id) },
+                        enabled = !busy,
+                        modifier = Modifier
+                            .heightIn(min = 40.dp)
+                            .testTag("proactive-wakeup-cancel-${wakeup.id}"),
                     ) {
-                        OutlinedButton(
-                            onClick = { onCancelWakeup(wakeup.id) },
-                            enabled = !busy,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("proactive-wakeup-cancel-${wakeup.id}"),
-                        ) {
-                            Text(stringResource(R.string.proactive_center_wakeup_cancel))
-                        }
+                        Text(stringResource(R.string.proactive_center_wakeup_cancel))
                     }
-                }
-            }
+                },
+            )
         }
     }
 }
@@ -595,137 +617,161 @@ private fun RestraintAndPulseSection(
     onSaveTimes: () -> Unit,
 ) {
     val workspace = workspaceColors()
-    ExperimentSectionCard(title = stringResource(R.string.proactive_center_section_restraint)) {
+    val type = LocalAmberType.current
+    SettingCardGroup(title = stringResource(R.string.proactive_center_section_restraint)) {
         if (restraintUnsupported || p2Unsupported) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_error_unsupported), error = true)
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_error_unsupported),
+                    style = type.secondary,
+                    color = workspace.red,
+                )
+            }
         }
 
-        // Quiet hours toggle
-        ToggleRow(
-            title = stringResource(R.string.proactive_center_quiet_hours),
-            subtitle = stringResource(R.string.proactive_center_quiet_hours_desc),
-            checked = restraint.quietHoursEnabled,
-            enabled = "restraint:quietHoursEnabled" !in mutatingKeys,
-            onCheckedChange = onQuietHoursToggle,
+        item(
+            modifier = Modifier.settingTwoLine(),
+            headlineContent = { Text(stringResource(R.string.proactive_center_quiet_hours)) },
+            supportingContent = { Text(stringResource(R.string.proactive_center_quiet_hours_desc)) },
+            trailingContent = {
+                Switch(
+                    checked = restraint.quietHoursEnabled,
+                    onCheckedChange = {
+                        if ("restraint:quietHoursEnabled" !in mutatingKeys) onQuietHoursToggle(it)
+                    },
+                )
+            },
         )
 
-        // Quiet hours start/end inputs
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedTextField(
-                value = quietStartDraft,
-                onValueChange = onQuietStartChanged,
-                label = { Text(stringResource(R.string.proactive_center_quiet_start)) },
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-            )
-            OutlinedTextField(
-                value = quietEndDraft,
-                onValueChange = onQuietEndChanged,
-                label = { Text(stringResource(R.string.proactive_center_quiet_end)) },
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-            )
+        AnimatedVisibility(visible = restraint.quietHoursEnabled) {
+            this@SettingCardGroup.rawItem {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = quietStartDraft,
+                        onValueChange = onQuietStartChanged,
+                        label = { Text(stringResource(R.string.proactive_center_quiet_start)) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = quietEndDraft,
+                        onValueChange = onQuietEndChanged,
+                        label = { Text(stringResource(R.string.proactive_center_quiet_end)) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
 
-        // Daily push limit stepper (1..100)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
+        item(
+            modifier = Modifier.settingTwoLine(),
+            headlineContent = { Text(stringResource(R.string.proactive_center_daily_cap)) },
+            supportingContent = {
                 Text(
-                    text = stringResource(R.string.proactive_center_daily_cap),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = workspace.ink,
-                )
-                Text(
-                    text = stringResource(
+                    stringResource(
                         R.string.proactive_center_daily_cap_usage,
                         restraint.pushesToday,
                         restraint.dailyMaxPushes,
                         restraint.remainingToday,
                     ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = workspace.muted,
+                )
+            },
+            trailingContent = {
+                val capBusy = "restraint:dailyMaxPushes" in mutatingKeys
+                CompactStepper(
+                    value = restraint.dailyMaxPushes,
+                    canDecrease = !capBusy && restraint.dailyMaxPushes > ProactiveCenterSession.MIN_DAILY_MAX_PUSHES,
+                    canIncrease = !capBusy && restraint.dailyMaxPushes < ProactiveCenterSession.MAX_DAILY_MAX_PUSHES,
+                    onDecrease = { onDailyMaxPushesChanged(restraint.dailyMaxPushes - 1) },
+                    onIncrease = { onDailyMaxPushesChanged(restraint.dailyMaxPushes + 1) },
+                )
+            },
+        )
+
+        item(
+            modifier = Modifier.settingTwoLine(),
+            headlineContent = { Text(stringResource(R.string.proactive_center_pulse)) },
+            supportingContent = {
+                Text(
+                    if (restraint.bufferedPulseCount > 0) {
+                        stringResource(R.string.proactive_center_pulse_desc) + " · " +
+                            stringResource(R.string.proactive_center_pulse_buffered, restraint.bufferedPulseCount)
+                    } else {
+                        stringResource(R.string.proactive_center_pulse_desc)
+                    },
+                )
+            },
+            trailingContent = {
+                Switch(
+                    checked = restraint.pulseEnabled,
+                    onCheckedChange = {
+                        if ("restraint:pulseEnabled" !in mutatingKeys) onPulseToggle(it)
+                    },
+                )
+            },
+        )
+
+        AnimatedVisibility(visible = restraint.pulseEnabled) {
+            this@SettingCardGroup.rawItem {
+                OutlinedTextField(
+                    value = pulseTimeDraft,
+                    onValueChange = onPulseTimeChanged,
+                    label = { Text(stringResource(R.string.proactive_center_pulse_time)) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
                 )
             }
-            val capBusy = "restraint:dailyMaxPushes" in mutatingKeys
-            OutlinedButton(
-                onClick = { onDailyMaxPushesChanged(restraint.dailyMaxPushes - 1) },
-                enabled = !capBusy && restraint.dailyMaxPushes > ProactiveCenterSession.MIN_DAILY_MAX_PUSHES,
-                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp),
-            ) {
-                Text("-")
-            }
-            Text(
-                text = restraint.dailyMaxPushes.toString(),
-                style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
-                color = workspace.ink,
-            )
-            OutlinedButton(
-                onClick = { onDailyMaxPushesChanged(restraint.dailyMaxPushes + 1) },
-                enabled = !capBusy && restraint.dailyMaxPushes < ProactiveCenterSession.MAX_DAILY_MAX_PUSHES,
-                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp),
-            ) {
-                Text("+")
+        }
+
+        if (restraint.quietHoursEnabled || restraint.pulseEnabled) {
+            rawItem {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (scheduleValidationError) {
+                        Text(
+                            text = stringResource(R.string.proactive_center_invalid_time),
+                            style = type.meta,
+                            color = workspace.red,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            onClick = onSaveTimes,
+                            enabled = "restraint:schedule" !in mutatingKeys,
+                            modifier = Modifier.heightIn(min = 40.dp),
+                        ) {
+                            Text(stringResource(R.string.proactive_center_save_schedule))
+                        }
+                    }
+                }
             }
         }
 
-        // Daily Pulse toggle & time (P2)
-        ToggleRow(
-            title = stringResource(R.string.proactive_center_pulse),
-            subtitle = if (restraint.bufferedPulseCount > 0) {
-                stringResource(R.string.proactive_center_pulse_desc) + " · " +
-                    stringResource(R.string.proactive_center_pulse_buffered, restraint.bufferedPulseCount)
-            } else {
-                stringResource(R.string.proactive_center_pulse_desc)
+        item(
+            modifier = Modifier.settingTwoLine(),
+            headlineContent = { Text(stringResource(R.string.proactive_center_commitment)) },
+            supportingContent = { Text(stringResource(R.string.proactive_center_commitment_desc)) },
+            trailingContent = {
+                Switch(
+                    checked = restraint.commitmentExtractionEnabled,
+                    onCheckedChange = {
+                        if ("restraint:commitmentExtractionEnabled" !in mutatingKeys) onCommitmentToggle(it)
+                    },
+                )
             },
-            checked = restraint.pulseEnabled,
-            enabled = "restraint:pulseEnabled" !in mutatingKeys,
-            onCheckedChange = onPulseToggle,
-        )
-
-        OutlinedTextField(
-            value = pulseTimeDraft,
-            onValueChange = onPulseTimeChanged,
-            label = { Text(stringResource(R.string.proactive_center_pulse_time)) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        if (scheduleValidationError) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_invalid_time), error = true)
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-        ) {
-            Button(
-                onClick = onSaveTimes,
-                enabled = "restraint:schedule" !in mutatingKeys,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.proactive_center_save_schedule))
-            }
-        }
-
-        // Commitment extraction toggle (P2)
-        ToggleRow(
-            title = stringResource(R.string.proactive_center_commitment),
-            subtitle = stringResource(R.string.proactive_center_commitment_desc),
-            checked = restraint.commitmentExtractionEnabled,
-            enabled = "restraint:commitmentExtractionEnabled" !in mutatingKeys,
-            onCheckedChange = onCommitmentToggle,
         )
     }
 }
@@ -748,22 +794,23 @@ private fun MonitorsSection(
     onRequestDeleteMonitor: (CloudProactiveMonitorRecord) -> Unit,
 ) {
     val workspace = workspaceColors()
-    ExperimentSectionCard(title = stringResource(R.string.proactive_center_section_monitors)) {
+    val type = LocalAmberType.current
+    SettingCardGroup(title = stringResource(R.string.proactive_center_section_monitors)) {
         if (deliveryModeUnsupported || githubCreateUnsupported) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_error_unsupported), error = true)
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_error_unsupported),
+                    style = type.secondary,
+                    color = workspace.red,
+                )
+            }
         }
 
-        // Quick GitHub Release subscription form (P3)
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(10.dp),
-            color = workspace.row,
-            border = BorderStroke(1.dp, workspace.hairline),
-        ) {
+        rawItem {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(10.dp),
+                    .padding(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
@@ -774,11 +821,11 @@ private fun MonitorsSection(
                         imageVector = Lucide.Github,
                         contentDescription = null,
                         tint = workspace.ink,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(15.dp),
                     )
                     Text(
                         text = stringResource(R.string.proactive_center_github_title),
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        style = type.body.copy(fontWeight = FontWeight.Medium),
                         color = workspace.ink,
                     )
                 }
@@ -807,32 +854,31 @@ private fun MonitorsSection(
                         .fillMaxWidth()
                         .testTag("proactive-github-repo-input"),
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    FilterChip(
-                        selected = githubDeliveryMode == ProactiveContract.DELIVERY_MODE_IMMEDIATE,
-                        onClick = { onGithubDeliveryModeChanged(ProactiveContract.DELIVERY_MODE_IMMEDIATE) },
-                        label = { Text(stringResource(R.string.proactive_center_monitor_delivery_immediate)) },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    )
-                    FilterChip(
-                        selected = githubDeliveryMode == ProactiveContract.DELIVERY_MODE_DIGEST,
-                        onClick = { onGithubDeliveryModeChanged(ProactiveContract.DELIVERY_MODE_DIGEST) },
-                        label = { Text(stringResource(R.string.proactive_center_monitor_delivery_digest)) },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    )
-                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FilterChip(
+                            selected = githubDeliveryMode == ProactiveContract.DELIVERY_MODE_IMMEDIATE,
+                            onClick = { onGithubDeliveryModeChanged(ProactiveContract.DELIVERY_MODE_IMMEDIATE) },
+                            label = { Text(stringResource(R.string.proactive_center_monitor_delivery_immediate)) },
+                        )
+                        FilterChip(
+                            selected = githubDeliveryMode == ProactiveContract.DELIVERY_MODE_DIGEST,
+                            onClick = { onGithubDeliveryModeChanged(ProactiveContract.DELIVERY_MODE_DIGEST) },
+                            label = { Text(stringResource(R.string.proactive_center_monitor_delivery_digest)) },
+                        )
+                    }
                     Button(
                         onClick = onSubmitGithubMonitor,
                         enabled = !creatingGithubMonitor && githubRepoInput.isNotBlank() && githubValidationError == null,
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
+                            .heightIn(min = 40.dp)
                             .testTag("proactive-github-subscribe-btn"),
                     ) {
                         if (creatingGithubMonitor) {
@@ -850,8 +896,15 @@ private fun MonitorsSection(
         }
 
         if (monitors.isEmpty()) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_monitors_empty))
-            return@ExperimentSectionCard
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_monitors_empty),
+                    style = type.secondary,
+                    color = workspace.muted,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
+            return@SettingCardGroup
         }
 
         monitors.forEach { monitor ->
@@ -860,21 +913,16 @@ private fun MonitorsSection(
             val deleteBusy = "monitor:delete:${monitor.id}" in mutatingKeys
             val isDigest = monitor.deliveryMode.equals(ProactiveContract.DELIVERY_MODE_DIGEST, ignoreCase = true)
 
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = workspace.row,
-                border = BorderStroke(1.dp, workspace.hairline),
-            ) {
+            rawItem {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(10.dp),
+                        .padding(vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(
@@ -883,15 +931,17 @@ private fun MonitorsSection(
                         ) {
                             Text(
                                 text = monitor.title.ifBlank { monitor.url.ifBlank { monitor.id } },
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                style = type.body,
                                 color = workspace.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             if (monitor.url.isNotBlank()) {
                                 Text(
                                     text = monitor.url,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = type.secondary,
                                     color = workspace.muted,
-                                    maxLines = 2,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -903,7 +953,7 @@ private fun MonitorsSection(
                                         append(it)
                                     }
                                 },
-                                style = MaterialTheme.typography.labelSmall,
+                                style = type.meta,
                                 color = workspace.faint,
                             )
                         }
@@ -912,50 +962,48 @@ private fun MonitorsSection(
                             onCheckedChange = { if (!toggleBusy) onToggleMonitor(monitor.id, it) },
                         )
                     }
-
-                    FlowRow(
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        FilterChip(
-                            selected = !isDigest,
-                            enabled = !deliveryBusy,
-                            onClick = {
-                                if (isDigest) {
-                                    onChangeDeliveryMode(monitor.id, ProactiveContract.DELIVERY_MODE_IMMEDIATE)
-                                }
-                            },
-                            label = { Text(stringResource(R.string.proactive_center_monitor_delivery_immediate)) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        )
-                        FilterChip(
-                            selected = isDigest,
-                            enabled = !deliveryBusy,
-                            onClick = {
-                                if (!isDigest) {
-                                    onChangeDeliveryMode(monitor.id, ProactiveContract.DELIVERY_MODE_DIGEST)
-                                }
-                            },
-                            label = { Text(stringResource(R.string.proactive_center_monitor_delivery_digest)) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = !isDigest,
+                                enabled = !deliveryBusy,
+                                onClick = {
+                                    if (isDigest) {
+                                        onChangeDeliveryMode(monitor.id, ProactiveContract.DELIVERY_MODE_IMMEDIATE)
+                                    }
+                                },
+                                label = { Text(stringResource(R.string.proactive_center_monitor_delivery_immediate)) },
+                            )
+                            FilterChip(
+                                selected = isDigest,
+                                enabled = !deliveryBusy,
+                                onClick = {
+                                    if (!isDigest) {
+                                        onChangeDeliveryMode(monitor.id, ProactiveContract.DELIVERY_MODE_DIGEST)
+                                    }
+                                },
+                                label = { Text(stringResource(R.string.proactive_center_monitor_delivery_digest)) },
+                            )
+                        }
                         TextButton(
                             onClick = { onRequestDeleteMonitor(monitor) },
                             enabled = !deleteBusy,
-                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Icon(
                                 imageVector = Lucide.Trash2,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
+                                tint = workspace.red,
                                 modifier = Modifier
                                     .padding(end = 4.dp)
-                                    .size(15.dp),
+                                    .size(14.dp),
                             )
                             Text(
                                 text = stringResource(R.string.proactive_center_monitor_delete),
-                                color = MaterialTheme.colorScheme.error,
+                                color = workspace.red,
                             )
                         }
                     }
@@ -974,32 +1022,41 @@ private fun WebhooksSection(
     onRequestDeleteWebhook: (CloudProactiveWebhookRecord) -> Unit,
 ) {
     val workspace = workspaceColors()
-    ExperimentSectionCard(title = stringResource(R.string.proactive_center_section_webhooks)) {
+    val type = LocalAmberType.current
+    SettingCardGroup(title = stringResource(R.string.proactive_center_section_webhooks)) {
         if (unsupported) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_error_unsupported), error = true)
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_error_unsupported),
+                    style = type.secondary,
+                    color = workspace.red,
+                )
+            }
         }
         if (webhooks.isEmpty()) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_webhooks_empty))
-            return@ExperimentSectionCard
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_webhooks_empty),
+                    style = type.secondary,
+                    color = workspace.muted,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
+            return@SettingCardGroup
         }
         webhooks.forEach { webhook ->
             val toggleBusy = "webhook:toggle:${webhook.id}" in mutatingKeys
             val deleteBusy = "webhook:delete:${webhook.id}" in mutatingKeys
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = workspace.row,
-                border = BorderStroke(1.dp, workspace.hairline),
-            ) {
+            rawItem {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(
@@ -1008,13 +1065,13 @@ private fun WebhooksSection(
                         ) {
                             Text(
                                 text = webhook.name.ifBlank { webhook.id },
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                style = type.body,
                                 color = workspace.ink,
                             )
                             if (webhook.instruction.isNotBlank()) {
                                 Text(
                                     text = webhook.instruction,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = type.secondary,
                                     color = workspace.muted,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
@@ -1022,7 +1079,7 @@ private fun WebhooksSection(
                             }
                             Text(
                                 text = stringResource(R.string.proactive_center_webhook_triggers, webhook.triggerCount),
-                                style = MaterialTheme.typography.labelSmall,
+                                style = type.meta,
                                 color = workspace.faint,
                             )
                         }
@@ -1038,19 +1095,10 @@ private fun WebhooksSection(
                         TextButton(
                             onClick = { onRequestDeleteWebhook(webhook) },
                             enabled = !deleteBusy,
-                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
-                            Icon(
-                                imageVector = Lucide.Trash2,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier
-                                    .padding(end = 4.dp)
-                                    .size(15.dp),
-                            )
                             Text(
                                 text = stringResource(R.string.proactive_center_monitor_delete),
-                                color = MaterialTheme.colorScheme.error,
+                                color = workspace.red,
                             )
                         }
                     }
@@ -1068,51 +1116,57 @@ private fun MutedTopicsSection(
     onUnmute: (String) -> Unit,
 ) {
     val workspace = workspaceColors()
-    ExperimentSectionCard(title = stringResource(R.string.proactive_center_section_muted)) {
+    val type = LocalAmberType.current
+    SettingCardGroup(title = stringResource(R.string.proactive_center_section_muted)) {
         if (unsupported) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_error_unsupported), error = true)
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_error_unsupported),
+                    style = type.secondary,
+                    color = workspace.red,
+                )
+            }
         }
         if (mutedTopics.isEmpty()) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_muted_empty))
-            return@ExperimentSectionCard
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_muted_empty),
+                    style = type.secondary,
+                    color = workspace.muted,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
+            return@SettingCardGroup
         }
         mutedTopics.forEach { muted ->
             val busy = "unmute:${muted.topicKey}" in mutatingKeys
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
+            item(
+                modifier = Modifier.settingSingleLine(),
+                headlineContent = {
                     Text(
                         text = muted.topicKey,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        color = workspace.ink,
+                        style = type.body.copy(fontFamily = FontFamily.Monospace),
                     )
-                    if (muted.untilEpochMs > 0L) {
+                },
+                supportingContent = if (muted.untilEpochMs > 0L) {
+                    {
                         Text(
-                            text = stringResource(
+                            stringResource(
                                 R.string.proactive_center_muted_until,
                                 formatDateTime(muted.untilEpochMs),
                             ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = workspace.muted,
                         )
                     }
-                }
-                OutlinedButton(
-                    onClick = { onUnmute(muted.topicKey) },
-                    enabled = !busy,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text(stringResource(R.string.proactive_center_unmute))
-                }
-            }
+                } else null,
+                trailingContent = {
+                    TextButton(
+                        onClick = { onUnmute(muted.topicKey) },
+                        enabled = !busy,
+                    ) {
+                        Text(stringResource(R.string.proactive_center_unmute))
+                    }
+                },
+            )
         }
     }
 }
@@ -1122,111 +1176,56 @@ private fun RecentRunsSection(
     runs: List<CloudProactiveRunHistoryEntry>,
 ) {
     val workspace = workspaceColors()
-    ExperimentSectionCard(title = stringResource(R.string.proactive_center_section_runs)) {
+    val type = LocalAmberType.current
+    SettingCardGroup(title = stringResource(R.string.proactive_center_section_runs)) {
         if (runs.isEmpty()) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_runs_empty))
-            return@ExperimentSectionCard
+            rawItem {
+                Text(
+                    text = stringResource(R.string.proactive_center_runs_empty),
+                    style = type.secondary,
+                    color = workspace.muted,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
+            return@SettingCardGroup
         }
         runs.forEach { run ->
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = workspace.row,
-                border = BorderStroke(1.dp, workspace.hairline),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = run.title.ifBlank { run.topicKey.ifBlank { run.id } },
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            color = workspace.ink,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (run.outcome.isNotBlank()) {
-                            SmallTagPill(text = run.outcome)
+            item(
+                modifier = Modifier.settingTwoLine(),
+                headlineContent = {
+                    Text(
+                        text = run.title.ifBlank { run.topicKey.ifBlank { run.id } },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                supportingContent = {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (run.summary.isNotBlank()) {
+                            Text(
+                                text = run.summary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        val meta = buildString {
+                            if (run.timestampEpochMs > 0L) append(formatDateTime(run.timestampEpochMs))
+                            if (run.outcome.isNotBlank()) {
+                                if (isNotEmpty()) append(" · ")
+                                append(run.outcome)
+                            }
+                        }
+                        if (meta.isNotBlank()) {
+                            Text(
+                                text = meta,
+                                style = type.meta,
+                                color = workspace.faint,
+                            )
                         }
                     }
-                    if (run.summary.isNotBlank()) {
-                        Text(
-                            text = run.summary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = workspace.muted,
-                        )
-                    }
-                    if (run.timestampEpochMs > 0L) {
-                        Text(
-                            text = formatDateTime(run.timestampEpochMs),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = workspace.faint,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    val workspace = workspaceColors()
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = workspace.ink,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = workspace.muted,
+                },
             )
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = { if (enabled) onCheckedChange(it) },
-        )
-    }
-}
-
-@Composable
-private fun SmallTagPill(text: String) {
-    val workspace = workspaceColors()
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = workspace.paper,
-        border = BorderStroke(1.dp, workspace.hairline),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = workspace.muted,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-        )
     }
 }
 

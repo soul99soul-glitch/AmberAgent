@@ -7,35 +7,47 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -47,13 +59,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
@@ -79,21 +95,26 @@ import app.amber.feature.cron.CronSchedulePreset
 import app.amber.feature.cron.formatCronScheduleHumanReadable
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatConfig
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatDecisionCode
-import app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduleMode
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduler
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatStore
 import app.amber.feature.proactive.heartbeat.formatMinutesAsHHmm
 import app.amber.feature.proactive.heartbeat.parseHHmmToMinutes
 import app.amber.feature.ui.components.ai.pickerModelsByProvider
+import app.amber.feature.ui.components.ui.CardGroup
 import app.amber.feature.ui.components.ui.Switch
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalNavController
-import app.amber.feature.ui.pages.setting.ExperimentNote
-import app.amber.feature.ui.pages.setting.ExperimentSectionCard
-import com.composables.icons.lucide.Activity
-import com.composables.icons.lucide.AlarmClock
-import com.composables.icons.lucide.EllipsisVertical
+import app.amber.feature.ui.pages.setting.SettingCardGroup
+import app.amber.feature.ui.pages.setting.SettingSegmentedChoice
+import app.amber.feature.ui.pages.setting.settingSingleLine
+import app.amber.feature.ui.pages.setting.settingTwoLine
+import app.amber.feature.ui.theme.LocalAmberTokens
+import app.amber.feature.ui.theme.LocalAmberType
+import app.amber.feature.ui.theme.LocalThemeDesign
+import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.MessageSquare
+import com.composables.icons.lucide.Pencil
 import com.composables.icons.lucide.Play
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.Trash2
@@ -101,30 +122,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 import java.text.DateFormat
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import kotlin.uuid.Uuid
 
-@Composable
-internal fun ProactiveGroupHeader(
-    title: String,
-    modifier: Modifier = Modifier,
-) {
-    val workspace = workspaceColors()
-    Text(
-        text = title,
-        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-        color = workspace.muted,
-        modifier = modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-    )
-}
-
 /**
- * Adds the unified on-device proactive task cards to a [LazyColumn]:
- * 1. On-device scheduled tasks (create / edit / toggle / run now / delete / detail + summary)
- * 2. Local L1 self-driven background heartbeat configuration & status
- * 3. Background reliability permission check card
+ * Adds the on-device proactive task groups to a [LazyColumn]:
+ * 1. Scheduled tasks (with optional slim model-setup hint right above when unconfigured)
+ * 2. Auto check-in (collapses cleanly when off; low-frequency options and permissions tucked in a sheet)
  */
 internal fun LazyListScope.localProactiveTasksItems(
     onOpenConversation: (String) -> Unit,
@@ -134,9 +142,6 @@ internal fun LazyListScope.localProactiveTasksItems(
     }
     item(key = "local_heartbeat") {
         LocalHeartbeatSettingsSection(onOpenConversation = onOpenConversation)
-    }
-    item(key = "local_bg_health") {
-        LocalBackgroundHealthCard()
     }
 }
 
@@ -148,6 +153,8 @@ internal fun LocalScheduledTasksSection(
 ) {
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
     val context = LocalContext.current
     val isChinese = remember(context) {
         context.appLocale().language.startsWith("zh", ignoreCase = true)
@@ -159,69 +166,132 @@ internal fun LocalScheduledTasksSection(
     val scope = rememberCoroutineScope()
 
     var editingTask by remember { mutableStateOf<AgentCronTask?>(null) }
-    var showCreateDialog by remember { mutableStateOf(false) }
+    var showCreateSheet by remember { mutableStateOf(false) }
     var detailTaskId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteTask by remember { mutableStateOf<AgentCronTask?>(null) }
 
-    ExperimentSectionCard(title = stringResource(R.string.local_proactive_tasks_card_title)) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         LocalProactiveModelSetup(settings)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(R.string.setting_cron_tasks_scope_desc),
-                style = MaterialTheme.typography.bodySmall,
-                color = workspace.muted,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp),
-            )
-            Button(
-                onClick = { showCreateDialog = true },
-                modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .testTag("local-proactive-add-task"),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                Icon(
-                    imageVector = Lucide.Plus,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .padding(end = 4.dp)
-                        .size(15.dp),
-                )
-                Text(stringResource(R.string.local_proactive_tasks_add))
-            }
-        }
 
-        if (tasks.isEmpty()) {
-            ExperimentNote(text = stringResource(R.string.setting_cron_tasks_empty_desc))
-        } else {
-            tasks.forEach { task ->
-                LocalScheduledTaskRow(
-                    task = task,
-                    isChinese = isChinese,
-                    onClick = { detailTaskId = task.id },
-                    onToggle = { enabled ->
-                        scope.launch { cronManager.updateTask(task.id, enabled = enabled) }
-                    },
-                    onEdit = { editingTask = task },
-                    onRunNow = {
-                        scope.launch { cronManager.runTaskNow(task.id) }
-                    },
-                    onOpenConversation = { onOpenConversation(task.conversationId) },
-                    onDelete = { deleteTask = task },
-                )
+        SettingCardGroup(
+            title = stringResource(R.string.local_proactive_tasks_card_title),
+            headerTrailing = {
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button) { showCreateSheet = true }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("local-proactive-add-task"),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Lucide.Plus,
+                        contentDescription = null,
+                        tint = tokens.accentLabel,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.local_proactive_tasks_add),
+                        style = type.meta.copy(fontWeight = FontWeight.Medium),
+                        color = tokens.accentLabel,
+                    )
+                }
+            },
+        ) {
+            if (tasks.isEmpty()) {
+                rawItem {
+                    Text(
+                        text = stringResource(R.string.local_proactive_tasks_empty),
+                        style = type.secondary,
+                        color = workspace.muted,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 10.dp),
+                    )
+                }
+            } else {
+                tasks.forEach { task ->
+                    val humanSchedule = remember(task.cronExpression, isChinese) {
+                        formatCronScheduleHumanReadable(task.cronExpression, isChinese)
+                    }
+                    val statusSuffix = when (task.lastStatus) {
+                        AgentCronTaskStatus.Queued -> stringResource(R.string.local_proactive_status_queued)
+                        AgentCronTaskStatus.Running -> stringResource(R.string.local_proactive_status_running)
+                        AgentCronTaskStatus.Failed -> stringResource(R.string.local_proactive_status_failed)
+                        AgentCronTaskStatus.Idle, AgentCronTaskStatus.Succeeded -> null
+                    }
+                    val hasError = !task.lastError.isNullOrBlank()
+                    val summaryText = task.lastResultSummary?.takeIf { it.isNotBlank() }
+
+                    item(
+                        onClick = { detailTaskId = task.id },
+                        modifier = Modifier.settingTwoLine(),
+                        headlineContent = {
+                            Text(
+                                text = task.title,
+                                color = if (task.enabled) workspace.ink else workspace.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (statusSuffix != null) {
+                                        "$humanSchedule · $statusSuffix"
+                                    } else {
+                                        humanSchedule
+                                    },
+                                    color = if (task.lastStatus == AgentCronTaskStatus.Failed) {
+                                        workspace.red
+                                    } else {
+                                        workspace.muted
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (hasError) {
+                                    Text(
+                                        text = task.lastError.orEmpty(),
+                                        style = type.meta,
+                                        color = workspace.red,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                } else if (summaryText != null) {
+                                    Text(
+                                        text = summaryText,
+                                        style = type.meta,
+                                        color = workspace.faint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = task.enabled,
+                                onCheckedChange = { enabled ->
+                                    scope.launch { cronManager.updateTask(task.id, enabled = enabled) }
+                                },
+                                modifier = Modifier.semantics { contentDescription = task.title },
+                            )
+                        },
+                    )
+                }
             }
         }
     }
 
-    if (showCreateDialog) {
-        LocalTaskEditorDialog(
+    if (showCreateSheet) {
+        LocalTaskEditorSheet(
             initialTask = null,
-            onDismiss = { showCreateDialog = false },
+            onDismiss = { showCreateSheet = false },
             onSubmit = { title, prompt, expression ->
                 scope.launch {
                     cronManager.createTask(
@@ -231,14 +301,14 @@ internal fun LocalScheduledTasksSection(
                         timezoneId = ZoneId.systemDefault().id,
                         enabled = true,
                     )
-                    showCreateDialog = false
+                    showCreateSheet = false
                 }
             },
         )
     }
 
     editingTask?.let { task ->
-        LocalTaskEditorDialog(
+        LocalTaskEditorSheet(
             initialTask = task,
             onDismiss = { editingTask = null },
             onSubmit = { title, prompt, expression ->
@@ -257,7 +327,7 @@ internal fun LocalScheduledTasksSection(
     }
 
     tasks.firstOrNull { it.id == detailTaskId }?.let { task ->
-        LocalTaskDetailDialog(
+        LocalTaskDetailSheet(
             task = task,
             isChinese = isChinese,
             onDismiss = { detailTaskId = null },
@@ -271,6 +341,7 @@ internal fun LocalScheduledTasksSection(
             },
             onRunNow = {
                 scope.launch { cronManager.runTaskNow(task.id) }
+                detailTaskId = null
             },
             onDelete = {
                 detailTaskId = null
@@ -317,201 +388,72 @@ internal fun LocalProactiveModelSetup(settings: AgentSettings) {
             .values.any { it.isNotEmpty() }
     }
     val navController = LocalNavController.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = stringResource(
-                if (canChooseModel) R.string.chat_page_select_model_first
-                else R.string.setting_model_page_follow_chat_model_unavailable,
-            ),
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.weight(1f),
-        )
-        TextButton(onClick = {
-            navController.navigate(if (canChooseModel) Screen.SettingModels else Screen.SettingProvider)
-        }) {
-            Text(stringResource(if (canChooseModel) R.string.chat_setup_choose_model else R.string.setting_page_providers))
-        }
-    }
-}
-
-@Composable
-private fun LocalScheduledTaskRow(
-    task: AgentCronTask,
-    isChinese: Boolean,
-    onClick: () -> Unit,
-    onToggle: (Boolean) -> Unit,
-    onEdit: () -> Unit,
-    onRunNow: () -> Unit,
-    onOpenConversation: () -> Unit,
-    onDelete: () -> Unit,
-) {
     val workspace = workspaceColors()
-    var menuExpanded by remember { mutableStateOf(false) }
-    val humanSchedule = remember(task.cronExpression, isChinese) {
-        formatCronScheduleHumanReadable(task.cronExpression, isChinese)
-    }
+    val type = LocalAmberType.current
+    val shape = RoundedCornerShape(LocalThemeDesign.current?.components?.cardRadius?.toFloat()?.dp ?: 14.dp)
 
     Surface(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        color = workspace.row,
-        border = BorderStroke(1.dp, workspace.hairline),
+        onClick = {
+            navController.navigate(if (canChooseModel) Screen.SettingModels else Screen.SettingProvider)
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        shape = shape,
+        color = workspace.amberContainer,
+        border = BorderStroke(1.dp, workspace.amber.copy(alpha = 0.22f)),
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            Text(
+                text = stringResource(
+                    if (canChooseModel) R.string.local_proactive_model_choose_hint
+                    else R.string.local_proactive_model_missing,
+                ),
+                style = type.secondary,
+                color = workspace.ink,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Text(
+                    text = stringResource(
+                        if (canChooseModel) R.string.local_proactive_model_choose_action
+                        else R.string.local_proactive_model_setup_action,
+                    ),
+                    style = type.meta.copy(fontWeight = FontWeight.Medium),
+                    color = workspace.amber,
+                )
                 Icon(
-                    imageVector = Lucide.AlarmClock,
+                    imageVector = Lucide.ChevronRight,
                     contentDescription = null,
-                    tint = workspace.muted,
-                    modifier = Modifier.size(16.dp),
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = task.title,
-                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                        color = workspace.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = task.prompt,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = workspace.muted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Switch(
-                    checked = task.enabled,
-                    onCheckedChange = onToggle,
-                )
-                IconButton(onClick = { menuExpanded = true }) {
-                    Icon(
-                        imageVector = Lucide.EllipsisVertical,
-                        contentDescription = stringResource(R.string.setting_cron_tasks_more_actions),
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.setting_cron_tasks_view_details)) },
-                        onClick = {
-                            menuExpanded = false
-                            onClick()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.local_proactive_tasks_edit_action)) },
-                        onClick = {
-                            menuExpanded = false
-                            onEdit()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.setting_cron_tasks_run_now)) },
-                        leadingIcon = { Icon(Lucide.Play, null, modifier = Modifier.size(15.dp)) },
-                        onClick = {
-                            menuExpanded = false
-                            onRunNow()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.setting_cron_tasks_open_conversation)) },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenConversation()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.delete)) },
-                        leadingIcon = { Icon(Lucide.Trash2, null, modifier = Modifier.size(15.dp)) },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        },
-                    )
-                }
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                LocalStatusPill(text = humanSchedule)
-                LocalStatusPill(
-                    text = stringResource(
-                        R.string.setting_cron_tasks_next_run_value,
-                        formatEpochShort(task.nextRunAtMs),
-                    ),
-                )
-                LocalStatusPill(
-                    text = stringResource(
-                        R.string.setting_cron_tasks_detail_status_value,
-                        localizeTaskStatus(task.lastStatus),
-                        task.runCount,
-                    ),
-                )
-            }
-
-            if (task.lastRunAtMs != null) {
-                Text(
-                    text = stringResource(
-                        R.string.local_proactive_last_run_value,
-                        formatEpochShort(task.lastRunAtMs),
-                        localizeTaskStatus(task.lastStatus),
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = workspace.faint,
-                )
-            }
-            task.lastResultSummary?.takeIf { it.isNotBlank() }?.let { summary ->
-                Text(
-                    text = stringResource(R.string.local_proactive_last_summary_value, summary),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = workspace.muted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            task.lastError?.takeIf { it.isNotBlank() }?.let { error ->
-                Text(
-                    text = stringResource(R.string.setting_cron_tasks_error_value, error),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                    tint = workspace.amber,
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LocalTaskEditorDialog(
+private fun LocalTaskEditorSheet(
     initialTask: AgentCronTask?,
     onDismiss: () -> Unit,
     onSubmit: (title: String, prompt: String, cronExpression: String) -> Unit,
 ) {
+    val workspace = workspaceColors()
+    val type = LocalAmberType.current
     val initialPreset = remember(initialTask) {
         if (initialTask == null) {
             CronSchedulePreset.DAILY_MORNING
@@ -544,49 +486,46 @@ private fun LocalTaskEditorDialog(
     val promptRequiredMsg = stringResource(R.string.local_proactive_prompt_required)
     val invalidExprMsg = stringResource(R.string.local_proactive_expr_invalid)
 
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = {
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = workspace.paper,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
             Text(
-                stringResource(
-                    if (initialTask == null) R.string.local_proactive_tasks_add
+                text = stringResource(
+                    if (initialTask == null) R.string.local_proactive_tasks_create_title
                     else R.string.local_proactive_tasks_edit,
                 ),
+                style = MaterialTheme.typography.titleLarge,
+                color = workspace.ink,
             )
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 520.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedTextField(
-                    value = titleDraft,
-                    onValueChange = {
-                        titleDraft = it
-                        validationError = null
-                    },
-                    label = { Text(stringResource(R.string.local_proactive_tasks_title_label)) },
-                    placeholder = { Text(stringResource(R.string.local_proactive_tasks_title_placeholder)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = promptDraft,
-                    onValueChange = {
-                        promptDraft = it
-                        validationError = null
-                    },
-                    label = { Text(stringResource(R.string.local_proactive_tasks_prompt_label)) },
-                    placeholder = { Text(stringResource(R.string.local_proactive_tasks_prompt_placeholder)) },
-                    minLines = 2,
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+
+            OutlinedTextField(
+                value = promptDraft,
+                onValueChange = {
+                    promptDraft = it
+                    validationError = null
+                },
+                label = { Text(stringResource(R.string.local_proactive_tasks_prompt_label)) },
+                placeholder = { Text(stringResource(R.string.local_proactive_tasks_prompt_placeholder)) },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.local_proactive_tasks_schedule_label),
-                    style = MaterialTheme.typography.labelMedium,
+                    style = type.secondary.copy(fontWeight = FontWeight.Medium),
+                    color = workspace.ink,
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -595,8 +534,8 @@ private fun LocalTaskEditorDialog(
                     val presetItems = listOf(
                         CronSchedulePreset.DAILY_MORNING to R.string.local_proactive_preset_daily_morning,
                         CronSchedulePreset.WEEKDAY_MORNING to R.string.local_proactive_preset_weekday_morning,
-                        CronSchedulePreset.HOURLY to R.string.local_proactive_preset_hourly,
                         CronSchedulePreset.DAILY_EVENING to R.string.local_proactive_preset_daily_evening,
+                        CronSchedulePreset.HOURLY to R.string.local_proactive_preset_hourly,
                         CronSchedulePreset.CUSTOM to R.string.local_proactive_preset_custom,
                     )
                     presetItems.forEach { (preset, labelRes) ->
@@ -610,11 +549,11 @@ private fun LocalTaskEditorDialog(
                                 validationError = null
                             },
                             label = { Text(stringResource(labelRes)) },
-                            modifier = Modifier.heightIn(min = 40.dp),
+                            modifier = Modifier.heightIn(min = 38.dp),
                         )
                     }
                 }
-                if (selectedPreset == CronSchedulePreset.CUSTOM) {
+                AnimatedVisibility(visible = selectedPreset == CronSchedulePreset.CUSTOM) {
                     OutlinedTextField(
                         value = customExpression,
                         onValueChange = {
@@ -624,58 +563,88 @@ private fun LocalTaskEditorDialog(
                         label = { Text(stringResource(R.string.local_proactive_custom_expr_label)) },
                         placeholder = { Text(stringResource(R.string.local_proactive_custom_expr_placeholder)) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
                     )
                 }
                 if (nextPreview != null) {
                     Text(
-                        text = stringResource(R.string.local_proactive_next_preview, formatEpochShort(nextPreview)),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        text = stringResource(
+                            R.string.local_proactive_next_preview,
+                            formatTimeFriendly(nextPreview),
+                        ),
+                        style = type.meta,
+                        color = workspace.muted,
                     )
                 }
-                validationError?.let { err ->
-                    ExperimentNote(text = err, error = true)
-                }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val cleanPrompt = promptDraft.trim()
-                    if (cleanPrompt.isBlank()) {
-                        validationError = promptRequiredMsg
-                        return@Button
-                    }
-                    val valid = runCatching {
-                        CronExpression.parse(effectiveExpression)
-                            .nextRunAfter(System.currentTimeMillis(), ZoneId.systemDefault())
-                    }.getOrNull() != null
-                    if (!valid) {
-                        validationError = invalidExprMsg
-                        return@Button
-                    }
-                    onSubmit(titleDraft.trim(), cleanPrompt, effectiveExpression)
+
+            OutlinedTextField(
+                value = titleDraft,
+                onValueChange = {
+                    titleDraft = it
+                    validationError = null
                 },
-            ) {
+                label = { Text(stringResource(R.string.local_proactive_tasks_title_label)) },
+                placeholder = { Text(stringResource(R.string.local_proactive_tasks_title_placeholder)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            validationError?.let { err ->
                 Text(
-                    stringResource(
-                        if (initialTask == null) R.string.local_proactive_tasks_create
-                        else R.string.local_proactive_tasks_save,
-                    ),
+                    text = err,
+                    style = type.secondary,
+                    color = workspace.red,
                 )
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.cancel))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+                Button(
+                    onClick = {
+                        val cleanPrompt = promptDraft.trim()
+                        if (cleanPrompt.isBlank()) {
+                            validationError = promptRequiredMsg
+                            return@Button
+                        }
+                        val valid = runCatching {
+                            CronExpression.parse(effectiveExpression)
+                                .nextRunAfter(System.currentTimeMillis(), ZoneId.systemDefault())
+                        }.getOrNull() != null
+                        if (!valid) {
+                            validationError = invalidExprMsg
+                            return@Button
+                        }
+                        onSubmit(titleDraft.trim(), cleanPrompt, effectiveExpression)
+                    },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(
+                        stringResource(
+                            if (initialTask == null) R.string.local_proactive_tasks_create
+                            else R.string.local_proactive_tasks_save,
+                        ),
+                    )
+                }
             }
-        },
-    )
+        }
+    }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LocalTaskDetailDialog(
+private fun LocalTaskDetailSheet(
     task: AgentCronTask,
     isChinese: Boolean,
     onDismiss: () -> Unit,
@@ -684,99 +653,189 @@ private fun LocalTaskDetailDialog(
     onRunNow: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    AlertDialog(
+    val workspace = workspaceColors()
+    val type = LocalAmberType.current
+    val humanSchedule = remember(task.cronExpression, isChinese) {
+        formatCronScheduleHumanReadable(task.cronExpression, isChinese)
+    }
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(task.title) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 520.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                DetailRow(
-                    label = stringResource(R.string.setting_cron_tasks_detail_schedule),
-                    value = "${formatCronScheduleHumanReadable(task.cronExpression, isChinese)} (${task.cronExpression})",
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = workspace.paper,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = task.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = workspace.ink,
                 )
-                DetailRow(
-                    label = stringResource(R.string.setting_cron_tasks_detail_next_run),
-                    value = formatEpochShort(task.nextRunAtMs),
-                )
-                DetailRow(
-                    label = stringResource(R.string.setting_cron_tasks_detail_last_run),
-                    value = formatEpochShort(task.lastRunAtMs),
-                )
-                DetailRow(
-                    label = stringResource(R.string.setting_cron_tasks_detail_status),
-                    value = stringResource(
-                        R.string.setting_cron_tasks_detail_status_value,
-                        localizeTaskStatus(task.lastStatus),
-                        task.runCount,
-                    ),
-                )
-                task.lastResultSummary?.takeIf { it.isNotBlank() }?.let { summary ->
-                    DetailRow(
-                        label = stringResource(R.string.local_proactive_detail_summary),
-                        value = summary,
-                    )
+                val metaLine = buildString {
+                    append(humanSchedule)
+                    task.nextRunAtMs?.takeIf { task.enabled && it > 0L }?.let { next ->
+                        append(" · ")
+                        append(stringResource(R.string.local_proactive_next_preview, formatTimeFriendly(next)))
+                    }
                 }
-                task.lastError?.takeIf { it.isNotBlank() }?.let { err ->
-                    DetailRow(
-                        label = stringResource(R.string.setting_cron_tasks_detail_error),
-                        value = err,
-                    )
-                }
-                DetailRow(
-                    label = stringResource(R.string.local_proactive_tasks_prompt_label),
-                    value = task.prompt,
+                Text(
+                    text = metaLine,
+                    style = type.secondary,
+                    color = workspace.muted,
                 )
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onOpenConversation) {
-                Text(stringResource(R.string.setting_cron_tasks_open_conversation))
-            }
-        },
-        dismissButton = {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = workspace.row,
             ) {
-                TextButton(onClick = onEdit) {
-                    Text(stringResource(R.string.local_proactive_tasks_edit_action))
+                Text(
+                    text = task.prompt,
+                    style = type.body,
+                    color = workspace.ink,
+                    modifier = Modifier.padding(14.dp),
+                )
+            }
+
+            task.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = workspace.redContainer,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.local_proactive_status_failed),
+                            style = type.meta.copy(fontWeight = FontWeight.Medium),
+                            color = workspace.red,
+                        )
+                        Text(
+                            text = err,
+                            style = type.secondary,
+                            color = workspace.ink,
+                        )
+                    }
                 }
-                TextButton(onClick = onRunNow) {
+            } ?: task.lastResultSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = workspace.row,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = buildString {
+                                append(stringResource(R.string.local_proactive_detail_summary))
+                                task.lastRunAtMs?.takeIf { it > 0L }?.let { ts ->
+                                    append(" · ")
+                                    append(formatTimeFriendly(ts))
+                                }
+                            },
+                            style = type.meta,
+                            color = workspace.muted,
+                        )
+                        Text(
+                            text = summary,
+                            style = type.secondary,
+                            color = workspace.ink,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = onOpenConversation,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.MessageSquare,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .size(15.dp),
+                    )
+                    Text(stringResource(R.string.local_proactive_view_result))
+                }
+                OutlinedButton(
+                    onClick = onRunNow,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.Play,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .size(15.dp),
+                    )
                     Text(stringResource(R.string.setting_cron_tasks_run_now))
                 }
-                TextButton(onClick = onDelete) {
+            }
+
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = workspace.hairline.copy(alpha = 0.5f),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onEdit,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.Pencil,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .size(15.dp),
+                    )
+                    Text(stringResource(R.string.local_proactive_tasks_edit_action))
+                }
+                TextButton(
+                    onClick = onDelete,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.Trash2,
+                        contentDescription = null,
+                        tint = workspace.red,
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .size(15.dp),
+                    )
                     Text(
                         text = stringResource(R.string.delete),
-                        color = MaterialTheme.colorScheme.error,
+                        color = workspace.red,
                     )
                 }
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.update_card_close))
-                }
             }
-        },
-    )
-}
-
-@Composable
-private fun DetailRow(label: String, value: String) {
-    val workspace = workspaceColors()
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = workspace.muted,
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            color = workspace.ink,
-            maxLines = 6,
-            overflow = TextOverflow.Ellipsis,
-        )
+        }
     }
 }
 
@@ -787,32 +846,42 @@ internal fun LocalHeartbeatSettingsSection(
     scheduler: LocalHeartbeatScheduler = koinInject(),
 ) {
     val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snapshot = store.snapshotFlow.collectAsStateWithLifecycle(initialValue = null).value ?: return
     val config = snapshot.config
     val state = snapshot.state
     val scope = rememberCoroutineScope()
 
-    var quietStartDraft by rememberSaveable(config.quietStartMinutes) {
-        mutableStateOf(formatMinutesAsHHmm(config.quietStartMinutes))
+    var batteryOptIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var exactAlarmGranted by remember { mutableStateOf(LocalHeartbeatScheduler.exactAlarmAllowed(context)) }
+    var notificationsEnabled by remember { mutableStateOf(areNotificationsEnabled(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryOptIgnored = isIgnoringBatteryOptimizations(context)
+                exactAlarmGranted = LocalHeartbeatScheduler.exactAlarmAllowed(context)
+                notificationsEnabled = areNotificationsEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    var quietEndDraft by rememberSaveable(config.quietEndMinutes) {
-        mutableStateOf(formatMinutesAsHHmm(config.quietEndMinutes))
-    }
-    var periodicEnabledDraft by rememberSaveable(config.periodicCheckInEnabled) {
-        mutableStateOf(config.periodicCheckInEnabled)
-    }
-    var periodicPromptDraft by rememberSaveable(config.periodicCheckInPrompt) {
-        mutableStateOf(config.periodicCheckInPrompt)
-    }
-    var invalidQuietTime by remember { mutableStateOf(false) }
-    var notice by remember { mutableStateOf<Int?>(null) }
+    val hasMissingPermissions = !batteryOptIgnored || !exactAlarmGranted || !notificationsEnabled
+
+    var showPromptSheet by rememberSaveable { mutableStateOf(false) }
+    var promptSheetRunAfterSave by rememberSaveable { mutableStateOf(false) }
+    var showMoreSettingsSheet by rememberSaveable { mutableStateOf(false) }
+    var justTriggered by remember { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
-    val missingPrompt = periodicEnabledDraft && periodicPromptDraft.isBlank()
+
     val usedToday = state.effectiveBudgetUsedOn(LocalDate.now().toString())
+    val hasActivePrompt = config.periodicCheckInEnabled && config.periodicCheckInPrompt.isNotBlank()
 
     fun runAction(action: suspend () -> Unit) {
         actionError = null
-        notice = null
         scope.launch {
             try {
                 action()
@@ -825,498 +894,738 @@ internal fun LocalHeartbeatSettingsSection(
     }
 
     fun persistAndSync(transform: (LocalHeartbeatConfig) -> LocalHeartbeatConfig) {
+        justTriggered = false
         runAction {
             store.updateConfig(transform)
             scheduler.syncSchedule()
         }
     }
 
-    fun submitDraft(checkNow: Boolean) {
-        val start = parseHHmmToMinutes(quietStartDraft)
-        val end = parseHHmmToMinutes(quietEndDraft)
-        invalidQuietTime = config.quietHoursEnabled && (start == null || end == null)
-        if (invalidQuietTime || missingPrompt) return
-        val enableCheckIn = periodicEnabledDraft
-        val prompt = periodicPromptDraft.trim()
-        runAction {
-            store.updateConfig { current ->
-                current.copy(
-                    quietStartMinutes = start ?: current.quietStartMinutes,
-                    quietEndMinutes = end ?: current.quietEndMinutes,
-                    periodicCheckInEnabled = enableCheckIn,
-                    periodicCheckInPrompt = prompt,
-                )
-            }
-            if (checkNow) {
-                scheduler.triggerNow("manual_check")
-                notice = R.string.local_heartbeat_check_requested
-            } else {
-                scheduler.reschedule()
-                notice = R.string.proactive_center_saved
-            }
-        }
-    }
+    val masterTitle = stringResource(R.string.local_heartbeat_master_title)
+    val intervalLabelStyle = MaterialTheme.typography.bodySmall.copy(
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.None,
+        ),
+    )
 
-    ExperimentSectionCard(title = stringResource(R.string.local_heartbeat_card_title)) {
-        // Master toggle
-        LocalToggleRow(
-            title = stringResource(R.string.local_heartbeat_master_title),
-            subtitle = stringResource(R.string.local_heartbeat_master_desc),
-            checked = config.enabled,
-            onCheckedChange = { checked ->
-                persistAndSync { it.copy(enabled = checked) }
+    SettingCardGroup(title = stringResource(R.string.local_heartbeat_card_title)) {
+        item(
+            modifier = Modifier.settingTwoLine(),
+            headlineContent = { Text(masterTitle) },
+            supportingContent = {
+                Text(
+                    text = stringResource(R.string.local_heartbeat_master_desc),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            trailingContent = {
+                Switch(
+                    checked = config.enabled,
+                    onCheckedChange = { checked ->
+                        persistAndSync { it.copy(enabled = checked) }
+                    },
+                    modifier = Modifier.semantics { contentDescription = masterTitle },
+                )
             },
         )
 
-        // Status summary strip
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(10.dp),
-            color = workspace.row,
-            border = BorderStroke(1.dp, workspace.hairline),
+        AnimatedVisibility(
+            visible = config.enabled,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                val modeLabel = when (state.scheduleMode) {
-                    LocalHeartbeatScheduleMode.EXACT_ALARM -> stringResource(R.string.local_heartbeat_mode_exact)
-                    LocalHeartbeatScheduleMode.WORK_MANAGER_FALLBACK -> stringResource(R.string.local_heartbeat_mode_fallback)
-                    LocalHeartbeatScheduleMode.NONE -> stringResource(R.string.local_heartbeat_mode_off)
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Lucide.Activity,
-                        contentDescription = null,
-                        tint = workspace.muted,
-                        modifier = Modifier.size(15.dp),
+            Column(modifier = Modifier.fillMaxWidth()) {
+                this@SettingCardGroup.item(
+                    onClick = {
+                        promptSheetRunAfterSave = false
+                        showPromptSheet = true
+                    },
+                    modifier = Modifier.settingTwoLine(),
+                    headlineContent = { Text(stringResource(R.string.local_heartbeat_prompt_row_title)) },
+                    supportingContent = {
+                        Text(
+                            text = if (hasActivePrompt) {
+                                config.periodicCheckInPrompt
+                            } else {
+                                stringResource(R.string.local_heartbeat_prompt_row_empty)
+                            },
+                            color = if (hasActivePrompt) workspace.muted else workspace.faint,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    trailingContent = {
+                        Icon(
+                            imageVector = Lucide.ChevronRight,
+                            contentDescription = null,
+                            tint = workspace.faint,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+
+                this@SettingCardGroup.item(
+                    headlineContent = { Text(stringResource(R.string.local_heartbeat_interval_title)) },
+                    supportingContent = {
+                        SettingSegmentedChoice(
+                            options = LocalHeartbeatConfig.INTERVAL_PRESETS_MINUTES,
+                            selected = config.intervalMinutes,
+                            onSelected = { minutes ->
+                                persistAndSync { it.copy(intervalMinutes = minutes) }
+                            },
+                            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                        ) { minutes ->
+                            val labelRes = when (minutes) {
+                                30 -> R.string.local_heartbeat_interval_30m
+                                60 -> R.string.local_heartbeat_interval_1h
+                                else -> R.string.local_heartbeat_interval_2h
+                            }
+                            Text(
+                                text = stringResource(labelRes),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 7.dp),
+                                style = intervalLabelStyle,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                )
+
+                val moreSummary = if (config.quietHoursEnabled) {
+                    stringResource(
+                        R.string.local_heartbeat_more_summary_quiet,
+                        formatMinutesAsHHmm(config.quietStartMinutes),
+                        formatMinutesAsHHmm(config.quietEndMinutes),
+                        config.dailyBudget,
                     )
-                    Text(
-                        text = stringResource(
-                            R.string.local_heartbeat_status_line,
-                            modeLabel,
-                            formatEpochShort(state.nextScheduledAtMs),
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = workspace.ink,
-                        modifier = Modifier.weight(1f),
-                    )
+                } else {
+                    stringResource(R.string.local_heartbeat_more_summary_budget, config.dailyBudget)
                 }
-                if (state.lastHeartbeatAtMs != null) {
-                    Text(
-                        text = stringResource(
-                            R.string.local_heartbeat_last_tick_line,
-                            formatEpochShort(state.lastHeartbeatAtMs),
-                            localizeHeartbeatDecision(state.lastDecision),
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = workspace.muted,
-                    )
-                }
-                state.lastSummary?.takeIf { it.isNotBlank() }?.let { summary ->
-                    Text(
-                        text = summary,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = workspace.muted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (state.lastPeriodicCheckInAtMs != null) {
-                    val conversations = koinInject<ConversationRepository>()
-                    val hasConversation by produceState(false, state.heartbeatConversationId, state.lastTriggeredAtMs) {
-                        val id = runCatching { Uuid.parse(state.heartbeatConversationId) }.getOrNull()
-                        value = id != null && conversations.existsConversationById(id)
+
+                this@SettingCardGroup.item(
+                    onClick = { showMoreSettingsSheet = true },
+                    modifier = Modifier.settingTwoLine(),
+                    headlineContent = { Text(stringResource(R.string.local_heartbeat_more_settings)) },
+                    supportingContent = {
+                        Text(
+                            text = moreSummary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    trailingContent = {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (hasMissingPermissions) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(workspace.amber),
+                                )
+                                Text(
+                                    text = stringResource(R.string.local_heartbeat_permissions_badge),
+                                    style = type.meta,
+                                    color = workspace.amber,
+                                )
+                            }
+                            Icon(
+                                imageVector = Lucide.ChevronRight,
+                                contentDescription = null,
+                                tint = workspace.faint,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    },
+                )
+
+                this@SettingCardGroup.rawItem(modifier = Modifier.settingSingleLine()) {
+                    val hasConversation = if (state.lastPeriodicCheckInAtMs != null) {
+                        val conversations = koinInject<ConversationRepository>()
+                        val exists by produceState(
+                            false,
+                            state.heartbeatConversationId,
+                            state.lastTriggeredAtMs,
+                        ) {
+                            val id = runCatching { Uuid.parse(state.heartbeatConversationId) }.getOrNull()
+                            value = id != null && conversations.existsConversationById(id)
+                        }
+                        exists
+                    } else {
+                        false
                     }
-                    if (hasConversation) {
-                        TextButton(onClick = { onOpenConversation(state.heartbeatConversationId) }) {
-                            Text(stringResource(R.string.local_heartbeat_open_conversation))
+
+                    val statusText = when {
+                        justTriggered -> stringResource(R.string.local_heartbeat_status_checking)
+                        state.lastDecision == LocalHeartbeatDecisionCode.EXECUTION_FAILED ->
+                            stringResource(R.string.local_heartbeat_status_failed)
+                        state.lastHeartbeatAtMs != null && state.nextScheduledAtMs != null ->
+                            stringResource(
+                                R.string.local_heartbeat_status_last_next,
+                                formatTimeFriendly(state.lastHeartbeatAtMs),
+                                formatTimeFriendly(state.nextScheduledAtMs),
+                            )
+                        state.nextScheduledAtMs != null ->
+                            stringResource(
+                                R.string.local_heartbeat_status_next,
+                                formatTimeFriendly(state.nextScheduledAtMs),
+                            )
+                        state.lastHeartbeatAtMs != null ->
+                            stringResource(
+                                R.string.local_heartbeat_status_last,
+                                formatTimeFriendly(state.lastHeartbeatAtMs),
+                            )
+                        else -> stringResource(R.string.local_heartbeat_status_active)
+                    }
+                    val statusColor = when {
+                        justTriggered -> tokens.accentLabel
+                        state.lastDecision == LocalHeartbeatDecisionCode.EXECUTION_FAILED -> workspace.red
+                        else -> workspace.faint
+                    }
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = statusText,
+                                style = type.meta,
+                                color = statusColor,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (hasConversation) {
+                                Text(
+                                    text = stringResource(R.string.local_heartbeat_view_result),
+                                    style = type.meta.copy(fontWeight = FontWeight.Medium),
+                                    color = workspace.muted,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable(role = Role.Button) {
+                                            onOpenConversation(state.heartbeatConversationId)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.local_heartbeat_run_now),
+                                style = type.meta.copy(fontWeight = FontWeight.Medium),
+                                color = tokens.accentLabel,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button) {
+                                        if (hasActivePrompt) {
+                                            runAction {
+                                                scheduler.triggerNow("manual_check")
+                                                justTriggered = true
+                                            }
+                                        } else {
+                                            promptSheetRunAfterSave = true
+                                            showPromptSheet = true
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .testTag("local-heartbeat-run-now"),
+                            )
+                        }
+                        actionError?.let { err ->
+                            Text(
+                                text = err,
+                                style = type.meta,
+                                color = workspace.red,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
             }
         }
+    }
 
-        // Interval presets
-        Text(
-            text = stringResource(R.string.local_heartbeat_interval_title),
-            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-            color = workspace.ink,
-        )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            val presets = listOf(
-                30 to R.string.local_heartbeat_interval_30m,
-                60 to R.string.local_heartbeat_interval_1h,
-                120 to R.string.local_heartbeat_interval_2h,
-            )
-            presets.forEach { (minutes, labelRes) ->
-                FilterChip(
-                    selected = config.intervalMinutes == minutes,
-                    onClick = { persistAndSync { it.copy(intervalMinutes = minutes) } },
-                    label = { Text(stringResource(labelRes)) },
-                    modifier = Modifier.heightIn(min = 44.dp),
-                )
-            }
-        }
-
-        // Quiet hours
-        LocalToggleRow(
-            title = stringResource(R.string.local_heartbeat_quiet_title),
-            subtitle = stringResource(R.string.local_heartbeat_quiet_desc),
-            checked = config.quietHoursEnabled,
-            onCheckedChange = { checked ->
-                persistAndSync { it.copy(quietHoursEnabled = checked) }
+    if (showPromptSheet) {
+        LocalCheckInPromptSheet(
+            initialPrompt = config.periodicCheckInPrompt,
+            runAfterSave = promptSheetRunAfterSave,
+            onDismiss = {
+                showPromptSheet = false
+                promptSheetRunAfterSave = false
+            },
+            onSave = { newPrompt, runNow ->
+                val clean = newPrompt.trim()
+                showPromptSheet = false
+                promptSheetRunAfterSave = false
+                runAction {
+                    store.updateConfig { current ->
+                        current.copy(
+                            periodicCheckInEnabled = clean.isNotBlank(),
+                            periodicCheckInPrompt = clean,
+                        )
+                    }
+                    if (runNow && clean.isNotBlank()) {
+                        scheduler.triggerNow("manual_check")
+                        justTriggered = true
+                    } else {
+                        scheduler.reschedule()
+                    }
+                }
             },
         )
-        if (config.quietHoursEnabled) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = quietStartDraft,
-                    onValueChange = {
-                        quietStartDraft = it
-                        invalidQuietTime = false
-                        notice = null
-                    },
-                    label = { Text(stringResource(R.string.proactive_center_quiet_start)) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
-                OutlinedTextField(
-                    value = quietEndDraft,
-                    onValueChange = {
-                        quietEndDraft = it
-                        invalidQuietTime = false
-                        notice = null
-                    },
-                    label = { Text(stringResource(R.string.proactive_center_quiet_end)) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            if (invalidQuietTime) {
-                ExperimentNote(text = stringResource(R.string.proactive_center_invalid_time), error = true)
-            }
-        }
+    }
 
-        // Daily budget stepper
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    if (showMoreSettingsSheet) {
+        LocalHeartbeatMoreSettingsSheet(
+            config = config,
+            usedToday = usedToday,
+            batteryOptIgnored = batteryOptIgnored,
+            exactAlarmGranted = exactAlarmGranted,
+            notificationsEnabled = notificationsEnabled,
+            onDismiss = { showMoreSettingsSheet = false },
+            onUpdateConfig = { transform -> persistAndSync(transform) },
+            onRequestBattery = { openIgnoreBatteryOptimizationSettings(context) },
+            onRequestAlarm = { openExactAlarmSettings(context) },
+            onRequestNotification = { openAppNotificationSettings(context) },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LocalCheckInPromptSheet(
+    initialPrompt: String,
+    runAfterSave: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (prompt: String, runNow: Boolean) -> Unit,
+) {
+    val workspace = workspaceColors()
+    val type = LocalAmberType.current
+    var draft by remember(initialPrompt) { mutableStateOf(initialPrompt) }
+    val canSubmit = !runAfterSave || draft.isNotBlank()
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = workspace.paper,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
+            Text(
+                text = stringResource(R.string.local_heartbeat_prompt_sheet_title),
+                style = MaterialTheme.typography.titleLarge,
+                color = workspace.ink,
+            )
+            if (runAfterSave) {
                 Text(
-                    text = stringResource(R.string.local_heartbeat_budget_title),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = workspace.ink,
-                )
-                Text(
-                    text = stringResource(
-                        R.string.local_heartbeat_budget_usage,
-                        usedToday,
-                        config.dailyBudget,
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
+                    text = stringResource(R.string.local_heartbeat_prompt_run_hint),
+                    style = type.secondary,
                     color = workspace.muted,
                 )
             }
-            OutlinedButton(
-                onClick = {
-                    persistAndSync { it.copy(dailyBudget = (it.dailyBudget - 1).coerceAtLeast(LocalHeartbeatConfig.MIN_DAILY_BUDGET)) }
-                },
-                enabled = config.dailyBudget > LocalHeartbeatConfig.MIN_DAILY_BUDGET,
-                modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp),
-            ) {
-                Text("-")
-            }
-            Text(
-                text = config.dailyBudget.toString(),
-                style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
-                color = workspace.ink,
-            )
-            OutlinedButton(
-                onClick = {
-                    persistAndSync { it.copy(dailyBudget = (it.dailyBudget + 1).coerceAtMost(LocalHeartbeatConfig.MAX_DAILY_BUDGET)) }
-                },
-                enabled = config.dailyBudget < LocalHeartbeatConfig.MAX_DAILY_BUDGET,
-                modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp),
-            ) {
-                Text("+")
-            }
-        }
-
-        // Battery protection & charging only
-        Text(
-            text = stringResource(R.string.local_heartbeat_battery_guard_title, config.minBatteryPercent),
-            style = MaterialTheme.typography.bodySmall,
-            color = workspace.muted,
-        )
-        LocalToggleRow(
-            title = stringResource(R.string.local_heartbeat_require_charging_title),
-            subtitle = stringResource(R.string.local_heartbeat_require_charging_desc),
-            checked = config.requireCharging,
-            onCheckedChange = { checked ->
-                persistAndSync { it.copy(requireCharging = checked) }
-            },
-        )
-
-        // Optional periodic check-in
-        LocalToggleRow(
-            title = stringResource(R.string.local_heartbeat_periodic_title),
-            subtitle = stringResource(R.string.local_heartbeat_periodic_desc),
-            checked = periodicEnabledDraft,
-            onCheckedChange = { checked ->
-                periodicEnabledDraft = checked
-                notice = null
-                if (!checked && config.periodicCheckInEnabled) {
-                    persistAndSync { it.copy(periodicCheckInEnabled = false) }
-                }
-            },
-        )
-        if (periodicEnabledDraft) {
             OutlinedTextField(
-                value = periodicPromptDraft,
-                onValueChange = {
-                    periodicPromptDraft = it
-                    notice = null
-                },
-                label = { Text(stringResource(R.string.local_heartbeat_periodic_prompt_label)) },
-                placeholder = { Text(stringResource(R.string.local_heartbeat_periodic_prompt_placeholder)) },
-                isError = missingPrompt,
-                supportingText = if (missingPrompt) {
-                    { Text(stringResource(R.string.local_heartbeat_prompt_required)) }
-                } else null,
-                minLines = 2,
-                maxLines = 3,
-                modifier = Modifier.fillMaxWidth(),
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = { Text(stringResource(R.string.local_heartbeat_prompt_placeholder)) },
+                minLines = 3,
+                maxLines = 5,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("local-heartbeat-prompt-input"),
             )
-        }
-
-        notice?.let { ExperimentNote(text = stringResource(it)) }
-        actionError?.let { ExperimentNote(text = stringResource(R.string.proactive_center_error_generic, it), error = true) }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-        ) {
-            if (config.enabled) {
-                OutlinedButton(
-                    onClick = { submitDraft(checkNow = true) },
-                    enabled = !missingPrompt,
-                    modifier = Modifier.heightIn(min = 44.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (initialPrompt.isNotBlank() && !runAfterSave) {
+                    TextButton(
+                        onClick = { onSave("", false) },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.local_heartbeat_clear),
+                            color = workspace.red,
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.size(1.dp))
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(stringResource(R.string.local_heartbeat_check_now))
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                    Button(
+                        onClick = { onSave(draft, runAfterSave) },
+                        enabled = canSubmit,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(
+                            stringResource(
+                                if (runAfterSave) R.string.local_heartbeat_save_and_run
+                                else R.string.local_proactive_tasks_save,
+                            ),
+                        )
+                    }
                 }
             }
-            Button(
-                onClick = { submitDraft(checkNow = false) },
-                enabled = !missingPrompt,
-                modifier = Modifier.heightIn(min = 44.dp),
-            ) {
-                Text(stringResource(R.string.local_heartbeat_save_config))
-            }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun LocalBackgroundHealthCard() {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
+private fun LocalHeartbeatMoreSettingsSheet(
+    config: LocalHeartbeatConfig,
+    usedToday: Int,
+    batteryOptIgnored: Boolean,
+    exactAlarmGranted: Boolean,
+    notificationsEnabled: Boolean,
+    onDismiss: () -> Unit,
+    onUpdateConfig: ((LocalHeartbeatConfig) -> LocalHeartbeatConfig) -> Unit,
+    onRequestBattery: () -> Unit,
+    onRequestAlarm: () -> Unit,
+    onRequestNotification: () -> Unit,
+) {
     val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
+    val cardShape = RoundedCornerShape(LocalThemeDesign.current?.components?.cardRadius?.toFloat()?.dp ?: 14.dp)
 
-    var batteryOptIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
-    var exactAlarmGranted by remember { mutableStateOf(LocalHeartbeatScheduler.exactAlarmAllowed(context)) }
-    var notificationsEnabled by remember { mutableStateOf(areNotificationsEnabled(context)) }
+    var quietStartDraft by rememberSaveable(config.quietStartMinutes) {
+        mutableStateOf(formatMinutesAsHHmm(config.quietStartMinutes))
+    }
+    var quietEndDraft by rememberSaveable(config.quietEndMinutes) {
+        mutableStateOf(formatMinutesAsHHmm(config.quietEndMinutes))
+    }
+    val startParsed = parseHHmmToMinutes(quietStartDraft)
+    val endParsed = parseHHmmToMinutes(quietEndDraft)
+    val showTimeFormatError = config.quietHoursEnabled && (startParsed == null || endParsed == null)
 
-    DisposableEffect(lifecycleOwner, context) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                batteryOptIgnored = isIgnoringBatteryOptimizations(context)
-                exactAlarmGranted = LocalHeartbeatScheduler.exactAlarmAllowed(context)
-                notificationsEnabled = areNotificationsEnabled(context)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = workspace.canvas,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.local_heartbeat_more_settings),
+                style = MaterialTheme.typography.titleLarge,
+                color = workspace.ink,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+
+            CardGroup(
+                shape = cardShape,
+                containerColor = workspace.paper,
+                border = BorderStroke(1.dp, workspace.hairline),
+                itemSpacing = 0.dp,
+                dividerColor = workspace.hairline.copy(alpha = 0.28f),
+                dividerStartPadding = 12.dp,
+            ) {
+                val quietTitle = stringResource(R.string.local_heartbeat_quiet_title)
+                item(
+                    modifier = Modifier.settingTwoLine(),
+                    headlineContent = { Text(quietTitle) },
+                    supportingContent = {
+                        Text(
+                            stringResource(
+                                R.string.local_heartbeat_quiet_desc,
+                                formatMinutesAsHHmm(config.quietStartMinutes),
+                                formatMinutesAsHHmm(config.quietEndMinutes),
+                            ),
+                        )
+                    },
+                    trailingContent = {
+                        Switch(
+                            checked = config.quietHoursEnabled,
+                            onCheckedChange = { checked ->
+                                onUpdateConfig { it.copy(quietHoursEnabled = checked) }
+                            },
+                            modifier = Modifier.semantics { contentDescription = quietTitle },
+                        )
+                    },
+                )
+
+                AnimatedVisibility(visible = config.quietHoursEnabled) {
+                    this@CardGroup.rawItem {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = quietStartDraft,
+                                    onValueChange = { value ->
+                                        quietStartDraft = value
+                                        val nextStart = parseHHmmToMinutes(value)
+                                        if (nextStart != null && nextStart != config.quietStartMinutes) {
+                                            onUpdateConfig { it.copy(quietStartMinutes = nextStart) }
+                                        }
+                                    },
+                                    label = { Text(stringResource(R.string.local_heartbeat_quiet_start)) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = quietEndDraft,
+                                    onValueChange = { value ->
+                                        quietEndDraft = value
+                                        val nextEnd = parseHHmmToMinutes(value)
+                                        if (nextEnd != null && nextEnd != config.quietEndMinutes) {
+                                            onUpdateConfig { it.copy(quietEndMinutes = nextEnd) }
+                                        }
+                                    },
+                                    label = { Text(stringResource(R.string.local_heartbeat_quiet_end)) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (showTimeFormatError) {
+                                Text(
+                                    text = stringResource(R.string.proactive_center_invalid_time),
+                                    style = type.meta,
+                                    color = workspace.red,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(
+                    modifier = Modifier.settingTwoLine(),
+                    headlineContent = { Text(stringResource(R.string.local_heartbeat_budget_title)) },
+                    supportingContent = {
+                        Text(
+                            stringResource(
+                                R.string.local_heartbeat_budget_usage,
+                                usedToday,
+                                config.dailyBudget,
+                            ),
+                        )
+                    },
+                    trailingContent = {
+                        CompactStepper(
+                            value = config.dailyBudget,
+                            canDecrease = config.dailyBudget > LocalHeartbeatConfig.MIN_DAILY_BUDGET,
+                            canIncrease = config.dailyBudget < LocalHeartbeatConfig.MAX_DAILY_BUDGET,
+                            onDecrease = {
+                                onUpdateConfig {
+                                    it.copy(
+                                        dailyBudget = (it.dailyBudget - 1)
+                                            .coerceAtLeast(LocalHeartbeatConfig.MIN_DAILY_BUDGET),
+                                    )
+                                }
+                            },
+                            onIncrease = {
+                                onUpdateConfig {
+                                    it.copy(
+                                        dailyBudget = (it.dailyBudget + 1)
+                                            .coerceAtMost(LocalHeartbeatConfig.MAX_DAILY_BUDGET),
+                                    )
+                                }
+                            },
+                        )
+                    },
+                )
+
+                val chargingTitle = stringResource(R.string.local_heartbeat_require_charging_title)
+                item(
+                    modifier = Modifier.settingTwoLine(),
+                    headlineContent = { Text(chargingTitle) },
+                    supportingContent = {
+                        Text(
+                            stringResource(
+                                R.string.local_heartbeat_require_charging_desc,
+                                config.minBatteryPercent,
+                            ),
+                        )
+                    },
+                    trailingContent = {
+                        Switch(
+                            checked = config.requireCharging,
+                            onCheckedChange = { checked ->
+                                onUpdateConfig { it.copy(requireCharging = checked) }
+                            },
+                            modifier = Modifier.semantics { contentDescription = chargingTitle },
+                        )
+                    },
+                )
+            }
+
+            SettingCardGroup(title = stringResource(R.string.local_bg_health_title)) {
+                PermissionSettingRow(
+                    title = stringResource(R.string.local_bg_health_battery_title),
+                    granted = batteryOptIgnored,
+                    accentColor = tokens.accentLabel,
+                    onRequest = onRequestBattery,
+                )
+                PermissionSettingRow(
+                    title = stringResource(R.string.local_bg_health_alarm_title),
+                    granted = exactAlarmGranted,
+                    accentColor = tokens.accentLabel,
+                    onRequest = onRequestAlarm,
+                )
+                PermissionSettingRow(
+                    title = stringResource(R.string.local_bg_health_notification_title),
+                    granted = notificationsEnabled,
+                    accentColor = tokens.accentLabel,
+                    onRequest = onRequestNotification,
+                )
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    ExperimentSectionCard(title = stringResource(R.string.local_bg_health_title)) {
-        Text(
-            text = stringResource(R.string.local_bg_health_desc),
-            style = MaterialTheme.typography.bodySmall,
-            color = workspace.muted,
-        )
-
-        PermissionCheckRow(
-            title = stringResource(R.string.local_bg_health_battery_title),
-            granted = batteryOptIgnored,
-            onRequest = { openIgnoreBatteryOptimizationSettings(context) },
-        )
-        PermissionCheckRow(
-            title = stringResource(R.string.local_bg_health_alarm_title),
-            granted = exactAlarmGranted,
-            onRequest = { openExactAlarmSettings(context) },
-        )
-        PermissionCheckRow(
-            title = stringResource(R.string.local_bg_health_notification_title),
-            granted = notificationsEnabled,
-            onRequest = { openAppNotificationSettings(context) },
-        )
-
-        ExperimentNote(text = stringResource(R.string.local_bg_health_rom_tip))
     }
 }
 
 @Composable
-private fun PermissionCheckRow(
+private fun app.amber.feature.ui.components.ui.CardGroupScope.PermissionSettingRow(
     title: String,
     granted: Boolean,
+    accentColor: androidx.compose.ui.graphics.Color,
     onRequest: () -> Unit,
 ) {
     val workspace = workspaceColors()
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        color = workspace.row,
-        border = BorderStroke(1.dp, workspace.hairline),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
+    val type = LocalAmberType.current
+    item(
+        onClick = if (granted) null else onRequest,
+        modifier = Modifier.settingSingleLine(),
+        headlineContent = { Text(title) },
+        trailingContent = {
+            if (granted) {
                 Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    color = workspace.ink,
+                    text = stringResource(R.string.local_bg_health_status_ok),
+                    style = type.meta,
+                    color = workspace.green,
                 )
-                Text(
-                    text = stringResource(
-                        if (granted) R.string.local_bg_health_status_ok
-                        else R.string.local_bg_health_status_missing,
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (granted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                )
-            }
-            if (!granted) {
-                OutlinedButton(
-                    onClick = onRequest,
-                    modifier = Modifier.heightIn(min = 40.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(stringResource(R.string.local_bg_health_action_enable))
+                    Text(
+                        text = stringResource(R.string.local_bg_health_action_enable),
+                        style = type.meta.copy(fontWeight = FontWeight.Medium),
+                        color = accentColor,
+                    )
+                    Icon(
+                        imageVector = Lucide.ChevronRight,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(15.dp),
+                    )
                 }
             }
-        }
-    }
+        },
+    )
 }
 
 @Composable
-private fun LocalToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+internal fun CompactStepper(
+    value: Int,
+    canDecrease: Boolean,
+    canIncrease: Boolean,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit,
 ) {
     val workspace = workspaceColors()
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+        Surface(
+            onClick = onDecrease,
+            enabled = canDecrease,
+            shape = CircleShape,
+            color = workspace.row,
+            border = BorderStroke(1.dp, workspace.hairline),
+            modifier = Modifier.size(34.dp),
         ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = workspace.ink,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = workspace.muted,
-            )
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = "−",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (canDecrease) workspace.ink else workspace.faint,
+                )
+            }
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            modifier = Modifier.semantics { contentDescription = title },
-        )
-    }
-}
-
-@Composable
-private fun LocalStatusPill(text: String) {
-    val workspace = workspaceColors()
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = workspace.paper,
-        border = BorderStroke(1.dp, workspace.hairline),
-    ) {
         Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = workspace.muted,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            text = value.toString(),
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = workspace.ink,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.defaultMinSize(minWidth = 24.dp),
         )
+        Surface(
+            onClick = onIncrease,
+            enabled = canIncrease,
+            shape = CircleShape,
+            color = workspace.row,
+            border = BorderStroke(1.dp, workspace.hairline),
+            modifier = Modifier.size(34.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = "+",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (canIncrease) workspace.ink else workspace.faint,
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun localizeTaskStatus(status: AgentCronTaskStatus): String = when (status) {
-    AgentCronTaskStatus.Idle -> stringResource(R.string.local_proactive_status_idle)
-    AgentCronTaskStatus.Queued -> stringResource(R.string.local_proactive_status_queued)
-    AgentCronTaskStatus.Running -> stringResource(R.string.local_proactive_status_running)
-    AgentCronTaskStatus.Succeeded -> stringResource(R.string.local_proactive_status_succeeded)
-    AgentCronTaskStatus.Failed -> stringResource(R.string.local_proactive_status_failed)
+private fun formatTimeFriendly(epochMs: Long): String {
+    if (epochMs <= 0L) return "-"
+    val zone = ZoneId.systemDefault()
+    val target = Instant.ofEpochMilli(epochMs).atZone(zone)
+    val today = LocalDate.now(zone)
+    val hhmm = target.toLocalTime().format(TIME_HH_MM_FORMATTER)
+    return when (target.toLocalDate()) {
+        today -> hhmm
+        today.plusDays(1) -> stringResource(R.string.local_heartbeat_time_tomorrow, hhmm)
+        else -> DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(epochMs))
+    }
 }
 
-@Composable
-private fun localizeHeartbeatDecision(code: LocalHeartbeatDecisionCode?): String = when (code) {
-    LocalHeartbeatDecisionCode.SILENT_NO_WORK -> stringResource(R.string.local_heartbeat_decision_silent_no_work)
-    LocalHeartbeatDecisionCode.EXECUTED -> stringResource(R.string.local_heartbeat_decision_executed)
-    LocalHeartbeatDecisionCode.SKIPPED_DISABLED -> stringResource(R.string.local_heartbeat_decision_disabled)
-    LocalHeartbeatDecisionCode.SKIPPED_QUIET_HOURS -> stringResource(R.string.local_heartbeat_decision_quiet)
-    LocalHeartbeatDecisionCode.SKIPPED_LOW_BATTERY -> stringResource(R.string.local_heartbeat_decision_battery)
-    LocalHeartbeatDecisionCode.SKIPPED_NO_NETWORK -> stringResource(R.string.local_heartbeat_decision_network)
-    LocalHeartbeatDecisionCode.SKIPPED_DAILY_BUDGET -> stringResource(R.string.local_heartbeat_decision_budget)
-    LocalHeartbeatDecisionCode.EXECUTION_FAILED -> stringResource(R.string.local_heartbeat_decision_failed)
-    null -> "-"
-}
-
-private fun formatEpochShort(epochMs: Long?): String {
-    if (epochMs == null || epochMs <= 0L) return "-"
-    return DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(epochMs))
-}
+private val TIME_HH_MM_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 
 private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
     val pm = context.getSystemService(PowerManager::class.java) ?: return false
