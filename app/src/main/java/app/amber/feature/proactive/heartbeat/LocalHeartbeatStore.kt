@@ -102,51 +102,49 @@ class LocalHeartbeatStore(
         )
     }
 
-    suspend fun recordSilentOrSkippedTick(
-        nowEpochMs: Long,
-        decision: LocalHeartbeatDecisionCode,
-        budgetDateIso: String,
-    ): LocalHeartbeatSnapshot = storage.edit { current ->
-        val used = current.state.effectiveBudgetUsedOn(budgetDateIso)
-        current.copy(
-            state = current.state.copy(
-                lastHeartbeatAtMs = nowEpochMs,
-                lastDecision = decision,
-                budgetDateIso = budgetDateIso,
-                budgetUsedToday = used,
-            ),
-        )
+    /** Reserve a trigger before dispatch. A failed or interrupted model call is still an attempt. */
+    internal suspend fun reserveTrigger(
+        input: LocalHeartbeatGateInput,
+        periodicCheckIn: Boolean,
+    ): LocalHeartbeatSnapshot? {
+        var admitted = false
+        val snapshot = storage.edit { current ->
+            val gate = LocalHeartbeatGate.evaluate(input.copy(config = current.config, state = current.state))
+            if (gate !is LocalHeartbeatGateDecision.Execute ||
+                (periodicCheckIn && !gate.runPeriodicCheckIn) ||
+                (!periodicCheckIn && gate.dueCronTaskIds.isEmpty())
+            ) return@edit current
+            admitted = true
+            current.copy(state = current.state.copy(
+                budgetDateIso = gate.budgetDateIso,
+                budgetUsedToday = gate.effectiveBudgetUsedToday + 1,
+                lastPeriodicCheckInAtMs = if (periodicCheckIn) input.nowEpochMs else current.state.lastPeriodicCheckInAtMs,
+            ))
+        }
+        return snapshot.takeIf { admitted }
     }
 
-    suspend fun recordExecutionOutcome(
+    /** A competing cron wake already owns this occurrence. No work was dispatched by this heartbeat. */
+    internal suspend fun releaseUndispatchedTrigger(budgetDateIso: String) {
+        storage.edit { current ->
+            val state = current.state
+            if (state.budgetDateIso != budgetDateIso) current
+            else current.copy(state = state.copy(budgetUsedToday = (state.budgetUsedToday - 1).coerceAtLeast(0)))
+        }
+    }
+
+    internal suspend fun recordTick(
         nowEpochMs: Long,
-        budgetDateIso: String,
-        succeeded: Boolean,
-        consumedBudgetDelta: Int,
-        periodicCheckInRan: Boolean,
-        summary: String?,
-    ): LocalHeartbeatSnapshot = storage.edit { current ->
-        val usedBefore = current.state.effectiveBudgetUsedOn(budgetDateIso)
-        val usedAfter = (usedBefore + consumedBudgetDelta.coerceAtLeast(0))
-        current.copy(
-            state = current.state.copy(
-                lastHeartbeatAtMs = nowEpochMs,
-                lastTriggeredAtMs = nowEpochMs,
-                lastDecision = if (succeeded) {
-                    LocalHeartbeatDecisionCode.EXECUTED
-                } else {
-                    LocalHeartbeatDecisionCode.EXECUTION_FAILED
-                },
-                lastPeriodicCheckInAtMs = if (periodicCheckInRan) {
-                    nowEpochMs
-                } else {
-                    current.state.lastPeriodicCheckInAtMs
-                },
-                lastSummary = summary?.trim()?.take(240)?.takeIf { it.isNotBlank() }
-                    ?: current.state.lastSummary,
-                budgetDateIso = budgetDateIso,
-                budgetUsedToday = usedAfter,
-            ),
-        )
+        decision: LocalHeartbeatDecisionCode,
+        summary: String? = null,
+    ) = storage.edit { current ->
+        val triggered = decision == LocalHeartbeatDecisionCode.EXECUTED ||
+            decision == LocalHeartbeatDecisionCode.EXECUTION_FAILED
+        current.copy(state = current.state.copy(
+            lastHeartbeatAtMs = nowEpochMs,
+            lastDecision = decision,
+            lastTriggeredAtMs = if (triggered) nowEpochMs else current.state.lastTriggeredAtMs,
+            lastSummary = if (triggered) summary?.trim()?.take(240) else current.state.lastSummary,
+        ))
     }
 }

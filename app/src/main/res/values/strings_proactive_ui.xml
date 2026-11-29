@@ -179,7 +179,7 @@
 
     <string name="local_heartbeat_card_title">Local Self-Driven Heartbeat (Background)</string>
     <string name="local_heartbeat_master_title">Enable local heartbeat</string>
-    <string name="local_heartbeat_master_desc">Runs a zero-token local gate first and only wakes the model when a scheduled task or check-in is actually due.</string>
+    <string name="local_heartbeat_master_desc">To get a result, add a scheduled task above or turn on periodic check-ins below. When nothing is due, the heartbeat skips the model and sends no notification.</string>
     <string name="local_heartbeat_interval_title">Heartbeat interval</string>
     <string name="local_heartbeat_interval_30m">30 min</string>
     <string name="local_heartbeat_interval_1h">1 hour</string>
@@ -192,9 +192,12 @@
     <string name="local_heartbeat_require_charging_title">Only while charging</string>
     <string name="local_heartbeat_require_charging_desc">Allow self-driven heartbeat execution only when plugged in</string>
     <string name="local_heartbeat_periodic_title">Periodic check-in (Optional)</string>
-    <string name="local_heartbeat_periodic_desc">When off, only due scheduled tasks run. When on, runs the check-in prompt every 3 hours.</string>
+    <string name="local_heartbeat_periodic_desc">Enter an instruction and save to enable check-ins. The first eligible heartbeat runs it, then it can run again after 3 hours.</string>
     <string name="local_heartbeat_periodic_prompt_label">Check-in instruction</string>
     <string name="local_heartbeat_periodic_prompt_placeholder">e.g. Check if I have any pending priorities today and summarize briefly</string>
+    <string name="local_heartbeat_prompt_required">Enter an instruction to enable periodic check-ins.</string>
+    <string name="local_heartbeat_check_requested">Check requested. The latest heartbeat above will show the outcome.</string>
+    <string name="local_heartbeat_open_conversation">Open check-in conversation</string>
     <string name="local_heartbeat_save_config">Save local heartbeat</string>
     <string name="local_heartbeat_check_now">Check now</string>
     <string name="local_heartbeat_mode_exact">Exact alarm</string>
@@ -217,7 +220,7 @@
     <string name="local_heartbeat_dispatched_due_tasks_summary">Dispatched %1$d due on-device task(s)</string>
 
     <string name="local_bg_health_title">Background Reliability Check</string>
-    <string name="local_bg_health_desc">Ensure scheduled tasks and local heartbeat wake reliably when the screen is off</string>
+    <string name="local_bg_health_desc">Exact alarms help tasks run on time. Without them, Android schedules background work and may delay it. Enable result notifications to receive updates.</string>
     <string name="local_bg_health_battery_title">Ignore battery optimizations</string>
     <string name="local_bg_health_alarm_title">Exact alarm permission</string>
     <string name="local_bg_health_notification_title">Notifications</string>

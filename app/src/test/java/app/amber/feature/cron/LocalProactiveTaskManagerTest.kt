@@ -150,6 +150,16 @@ class LocalProactiveTaskManagerTest {
 
         manager.scheduleNextRun(task.id, initialWork.id)
 
+        val chain = workManager.getWorkInfosForUniqueWork("amberagent_cron_${task.id}").get()
+        assertEquals(WorkInfo.State.RUNNING, chain.single { it.id == initialWork.id }.state)
+        val successor = chain.single { it.state == WorkInfo.State.BLOCKED }
+        // A restart between enqueueing the successor and the parent's return
+        // cannot rerun the model or append another occurrence.
+        assertNull(manager.prepareTriggeredRun(task.id, initialWork.id))
+        manager.scheduleNextRun(task.id, initialWork.id)
+        val recoveredChain = workManager.getWorkInfosForUniqueWork("amberagent_cron_${task.id}").get()
+        assertEquals(successor.id, recoveredChain.single { it.state == WorkInfo.State.BLOCKED }.id)
+
         val afterFailure = manager.listTasks().first { it.id == task.id }
         assertEquals(AgentCronTaskStatus.Failed, afterFailure.lastStatus)
         assertEquals("Temporary network timeout", afterFailure.lastError)
@@ -196,6 +206,76 @@ class LocalProactiveTaskManagerTest {
         assertTrue(refreshed.nextRunAtMs!! > nowMs)
         assertEquals(refreshed.nextRunAtMs, alarmOps.scheduled[task.id])
     }
+
+    @Test
+    fun `cold start and simultaneous alarms claim an overdue occurrence once`() = runBlocking {
+        val task = createHourlyTask()
+        val original = activeWork(task.id)
+        nowMs = task.nextRunAtMs!! - 1_000
+        assertFalse(manager.triggerDueTask(task.id))
+        assertEquals(original.id, activeWork(task.id).id)
+
+        nowMs += 2_000
+        assertEquals(listOf(task.id), manager.listDueEnabledTasks().map { it.id })
+        manager.rescheduleAll()
+        val claimed = activeWork(task.id)
+        assertTrue(claimed.id != original.id)
+        assertEquals(task.nextRunAtMs, manager.listTasks().first { it.id == task.id }.nextRunAtMs)
+        assertFalse(manager.triggerDueTask(task.id))
+        assertTrue(manager.listDueEnabledTasks().isEmpty())
+        manager.rescheduleAll()
+        assertEquals(claimed.id, activeWork(task.id).id)
+    }
+
+    @Test
+    fun `second due trigger and reconciliation keep a queued run and unrelated work`() = runBlocking {
+        val task = createHourlyTask()
+        val other = manager.createTask("Daily", "Daily prompt", "0 0 * * *", "UTC", enabled = true)
+        createdIds += other.id
+        val otherWork = activeWork(other.id)
+        nowMs = task.nextRunAtMs!!
+
+        assertTrue(manager.triggerDueTask(task.id))
+        val claimed = activeWork(task.id)
+        assertFalse(manager.triggerDueTask(task.id))
+        manager.rescheduleAll()
+
+        assertEquals(claimed.id, activeWork(task.id).id)
+        assertEquals(otherWork.id, activeWork(other.id).id)
+    }
+
+    @Test
+    fun `due alarm and heartbeat preserve an accepted manual run`() = runBlocking {
+        val task = createHourlyTask()
+        nowMs = task.nextRunAtMs!!
+        assertTrue(manager.runTaskNow(task.id))
+        val manual = activeWork(task.id)
+        assertTrue(manager.listDueEnabledTasks().isEmpty())
+        assertFalse(manager.triggerDueTask(task.id))
+        manager.rescheduleAll()
+        assertEquals(manual.id, activeWork(task.id).id)
+    }
+
+    @Test
+    fun `paused manual run hands off without cancelling its worker`() = runBlocking {
+        val task = manager.createTask("Paused", "Manual prompt", "0 * * * *", "UTC", enabled = false)
+        createdIds += task.id
+        assertTrue(manager.runTaskNow(task.id))
+        val manual = activeWork(task.id)
+        withContext(Dispatchers.IO) {
+            (workManager as WorkManagerImpl).workDatabase.workSpecDao()
+                .setState(WorkInfo.State.RUNNING, manual.id.toString())
+        }
+        assertNotNull(manager.prepareTriggeredRun(task.id, manual.id, manual = true))
+        assertTrue(manager.markRunCompleted(task.id, manual.id))
+        manager.scheduleNextRun(task.id, manual.id)
+        assertEquals(WorkInfo.State.RUNNING, activeWork(task.id).state)
+        assertNull(alarmOps.scheduled[task.id])
+    }
+
+    private suspend fun createHourlyTask(): AgentCronTask =
+        manager.createTask("Hourly", "Hourly prompt", "0 * * * *", "UTC", enabled = true)
+            .also { createdIds += it.id }
 
     @Test
     fun `proactive task user-facing strings contain no stale Codex or raw Cron engineering copy`() {

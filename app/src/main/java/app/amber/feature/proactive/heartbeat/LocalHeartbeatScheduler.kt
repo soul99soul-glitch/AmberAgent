@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.await
 import androidx.work.workDataOf
 import app.amber.feature.reminder.ReminderScheduler
 import kotlinx.coroutines.sync.Mutex
@@ -21,9 +22,9 @@ interface LocalHeartbeatAlarmOperations {
 }
 
 interface LocalHeartbeatWorkOperations {
-    fun scheduleDelayedFallback(delayMs: Long)
-    fun cancelFallback()
-    fun enqueueImmediateTick(reason: String)
+    suspend fun scheduleDelayedFallback(delayMs: Long)
+    suspend fun cancelFallback()
+    suspend fun enqueueImmediateTick(reason: String)
 }
 
 class AndroidLocalHeartbeatAlarmOperations(
@@ -75,29 +76,30 @@ class AndroidLocalHeartbeatWorkOperations(
     private val workManager: WorkManager
         get() = WorkManager.getInstance(context)
 
-    override fun scheduleDelayedFallback(delayMs: Long) {
+    override suspend fun scheduleDelayedFallback(delayMs: Long) {
         val request = OneTimeWorkRequestBuilder<LocalHeartbeatWorker>()
             .setInitialDelay(delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
-            .setInputData(workDataOf(LocalHeartbeatWorker.KEY_TRIGGER_REASON to "workmanager_fallback"))
+            .setInputData(workDataOf(LocalHeartbeatWorker.KEY_TRIGGER_REASON to FALLBACK_TRIGGER_REASON))
             .addTag(WORK_TAG)
             .build()
-        workManager.enqueueUniqueWork(FALLBACK_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+        workManager.enqueueUniqueWork(FALLBACK_WORK_NAME, ExistingWorkPolicy.REPLACE, request).await()
     }
 
-    override fun cancelFallback() {
-        workManager.cancelUniqueWork(FALLBACK_WORK_NAME)
+    override suspend fun cancelFallback() {
+        workManager.cancelUniqueWork(FALLBACK_WORK_NAME).await()
     }
 
-    override fun enqueueImmediateTick(reason: String) {
+    override suspend fun enqueueImmediateTick(reason: String) {
         val request = OneTimeWorkRequestBuilder<LocalHeartbeatWorker>()
             .setInputData(workDataOf(LocalHeartbeatWorker.KEY_TRIGGER_REASON to reason))
             .addTag(WORK_TAG)
             .build()
-        workManager.enqueueUniqueWork(IMMEDIATE_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        workManager.enqueueUniqueWork(IMMEDIATE_WORK_NAME, ExistingWorkPolicy.KEEP, request).await()
     }
 
     companion object {
         const val WORK_TAG = "amberagent_local_heartbeat"
+        const val FALLBACK_TRIGGER_REASON = "workmanager_fallback"
         const val FALLBACK_WORK_NAME = "amberagent_local_heartbeat_fallback"
         const val IMMEDIATE_WORK_NAME = "amberagent_local_heartbeat_run"
     }
@@ -111,9 +113,8 @@ data class LocalHeartbeatScheduleOutcome(
 /**
  * Owner scheduler for Android L1 self-driven local heartbeat.
  *
- * Prefers [AlarmManager.setExactAndAllowWhileIdle] when exact-alarm permission is granted,
- * and falls back cleanly to a delayed unique WorkManager request when permission is absent
- * or rejected with [SecurityException].
+ * A delayed WorkManager wakeup survives exact-alarm revocation. Both wakeups dispatch
+ * the same unique execution so replacing a timer cannot stop an active check-in.
  */
 class LocalHeartbeatScheduler(
     private val store: LocalHeartbeatStore,
@@ -125,15 +126,15 @@ class LocalHeartbeatScheduler(
     private val mutex = Mutex()
 
     suspend fun syncSchedule(): LocalHeartbeatScheduleOutcome = mutex.withLock {
-        scheduleLocked(preserveFutureTime = false)
+        scheduleLocked(restoreSavedTime = false)
     }
 
     suspend fun reschedule(): LocalHeartbeatScheduleOutcome = mutex.withLock {
-        scheduleLocked(preserveFutureTime = true)
+        scheduleLocked(restoreSavedTime = true)
     }
 
     suspend fun scheduleNextAfterTick(): LocalHeartbeatScheduleOutcome = mutex.withLock {
-        scheduleLocked(preserveFutureTime = false)
+        scheduleLocked(restoreSavedTime = false)
     }
 
     suspend fun cancelAll(): LocalHeartbeatScheduleOutcome = mutex.withLock {
@@ -143,11 +144,19 @@ class LocalHeartbeatScheduler(
         LocalHeartbeatScheduleOutcome(LocalHeartbeatScheduleMode.NONE, null)
     }
 
-    fun triggerNow(reason: String = "manual") {
+    suspend fun triggerNow(reason: String = "manual") {
         workOperations.enqueueImmediateTick(reason)
     }
 
-    private suspend fun scheduleLocked(preserveFutureTime: Boolean): LocalHeartbeatScheduleOutcome {
+    suspend fun dispatchScheduledTick(): Unit = mutex.withLock {
+        val snapshot = store.readSnapshot()
+        val next = snapshot.state.nextScheduledAtMs
+        if (snapshot.config.enabled && (next == null || next <= nowProvider())) {
+            workOperations.enqueueImmediateTick("scheduled")
+        }
+    }
+
+    private suspend fun scheduleLocked(restoreSavedTime: Boolean): LocalHeartbeatScheduleOutcome {
         val snapshot = store.readSnapshot()
         val config = snapshot.config.normalized()
         if (!config.enabled) {
@@ -160,28 +169,21 @@ class LocalHeartbeatScheduler(
         val now = nowProvider()
         val intervalMs = config.intervalMinutes * 60_000L
         val existingNext = snapshot.state.nextScheduledAtMs
-        val targetMs = if (preserveFutureTime && existingNext != null && existingNext > now) {
+        val targetMs = if (restoreSavedTime && existingNext != null) {
             existingNext
         } else {
             now + intervalMs
         }
         val delayMs = (targetMs - now).coerceAtLeast(0L)
 
-        val mode = if (exactAlarmAllowed()) {
-            val exactSucceeded = runCatching {
-                alarmOperations.scheduleExact(targetMs)
-            }.isSuccess
-            if (exactSucceeded) {
-                workOperations.cancelFallback()
-                LocalHeartbeatScheduleMode.EXACT_ALARM
-            } else {
-                alarmOperations.cancel()
-                workOperations.scheduleDelayedFallback(delayMs)
-                LocalHeartbeatScheduleMode.WORK_MANAGER_FALLBACK
-            }
+        workOperations.scheduleDelayedFallback(delayMs)
+        val exactScheduled = exactAlarmAllowed() && runCatching {
+            alarmOperations.scheduleExact(targetMs)
+        }.isSuccess
+        val mode = if (exactScheduled) {
+            LocalHeartbeatScheduleMode.EXACT_ALARM
         } else {
             alarmOperations.cancel()
-            workOperations.scheduleDelayedFallback(delayMs)
             LocalHeartbeatScheduleMode.WORK_MANAGER_FALLBACK
         }
 

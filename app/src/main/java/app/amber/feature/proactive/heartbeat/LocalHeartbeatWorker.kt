@@ -18,17 +18,18 @@ import androidx.work.WorkerParameters
 import app.amber.agent.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
 import app.amber.agent.R
 import app.amber.agent.RouteActivity
-import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.runtime.RunStatus
-import app.amber.core.repository.ConversationRepository
 import app.amber.core.service.ChatService
 import app.amber.core.utils.appLocale
 import app.amber.core.utils.sendNotification
 import app.amber.feature.cron.AgentCronManager
+import app.amber.feature.cron.readProactiveRunSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.koin.core.component.KoinComponent
@@ -36,193 +37,149 @@ import org.koin.core.component.get
 import java.time.ZoneId
 import kotlin.uuid.Uuid
 
+/** Foreground promotion is optional for these time-limited workers. Cancellation still stops the run. */
+internal suspend fun tryProactiveForeground(promote: suspend () -> Unit, onDenied: (RuntimeException) -> Unit) {
+    try {
+        promote()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: RuntimeException) {
+        onDenied(error)
+    }
+}
+
 class LocalHeartbeatWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params), KoinComponent {
 
     override suspend fun doWork(): Result {
-        val store = get<LocalHeartbeatStore>()
         val scheduler = get<LocalHeartbeatScheduler>()
-        val cronManager = get<AgentCronManager>()
-        val now = System.currentTimeMillis()
-        val zoneId = ZoneId.systemDefault()
-
-        return try {
-            val snapshot = store.readSnapshot()
-            val (batteryPercent, isCharging) = readBatteryState(applicationContext)
-            val isNetworkAvailable = readNetworkAvailable(applicationContext)
-            val dueTasks = cronManager.listDueEnabledTasks(now)
-
-            val decision = LocalHeartbeatGate.evaluate(
-                LocalHeartbeatGateInput(
-                    config = snapshot.config,
-                    state = snapshot.state,
-                    nowEpochMs = now,
-                    zoneId = zoneId,
-                    batteryPercent = batteryPercent,
-                    isCharging = isCharging,
-                    isNetworkAvailable = isNetworkAvailable,
-                    dueCronTaskIds = dueTasks.map { it.id },
-                    hasPendingLocalCondition = false,
-                ),
-            )
-
-            when (decision) {
-                is LocalHeartbeatGateDecision.Skip -> {
-                    store.recordSilentOrSkippedTick(
-                        nowEpochMs = now,
-                        decision = decision.decisionCode,
-                        budgetDateIso = decision.budgetDateIso,
-                    )
-                    Result.success()
-                }
-
-                is LocalHeartbeatGateDecision.SilentNoWork -> {
-                    // Zero-token fast exit: do not promote to foreground, do not touch any model.
-                    store.recordSilentOrSkippedTick(
-                        nowEpochMs = now,
-                        decision = decision.decisionCode,
-                        budgetDateIso = decision.budgetDateIso,
-                    )
-                    Result.success()
-                }
-
-                is LocalHeartbeatGateDecision.Execute -> {
-                    executeTriggeredHeartbeat(
-                        snapshot = snapshot,
-                        decision = decision,
-                        store = store,
-                        cronManager = cronManager,
-                        now = now,
-                    )
-                }
+        if (inputData.getString(KEY_TRIGGER_REASON) == AndroidLocalHeartbeatWorkOperations.FALLBACK_TRIGGER_REASON) {
+            return try {
+                scheduler.dispatchScheduledTick()
+                Result.success()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not enqueue scheduled heartbeat", error)
+                Result.retry()
             }
+        }
+
+        val store = get<LocalHeartbeatStore>()
+        val rescheduled: Boolean
+        val result = try {
+            runTick(store, get())
+            Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (error: Throwable) {
-            Log.w(TAG, "LocalHeartbeatWorker failed", error)
-            Result.success()
+        } catch (error: Exception) {
+            Log.w(TAG, "Local heartbeat failed", error)
+            store.recordTick(
+                System.currentTimeMillis(), LocalHeartbeatDecisionCode.EXECUTION_FAILED,
+                error.message ?: error.javaClass.simpleName,
+            )
+            Result.failure()
         } finally {
-            withContext(NonCancellable) {
+            rescheduled = withContext(NonCancellable) {
                 runCatching { scheduler.scheduleNextAfterTick() }
                     .onFailure { Log.w(TAG, "Failed to reschedule next local heartbeat", it) }
+                    .isSuccess
             }
         }
+        return if (rescheduled) result else Result.retry()
     }
 
-    private suspend fun executeTriggeredHeartbeat(
-        snapshot: LocalHeartbeatSnapshot,
-        decision: LocalHeartbeatGateDecision.Execute,
-        store: LocalHeartbeatStore,
-        cronManager: AgentCronManager,
-        now: Long,
-    ): Result {
-        // Only enter foreground service after the zero-token gate confirms real work is due.
-        runCatching { setForeground(createForegroundInfo()) }
-            .onFailure { Log.w(TAG, "Unable to promote LocalHeartbeatWorker to foreground", it) }
-
-        var remainingBudget = decision.remainingBudgetToday
-        var consumedBudget = 0
-        var dispatchedTaskCount = 0
-
-        for (taskId in decision.dueCronTaskIds) {
-            if (remainingBudget <= 0) break
-            if (cronManager.triggerDueTask(taskId)) {
-                dispatchedTaskCount++
-                consumedBudget++
-                remainingBudget--
-            }
-        }
-
-        var checkInRan = false
-        var checkInSummary: String? = null
-        var executionFailed = false
-
-        if (decision.runPeriodicCheckIn && remainingBudget > 0) {
-            val conversationId = runCatching { Uuid.parse(snapshot.state.heartbeatConversationId) }
-                .getOrElse { Uuid.random() }
-            try {
-                val prompt = buildString {
-                    appendLine("This is an AmberAgent on-device L1 self-driven periodic check-in.")
-                    appendLine("Respond concisely in app locale ${applicationContext.appLocale().toLanguageTag().ifBlank { "zh-CN" }}.")
-                    appendLine("Only surface concrete, actionable updates; keep it brief.")
-                    appendLine()
-                    append(snapshot.config.periodicCheckInPrompt)
-                }
-                val chatService = get<ChatService>()
-                val terminal = withTimeout(HEARTBEAT_GENERATION_TIMEOUT_MS) {
-                    chatService.startTaskMessage(
-                        conversationId = conversationId,
-                        content = listOf(UIMessagePart.Text(prompt)),
-                    ).awaitTerminal()
-                }
-                if (terminal.status != RunStatus.COMPLETED) {
-                    throw IllegalStateException(
-                        terminal.error?.message ?: "Local heartbeat check-in ended ${terminal.status}",
-                        terminal.error,
-                    )
-                }
-                checkInRan = true
-                consumedBudget++
-                checkInSummary = extractLatestAssistantSummary(conversationId)
-                sendHeartbeatNotification(
-                    conversationId = conversationId.toString(),
-                    summary = checkInSummary,
-                )
-            } catch (cancelled: CancellationException) {
-                if (cancelled is TimeoutCancellationException) {
-                    executionFailed = true
-                    checkInSummary = applicationContext.getString(R.string.cron_notification_timeout_content)
-                } else {
-                    throw cancelled
-                }
-            } catch (error: Throwable) {
-                executionFailed = true
-                checkInSummary = (error.message ?: error.javaClass.simpleName).take(180)
-            }
-        }
-
-        val summaryText = when {
-            !checkInSummary.isNullOrBlank() -> checkInSummary
-            dispatchedTaskCount > 0 -> applicationContext.getString(
-                R.string.local_heartbeat_dispatched_due_tasks_summary,
-                dispatchedTaskCount,
-            )
-            else -> null
-        }
-
-        store.recordExecutionOutcome(
+    private suspend fun runTick(store: LocalHeartbeatStore, cronManager: AgentCronManager) {
+        val snapshot = store.readSnapshot()
+        val now = System.currentTimeMillis()
+        val (batteryPercent, isCharging) = readBatteryState(applicationContext)
+        val input = LocalHeartbeatGateInput(
+            config = snapshot.config,
+            state = snapshot.state,
             nowEpochMs = now,
-            budgetDateIso = decision.budgetDateIso,
-            succeeded = !executionFailed,
-            consumedBudgetDelta = consumedBudget,
-            periodicCheckInRan = checkInRan,
-            summary = summaryText,
+            zoneId = ZoneId.systemDefault(),
+            batteryPercent = batteryPercent,
+            isCharging = isCharging,
+            isNetworkAvailable = readNetworkAvailable(applicationContext),
+            dueCronTaskIds = cronManager.listDueEnabledTasks(now).map { it.id },
         )
-        return Result.success()
-    }
+        val decision = LocalHeartbeatGate.evaluate(input)
+        if (decision !is LocalHeartbeatGateDecision.Execute) {
+            store.recordTick(now, decision.decisionCode)
+            return
+        }
 
-    private suspend fun extractLatestAssistantSummary(conversationId: Uuid): String? {
-        return runCatching {
-            val repo = get<ConversationRepository>()
-            val conversation = repo.getConversationById(conversationId) ?: return null
-            val lastAssistant = conversation.currentMessages
-                .lastOrNull { it.role == MessageRole.ASSISTANT }
-                ?: return null
-            lastAssistant.parts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString("\n") { it.text }
-                .replace(Regex("\\s+"), " ")
-                .trim()
-                .take(180)
-                .takeIf { it.isNotBlank() }
-        }.getOrNull()
+        var dispatched = 0
+        for (taskId in decision.dueCronTaskIds) {
+            val reservation = store.reserveTrigger(
+                input.copy(nowEpochMs = System.currentTimeMillis(), dueCronTaskIds = listOf(taskId)),
+                periodicCheckIn = false,
+            ) ?: break
+            if (cronManager.triggerDueTask(taskId)) {
+                dispatched++
+            } else {
+                store.releaseUndispatchedTrigger(reservation.state.budgetDateIso)
+            }
+        }
+
+        val checkIn = if (decision.runPeriodicCheckIn) {
+            store.reserveTrigger(input.copy(nowEpochMs = System.currentTimeMillis()), periodicCheckIn = true)
+        } else null
+        if (checkIn != null) {
+            tryProactiveForeground(
+                promote = { setForeground(createForegroundInfo()) },
+                onDenied = { Log.w(TAG, "Continuing heartbeat without foreground promotion", it) },
+            )
+            val conversationId = Uuid.parse(checkIn.state.heartbeatConversationId)
+            val prompt = buildString {
+                appendLine("This is an AmberAgent on-device L1 self-driven periodic check-in.")
+                appendLine("Respond concisely in app locale ${applicationContext.appLocale().toLanguageTag().ifBlank { "zh-CN" }}.")
+                appendLine("Only surface concrete, actionable updates; keep it brief.")
+                appendLine()
+                append(checkIn.config.periodicCheckInPrompt)
+            }
+            val terminal = try {
+                withTimeout(HEARTBEAT_GENERATION_TIMEOUT_MS) {
+                    get<ChatService>().startTaskMessage(conversationId, listOf(UIMessagePart.Text(prompt))).awaitTerminal()
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                throw IllegalStateException(applicationContext.getString(R.string.cron_notification_timeout_content), timeout)
+            }
+            check(terminal.status == RunStatus.COMPLETED) {
+                terminal.error?.message ?: "Local heartbeat check-in ended ${terminal.status}"
+            }
+            val summary = readProactiveRunSummary(get(), conversationId, terminal)
+                ?: applicationContext.getString(R.string.local_heartbeat_notification_completed_content)
+            store.recordTick(now, LocalHeartbeatDecisionCode.EXECUTED, summary)
+            try {
+                sendHeartbeatNotification(conversationId.toString(), summary)
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Unable to post heartbeat result", error)
+            }
+        } else if (dispatched > 0) {
+            val summary = applicationContext.getString(R.string.local_heartbeat_dispatched_due_tasks_summary, dispatched)
+            store.recordTick(now, LocalHeartbeatDecisionCode.EXECUTED, summary)
+        } else {
+            // A racing cron wake or a settings change can remove all work after preflight.
+            val latest = store.readSnapshot()
+            val idle = LocalHeartbeatGate.evaluate(input.copy(
+                config = latest.config, state = latest.state, dueCronTaskIds = emptyList(),
+            ))
+            val code = if (idle is LocalHeartbeatGateDecision.Execute) {
+                LocalHeartbeatDecisionCode.SILENT_NO_WORK
+            } else {
+                idle.decisionCode
+            }
+            store.recordTick(now, code)
+        }
     }
 
     private fun createForegroundInfo(): ForegroundInfo {
         val notification = buildRunningNotification()
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ForegroundInfo(
                 HEARTBEAT_FOREGROUND_NOTIFICATION_ID,
                 notification,

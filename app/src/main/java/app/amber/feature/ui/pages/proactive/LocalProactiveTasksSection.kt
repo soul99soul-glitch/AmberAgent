@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -37,18 +38,20 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,8 +61,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.amber.agent.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
 import app.amber.agent.R
 import app.amber.agent.Screen
+import app.amber.ai.provider.ModelType
+import app.amber.core.repository.ConversationRepository
+import app.amber.core.settings.Settings as AgentSettings
+import app.amber.core.settings.getCurrentChatModel
+import app.amber.core.settings.prefs.SettingsAggregator
+import app.amber.core.utils.NotificationUtil
 import app.amber.core.utils.appLocale
 import app.amber.feature.cron.AgentCronManager
 import app.amber.feature.cron.AgentCronTask
@@ -71,10 +81,10 @@ import app.amber.feature.proactive.heartbeat.LocalHeartbeatConfig
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatDecisionCode
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduleMode
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduler
-import app.amber.feature.proactive.heartbeat.LocalHeartbeatSnapshot
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatStore
 import app.amber.feature.proactive.heartbeat.formatMinutesAsHHmm
 import app.amber.feature.proactive.heartbeat.parseHHmmToMinutes
+import app.amber.feature.ui.components.ai.pickerModelsByProvider
 import app.amber.feature.ui.components.ui.Switch
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalNavController
@@ -87,12 +97,14 @@ import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Play
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.Trash2
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 import java.text.DateFormat
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Date
+import kotlin.uuid.Uuid
 
 @Composable
 internal fun ProactiveGroupHeader(
@@ -121,7 +133,7 @@ internal fun LazyListScope.localProactiveTasksItems(
         LocalScheduledTasksSection(onOpenConversation = onOpenConversation)
     }
     item(key = "local_heartbeat") {
-        LocalHeartbeatSettingsSection()
+        LocalHeartbeatSettingsSection(onOpenConversation = onOpenConversation)
     }
     item(key = "local_bg_health") {
         LocalBackgroundHealthCard()
@@ -132,7 +144,9 @@ internal fun LazyListScope.localProactiveTasksItems(
 internal fun LocalScheduledTasksSection(
     onOpenConversation: (String) -> Unit,
     cronManager: AgentCronManager = koinInject(),
+    settingsStore: SettingsAggregator = koinInject(),
 ) {
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val workspace = workspaceColors()
     val context = LocalContext.current
     val isChinese = remember(context) {
@@ -146,10 +160,11 @@ internal fun LocalScheduledTasksSection(
 
     var editingTask by remember { mutableStateOf<AgentCronTask?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
-    var detailTask by remember { mutableStateOf<AgentCronTask?>(null) }
+    var detailTaskId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteTask by remember { mutableStateOf<AgentCronTask?>(null) }
 
     ExperimentSectionCard(title = stringResource(R.string.local_proactive_tasks_card_title)) {
+        LocalProactiveModelSetup(settings)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -188,7 +203,7 @@ internal fun LocalScheduledTasksSection(
                 LocalScheduledTaskRow(
                     task = task,
                     isChinese = isChinese,
-                    onClick = { detailTask = task },
+                    onClick = { detailTaskId = task.id },
                     onToggle = { enabled ->
                         scope.launch { cronManager.updateTask(task.id, enabled = enabled) }
                     },
@@ -241,24 +256,24 @@ internal fun LocalScheduledTasksSection(
         )
     }
 
-    detailTask?.let { task ->
+    tasks.firstOrNull { it.id == detailTaskId }?.let { task ->
         LocalTaskDetailDialog(
             task = task,
             isChinese = isChinese,
-            onDismiss = { detailTask = null },
+            onDismiss = { detailTaskId = null },
             onEdit = {
-                detailTask = null
+                detailTaskId = null
                 editingTask = task
             },
             onOpenConversation = {
-                detailTask = null
+                detailTaskId = null
                 onOpenConversation(task.conversationId)
             },
             onRunNow = {
                 scope.launch { cronManager.runTaskNow(task.id) }
             },
             onDelete = {
-                detailTask = null
+                detailTaskId = null
                 deleteTask = task
             },
         )
@@ -290,6 +305,36 @@ internal fun LocalScheduledTasksSection(
                 }
             },
         )
+    }
+}
+
+@Composable
+internal fun LocalProactiveModelSetup(settings: AgentSettings) {
+    if (settings.init || settings.getCurrentChatModel() != null) return
+    val canChooseModel = remember(settings.providers) {
+        settings.providers.filter { it.enabled }
+            .pickerModelsByProvider(ModelType.CHAT, preferredInputModality = null)
+            .values.any { it.isNotEmpty() }
+    }
+    val navController = LocalNavController.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(
+                if (canChooseModel) R.string.chat_page_select_model_first
+                else R.string.setting_model_page_follow_chat_model_unavailable,
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = {
+            navController.navigate(if (canChooseModel) Screen.SettingModels else Screen.SettingProvider)
+        }) {
+            Text(stringResource(if (canChooseModel) R.string.chat_setup_choose_model else R.string.setting_page_providers))
+        }
     }
 }
 
@@ -737,39 +782,78 @@ private fun DetailRow(label: String, value: String) {
 
 @Composable
 internal fun LocalHeartbeatSettingsSection(
+    onOpenConversation: (String) -> Unit,
     store: LocalHeartbeatStore = koinInject(),
     scheduler: LocalHeartbeatScheduler = koinInject(),
 ) {
     val workspace = workspaceColors()
-    val snapshot by store.snapshotFlow.collectAsStateWithLifecycle(initialValue = LocalHeartbeatSnapshot())
+    val snapshot = store.snapshotFlow.collectAsStateWithLifecycle(initialValue = null).value ?: return
     val config = snapshot.config
     val state = snapshot.state
     val scope = rememberCoroutineScope()
 
-    var quietStartDraft by remember { mutableStateOf(formatMinutesAsHHmm(config.quietStartMinutes)) }
-    var quietEndDraft by remember { mutableStateOf(formatMinutesAsHHmm(config.quietEndMinutes)) }
-    var periodicPromptDraft by remember { mutableStateOf(config.periodicCheckInPrompt) }
-    var invalidQuietTime by remember { mutableStateOf(false) }
-    var savedBanner by remember { mutableStateOf(false) }
-
-    LaunchedEffect(config.quietStartMinutes, config.quietEndMinutes) {
-        quietStartDraft = formatMinutesAsHHmm(config.quietStartMinutes)
-        quietEndDraft = formatMinutesAsHHmm(config.quietEndMinutes)
+    var quietStartDraft by rememberSaveable(config.quietStartMinutes) {
+        mutableStateOf(formatMinutesAsHHmm(config.quietStartMinutes))
     }
-    LaunchedEffect(config.periodicCheckInPrompt) {
-        if (periodicPromptDraft.isBlank() && config.periodicCheckInPrompt.isNotBlank()) {
-            periodicPromptDraft = config.periodicCheckInPrompt
+    var quietEndDraft by rememberSaveable(config.quietEndMinutes) {
+        mutableStateOf(formatMinutesAsHHmm(config.quietEndMinutes))
+    }
+    var periodicEnabledDraft by rememberSaveable(config.periodicCheckInEnabled) {
+        mutableStateOf(config.periodicCheckInEnabled)
+    }
+    var periodicPromptDraft by rememberSaveable(config.periodicCheckInPrompt) {
+        mutableStateOf(config.periodicCheckInPrompt)
+    }
+    var invalidQuietTime by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<Int?>(null) }
+    var actionError by remember { mutableStateOf<String?>(null) }
+    val missingPrompt = periodicEnabledDraft && periodicPromptDraft.isBlank()
+    val usedToday = state.effectiveBudgetUsedOn(LocalDate.now().toString())
+
+    fun runAction(action: suspend () -> Unit) {
+        actionError = null
+        notice = null
+        scope.launch {
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                actionError = error.localizedMessage ?: error.javaClass.simpleName
+            }
         }
     }
 
-    val todayIso = remember { LocalDate.now(ZoneId.systemDefault()).toString() }
-    val usedToday = state.effectiveBudgetUsedOn(todayIso)
-
     fun persistAndSync(transform: (LocalHeartbeatConfig) -> LocalHeartbeatConfig) {
-        scope.launch {
+        runAction {
             store.updateConfig(transform)
             scheduler.syncSchedule()
-            savedBanner = true
+        }
+    }
+
+    fun submitDraft(checkNow: Boolean) {
+        val start = parseHHmmToMinutes(quietStartDraft)
+        val end = parseHHmmToMinutes(quietEndDraft)
+        invalidQuietTime = config.quietHoursEnabled && (start == null || end == null)
+        if (invalidQuietTime || missingPrompt) return
+        val enableCheckIn = periodicEnabledDraft
+        val prompt = periodicPromptDraft.trim()
+        runAction {
+            store.updateConfig { current ->
+                current.copy(
+                    quietStartMinutes = start ?: current.quietStartMinutes,
+                    quietEndMinutes = end ?: current.quietEndMinutes,
+                    periodicCheckInEnabled = enableCheckIn,
+                    periodicCheckInPrompt = prompt,
+                )
+            }
+            if (checkNow) {
+                scheduler.triggerNow("manual_check")
+                notice = R.string.local_heartbeat_check_requested
+            } else {
+                scheduler.reschedule()
+                notice = R.string.proactive_center_saved
+            }
         }
     }
 
@@ -844,6 +928,18 @@ internal fun LocalHeartbeatSettingsSection(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (state.lastPeriodicCheckInAtMs != null) {
+                    val conversations = koinInject<ConversationRepository>()
+                    val hasConversation by produceState(false, state.heartbeatConversationId, state.lastTriggeredAtMs) {
+                        val id = runCatching { Uuid.parse(state.heartbeatConversationId) }.getOrNull()
+                        value = id != null && conversations.existsConversationById(id)
+                    }
+                    if (hasConversation) {
+                        TextButton(onClick = { onOpenConversation(state.heartbeatConversationId) }) {
+                            Text(stringResource(R.string.local_heartbeat_open_conversation))
+                        }
+                    }
+                }
             }
         }
 
@@ -891,7 +987,7 @@ internal fun LocalHeartbeatSettingsSection(
                     onValueChange = {
                         quietStartDraft = it
                         invalidQuietTime = false
-                        savedBanner = false
+                        notice = null
                     },
                     label = { Text(stringResource(R.string.proactive_center_quiet_start)) },
                     singleLine = true,
@@ -902,7 +998,7 @@ internal fun LocalHeartbeatSettingsSection(
                     onValueChange = {
                         quietEndDraft = it
                         invalidQuietTime = false
-                        savedBanner = false
+                        notice = null
                     },
                     label = { Text(stringResource(R.string.proactive_center_quiet_end)) },
                     singleLine = true,
@@ -985,29 +1081,36 @@ internal fun LocalHeartbeatSettingsSection(
         LocalToggleRow(
             title = stringResource(R.string.local_heartbeat_periodic_title),
             subtitle = stringResource(R.string.local_heartbeat_periodic_desc),
-            checked = config.periodicCheckInEnabled,
+            checked = periodicEnabledDraft,
             onCheckedChange = { checked ->
-                persistAndSync { it.copy(periodicCheckInEnabled = checked) }
+                periodicEnabledDraft = checked
+                notice = null
+                if (!checked && config.periodicCheckInEnabled) {
+                    persistAndSync { it.copy(periodicCheckInEnabled = false) }
+                }
             },
         )
-        if (config.periodicCheckInEnabled) {
+        if (periodicEnabledDraft) {
             OutlinedTextField(
                 value = periodicPromptDraft,
                 onValueChange = {
                     periodicPromptDraft = it
-                    savedBanner = false
+                    notice = null
                 },
                 label = { Text(stringResource(R.string.local_heartbeat_periodic_prompt_label)) },
                 placeholder = { Text(stringResource(R.string.local_heartbeat_periodic_prompt_placeholder)) },
+                isError = missingPrompt,
+                supportingText = if (missingPrompt) {
+                    { Text(stringResource(R.string.local_heartbeat_prompt_required)) }
+                } else null,
                 minLines = 2,
                 maxLines = 3,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
 
-        if (savedBanner) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_saved))
-        }
+        notice?.let { ExperimentNote(text = stringResource(it)) }
+        actionError?.let { ExperimentNote(text = stringResource(R.string.proactive_center_error_generic, it), error = true) }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1015,29 +1118,16 @@ internal fun LocalHeartbeatSettingsSection(
         ) {
             if (config.enabled) {
                 OutlinedButton(
-                    onClick = { scheduler.triggerNow("manual_check") },
+                    onClick = { submitDraft(checkNow = true) },
+                    enabled = !missingPrompt,
                     modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text(stringResource(R.string.local_heartbeat_check_now))
                 }
             }
             Button(
-                onClick = {
-                    val startMin = parseHHmmToMinutes(quietStartDraft)
-                    val endMin = parseHHmmToMinutes(quietEndDraft)
-                    if (config.quietHoursEnabled && (startMin == null || endMin == null)) {
-                        invalidQuietTime = true
-                        return@Button
-                    }
-                    invalidQuietTime = false
-                    persistAndSync { current ->
-                        current.copy(
-                            quietStartMinutes = startMin ?: current.quietStartMinutes,
-                            quietEndMinutes = endMin ?: current.quietEndMinutes,
-                            periodicCheckInPrompt = periodicPromptDraft.trim(),
-                        )
-                    }
-                },
+                onClick = { submitDraft(checkNow = false) },
+                enabled = !missingPrompt,
                 modifier = Modifier.heightIn(min = 44.dp),
             ) {
                 Text(stringResource(R.string.local_heartbeat_save_config))
@@ -1179,6 +1269,7 @@ private fun LocalToggleRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            modifier = Modifier.semantics { contentDescription = title },
         )
     }
 }
@@ -1233,39 +1324,46 @@ private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
 }
 
 private fun areNotificationsEnabled(context: Context): Boolean =
-    runCatching { NotificationManagerCompat.from(context).areNotificationsEnabled() }.getOrDefault(true)
+    NotificationUtil.canShowNotification(context, CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID)
 
 private fun openIgnoreBatteryOptimizationSettings(context: Context) {
     val requestIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
         data = Uri.parse("package:${context.packageName}")
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-    val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    runCatching { context.startActivity(requestIntent) }
-        .onFailure { runCatching { context.startActivity(fallbackIntent) } }
+    val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    openPermissionSettings(context, requestIntent, fallbackIntent)
 }
 
 private fun openExactAlarmSettings(context: Context) {
     val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
             data = Uri.parse("package:${context.packageName}")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     } else {
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.parse("package:${context.packageName}")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
-    runCatching { context.startActivity(intent) }
+    openPermissionSettings(context, intent)
 }
 
 private fun openAppNotificationSettings(context: Context) {
-    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val appSettings = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+    val manager = NotificationManagerCompat.from(context)
+    if (manager.areNotificationsEnabled() && NotificationUtil.hasNotificationPermission(context)) {
+        val channelSettings = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID)
+        openPermissionSettings(context, channelSettings, appSettings)
+    } else {
+        openPermissionSettings(context, appSettings)
     }
-    runCatching { context.startActivity(intent) }
+}
+
+private fun openPermissionSettings(context: Context, vararg intents: Intent) {
+    for (intent in intents) {
+        if (runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) return
+    }
+    Toast.makeText(context, R.string.setting_system_access_open_failed, Toast.LENGTH_SHORT).show()
 }
