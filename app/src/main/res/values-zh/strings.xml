@@ -3410,4 +3410,7 @@
   <string name="screen_receipt_reason_scroll_stalled">已滑动到底部且画面不再变化，未找到目标文字。</string>
   <string name="screen_receipt_reason_scroll_exhausted">达到最大滑动次数后仍未找到目标文字。</string>
   <string name="screen_receipt_reason_held_buttons_detected">检测到敏感提交按钮 %1$s，已自动留给您亲自确认。</string>
+  <string name="chat_media_view_source">查看来源</string>
+  <string name="chat_audio_open_failed">无法打开这段音频</string>
+  <string name="chat_audio_playback_failed">无法播放这段音频</string>
 </resources>

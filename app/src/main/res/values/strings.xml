@@ -3412,4 +3412,7 @@ My task:</string>
   <string name="screen_receipt_reason_scroll_stalled">Scrolled to the bottom with no further screen changes; target text was not found.</string>
   <string name="screen_receipt_reason_scroll_exhausted">Target text was not found after reaching the maximum swipe count.</string>
   <string name="screen_receipt_reason_held_buttons_detected">Detected sensitive commit button(s) %1$s; held for your manual confirmation.</string>
+  <string name="chat_media_view_source">View source</string>
+  <string name="chat_audio_open_failed">Unable to open this audio</string>
+  <string name="chat_audio_playback_failed">Cannot play this audio</string>
 </resources>
