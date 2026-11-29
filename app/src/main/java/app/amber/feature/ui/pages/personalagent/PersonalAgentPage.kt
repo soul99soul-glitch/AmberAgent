@@ -21,7 +21,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.agent.Screen
 import app.amber.core.service.LocalAsyncTaskCoordinator
-import app.amber.core.settings.AgentOperationPreviewMode
 import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayRepository
@@ -271,7 +270,7 @@ fun PersonalAgentPage(
                     }
                 },
                 windowMode = currentSettings.agentRuntime.virtualDisplayWindowMode,
-                dockToPreviewOnMinimize = currentSettings.agentRuntime.operationPreviewMode != AgentOperationPreviewMode.HIDDEN,
+                dockToPreviewOnMinimize = true,
             )
         }
 

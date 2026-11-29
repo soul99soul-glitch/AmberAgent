@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -98,7 +99,9 @@ import kotlin.math.roundToInt
 
 /** Bounded preview refresh interval (200ms = max 5fps) matching [PhoneUseLivePage]. */
 private const val MINI_WINDOW_FRAME_INTERVAL_MS = 200L
-private val MiniWindowWidth = 136.dp
+internal const val VIRTUAL_DISPLAY_ASPECT_RATIO = 9f / 16f
+// 132.dp - 6.dp horizontal padding = 126.dp inner width; 126.dp / (9/16) = 224.dp exact 9:16.
+private val MiniWindowWidth = 132.dp
 private val MiniWindowEdgeMargin = 12.dp
 private val MiniWindowCornerRadius = 12.dp
 private val MiniWindowHeaderHeight = 28.dp
@@ -294,8 +297,7 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     val stopAccentColor = if (tokens.isDark) Color(0xFFEF5350) else Color(0xFFC62828)
 
     val image = previewImage
-    val aspect = image?.let { (it.width.toFloat() / it.height).coerceIn(0.45f, 0.85f) } ?: (9f / 16f)
-    val previewHeight = ((MiniWindowWidth - 6.dp) / aspect).coerceIn(176.dp, 212.dp)
+    val previewHeight = (MiniWindowWidth - 6.dp) / VIRTUAL_DISPLAY_ASPECT_RATIO
     val width = lerp(MiniWindowWidth, 100.dp, collapse)
     val height = lerp(MiniWindowHeaderHeight + previewHeight + 3.dp, 34.dp, collapse)
     val dragModifier = Modifier
@@ -430,8 +432,10 @@ private fun VirtualDisplayMiniWindowFloatingHost(
 
             if (previewVisible) {
                 Box(
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxWidth()
                         .padding(start = 3.dp, end = 3.dp, bottom = 3.dp)
+                        .aspectRatio(VIRTUAL_DISPLAY_ASPECT_RATIO)
                         .graphicsLayer { alpha = 1f - collapse }
                         .clip(RoundedCornerShape(9.dp))
                         .background(Color(0xFF141416))
@@ -451,7 +455,7 @@ private fun VirtualDisplayMiniWindowFloatingHost(
                             Image(
                                 bitmap = image,
                                 contentDescription = "$appLabel 实时画面",
-                                contentScale = ContentScale.Fit,
+                                contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }

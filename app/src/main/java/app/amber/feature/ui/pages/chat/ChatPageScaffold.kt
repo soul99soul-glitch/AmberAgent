@@ -730,7 +730,15 @@ internal fun ChatPageScaffold(
                             onReconcileOutcomeUnknown = onReconcileOutcomeUnknown,
                             sandboxActivity = sandboxActivity,
                             scopedLiveSandboxActivity = scopedLiveSandboxActivity,
-                            onOpenSandbox = { sandboxOverlayOpen = true },
+                            onOpenSandbox = {
+                                val runId = app.amber.core.automation.display.VirtualDisplayRunRegistry
+                                    .activeRuns.value.values.lastOrNull()?.runId
+                                if (runId != null) {
+                                    navController.navigate(Screen.PhoneUseLive(runId)) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
                             onOpenVirtualDisplayLive = { runId ->
                                 navController.navigate(Screen.PhoneUseLive(runId)) {
                                     launchSingleTop = true

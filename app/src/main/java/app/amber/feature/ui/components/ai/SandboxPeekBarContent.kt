@@ -1,5 +1,6 @@
 package app.amber.feature.ui.components.ai
 
+import android.content.Context
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -68,6 +69,7 @@ import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.Clock
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.X
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -76,11 +78,21 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 private const val DOCKED_VD_FRAME_INTERVAL_MS = 200L
+private val DOCKED_APP_LABEL_CACHE = ConcurrentHashMap<String, String>()
+private val PACKAGE_NAME_REGEX = Regex("^[a-z][a-z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+private val TRAILING_PARENS_REGEX = Regex("\\s*[（(\\[【][^）)\\]】]*[）)\\]】]\\s*$")
+private val TRAILING_SUBTITLE_REGEX = Regex("\\s*[-—–|:：]\\s*.+$")
+private val TRAILING_EDITION_SUFFIX_REGEX = Regex(
+    "(?:(?:\\s+[-·•]?\\s*|\\s*[-·•]\\s*|(?<=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF]))" +
+        "(?:Pro|Plus|Max|Lite|Mini|HD|Beta|Alpha|Dev|App|Office|Edition)|" +
+        "\\s*(?:极速版|国际版|青春版|概念版|专业版|企业版|标准版|测试版|精简版|手机版|客户端|最新版))+$",
+    RegexOption.IGNORE_CASE,
+)
 
 internal enum class VirtualDisplayPreviewTapAction {
     OPEN_LIVE,
     UNDOCK_TO_FLOATING,
-    OPEN_SHEET,
+    NONE,
 }
 
 internal fun shouldRenderVirtualDisplayInPreview(
@@ -101,12 +113,72 @@ internal fun resolveVirtualDisplayPreviewTapAction(
     windowMode: VirtualDisplayWindowMode,
     dockedRunIds: Set<String>,
 ): VirtualDisplayPreviewTapAction {
-    if (activeRun == null) return VirtualDisplayPreviewTapAction.OPEN_SHEET
+    if (activeRun == null) return VirtualDisplayPreviewTapAction.NONE
     return when {
         windowMode == VirtualDisplayWindowMode.DOCKED -> VirtualDisplayPreviewTapAction.OPEN_LIVE
-        activeRun.runId in dockedRunIds -> VirtualDisplayPreviewTapAction.UNDOCK_TO_FLOATING
-        else -> VirtualDisplayPreviewTapAction.OPEN_SHEET
+        activeRun.runId in dockedRunIds -> VirtualDisplayPreviewTapAction.OPEN_LIVE
+        else -> VirtualDisplayPreviewTapAction.OPEN_LIVE
     }
+}
+
+internal fun formatDockedVirtualDisplayAppLabel(
+    rawLabel: String?,
+    fallback: String = "虚拟屏",
+): String {
+    val normalized = rawLabel
+        ?.trim()
+        ?.replace(Regex("\\s+"), " ")
+        .orEmpty()
+    if (normalized.isEmpty()) return fallback
+    if (PACKAGE_NAME_REGEX.matches(normalized)) return fallback
+
+    var core = normalized
+        .replace(TRAILING_PARENS_REGEX, "")
+        .trim()
+    val withoutSubtitle = core.replace(TRAILING_SUBTITLE_REGEX, "").trim()
+    if (withoutSubtitle.length >= 2) {
+        core = withoutSubtitle
+    }
+    val withoutEdition = core.replace(TRAILING_EDITION_SUFFIX_REGEX, "").trim()
+    if (withoutEdition.length >= 2) {
+        core = withoutEdition
+    }
+    if (core.isEmpty() || PACKAGE_NAME_REGEX.matches(core)) return fallback
+
+    val hasCjk = core.any { ch ->
+        val code = ch.code
+        code in 0x4E00..0x9FFF ||
+            code in 0x3400..0x4DBF ||
+            code in 0xF900..0xFAFF ||
+            code in 0x3040..0x30FF ||
+            code in 0xAC00..0xD7AF
+    }
+    if (hasCjk) {
+        val compact = core.replace(" ", "")
+        return if (compact.length <= 4) compact else compact.take(4)
+    }
+
+    return if (core.length <= 8) {
+        core
+    } else {
+        core.take(7).trimEnd() + "…"
+    }
+}
+
+private fun resolveDockedVirtualDisplayRawAppLabel(
+    context: Context,
+    packageName: String,
+): String? {
+    val trimmed = packageName.trim()
+    if (trimmed.isEmpty()) return null
+    val cached = DOCKED_APP_LABEL_CACHE[trimmed]
+    if (cached != null) return cached.ifEmpty { null }
+    val resolved = runCatching {
+        val info = context.packageManager.getApplicationInfo(trimmed, 0)
+        context.packageManager.getApplicationLabel(info).toString().trim()
+    }.getOrNull()?.takeIf { it.isNotEmpty() && it != trimmed }
+    DOCKED_APP_LABEL_CACHE[trimmed] = resolved.orEmpty()
+    return resolved
 }
 
 @Composable
@@ -129,29 +201,31 @@ internal fun AgentOperationPreviewPeek(
         dockedRunIds = dockedRunIds,
         toolName = activity.toolName,
     )
-    val tapAction = if (showVirtualDisplay) {
-        resolveVirtualDisplayPreviewTapAction(
-            activeRun = activeRun,
-            windowMode = virtualDisplayWindowMode,
-            dockedRunIds = dockedRunIds,
-        )
-    } else {
-        VirtualDisplayPreviewTapAction.OPEN_SHEET
+    val tapAction = resolveVirtualDisplayPreviewTapAction(
+        activeRun = activeRun,
+        windowMode = virtualDisplayWindowMode,
+        dockedRunIds = dockedRunIds,
+    )
+    val fallbackLabel = stringResource(R.string.phone_use_vd_dock_label_fallback)
+    val resolvedBadgeLabel = remember(activeRun?.packageName, context, fallbackLabel) {
+        val raw = activeRun?.packageName?.let { resolveDockedVirtualDisplayRawAppLabel(context, it) }
+        formatDockedVirtualDisplayAppLabel(raw, fallback = fallbackLabel)
+    }
+    var lastRenderedBadgeLabel by remember { mutableStateOf(fallbackLabel) }
+    if (activeRun != null) {
+        lastRenderedBadgeLabel = resolvedBadgeLabel
     }
     val handleTileClick: () -> Unit = {
         when (tapAction) {
             VirtualDisplayPreviewTapAction.OPEN_LIVE -> {
-                val runId = activeRun?.runId
-                if (runId != null && onOpenVirtualDisplayLive != null) {
-                    onOpenVirtualDisplayLive(runId)
-                } else {
-                    onOpen()
+                activeRun?.runId?.let { runId ->
+                    onOpenVirtualDisplayLive?.invoke(runId)
                 }
             }
             VirtualDisplayPreviewTapAction.UNDOCK_TO_FLOATING -> {
                 activeRun?.runId?.let(VirtualDisplayRunRegistry::undockToFloating)
             }
-            VirtualDisplayPreviewTapAction.OPEN_SHEET -> onOpen()
+            VirtualDisplayPreviewTapAction.NONE -> Unit
         }
     }
 
@@ -159,7 +233,7 @@ internal fun AgentOperationPreviewPeek(
         modifier = modifier
             .testTag("operation-preview-tile")
             .clip(RoundedCornerShape(10.dp))
-            .clickable { handleTileClick() },
+            .clickable(enabled = activeRun != null) { handleTileClick() },
         shape = RoundedCornerShape(10.dp),
         color = workspace.paper,
         contentColor = workspace.ink,
@@ -170,7 +244,7 @@ internal fun AgentOperationPreviewPeek(
             showVirtualDisplay && activeRun != null -> {
                 VirtualDisplayOperationPreviewThumbnail(
                     activeRun = activeRun,
-                    badgeText = if (tapAction == VirtualDisplayPreviewTapAction.UNDOCK_TO_FLOATING) "弹出" else "虚拟屏",
+                    badgeText = resolvedBadgeLabel,
                 )
             }
             previewUrl != null -> {
@@ -193,36 +267,31 @@ internal fun AgentOperationPreviewPeek(
                 )
             }
             else -> {
-                Column(
+                // During AnimatedVisibility exit after the virtual display run ends, keep a calm
+                // dark 9:16 surface with the last app badge instead of flashing fallback text.
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 8.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                        .background(Color(0xFF141416)),
+                    contentAlignment = Alignment.BottomCenter,
                 ) {
-                    Text(
-                        text = activity.operationPreviewKindLabel(),
-                        color = workspace.amber,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (activity.toolName == "agent_idle") {
-                            stringResource(R.string.chat_preview_standby)
-                        } else {
-                            activity.operationPreviewText(context)
-                        },
-                        color = workspace.muted,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.5.sp,
-                            lineHeight = 14.sp,
-                        ),
-                        maxLines = 4,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.48f))
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = lastRenderedBadgeLabel,
+                            fontSize = 9.sp,
+                            lineHeight = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White.copy(alpha = 0.92f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -294,7 +363,7 @@ private fun VirtualDisplayOperationPreviewThumbnail(
                 Image(
                     bitmap = image,
                     contentDescription = "虚拟屏实时预览",
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -322,6 +391,8 @@ private fun VirtualDisplayOperationPreviewThumbnail(
                 fontWeight = FontWeight.Medium,
                 color = Color.White.copy(alpha = 0.92f),
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("operation-preview-vd-badge"),
             )
         }
     }

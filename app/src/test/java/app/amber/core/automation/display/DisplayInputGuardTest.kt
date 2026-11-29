@@ -26,6 +26,17 @@ import org.robolectric.annotation.Config
 class DisplayInputGuardTest {
 
     @Test
+    fun defaultVirtualDisplayDimensionsAreExactPortraitNineSixteenAt320Dpi() {
+        assertEquals(720, AmberDisplayUserService.DEFAULT_WIDTH)
+        assertEquals(1280, AmberDisplayUserService.DEFAULT_HEIGHT)
+        assertEquals(320, AmberDisplayUserService.DEFAULT_DPI)
+        assertEquals(
+            AmberDisplayUserService.DEFAULT_WIDTH * 16,
+            AmberDisplayUserService.DEFAULT_HEIGHT * 9,
+        )
+    }
+
+    @Test
     fun displayIdReadBackMismatchRefusesMotionAndKeyInjection() {
         val backend = FakeDisplayServiceBackend(readBackDisplayIdOverride = { Display.DEFAULT_DISPLAY })
         val service = AmberDisplayUserService(backend, onDestroyProcess = {})
@@ -34,7 +45,7 @@ class DisplayInputGuardTest {
         val motion = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 100f, 100f, 0)
         val key = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_B)
         try {
-            val displayId = service.createDisplay("run-1", "com.example.app", 1L, 720, 1600, 320, surface)
+            val displayId = service.createDisplay("run-1", "com.example.app", 1L, 720, 1280, 320, surface)
             assertEquals(12, displayId)
 
             backend.readBackDisplayIdOverride = { it }
@@ -77,12 +88,12 @@ class DisplayInputGuardTest {
         try {
             assertEquals(
                 AmberDisplayUserService.ERR_INVALID_UID,
-                rootService.createDisplay("run-root", "com.example.app", 1L, 720, 1600, 320, surface),
+                rootService.createDisplay("run-root", "com.example.app", 1L, 720, 1280, 320, surface),
             )
 
             val shellBackend = FakeDisplayServiceBackend(uidValue = AmberDisplayUserService.SHELL_UID)
             val shellService = AmberDisplayUserService(shellBackend, onDestroyProcess = {})
-            val displayId = shellService.createDisplay("run-shell", "com.example.app", 5L, 720, 1600, 320, surface)
+            val displayId = shellService.createDisplay("run-shell", "com.example.app", 5L, 720, 1280, 320, surface)
             assertEquals(12, displayId)
 
             // Display 0 is always forbidden.
@@ -124,7 +135,7 @@ class DisplayInputGuardTest {
             // destroy() releases virtual display and rejects further calls.
             var processExited = false
             val destroyable = AmberDisplayUserService(shellBackend, onDestroyProcess = { processExited = true })
-            val vd2 = destroyable.createDisplay("run-2", "com.example.app", 6L, 720, 1600, 320, surface)
+            val vd2 = destroyable.createDisplay("run-2", "com.example.app", 6L, 720, 1280, 320, surface)
             assertEquals(12, vd2)
             destroyable.destroy()
             assertTrue(processExited)
@@ -145,7 +156,7 @@ class DisplayInputGuardTest {
             // 1. Verify required flags are set and AUTO_MIRROR / SECURE are never set.
             val backend = FakeDisplayServiceBackend()
             val service = AmberDisplayUserService(backend, onDestroyProcess = {})
-            val vd = service.createDisplay("run-flags", "com.example.app", 1L, 720, 1600, 320, surface)
+            val vd = service.createDisplay("run-flags", "com.example.app", 1L, 720, 1280, 320, surface)
             assertEquals(12, vd)
             val usedFlags = backend.requestedFlags.last()
             assertTrue((usedFlags and DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC) != 0)
@@ -159,7 +170,7 @@ class DisplayInputGuardTest {
             val rejectTrustedBackend = FakeDisplayServiceBackend(rejectTrustedFlag = true)
             val rejectTrustedService = AmberDisplayUserService(rejectTrustedBackend, onDestroyProcess = {})
             assertEquals(AmberDisplayUserService.ERR_FLAG_REJECTED,
-                rejectTrustedService.createDisplay("run-no-trusted", "com.example.app", 2L, 720, 1600, 320, surface))
+                rejectTrustedService.createDisplay("run-no-trusted", "com.example.app", 2L, 720, 1280, 320, surface))
             assertEquals(listOf(usedFlags), rejectTrustedBackend.requestedFlags)
 
             // 3. When required flags are rejected, fails with ERR_FLAG_REJECTED — never drops OWN_FOCUS.
@@ -167,7 +178,7 @@ class DisplayInputGuardTest {
             val rejectAllService = AmberDisplayUserService(rejectAllBackend, onDestroyProcess = {})
             assertEquals(
                 AmberDisplayUserService.ERR_FLAG_REJECTED,
-                rejectAllService.createDisplay("run-reject", "com.example.app", 3L, 720, 1600, 320, surface),
+                rejectAllService.createDisplay("run-reject", "com.example.app", 3L, 720, 1280, 320, surface),
             )
             assertTrue(
                 rejectAllBackend.requestedFlags.all { flags ->
@@ -181,7 +192,7 @@ class DisplayInputGuardTest {
             val missingFlagService = AmberDisplayUserService(missingFlagBackend, onDestroyProcess = {})
             assertEquals(
                 AmberDisplayUserService.ERR_MISSING_REQUIRED_FLAG,
-                missingFlagService.createDisplay("run-missing", "com.example.app", 4L, 720, 1600, 320, surface),
+                missingFlagService.createDisplay("run-missing", "com.example.app", 4L, 720, 1280, 320, surface),
             )
 
             // 5. API < 34 -> ERR_API_UNSUPPORTED.
@@ -189,7 +200,7 @@ class DisplayInputGuardTest {
             val lowApiService = AmberDisplayUserService(lowApiBackend, onDestroyProcess = {})
             assertEquals(
                 AmberDisplayUserService.ERR_API_UNSUPPORTED,
-                lowApiService.createDisplay("run-low-api", "com.example.app", 5L, 720, 1600, 320, surface),
+                lowApiService.createDisplay("run-low-api", "com.example.app", 5L, 720, 1280, 320, surface),
             )
         } finally {
             surface.release()
@@ -204,7 +215,7 @@ class DisplayInputGuardTest {
             generation = 4L,
             expectedPackageName = "com.example.target",
             isGenerationValid = { true },
-            displayBoundsProvider = { Rect(0, 0, 720, 1600) },
+            displayBoundsProvider = { Rect(0, 0, 720, 1280) },
             motionInjector = { true },
             windowsProvider = { emptyList() },
         )
@@ -244,7 +255,7 @@ class DisplayInputGuardTest {
         val surface = Surface(texture)
         val pkg = "com.example.target"
         try {
-            val id = service.createDisplay("run-keys", pkg, 4L, 720, 1600, 320, surface)
+            val id = service.createDisplay("run-keys", pkg, 4L, 720, 1280, 320, surface)
             assertTrue(id > Display.DEFAULT_DISPLAY)
             assertEquals(0, service.launchOnDisplay(4L, id, pkg))
             var valid = true
@@ -258,7 +269,7 @@ class DisplayInputGuardTest {
                 generation = 4L,
                 expectedPackageName = pkg,
                 isGenerationValid = { valid },
-                displayBoundsProvider = { Rect(0, 0, 720, 1600) },
+                displayBoundsProvider = { Rect(0, 0, 720, 1280) },
                 motionInjector = { false },
                 keyInjector = { service.injectKey(4L, id, pkg, it) },
             )

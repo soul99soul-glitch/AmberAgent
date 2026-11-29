@@ -5,13 +5,15 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -213,43 +215,54 @@ fun PhoneUseLivePage(runId: String) {
                 }
 
                 // In-app bounded ≤5fps preview surface (never a system floating video window).
-                Box(
+                // Fit an exact 9:16 (or live frame aspect) viewport cleanly with zero side pillarboxes.
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.Black.copy(alpha = 0.88f)),
+                        .weight(1f),
                     contentAlignment = Alignment.Center,
                 ) {
                     val image = previewImage
-                    when {
-                        isUnobservable -> {
-                            Text(
-                                text = stringResource(R.string.phone_use_vd_live_preview_unobservable),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White,
-                                modifier = Modifier.padding(24.dp),
-                            )
-                        }
-                        image != null -> {
-                            val aspect = (image.width.toFloat() / image.height.coerceAtLeast(1).toFloat())
-                                .coerceIn(0.35f, 1.5f)
-                            Image(
-                                bitmap = image,
-                                contentDescription = stringResource(R.string.phone_use_vd_live_title),
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .aspectRatio(aspect, matchHeightConstraintsFirst = true),
-                            )
-                        }
-                        else -> {
-                            Text(
-                                text = stringResource(R.string.phone_use_vd_live_preview_waiting),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.72f),
-                                modifier = Modifier.padding(24.dp),
-                            )
+                    val frameAspect = image?.let {
+                        (it.width.toFloat() / it.height.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 1.5f)
+                    } ?: VIRTUAL_DISPLAY_ASPECT_RATIO
+                    val availableAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else frameAspect
+                    val frameWidth = if (availableAspect >= frameAspect) maxHeight * frameAspect else maxWidth
+                    val frameHeight = if (availableAspect >= frameAspect) maxHeight else maxWidth / frameAspect
+
+                    Box(
+                        modifier = Modifier
+                            .width(frameWidth)
+                            .height(frameHeight)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF141416)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        when {
+                            isUnobservable -> {
+                                Text(
+                                    text = stringResource(R.string.phone_use_vd_live_preview_unobservable),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(24.dp),
+                                )
+                            }
+                            image != null -> {
+                                Image(
+                                    bitmap = image,
+                                    contentDescription = stringResource(R.string.phone_use_vd_live_title),
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = stringResource(R.string.phone_use_vd_live_preview_waiting),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    modifier = Modifier.padding(24.dp),
+                                )
+                            }
                         }
                     }
                 }

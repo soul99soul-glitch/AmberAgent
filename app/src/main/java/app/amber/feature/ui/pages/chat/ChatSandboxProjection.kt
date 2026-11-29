@@ -29,55 +29,58 @@ internal data class ChatSandboxProjection(
     val scopedLiveActivity: SandboxActivityUiState?,
 )
 
+internal fun shouldShowDockedVirtualDisplaySlot(
+    activeVirtualDisplayRun: ActiveVirtualDisplayRun?,
+    virtualDisplayWindowMode: VirtualDisplayWindowMode,
+    dockedVirtualDisplayRunIds: Set<String>,
+): Boolean {
+    if (activeVirtualDisplayRun == null) return false
+    return virtualDisplayWindowMode == VirtualDisplayWindowMode.DOCKED ||
+        activeVirtualDisplayRun.runId in dockedVirtualDisplayRunIds
+}
+
+@Suppress("UNUSED_PARAMETER")
 internal fun resolveSandboxProjectionTimeline(
     rawSandboxTimeline: List<SandboxActivityUiState>,
     hasMessages: Boolean,
-    previewMode: AgentOperationPreviewMode,
+    previewMode: AgentOperationPreviewMode = AgentOperationPreviewMode.AUTO,
     virtualDisplayWindowMode: VirtualDisplayWindowMode,
     activeVirtualDisplayRun: ActiveVirtualDisplayRun?,
     dockedVirtualDisplayRunIds: Set<String>,
     conversationId: String,
     idleActivityProvider: () -> SandboxActivityUiState,
 ): List<SandboxActivityUiState> {
-    val virtualDisplayNeedsPreviewSlot = activeVirtualDisplayRun != null && (
-        virtualDisplayWindowMode == VirtualDisplayWindowMode.DOCKED ||
-            (previewMode != AgentOperationPreviewMode.HIDDEN && activeVirtualDisplayRun.runId in dockedVirtualDisplayRunIds)
-    )
-    if (virtualDisplayNeedsPreviewSlot) {
-        val activeSteps = rawSandboxTimeline.filter { it.isActiveOperation() }
-        if (activeSteps.isNotEmpty()) return activeSteps
-        if (rawSandboxTimeline.isNotEmpty()) return rawSandboxTimeline
-        val goal = activeVirtualDisplayRun!!.goal.trim()
-        val naturalTitle = if (goal.isNotEmpty()) {
-            if (goal.startsWith("正在")) goal else "正在$goal"
-        } else {
-            describeToolActivityNaturally("screen_run_goal")
-        }
-        return listOf(
-            SandboxActivityUiState(
-                toolCallId = "vd-live-${activeVirtualDisplayRun.runId}",
-                toolName = "screen_run_goal",
-                title = naturalTitle,
-                status = ToolActivityStatus.RUNNING,
-                conversationId = conversationId,
-                runtime = "virtual-display",
-                canCancel = false,
-                stepIndex = 1,
-                stepTotal = 1,
-            ),
+    if (!shouldShowDockedVirtualDisplaySlot(
+            activeVirtualDisplayRun = activeVirtualDisplayRun,
+            virtualDisplayWindowMode = virtualDisplayWindowMode,
+            dockedVirtualDisplayRunIds = dockedVirtualDisplayRunIds,
         )
+    ) {
+        return emptyList()
     }
-    return when {
-        // The design's empty chat keeps the composer single-line and leaves the
-        // hero unobstructed. The ALWAYS preview mode still shows real activity;
-        // only the synthetic idle placeholder is suppressed until a task exists.
-        !hasMessages && rawSandboxTimeline.isEmpty() -> emptyList()
-        previewMode == AgentOperationPreviewMode.ALWAYS -> rawSandboxTimeline.ifEmpty {
-            listOf(idleActivityProvider())
-        }
-        previewMode == AgentOperationPreviewMode.AUTO -> rawSandboxTimeline.filter { it.isActiveOperation() }
-        else -> emptyList()
+    val activeSteps = rawSandboxTimeline.filter { it.isActiveOperation() }
+    if (activeSteps.isNotEmpty()) return activeSteps
+    if (rawSandboxTimeline.isNotEmpty()) return rawSandboxTimeline
+    val run = activeVirtualDisplayRun!!
+    val goal = run.goal.trim()
+    val naturalTitle = if (goal.isNotEmpty()) {
+        if (goal.startsWith("正在")) goal else "正在$goal"
+    } else {
+        describeToolActivityNaturally("screen_run_goal")
     }
+    return listOf(
+        SandboxActivityUiState(
+            toolCallId = "vd-live-${run.runId}",
+            toolName = "screen_run_goal",
+            title = naturalTitle,
+            status = ToolActivityStatus.RUNNING,
+            conversationId = conversationId,
+            runtime = "virtual-display",
+            canCancel = false,
+            stepIndex = 1,
+            stepTotal = 1,
+        ),
+    )
 }
 
 @Composable

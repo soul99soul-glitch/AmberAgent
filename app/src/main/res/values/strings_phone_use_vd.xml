@@ -9,6 +9,7 @@
     <string name="phone_use_vd_notif_action_emergency_stop">Emergency stop</string>
 
     <string name="phone_use_vd_live_title">Virtual Display Live</string>
+    <string name="phone_use_vd_dock_label_fallback">Virtual</string>
     <string name="phone_use_vd_live_no_active_run">No active virtual display run for this ID.</string>
     <string name="phone_use_vd_live_status_running">Running</string>
     <string name="phone_use_vd_live_status_paused">Paused</string>

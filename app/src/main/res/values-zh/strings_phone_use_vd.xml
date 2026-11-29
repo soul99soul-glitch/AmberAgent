@@ -9,6 +9,7 @@
     <string name="phone_use_vd_notif_action_emergency_stop">急停</string>
 
     <string name="phone_use_vd_live_title">虚拟屏实时预览</string>
+    <string name="phone_use_vd_dock_label_fallback">虚拟屏</string>
     <string name="phone_use_vd_live_no_active_run">当前没有对应的活跃虚拟屏任务。</string>
     <string name="phone_use_vd_live_status_running">运行中</string>
     <string name="phone_use_vd_live_status_paused">已暂停</string>

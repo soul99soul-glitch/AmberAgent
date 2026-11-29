@@ -3,10 +3,12 @@ package app.amber.feature.ui.components.ai
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
@@ -436,7 +438,26 @@ internal fun ChatInput(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                sandboxActivity?.let { activity ->
+                var lastRenderedSandboxActivity by remember { mutableStateOf<SandboxActivityUiState?>(null) }
+                if (sandboxActivity != null) {
+                    lastRenderedSandboxActivity = sandboxActivity
+                }
+                AnimatedVisibility(
+                    visible = sandboxActivity != null,
+                    enter = fadeIn(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
+                        expandVertically(
+                            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                            expandFrom = Alignment.Bottom,
+                        ),
+                    exit = fadeOut(animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)) +
+                        shrinkVertically(
+                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            shrinkTowards = Alignment.Bottom,
+                        ),
+                    modifier = Modifier.fillMaxWidth(),
+                    label = "docked_virtual_display_peek_bar",
+                ) {
+                    val activity = sandboxActivity ?: lastRenderedSandboxActivity ?: return@AnimatedVisibility
                     SandboxPeekBar(
                         activity = activity,
                         onOpen = onOpenSandbox,

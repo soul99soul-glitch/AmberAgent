@@ -123,7 +123,14 @@ class ChatSendStageState {
         _initialScrollPending = false
         _isActive = false
         // Intentionally freeze _spacerPx on drag handoff so exiting the stage
-        // does not collapse bottom space on the first drag frame; reset() clears it.
+        // does not collapse bottom space on the first drag frame; clearFrozenSpacer()
+        // reclaims it once scroll settles (or reset() clears it immediately).
+    }
+
+    internal fun clearFrozenSpacer() {
+        if (!_isActive && _spacerPx != 0) {
+            _spacerPx = 0
+        }
     }
 
     fun reset() {

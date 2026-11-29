@@ -5,6 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.geometry.Offset
@@ -130,6 +131,11 @@ class VirtualDisplayMiniWindowOverlayTest {
 
         compose.onNodeWithTag("vd-mini-window").assertIsDisplayed()
         compose.onNodeWithText("com.xingin.xhs").assertIsDisplayed()
+
+        // 2b) Floating preview viewport matches exact 9:16 portrait ratio (no 212dp clamp / pillarbox).
+        val previewBounds = compose.onNodeWithTag("vd-mini-window-preview").getUnclippedBoundsInRoot()
+        val previewAspect = previewBounds.width.value / previewBounds.height.value
+        assertEquals(9f / 16f, previewAspect, 0.02f)
 
         // 3) Pause / Resume controls update run controlState cleanly.
         compose.onNodeWithTag("vd-mini-window-pause-resume").performClick()
