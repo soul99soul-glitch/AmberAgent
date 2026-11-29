@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.border
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -24,12 +27,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
+import app.amber.core.settings.AgentBubbleWidthMode
+import app.amber.core.settings.AgentOperationPreviewMode
 import app.amber.core.settings.DisplaySetting
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.nav.BackButton
@@ -80,6 +86,13 @@ fun SettingAppearancePage(vm: SettingVM = koinViewModel()) {
                     ),
                 )
             }
+        }
+    }
+
+    fun updateChatAppearanceSetting(transform: (DisplaySetting) -> DisplaySetting) {
+        vm.updateSettings { current ->
+            val updated = transform(current.displaySetting)
+            if (updated == current.displaySetting) current else current.copy(displaySetting = updated)
         }
     }
 
@@ -161,10 +174,143 @@ fun SettingAppearancePage(vm: SettingVM = koinViewModel()) {
                     )
                 }
             }
+            item("chatAppearanceControls") {
+                SettingCardGroup(title = stringResource(R.string.setting_appearance_chat_section)) {
+                    item(
+                        modifier = Modifier.settingTwoLine(),
+                        headlineContent = { Text(stringResource(R.string.setting_appearance_agent_bubble_width_title)) },
+                        supportingContent = { Text(stringResource(R.string.setting_appearance_agent_bubble_width_desc)) },
+                        trailingContent = {
+                            AgentBubbleWidthModeChoice(
+                                selected = settings.displaySetting.agentBubbleWidthMode,
+                                onSelected = { mode ->
+                                    updateChatAppearanceSetting { it.copy(agentBubbleWidthMode = mode) }
+                                },
+                            )
+                        },
+                    )
+                    item(
+                        modifier = Modifier.settingTwoLine(),
+                        headlineContent = { Text(stringResource(R.string.setting_page_agent_operation_preview)) },
+                        supportingContent = { Text(stringResource(R.string.setting_appearance_operation_preview_desc)) },
+                        trailingContent = {
+                            OperationPreviewModeChoice(
+                                selected = settings.agentRuntime.operationPreviewMode,
+                                onSelected = { mode ->
+                                    vm.updateSettings { current ->
+                                        if (current.agentRuntime.operationPreviewMode == mode) {
+                                            current
+                                        } else {
+                                            current.copy(
+                                                agentRuntime = current.agentRuntime.copy(
+                                                    operationPreviewMode = mode,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                },
+                            )
+                        },
+                    )
+                }
+            }
             item("themeLibrary") {
                 ThemeLibrarySection(
                     displaySetting = settings.displaySetting,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentBubbleWidthModeChoice(
+    selected: AgentBubbleWidthMode,
+    onSelected: (AgentBubbleWidthMode) -> Unit,
+) {
+    val colors = workspaceColors()
+    val options = listOf(
+        AgentBubbleWidthMode.STANDARD to stringResource(R.string.setting_appearance_agent_bubble_width_standard),
+        AgentBubbleWidthMode.FULL_WIDTH to stringResource(R.string.setting_appearance_agent_bubble_width_full),
+    )
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEach { (mode, label) ->
+            val active = mode == selected
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .testTag("agent-bubble-width-${mode.name}")
+                    .clickable { onSelected(mode) }
+                    .background(
+                        if (active) MaterialTheme.colorScheme.primary else colors.row,
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (active) MaterialTheme.colorScheme.primary else colors.hairline,
+                        shape = CircleShape,
+                    )
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                CompositionLocalProvider(
+                    LocalContentColor provides if (active) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        colors.muted
+                    },
+                ) {
+                    Text(label, style = app.amber.feature.ui.theme.LocalAmberType.current.meta)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OperationPreviewModeChoice(
+    selected: AgentOperationPreviewMode,
+    onSelected: (AgentOperationPreviewMode) -> Unit,
+) {
+    val colors = workspaceColors()
+    val options = listOf(
+        AgentOperationPreviewMode.HIDDEN to stringResource(R.string.setting_page_agent_operation_preview_hidden),
+        AgentOperationPreviewMode.AUTO to stringResource(R.string.setting_page_agent_operation_preview_auto),
+        AgentOperationPreviewMode.ALWAYS to stringResource(R.string.setting_page_agent_operation_preview_always),
+    )
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEach { (mode, label) ->
+            val active = mode == selected
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .testTag("operation-preview-mode-${mode.name}")
+                    .clickable { onSelected(mode) }
+                    .background(
+                        if (active) MaterialTheme.colorScheme.primary else colors.row,
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (active) MaterialTheme.colorScheme.primary else colors.hairline,
+                        shape = CircleShape,
+                    )
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                CompositionLocalProvider(
+                    LocalContentColor provides if (active) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        colors.muted
+                    },
+                ) {
+                    Text(label, style = app.amber.feature.ui.theme.LocalAmberType.current.meta)
+                }
             }
         }
     }

@@ -186,6 +186,7 @@ internal fun ChatPageComposerHost(
     sandboxActivity: SandboxActivityUiState?,
     scopedLiveSandboxActivity: SandboxActivityUiState?,
     onOpenSandbox: () -> Unit,
+    onOpenVirtualDisplayLive: ((runId: String) -> Unit)? = null,
     onPreviousSandbox: (() -> Unit)?,
     onNextSandbox: (() -> Unit)?,
     onCancelSandbox: (() -> Unit)?,
@@ -403,6 +404,7 @@ internal fun ChatPageComposerHost(
                     (it.runtime == "WebMount" && conversationWebMountSessions.isNotEmpty())
             },
             onOpenSandbox = onOpenSandbox,
+            onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
             onPreviousSandbox = onPreviousSandbox,
             onNextSandbox = onNextSandbox,
             onCancelSandbox = onCancelSandbox,

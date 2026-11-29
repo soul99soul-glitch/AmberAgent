@@ -6,9 +6,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.amber.core.automation.display.ActiveVirtualDisplayRun
+import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.model.Conversation
+import app.amber.core.service.describeToolActivityNaturally
 import app.amber.core.settings.AgentOperationPreviewMode
+import app.amber.core.settings.VirtualDisplayWindowMode
 import app.amber.feature.runtime.SandboxActivityUiState
+import app.amber.feature.runtime.ToolActivityStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -23,6 +29,57 @@ internal data class ChatSandboxProjection(
     val scopedLiveActivity: SandboxActivityUiState?,
 )
 
+internal fun resolveSandboxProjectionTimeline(
+    rawSandboxTimeline: List<SandboxActivityUiState>,
+    hasMessages: Boolean,
+    previewMode: AgentOperationPreviewMode,
+    virtualDisplayWindowMode: VirtualDisplayWindowMode,
+    activeVirtualDisplayRun: ActiveVirtualDisplayRun?,
+    dockedVirtualDisplayRunIds: Set<String>,
+    conversationId: String,
+    idleActivityProvider: () -> SandboxActivityUiState,
+): List<SandboxActivityUiState> {
+    val virtualDisplayNeedsPreviewSlot = activeVirtualDisplayRun != null && (
+        virtualDisplayWindowMode == VirtualDisplayWindowMode.DOCKED ||
+            (previewMode != AgentOperationPreviewMode.HIDDEN && activeVirtualDisplayRun.runId in dockedVirtualDisplayRunIds)
+    )
+    if (virtualDisplayNeedsPreviewSlot) {
+        val activeSteps = rawSandboxTimeline.filter { it.isActiveOperation() }
+        if (activeSteps.isNotEmpty()) return activeSteps
+        if (rawSandboxTimeline.isNotEmpty()) return rawSandboxTimeline
+        val goal = activeVirtualDisplayRun!!.goal.trim()
+        val naturalTitle = if (goal.isNotEmpty()) {
+            if (goal.startsWith("正在")) goal else "正在$goal"
+        } else {
+            describeToolActivityNaturally("screen_run_goal")
+        }
+        return listOf(
+            SandboxActivityUiState(
+                toolCallId = "vd-live-${activeVirtualDisplayRun.runId}",
+                toolName = "screen_run_goal",
+                title = naturalTitle,
+                status = ToolActivityStatus.RUNNING,
+                conversationId = conversationId,
+                runtime = "virtual-display",
+                canCancel = false,
+                stepIndex = 1,
+                stepTotal = 1,
+            ),
+        )
+    }
+    return when {
+        // The design's empty chat keeps the composer single-line and leaves the
+        // hero unobstructed. The ALWAYS preview mode still shows real activity;
+        // only the synthetic idle placeholder is suppressed until a task exists.
+        !hasMessages && rawSandboxTimeline.isEmpty() -> emptyList()
+        previewMode == AgentOperationPreviewMode.ALWAYS -> rawSandboxTimeline.ifEmpty {
+            listOf(idleActivityProvider())
+        }
+        previewMode == AgentOperationPreviewMode.AUTO -> rawSandboxTimeline.filter { it.isActiveOperation() }
+        else -> emptyList()
+    }
+}
+
 @Composable
 internal fun rememberChatSandboxProjection(
     conversation: Conversation,
@@ -30,6 +87,7 @@ internal fun rememberChatSandboxProjection(
     loading: Boolean,
     processingStatus: String?,
     previewMode: AgentOperationPreviewMode,
+    virtualDisplayWindowMode: VirtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
     liveSandboxActivity: SandboxActivityUiState?,
     resourceContext: Context,
     localeTag: String,
@@ -38,6 +96,9 @@ internal fun rememberChatSandboxProjection(
     val latestSandboxLoading by rememberUpdatedState(loading)
     val latestSandboxProcessingStatus by rememberUpdatedState(processingStatus)
     val latestSandboxLocaleTag by rememberUpdatedState(localeTag)
+    val activeVirtualDisplayRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
+    val dockedVirtualDisplayRunIds by VirtualDisplayRunRegistry.dockedRunIds.collectAsStateWithLifecycle()
+    val activeVirtualDisplayRun = activeVirtualDisplayRuns.values.lastOrNull()
     val messageSandboxActivities by produceState(
         initialValue = emptyList<SandboxActivityUiState>(),
         key1 = conversation.id,
@@ -85,16 +146,15 @@ internal fun rememberChatSandboxProjection(
         messageActivities = messageSandboxActivities,
         liveActivity = scopedLiveSandboxActivity,
     )
-    val timeline = when {
-        // The design's empty chat keeps the composer single-line and leaves the
-        // hero unobstructed. The ALWAYS preview mode still shows real activity;
-        // only the synthetic idle placeholder is suppressed until a task exists.
-        conversation.messageNodes.isEmpty() && rawSandboxTimeline.isEmpty() -> emptyList()
-        previewMode == AgentOperationPreviewMode.ALWAYS -> rawSandboxTimeline.ifEmpty {
-            listOf(conversation.idleSandboxActivity(resourceContext))
-        }
-        previewMode == AgentOperationPreviewMode.AUTO -> rawSandboxTimeline.filter { it.isActiveOperation() }
-        else -> emptyList()
-    }
+    val timeline = resolveSandboxProjectionTimeline(
+        rawSandboxTimeline = rawSandboxTimeline,
+        hasMessages = conversation.messageNodes.isNotEmpty(),
+        previewMode = previewMode,
+        virtualDisplayWindowMode = virtualDisplayWindowMode,
+        activeVirtualDisplayRun = activeVirtualDisplayRun,
+        dockedVirtualDisplayRunIds = dockedVirtualDisplayRunIds,
+        conversationId = conversationIdText,
+        idleActivityProvider = { conversation.idleSandboxActivity(resourceContext) },
+    )
     return ChatSandboxProjection(timeline, scopedLiveSandboxActivity)
 }

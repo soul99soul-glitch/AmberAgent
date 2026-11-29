@@ -113,6 +113,7 @@ data class SandboxActivityUiState(
     val canCancel: Boolean = false,
     val stepIndex: Int? = null,
     val stepTotal: Int? = null,
+    val previewImageUrl: String? = null,
 )
 
 @Serializable

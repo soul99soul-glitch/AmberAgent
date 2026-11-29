@@ -89,8 +89,11 @@ internal fun VirtualizedAssistantText(
                 val themeRadius = themeBubbleRadius()
                 val themeBorderWidth = themeBubbleBorderWidth()
                 val assistantBubbleShape = RoundedCornerShape(themeRadius ?: 18.dp)
+                val assistantWidthFraction = resolveAssistantBubbleMaxWidthFraction(
+                    LocalSettings.current.displaySetting.agentBubbleWidthMode,
+                )
                 Surface(
-                    modifier = Modifier.chatBubbleWidth(0.90f),
+                    modifier = Modifier.chatBubbleWidth(assistantWidthFraction),
                     shape = assistantBubbleShape,
                     color = amberTokens.surface,
                     contentColor = amberTokens.ink,
@@ -380,7 +383,10 @@ private fun AssistantBubbleSegment(
         bottomStart = if (last) tailRadiusDp else 0.dp,
         bottomEnd = if (last) radiusDp else 0.dp,
     )
-    Box(modifier = Modifier.chatBubbleWidth(0.90f)) {
+    val assistantWidthFraction = resolveAssistantBubbleMaxWidthFraction(
+        LocalSettings.current.displaySetting.agentBubbleWidthMode,
+    )
+    Box(modifier = Modifier.chatBubbleWidth(assistantWidthFraction)) {
         Box(
             modifier = Modifier
                 .clip(shape)

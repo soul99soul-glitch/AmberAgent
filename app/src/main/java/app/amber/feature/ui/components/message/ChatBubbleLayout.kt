@@ -2,7 +2,17 @@ package app.amber.feature.ui.components.message
 
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
+import app.amber.core.settings.AgentBubbleWidthMode
 import kotlin.math.roundToInt
+
+internal const val StandardAssistantBubbleMaxWidthFraction = 0.90f
+internal const val FullWidthAssistantBubbleMaxWidthFraction = 1f
+
+internal fun resolveAssistantBubbleMaxWidthFraction(mode: AgentBubbleWidthMode): Float =
+    when (mode) {
+        AgentBubbleWidthMode.STANDARD -> StandardAssistantBubbleMaxWidthFraction
+        AgentBubbleWidthMode.FULL_WIDTH -> FullWidthAssistantBubbleMaxWidthFraction
+    }
 
 /**
  * Bubble slot that caps its content at [maxWidthFraction] of the incoming max

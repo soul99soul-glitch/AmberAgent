@@ -14,4 +14,14 @@
     <string name="setting_display_agent_bubble_desc">Present Agent replies in rounded bubble cards</string>
     <string name="setting_display_thinking_disabled_in_segmented_desc">Thinking stays collapsed in segmented mode. Switch back to live streaming to auto-expand.</string>
     <string name="chat_inline_status_preparing_reply">Preparing reply</string>
+    <string name="setting_appearance_chat_section">Chat appearance</string>
+    <string name="setting_appearance_agent_bubble_width_title">Agent bubble width</string>
+    <string name="setting_appearance_agent_bubble_width_desc">Standard leaves right margin like chat bubbles; Full width fills the conversation width for dense replies</string>
+    <string name="setting_appearance_agent_bubble_width_standard">Standard</string>
+    <string name="setting_appearance_agent_bubble_width_full">Full width</string>
+    <string name="setting_appearance_operation_preview_desc">Hidden merges progress into the single-line status; Auto or Always shows the operation preview above the input</string>
+    <string name="setting_phone_use_vd_window_mode_title">Virtual display window style</string>
+    <string name="setting_phone_use_vd_window_mode_desc">Floating: freely draggable window that minimizes into a pill; Docked: updates live inside the operation preview tile above the input</string>
+    <string name="setting_phone_use_vd_window_mode_floating">Floating window</string>
+    <string name="setting_phone_use_vd_window_mode_docked">Docked preview</string>
 </resources>

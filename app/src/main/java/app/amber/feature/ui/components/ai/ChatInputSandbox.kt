@@ -39,11 +39,14 @@ import org.koin.compose.koinInject
 import app.amber.agent.R
 import app.amber.core.automation.PhoneAutomationTakeoverController
 import app.amber.core.automation.PhoneTakeoverPhase
+import app.amber.core.settings.VirtualDisplayWindowMode
 import app.amber.feature.runtime.SandboxActivityUiState
 import app.amber.feature.runtime.ToolActivityStatus
 import app.amber.feature.ui.components.ui.workspaceColors
 
 // Chat composer activity hosts; state remains in the existing runtime / WebView stores.
+
+internal val SandboxPeekBarBottomSpacing = 10.dp
 
 @Composable
 internal fun SandboxPeekBar(
@@ -53,17 +56,17 @@ internal fun SandboxPeekBar(
     onPrevious: (() -> Unit)?,
     onNext: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    virtualDisplayWindowMode: VirtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
+    onOpenVirtualDisplayLive: ((runId: String) -> Unit)? = null,
 ) {
-    // V3 convo-tool-result.jsx ToolResultPreview spec:
-    //   设计稿 asymmetric padding (start=14 end=32 top=10 bottom=8); 父级 ChatInput
-    //   已加 horizontal=8 padding + spacedBy 8dp, 我们只控 horizontal (start=6 end=24).
-    //   bottom 给 0 (让卡片紧贴下面的 ChatInput 输入框), top 维持轻量缓冲.
-    //   gap=10, align Bottom; 缩略图 72×96 (3:4 竖向); ResultPill 22dp 高 999 圆角
+    // Parent ChatInput already applies horizontal = 16.dp to match the composer pill's left edge
+    // and the send button's right edge. Keep horizontal padding at 0.dp for exact edge alignment,
+    // and leave 10.dp (+ 2.dp parent spacedBy = 12.dp) breathing room above the composer.
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 6.dp, end = 24.dp, top = 4.dp, bottom = 0.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(start = 0.dp, end = 0.dp, top = 4.dp, bottom = SandboxPeekBarBottomSpacing),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (activity.status == ToolActivityStatus.RUNNING && activity.toolName.startsWith("screen_")) {
             SandboxPhoneTakeoverBanner(activity = activity)
@@ -76,6 +79,8 @@ internal fun SandboxPeekBar(
             AgentOperationPreviewPeek(
                 activity = activity,
                 onOpen = onOpen,
+                virtualDisplayWindowMode = virtualDisplayWindowMode,
+                onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
                 modifier = Modifier
                     .width(72.dp)
                     .height(96.dp),

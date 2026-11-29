@@ -372,8 +372,18 @@ internal fun CompactToolRunCard(
                             contentAlignment = Alignment.CenterStart,
                             transitionSpec = {
                                 (
-                                    fadeIn(tween(170, easing = FastOutSlowInEasing)) togetherWith
-                                        fadeOut(tween(120, easing = FastOutSlowInEasing))
+                                    fadeIn(
+                                        animationSpec = tween(
+                                            durationMillis = 150,
+                                            delayMillis = 90,
+                                            easing = FastOutSlowInEasing,
+                                        ),
+                                    ) togetherWith fadeOut(
+                                        animationSpec = tween(
+                                            durationMillis = 90,
+                                            easing = FastOutSlowInEasing,
+                                        ),
+                                    )
                                 ).using(null)
                             },
                             label = "compact_tool_card_title",
@@ -401,8 +411,18 @@ internal fun CompactToolRunCard(
                             contentAlignment = Alignment.CenterStart,
                             transitionSpec = {
                                 (
-                                    fadeIn(tween(170, easing = FastOutSlowInEasing)) togetherWith
-                                        fadeOut(tween(120, easing = FastOutSlowInEasing))
+                                    fadeIn(
+                                        animationSpec = tween(
+                                            durationMillis = 150,
+                                            delayMillis = 90,
+                                            easing = FastOutSlowInEasing,
+                                        ),
+                                    ) togetherWith fadeOut(
+                                        animationSpec = tween(
+                                            durationMillis = 90,
+                                            easing = FastOutSlowInEasing,
+                                        ),
+                                    )
                                 ).using(null)
                             },
                             label = "compact_tool_card_subtitle",

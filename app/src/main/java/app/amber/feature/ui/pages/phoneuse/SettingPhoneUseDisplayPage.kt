@@ -7,14 +7,22 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -22,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -30,10 +39,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -43,6 +55,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.BuildConfig
 import app.amber.agent.R
 import app.amber.agent.Screen
+import app.amber.core.settings.VirtualDisplayWindowMode
+import app.amber.feature.ui.pages.setting.SettingVM
+import org.koin.androidx.compose.koinViewModel
 import app.amber.core.automation.AmberAccessibilityService
 import app.amber.core.automation.display.AmberDisplayUserService
 import app.amber.core.automation.display.EmbeddedAdbDisplayBridge
@@ -76,13 +91,14 @@ import org.koin.compose.koinInject
 private const val SHIZUKU_PERMISSION_REQUEST_CODE = 49_201
 
 @Composable
-fun SettingPhoneUseDisplayPage() {
+fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val probeStore = koinInject<VirtualDisplayProbeStore>()
     val shizukuBridge = koinInject<ShizukuDisplayBridge>()
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
+    val appSettings by settingVM.settings.collectAsStateWithLifecycle()
 
     var refreshTick by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -322,6 +338,79 @@ fun SettingPhoneUseDisplayPage() {
                             )
                         },
                     )
+                    item(
+                        modifier = Modifier.settingTwoLine(),
+                        headlineContent = { Text(stringResource(R.string.setting_phone_use_vd_window_mode_title)) },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = stringResource(R.string.setting_phone_use_vd_window_mode_desc),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = workspaceColors().muted,
+                                )
+                                VirtualDisplayWindowModeChoice(
+                                    selected = appSettings.agentRuntime.virtualDisplayWindowMode,
+                                    onSelected = { mode ->
+                                        settingVM.updateSettings { current ->
+                                            if (current.agentRuntime.virtualDisplayWindowMode == mode) {
+                                                current
+                                            } else {
+                                                current.copy(
+                                                    agentRuntime = current.agentRuntime.copy(
+                                                        virtualDisplayWindowMode = mode,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VirtualDisplayWindowModeChoice(
+    selected: VirtualDisplayWindowMode,
+    onSelected: (VirtualDisplayWindowMode) -> Unit,
+) {
+    val colors = workspaceColors()
+    val options = listOf(
+        VirtualDisplayWindowMode.FLOATING to stringResource(R.string.setting_phone_use_vd_window_mode_floating),
+        VirtualDisplayWindowMode.DOCKED to stringResource(R.string.setting_phone_use_vd_window_mode_docked),
+    )
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEach { (mode, label) ->
+            val active = mode == selected
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .testTag("vd-window-mode-${mode.name}")
+                    .clickable { onSelected(mode) }
+                    .background(if (active) MaterialTheme.colorScheme.primary else colors.row)
+                    .border(
+                        width = 1.dp,
+                        color = if (active) MaterialTheme.colorScheme.primary else colors.hairline,
+                        shape = CircleShape,
+                    )
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                CompositionLocalProvider(
+                    LocalContentColor provides if (active) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        colors.muted
+                    },
+                ) {
+                    Text(label, style = app.amber.feature.ui.theme.LocalAmberType.current.meta)
                 }
             }
         }

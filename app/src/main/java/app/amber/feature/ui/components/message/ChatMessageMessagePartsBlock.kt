@@ -98,6 +98,22 @@ import app.amber.feature.ui.pages.miniapp.components.MiniAppChatCard
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
+ * On Personal Agent stage, foldable tool execution steps are unified into the composer-top
+ * Operation Preview (or merged into the single-line living status when preview is hidden) instead
+ * of scattering multiple `CompactToolRunCard`s across interspersed assistant text turns.
+ * Strong interactive steps (pending approvals, `ask_user`, `generate_image`) always stay visible
+ * directly inside the conversation timeline.
+ */
+internal fun shouldSuppressInlineFoldableToolCards(isPersonalAgentStage: Boolean): Boolean =
+    isPersonalAgentStage
+
+internal fun extractInlineStandaloneToolSteps(
+    toolSteps: List<ThinkingStep.ToolStep>,
+    themeTryOnCardTarget: ThemeTryOnCardTarget?,
+): List<ThinkingStep.ToolStep> =
+    toolSteps.filter { it.tool.requiresStandaloneInteractiveCard(themeTryOnCardTarget) }
+
+/**
  * Filters `ThinkingStep` entries for rendering: segmented block delivery hides inline
  * reasoning pills (`思考了X秒`) while preserving tool, subagent, and council cards.
  */
@@ -215,7 +231,74 @@ internal fun MessagePartsBlock(
                     // motion is preserved. Removing the outer Card-level spring is the
                     // free win — it stacked on top of the inner one with no added value.
                     AmberTraceSection("Amber chain of thought") {
-                    if (useCompactToolCard) {
+                    if (shouldSuppressInlineFoldableToolCards(isPersonalAgentStage)) {
+                        val nonToolSteps = visibleSteps.filterNot { it is ThinkingStep.ToolStep }
+                        val standaloneToolSteps = extractInlineStandaloneToolSteps(
+                            toolSteps = visibleSteps.filterIsInstance<ThinkingStep.ToolStep>(),
+                            themeTryOnCardTarget = themeTryOnCardTarget,
+                        )
+                        val inlineSteps = nonToolSteps + standaloneToolSteps
+                        if (inlineSteps.isNotEmpty()) {
+                            val inlineReasoningOnly = inlineSteps.fastAll { it is ThinkingStep.ReasoningStep }
+                            ChainOfThought(
+                                steps = inlineSteps,
+                                collapsedVisibleCount = Int.MAX_VALUE,
+                                collapsedAdaptiveWidth = inlineReasoningOnly,
+                                animateContentChanges = loading,
+                                drawTimeline = false,
+                            ) { step ->
+                                when (step) {
+                                    is ThinkingStep.ReasoningStep -> {
+                                        AmberTraceSection("Amber reasoning step") {
+                                        key(step.reasoning.createdAt) {
+                                            ChatMessageReasoningStep(
+                                                reasoning = step.reasoning,
+                                                model = model,
+                                                regexes = regexes,
+                                                loading = loading,
+                                                framed = true,
+                                                collapsedAdaptiveWidth = inlineReasoningOnly,
+                                            )
+                                        }
+                                        }
+                                    }
+
+                                    is ThinkingStep.ToolStep -> {
+                                        AmberTraceSection("Amber tool step ${step.tool.toolName}") {
+                                        key(step.tool.stableStepKey()) {
+                                            ChatMessageToolStep(
+                                                tool = step.tool,
+                                                loading = loading && !step.tool.isExecuted,
+                                                onToolApproval = onToolApproval,
+                                                onToolAnswer = onToolAnswer,
+                                                onOpenWorkspaceFile = onOpenWorkspaceFile,
+                                                themeTryOnCardTarget = themeTryOnCardTarget,
+                                            )
+                                        }
+                                        }
+                                    }
+
+                                    is ThinkingStep.SubAgentTaskStep -> {
+                                        key(step.runId) {
+                                            SubAgentTaskStepView(
+                                                step = step,
+                                                loading = loading,
+                                            )
+                                        }
+                                    }
+
+                                    is ThinkingStep.CouncilTaskStep -> {
+                                        key(step.runId) {
+                                            CouncilTaskStepView(
+                                                step = step,
+                                                loading = loading,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (useCompactToolCard) {
                         val nonToolSteps = visibleSteps.filterNot { it is ThinkingStep.ToolStep }
                         val toolSteps = visibleSteps.filterIsInstance<ThinkingStep.ToolStep>()
                         if (nonToolSteps.isNotEmpty()) {
@@ -488,6 +571,9 @@ internal fun MessagePartsBlock(
                                             val themeRadius = themeBubbleRadius()
                                             val themeBorderWidth = themeBubbleBorderWidth()
                                             val assistantBubbleShape = RoundedCornerShape(themeRadius ?: 18.dp)
+                                            val assistantWidthFraction = resolveAssistantBubbleMaxWidthFraction(
+                                                settings.displaySetting.agentBubbleWidthMode,
+                                            )
                                             val bubbleBorder = if (themeBorderWidth == null) {
                                                 BorderStroke(0.5.dp, amberTokens.line)
                                             } else {
@@ -517,7 +603,7 @@ internal fun MessagePartsBlock(
                                                         key(bubbleIndex) {
                                                             Surface(
                                                                 modifier = Modifier
-                                                                    .chatBubbleWidth(0.90f)
+                                                                    .chatBubbleWidth(assistantWidthFraction)
                                                                     .assistantBubbleEntrance(
                                                                         animate = appearedDuringLiveTurn,
                                                                         staggerIndex = batchStaggerIndex,
@@ -548,7 +634,7 @@ internal fun MessagePartsBlock(
                                             } else {
                                                 Surface(
                                                     modifier = Modifier
-                                                        .chatBubbleWidth(0.90f)
+                                                        .chatBubbleWidth(assistantWidthFraction)
                                                         .assistantBubbleEntrance(animate = appearedDuringLiveTurn),
                                                     shape = assistantBubbleShape,
                                                     color = amberTokens.surface,

@@ -118,15 +118,44 @@ object VirtualDisplayRunRegistry {
     private val _activeRuns = MutableStateFlow<Map<String, ActiveVirtualDisplayRun>>(emptyMap())
     val activeRuns: StateFlow<Map<String, ActiveVirtualDisplayRun>> = _activeRuns.asStateFlow()
 
+    /**
+     * Run IDs whose floating mini window has been minimized/docked into the chat composer's
+     * Operation Preview tile while Operation Preview is enabled. Tapping the preview tile undocks
+     * the run right back into its freely draggable floating PiP window.
+     */
+    private val _dockedRunIds = MutableStateFlow<Set<String>>(emptySet())
+    val dockedRunIds: StateFlow<Set<String>> = _dockedRunIds.asStateFlow()
+
     fun register(run: ActiveVirtualDisplayRun) {
         _activeRuns.update { it + (run.runId to run) }
     }
 
     fun unregister(runId: String, expected: ActiveVirtualDisplayRun? = null) {
+        var removed = false
         _activeRuns.update { current ->
-            if (expected == null || current[runId] === expected) current - runId else current
+            if (expected == null || current[runId] === expected) {
+                removed = true
+                current - runId
+            } else {
+                current
+            }
+        }
+        if (removed) {
+            _dockedRunIds.update { it - runId }
         }
     }
+
+    fun dockToPreview(runId: String) {
+        if (_activeRuns.value.containsKey(runId)) {
+            _dockedRunIds.update { it + runId }
+        }
+    }
+
+    fun undockToFloating(runId: String) {
+        _dockedRunIds.update { it - runId }
+    }
+
+    fun isDockedToPreview(runId: String): Boolean = runId in _dockedRunIds.value
 
     fun get(runId: String): ActiveVirtualDisplayRun? = _activeRuns.value[runId]
 
@@ -139,6 +168,7 @@ object VirtualDisplayRunRegistry {
 
     internal fun clearForTest() {
         _activeRuns.value = emptyMap()
+        _dockedRunIds.value = emptySet()
     }
 }
 

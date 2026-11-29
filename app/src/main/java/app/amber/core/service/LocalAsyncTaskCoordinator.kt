@@ -126,6 +126,7 @@ internal class ManagedLocalTask(
     @Volatile var status: LocalTaskStatus = LocalTaskStatus.QUEUED
     @Volatile var phase: RunExecutionPhase = RunExecutionPhase.THINKING
     @Volatile var activeToolName: String? = null
+    @Volatile var activeToolNaturalTitle: String? = null
     @Volatile var completedToolCount: Int = 0
     @Volatile var progressText: String? = null
     @Volatile var cancelledByUser: Boolean = false
@@ -796,18 +797,26 @@ class LocalAsyncTaskCoordinator(
                 activeToolName: String?,
                 completedToolCount: Int,
             ) {
+                val previousToolName = task.activeToolName
+                val previousLivingStatus = task.livingStatus.currentText?.takeIf { canDisplayLivingStatus(task) }
                 task.phase = phase
                 task.activeToolName = activeToolName
+                if (phase != RunExecutionPhase.EXECUTING_TOOLS || activeToolName != previousToolName) {
+                    task.activeToolNaturalTitle = null
+                }
                 task.completedToolCount = completedToolCount
                 task.livingStatus.onPhaseChanged(phase)
                 if (task.status == LocalTaskStatus.RUNNING) {
                     val derived = when (phase) {
                         RunExecutionPhase.EXECUTING_TOOLS ->
-                            activeToolName?.let { "执行工具：$it" } ?: task.progressText
-                        RunExecutionPhase.WAITING_APPROVAL ->
-                            activeToolName?.let { "等待工具审批：$it" } ?: "等待工具审批…"
+                            task.activeToolNaturalTitle?.takeIf { it.isNotBlank() }
+                                ?: activeToolName?.let { describeToolActivityNaturally(it) }
+                                ?: previousLivingStatus
+                                ?: sanitizeSingleLineStatusText(task.progressText)
+                                ?: "正在帮你处理中"
+                        RunExecutionPhase.WAITING_APPROVAL -> "等你确认一下…"
                         RunExecutionPhase.THINKING ->
-                            task.processingStatus.value?.takeIf { it.isNotBlank() }
+                            sanitizeSingleLineStatusText(task.processingStatus.value)
                                 ?: task.livingStatus.currentText?.takeIf { canDisplayLivingStatus(task) }
                                 ?: "正在思考…"
                     }
@@ -853,10 +862,27 @@ class LocalAsyncTaskCoordinator(
 
         val lastAssistant = ownedSlice.lastOrNull { it.role == MessageRole.ASSISTANT }
         if (lastAssistant != null) {
+            val activeUnexecutedTool = lastAssistant.parts
+                .filterIsInstance<UIMessagePart.Tool>()
+                .lastOrNull { !it.isExecuted }
+            if (activeUnexecutedTool != null) {
+                task.activeToolName = activeUnexecutedTool.toolName
+                task.activeToolNaturalTitle = if (activeUnexecutedTool.isPending) {
+                    "等你确认一下…"
+                } else {
+                    describeToolActivityNaturally(
+                        toolName = activeUnexecutedTool.toolName,
+                        rawInputJson = activeUnexecutedTool.input,
+                        isPendingApproval = false,
+                    )
+                }
+            } else {
+                task.activeToolNaturalTitle = null
+            }
             task.livingStatus.onStreamingAssistantMessage(lastAssistant)
             if (task.processingStatus.value.isNullOrBlank()) {
                 val singleLine = deriveSingleLineProgress(lastAssistant)
-                val resolved = if (lastAssistant.hasUnexecutedTool()) {
+                val resolved = if (activeUnexecutedTool != null) {
                     singleLine
                 } else {
                     task.livingStatus.currentText?.takeIf { canDisplayLivingStatus(task) } ?: singleLine
@@ -871,8 +897,7 @@ class LocalAsyncTaskCoordinator(
 
     fun updateTaskProgress(taskIdOrRunId: String, progressText: String) {
         val task = findTask(taskIdOrRunId) ?: return
-        val singleLine = progressText.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
-            ?: return
+        val singleLine = sanitizeSingleLineStatusText(progressText) ?: return
         task.progressText = singleLine.take(72)
         publishUiState()
     }
@@ -1466,11 +1491,11 @@ internal fun deriveLocalTaskSingleLineProgress(assistantMessage: UIMessage): Str
         .filterIsInstance<UIMessagePart.Tool>()
         .lastOrNull { !it.isExecuted }
     if (unexecutedTool != null) {
-        return if (unexecutedTool.isPending) {
-            "等待工具审批：${unexecutedTool.toolName}"
-        } else {
-            "执行工具：${unexecutedTool.toolName}"
-        }
+        return describeToolActivityNaturally(
+            toolName = unexecutedTool.toolName,
+            rawInputJson = unexecutedTool.input,
+            isPendingApproval = unexecutedTool.isPending,
+        )
     }
     val activeReasoning = assistantMessage.parts
         .filterIsInstance<UIMessagePart.Reasoning>()

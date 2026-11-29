@@ -75,7 +75,7 @@ internal fun SandboxSheetHeader(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = activity.title,
+                                text = activity.sandboxStepDisplayTitle(),
                                 style = MaterialTheme.typography.titleSmall,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
@@ -141,7 +141,7 @@ internal fun SandboxSheetHeader(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = activity.title,
+                            text = activity.sandboxStepDisplayTitle(),
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

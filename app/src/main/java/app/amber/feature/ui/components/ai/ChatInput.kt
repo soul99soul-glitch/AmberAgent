@@ -155,6 +155,7 @@ internal fun ChatInput(
     sandboxActivity: SandboxActivityUiState? = null,
     suggestionFillPulseKey: Int = 0,
     onOpenSandbox: () -> Unit = {},
+    onOpenVirtualDisplayLive: ((runId: String) -> Unit)? = null,
     onCancelSandbox: (() -> Unit)? = null,
     onPreviousSandbox: (() -> Unit)? = null,
     onNextSandbox: (() -> Unit)? = null,
@@ -442,6 +443,8 @@ internal fun ChatInput(
                         onCancel = onCancelSandbox?.takeIf { activity.canCancel },
                         onPrevious = onPreviousSandbox,
                         onNext = onNextSandbox,
+                        virtualDisplayWindowMode = settings.agentRuntime.virtualDisplayWindowMode,
+                        onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
                         modifier = Modifier.align(Alignment.Start),
                     )
                 }

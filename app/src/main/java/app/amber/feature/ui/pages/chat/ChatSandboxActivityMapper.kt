@@ -13,7 +13,9 @@ import app.amber.feature.runtime.SandboxActivityUiState
 import app.amber.feature.runtime.ToolActivityStatus
 import app.amber.core.ai.mcp.McpToolNamespace
 import app.amber.core.model.Conversation
+import app.amber.core.service.describeToolActivityNaturally
 import app.amber.feature.ui.components.message.MessageRenderCache
+import app.amber.feature.ui.components.message.isToolLookupDenial
 import app.amber.core.utils.jsonPrimitiveOrNull
 
 private const val MAX_SANDBOX_TIMELINE_ITEMS = 24
@@ -77,10 +79,37 @@ internal fun SandboxToolsSnapshot.deriveSandboxActivities(
         } ?: emptyList()
     }
 
+    val outputs = sandboxTools.map { it.outputJson() }
+    val rawStatuses = sandboxTools.mapIndexed { index, tool ->
+        tool.activityStatus(loading, outputs[index])
+    }
+    val recoveredLookupIndices = buildSet {
+        for (idx in sandboxTools.indices) {
+            if (rawStatuses[idx] != ToolActivityStatus.FAILED) continue
+            val tool = sandboxTools[idx]
+            if (!isToolLookupDenial(tool, outputs[idx])) continue
+            val recoveredLater = ((idx + 1)..sandboxTools.lastIndex).any { laterIdx ->
+                sandboxTools[laterIdx].toolName == tool.toolName &&
+                    rawStatuses[laterIdx] == ToolActivityStatus.SUCCEEDED
+            }
+            if (recoveredLater) add(idx)
+        }
+    }
+
     return sandboxTools.mapIndexed { index, tool ->
-        val outputJson = tool.outputJson()
+        val outputJson = outputs[index]
         val input = MessageRenderCache.toolInputJson(tool.input)
-        val status = tool.activityStatus(loading, outputJson)
+        val status = if (index in recoveredLookupIndices) {
+            ToolActivityStatus.SUCCEEDED
+        } else {
+            rawStatuses[index]
+        }
+        val previewImageUrl = tool.output
+            .filterIsInstance<UIMessagePart.Image>()
+            .lastOrNull { it.url.isNotBlank() }
+            ?.url
+            ?: outputJson.getStringContent("screenshot_path")?.takeIf { it.isNotBlank() }
+            ?: outputJson.getStringContent("image_path")?.takeIf { it.isNotBlank() }
         SandboxActivityUiState(
             toolCallId = tool.toolCallId,
             toolName = tool.toolName,
@@ -97,6 +126,7 @@ internal fun SandboxToolsSnapshot.deriveSandboxActivities(
                 ToolActivityStatus.RUNNING,
                 ToolActivityStatus.WAITING_FOR_PERMISSION
             ),
+            previewImageUrl = previewImageUrl,
         )
     }
 }
@@ -126,8 +156,18 @@ private fun Conversation.currentRunMessages() = currentMessages.let { messages -
 
 private fun UIMessagePart.Tool.isSandboxActivityTool(): Boolean =
     toolName.startsWith("mcp__") ||
+        toolName.startsWith("screen_") ||
+        toolName.startsWith("wm_") ||
+        toolName.startsWith("hn_") ||
+        toolName.startsWith("reddit_") ||
+        toolName.startsWith("juejin_") ||
+        toolName.startsWith("github_") ||
+        toolName.startsWith("bilibili_") ||
+        toolName.startsWith("zhihu_") ||
+        toolName.startsWith("feishu_docs_") ||
         toolName in setOf(
             "search_web",
+            "web_search",
             "scrape_web",
             "webview_search_open",
             "webview_open",
@@ -144,6 +184,13 @@ private fun UIMessagePart.Tool.isSandboxActivityTool(): Boolean =
             "file_edit",
             "file_search",
             "file_move",
+            "share_file",
+            "share_text",
+            "memory_tool",
+            "clipboard_tool",
+            "get_time_info",
+            "use_skill",
+            "tool_search",
             "terminal_execute",
             "terminal_install_packages",
             "terminal_workspace_flush",
@@ -155,15 +202,6 @@ private fun UIMessagePart.Tool.isSandboxActivityTool(): Boolean =
             "terminal_session_exec",
             "terminal_session_read",
             "terminal_session_stop",
-            "screen_click",
-            "screen_long_click",
-            "screen_swipe",
-            "screen_input_text",
-            "screen_back",
-            "screen_home",
-            "screen_open_app",
-            "screen_read_ui",
-            "screen_screenshot",
             "vlm_task",
         )
 
@@ -189,109 +227,15 @@ private fun UIMessagePart.Tool.activityStatus(
 private fun UIMessagePart.Tool.sandboxTitle(
     context: Context,
     input: JsonElement,
-): String {
-    return when (toolName) {
-        "search_web" -> context.getString(
-            R.string.chat_page_tool_search_web,
-            input.getFirstStringContent("query", "q", "keyword", "keywords")
-                .orEmpty()
-                .compactSandboxText(20),
-        )
-        "scrape_web" -> context.getString(
-            R.string.chat_page_tool_open_web,
-            input.getFirstStringContent("url", "link", "uri")
-                .orEmpty()
-                .compactSandboxText(24),
-        )
-        "webview_search_open" -> context.getString(
-            R.string.chat_page_tool_open_search_page,
-            input.getStringContent("query").orEmpty().compactSandboxText(20),
-        )
-        "webview_open" -> context.getString(
-            R.string.chat_page_tool_open_web,
-            input.getStringContent("url").orEmpty().compactSandboxText(24),
-        )
-        "webview_wait_for_load" -> context.getString(R.string.chat_page_tool_wait_web_load)
-        "webview_read" -> context.getString(R.string.chat_page_tool_read_web)
-        "icloud_status" -> context.getString(R.string.chat_page_tool_check_icloud_mount)
-        "icloud_list" -> context.getString(
-            R.string.chat_page_tool_list_icloud,
-            input.getStringContent("path").orEmpty().compactSandboxText(18),
-        )
-        "icloud_read" -> context.getString(
-            R.string.chat_page_tool_read_icloud,
-            input.getStringContent("path").orEmpty().compactSandboxText(20),
-        )
-        "icloud_write" -> context.getString(
-            R.string.chat_page_tool_write_icloud,
-            input.getStringContent("path").orEmpty().compactSandboxText(20),
-        )
-        "icloud_search" -> context.getString(
-            R.string.chat_page_tool_search_icloud,
-            input.getStringContent("query").orEmpty().compactSandboxText(20),
-        )
-        "file_list" -> context.getString(
-            R.string.chat_page_tool_list_workspace,
-            input.getStringContent("path").orEmpty().compactSandboxText(18),
-        )
-        "file_read" -> context.getString(
-            R.string.chat_page_tool_read_file,
-            input.getStringContent("path").orEmpty().compactSandboxText(20),
-        )
-        "file_write" -> context.getString(
-            R.string.chat_page_tool_write_file,
-            input.getStringContent("path").orEmpty().compactSandboxText(20),
-        )
-        "file_edit" -> context.getString(
-            R.string.chat_page_tool_edit_file,
-            input.getStringContent("path").orEmpty().compactSandboxText(20),
-        )
-        "file_search" -> context.getString(
-            R.string.chat_page_tool_search_file,
-            input.getStringContent("query").orEmpty().compactSandboxText(20),
-        )
-        "file_move" -> context.getString(
-            R.string.chat_page_tool_move_file,
-            input.getStringContent("from").orEmpty().compactSandboxText(16),
-        )
-        "terminal_execute" -> context.getString(R.string.chat_page_tool_execute_alpine_command)
-        "terminal_install_packages" -> context.getString(R.string.chat_page_tool_install_terminal_packages)
-        "terminal_workspace_flush" -> context.getString(R.string.chat_page_tool_sync_terminal_workspace)
-        "terminal_job_start" -> context.getString(R.string.chat_page_tool_start_terminal_job)
-        "terminal_job_read" -> context.getString(R.string.chat_page_tool_read_terminal_job)
-        "terminal_job_wait" -> context.getString(R.string.chat_page_tool_wait_terminal_job)
-        "terminal_job_stop" -> context.getString(R.string.chat_page_tool_stop_terminal_job)
-        "terminal_session_start" -> context.getString(R.string.chat_page_tool_start_terminal_session)
-        "terminal_session_exec" -> context.getString(R.string.chat_page_tool_execute_terminal_session)
-        "terminal_session_read" -> context.getString(R.string.chat_page_tool_read_terminal_output)
-        "terminal_session_stop" -> context.getString(R.string.chat_page_tool_stop_terminal_session)
-        "screen_click" -> context.getString(R.string.chat_page_tool_screen_click)
-        "screen_long_click" -> context.getString(R.string.chat_page_tool_screen_long_click)
-        "screen_swipe" -> context.getString(R.string.chat_page_tool_screen_swipe)
-        "screen_input_text" -> context.getString(R.string.chat_page_tool_screen_input_text)
-        "screen_back" -> context.getString(R.string.chat_page_tool_screen_back)
-        "screen_home" -> context.getString(R.string.chat_page_tool_screen_home)
-        "screen_open_app" -> context.getString(
-            R.string.chat_page_tool_open_app,
-            input.getStringContent("package").orEmpty().compactSandboxText(18),
-        )
-        "screen_read_ui" -> context.getString(R.string.chat_page_tool_read_current_ui)
-        "screen_screenshot" -> context.getString(R.string.chat_page_tool_screenshot)
-        "vlm_task" -> context.getString(R.string.chat_page_tool_vlm_task)
-        else -> if (toolName.startsWith("mcp__")) {
-            context.getString(
-                R.string.chat_page_tool_call_mcp,
-                McpToolNamespace.displayName(toolName).compactSandboxText(24),
-            )
-        } else {
-            toolName
-        }
-    }
-}
+): String = describeToolActivityNaturally(
+    toolName = toolName,
+    arguments = input,
+    isPendingApproval = approvalState is ToolApprovalState.Pending,
+)
 
 private fun UIMessagePart.Tool.inputPreview(input: JsonElement): String {
-    return when (toolName) {
-        "search_web" -> input.getFirstStringContent("query", "q", "keyword", "keywords")
+    val explicit = when (toolName) {
+        "search_web", "web_search" -> input.getFirstStringContent("query", "q", "keyword", "keywords")
         "scrape_web" -> input.getFirstStringContent("url", "link", "uri")
         "webview_search_open" -> input.getStringContent("query")
         "webview_open" -> input.getStringContent("url")
@@ -305,11 +249,15 @@ private fun UIMessagePart.Tool.inputPreview(input: JsonElement): String {
         "file_list", "file_read", "file_write", "file_edit" -> input.getStringContent("path")
         "file_search" -> input.getStringContent("query")
         "file_move" -> input.getStringContent("from")
-        "screen_open_app" -> input.getStringContent("package")
-        "screen_input_text" -> input.getStringContent("text")
-        "vlm_task" -> input.getStringContent("goal")
-        else -> null
-    }?.compactSandboxText(180) ?: input.toString().compactSandboxText(180)
+        "screen_open_app" -> input.getFirstStringContent("display_title", "package_name", "package")
+        "screen_input_text" -> input.getFirstStringContent("display_title", "text")
+        "vlm_task", "screen_run_goal" -> input.getFirstStringContent("display_title", "goal")
+        else -> input.getFirstStringContent("display_title", "goal", "query", "text", "url", "path")
+    }
+    if (!explicit.isNullOrBlank()) return explicit.compactSandboxText(180)
+    // Never emit empty JSON "{}" as input preview text.
+    val raw = input.toString().trim()
+    return if (raw.isEmpty() || raw == "{}" || raw == "[]") "" else raw.compactSandboxText(180)
 }
 
 private fun UIMessagePart.Tool.defaultRuntime(input: JsonElement): String = when {

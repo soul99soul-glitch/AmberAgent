@@ -203,9 +203,11 @@ internal fun ChatPageScaffold(
     val remoteSupportsReaction = remoteDialogueUiState?.supportsReaction == true
     val animatedReactionKeys = remoteDialogueUiState?.recentlyAnimatedReactionKeys.orEmpty()
     val livingStatus by vm.livingStatus.collectAsStateWithLifecycle()
-    val effectiveProcessingStatus = processingStatus?.trim()?.takeIf { it.isNotEmpty() }
-        ?: activeTaskProgressText
-        ?: if (!isCloudDialogueActive) livingStatus?.trim()?.takeIf { it.isNotEmpty() } else null
+    val effectiveProcessingStatus = app.amber.core.service.sanitizeSingleLineStatusText(
+        processingStatus?.trim()?.takeIf { it.isNotEmpty() }
+            ?: activeTaskProgressText
+            ?: if (!isCloudDialogueActive) livingStatus?.trim()?.takeIf { it.isNotEmpty() } else null,
+    )
     val liveSandboxActivity by activityStore.sandboxActivity.collectAsStateWithLifecycle()
     val sandboxProjection = rememberChatSandboxProjection(
         conversation = conversation,
@@ -213,6 +215,7 @@ internal fun ChatPageScaffold(
         loading = loadingJob != null,
         processingStatus = processingStatus,
         previewMode = setting.agentRuntime.operationPreviewMode,
+        virtualDisplayWindowMode = setting.agentRuntime.virtualDisplayWindowMode,
         liveSandboxActivity = liveSandboxActivity,
         resourceContext = resourceContext,
         localeTag = localeTag,
@@ -728,6 +731,11 @@ internal fun ChatPageScaffold(
                             sandboxActivity = sandboxActivity,
                             scopedLiveSandboxActivity = scopedLiveSandboxActivity,
                             onOpenSandbox = { sandboxOverlayOpen = true },
+                            onOpenVirtualDisplayLive = { runId ->
+                                navController.navigate(Screen.PhoneUseLive(runId)) {
+                                    launchSingleTop = true
+                                }
+                            },
                             onPreviousSandbox = if (canPreviewPrevious) {
                                 { selectedSandboxIndex = currentSandboxIndex - 1 }
                             } else null,

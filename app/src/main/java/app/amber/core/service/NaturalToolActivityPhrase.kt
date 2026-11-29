@@ -1,0 +1,230 @@
+package app.amber.core.service
+
+import app.amber.common.http.jsonObjectOrNull
+import app.amber.core.automation.SensitiveScreenTextClassifier
+import app.amber.core.utils.JsonInstant
+import app.amber.core.utils.jsonPrimitiveOrNull
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.contentOrNull
+
+private val RAW_TOOL_IDENTIFIER_REGEX = Regex("^[a-zA-Z0-9]+(?:_[a-zA-Z0-9]+)+$")
+private val ROBOTIC_PREFIX_REGEX = Regex("^(?:执行工具|调用工具|等待工具审批|载入操控工具|工具调用)[:：\\s]*")
+private val ENGINEERING_PHRASES = listOf(
+    "读取当前 UI",
+    "读取 UI 树",
+    "读取UI树",
+    "载入操控工具",
+    "执行工具",
+    "等待工具审批",
+)
+
+private fun JsonElement?.stringField(key: String): String? =
+    this?.jsonObjectOrNull?.get(key)?.jsonPrimitiveOrNull?.contentOrNull
+
+private fun String.compactNaturalPreview(maxLength: Int = 24): String {
+    val compact = trim().replace(Regex("\\s+"), " ")
+    return if (compact.length > maxLength) compact.take(maxLength - 1) + "…" else compact
+}
+
+private fun isRoboticOrRawIdentifier(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return true
+    if (RAW_TOOL_IDENTIFIER_REGEX.matches(trimmed)) return true
+    if (trimmed.startsWith("mcp__") || trimmed.startsWith("screen_") || trimmed.startsWith("terminal_")) return true
+    if (ROBOTIC_PREFIX_REGEX.containsMatchIn(trimmed)) return true
+    if (ENGINEERING_PHRASES.any { trimmed.contains(it, ignoreCase = true) }) return true
+    return false
+}
+
+/**
+ * Extracts a model-supplied natural human intent (`display_title` or `goal`) from tool arguments,
+ * rejecting raw identifiers or engineering phrasing.
+ */
+internal fun extractExplicitNaturalToolIntent(
+    toolName: String,
+    arguments: JsonElement?,
+): String? {
+    val displayTitle = arguments.stringField("display_title")
+        ?.let(SensitiveScreenTextClassifier::redactIfSensitive)
+        ?.compactNaturalPreview(24)
+        ?.takeIf { !isRoboticOrRawIdentifier(it) }
+    if (displayTitle != null) return displayTitle
+
+    val goal = arguments.stringField("goal")
+        ?.let(SensitiveScreenTextClassifier::redactIfSensitive)
+        ?.compactNaturalPreview(20)
+        ?.takeIf { !isRoboticOrRawIdentifier(it) }
+    if (goal != null) {
+        return if (goal.startsWith("正在")) goal else "正在$goal"
+    }
+
+    if (toolName in setOf("search_web", "web_search", "search_docs", "webview_search_open", "icloud_search", "file_search")) {
+        val query = arguments.stringField("query")
+            ?.compactNaturalPreview(14)
+            ?.takeIf { it.isNotBlank() && !RAW_TOOL_IDENTIFIER_REGEX.matches(it) }
+        if (query != null) {
+            return "正在查「$query」"
+        }
+    }
+
+    return null
+}
+
+/**
+ * Maps a tool call into everyday, human-friendly Chinese describing what the agent is currently
+ * doing, never exposing raw tool names, "执行工具", or engineering jargon.
+ */
+internal fun describeToolActivityNaturally(
+    toolName: String,
+    arguments: JsonElement? = null,
+    isPendingApproval: Boolean = false,
+): String {
+    if (isPendingApproval) return "等你确认一下…"
+
+    extractExplicitNaturalToolIntent(toolName = toolName, arguments = arguments)?.let { return it }
+
+    val normalized = toolName.trim().lowercase()
+    return when (normalized) {
+        "ask_user" -> "等你回复一下…"
+        "generate_image" -> "正在画图中"
+        // Virtual screen / device viewing & interaction
+        "screen_read_ui",
+        "screen_screenshot",
+        "screen_status",
+        "screen_apps",
+        "screen_list_apps",
+        -> "正在看看页面内容"
+        "screen_swipe",
+        "screen_scroll_until",
+        -> "正在往下翻看看"
+        "screen_click",
+        "screen_long_click",
+        "screen_tap_text",
+        -> "正在点开看看"
+        "screen_input_text" -> "正在输入内容"
+        "screen_open_app",
+        "screen_add_app",
+        -> "正在打开应用看看"
+        "screen_open_url" -> "正在打开页面看看"
+        "screen_find_text",
+        "screen_wait_for_text",
+        -> "正在页面里找找"
+        "screen_back" -> "正在退回上一页"
+        "screen_home" -> "正在回到桌面"
+        "screen_stop" -> "正在收尾"
+        "screen_run_goal",
+        "vlm_task",
+        -> "正在翻看屏幕内容"
+        // Search & web browsing
+        "search_web",
+        "web_search",
+        "search_docs",
+        "webview_search_open",
+        -> "正在帮你查资料"
+        "scrape_web",
+        "webview_open",
+        "webview_wait_for_load",
+        "webview_read",
+        -> "正在浏览网页内容"
+        // Tool catalog discovery (avoid engineering phrasing like "载入操控工具")
+        "tool_search",
+        "tools_list",
+        "tool_policy_explain",
+        -> "正在准备一下"
+        // Files & cloud workspace
+        "file_read",
+        "file_list",
+        "file_search",
+        "icloud_read",
+        "icloud_list",
+        "icloud_search",
+        "icloud_status",
+        -> "正在翻看资料"
+        "file_write",
+        "file_edit",
+        "file_move",
+        "icloud_write",
+        -> "正在整理文件"
+        "share_file",
+        "share_text",
+        -> "正在准备分享内容"
+        // Memory
+        "memory_tool" -> when (arguments.stringField("action")?.lowercase()) {
+            "create", "edit" -> "正在记下来"
+            "delete" -> "正在整理记忆"
+            else -> "正在翻翻记忆"
+        }
+        // Utilities
+        "clipboard_tool" -> "正在查看剪贴板"
+        "get_time_info" -> "正在核对时间"
+        "use_skill" -> "正在按流程处理"
+        // Terminal / SSH
+        "run_shell",
+        "terminal_execute",
+        "terminal_install_packages",
+        "terminal_workspace_flush",
+        "terminal_job_start",
+        "terminal_job_read",
+        "terminal_job_wait",
+        "terminal_job_stop",
+        "terminal_session_start",
+        "terminal_session_exec",
+        "terminal_session_read",
+        "terminal_session_stop",
+        -> "正在后台处理中"
+        else -> when {
+            normalized.startsWith("screen_") -> "正在翻看屏幕内容"
+            normalized.startsWith("wm_") ||
+                normalized.startsWith("hn_") ||
+                normalized.startsWith("reddit_") ||
+                normalized.startsWith("juejin_") ||
+                normalized.startsWith("github_") ||
+                normalized.startsWith("bilibili_") ||
+                normalized.startsWith("zhihu_") ||
+                normalized.startsWith("feishu_docs_") -> "正在浏览网页内容"
+            normalized.startsWith("file_") || normalized.startsWith("icloud_") -> "正在翻看资料"
+            normalized.startsWith("terminal_") || normalized.startsWith("ssh_") -> "正在后台处理中"
+            else -> "正在帮你处理中"
+        }
+    }
+}
+
+internal fun describeToolActivityNaturally(
+    toolName: String,
+    rawInputJson: String?,
+    isPendingApproval: Boolean = false,
+): String {
+    if (isPendingApproval) return "等你确认一下…"
+    val parsed = rawInputJson?.takeIf { it.isNotBlank() }?.let { raw ->
+        runCatching { JsonInstant.parseToJsonElement(raw) }.getOrNull()
+    }
+    return describeToolActivityNaturally(
+        toolName = toolName,
+        arguments = parsed,
+        isPendingApproval = false,
+    )
+}
+
+/**
+ * Last-mile guard for single-line status text rendered in the chat UI: if an upstream or remote
+ * status line still carries robotic prefixes like "执行工具：screen_read_ui" or
+ * "等待工具审批：run_shell", translate it to natural everyday Chinese.
+ */
+internal fun sanitizeSingleLineStatusText(raw: String?): String? {
+    val trimmed = raw?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: return null
+    if (trimmed.startsWith("等待工具审批")) {
+        return "等你确认一下…"
+    }
+    if (trimmed.startsWith("执行工具") || trimmed.startsWith("调用工具") || trimmed.startsWith("工具调用")) {
+        val candidateTool = trimmed.replaceFirst(ROBOTIC_PREFIX_REGEX, "").trim()
+        return if (candidateTool.isNotEmpty() && RAW_TOOL_IDENTIFIER_REGEX.matches(candidateTool)) {
+            describeToolActivityNaturally(candidateTool)
+        } else {
+            "正在帮你处理中"
+        }
+    }
+    if (RAW_TOOL_IDENTIFIER_REGEX.matches(trimmed)) {
+        return describeToolActivityNaturally(trimmed)
+    }
+    return trimmed
+}

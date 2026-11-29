@@ -14,4 +14,14 @@
     <string name="setting_display_agent_bubble_desc">以圆角气泡卡片呈现 Agent 回复</string>
     <string name="setting_display_thinking_disabled_in_segmented_desc">分段呈现模式下思考过程默认收起，切换回流式呈现后可开启。</string>
     <string name="chat_inline_status_preparing_reply">正在整理回复</string>
+    <string name="setting_appearance_chat_section">聊天外观</string>
+    <string name="setting_appearance_agent_bubble_width_title">Agent 气泡宽度</string>
+    <string name="setting_appearance_agent_bubble_width_desc">标准：类似聊天气泡右侧留白；全宽：铺满对话区提升长回复信息密度</string>
+    <string name="setting_appearance_agent_bubble_width_standard">标准</string>
+    <string name="setting_appearance_agent_bubble_width_full">全宽</string>
+    <string name="setting_appearance_operation_preview_desc">隐藏时将当前进展融入单行状态；自动或始终模式在输入框上方展示操作预览，点击可查看步骤详情</string>
+    <string name="setting_phone_use_vd_window_mode_title">虚拟屏窗口形态</string>
+    <string name="setting_phone_use_vd_window_mode_desc">自由浮窗：可自由拖动位置并收起为悬浮球；固定停靠窗：固定在输入框上方操作预览小窗实时更新，点击可放大接管</string>
+    <string name="setting_phone_use_vd_window_mode_floating">自由浮窗</string>
+    <string name="setting_phone_use_vd_window_mode_docked">固定停靠窗</string>
 </resources>

@@ -21,6 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.agent.Screen
 import app.amber.core.service.LocalAsyncTaskCoordinator
+import app.amber.core.settings.AgentOperationPreviewMode
 import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayRepository
@@ -29,6 +30,7 @@ import app.amber.feature.macgateway.ProactiveForegroundStageTracker
 import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.context.LocalNavController
+import app.amber.feature.ui.context.LocalSettings
 import app.amber.feature.ui.pages.chat.ChatPage
 import app.amber.feature.ui.pages.chat.PersonalAgentStage
 import app.amber.feature.ui.pages.phoneuse.VirtualDisplayMiniWindowOverlay
@@ -261,12 +263,15 @@ fun PersonalAgentPage(
                 bottomBar = renderBottomBar,
             )
 
+            val currentSettings = LocalSettings.current
             VirtualDisplayMiniWindowOverlay(
                 onOpenLive = { runId ->
                     navController.navigate(Screen.PhoneUseLive(runId)) {
                         launchSingleTop = true
                     }
                 },
+                windowMode = currentSettings.agentRuntime.virtualDisplayWindowMode,
+                dockToPreviewOnMinimize = currentSettings.agentRuntime.operationPreviewMode != AgentOperationPreviewMode.HIDDEN,
             )
         }
 

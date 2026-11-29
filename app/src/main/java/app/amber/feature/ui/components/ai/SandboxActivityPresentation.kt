@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import androidx.core.net.toUri
 import app.amber.agent.R
+import app.amber.core.service.describeToolActivityNaturally
+import app.amber.core.service.sanitizeSingleLineStatusText
 import app.amber.feature.runtime.SandboxActivityUiState
 import app.amber.feature.runtime.ToolActivityStatus
 import app.amber.feature.webview.WebViewOperationState
@@ -83,34 +85,92 @@ internal fun SandboxActivityUiState.operationPreviewKind(): String = when {
     else -> toolName
 }
 
+internal fun SandboxActivityUiState.operationPreviewKindLabel(): String = when {
+    toolName == "agent_idle" -> "待命"
+    toolName.startsWith("screen_") || toolName == "vlm_task" -> "虚拟屏"
+    toolName in setOf("search_web", "web_search", "scrape_web", "webview_search_open", "webview_open", "webview_wait_for_load", "webview_read") ||
+        toolName.startsWith("wm_") -> "网页"
+    toolName.startsWith("file_") || toolName.startsWith("icloud_") -> "资料"
+    toolName == "memory_tool" -> "记忆"
+    else -> "进展"
+}
+
+private val ENGINEERING_SANDBOX_TITLES = setOf(
+    "截取屏幕",
+    "获取屏幕截图",
+    "读取当前 UI",
+    "读取当前UI",
+    "读取 UI 树",
+    "载入操控工具",
+    "点击屏幕",
+    "长按屏幕",
+    "滑动屏幕",
+    "执行 Alpine 命令",
+)
+
+private val RAW_TOOL_NAME_REGEX = Regex("^[a-zA-Z0-9]+(?:_[a-zA-Z0-9]+)+$")
+
+internal fun SandboxActivityUiState.sandboxStepDisplayTitle(): String {
+    if (toolName == "agent_idle") return title
+    if (status == ToolActivityStatus.WAITING_FOR_PERMISSION) return "等你确认一下…"
+    val sanitized = sanitizeSingleLineStatusText(title)
+    val looksRobotic = sanitized.isNullOrBlank() ||
+        sanitized in ENGINEERING_SANDBOX_TITLES ||
+        RAW_TOOL_NAME_REGEX.matches(sanitized) ||
+        sanitized.startsWith("mcp__")
+    return if (looksRobotic) {
+        describeToolActivityNaturally(
+            toolName = toolName,
+            rawInputJson = inputPreview.takeIf { it.trimStart().startsWith("{") },
+            isPendingApproval = false,
+        )
+    } else {
+        sanitized!!
+    }
+}
+
+internal fun isRawJsonLikePreviewText(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return true
+    if (trimmed == "{}" || trimmed == "[]") return true
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) return true
+    if (trimmed.contains("\":") && (trimmed.contains("{") || trimmed.contains("}"))) return true
+    return false
+}
+
 internal fun SandboxActivityUiState.operationPreviewText(context: Context): String {
     if (toolName == "agent_idle") {
-        return "• ${inputPreview.ifBlank { context.getString(R.string.chat_sandbox_waiting_for_tool_call) }}\n" +
-            context.getString(R.string.chat_sandbox_persistent_preview_enabled)
+        return context.getString(R.string.chat_preview_standby)
     }
 
     val previewUrl = operationPreviewUrl()
     if (previewUrl != null) {
+        val cleanInput = inputPreview.takeUnless(::isRawJsonLikePreviewText)
+            ?: sandboxStepDisplayTitle()
         return buildString {
-            append(previewUrl.webHostPreview().compactForSandbox(30))
+            append(previewUrl.webHostPreview().compactForSandbox(24))
             append('\n')
-            append(inputPreview.ifBlank { title }.compactForSandbox(42))
-            append('\n')
-            append(sandboxStatusLabel(context, status))
+            append(cleanInput.compactForSandbox(32))
         }
     }
 
-    val command = inputPreview.ifBlank { title }
-    val tail = outputTail.trim()
-    return buildString {
-        append("• ")
-        append(command.compactForSandbox(28))
-        append('\n')
-        if (tail.isNotBlank()) {
-            append(tail.lines().takeLast(3).joinToString("\n").compactForSandbox(96))
-        } else {
-            append(runtime.ifBlank { sandboxStatusLabel(context, status) }.compactForSandbox(36))
+    val naturalTitle = sandboxStepDisplayTitle().compactForSandbox(28)
+    val cleanInput = inputPreview
+        .trim()
+        .takeIf { it.isNotEmpty() && !isRawJsonLikePreviewText(it) && it != naturalTitle && !RAW_TOOL_NAME_REGEX.matches(it) }
+        ?.compactForSandbox(28)
+    val cleanTail = outputTail
+        .lineSequence()
+        .map { it.trim() }
+        .firstOrNull { line ->
+            line.isNotEmpty() && !isRawJsonLikePreviewText(line) && !RAW_TOOL_NAME_REGEX.matches(line)
         }
+        ?.compactForSandbox(30)
+    val secondary = cleanInput ?: cleanTail ?: sandboxStatusLabel(context, status)
+    return if (secondary.isBlank() || secondary == naturalTitle) {
+        naturalTitle
+    } else {
+        "$naturalTitle\n$secondary"
     }
 }
 

@@ -78,6 +78,7 @@ import app.amber.core.automation.display.ActiveVirtualDisplayRun
 import app.amber.core.automation.display.VirtualDisplayRunControlState
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.VirtualDisplaySessionState
+import app.amber.core.settings.VirtualDisplayWindowMode
 import app.amber.feature.ui.pages.personalagent.PersonalAgentTopChromeHeight
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
@@ -141,6 +142,17 @@ internal fun snapMiniWindowHorizontalEdge(
     return if (centerX < containerWidthPx * 0.5f) edgeMarginPx else maxX
 }
 
+internal fun shouldShowFloatingVirtualDisplayWindow(
+    activeRun: ActiveVirtualDisplayRun?,
+    windowMode: VirtualDisplayWindowMode,
+    dockedRunIds: Set<String>,
+): Boolean {
+    if (activeRun == null) return false
+    if (windowMode == VirtualDisplayWindowMode.DOCKED) return false
+    if (activeRun.runId in dockedRunIds) return false
+    return true
+}
+
 /**
  * In-app draggable Android freeform / picture-in-picture style live preview window for an active
  * virtual display automation run. Renders strictly inside the app window (no `SYSTEM_ALERT_WINDOW`
@@ -151,10 +163,20 @@ fun VirtualDisplayMiniWindowOverlay(
     onOpenLive: (runId: String) -> Unit,
     modifier: Modifier = Modifier,
     activeRunOverride: ActiveVirtualDisplayRun? = null,
+    windowMode: VirtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
+    dockToPreviewOnMinimize: Boolean = false,
 ) {
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
+    val dockedRunIds by VirtualDisplayRunRegistry.dockedRunIds.collectAsStateWithLifecycle()
     val activeRun = activeRunOverride ?: remember(activeRuns) {
         activeRuns.values.lastOrNull()
+    }
+    val visibleRun = activeRun?.takeIf {
+        shouldShowFloatingVirtualDisplayWindow(
+            activeRun = it,
+            windowMode = windowMode,
+            dockedRunIds = dockedRunIds,
+        )
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -168,15 +190,16 @@ fun VirtualDisplayMiniWindowOverlay(
         val bottomSafePx = with(density) { (navBottom + 132.dp).toPx() }
 
         AnimatedVisibility(
-            visible = activeRun != null,
+            visible = visibleRun != null,
             enter = fadeIn(tween(200)),
             exit = fadeOut(tween(160)),
         ) {
-            val run = activeRun ?: return@AnimatedVisibility
+            val run = visibleRun ?: return@AnimatedVisibility
             Box(Modifier.fillMaxSize()) {
                 VirtualDisplayMiniWindowFloatingHost(
                     activeRun = run,
                     onOpenLive = onOpenLive,
+                    dockToPreviewOnMinimize = dockToPreviewOnMinimize,
                     containerWidthPx = containerWidthPx,
                     containerHeightPx = containerHeightPx,
                     edgeMarginPx = edgeMarginPx,
@@ -192,6 +215,7 @@ fun VirtualDisplayMiniWindowOverlay(
 private fun VirtualDisplayMiniWindowFloatingHost(
     activeRun: ActiveVirtualDisplayRun,
     onOpenLive: (runId: String) -> Unit,
+    dockToPreviewOnMinimize: Boolean,
     containerWidthPx: Float,
     containerHeightPx: Float,
     edgeMarginPx: Float,
@@ -383,7 +407,13 @@ private fun VirtualDisplayMiniWindowFloatingHost(
                                 tag = "vd-mini-window-minimize",
                                 label = "最小化虚拟屏小窗",
                                 enabled = !minimized,
-                                onClick = { minimized = true },
+                                onClick = {
+                                    if (dockToPreviewOnMinimize) {
+                                        VirtualDisplayRunRegistry.dockToPreview(activeRun.runId)
+                                    } else {
+                                        minimized = true
+                                    }
+                                },
                             ) {
                                 Icon(Lucide.ChevronDown, null, Modifier.size(14.dp), tint = tokens.ink3)
                             }

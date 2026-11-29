@@ -3,8 +3,23 @@ package app.amber.feature.ui.components.ai
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.test.core.app.ApplicationProvider
+import app.amber.ai.ui.ToolApprovalState
+import app.amber.ai.ui.UIMessagePart
+import app.amber.core.automation.AccessibilityController
+import app.amber.core.automation.display.ActiveVirtualDisplayRun
+import app.amber.core.automation.display.PhoneDisplayMode
+import app.amber.core.automation.display.PhoneDisplaySession
+import app.amber.core.settings.AgentOperationPreviewMode
+import app.amber.core.settings.AgentRuntimeSetting
+import app.amber.core.settings.VirtualDisplayWindowMode
+import app.amber.core.utils.JsonInstant
 import app.amber.feature.runtime.SandboxActivityUiState
 import app.amber.feature.runtime.ToolActivityStatus
+import app.amber.feature.ui.pages.chat.SandboxToolsSnapshot
+import app.amber.feature.ui.pages.chat.deriveSandboxActivities
+import app.amber.feature.ui.pages.chat.resolveSandboxProjectionTimeline
+import app.amber.feature.ui.pages.phoneuse.shouldShowFloatingVirtualDisplayWindow
 import app.amber.feature.webview.WebViewOperationState
 import app.amber.feature.webview.WebViewOperationStore
 import java.io.File
@@ -108,6 +123,145 @@ class SandboxActivityPresentationTest {
         } finally {
             bitmap.recycle()
         }
+    }
+
+    @Test
+    fun previewTileAndStatusCapsuleUsePlainLanguageAndNeverShowRawJson() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val screenshotActivity = SandboxActivityUiState(
+            toolCallId = "sc-1",
+            toolName = "screen_screenshot",
+            title = "截取屏幕",
+            status = ToolActivityStatus.SUCCEEDED,
+            inputPreview = "{}",
+            outputTail = """{"status":"captured","displayId":7,"width":1080}""",
+        )
+
+        val capsuleTitle = screenshotActivity.sandboxStepDisplayTitle()
+        assertEquals("正在看看页面内容", capsuleTitle)
+        assertFalse(capsuleTitle.contains("screen_screenshot"))
+        assertFalse(capsuleTitle.contains("截取屏幕"))
+
+        val previewText = screenshotActivity.operationPreviewText(context)
+        assertFalse("Preview mini window must never render raw JSON braces: $previewText", previewText.contains("{"))
+        assertFalse("Preview mini window must never render raw JSON keys: $previewText", previewText.contains("\"status\""))
+        assertTrue(previewText.contains("正在看看页面内容"))
+    }
+
+    @Test
+    fun deriveSandboxActivitiesUsesNaturalTitlesAndPreservesRecoveredToolLookupSuccess() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val tools = listOf(
+            UIMessagePart.Tool(
+                toolCallId = "t1",
+                toolName = "screen_read_ui",
+                input = "{}",
+                output = listOf(UIMessagePart.Text("""{"status":"failed","source":"tool_lookup","message":"未公开该工具"}""")),
+                approvalState = ToolApprovalState.Approved,
+            ),
+            UIMessagePart.Tool(
+                toolCallId = "t2",
+                toolName = "tool_search",
+                input = """{"query":"screen"}""",
+                output = listOf(UIMessagePart.Text("""{"status":"ok","expanded_tools":["screen_read_ui"]}""")),
+                approvalState = ToolApprovalState.Approved,
+            ),
+            UIMessagePart.Tool(
+                toolCallId = "t3",
+                toolName = "screen_read_ui",
+                input = """{"display_title":"查看全部@结果"}""",
+                output = listOf(
+                    UIMessagePart.Text("""{"status":"ok"}"""),
+                    UIMessagePart.Image(url = "file:///tmp/shot.png"),
+                ),
+                approvalState = ToolApprovalState.Approved,
+            ),
+        )
+
+        val derived = SandboxToolsSnapshot(conversationId = "conv-1", tools = tools)
+            .deriveSandboxActivities(loading = false, processingStatus = null, context = context)
+
+        assertEquals(3, derived.size)
+        // Recovered tool_lookup failure must be promoted to SUCCEEDED rather than false red FAILED.
+        assertEquals(ToolActivityStatus.SUCCEEDED, derived[0].status)
+        assertEquals("正在准备一下", derived[1].title)
+        assertEquals("查看全部@结果", derived[2].title)
+        assertEquals("file:///tmp/shot.png", derived[2].previewImageUrl)
+        assertEquals("", derived[0].inputPreview)
+        assertTrue(derived.none { it.title.contains("执行工具") || it.title.contains("screen_read_ui") })
+    }
+
+    @Test
+    fun virtualDisplayWindowModeDefaultsPersistsAndRoutesFloatingVsDockedPreview() {
+        val defaultRuntime = AgentRuntimeSetting()
+        assertEquals(VirtualDisplayWindowMode.FLOATING, defaultRuntime.virtualDisplayWindowMode)
+
+        val dockedRuntime = defaultRuntime.copy(virtualDisplayWindowMode = VirtualDisplayWindowMode.DOCKED)
+        val encoded = JsonInstant.encodeToString(AgentRuntimeSetting.serializer(), dockedRuntime)
+        assertTrue(encoded.contains("\"docked\""))
+        val decoded = JsonInstant.decodeFromString(AgentRuntimeSetting.serializer(), encoded)
+        assertEquals(VirtualDisplayWindowMode.DOCKED, decoded.virtualDisplayWindowMode)
+
+        val run = ActiveVirtualDisplayRun(
+            runId = "vd-1",
+            packageName = "com.xingin.xhs",
+            goal = "翻看最新消息",
+            session = object : PhoneDisplaySession {
+                override val mode: PhoneDisplayMode = PhoneDisplayMode.VIRTUAL
+                override val displayId: Int = 9
+                override val generation: Long = 1L
+                override val controller: AccessibilityController get() = error("unused")
+                override suspend fun launchTarget(): Boolean = true
+                override suspend fun close(reason: String) = Unit
+            },
+            frameSource = null,
+            onPauseRequested = {},
+            onResumeRequested = {},
+            onEmergencyStopRequested = {},
+        )
+
+        // FLOATING: shows floating PiP unless minimized into preview dock.
+        assertTrue(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.FLOATING, emptySet()))
+        assertFalse(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.FLOATING, setOf("vd-1")))
+        assertEquals(
+            VirtualDisplayPreviewTapAction.UNDOCK_TO_FLOATING,
+            resolveVirtualDisplayPreviewTapAction(run, VirtualDisplayWindowMode.FLOATING, setOf("vd-1")),
+        )
+
+        // DOCKED: suppresses floating PiP, renders live thumbnail in Operation Preview even in AUTO mode,
+        // and tapping preview opens full live view.
+        assertFalse(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.DOCKED, emptySet()))
+        assertTrue(shouldRenderVirtualDisplayInPreview(run, VirtualDisplayWindowMode.DOCKED, emptySet(), "agent_idle"))
+        assertEquals(
+            VirtualDisplayPreviewTapAction.OPEN_LIVE,
+            resolveVirtualDisplayPreviewTapAction(run, VirtualDisplayWindowMode.DOCKED, emptySet()),
+        )
+
+        val dockedTimeline = resolveSandboxProjectionTimeline(
+            rawSandboxTimeline = emptyList(),
+            hasMessages = true,
+            previewMode = AgentOperationPreviewMode.AUTO,
+            virtualDisplayWindowMode = VirtualDisplayWindowMode.DOCKED,
+            activeVirtualDisplayRun = run,
+            dockedVirtualDisplayRunIds = emptySet(),
+            conversationId = "conv-1",
+            idleActivityProvider = { activity("agent_idle") },
+        )
+        assertEquals(1, dockedTimeline.size)
+        assertEquals("正在翻看最新消息", dockedTimeline.single().title)
+
+        // HIDDEN without docked virtual display suppresses the preview bar completely.
+        val hiddenTimeline = resolveSandboxProjectionTimeline(
+            rawSandboxTimeline = listOf(activity("screen_read_ui")),
+            hasMessages = true,
+            previewMode = AgentOperationPreviewMode.HIDDEN,
+            virtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
+            activeVirtualDisplayRun = null,
+            dockedVirtualDisplayRunIds = emptySet(),
+            conversationId = "conv-1",
+            idleActivityProvider = { activity("agent_idle") },
+        )
+        assertTrue(hiddenTimeline.isEmpty())
     }
 
     private fun activity(tool: String, input: String = "", output: String = "") = SandboxActivityUiState(

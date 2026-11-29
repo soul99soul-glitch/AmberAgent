@@ -450,9 +450,21 @@ internal fun AgentWorkingIndicator(
                     .height(InlineStatusRowHeight),
                 contentAlignment = Alignment.CenterStart,
                 transitionSpec = {
+                    // Fade the outgoing label out completely before fading the incoming label in
+                    // so rapid status updates never overlap two strings on top of each other.
                     (
-                        fadeIn(tween(180, easing = FastOutSlowInEasing)) togetherWith
-                            fadeOut(tween(140, easing = FastOutSlowInEasing))
+                        fadeIn(
+                            animationSpec = tween(
+                                durationMillis = 150,
+                                delayMillis = 90,
+                                easing = FastOutSlowInEasing,
+                            ),
+                        ) togetherWith fadeOut(
+                            animationSpec = tween(
+                                durationMillis = 90,
+                                easing = FastOutSlowInEasing,
+                            ),
+                        )
                     ).using(null)
                 },
                 label = "inline_working_status",

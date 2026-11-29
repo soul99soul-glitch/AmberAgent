@@ -195,6 +195,7 @@ data class AgentRuntimeSetting(
     val enableTimeReminder: Boolean = false,
     val agentSoulMarkdown: String = DEFAULT_AGENT_SOUL_MARKDOWN,
     val operationPreviewMode: AgentOperationPreviewMode = AgentOperationPreviewMode.ALWAYS,
+    val virtualDisplayWindowMode: VirtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
     val generativeUi: GenerativeUiSetting = GenerativeUiSetting(),
     val enableLiveStatusNotification: Boolean = true,
     val hideSensitiveLiveStatus: Boolean = true,
@@ -322,6 +323,15 @@ enum class AgentOperationPreviewMode {
     HIDDEN,
 }
 
+@Serializable
+enum class VirtualDisplayWindowMode {
+    @SerialName("floating")
+    FLOATING,
+
+    @SerialName("docked")
+    DOCKED,
+}
+
 const val MIN_AGENT_TOOL_LOOP_STEPS = 16
 const val DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS = 256
 
@@ -423,11 +433,20 @@ enum class ReplyDeliveryMode {
 }
 
 @Serializable
+enum class AgentBubbleWidthMode {
+    @SerialName("standard")
+    STANDARD,
+    @SerialName("full_width")
+    FULL_WIDTH,
+}
+
+@Serializable
 data class DisplaySetting(
     val userAvatar: Avatar = Avatar.Dummy,
     val userNickname: String = "",
     val showUserAvatar: Boolean = true,
     val showAssistantBubble: Boolean = false,
+    val agentBubbleWidthMode: AgentBubbleWidthMode = AgentBubbleWidthMode.STANDARD,
     val replyDeliveryMode: ReplyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
     val showModelName: Boolean = true,
     val showThinkingContent: Boolean = true,

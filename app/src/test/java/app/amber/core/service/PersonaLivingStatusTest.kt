@@ -628,12 +628,14 @@ class PersonaLivingStatusTest : DurableRuntimeTestBase() {
                 fixture.coordinator.uiState.value.activeTasksForConversation(convId.toString()).single().progressText,
             )
 
-            // 4. Tool execution takes strict priority over living status
+            // 4. Tool execution updates status with natural plain language (never "执行工具" or raw tool name)
             toolGate.complete(Unit)
             val toolStatus = fixture.coordinator.uiState.first { state ->
-                state.activeTasksForConversation(convId.toString()).singleOrNull()?.progressText == "执行工具：web_search"
+                state.activeTasksForConversation(convId.toString()).singleOrNull()?.progressText == "正在帮你查资料"
             }.activeTasksForConversation(convId.toString()).single().progressText
-            assertEquals("执行工具：web_search", toolStatus)
+            assertEquals("正在帮你查资料", toolStatus)
+            assertFalse(toolStatus.orEmpty().contains("执行工具"))
+            assertFalse(toolStatus.orEmpty().contains("web_search"))
 
             // 5. Visible prose takes strict priority over living status
             proseGate.complete(Unit)

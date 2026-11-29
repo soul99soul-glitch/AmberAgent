@@ -275,8 +275,10 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             val taskA = tasks.first { it.title == "Task A" }
             val taskB = tasks.first { it.title == "Task B" }
 
-            // Verify single-line in-place progress update on Task A
-            assertEquals("执行工具：search_docs", taskA.progressText)
+            // Verify single-line in-place progress update on Task A uses plain language (never "执行工具" or raw tool name)
+            assertEquals("正在帮你查资料", taskA.progressText)
+            assertFalse(taskA.progressText.orEmpty().contains("执行工具"))
+            assertFalse(taskA.progressText.orEmpty().contains("search_docs"))
             fixture.coordinator.updateTaskProgress(taskA.workItemId, "读取文件：README.md\n第二行忽略")
             val updatedTaskA = fixture.coordinator.uiState.value
                 .activeTasksForConversation(convId.toString())
@@ -437,7 +439,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
     }
 
     @Test
-    fun `deriveLocalTaskSingleLineProgress never leaks assistant prose or raw reasoning and keeps tool statuses`() {
+    fun `deriveLocalTaskSingleLineProgress uses natural human wording and never leaks tool names or robotic prefixes`() {
         val proseReply = UIMessage(
             role = MessageRole.ASSISTANT,
             parts = listOf(UIMessagePart.Text("宝宝，赵大哥首选大葱蘸甜面酱！热乎大饼抹一勺酱")),
@@ -462,7 +464,39 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                 ),
             ),
         )
-        assertEquals("执行工具：web_search", deriveLocalTaskSingleLineProgress(runningToolReply))
+        val runningToolStatus = deriveLocalTaskSingleLineProgress(runningToolReply).orEmpty()
+        assertEquals("正在帮你查资料", runningToolStatus)
+        assertFalse(runningToolStatus.contains("执行工具"))
+        assertFalse(runningToolStatus.contains("web_search"))
+
+        val virtualScreenWithIntent = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Tool(
+                    toolCallId = "tool-vd-1",
+                    toolName = "screen_read_ui",
+                    input = """{"display_title":"正在翻看消息"}""",
+                    approvalState = ToolApprovalState.Auto,
+                ),
+            ),
+        )
+        assertEquals("正在翻看消息", deriveLocalTaskSingleLineProgress(virtualScreenWithIntent))
+
+        val virtualScreenFallback = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Tool(
+                    toolCallId = "tool-vd-2",
+                    toolName = "screen_swipe",
+                    input = "{}",
+                    approvalState = ToolApprovalState.Auto,
+                ),
+            ),
+        )
+        val swipeStatus = deriveLocalTaskSingleLineProgress(virtualScreenFallback).orEmpty()
+        assertEquals("正在往下翻看看", swipeStatus)
+        assertFalse(swipeStatus.contains("执行工具"))
+        assertFalse(swipeStatus.contains("screen_swipe"))
 
         val pendingToolReply = UIMessage(
             role = MessageRole.ASSISTANT,
@@ -475,7 +509,14 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                 ),
             ),
         )
-        assertEquals("等待工具审批：run_shell", deriveLocalTaskSingleLineProgress(pendingToolReply))
+        val pendingStatus = deriveLocalTaskSingleLineProgress(pendingToolReply).orEmpty()
+        assertEquals("等你确认一下…", pendingStatus)
+        assertFalse(pendingStatus.contains("等待工具审批"))
+        assertFalse(pendingStatus.contains("run_shell"))
+
+        // Last-mile guard strips upstream robotic prefixes too.
+        assertEquals("正在看看页面内容", sanitizeSingleLineStatusText("执行工具：screen_read_ui"))
+        assertEquals("等你确认一下…", sanitizeSingleLineStatusText("等待工具审批：screen_click"))
     }
 
     @Test
