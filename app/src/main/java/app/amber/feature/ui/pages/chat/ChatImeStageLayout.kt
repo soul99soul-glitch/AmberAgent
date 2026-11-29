@@ -21,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
@@ -205,7 +206,8 @@ internal fun rememberChatImeInsetsController(
  * 1. [timeline]: full-screen message list (constant viewport height; never re-measured by Scaffold).
  * 2. [topOverlay]: full-screen floating header & top panels (0 re-measures on IME frames).
  * 3. [composer]: measured at its natural height and placed in layout-placement phase at
- *    `height - composerHeight - max(ime, navBars)` with a solid [backdropColor] behind it and the bottom inset.
+ *    `height - composerHeight - max(ime, navBars)` with a solid [backdropColor] skirt beneath it.
+ *    The input box itself owns its opaque surface so floating suggestion chips stay over the timeline.
  */
 @Composable
 internal fun ChatImeStageLayout(
@@ -223,10 +225,14 @@ internal fun ChatImeStageLayout(
             topOverlay()
             androidx.compose.foundation.layout.Box(
                 modifier = Modifier.drawBehind {
-                    drawRect(
-                        color = backdropColor,
-                        size = Size(size.width, size.height + imeController.currentBottomInsetPx()),
-                    )
+                    val skirtHeight = imeController.currentBottomInsetPx().toFloat()
+                    if (skirtHeight > 0f) {
+                        drawRect(
+                            color = backdropColor,
+                            topLeft = Offset(0f, size.height),
+                            size = Size(size.width, skirtHeight),
+                        )
+                    }
                 },
             ) {
                 composer()
