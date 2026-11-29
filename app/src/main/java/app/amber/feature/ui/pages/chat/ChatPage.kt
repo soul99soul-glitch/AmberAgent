@@ -32,7 +32,6 @@ import app.amber.agent.R
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.core.files.FilesManager
 import app.amber.core.model.Conversation
-import app.amber.feature.ui.adaptive.LocalTwoPaneLayout
 import app.amber.feature.ui.components.ai.ChatInputSubmissionOwner
 import app.amber.feature.ui.components.workspace.WorkspaceFilePreview
 import app.amber.feature.ui.components.workspace.SaveMessageToWorkspaceDialog
@@ -63,26 +62,23 @@ data class PersonalAgentTopBarState(
     val onToggleShelf: () -> Unit,
 )
 
-sealed interface ChatStageMode {
-    data object Standard : ChatStageMode
-    data class PersonalAgent(
-        val topChrome: @Composable (PersonalAgentTopBarState) -> Unit,
-        val bottomChrome: @Composable () -> Unit,
-        val workspaceSheet: @Composable (
-            visible: Boolean,
-            hasMessages: Boolean,
-            soulDisplayName: String,
-            onDismiss: () -> Unit,
-            onToggleShelf: () -> Unit,
-            onOpenAgentSoul: () -> Unit,
-        ) -> Unit,
-        val dialogueRole: GatewayEndpointRole? = null,
-        val dialogueGeneration: Long? = null,
-        val isModeOverlayOpen: Boolean = false,
-    ) : ChatStageMode
-}
+data class PersonalAgentStage(
+    val topChrome: @Composable (PersonalAgentTopBarState) -> Unit,
+    val bottomChrome: @Composable () -> Unit,
+    val workspaceSheet: @Composable (
+        visible: Boolean,
+        hasMessages: Boolean,
+        soulDisplayName: String,
+        onDismiss: () -> Unit,
+        onToggleShelf: () -> Unit,
+        onOpenAgentSoul: () -> Unit,
+    ) -> Unit,
+    val dialogueRole: GatewayEndpointRole? = null,
+    val dialogueGeneration: Long? = null,
+    val isModeOverlayOpen: Boolean = false,
+)
 
-internal val LocalChatStageMode = compositionLocalOf<ChatStageMode> { ChatStageMode.Standard }
+internal val LocalPersonalAgentStage = compositionLocalOf<PersonalAgentStage?> { null }
 
 @Composable
 fun ChatPage(
@@ -94,7 +90,7 @@ fun ChatPage(
     toolCallId: String? = null,
     /** The route's enter transition; the timeline composes once it has settled. */
     enterTransition: Transition<EnterExitState>? = null,
-    stage: ChatStageMode = ChatStageMode.Standard,
+    stage: PersonalAgentStage,
 ) {
 
     val vm: ChatVM = koinViewModel(
@@ -157,9 +153,6 @@ fun ChatPage(
     val errors by vm.errors.collectAsStateWithLifecycle()
     val globalErrors by vm.globalErrors.collectAsStateWithLifecycle()
     val outcomeUnknown by vm.outcomeUnknown.collectAsStateWithLifecycle()
-
-    // Beside the session list the list is the way back, so the header drops its back arrow.
-    val isBigScreen = LocalTwoPaneLayout.current != null
 
     val inputState = vm.inputState
     val inputSubmissionOwner = remember(inputState) { ChatInputSubmissionOwner(inputState) }
@@ -317,9 +310,7 @@ fun ChatPage(
 
     val timelineReady = rememberEnterTransitionSettled(enterTransition)
 
-    // ChatDrawer 侧边栏已废弃移除（手机 ModalNavigationDrawer / 平板 PermanentNavigationDrawer
-    // 两个挂载点一起拆掉）：会话列表入口由 Session 首页承担，顶栏左上是返回。
-    CompositionLocalProvider(LocalChatStageMode provides stage) {
+    CompositionLocalProvider(LocalPersonalAgentStage provides stage) {
         ChatPageScaffold(
             timelineReady = timelineReady,
             timelinePrepared = timelinePrepared,
@@ -342,7 +333,6 @@ fun ChatPage(
             enableWebSearch = enableWebSearch,
             currentChatModel = currentChatModel,
             configurationIssue = configurationIssue,
-            bigScreen = isBigScreen,
             errors = errors,
             globalErrors = globalErrors,
             onDismissError = { vm.dismissError(it) },

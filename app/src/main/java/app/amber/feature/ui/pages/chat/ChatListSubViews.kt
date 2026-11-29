@@ -5,7 +5,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.draw.shadow
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
@@ -19,7 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,7 +27,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -164,50 +161,6 @@ internal fun ChatListPreview(
                         )
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun ChatSuggestionsRow(
-    modifier: Modifier = Modifier,
-    suggestions: List<String>,
-    onClickSuggestion: (String) -> Unit,
-    onLongClickSuggestion: (String) -> Unit,
-) {
-    LazyRow(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        items(
-            items = suggestions,
-            key = { it },
-        ) { suggestion ->
-            Surface(
-                modifier = Modifier
-                    .animateItem()
-                    .clip(RoundedCornerShape(50))
-                    .combinedClickable(
-                        onClick = { onClickSuggestion(suggestion) },
-                        onLongClick = { onLongClickSuggestion(suggestion) },
-                    ),
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surfaceColorAtElevation(2.dp),
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                ),
-            ) {
-                Text(
-                    text = suggestion,
-                    modifier = Modifier.padding(vertical = 6.dp, horizontal = 10.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
             }
         }
     }

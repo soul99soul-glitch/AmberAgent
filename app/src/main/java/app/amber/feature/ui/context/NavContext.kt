@@ -31,15 +31,6 @@ class Navigator(private val backStack: MutableList<NavKey>) {
         backStack.add(screen)
     }
 
-    fun returnToSessionHome() {
-        val homeIndex = backStack.indexOfLast { it == Screen.SessionHome }
-        if (homeIndex >= 0) {
-            while (backStack.lastIndex > homeIndex) backStack.removeLastOrNull()
-        } else {
-            clearAndNavigate(Screen.SessionHome)
-        }
-    }
-
     fun popBackStack() {
         if (backStack.size > 1) backStack.removeLastOrNull()
     }

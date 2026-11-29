@@ -39,7 +39,6 @@ internal val TimelineBottomSafetyPadding = 28.dp
 // Breathing room under the waiting dot before the first token arrives. Was
 // 156dp — stacked with the other tail reserves it opened a >1000px blank band
 // between the sent bubble and the input bar through the whole TTFT window.
-internal val PostSendWaitingBottomReserve = 40.dp
 internal val AgentWorkingIndicatorReserveHeight = 56.dp
 internal val TimelineItemSpacing = 8.dp
 // ScrollBottomSpacerHeight keeps a small scroll-over zone below the newest
@@ -96,8 +95,6 @@ internal fun ChatList(
     onForkMessage: (UIMessage) -> Unit = {},
     onDelete: (UIMessage) -> Unit = {},
     onUpdateMessage: (MessageNode) -> Unit = {},
-    onClickSuggestion: (String) -> Unit = {},
-    onLongClickSuggestion: (String) -> Unit = {},
     onJumpToMessage: (Int) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
@@ -162,8 +159,6 @@ internal fun ChatList(
             onForkMessage = onForkMessage,
             onDelete = onDelete,
             onUpdateMessage = onUpdateMessage,
-            onClickSuggestion = onClickSuggestion,
-            onLongClickSuggestion = onLongClickSuggestion,
             onToolApproval = onToolApproval,
             onToolAnswer = onToolAnswer,
             onToggleFavorite = onToggleFavorite,

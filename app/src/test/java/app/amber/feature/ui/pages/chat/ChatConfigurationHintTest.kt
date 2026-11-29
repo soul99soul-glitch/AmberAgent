@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Density
@@ -40,12 +41,12 @@ class ChatConfigurationHintTest {
                 }
             }
         }
-        val reason = compose.onNodeWithText("Add an API key to this provider").assertIsDisplayed()
-        val action = compose.onNodeWithText("Configure").assertIsDisplayed()
+        val reason = compose.onNodeWithText("Add an API key to this provider", useUnmergedTree = true).assertIsDisplayed()
+        val action = compose.onNodeWithText("Configure", useUnmergedTree = true).assertIsDisplayed()
         val reasonBounds = reason.fetchSemanticsNode().boundsInRoot
         val actionBounds = action.fetchSemanticsNode().boundsInRoot
         assertTrue("The explanation must not overlap the repair action", reasonBounds.right <= actionBounds.left)
-        action.performClick()
+        compose.onNodeWithTag("chat-configuration-hint").performClick()
         assertEquals(1, repairs)
     }
 

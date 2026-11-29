@@ -59,7 +59,6 @@ class ChatListIndicatorsTest {
         assertEquals(
             "赵匡胤",
             resolveWaitingIndicatorAgentName(
-                isPersonalAgent = true,
                 showModelName = true,
                 hasRenderedAssistantHeader = false,
                 agentDisplayName = "赵匡胤",
@@ -84,7 +83,6 @@ class ChatListIndicatorsTest {
         assertEquals(
             "赵匡胤",
             resolveWaitingIndicatorAgentName(
-                isPersonalAgent = true,
                 showModelName = true,
                 hasRenderedAssistantHeader = hasRenderedAssistantMessageHeader(
                     lastMessage = emptyAssistantTail,
@@ -105,26 +103,16 @@ class ChatListIndicatorsTest {
         )
         assertNull(
             resolveWaitingIndicatorAgentName(
-                isPersonalAgent = true,
                 showModelName = true,
                 hasRenderedAssistantHeader = true,
                 agentDisplayName = "赵匡胤",
             ),
         )
 
-        // Respects showModelName=false and non-Personal-Agent mode
+        // Respect the model-name preference.
         assertNull(
             resolveWaitingIndicatorAgentName(
-                isPersonalAgent = true,
                 showModelName = false,
-                hasRenderedAssistantHeader = false,
-                agentDisplayName = "赵匡胤",
-            ),
-        )
-        assertNull(
-            resolveWaitingIndicatorAgentName(
-                isPersonalAgent = false,
-                showModelName = true,
                 hasRenderedAssistantHeader = false,
                 agentDisplayName = "赵匡胤",
             ),
@@ -157,7 +145,6 @@ class ChatListIndicatorsTest {
         assertEquals(
             "赵匡胤",
             resolveWaitingIndicatorAgentName(
-                isPersonalAgent = true,
                 showModelName = true,
                 hasRenderedAssistantHeader = hasRenderedAssistantMessageHeader(
                     lastMessage = uncommittedDraft,
@@ -372,7 +359,6 @@ class ChatListIndicatorsTest {
         assertEquals(
             PersonalAgentAssistantToUserSpacing,
             resolveTimelineMessageBottomSpacing(
-                isPersonalAgent = true,
                 currentRole = MessageRole.ASSISTANT,
                 nextRole = MessageRole.USER,
             ),
@@ -380,7 +366,6 @@ class ChatListIndicatorsTest {
         assertEquals(
             PersonalAgentUserToAssistantSpacing,
             resolveTimelineMessageBottomSpacing(
-                isPersonalAgent = true,
                 currentRole = MessageRole.USER,
                 nextRole = MessageRole.ASSISTANT,
             ),
@@ -389,7 +374,6 @@ class ChatListIndicatorsTest {
         assertEquals(
             PersonalAgentUserToAssistantSpacing,
             resolveTimelineMessageBottomSpacing(
-                isPersonalAgent = true,
                 currentRole = MessageRole.USER,
                 nextRole = null,
             ),
@@ -398,7 +382,6 @@ class ChatListIndicatorsTest {
         assertEquals(
             TimelineItemSpacing,
             resolveTimelineMessageBottomSpacing(
-                isPersonalAgent = true,
                 currentRole = MessageRole.ASSISTANT,
                 nextRole = null,
             ),
@@ -407,19 +390,9 @@ class ChatListIndicatorsTest {
         assertEquals(
             0.dp,
             resolveTimelineMessageBottomSpacing(
-                isPersonalAgent = true,
                 currentRole = MessageRole.ASSISTANT,
                 nextRole = null,
                 hasVisibleContent = false,
-            ),
-        )
-        // Non-Personal-Agent mode keeps original compact spacing.
-        assertEquals(
-            TimelineItemSpacing,
-            resolveTimelineMessageBottomSpacing(
-                isPersonalAgent = false,
-                currentRole = MessageRole.ASSISTANT,
-                nextRole = MessageRole.USER,
             ),
         )
         assertTrue(PersonalAgentAssistantToUserSpacing in 18.dp..22.dp)

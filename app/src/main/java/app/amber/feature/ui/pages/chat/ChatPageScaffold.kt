@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -104,7 +103,6 @@ import app.amber.agent.Screen
 import app.amber.feature.ui.context.LocalToaster
 import app.amber.feature.ui.context.Navigator
 import app.amber.feature.ui.hooks.ChatInputState
-import app.amber.core.utils.navigateToChatPage
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
@@ -118,7 +116,6 @@ internal fun ChatPageScaffold(
     loadingJob: Job?,
     processingStatus: String? = null,
     setting: Settings,
-    bigScreen: Boolean,
     conversation: Conversation,
     timelineLoadState: app.amber.core.service.ConversationTimelineLoadState,
     contextCompacts: List<ConversationCompact>,
@@ -157,13 +154,11 @@ internal fun ChatPageScaffold(
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     var agentSoulSheetOpen by rememberSaveable { mutableStateOf(false) }
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
-    val selectedRole by macGatewayRepository.selectedDialogueRole.collectAsStateWithLifecycle()
-    val personalAgentStage = LocalChatStageMode.current as? ChatStageMode.PersonalAgent
-    val dialogueRole = if (personalAgentStage != null) personalAgentStage.dialogueRole else selectedRole
+    val stage = checkNotNull(LocalPersonalAgentStage.current)
+    val dialogueRole = stage.dialogueRole
     val remoteGateway = dialogueRole?.let(macGatewayRepository::slot)
     val isCloudDialogueActive = remoteGateway != null
-    val connectionGeneration = remoteGateway?.connectionGeneration?.collectAsStateWithLifecycle()?.value
-    val composerGeneration = personalAgentStage?.dialogueGeneration ?: connectionGeneration
+    val composerGeneration = stage.dialogueGeneration
     val cloudScope = rememberCoroutineScope()
     val conversationIdString = conversation.id.toString()
     val focusManager = LocalFocusManager.current
@@ -368,7 +363,6 @@ internal fun ChatPageScaffold(
     // Header island: recap panel, shelf panel, and timeline jumps they trigger.
     var recapOpen by remember(conversation.id) { mutableStateOf(false) }
     var shelfOpen by remember(conversation.id) { mutableStateOf(false) }
-    var activityOpen by remember(conversation.id) { mutableStateOf(false) }
     // 产物架里点图片：直接看大图，而不是先跳到那条消息再找图。
     var shelfImagePreview by remember(conversation.id) { mutableStateOf<String?>(null) }
     var renameOpen by remember { mutableStateOf(false) }
@@ -394,15 +388,7 @@ internal fun ChatPageScaffold(
         }.distinctUntilChanged()
     }
     val recapEligible by recapEligibleFlow.collectAsStateWithLifecycle(initialValue = false)
-    // 跨对话活动：只读投影，别的对话还在跑时顶栏出现卫星。
     val activityCenter: app.amber.feature.runtime.ConversationActivityCenter = koinInject()
-    val activityScope = rememberCoroutineScope()
-    val otherActivityFlow = remember(activityCenter, conversation.id) {
-        activityCenter.notices(excluding = conversation.id.toString())
-    }
-    val otherActivity by otherActivityFlow.collectAsStateWithLifecycle(
-        initialValue = emptyList(),
-    )
     val activityLifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(activityCenter, conversation.id, activityLifecycleOwner) {
         activityCenter.consumeWhileResumed(
@@ -422,16 +408,10 @@ internal fun ChatPageScaffold(
             chatListState.animateScrollToItem(0)
         }
     }
-    val stage = LocalChatStageMode.current
-    val isPersonalAgentStage = stage is ChatStageMode.PersonalAgent
     var workspaceSheetOpen by rememberSaveable { mutableStateOf(false) }
-    val floatingTopInset = if (isPersonalAgentStage) {
-        WindowInsets.statusBars.asPaddingValues().calculateTopPadding() +
-            app.amber.feature.ui.pages.personalagent.PersonalAgentTopChromeHeight
-    } else {
-        0.dp
-    }
-    val personalAgentStartSuggestions = if (isPersonalAgentStage && conversation.messageNodes.isEmpty()) {
+    val floatingTopInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() +
+        app.amber.feature.ui.pages.personalagent.PersonalAgentTopChromeHeight
+    val personalAgentStartSuggestions = if (conversation.messageNodes.isEmpty()) {
         rememberChatStartSuggestions(vm, setting).value
     } else {
         emptyList()
@@ -439,19 +419,17 @@ internal fun ChatPageScaffold(
     fun closeHeaderPanels() {
         recapOpen = false
         shelfOpen = false
-        activityOpen = false
     }
     fun toggleShelf() {
         if (shelfOpen) {
             shelfOpen = false
         } else {
             recapOpen = false
-            activityOpen = false
             requestDismissKeyboard()
             shelfOpen = true
         }
     }
-    val modeOverlayOpen = personalAgentStage?.isModeOverlayOpen == true
+    val modeOverlayOpen = stage.isModeOverlayOpen
     LaunchedEffect(modeOverlayOpen) {
         if (modeOverlayOpen) {
             closeHeaderPanels()
@@ -541,46 +519,7 @@ internal fun ChatPageScaffold(
         ) {
             Scaffold(
                 modifier = Modifier.imePadding().amberTraceMeasure("Amber ChatPage measure"),
-                contentWindowInsets = if (isPersonalAgentStage) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
-                topBar = {
-                    if (!isPersonalAgentStage) {
-                    AmberTraceSection("Amber ChatTopBar compose") {
-                    ChatPageTopBar(
-                        conversationFlow = vm.conversation,
-                        bigScreen = bigScreen,
-                        onBack = {
-                            navController.returnToSessionHome()
-                        },
-                        generating = loadingJob != null,
-                        processingStatus = processingStatus,
-                        recapEligible = recapEligible,
-                        recapOpen = recapOpen,
-                        shelfOpen = shelfOpen,
-                        activityOpen = activityOpen,
-                        otherActivityCount = otherActivity.size,
-                        soulDisplayName = soulState.displayName,
-                        soulIsDefault = soulState.isDefault,
-                        onOpenAgentSoul = {
-                            closeHeaderPanels()
-                            agentSoulSheetOpen = true
-                        },
-                        onIslandOpenRecap = ::toggleRecap,
-                        onIslandJumpToLive = ::jumpToLive,
-                        onIslandStop = ::stopGeneration,
-                        onToggleShelf = ::toggleShelf,
-                        onToggleActivity = {
-                            if (activityOpen) {
-                                activityOpen = false
-                            } else {
-                                recapOpen = false
-                                shelfOpen = false
-                                activityOpen = true
-                            }
-                        },
-                    )
-                    }
-                    }
-                },
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 bottomBar = {
                     AmberTraceSection("Amber ChatComposer compose") {
                     ChatPageComposerHost(
@@ -659,12 +598,12 @@ internal fun ChatPageScaffold(
             ) { innerPadding ->
                 // Defer innerPadding reads to layout phase so per-frame IME height updates in
                 // Scaffold's bottomBar never trigger composition of the whole timeline content.
-                val panelOverlayPadding = remember(isPersonalAgentStage, floatingTopInset, innerPadding) {
+                val panelOverlayPadding = remember(floatingTopInset, innerPadding) {
                     object : PaddingValues {
                         override fun calculateLeftPadding(layoutDirection: LayoutDirection) =
                             innerPadding.calculateStartPadding(layoutDirection)
                         override fun calculateTopPadding() =
-                            if (isPersonalAgentStage) floatingTopInset else innerPadding.calculateTopPadding()
+                            floatingTopInset
                         override fun calculateRightPadding(layoutDirection: LayoutDirection) =
                             innerPadding.calculateEndPadding(layoutDirection)
                         override fun calculateBottomPadding() = innerPadding.calculateBottomPadding()
@@ -728,40 +667,34 @@ internal fun ChatPageScaffold(
                         jumpTarget = jumpTarget,
                         onJumpTargetConsumed = { jumpTarget = null },
                         timelineHighlight = timelineHighlight,
-                        onFillSuggestion = { suggestion ->
-                            inputState.setMessageText(suggestion)
-                            suggestionFillPulseKey += 1
-                        },
                     )
 
-                    if (stage is ChatStageMode.PersonalAgent) {
-                        PersonalAgentTopChromeOverlay(
-                            stage = stage,
-                            conversationFlow = vm.conversation,
-                            generativeUiSetting = setting.agentRuntime.generativeUi,
-                            generating = loadingJob != null,
-                            soulDisplayName = soulState.displayName,
-                            shelfOpen = shelfOpen,
-                            onOpenWorkspace = {
-                                closeHeaderPanels()
-                                workspaceSheetOpen = true
-                            },
-                            onOpenAgentSoul = {
-                                closeHeaderPanels()
-                                agentSoulSheetOpen = true
-                            },
-                            onTopicClick = {
-                                when {
-                                    loadingJob != null -> jumpToLive()
-                                    recapEligible -> toggleRecap()
-                                    else -> toaster.show(context.getString(R.string.chat_island_recap_hint))
-                                }
-                            },
-                            onStop = ::stopGeneration,
-                            onToggleShelf = ::toggleShelf,
-                            modifier = Modifier.align(Alignment.TopCenter),
-                        )
-                    }
+                    PersonalAgentTopChromeOverlay(
+                        stage = stage,
+                        conversationFlow = vm.conversation,
+                        generativeUiSetting = setting.agentRuntime.generativeUi,
+                        generating = loadingJob != null,
+                        soulDisplayName = soulState.displayName,
+                        shelfOpen = shelfOpen,
+                        onOpenWorkspace = {
+                            closeHeaderPanels()
+                            workspaceSheetOpen = true
+                        },
+                        onOpenAgentSoul = {
+                            closeHeaderPanels()
+                            agentSoulSheetOpen = true
+                        },
+                        onTopicClick = {
+                            when {
+                                loadingJob != null -> jumpToLive()
+                                recapEligible -> toggleRecap()
+                                else -> toaster.show(context.getString(R.string.chat_island_recap_hint))
+                            }
+                        },
+                        onStop = ::stopGeneration,
+                        onToggleShelf = ::toggleShelf,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
 
                     ChatRecapPanelHost(
                         conversationFlow = vm.conversation,
@@ -802,23 +735,6 @@ internal fun ChatPageScaffold(
                             }
                         },
                         modifier = Modifier.padding(panelOverlayPadding),
-                    )
-
-                    ChatActivityPanelHost(
-                        visible = activityOpen,
-                        notices = otherActivity,
-                        onDismiss = { activityOpen = false },
-                        modifier = Modifier.padding(panelOverlayPadding),
-                        onOpen = { notice ->
-                            val target = activityNoticeNavigationTarget(
-                                notice.conversationId,
-                                conversation.id,
-                            ) ?: return@ChatActivityPanelHost
-                            activityOpen = false
-                            activityCenter.rememberOpenedNotice(notice)
-                            activityScope.launch { activityCenter.markSeen(notice) }
-                            navigateToChatPage(navController, chatId = target)
-                        },
                     )
 
                     shelfImagePreview?.let { url ->
@@ -932,32 +848,29 @@ internal fun ChatPageScaffold(
                 AgentSoulSheet(onDismiss = { agentSoulSheetOpen = false })
             }
 
-            if (stage is ChatStageMode.PersonalAgent) {
-                stage.workspaceSheet(
-                    workspaceSheetOpen,
-                    conversation.messageNodes.isNotEmpty(),
-                    soulState.displayName,
-                    { workspaceSheetOpen = false },
-                    {
-                        workspaceSheetOpen = false
-                        recapOpen = false
-                        activityOpen = false
-                        shelfOpen = true
-                    },
-                    {
-                        workspaceSheetOpen = false
-                        closeHeaderPanels()
-                        agentSoulSheetOpen = true
-                    },
-                )
-            }
+            stage.workspaceSheet(
+                workspaceSheetOpen,
+                conversation.messageNodes.isNotEmpty(),
+                soulState.displayName,
+                { workspaceSheetOpen = false },
+                {
+                    workspaceSheetOpen = false
+                    recapOpen = false
+                    shelfOpen = true
+                },
+                {
+                    workspaceSheetOpen = false
+                    closeHeaderPanels()
+                    agentSoulSheetOpen = true
+                },
+            )
         }
     }  // end CompositionLocalProvider(LocalTimelineHighlight)
 }
 
 @Composable
 private fun PersonalAgentTopChromeOverlay(
-    stage: ChatStageMode.PersonalAgent,
+    stage: PersonalAgentStage,
     conversationFlow: kotlinx.coroutines.flow.StateFlow<Conversation>,
     generativeUiSetting: app.amber.core.settings.GenerativeUiSetting,
     generating: Boolean,

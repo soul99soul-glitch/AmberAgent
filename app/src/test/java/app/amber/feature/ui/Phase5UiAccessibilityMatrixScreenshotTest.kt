@@ -34,9 +34,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import app.amber.feature.ui.pages.chat.ChatActivityButton
-import app.amber.feature.ui.pages.chat.ChatIsland
-import app.amber.feature.ui.pages.chat.ChatShelfButton
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +43,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.test.assertTouchHeightIsEqualTo
+import androidx.compose.ui.test.assertTouchWidthIsEqualTo
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -72,6 +71,7 @@ import app.amber.feature.ui.components.message.ScreenToolReceiptParser
 import app.amber.feature.ui.components.ui.WorkspaceLeadingIcon
 import app.amber.feature.ui.components.ui.WorkspaceTone
 import app.amber.feature.ui.components.ui.workspaceColors
+import app.amber.feature.ui.pages.personalagent.TestPersonalAgentHeader
 import app.amber.feature.ui.pages.chat.ContextCompactMarker
 import app.amber.feature.ui.pages.chat.ContextUsageSummary
 import app.amber.feature.ui.pages.chat.LocalChatTheme
@@ -89,7 +89,6 @@ import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.KeyRound
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.Menu
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.Send
 import com.composables.icons.lucide.Shield
@@ -149,8 +148,8 @@ class Phase5UiAccessibilityMatrixScreenshotTest {
         for (c in cases) {
             compose.runOnIdle { currentCase.value = c }
             compose.waitForIdle()
-            compose.onNodeWithTag("chat_nav_btn").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
-            compose.onNodeWithTag("chat_shelf_btn").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+            compose.onNodeWithTag("personal-agent-more").assertTouchHeightIsEqualTo(48.dp).assertTouchWidthIsEqualTo(48.dp)
+            compose.onNodeWithTag("personal-agent-artifact-shelf").assertTouchHeightIsEqualTo(48.dp).assertTouchWidthIsEqualTo(48.dp)
             compose.onNodeWithTag("chat_attach_btn").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
             compose.onNodeWithTag("chat_send_btn").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
             export("${c.name}.png")
@@ -320,49 +319,7 @@ class Phase5UiAccessibilityMatrixScreenshotTest {
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 1. TopBar + Island pill + Activity/Shelf 48dp buttons
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .testTag("chat_nav_btn")
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable {},
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Lucide.Menu, contentDescription = null, tint = tokens.ink2, modifier = Modifier.size(18.dp))
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    ChatIsland(
-                        title = "Amber 助手 · 长标题多模型切换验证",
-                        generating = false,
-                        status = null,
-                        recapEligible = true,
-                        recapOpen = false,
-                        enabled = true,
-                        onOpenRecap = {},
-                        onJumpToLive = {},
-                        onStop = {},
-                    )
-                }
-                ChatActivityButton(
-                    count = 2,
-                    open = false,
-                    onClick = {},
-                )
-                ChatShelfButton(
-                    open = false,
-                    onClick = {},
-                    modifier = Modifier.testTag("chat_shelf_btn"),
-                )
-            }
+            TestPersonalAgentHeader("Amber 助手 · 长标题多模型切换验证", {})
 
             // 2. Context usage summary & Compact marker
             ContextUsageSummary(

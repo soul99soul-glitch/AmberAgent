@@ -1,47 +1,21 @@
 package app.amber.agent
 
-import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.unit.Density
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import app.amber.agent.R
 import app.amber.agent.data.db.AppDatabase
 import app.amber.feature.runtime.ConversationActivityCenter
 import app.amber.feature.runtime.ConversationActivityKind
-import app.amber.feature.runtime.ConversationActivityNotice
 import app.amber.feature.runtime.PauseReason
 import app.amber.feature.runtime.RoomRunTerminalStore
 import app.amber.feature.runtime.RunOwnershipRegistry
 import app.amber.feature.runtime.RunTerminalState
-import app.amber.feature.ui.pages.chat.ChatActivityPanelContent
-import app.amber.feature.ui.pages.chat.LocalChatTheme
-import app.amber.feature.ui.pages.chat.toChatTheme
-import app.amber.feature.ui.theme.AmberBase
-import app.amber.feature.ui.theme.LocalAmberTokens
-import app.amber.feature.ui.theme.buildAmberTokens
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -122,95 +96,4 @@ class ConversationActivityStoreDeviceTest {
             context.deleteDatabase(dbName)
         }
     }
-}
-
-/**
- * Isolated Compose four-kind panel. Launches a target-package ComponentActivity only
- * after [createEmptyComposeRule] (no Activity at rule start) and requires
- * [ChatDeviceFixtureRunner] so isolated Koin is started.
- * Skips when keyguard is locked instead of waiting on idle sync.
- */
-@RunWith(AndroidJUnit4::class)
-class ConversationActivityDeviceTest {
-    @get:Rule(order = 0)
-    val idleTimeout = object : org.junit.rules.TestWatcher() {
-        override fun starting(description: org.junit.runner.Description) {
-            androidx.test.espresso.IdlingPolicies.setMasterPolicyTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
-            androidx.test.espresso.IdlingPolicies.setIdlingResourceTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
-        }
-    }
-
-    @get:Rule(order = 1)
-    val host = ComposeHostRule()
-
-    @get:Rule(order = 2)
-    val compose = createEmptyComposeRule()
-
-    private val context = InstrumentationRegistry.getInstrumentation().targetContext
-
-    @Test
-    fun fourKindsRenderWaitingFailedCompletedAndRunning() {
-        AmberS9DeviceSupport.assumeUnlocked()
-        AmberS9DeviceSupport.assumeS9FixtureApplication()
-        val notices = listOf(
-            notice("wait-conv", "Wait chat", ConversationActivityKind.AWAITING_USER),
-            notice("fail-conv", "Fail chat", ConversationActivityKind.FAILED),
-            notice("done-conv", "Done chat", ConversationActivityKind.COMPLETED),
-            notice("run-conv", "Run chat", ConversationActivityKind.RUNNING),
-        )
-        var opened: String? = null
-        AmberS9DeviceSupport.withZeroAnimations {
-            checkNotNull(host.session).onActivity { activity ->
-                activity.setContent {
-                    FixtureTheme {
-                        Column(Modifier.fillMaxWidth()) {
-                            ChatActivityPanelContent(notices = notices) { opened = it.conversationId }
-                        }
-                    }
-                }
-            }
-            compose.waitForIdle()
-            compose.onNodeWithText(context.getString(R.string.chat_activity_panel_title)).assertIsDisplayed()
-            compose.onNodeWithText(context.getString(R.string.chat_activity_kind_waiting)).assertIsDisplayed()
-            compose.onNodeWithText(context.getString(R.string.chat_activity_kind_failed)).assertIsDisplayed()
-            compose.onNodeWithText(context.getString(R.string.chat_activity_kind_completed)).assertIsDisplayed()
-            compose.onNodeWithText(context.getString(R.string.chat_activity_kind_running)).assertIsDisplayed()
-            compose.onNodeWithText("Wait chat").assertIsDisplayed()
-            AmberS9DeviceSupport.takeUiScreenshot("activity-panel.png")
-            compose.onNodeWithText("Wait chat").performClick()
-            compose.runOnIdle { assertEquals("wait-conv", opened) }
-            AmberS9DeviceSupport.writeEvidence(
-                "activity-panel-click.txt",
-                "opened=$opened title=Wait chat kind=waiting\n",
-            )
-        }
-    }
-
-    @Composable
-    private fun FixtureTheme(content: @Composable () -> Unit) {
-        val density = LocalDensity.current
-        val tokens = buildAmberTokens(AmberBase.LIGHT, Color(0xFFB8623A))
-        CompositionLocalProvider(
-            LocalDensity provides Density(density.density, fontScale = 1f),
-            LocalAmberTokens provides tokens,
-            LocalChatTheme provides tokens.toChatTheme(),
-        ) {
-            MaterialTheme {
-                Box(Modifier.fillMaxSize().background(tokens.bg)) { content() }
-            }
-        }
-    }
-
-    private fun notice(
-        conversationId: String,
-        title: String,
-        kind: ConversationActivityKind,
-    ) = ConversationActivityNotice(
-        conversationId = conversationId,
-        runId = "run-$conversationId",
-        title = title,
-        kind = kind,
-        sinceMs = 1L,
-        versionMs = 1L,
-    )
 }

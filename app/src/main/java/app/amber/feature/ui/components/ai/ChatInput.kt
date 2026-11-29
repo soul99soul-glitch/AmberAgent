@@ -17,7 +17,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.ui.graphics.Color
 import app.amber.feature.ui.components.ds.AmberGlassRole
@@ -33,7 +32,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -63,9 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -166,7 +162,6 @@ internal fun ChatInput(
     onOpenWebMountSession: (sessionId: String, reopen: Boolean) -> Unit = { _, _ -> },
     aboveComposerContent: @Composable () -> Unit = {},
     belowComposerContent: @Composable () -> Unit = {},
-    duetStyle: Boolean = false,
     modifier: Modifier = Modifier,
     currentChatModel: Model?,
     onOpenModelPicker: (() -> Unit)?,
@@ -235,7 +230,7 @@ internal fun ChatInput(
         // tearing down InputConnection mid-animation aborts/stutters Android's native IME close.
         // Instead, visually crossfade the bottom bar on frame 0 via `imeClosingForUi` below, and
         // release TextField focus silently only after the keyboard has completely closed.
-        if (duetStyle && wasImeVisible && !imeVisible && inputFocused &&
+        if (wasImeVisible && !imeVisible && inputFocused &&
             activeFocusPopover == null && !modelPickerOpen && !modelPickerTransitioning && !showUsageSheet
         ) {
             snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
@@ -401,26 +396,13 @@ internal fun ChatInput(
         aboveComposerContent()
         Surface(
             color = tokens.bg,
-            modifier = if (duetStyle) {
-                Modifier
-            } else {
-                Modifier.drawWithContent {
-                    drawContent()
-                    drawLine(
-                        color = tokens.accent.copy(alpha = 0.10f),
-                        start = Offset(0f, 0f),
-                        end = Offset(size.width, 0f),
-                        strokeWidth = 1.dp.toPx(),
-                    )
-                }
-            },
         ) {
             Column(
                 modifier = Modifier
                     // breathing room below the gesture/nav inset or keyboard top edge
-                    .padding(bottom = if (duetStyle) 6.dp else 6.dp)
+                    .padding(bottom = 6.dp)
                     .padding(horizontal = 16.dp)
-                    .padding(top = if (duetStyle) 6.dp else 10.dp),
+                    .padding(top = 6.dp),
                 // spacedBy 控制 SandboxPeekBar 与 composer pill 之间的间距。
                 // 设计稿是预览卡紧贴输入框，2dp 足够留一条 hair 缝
                 verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -454,42 +436,51 @@ internal fun ChatInput(
                     label = "composerAttachmentToggleRotation",
                 )
                 val pillBorder = lerp(
-                    start = if (duetStyle) tokens.floatingOutline else tokens.line,
+                    start = tokens.floatingOutline,
                     stop = chatTheme.accent.copy(alpha = 0.42f),
                     fraction = pulseFraction,
                 )
                 val duetFill = lerp(tokens.bg, tokens.surface, 0.72f)
-                val composerRowHeight = if (duetStyle) 48.dp else 44.dp
-                val sendButtonSize = if (duetStyle) 48.dp else ComposerButtonSize
-                val duetPlaceholder = if (duetStyle) {
-                    stringResource(R.string.personal_agent_composer_placeholder)
-                } else {
-                    null
-                }
+                val composerRowHeight = 48.dp
+                val sendButtonSize = 48.dp
+                val duetPlaceholder = stringResource(R.string.personal_agent_composer_placeholder)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = composerRowHeight),
                     verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(if (duetStyle) 10.dp else 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (!duetStyle) {
-                        // Standard mode: separate circular [+] chip morphing into [× · image · file]
+                    val pillShape = RoundedCornerShape(26.dp)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = composerRowHeight)
+                            .amberGlass(pillShape, AmberGlassRole.Control)
+                            .then(
+                                if (pulseFraction > 0f) {
+                                    Modifier.border(BorderStroke(0.75.dp, pillBorder), pillShape)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(
+                                start = 6.dp,
+                                end = 16.dp,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Row(
-                            modifier = Modifier
-                                .heightIn(min = 44.dp)
-                                .clip(CircleShape)
-                                .background(tokens.surface2)
-                                .border(BorderStroke(1.dp, tokens.line), CircleShape)
-                                .animateContentSize(animationSpec = tween(220, easing = FastOutSlowInEasing)),
+                            modifier = Modifier.animateContentSize(
+                                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .clickable { expandToggle(ExpandState.Files) }
-                                    .minimumInteractiveComponentSize()
-                                    .size(44.dp),
+                                    .size(40.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -497,7 +488,7 @@ internal fun ChatInput(
                                     contentDescription = stringResource(R.string.more_options),
                                     tint = if (attachmentsExpanded) chatTheme.accent else tokens.ink2,
                                     modifier = Modifier
-                                        .size(24.dp)
+                                        .size(19.dp)
                                         .graphicsLayer {
                                             rotationZ = addRotation
                                         },
@@ -523,89 +514,11 @@ internal fun ChatInput(
                                 )
                             }
                         }
-                    }
-
-                    // ── center input pill — unified [+ · input] in Duet mode, standalone pill in Standard
-                    val pillShape = RoundedCornerShape(26.dp)
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = composerRowHeight)
-                            .then(
-                                if (duetStyle) {
-                                    Modifier
-                                        .amberGlass(pillShape, AmberGlassRole.Control)
-                                        .then(
-                                            if (pulseFraction > 0f) {
-                                                Modifier.border(BorderStroke(0.75.dp, pillBorder), pillShape)
-                                            } else {
-                                                Modifier
-                                            },
-                                        )
-                                } else {
-                                    Modifier
-                                        .clip(pillShape)
-                                        .background(tokens.surface2)
-                                        .border(BorderStroke(1.dp, pillBorder), pillShape)
-                                },
-                            )
-                            .padding(
-                                start = if (duetStyle) 6.dp else 18.dp,
-                                end = 16.dp,
-                            ),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (duetStyle) {
-                            Row(
-                                modifier = Modifier.animateContentSize(
-                                    animationSpec = tween(220, easing = FastOutSlowInEasing),
-                                ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .clickable { expandToggle(ExpandState.Files) }
-                                        .size(40.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Lucide.Plus,
-                                        contentDescription = stringResource(R.string.more_options),
-                                        tint = if (attachmentsExpanded) chatTheme.accent else tokens.ink2,
-                                        modifier = Modifier
-                                            .size(19.dp)
-                                            .graphicsLayer {
-                                                rotationZ = addRotation
-                                            },
-                                    )
-                                }
-
-                                AnimatedVisibility(
-                                    visible = attachmentsExpanded,
-                                    enter = fadeIn(animationSpec = tween(160)) + scaleIn(
-                                        initialScale = 0.92f,
-                                        animationSpec = tween(220, easing = FastOutSlowInEasing),
-                                    ),
-                                    exit = fadeOut(animationSpec = tween(120)) + scaleOut(
-                                        targetScale = 0.94f,
-                                        animationSpec = tween(160, easing = FastOutSlowInEasing),
-                                    ),
-                                ) {
-                                    InlineAttachmentActions(
-                                        onTakePic = attachmentLaunchers.takePicture,
-                                        onPickImage = attachmentLaunchers.pickImages,
-                                        onPickFile = attachmentLaunchers.pickFiles,
-                                        modifier = Modifier.padding(end = 4.dp),
-                                    )
-                                }
-                            }
-                        }
 
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(start = if (duetStyle) 4.dp else 0.dp),
+                                .padding(start = 4.dp),
                         ) {
                             TextInputRow(
                                 state = state,
@@ -647,7 +560,7 @@ internal fun ChatInput(
                     val sendIsActiveFill = sendEnabled && (!sendEmpty || loading)
                     val sendFill by animateColorAsState(
                         targetValue = if (!sendIsActiveFill) {
-                            if (duetStyle) duetFill else tokens.surface2
+                            duetFill
                         } else {
                             tokens.accent
                         },
@@ -690,16 +603,10 @@ internal fun ChatInput(
                                     scaleY = sendScale
                                 }
                                 .size(sendButtonSize)
-                                .then(
-                                    if (duetStyle) {
-                                        Modifier.amberGlass(
-                                            CircleShape,
-                                            AmberGlassRole.Control,
-                                            fill = if (sendIsActiveFill) sendFill else null,
-                                        )
-                                    } else {
-                                        Modifier.clip(CircleShape).background(sendFill)
-                                    },
+                                .amberGlass(
+                                    CircleShape,
+                                    AmberGlassRole.Control,
+                                    fill = if (sendIsActiveFill) sendFill else null,
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -735,80 +642,73 @@ internal fun ChatInput(
                     }
                 }
 
-                if (duetStyle) {
-                    val imeClosingForUi = keyboardDismissRequested ||
-                        (sawImeTargetPositive && imeVisible && !imeTargetVisible)
-                    val showComposerTools = !modeOverlayOpen && onOpenModelPicker != null &&
-                        (
-                            (inputFocused && !imeClosingForUi) ||
-                                modelPickerOpen ||
-                                modelPickerTransitioning ||
-                                showUsageSheet ||
-                                activeFocusPopover != null
-                        )
-                    AnimatedVisibility(visible = onOpenModelPicker != null || (!inputFocused && !imeVisible)) {
-                        AnimatedContent(
-                            targetState = showComposerTools,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-                            contentAlignment = Alignment.BottomStart,
-                            transitionSpec = {
-                                (
-                                    fadeIn(tween(durationMillis = 160, easing = FastOutSlowInEasing)) togetherWith
-                                        fadeOut(tween(durationMillis = 115, easing = FastOutSlowInEasing))
-                                ).using(SizeTransform(clip = false) { _, _ -> snap() })
-                            },
-                            label = "Personal Agent bottom controls",
-                        ) { showTools ->
-                            if (showTools && onOpenModelPicker != null) {
-                                val resolvedReasoningLevel = remember(
-                                    currentChatModel?.id,
-                                    settings.reasoningLevel,
-                                    settings.rememberedReasoningLevelsByModelId,
-                                ) {
-                                    currentChatModel?.let { model ->
-                                        settings.rememberedReasoningLevelsByModelId[model.id.toString()]
-                                            ?: if (settings.reasoningLevel == ReasoningLevel.AUTO) {
-                                                settings.defaultReasoningLevelForModel(model)
-                                            } else {
-                                                settings.reasoningLevel
-                                            }
-                                    } ?: ReasoningLevel.OFF
-                                }
-                                val reasoningState = remember(currentChatModel, resolvedReasoningLevel) {
-                                    resolveComposerReasoningState(currentChatModel, resolvedReasoningLevel)
-                                }
-                                val contextSnapshot = rememberComposerContextSnapshot(
-                                    conversation = conversation,
-                                    contextCompacts = contextCompacts,
-                                    currentChatModel = currentChatModel,
-                                )
-                                ComposerFocusToolsRow(
-                                    model = currentChatModel,
-                                    onOpenModelPicker = {
-                                        dismissExpand()
-                                        activeFocusPopover = null
-                                        onOpenModelPicker()
-                                    },
-                                    reasoningState = reasoningState,
-                                    onSelectReasoningLevel = onSelectReasoningLevel,
-                                    contextSnapshot = contextSnapshot,
-                                    compactLifecycleState = compactLifecycleState,
-                                    onCompactContext = onCompactContext,
-                                    activePopover = activeFocusPopover,
-                                    onActivePopoverChange = { next ->
-                                        dismissExpand()
-                                        activeFocusPopover = next
-                                    },
-                                )
-                            } else {
-                                belowComposerContent()
+                val imeClosingForUi = keyboardDismissRequested ||
+                    (sawImeTargetPositive && imeVisible && !imeTargetVisible)
+                val showComposerTools = !modeOverlayOpen && onOpenModelPicker != null &&
+                    (
+                        (inputFocused && !imeClosingForUi) ||
+                            modelPickerOpen ||
+                            modelPickerTransitioning ||
+                            showUsageSheet ||
+                            activeFocusPopover != null
+                    )
+                AnimatedVisibility(visible = onOpenModelPicker != null || (!inputFocused && !imeVisible)) {
+                    AnimatedContent(
+                        targetState = showComposerTools,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                        contentAlignment = Alignment.BottomStart,
+                        transitionSpec = {
+                            (
+                                fadeIn(tween(durationMillis = 160, easing = FastOutSlowInEasing)) togetherWith
+                                    fadeOut(tween(durationMillis = 115, easing = FastOutSlowInEasing))
+                            ).using(SizeTransform(clip = false) { _, _ -> snap() })
+                        },
+                        label = "Personal Agent bottom controls",
+                    ) { showTools ->
+                        if (showTools && onOpenModelPicker != null) {
+                            val resolvedReasoningLevel = remember(
+                                currentChatModel?.id,
+                                settings.reasoningLevel,
+                                settings.rememberedReasoningLevelsByModelId,
+                            ) {
+                                currentChatModel?.let { model ->
+                                    settings.rememberedReasoningLevelsByModelId[model.id.toString()]
+                                        ?: if (settings.reasoningLevel == ReasoningLevel.AUTO) {
+                                            settings.defaultReasoningLevelForModel(model)
+                                        } else {
+                                            settings.reasoningLevel
+                                        }
+                                } ?: ReasoningLevel.OFF
                             }
+                            val reasoningState = remember(currentChatModel, resolvedReasoningLevel) {
+                                resolveComposerReasoningState(currentChatModel, resolvedReasoningLevel)
+                            }
+                            val contextSnapshot = rememberComposerContextSnapshot(
+                                conversation = conversation,
+                                contextCompacts = contextCompacts,
+                                currentChatModel = currentChatModel,
+                            )
+                            ComposerFocusToolsRow(
+                                model = currentChatModel,
+                                onOpenModelPicker = {
+                                    dismissExpand()
+                                    activeFocusPopover = null
+                                    onOpenModelPicker()
+                                },
+                                reasoningState = reasoningState,
+                                onSelectReasoningLevel = onSelectReasoningLevel,
+                                contextSnapshot = contextSnapshot,
+                                compactLifecycleState = compactLifecycleState,
+                                onCompactContext = onCompactContext,
+                                activePopover = activeFocusPopover,
+                                onActivePopoverChange = { next ->
+                                    dismissExpand()
+                                    activeFocusPopover = next
+                                },
+                            )
+                        } else {
+                            belowComposerContent()
                         }
-                    }
-                } else if (onOpenModelPicker != null) {
-                    ChatComposerModelButton(model = currentChatModel) {
-                        dismissExpand()
-                        onOpenModelPicker()
                     }
                 }
             }
@@ -923,31 +823,3 @@ private fun InlineAttachmentIcon(
 }
 
 private val ComposerButtonSize = 44.dp
-private val ComposerButtonIconSize = 28.dp
-private val ComposerModelGroupHeight = 48.dp
-
-@Composable
-private fun ActionIconButton(
-    onClick: () -> Unit,
-    accent: Boolean = false,
-    content: @Composable () -> Unit,
-) {
-    val workspace = workspaceColors()
-    Surface(
-        onClick = onClick,
-        modifier = Modifier.size(ComposerButtonSize),
-        shape = RoundedCornerShape(8.dp),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        // V3 review P3 #8: action icon button 切 chatTheme.accent 跟主题
-        color = if (accent) app.amber.feature.ui.pages.chat.LocalChatTheme.current.accentSoft else workspace.paper,
-        contentColor = if (accent) app.amber.feature.ui.pages.chat.LocalChatTheme.current.accent else workspace.ink,
-        border = BorderStroke(1.dp, workspace.hairline),
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center
-        ) {
-            content()
-        }
-    }
-}

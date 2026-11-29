@@ -8,10 +8,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
@@ -41,7 +39,6 @@ import app.amber.ai.provider.providers.grok.GrokAuthStatus
 import app.amber.ai.provider.providers.openai.OpenAIChatGptSiwcAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.core.settings.findProvider
-import app.amber.feature.ui.components.ui.workspaceColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withContext
@@ -86,7 +83,6 @@ internal fun rememberChatConfigurationIssue(model: Model?, providers: List<Provi
 @Composable
 internal fun ChatConfigurationHint(
     issue: ChatConfigurationIssue,
-    compactPill: Boolean = false,
     onConfigure: () -> Unit,
 ) {
     val actionLabel = stringResource(
@@ -98,66 +94,44 @@ internal fun ChatConfigurationHint(
         "chat_setup_configure"
     }
     val hintTag = Modifier.testTag("chat-configuration-hint")
-    if (compactPill) {
-        val tokens = app.amber.feature.ui.theme.LocalAmberTokens.current
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Surface(
-                modifier = hintTag
-                    .clip(CircleShape)
-                    .clickable(onClick = onConfigure),
-                shape = CircleShape,
-                color = tokens.surface,
-                border = BorderStroke(0.5.dp, tokens.floatingOutline),
-                tonalElevation = 0.dp,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = stringResource(issue.messageRes),
-                        color = tokens.ink3,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    Text(
-                        text = actionLabel,
-                        color = tokens.accentLabel,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        modifier = Modifier.testTag(actionTestTag),
-                    )
-                }
-            }
-        }
-        return
-    }
-    val colors = workspaceColors()
-    Row(
-        modifier = hintTag.fillMaxWidth().padding(start = 18.dp, end = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    val tokens = app.amber.feature.ui.theme.LocalAmberTokens.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = stringResource(issue.messageRes),
-            modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.muted,
-        )
-        TextButton(
-            onClick = onConfigure,
-            modifier = Modifier.testTag(actionTestTag),
+        Surface(
+            modifier = hintTag
+                .clip(CircleShape)
+                .clickable(onClick = onConfigure),
+            shape = CircleShape,
+            color = tokens.surface,
+            border = BorderStroke(0.5.dp, tokens.floatingOutline),
+            tonalElevation = 0.dp,
         ) {
-            Text(actionLabel)
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = stringResource(issue.messageRes),
+                    color = tokens.ink3,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Text(
+                    text = actionLabel,
+                    color = tokens.accentLabel,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier.testTag(actionTestTag),
+                )
+            }
         }
     }
 }

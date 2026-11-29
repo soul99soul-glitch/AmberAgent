@@ -226,8 +226,7 @@ internal fun ChatPageComposerHost(
         if (subAgentDockHasTasks) subAgentDockEverShown = true
     }
 
-    val stage = LocalChatStageMode.current
-    val isPersonalAgentStage = stage is ChatStageMode.PersonalAgent
+    val stage = checkNotNull(LocalPersonalAgentStage.current)
     val imeVisible = WindowInsets.isImeVisible
     val inputHasContent = inputState.textContent.text.isNotEmpty() ||
         inputState.messageContent.isNotEmpty() || inputState.attachmentImports.isNotEmpty()
@@ -236,7 +235,7 @@ internal fun ChatPageComposerHost(
     val visibleConfigurationIssue = configurationIssue?.takeIf {
         !loading && (inputState.isEditing() || !inputActions.canSendWithoutChatModel())
     }
-    val duetSuggestions = if (isPersonalAgentStage && visibleConfigurationIssue == null &&
+    val duetSuggestions = if (visibleConfigurationIssue == null &&
         !loading && !suggestionsPaused && !inputFocused && !imeVisible && !modelPickerOpen &&
         !inputHasContent && !inputState.isEditing()
     ) {
@@ -299,7 +298,7 @@ internal fun ChatPageComposerHost(
             lastNonEmptyDuetSuggestions
         }
         AnimatedVisibility(
-            visible = isPersonalAgentStage && duetSuggestions.isNotEmpty(),
+            visible = duetSuggestions.isNotEmpty(),
             enter = fadeIn(tween(durationMillis = 240, easing = FastOutSlowInEasing)) +
                 expandVertically(
                     animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
@@ -325,18 +324,12 @@ internal fun ChatPageComposerHost(
         ) {
             ChatConfigurationHint(
                 issue = visibleConfigurationIssue,
-                compactPill = isPersonalAgentStage,
                 onConfigure = onConfigureModel,
             )
         }
         ChatInput(
             submissionOwner = inputSubmissionOwner,
-            duetStyle = isPersonalAgentStage,
-            belowComposerContent = {
-                if (stage is ChatStageMode.PersonalAgent) {
-                    stage.bottomChrome()
-                }
-            },
+            belowComposerContent = stage.bottomChrome,
             aboveComposerContent = {
                 ChatComposerCloudStatusDockHost(
                     conversationId = conversation.id,
@@ -373,7 +366,7 @@ internal fun ChatPageComposerHost(
                 onUpdateSettings(setting.copy(enableWebSearch = !enableWebSearch))
             },
             sandboxActivity = sandboxActivity?.takeUnless {
-                (isPersonalAgentStage && it.toolName == "agent_idle") ||
+                (it.toolName == "agent_idle") ||
                     (it.runtime == "WebMount" && conversationWebMountSessions.isNotEmpty())
             },
             onOpenSandbox = onOpenSandbox,
@@ -424,13 +417,11 @@ private fun ChatComposerCloudStatusDockHost(
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val conversationIdString = conversationId.toString()
-    val selectedRole by macGatewayRepository.selectedDialogueRole.collectAsStateWithLifecycle()
-    val personalAgentStage = LocalChatStageMode.current as? ChatStageMode.PersonalAgent
-    val dialogueRole = if (personalAgentStage != null) personalAgentStage.dialogueRole else selectedRole
+    val stage = checkNotNull(LocalPersonalAgentStage.current)
+    val dialogueRole = stage.dialogueRole
     val remoteGateway = dialogueRole?.let(macGatewayRepository::slot)
     val gateway = remoteGateway ?: macGatewayRepository
-    val currentGeneration by gateway.connectionGeneration.collectAsStateWithLifecycle()
-    val generation = personalAgentStage?.dialogueGeneration ?: currentGeneration
+    val generation = stage.dialogueGeneration
     val cloudStateSliceFlow = remember(conversationIdString, gateway, dialogueRole, localAsyncTaskCoordinator) {
         observeChatComposerCloudStateSlice(
             conversationId = conversationIdString,
@@ -456,17 +447,13 @@ private fun ChatComposerCloudStatusDockHost(
         // single-line inline status inside the timeline rather than a bulky card above the
         // composer. Only surface the dock here if an unverified cloud side-effect requires
         // explicit user recovery (outcomeUnknown).
-        if (personalAgentStage == null || cloudStateSlice.outcomeUnknownTasks.isNotEmpty()) {
-            val dockUiState = remember(cloudStateSlice, personalAgentStage != null) {
-                if (personalAgentStage != null) {
-                    cloudStateSlice.copy(
-                        activeTasks = emptyList(),
-                        recentInputs = emptyList(),
-                        selectedFollowupWorkItemId = null,
-                    ).toDockUiState()
-                } else {
-                    cloudStateSlice.toDockUiState()
-                }
+        if (cloudStateSlice.outcomeUnknownTasks.isNotEmpty()) {
+            val dockUiState = remember(cloudStateSlice) {
+                cloudStateSlice.copy(
+                    activeTasks = emptyList(),
+                    recentInputs = emptyList(),
+                    selectedFollowupWorkItemId = null,
+                ).toDockUiState()
             }
 
             CloudDialogueStatusDock(

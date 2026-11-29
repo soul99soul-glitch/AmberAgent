@@ -3,7 +3,6 @@ package app.amber.feature.ui.pages.chat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.amber.feature.runtime.ConversationActivityCenter
-import kotlin.uuid.Uuid
 
 /**
  * Run [consume] only while the host is in the foreground. Leaving
@@ -27,18 +26,4 @@ internal suspend fun ConversationActivityCenter.consumeWhileResumed(
     consumeConversationActivityWhileResumed(lifecycle, conversationId) { id ->
         consumeWhileOpen(id)
     }
-}
-
-/**
- * Click-to-open is a real navigation only when [noticeConversationId] parses
- * as a Uuid other than the chat already on screen. Parse failure yields null
- * so the caller must not [ConversationActivityCenter.markSeen].
- */
-internal fun activityNoticeNavigationTarget(
-    noticeConversationId: String,
-    currentConversationId: Uuid,
-): Uuid? {
-    val target = runCatching { Uuid.parse(noticeConversationId) }.getOrNull() ?: return null
-    if (target == currentConversationId) return null
-    return target
 }

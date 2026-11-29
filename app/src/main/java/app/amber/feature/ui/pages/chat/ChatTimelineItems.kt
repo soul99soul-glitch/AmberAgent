@@ -67,13 +67,11 @@ internal val PersonalAgentUserToAssistantSpacing = 16.dp
  * it cannot push the waiting indicator / persona header downward.
  */
 internal fun resolveTimelineMessageBottomSpacing(
-    isPersonalAgent: Boolean,
     currentRole: MessageRole,
     nextRole: MessageRole?,
     hasVisibleContent: Boolean = true,
 ): Dp {
     if (!hasVisibleContent) return 0.dp
-    if (!isPersonalAgent) return TimelineItemSpacing
     return when {
         currentRole == MessageRole.ASSISTANT && nextRole == MessageRole.USER ->
             PersonalAgentAssistantToUserSpacing
@@ -196,7 +194,6 @@ internal fun LazyListScope.chatTimelineItems(
                 val node = entry.node
                 val isLastMessage = index == conversation.messageNodes.lastIndex
                 val isLoadingMessage = timelineLoading && isLastMessage
-                val isPersonalAgent = LocalChatStageMode.current is ChatStageMode.PersonalAgent
                 val nextMessageRole = conversation.messageNodes.getOrNull(index + 1)?.currentMessage?.role
                 val isPendingEmptyAssistantShell = isLastMessage &&
                     node.currentMessage.role == MessageRole.ASSISTANT &&
@@ -215,7 +212,6 @@ internal fun LazyListScope.chatTimelineItems(
                     true
                 }
                 val itemBottomSpacing = resolveTimelineMessageBottomSpacing(
-                    isPersonalAgent = isPersonalAgent,
                     currentRole = node.currentMessage.role,
                     nextRole = nextMessageRole,
                     hasVisibleContent = hasVisibleMessageContent,
@@ -366,14 +362,12 @@ internal fun LazyListScope.chatTimelineItems(
                 // The reading-first slice (virtualIndex == 0) is
                 // emitted last and shows the compact markers /
                 // selection checkbox at visual top.
-                val isPersonalAgent = LocalChatStageMode.current is ChatStageMode.PersonalAgent
                 val nextMessageRole = conversation.messageNodes.getOrNull(index + 1)?.currentMessage?.role
                 val sliceBelowEntry = chatTimelinePlan.entries.getOrNull(planIndex - 1)
                 val sliceBelow = (sliceBelowEntry as? ChatTimelineEntry.VirtualMessage)
                     ?.takeIf { it.messageIndex == index }
                 val bottomPadding = when {
                     sliceBelow == null -> resolveTimelineMessageBottomSpacing(
-                        isPersonalAgent = isPersonalAgent,
                         currentRole = node.currentMessage.role,
                         nextRole = nextMessageRole,
                         hasVisibleContent = true,
@@ -463,7 +457,6 @@ internal fun LazyListScope.chatTimelineItems(
 
             ChatTimelineEntry.PostSendWaitingAssistant -> {
                 val waitingAgentHeader = resolveWaitingIndicatorAgentName(
-                    isPersonalAgent = LocalChatStageMode.current is ChatStageMode.PersonalAgent,
                     showModelName = settings.displaySetting.showModelName,
                     hasRenderedAssistantHeader = false,
                     agentDisplayName = agentDisplayName,
@@ -543,7 +536,6 @@ internal fun LazyListScope.chatTimelineItems(
                     regexes = chatRegexes,
                 )
                 val tailAgentHeader = resolveWaitingIndicatorAgentName(
-                    isPersonalAgent = LocalChatStageMode.current is ChatStageMode.PersonalAgent,
                     showModelName = settings.displaySetting.showModelName,
                     hasRenderedAssistantHeader = lastNodeHasAssistantHeader,
                     agentDisplayName = agentDisplayName,

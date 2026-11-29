@@ -15,6 +15,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.PersonalAgentMainSessionStore
@@ -29,7 +30,7 @@ import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.pages.chat.ChatPage
-import app.amber.feature.ui.pages.chat.ChatStageMode
+import app.amber.feature.ui.pages.chat.PersonalAgentStage
 import app.amber.feature.ui.pages.phoneuse.VirtualDisplayMiniWindowOverlay
 import app.amber.feature.ui.pages.proactive.LocalProactiveCardDetailOpener
 import app.amber.feature.ui.pages.proactive.ProactiveDetailSheet
@@ -44,11 +45,12 @@ import kotlin.uuid.Uuid
 /**
  * Default Personal Agent home stage aligned with iOS & HarmonyOS Amber Duet.
  *
- * Reuses [ChatPage] in [ChatStageMode.PersonalAgent] and resolves one stable main conversation ID
+ * Reuses [ChatPage] in [PersonalAgentStage] and resolves one stable main conversation ID
  * per host (local vs paired gateway) via [PersonalAgentMainSessionStore].
  */
 @Composable
 fun PersonalAgentPage(
+    chat: Screen.Chat? = null,
     enterTransition: Transition<EnterExitState>? = null,
 ) {
     val navController = LocalNavController.current
@@ -76,18 +78,21 @@ fun PersonalAgentPage(
         GatewayEndpointRole.MAC -> macState.connection
         null -> null
     }
-    if (dialogueRole == GatewayEndpointRole.CLOUD && activeConnection != null) {
+    val mainId = remember(remoteConnection?.gatewayId) {
+        remoteConnection?.let { mainSessionStore.cloudMainConversationId(it.gatewayId) }
+            ?: mainSessionStore.localMainConversationId()
+    }
+    val resolvedId = chat?.id ?: mainId
+    val resolvedUuid = remember(resolvedId) { Uuid.parse(resolvedId) }
+    val files = remember(chat?.files) { chat?.files.orEmpty().map { it.toUri() } }
+    val nodeId = remember(chat?.nodeId) { chat?.nodeId?.let(Uuid::parse) }
+    if (resolvedId == mainId && dialogueRole == GatewayEndpointRole.CLOUD && activeConnection != null) {
         LifecycleResumeEffect(activeConnection) {
             val owner = Any()
             ProactiveForegroundStageTracker.enter(owner, activeConnection)
             onPauseOrDispose { ProactiveForegroundStageTracker.leave(owner) }
         }
     }
-    val resolvedId = remember(remoteConnection?.gatewayId) {
-        remoteConnection?.let { mainSessionStore.cloudMainConversationId(it.gatewayId) }
-            ?: mainSessionStore.localMainConversationId()
-    }
-    val resolvedUuid = remember(resolvedId) { Uuid.parse(resolvedId) }
 
     val proactiveBadgeCountFlow = remember(activeConnection?.gatewayId, activeConnection?.deviceId, proactiveRepository) {
         if (activeConnection != null) {
@@ -135,8 +140,14 @@ fun PersonalAgentPage(
         if (target != null) {
             val slot = macGatewayRepository.slot(target)
             val generation = if (target == GatewayEndpointRole.CLOUD) gatewayState.generation else macState.generation
+            val switchingHost = role != dialogueRole
             scope.launch {
-                slot.setCloudDialogueEnabled(role != null, generation)
+                if (slot.setCloudDialogueEnabled(role != null, generation) && switchingHost && chat != null) {
+                    navController.navigate(Screen.PersonalAgent) {
+                        popUpTo(Screen.PersonalAgent)
+                        launchSingleTop = true
+                    }
+                }
             }
         }
     }
@@ -171,10 +182,13 @@ fun PersonalAgentPage(
             key(resolvedId) {
                 ChatPage(
                     id = resolvedUuid,
-                    text = null,
-                    files = emptyList(),
+                    text = chat?.text,
+                    files = files,
+                    nodeId = nodeId,
+                    messageId = chat?.messageId,
+                    toolCallId = chat?.toolCallId,
                     enterTransition = enterTransition,
-                    stage = ChatStageMode.PersonalAgent(
+                    stage = PersonalAgentStage(
                         dialogueRole = dialogueRole,
                         dialogueGeneration = when (dialogueRole) {
                             GatewayEndpointRole.CLOUD -> gatewayState.generation

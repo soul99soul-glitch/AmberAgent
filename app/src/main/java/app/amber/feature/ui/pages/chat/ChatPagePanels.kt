@@ -87,30 +87,6 @@ internal fun ChatRecapPanelHost(
     }
 }
 
-/** 跨对话活动面板：复用顶栏面板外壳，按 kind 展示等待/失败/完成/运行。 */
-@Composable
-internal fun ChatActivityPanelHost(
-    visible: Boolean,
-    notices: List<app.amber.feature.runtime.ConversationActivityNotice>,
-    onDismiss: () -> Unit,
-    onOpen: (app.amber.feature.runtime.ConversationActivityNotice) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    ChatTopPanel(
-        visible = visible,
-        onDismiss = onDismiss,
-        transformOriginX = 1f,
-        modifier = modifier,
-    ) {
-        ChatActivityPanelContent(notices = notices, onOpen = onOpen)
-    }
-}
-
-/**
- * Shelf items are derived only while the panel is shown, from the full conversation
- * loaded off the paged window (the timeline itself is not widened). They refresh when
- * a message is added or the newest message changes.
- */
 @Composable
 internal fun ChatShelfPanelHost(
     conversationFlow: StateFlow<Conversation>,

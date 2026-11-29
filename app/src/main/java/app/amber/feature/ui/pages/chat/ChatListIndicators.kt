@@ -356,12 +356,11 @@ internal fun hasRenderedAssistantMessageHeader(
 }
 
 internal fun resolveWaitingIndicatorAgentName(
-    isPersonalAgent: Boolean,
     showModelName: Boolean,
     hasRenderedAssistantHeader: Boolean,
     agentDisplayName: String?,
 ): String? {
-    if (!isPersonalAgent || !showModelName || hasRenderedAssistantHeader) return null
+    if (!showModelName || hasRenderedAssistantHeader) return null
     return agentDisplayName?.trim()?.takeIf { it.isNotEmpty() }
 }
 
@@ -399,11 +398,6 @@ internal fun AgentWorkingIndicator(
     agentDisplayName: String? = null,
     modifier: Modifier = Modifier,
 ) {
-    val isPersonalAgent = LocalChatStageMode.current is ChatStageMode.PersonalAgent
-    if (!isPersonalAgent) {
-        AgentWaitingDot(modifier = modifier.size(28.dp))
-        return
-    }
     val statusText = processingStatus?.trim()?.takeIf { it.isNotEmpty() }
         ?: stringResource(R.string.chat_inline_status_preparing_reply)
     val headerLabel = agentDisplayName?.trim()?.takeIf { it.isNotEmpty() }
@@ -523,14 +517,13 @@ internal fun TimelineTailWorkingIndicator(
     agentDisplayName: String? = null,
     modifier: Modifier = Modifier,
 ) {
-    val isPersonalAgent = LocalChatStageMode.current is ChatStageMode.PersonalAgent
     Box(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = AgentWorkingIndicatorReserveHeight),
         // Top-aligned: the dot/status line hugs the streaming content above it.
         // Personal Agent left-aligns the indicator with the assistant reading column (iOS/HarmonyOS parity).
-        contentAlignment = if (isPersonalAgent) Alignment.TopStart else Alignment.TopCenter,
+        contentAlignment = Alignment.TopStart,
     ) {
         // Crossfade instead of popping: below 0.01 alpha the dot leaves
         // composition entirely so the retained (visible=false) reserve doesn't

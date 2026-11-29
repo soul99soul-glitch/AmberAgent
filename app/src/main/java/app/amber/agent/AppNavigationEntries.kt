@@ -1,11 +1,10 @@
 package app.amber.agent
 
+import androidx.compose.runtime.Composable
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
-import androidx.core.net.toUri
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import app.amber.feature.ui.pages.backup.BackupPage
-import app.amber.feature.ui.pages.chat.ChatPage
 import app.amber.feature.ui.pages.councilroom.CouncilRoomPage
 import app.amber.feature.ui.pages.debug.DebugPage
 import app.amber.feature.ui.pages.developer.DeveloperPage
@@ -73,18 +72,14 @@ import app.amber.feature.ui.theme.themePageChromeMetadata
 import kotlin.uuid.Uuid
 import androidx.navigation3.runtime.NavEntry
 
-internal fun appNavigationEntries(): (NavKey) -> NavEntry<NavKey> = entryProvider {
-    entry<Screen.Chat>(metadata = twoPaneMetadata(TwoPaneRole.Detail)) { key ->
-        ChatPage(
-            enterTransition = LocalNavAnimatedContentScope.current.transition,
-            id = Uuid.parse(key.id),
-            text = key.text,
-            files = key.files.map { it.toUri() },
-            nodeId = key.nodeId?.let { Uuid.parse(it) },
-            messageId = key.messageId,
-            toolCallId = key.toolCallId,
-        )
-    }
+internal fun appNavigationEntries(
+    personalAgentContent: @Composable (Screen.Chat?) -> Unit = { chat ->
+        PersonalAgentPage(chat = chat, enterTransition = LocalNavAnimatedContentScope.current.transition)
+    },
+): (NavKey) -> NavEntry<NavKey> = entryProvider {
+    entry<Screen.Chat>(
+        metadata = themePageChromeMetadata(ThemePageChrome.ConversationHome) + twoPaneMetadata(TwoPaneRole.Detail),
+    ) { chat -> personalAgentContent(chat) }
 
     // No transition override: fall back to NavDisplay's default
     // slide-in/slide-out push (and default pop) so entering the
@@ -110,9 +105,7 @@ internal fun appNavigationEntries(): (NavKey) -> NavEntry<NavKey> = entryProvide
     }
 
     entry<Screen.PersonalAgent>(metadata = themePageChromeMetadata(ThemePageChrome.ConversationHome)) {
-        PersonalAgentPage(
-            enterTransition = LocalNavAnimatedContentScope.current.transition,
-        )
+        personalAgentContent(null)
     }
 
     entry<Screen.SessionHome>(

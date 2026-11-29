@@ -105,8 +105,6 @@ internal fun ChatListNormal(
     onForkMessage: (UIMessage) -> Unit,
     onDelete: (UIMessage) -> Unit,
     onUpdateMessage: (MessageNode) -> Unit,
-    onClickSuggestion: (String) -> Unit,
-    onLongClickSuggestion: (String) -> Unit,
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
@@ -190,34 +188,11 @@ internal fun ChatListNormal(
     // has scrolled away from the tail and auto-follow must not yank them back.
     val bottomPinBufferPx = with(density) { 24.dp.toPx().roundToInt() }
     val sendTransitionSlidePx = with(density) { SendTransitionSlideDistance.roundToPx() }
-    if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.beginSection("Amber chatlist suggestions")
-    val actionSuggestions = if (activeGeneration || LocalChatStageMode.current is ChatStageMode.PersonalAgent) {
-        // Suggestions are hidden for the whole generation. Avoid joining and
-        // rescanning the growing assistant tail on every stream snapshot; the
-        // settled branch below recomputes them when they can become visible.
-        emptyList()
-    } else {
-        remember(conversation.messageNodes, conversation.chatSuggestions) {
-            conversation.actionSuggestionTexts()
-        }
-    }
-    val visibleSuggestions = if (
-        actionSuggestions.isNotEmpty() &&
-        !activeGeneration &&
-        !captureProgress
-    ) {
-        actionSuggestions
-    } else {
-        emptyList()
-    }
-    if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.endSection()
     val showBottomFollowAnimation = settings.displaySetting.showBottomFollowAnimation
-    val isPersonalAgentStage = LocalChatStageMode.current is ChatStageMode.PersonalAgent
     val latestMessage = conversation.messageNodes.lastOrNull()?.currentMessage
     val postSendState = chatTimelinePlan.postSendState
     val timelineLoading = chatTimelinePlan.timelineLoading
-    val timelineBottomPadding = TimelineBottomSafetyPadding +
-        if (!isPersonalAgentStage && postSendState.waitingForAssistantContent) PostSendWaitingBottomReserve else 0.dp
+    val timelineBottomPadding = TimelineBottomSafetyPadding
     // When an empty assistant node has been inserted (assistantMessageIndex != null) while
     // waitingForAssistantContent is still true, PostSendWaitingAssistant is omitted from the
     // plan; hand off seamlessly to TimelineTail so the working indicator never disappears or jumps.
@@ -512,18 +487,6 @@ internal fun ChatListNormal(
                             state = state
                         )
 
-                        // Suggestion chips are intentionally instant here. They sit in the
-                        // bottom overlay while the input panel has its own height animation;
-                        // animating both during send makes the timeline feel like it is
-                        // being tugged from two places.
-                        if (visibleSuggestions.isNotEmpty()) {
-                            ChatSuggestionsRow(
-                                modifier = Modifier.align(Alignment.BottomCenter),
-                                suggestions = visibleSuggestions,
-                                onClickSuggestion = onClickSuggestion,
-                                onLongClickSuggestion = onLongClickSuggestion,
-                            )
-                        }
                     }
                     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.endSection()
                 }

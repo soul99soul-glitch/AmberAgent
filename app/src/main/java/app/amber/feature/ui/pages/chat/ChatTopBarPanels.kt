@@ -7,19 +7,12 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
@@ -35,7 +28,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import app.amber.core.recap.RecapFailure
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,7 +41,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
@@ -64,13 +55,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -83,7 +71,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -108,15 +95,8 @@ import com.composables.icons.lucide.AppWindow
 import com.composables.icons.lucide.File
 import com.composables.icons.lucide.Globe
 import com.composables.icons.lucide.Image
-import app.amber.feature.runtime.ConversationActivityKind
-import app.amber.feature.runtime.ConversationActivityNotice
-import com.composables.icons.lucide.ChevronRight
-import com.composables.icons.lucide.CircleAlert
-import com.composables.icons.lucide.CircleCheck
-import com.composables.icons.lucide.Clock
 import com.composables.icons.lucide.Inbox
 import com.composables.icons.lucide.Layers
-import com.composables.icons.lucide.Radio
 import com.composables.icons.lucide.Video
 import com.composables.icons.lucide.X
 import com.composables.icons.lucide.Lucide
@@ -124,7 +104,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 private val PanelEnterEasing = CubicBezierEasing(0.2f, 0.85f, 0.25f, 1f)
 private const val PANEL_ENTER_MS = 300
@@ -205,321 +184,6 @@ fun Modifier.timelineHighlight(nodeId: Uuid, slice: Boolean = false): Modifier {
             }
         }
     }
-}
-
-// ── Island ────────────────────────────────────────────────────────────────────
-
-/**
- * The status island in the header. Generating: shows the live status, tap jumps to
- * the newest content, long-press stops. Idle: shows the title and opens the recap;
- * below the recap threshold it bulges and shows a short hint instead.
- */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-fun ChatIsland(
-    title: String,
-    generating: Boolean,
-    status: String?,
-    recapEligible: Boolean,
-    recapOpen: Boolean,
-    enabled: Boolean,
-    onOpenRecap: () -> Unit,
-    onJumpToLive: () -> Unit,
-    onStop: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = LocalAmberTokens.current
-    val theme = LocalChatTheme.current
-    val type = LocalAmberType.current
-    val scope = rememberCoroutineScope()
-    val bulge = remember { Animatable(1f) }
-    var hintKey by remember { mutableIntStateOf(0) }
-    var showHint by remember { mutableStateOf(false) }
-    LaunchedEffect(hintKey) {
-        if (hintKey > 0) {
-            showHint = true
-            delay(1800)
-            showHint = false
-        }
-    }
-    val generatingLabel = stringResource(R.string.chat_island_generating)
-    val hint = stringResource(R.string.chat_island_recap_hint)
-    val text = when {
-        generating -> status?.takeIf { it.isNotBlank() } ?: generatingLabel
-        showHint -> hint
-        else -> title
-    }
-    val a11y = when {
-        generating -> stringResource(R.string.chat_island_a11y_generating, text)
-        recapEligible -> stringResource(R.string.chat_island_a11y_recap, title)
-        else -> title
-    }
-    Box(
-        modifier = modifier
-            .graphicsLayer {
-                scaleX = bulge.value
-                scaleY = bulge.value
-            }
-            .widthIn(min = 72.dp, max = 260.dp)
-            .heightIn(min = 32.dp)
-            .clip(CircleShape)
-            .background(
-                when {
-                    recapOpen -> theme.accentTint
-                    enabled -> tokens.surface2
-                    else -> Color.Transparent
-                }
-            )
-            // surface2 is ~1:1 against the light canvas; the hairline keeps the pill legible.
-            .border(1.dp, if (enabled && !recapOpen) tokens.line2 else Color.Transparent, CircleShape)
-            .combinedClickable(
-                enabled = enabled,
-                role = Role.Button,
-                onClick = {
-                    when {
-                        generating -> onJumpToLive()
-                        recapEligible -> onOpenRecap()
-                        else -> {
-                            hintKey += 1
-                            scope.launch {
-                                bulge.animateTo(1.07f, spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMedium))
-                                bulge.animateTo(1f, spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow))
-                            }
-                        }
-                    }
-                },
-                onLongClick = if (generating) onStop else null,
-            )
-            .semantics { contentDescription = a11y }
-            .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            if (generating) {
-                val pulse = rememberInfiniteTransition(label = "islandPulse")
-                val dotAlpha by pulse.animateFloat(
-                    initialValue = 0.35f,
-                    targetValue = 1f,
-                    animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-                    label = "islandDot",
-                )
-                Box(
-                    Modifier
-                        .size(6.dp)
-                        .graphicsLayer { alpha = dotAlpha }
-                        .clip(CircleShape)
-                        .background(theme.accent)
-                )
-            }
-            Text(
-                text = text,
-                style = type.sessionTitle.copy(fontSize = 14.sp, lineHeight = 18.sp),
-                color = if ((showHint && !generating) || !enabled) tokens.ink2 else tokens.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-/** Header shelf button; replaces the context ring. */
-@Composable
-fun ChatShelfButton(
-    open: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = LocalAmberTokens.current
-    val theme = LocalChatTheme.current
-    val label = stringResource(R.string.chat_shelf)
-    Box(
-        modifier = modifier
-            .size(48.dp)
-            .clip(CircleShape)
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .background(if (open) theme.accentTint else Color.Transparent),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Lucide.Layers,
-                contentDescription = null,
-                tint = if (open) theme.accent else tokens.ink,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-    }
-}
-
-/**
- * 跨对话活动"卫星"：其他对话还在运行时出现在产物架左侧。
- *
- * 刻意不做成产物架按钮的变形——那样会在别的对话运行期间把本对话的产物入口
- * 挤掉，用户得等它跑完才能拿到自己的东西。这里是一个只在有事时出现的独立
- * 48dp 触控目标。
- */
-@Composable
-fun ChatActivityButton(
-    count: Int,
-    open: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    if (count <= 0) return
-    val tokens = LocalAmberTokens.current
-    val theme = LocalChatTheme.current
-    val label = stringResource(R.string.chat_activity_other_running)
-    Box(
-        modifier = modifier
-            .size(48.dp)
-            .clip(CircleShape)
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
-        contentAlignment = Alignment.Center,
-    ) {
-        // 这里只给底色成圆，不能 clip 子节点：角标压在 32dp 圆的右上角，
-        // clip(CircleShape) 会把角标削掉约三分之一。
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .background(if (open) theme.accentTint else Color.Transparent, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Lucide.Radio,
-                contentDescription = null,
-                tint = if (open) theme.accent else tokens.ink,
-                modifier = Modifier.size(20.dp),
-            )
-            // 数字角标只告诉"有几条"，具体是谁在面板里看。
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .sizeIn(minWidth = 14.dp, minHeight = 14.dp)
-                    .clip(CircleShape)
-                    .background(theme.accent)
-                    .padding(horizontal = 3.dp, vertical = 1.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = count.coerceAtMost(9).toString(),
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 9.sp,
-                        lineHeight = 10.sp,
-                    ),
-                    color = theme.onAccent,
-                    maxLines = 1,
-                )
-            }
-        }
-    }
-}
-
-/** 其他对话的活动列表；点一条跳到那个对话。 */
-@Composable
-fun ColumnScope.ChatActivityPanelContent(
-    notices: List<ConversationActivityNotice>?,
-    onOpen: (ConversationActivityNotice) -> Unit,
-) {
-    val tokens = LocalAmberTokens.current
-    val theme = LocalChatTheme.current
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Text(
-            text = stringResource(R.string.chat_activity_panel_title),
-            style = MaterialTheme.typography.labelMedium,
-            color = tokens.ink3,
-            modifier = Modifier.padding(start = 8.dp, top = 4.dp, bottom = 4.dp),
-        )
-        when {
-            notices == null -> Text(
-                text = stringResource(R.string.chat_activity_loading),
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.ink3,
-                modifier = Modifier.padding(start = 8.dp, bottom = 8.dp),
-            )
-            notices.isEmpty() -> Text(
-                text = stringResource(R.string.chat_activity_empty),
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.ink3,
-                modifier = Modifier.padding(start = 8.dp, bottom = 8.dp),
-            )
-            else -> notices.forEach { notice ->
-                val kindTint = when (notice.kind) {
-                    ConversationActivityKind.AWAITING_USER -> theme.accent
-                    ConversationActivityKind.FAILED -> tokens.ink
-                    ConversationActivityKind.COMPLETED,
-                    ConversationActivityKind.RUNNING,
-                    -> tokens.ink3
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onOpen(notice) }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = notice.kind.icon(),
-                        contentDescription = null,
-                        tint = kindTint,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = notice.title,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = stringResource(notice.kind.labelRes()),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = kindTint,
-                            maxLines = 1,
-                        )
-                    }
-                    Icon(
-                        imageVector = Lucide.ChevronRight,
-                        contentDescription = null,
-                        tint = tokens.ink3,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
-        }
-    }
-}
-
-private fun ConversationActivityKind.icon() = when (this) {
-    ConversationActivityKind.RUNNING -> Lucide.Radio
-    ConversationActivityKind.AWAITING_USER -> Lucide.Clock
-    ConversationActivityKind.FAILED -> Lucide.CircleAlert
-    ConversationActivityKind.COMPLETED -> Lucide.CircleCheck
-}
-
-private fun ConversationActivityKind.labelRes() = when (this) {
-    ConversationActivityKind.RUNNING -> R.string.chat_activity_kind_running
-    ConversationActivityKind.AWAITING_USER -> R.string.chat_activity_kind_waiting
-    ConversationActivityKind.FAILED -> R.string.chat_activity_kind_failed
-    ConversationActivityKind.COMPLETED -> R.string.chat_activity_kind_completed
 }
 
 // ── Panel shell ───────────────────────────────────────────────────────────────

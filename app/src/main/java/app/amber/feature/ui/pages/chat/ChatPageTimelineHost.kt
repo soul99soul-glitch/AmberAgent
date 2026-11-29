@@ -13,9 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -25,7 +23,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.amber.agent.R
 import app.amber.core.utils.navigateToChatPage
@@ -149,7 +146,6 @@ internal fun ChatPageTimelineHost(
     jumpTarget: TimelineJumpTarget?,
     onJumpTargetConsumed: () -> Unit,
     timelineHighlight: TimelineHighlightState,
-    onFillSuggestion: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -339,15 +335,6 @@ internal fun ChatPageTimelineHost(
                     onUpdateMessage = { newNode ->
                         vm.selectMessageNode(newNode.id, newNode.selectIndex)
                     },
-                    onClickSuggestion = { suggestion ->
-                        val text = suggestion.trim()
-                        if (text.isNotEmpty()) {
-                            onFillSuggestion(text)
-                        }
-                    },
-                    onLongClickSuggestion = { suggestion ->
-                        inputActions.sendSuggestion(suggestion)
-                    },
                     onJumpToMessage = { index ->
                         onExitPreview()
                         scope.launch {
@@ -381,49 +368,22 @@ internal fun ChatPageTimelineHost(
                     },
                     chatTimelinePlan = chatTimelinePlan,
                 )
-                // V3 空白态: hero 问候语 (此 else 分支已守护 initialized=true, 不会闪现)
-                // review P2 #3: 之前 (isEmpty && loadingJob==null) 在 "loading && empty" 中间态没 UI,
-                // 401/慢响应时整屏空白看着像卡死. 改成 isEmpty 时 hero 一直保留 (loading 时 hero 上叠
-                // 半透蒙层 spinner 反馈), 直到第一个 chunk 落 (messageNodes 非空) 再切到 ChatList.
                 if (!hasMessages) {
                     SideEffect { ChatPerfTrace.onEmptyHeroComposed() }
-                    val isPersonalAgentStage = LocalChatStageMode.current is ChatStageMode.PersonalAgent
-                    if (isPersonalAgentStage) {
-                        if (loading) {
-                            val chatTheme = LocalChatTheme.current
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(innerPadding),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                androidx.compose.material3.CircularProgressIndicator(
-                                    color = chatTheme.accent,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(28.dp),
-                                )
-                            }
+                    if (loading) {
+                        val chatTheme = LocalChatTheme.current
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                color = chatTheme.accent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(28.dp),
+                            )
                         }
-                    } else {
-                        val startSuggestions by rememberChatStartSuggestions(vm, setting)
-                        val nick = setting.displaySetting.userNickname.trim()
-                        val heroText = if (nick.isNotEmpty()) {
-                            stringResource(R.string.chat_page_hero_greeting_with_name, nick)
-                        } else {
-                            stringResource(R.string.chat_page_hero_greeting)
-                        }
-                        val inputHasContent = inputState.textContent.text.isNotEmpty() ||
-                            inputState.messageContent.isNotEmpty() || inputState.attachmentImports.isNotEmpty()
-                        ChatEmptyContent(
-                            heroText = heroText,
-                            generatedSuggestions = startSuggestions,
-                            loading = loading,
-                            showSuggestions = !loading && !WindowInsets.isImeVisible && !inputHasContent,
-                            onSelect = { suggestion ->
-                                onFillSuggestion(suggestion)
-                            },
-                            modifier = Modifier.fillMaxSize().padding(innerPadding),
-                        )
                     }
                 }
             }  // end timeline fade Box

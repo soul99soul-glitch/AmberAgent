@@ -189,8 +189,7 @@ internal fun MessagePartsBlock(
                 if (visibleSteps.isNotEmpty()) {
                     val isReasoningOnlyBlock = visibleSteps.fastAll { it is ThinkingStep.ReasoningStep }
                     val isPersonalAgentStage =
-                        app.amber.feature.ui.pages.chat.LocalChatStageMode.current is
-                            app.amber.feature.ui.pages.chat.ChatStageMode.PersonalAgent
+                        app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current != null
                     val useCompactToolCard = shouldUseCompactToolRunCard(
                         steps = visibleSteps,
                         isPersonalAgentStage = isPersonalAgentStage,
@@ -480,8 +479,7 @@ internal fun MessagePartsBlock(
                                             }
                                         val effectiveStreaming = isStreamingText && !isSegmentedDelivery
                                         val isPersonalAgentStage =
-                                            app.amber.feature.ui.pages.chat.LocalChatStageMode.current is
-                                                app.amber.feature.ui.pages.chat.ChatStageMode.PersonalAgent
+                                            app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current != null
                                         if (settings.displaySetting.showAssistantBubble) {
                                             val amberTokens = LocalAmberTokens.current
                                             val themeRadius = themeBubbleRadius()

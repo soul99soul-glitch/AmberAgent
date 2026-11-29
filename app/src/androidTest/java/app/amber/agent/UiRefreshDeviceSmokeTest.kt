@@ -16,6 +16,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performScrollTo
@@ -243,7 +244,7 @@ class UiRefreshDeviceSmokeTest {
             compose.onNodeWithText(targetContext.getString(R.string.setting_page_display_setting)).assertIsDisplayed()
             pressBack()
             newChat.performClick()
-            compose.onNodeWithText(targetContext.getString(R.string.chat_page_hero_greeting)).assertIsDisplayed()
+            compose.onNodeWithTag("personal-agent-more").assertIsDisplayed()
         }
     }
 
@@ -383,7 +384,7 @@ class UiRefreshDeviceSmokeTest {
 
         val newMessage = targetContext.getString(R.string.chat_page_new_message)
         compose.onNodeWithContentDescription(newMessage).performClick()
-        compose.onNodeWithText(targetContext.getString(R.string.chat_page_hero_greeting)).assertIsDisplayed()
+        compose.onNodeWithTag("personal-agent-more").assertIsDisplayed()
         val replySuggestion = targetContext.getString(R.string.amber_redesign_suggestion_reply)
         compose.waitUntil(timeoutMillis = 15_000) {
             compose.onAllNodesWithText(replySuggestion).fetchSemanticsNodes().isNotEmpty()

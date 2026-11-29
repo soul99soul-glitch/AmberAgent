@@ -55,7 +55,6 @@ import app.amber.ai.provider.ModelType
 import app.amber.ai.provider.ProviderSetting
 import app.amber.agent.R
 import app.amber.agent.Screen
-import app.amber.core.model.Conversation
 import app.amber.core.settings.Settings
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.Navigator
@@ -63,10 +62,9 @@ import app.amber.feature.ui.overlay.AppModalOverlayHost
 import app.amber.feature.ui.overlay.LocalAppModalOverlayHost
 import app.amber.feature.ui.overlay.rememberAppModalOverlayHostState
 import app.amber.feature.ui.pages.chat.ChatModelMenuOverlay
-import app.amber.feature.ui.pages.chat.ChatPageTopBar
+import app.amber.feature.ui.pages.personalagent.TestPersonalAgentHeader
 import app.amber.feature.ui.pages.chat.chatPaneStartInsetPx
 import app.amber.feature.ui.pages.sessionhome.HomeHeader
-import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -93,8 +91,7 @@ import kotlin.uuid.Uuid
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 // Stub Application: the real `AmberAgentApp.onCreate()` calls `startKoin {…}`, and Robolectric
 // re-creates the Application per test — the 2nd test would then throw
-// KoinApplicationAlreadyStartedException. These tests render a stateless composable that needs no
-// Koin, so a bare Application keeps each test isolated.
+// KoinApplicationAlreadyStartedException. The real Personal Agent header receives an isolated avatar store.
 @Config(sdk = [34], application = Application::class)
 class ModelMenuInteractionTest {
 
@@ -795,7 +792,7 @@ class ModelMenuInteractionTest {
     // ── App-shell modal layer: header + two-pane home chrome are behind the same scrim ───────
     // 真机遗漏（PR38 head）：菜单只挂在 ChatPage 内部并且从 header 下方开始铺遮罩，于是
     // 1) 手机点 header 返回直接离开会话；2) 展开屏点左栏 SessionHomePage 顶栏设置直接跳页。
-    // 下面用生产组件接线（ChatPageTopBar / HomeHeader / ChatModelMenuOverlay 发布到
+    // 下面用生产组件接线（PersonalAgentTopChrome / HomeHeader / ChatModelMenuOverlay 发布到
     // AppModalOverlayHost）和真实坐标点按来锁定这两条路径。
 
     private fun regressionProvider(modelId: String = "app-shell-model") = ProviderSetting.OpenAI(
@@ -824,11 +821,11 @@ class ModelMenuInteractionTest {
         compose.onNodeWithTag("top-model-menu-panel").assertDoesNotExist()
     }
 
-    /** Production phone shell: ChatPageTopBar + the model menu published to the app modal host. */
+    /** Production phone shell: PersonalAgentTopChrome + the model menu published to the app modal host. */
     @Composable
     private fun PhoneAppShellFixture(
         provider: ProviderSetting,
-        onBack: () -> Unit,
+        onOpenWorkspace: () -> Unit,
         onMenuClosed: () -> Unit,
         onRouteBack: () -> Unit = {},
         initiallyOpen: Boolean = true,
@@ -837,15 +834,6 @@ class ModelMenuInteractionTest {
         var menuOpen by remember { mutableStateOf(initiallyOpen) }
         val density = LocalDensity.current
         var headerHeight by remember { mutableStateOf(0.dp) }
-        val conversationFlow = remember {
-            MutableStateFlow(
-                Conversation(
-                    assistantId = Uuid.random(),
-                    title = "Regression conversation",
-                    messageNodes = emptyList(),
-                ),
-            )
-        }
         CompositionLocalProvider(LocalAppModalOverlayHost provides host) {
             Box(Modifier.fillMaxSize()) {
                 // Stands in for the route-level back handler NavDisplay installs first.
@@ -856,23 +844,7 @@ class ModelMenuInteractionTest {
                             headerHeight = with(density) { it.size.height.toDp() }
                         },
                     ) {
-                        ChatPageTopBar(
-                            conversationFlow = conversationFlow,
-                            bigScreen = false,
-                            onBack = onBack,
-                            generating = false,
-                            processingStatus = null,
-                            recapEligible = false,
-                            recapOpen = false,
-                            shelfOpen = false,
-                            activityOpen = false,
-                            otherActivityCount = 0,
-                            onIslandOpenRecap = {},
-                            onIslandJumpToLive = {},
-                            onIslandStop = {},
-                            onToggleShelf = {},
-                            onToggleActivity = {},
-                        )
+                        TestPersonalAgentHeader("Regression conversation", onOpenWorkspace)
                     }
                     Box(Modifier.weight(1f).fillMaxWidth())
                     ChatComposerModelButton(model = null) { menuOpen = true }
@@ -901,7 +873,7 @@ class ModelMenuInteractionTest {
     @Composable
     private fun TwoPaneAppShellFixture(
         provider: ProviderSetting,
-        onBack: () -> Unit,
+        onOpenWorkspace: () -> Unit,
         onOpenSettings: () -> Unit,
         onMenuClosed: () -> Unit,
     ) {
@@ -911,15 +883,6 @@ class ModelMenuInteractionTest {
         var headerHeight by remember { mutableStateOf(0.dp) }
         var chatPaneStart by remember { mutableStateOf(0.dp) }
         val layoutDirection = LocalLayoutDirection.current
-        val conversationFlow = remember {
-            MutableStateFlow(
-                Conversation(
-                    assistantId = Uuid.random(),
-                    title = "Regression conversation",
-                    messageNodes = emptyList(),
-                ),
-            )
-        }
         CompositionLocalProvider(LocalAppModalOverlayHost provides host) {
             Box(Modifier.fillMaxSize()) {
                 Row(Modifier.fillMaxSize()) {
@@ -951,23 +914,7 @@ class ModelMenuInteractionTest {
                                     headerHeight = with(density) { it.size.height.toDp() }
                                 },
                             ) {
-                                ChatPageTopBar(
-                                    conversationFlow = conversationFlow,
-                                    bigScreen = true,
-                                    onBack = onBack,
-                                    generating = false,
-                                    processingStatus = null,
-                                    recapEligible = false,
-                                    recapOpen = false,
-                                    shelfOpen = false,
-                                    activityOpen = false,
-                                    otherActivityCount = 0,
-                                    onIslandOpenRecap = {},
-                                    onIslandJumpToLive = {},
-                                    onIslandStop = {},
-                                    onToggleShelf = {},
-                                    onToggleActivity = {},
-                                )
+                                TestPersonalAgentHeader("Regression conversation", onOpenWorkspace)
                             }
                             Box(Modifier.weight(1f).fillMaxWidth())
                         }
@@ -996,12 +943,12 @@ class ModelMenuInteractionTest {
     @Test
     fun appShellModalLayer_closedToOpenPublishesThroughTheHost() {
         val provider = regressionProvider("closed-open-model")
-        var navBack = 0
+        var workspaceOpened = 0
         var closed = 0
         compose.setContent {
             PhoneAppShellFixture(
                 provider = provider,
-                onBack = { navBack += 1 },
+                onOpenWorkspace = { workspaceOpened += 1 },
                 onMenuClosed = { closed += 1 },
                 initiallyOpen = false,
             )
@@ -1015,36 +962,36 @@ class ModelMenuInteractionTest {
         compose.onNodeWithTag("top-model-menu-scrim").assertIsDisplayed()
         compose.onNodeWithTag("top-model-menu-panel").assertIsDisplayed()
 
-        val headerBack = compose.onNodeWithTag("chat-header-back")
+        val workspaceButton = compose.onNodeWithTag("personal-agent-more")
             .fetchSemanticsNode().boundsInRoot.center
-        compose.onRoot().performTouchInput { click(headerBack) }
+        compose.onRoot().performTouchInput { click(workspaceButton) }
         settleMenuAnimation()
         assertEquals(1, closed)
-        assertEquals("opening the menu must not navigate", 0, navBack)
+        assertEquals("opening the menu must not navigate", 0, workspaceOpened)
 
-        val headerBackAfterDismiss = compose.onNodeWithTag("chat-header-back")
+        val workspaceButtonAfterDismiss = compose.onNodeWithTag("personal-agent-more")
             .fetchSemanticsNode().boundsInRoot.center
-        compose.onRoot().performTouchInput { click(headerBackAfterDismiss) }
+        compose.onRoot().performTouchInput { click(workspaceButtonAfterDismiss) }
         compose.waitForIdle()
-        assertEquals(1, navBack)
+        assertEquals(1, workspaceOpened)
     }
 
     @Test
-    fun appShellModalLayer_phoneHeaderBackClosesMenuThenNavigatesOnSecondTap() {
+    fun appShellModalLayer_workspaceButtonClosesMenuThenOpensWorkspaceOnSecondTap() {
         val provider = regressionProvider()
-        var navBack = 0
+        var workspaceOpened = 0
         var closed = 0
         compose.setContent {
             PhoneAppShellFixture(
                 provider = provider,
-                onBack = { navBack += 1 },
+                onOpenWorkspace = { workspaceOpened += 1 },
                 onMenuClosed = { closed += 1 },
             )
         }
         compose.waitForIdle()
 
         // The scrim must start at the window origin (covering the chat header), while the panel
-        // stays anchored below the 62dp chat header row.
+        // stays anchored below the chat header.
         val scrim = compose.onNodeWithTag("top-model-menu-scrim")
             .fetchSemanticsNode().boundsInRoot
         val panel = compose.onNodeWithTag("top-model-menu-panel")
@@ -1053,25 +1000,25 @@ class ModelMenuInteractionTest {
         assertEquals("scrim must cover the whole window from the left", 0f, scrim.left, 0.5f)
         assertTrue(
             "panel must stay below the header (was ${panel.top})",
-            panel.top >= with(compose.density) { 61.dp.toPx() },
+            panel.top >= with(compose.density) { app.amber.feature.ui.pages.personalagent.PersonalAgentTopChromeHeight.toPx() } - 1f,
         )
 
-        val headerBack = compose.onNodeWithTag("chat-header-back")
+        val workspaceButton = compose.onNodeWithTag("personal-agent-more")
             .fetchSemanticsNode().boundsInRoot.center
-        compose.onRoot().performTouchInput { click(headerBack) }
+        compose.onRoot().performTouchInput { click(workspaceButton) }
         settleMenuAnimation()
 
         assertMenuDismissedWithoutNavigation(
             closed = closed,
-            navigations = navBack,
-            navigationLabel = "the header back callback",
+            navigations = workspaceOpened,
+            navigationLabel = "the workspace menu callback",
         )
 
-        val headerBackAfterDismiss = compose.onNodeWithTag("chat-header-back")
+        val workspaceButtonAfterDismiss = compose.onNodeWithTag("personal-agent-more")
             .fetchSemanticsNode().boundsInRoot.center
-        compose.onRoot().performTouchInput { click(headerBackAfterDismiss) }
+        compose.onRoot().performTouchInput { click(workspaceButtonAfterDismiss) }
         compose.waitForIdle()
-        assertEquals("after dismissal the same header back target navigates", 1, navBack)
+        assertEquals("after dismissal the same workspace menu target navigates", 1, workspaceOpened)
     }
 
     @Test
@@ -1085,7 +1032,7 @@ class ModelMenuInteractionTest {
         compose.setContent {
             TwoPaneAppShellFixture(
                 provider = provider,
-                onBack = {},
+                onOpenWorkspace = {},
                 onOpenSettings = { navSettings += 1 },
                 onMenuClosed = { closed += 1 },
             )
@@ -1127,7 +1074,7 @@ class ModelMenuInteractionTest {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 TwoPaneAppShellFixture(
                     provider = regressionProvider("rtl-model"),
-                    onBack = {}, onOpenSettings = {}, onMenuClosed = {},
+                    onOpenWorkspace = {}, onOpenSettings = {}, onMenuClosed = {},
                 )
             }
         }
@@ -1141,44 +1088,44 @@ class ModelMenuInteractionTest {
     @Test
     fun appShellModalLayer_duringCloseAnimationTapsStayInTheDismissingModal() {
         val provider = regressionProvider("animating-model")
-        var navBack = 0
+        var workspaceOpened = 0
         var closed = 0
         compose.mainClock.autoAdvance = false
         compose.setContent {
             PhoneAppShellFixture(
                 provider = provider,
-                onBack = { navBack += 1 },
+                onOpenWorkspace = { workspaceOpened += 1 },
                 onMenuClosed = { closed += 1 },
             )
         }
         compose.mainClock.advanceTimeBy(1_000)
 
-        val headerBack = compose.onNodeWithTag("chat-header-back")
+        val workspaceButton = compose.onNodeWithTag("personal-agent-more")
             .fetchSemanticsNode().boundsInRoot.center
-        compose.onRoot().performTouchInput { click(headerBack) }
+        compose.onRoot().performTouchInput { click(workspaceButton) }
         // Let the host publish `open=false` first, then drive the exit animation explicitly.
         compose.waitForIdle()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(80)
-        compose.onRoot().performTouchInput { click(headerBack) }
+        compose.onRoot().performTouchInput { click(workspaceButton) }
         compose.mainClock.advanceTimeBy(80)
-        compose.onRoot().performTouchInput { click(headerBack) }
+        compose.onRoot().performTouchInput { click(workspaceButton) }
         // Late phase (~316ms): the panel shrink (340ms) is still running. The old scrim
         // (fadeOut 280ms) was already gone here, so this tap reached the header.
         compose.mainClock.advanceTimeBy(140)
         compose.onNodeWithTag("top-model-menu-panel").assertExists()
-        compose.onRoot().performTouchInput { click(headerBack) }
+        compose.onRoot().performTouchInput { click(workspaceButton) }
         compose.mainClock.advanceTimeByFrame()
         assertEquals(
             "taps in the last frames of the panel exit must not reach the header",
             0,
-            navBack,
+            workspaceOpened,
         )
 
         compose.mainClock.advanceTimeBy(800)
-        compose.onRoot().performTouchInput { click(headerBack) }
+        compose.onRoot().performTouchInput { click(workspaceButton) }
         compose.mainClock.advanceTimeByFrame()
-        assertEquals("once the animation is gone the header works again", 1, navBack)
+        assertEquals("once the animation is gone the header works again", 1, workspaceOpened)
         // A tap landed on the still-fading scrim may re-request dismissal; what matters is that
         // the menu was dismissed and the header never received the taps.
         assertTrue("the taps dismissed the menu", closed >= 1)
@@ -1194,7 +1141,7 @@ class ModelMenuInteractionTest {
             dispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
             PhoneAppShellFixture(
                 provider = provider,
-                onBack = {},
+                onOpenWorkspace = {},
                 onMenuClosed = { closed += 1 },
                 onRouteBack = { routeBack += 1 },
             )
