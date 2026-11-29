@@ -97,6 +97,7 @@ import app.amber.feature.ui.components.ai.SandboxActivitySheet
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.ui.ImagePreviewDialog
 import app.amber.agent.R
+import app.amber.core.service.VIRTUAL_SCREEN_EXECUTOR
 import app.amber.agent.Screen
 import app.amber.feature.ui.context.LocalToaster
 import app.amber.feature.ui.context.Navigator
@@ -185,7 +186,7 @@ internal fun ChatPageScaffold(
         sourceFlow
             .map { state ->
                 state.activeTasksForConversation(conversationIdString)
-                    .lastOrNull()
+                    .lastOrNull { remoteGateway != null || it.executorKind != VIRTUAL_SCREEN_EXECUTOR }
                     ?.progressText
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
@@ -216,6 +217,12 @@ internal fun ChatPageScaffold(
         resetKey = conversation.id to composerGeneration,
     )
     val liveSandboxActivity by activityStore.sandboxActivity.collectAsStateWithLifecycle()
+    val localScreenRuns by remember(localAsyncTaskCoordinator) {
+        localAsyncTaskCoordinator.uiState.map { state ->
+            state.tasks.filter { it.executorKind == VIRTUAL_SCREEN_EXECUTOR }
+                .associate { it.workItemId to it.conversationId }
+        }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = emptyMap())
     val sandboxProjection = rememberChatSandboxProjection(
         conversation = conversation,
         conversationFlow = vm.conversation,
@@ -226,6 +233,7 @@ internal fun ChatPageScaffold(
         liveSandboxActivity = liveSandboxActivity,
         resourceContext = resourceContext,
         localeTag = localeTag,
+        screenOwners = localScreenRuns,
     )
     val sandboxTimeline = sandboxProjection.timeline
     val scopedLiveSandboxActivity = sandboxProjection.scopedLiveActivity
@@ -235,7 +243,7 @@ internal fun ChatPageScaffold(
         ?.coerceIn(0, latestSandboxIndex)
         ?: latestSandboxIndex
     val sandboxActivity = sandboxTimeline.getOrNull(currentSandboxIndex)
-    val canCancelSandbox = sandboxActivity?.canCancel == true && loadingJob != null
+    val canCancelSandbox = sandboxActivity?.canCancel == true && (sandboxProjection.virtualRunId != null || loadingJob != null)
     val canPreviewPrevious = currentSandboxIndex > 0
     val canPreviewNext = currentSandboxIndex >= 0 && currentSandboxIndex < latestSandboxIndex
     val density = LocalDensity.current
@@ -270,7 +278,9 @@ internal fun ChatPageScaffold(
                 remoteGateway.cloudDialogueState.value.resolvedFollowupTarget(conversationIdString) != null
             } else {
                 vm.pendingUserMessages.value.isNotEmpty() ||
-                    localAsyncTaskCoordinator.uiState.value.activeTasksForConversation(conversationIdString).isNotEmpty()
+                    localAsyncTaskCoordinator.resolvedFollowupTarget(conversation.id) != null ||
+                    localAsyncTaskCoordinator.uiState.value.activeTasksForConversation(conversationIdString)
+                        .any { it.executorKind != VIRTUAL_SCREEN_EXECUTOR }
             }
         },
         nextSendRevision = { sendRevisionCounter.incrementAndGet() },
@@ -738,8 +748,7 @@ internal fun ChatPageScaffold(
                             sandboxActivity = sandboxActivity,
                             scopedLiveSandboxActivity = scopedLiveSandboxActivity,
                             onOpenSandbox = {
-                                val runId = app.amber.core.automation.display.VirtualDisplayRunRegistry
-                                    .activeRuns.value.values.lastOrNull()?.runId
+                                val runId = sandboxProjection.virtualRunId
                                 if (runId != null) {
                                     navController.navigate(Screen.PhoneUseLive(runId)) {
                                         launchSingleTop = true
@@ -760,7 +769,18 @@ internal fun ChatPageScaffold(
                                     selectedSandboxIndex = if (next >= latestSandboxIndex) null else next
                                 }
                             } else null,
-                            onCancelSandbox = if (canCancelSandbox) ::stopGeneration else null,
+                            onCancelSandbox = if (!canCancelSandbox) null else {
+                                {
+                                    val run = sandboxProjection.virtualRunId
+                                    if (run == null) stopGeneration() else cloudScope.launch {
+                                        try {
+                                            app.amber.core.automation.display.VirtualDisplayRunRegistry.get(run)?.emergencyStop()
+                                        } finally {
+                                            localAsyncTaskCoordinator.stopTask(conversation.id, run)
+                                        }
+                                    }
+                                }
+                            },
                             suggestionFillPulseKey = suggestionFillPulseKey,
                             startSuggestions = personalAgentStartSuggestions,
                             onFillSuggestion = { suggestion ->

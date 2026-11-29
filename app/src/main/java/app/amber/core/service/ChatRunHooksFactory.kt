@@ -108,9 +108,11 @@ class ChatRunHooksFactory(
         val managedTask = localAsyncTaskCoordinator?.findTaskForRun(runIdHint, anchorNodeId)
         return app.amber.feature.chat.impl.ChatRunHooks(
             durable = durable,
+            screenOwnerId = managedTask?.taskId,
+            backgroundScreenId = { managedTask?.takeIf { it.backgroundScreen }?.taskId },
             processingStatus = managedTask?.processingStatus
                 ?: conversationStore.session(conversationId).processingStatus,
-            autoApprovedToolNames = approvalActions.trustedToolNames(conversationId),
+            autoApprovedToolNames = approvalActions.trustedToolNames(conversationId) + managedTask?.trustedScreenTools.orEmpty(),
             consumeSteerMessages = {
                 val coordinator = localAsyncTaskCoordinator
                 val task = coordinator?.findTaskForRun(runIdHint, anchorNodeId)

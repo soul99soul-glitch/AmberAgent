@@ -67,6 +67,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
+internal const val VIRTUAL_SCREEN_EXECUTOR = "virtual_screen"
 private const val TAG = "LocalAsyncTaskCoord"
 const val DEFAULT_MAX_CONCURRENT_LOCAL_TASKS = 3
 
@@ -117,7 +118,7 @@ internal class ManagedLocalTask(
     val anchorUserNodeId: Uuid = anchorUserNode.id
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null)
     val livingStatus: LivingStatusSlot = LivingStatusSlot()
-    val settled: CompletableDeferred<Unit> = CompletableDeferred()
+    @Volatile var settled: CompletableDeferred<Unit> = CompletableDeferred()
     val followups: CopyOnWriteArrayList<LocalTaskFollowup> = CopyOnWriteArrayList()
     val streamedMessageIds: MutableSet<Uuid> = ConcurrentHashMap.newKeySet()
     val steerSignalFlow: MutableSharedFlow<Unit> = MutableSharedFlow(extraBufferCapacity = 16)
@@ -130,6 +131,10 @@ internal class ManagedLocalTask(
     @Volatile var completedToolCount: Int = 0
     @Volatile var progressText: String? = null
     @Volatile var cancelledByUser: Boolean = false
+    @Volatile var trustedScreenTools: Set<String> = emptySet()
+    @Volatile var backgroundScreen = false
+    val approvalMutex = Mutex()
+    @Volatile var resumingPause = false
     @Volatile var executionJob: Job? = null
 }
 
@@ -258,7 +263,7 @@ class LocalAsyncTaskCoordinator(
         // asynchronously so composer submission never blocks the UI thread.
         appScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val latestTask = findTask(primaryActiveTask.taskId)
-                ?.takeIf { it.status.isActiveOrQueued }
+                ?.takeIf { it.status.isActiveOrQueued && !it.backgroundScreen }
                 ?: resolvePrimaryActiveTask(conversationId, selectedTargetTaskId = null)
             if (latestTask == null) {
                 // Active task already finished before triage began — seamlessly answer as a fresh turn.
@@ -323,6 +328,63 @@ class LocalAsyncTaskCoordinator(
         return persisted
     }
 
+    /** The existing per-anchor kernel job keeps its run id, approvals and final writeback. */
+    internal fun backgroundVirtualScreen(runId: String) {
+        val task = findTask(runId) ?: return
+        synchronized(slotLock) {
+            if (task.backgroundScreen || !task.status.isActiveOrQueued) return
+            task.backgroundScreen = true
+        }
+        refreshConversationSessionJob(task.conversationId)
+        publishUiState()
+    }
+
+    internal fun pendingScreenTask(conversationId: Uuid, toolCallId: String): ManagedLocalTask? {
+        val message = conversationStore.sessionOrNull(conversationId)?.state?.value?.currentMessages
+            ?.singleOrNull { msg -> msg.getTools().any { it.toolCallId == toolCallId && it.isPending } } ?: return null
+        val task = tasksById.values.singleOrNull {
+            it.conversationId == conversationId && message.id in it.streamedMessageIds && !it.cancelledByUser
+        } ?: return null
+        if (task.backgroundScreen) return task
+        val entry = message.getTools().firstOrNull { it.toolName in setOf("screen_open_app", "screen_run_goal") }
+            ?: return null
+        val mode = (entry.inputAsJson() as? kotlinx.serialization.json.JsonObject)
+            ?.get("display_mode") as? kotlinx.serialization.json.JsonPrimitive
+        return task.takeIf { mode?.content == "virtual" || (mode?.content != "physical" &&
+            app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled(context)) }
+    }
+
+    /** Continue the approved worker at its original anchor, independently of foreground chat. */
+    internal suspend fun applyScreenDecision(
+        task: ManagedLocalTask,
+        apply: suspend () -> ApprovalDecisionResult,
+    ): Boolean = task.approvalMutex.withLock {
+        task.executionJob?.join()
+        if (task.cancelledByUser || task.status !in setOf(LocalTaskStatus.PAUSED, LocalTaskStatus.COMPLETED)) return false
+        val priorId = task.runId ?: return false
+        agentRunner.awaitRunSettled(AgentRunId(priorId))
+        val durable = runTerminalStore?.get(priorId)
+        if (durable != null && durable.state != RunTerminalState.WAITING_USER) return false
+        val decision = apply()
+        if (decision.applied && decision.shouldResume) {
+            // A non-durable approval ends its kernel activation. Keep the same display owner,
+            // but allocate a fresh kernel id instead of reviving a terminal activation.
+            val next = if (durable == null && task.status == LocalTaskStatus.COMPLETED) Uuid.random().toString() else priorId
+            val start = synchronized(slotLock) {
+                if (task.cancelledByUser) return false
+                task.settled = CompletableDeferred()
+                task.resumingPause = task.status == LocalTaskStatus.PAUSED
+                task.runId = next
+                runIdToTaskId[next] = task.taskId
+                admitTaskLocked(task)
+            }
+            publishUiState()
+            persistRecoverySnapshot()
+            if (start) launchTaskExecution(task) else refreshConversationSessionJob(task.conversationId)
+        }
+        decision.applied
+    }
+
     private fun resolvePrimaryActiveTask(
         conversationId: Uuid,
         selectedTargetTaskId: String?,
@@ -333,7 +395,7 @@ class LocalAsyncTaskCoordinator(
                 ?.let { return it }
         }
         val active = tasksById.values.filter {
-            it.conversationId == conversationId && it.status.isActiveOrQueued
+            it.conversationId == conversationId && it.status.isActiveOrQueued && !it.backgroundScreen
         }
         return active.filter { it.status == LocalTaskStatus.RUNNING }.maxByOrNull { it.createdOrder }
             ?: active.maxByOrNull { it.createdOrder }
@@ -611,51 +673,29 @@ class LocalAsyncTaskCoordinator(
         nodeIdToTaskId[userNode.id] = taskId
         runIdToTaskId[taskId] = taskId
 
-        val startImmediately: Boolean
-        synchronized(slotLock) {
-            if (runningTaskIds.size < maxConcurrentTasks) {
-                runningTaskIds.add(taskId)
-                task.status = LocalTaskStatus.RUNNING
-                task.progressText = "正在思考…"
-                startImmediately = true
-            } else {
-                waitQueue.addLast(taskId)
-                task.status = LocalTaskStatus.QUEUED
-                task.progressText = "等待空闲执行槽位…"
-                startImmediately = false
-            }
-        }
-
-        val statusCollectorJob = appScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            var hadEngineStatus = false
-            task.processingStatus.collect { statusText ->
-                if (!statusText.isNullOrBlank() && task.status == LocalTaskStatus.RUNNING) {
-                    hadEngineStatus = true
-                    task.progressText = statusText.lineSequence().firstOrNull()?.trim()?.take(72)
-                    publishUiState()
-                } else if (statusText.isNullOrBlank() && hadEngineStatus && task.status == LocalTaskStatus.RUNNING) {
-                    hadEngineStatus = false
-                    if (task.phase == RunExecutionPhase.THINKING) {
-                        val fallback = task.livingStatus.currentText?.takeIf { canDisplayLivingStatus(task) }
-                            ?: "正在思考…"
-                        if (fallback != task.progressText) {
-                            task.progressText = fallback
-                            publishUiState()
-                        }
-                    }
-                }
-            }
-        }
+        val startImmediately = synchronized(slotLock) { admitTaskLocked(task) }
 
         persistRecoverySnapshot()
         publishUiState()
 
         if (startImmediately) {
-            launchTaskExecution(task, statusCollectorJob)
+            launchTaskExecution(task)
         } else {
-            task.executionJob = statusCollectorJob
             refreshConversationSessionJob(conversationId)
         }
+    }
+
+    private fun admitTaskLocked(task: ManagedLocalTask): Boolean {
+        if (runningTaskIds.size < maxConcurrentTasks) {
+            runningTaskIds.add(task.taskId)
+            task.status = LocalTaskStatus.RUNNING
+            task.progressText = "正在思考…"
+            return true
+        }
+        waitQueue.addLast(task.taskId)
+        task.status = LocalTaskStatus.QUEUED
+        task.progressText = "等待空闲执行槽位…"
+        return false
     }
 
     fun submitFollowup(
@@ -919,8 +959,8 @@ class LocalAsyncTaskCoordinator(
             val selectedId = selectedFollowupByConversation[conversationId.toString()]
             val selectedTask = selectedId?.let(::findTask)
                 ?.takeIf { it.conversationId == conversationId && it.status.isActiveOrQueued }
-            selectedTask ?: tasksById.values
-                .filter { it.conversationId == conversationId && it.status.isActiveOrQueued }
+            selectedTask?.takeUnless { it.backgroundScreen } ?: tasksById.values
+                .filter { it.conversationId == conversationId && it.status.isActiveOrQueued && !it.backgroundScreen }
                 .maxByOrNull { it.createdOrder }
         } ?: return@withContext false
 
@@ -938,11 +978,12 @@ class LocalAsyncTaskCoordinator(
     }
 
     private suspend fun stopSpecificTask(task: ManagedLocalTask) {
-        task.cancelledByUser = true
-        task.livingStatus.clear()
         val wasQueuedOnly: Boolean
         var nextToLaunch: ManagedLocalTask? = null
         synchronized(slotLock) {
+            if (!task.status.isActiveOrQueued && task.status != LocalTaskStatus.PAUSED) return
+            task.cancelledByUser = true
+            task.livingStatus.clear()
             wasQueuedOnly = waitQueue.remove(task.taskId)
             if (runningTaskIds.remove(task.taskId)) {
                 nextToLaunch = pollNextQueuedTaskLocked()
@@ -980,20 +1021,42 @@ class LocalAsyncTaskCoordinator(
         }
         task.executionJob?.cancel()
         runCatching { task.executionJob?.join() }
+        if (task.backgroundScreen) app.amber.feature.tools.SharedScreenDisplays.finish(task.taskId, "run_cancelled")
         settleTaskMessagesInConversation(task, reason = "user_cancelled")
         finishConversationKeepAliveIfIdle(task.conversationId)
         refreshConversationSessionJob(task.conversationId)
         task.settled.complete(Unit)
 
         nextToLaunch?.let { next ->
-            launchTaskExecution(next, statusCollectorJob = next.executionJob)
+            launchTaskExecution(next)
         }
     }
 
-    private fun launchTaskExecution(task: ManagedLocalTask, statusCollectorJob: Job?) {
+    private fun launchTaskExecution(task: ManagedLocalTask) {
+        val statusCollectorJob = appScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var hadEngineStatus = false
+            task.processingStatus.collect { statusText ->
+                if (!statusText.isNullOrBlank() && task.status == LocalTaskStatus.RUNNING) {
+                    hadEngineStatus = true
+                    task.progressText = statusText.lineSequence().firstOrNull()?.trim()?.take(72)
+                    publishUiState()
+                } else if (statusText.isNullOrBlank() && hadEngineStatus && task.status == LocalTaskStatus.RUNNING) {
+                    hadEngineStatus = false
+                    if (task.phase == RunExecutionPhase.THINKING) {
+                        val fallback = task.livingStatus.currentText?.takeIf { canDisplayLivingStatus(task) }
+                            ?: "正在思考…"
+                        if (fallback != task.progressText) {
+                            task.progressText = fallback
+                            publishUiState()
+                        }
+                    }
+                }
+            }
+        }
         triggerInitialLivingStatus(task)
         val job = appScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var terminalStatus = LocalTaskStatus.COMPLETED
+            conversationStore.addConversationReference(task.conversationId)
             try {
                 task.userNodePersisted.await()
                 if (task.cancelledByUser || task.status == LocalTaskStatus.CANCELLED) {
@@ -1011,14 +1074,17 @@ class LocalAsyncTaskCoordinator(
                     userMessageText = task.anchorUserNode.currentMessage.toText(),
                     maxToolIterations = maxSteps,
                 )
+                val requested = AgentRunId(task.runId ?: task.taskId)
+                val previousPause = if (task.resumingPause) agentRunner.observe(requested).value else null
+                task.resumingPause = false
                 val handle = agentRunner.launch(
                     ChatTurnDescriptor.ID,
                     input,
-                    requestedRunId = AgentRunId(task.taskId),
+                    requestedRunId = requested,
                 ).getOrThrow()
                 bindRunToAnchorNode(task.anchorUserNodeId, handle.runId.value)
                 val snapshots = agentRunner.observe(handle.runId)
-                val endSnapshot = snapshots.first { it.status.isTerminal || it.status.isPause }
+                val endSnapshot = awaitChatRunDispatchEnd(snapshots, previousPause)
                 if (endSnapshot.status.isTerminal) {
                     agentRunner.awaitRunSettled(handle.runId)
                 }
@@ -1042,8 +1108,12 @@ class LocalAsyncTaskCoordinator(
                 terminalStatus = LocalTaskStatus.FAILED
             } finally {
                 withContext(NonCancellable) {
-                    statusCollectorJob?.cancel()
-                    onTaskExecutionFinished(task, terminalStatus)
+                    statusCollectorJob.cancel()
+                    try {
+                        onTaskExecutionFinished(task, terminalStatus)
+                    } finally {
+                        conversationStore.removeConversationReference(task.conversationId)
+                    }
                 }
             }
         }
@@ -1097,7 +1167,7 @@ class LocalAsyncTaskCoordinator(
         task.settled.complete(Unit)
 
         nextToLaunch?.let { next ->
-            launchTaskExecution(next, statusCollectorJob = next.executionJob)
+            launchTaskExecution(next)
         }
 
         if (unconsumedFollowupsAtTerminal.isNotEmpty()) {
@@ -1298,24 +1368,22 @@ class LocalAsyncTaskCoordinator(
         }
     }
 
+    @Synchronized
     private fun refreshConversationSessionJob(conversationId: Uuid) {
         val session = conversationStore.sessionOrNull(conversationId) ?: return
         val hasActive = tasksById.values.any {
-            it.conversationId == conversationId && it.status.isActiveOrQueued
+            it.conversationId == conversationId && it.status.isActiveOrQueued && !it.backgroundScreen
         }
         if (hasActive) {
             val marker = conversationMarkerJobs.compute(conversationId) { _, existing ->
                 if (existing != null && existing.isActive) existing else kotlinx.coroutines.SupervisorJob()
             }!!
-            if (session.getJob() !== marker) {
+            if (session.getJob()?.isActive != true) {
                 session.setJob(marker)
             }
         } else {
             val removed = conversationMarkerJobs.remove(conversationId)
             removed?.complete()
-            if (session.getJob() != null) {
-                session.setJob(null)
-            }
         }
     }
 
@@ -1336,6 +1404,7 @@ class LocalAsyncTaskCoordinator(
         conversationId = conversationId.toString(),
         title = title,
         progressText = progressText,
+        executorKind = if (backgroundScreen) VIRTUAL_SCREEN_EXECUTOR else null,
         active = status.isActiveOrQueued,
         outcome = status.wireValue,
     )

@@ -194,7 +194,7 @@ internal fun AgentOperationPreviewPeek(
     val workspace = workspaceColors()
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val dockedRunIds by VirtualDisplayRunRegistry.dockedRunIds.collectAsStateWithLifecycle()
-    val activeRun = remember(activeRuns) { activeRuns.values.lastOrNull() }
+    val activeRun = activity.virtualScreenRunId?.let(activeRuns::get) ?: activeRuns.values.lastOrNull()
     val showVirtualDisplay = shouldRenderVirtualDisplayInPreview(
         activeRun = activeRun,
         windowMode = virtualDisplayWindowMode,
@@ -416,7 +416,7 @@ internal fun SandboxStepPeek(
     Surface(
         modifier = modifier
             .testTag("operation-preview-status-pill")
-            .heightIn(min = 34.dp)
+            .heightIn(min = 28.dp)
             .clip(CircleShape)
             .clickable { onOpen() },
         shape = CircleShape,
@@ -429,7 +429,7 @@ internal fun SandboxStepPeek(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 6.dp, end = 10.dp, top = 5.dp, bottom = 5.dp),
+                .padding(start = 6.dp, end = 10.dp, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {

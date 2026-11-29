@@ -1,6 +1,7 @@
 package app.amber.feature.ui.pages.chat
 
 import androidx.compose.foundation.layout.PaddingValues
+import app.amber.core.automation.mainChatScreenProjection
 import app.amber.ai.ui.UIMessage
 import app.amber.core.service.ChatError
 import app.amber.feature.ui.context.Navigator
@@ -63,7 +64,16 @@ internal fun ChatPageTimelineContent(
     settings: Settings,
     content: @Composable (Conversation, ChatTimelinePlan) -> Unit,
 ) {
-    val conversation by vm.conversation.collectAsStateWithLifecycle()
+    val stored by vm.conversation.collectAsStateWithLifecycle()
+    val conversation = remember(stored) {
+        if (stored.messageNodes.none { it.currentMessage.virtualScreenRunId != null }) stored
+        else stored.copy(messageNodes = stored.messageNodes.mapNotNull { node ->
+            val selected = node.currentMessage
+            val visible = selected.mainChatScreenProjection(showPending = true) ?: return@mapNotNull null
+            if (visible === selected) node
+            else node.copy(messages = node.messages.map { if (it.id == visible.id) visible else it })
+        })
+    }
     // Initialization publishes the conversation and its load state separately. While the
     // spinner is visible, or the route is still sliding in, do not parse and plan history
     // that cannot be displayed yet.

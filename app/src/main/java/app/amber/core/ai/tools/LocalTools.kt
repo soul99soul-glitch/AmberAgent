@@ -105,6 +105,7 @@ class LocalTools(
         options: List<LocalToolOption>,
         conversationId: Uuid? = null,
         runId: String? = null,
+        screenRunId: String? = runId,
     ): List<Tool> {
         val tools = mutableListOf<Tool>()
         if (options.contains(LocalToolOption.JavascriptEngine)) {
@@ -130,7 +131,7 @@ class LocalTools(
             tools.addAll(sshKeyTools.getTools())
         }
         if (options.contains(LocalToolOption.ScreenAutomation)) {
-            tools.addAll(screenAutomationTools.getTools(runId = runId))
+            tools.addAll(screenAutomationTools.getTools(runId = screenRunId))
         }
         if (options.contains(LocalToolOption.SystemAccess)) {
             tools.addAll(systemAccessTools.getTools())

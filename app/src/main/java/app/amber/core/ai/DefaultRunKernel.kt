@@ -138,7 +138,7 @@ class DefaultRunKernel(
         var completedToolsCount = 0
         var preemptedThinkingRounds = 0
         val runId = session.runId
-        app.amber.feature.tools.SharedScreenDisplays.restoreIntent(runId, session.messages)
+        app.amber.feature.tools.SharedScreenDisplays.restoreIntent(session.screenRunId, session.messages)
         val onTerminal = session.onTerminal
         val responsesResume = session.responsesResume
         val runKernelMessages = RunKernelMessages.from(context)
@@ -900,7 +900,7 @@ class DefaultRunKernel(
         parked = terminal == GenerationTerminal.WaitingUser
         }
         } finally {
-            if (!parked) app.amber.feature.tools.SharedScreenDisplays.finish(session.runId, "run_finished")
+            if (!parked) app.amber.feature.tools.SharedScreenDisplays.finish(session.screenRunId, "run_finished")
         }
     }.flowOn(Dispatchers.IO)
 

@@ -42,7 +42,7 @@ internal fun SandboxPeekBar(
 ) {
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val dockedRunIds by VirtualDisplayRunRegistry.dockedRunIds.collectAsStateWithLifecycle()
-    val activeRun = remember(activeRuns) { activeRuns.values.lastOrNull() }
+    val activeRun = activity.virtualScreenRunId?.let(activeRuns::get) ?: activeRuns.values.lastOrNull()
     val tapAction = resolveVirtualDisplayPreviewTapAction(
         activeRun = activeRun,
         windowMode = virtualDisplayWindowMode,

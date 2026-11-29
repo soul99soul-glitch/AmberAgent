@@ -78,6 +78,7 @@ internal class ScreenAppScopeTools(
     private val virtualLaunchObserveRetries: Int = 25,
     private val virtualLaunchObserveDelayMs: Long = 200L,
     private val processCaptures: ScreenProcessCaptures = ScreenProcessCaptures(context),
+    private val onVirtualRunStarted: (String) -> Unit = {},
 ) {
     private val directGuidance = "Use screen_open_app with display_mode=virtual, then screen_read_ui or screen_screenshot, screen_tap_text, screen_input_text and screen_swipe. Finish with screen_stop. Jev is optional."
 
@@ -402,6 +403,7 @@ internal class ScreenAppScopeTools(
                     if (pkg !in allowedPackages()) "SAFE_PAUSED" to "package_not_allowed" else virtualSessionFault(session)
                 }, notifier = virtualDisplayRunNotifier))
             if (operations.isStopped(id)) return screenFault("SAFE_PAUSED", "screen_stop")
+            onVirtualRunStarted(id)
             virtualDisplayRunNotifier?.showRunning(live)
             published = true
             return textJson {
@@ -662,6 +664,7 @@ internal class ScreenAppScopeTools(
                     closeReason = reason
                     return virtualFaultJson(status, packageName, session, reason)
                 }
+                onVirtualRunStarted(ownerRun)
             }
 
             virtualSessionFault(session)?.let { (faultStatus, faultReason) ->

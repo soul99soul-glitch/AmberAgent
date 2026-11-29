@@ -82,6 +82,7 @@ class GenerationRunSession(
     val consumeSteerMessages: suspend () -> List<UIMessage> = { emptyList() },
     val interjectionController: RunInterjectionController? = null,
     val runId: String? = null,
+    val screenRunId: String? = runId,
     val onTerminal: (suspend (GenerationTerminal) -> Unit)? = null,
     /**
      * Protocol event sink for the tool lifecycle (Step 3): on the durable

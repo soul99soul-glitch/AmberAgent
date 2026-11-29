@@ -114,6 +114,7 @@ data class SandboxActivityUiState(
     val stepIndex: Int? = null,
     val stepTotal: Int? = null,
     val previewImageUrl: String? = null,
+    val virtualScreenRunId: String? = null,
 )
 
 @Serializable

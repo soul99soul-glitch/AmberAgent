@@ -206,7 +206,9 @@ class ScreenRunGoalDisplayModeTest {
         val bridge = FakeConnectedBridge()
         val virtual = VirtualDisplaySession(id, pkg, 7, 1L, width, height, 320, bridge, frame,
             windowsProvider = { display -> listOf(app.amber.core.automation.display.appWindow(display, if (display == 0) "amber" else pkg)) })
+        val backgroundRuns = mutableListOf<String>()
         val scope = ScreenAppScopeTools(ctx, null, null, owner,
+            onVirtualRunStarted = { backgroundRuns.add(it) },
             virtualDisplayAllowedProvider = { true }, virtualDisplayEnabledProvider = { true },
             probeCompatibilityProvider = { VirtualDisplayCompatibility.VERIFIED },
             allowedPackages = { listOf(pkg) }, sessionOpener = { _, _, _ -> DisplaySessionOutcome.Ready(virtual) })
@@ -225,6 +227,7 @@ class ScreenRunGoalDisplayModeTest {
             }
             val opened = result(scope.screenOpenAppTool(id), """{"package_name":"$pkg"}""")
             assertEquals(opened.toString(), "opened", opened["status"]?.jsonPrimitive?.content)
+            assertEquals(listOf(id), backgroundRuns)
             assertEquals("virtual", opened["display_mode"]?.jsonPrimitive?.content)
             assertEquals("7", opened["display_id"]?.jsonPrimitive?.content)
             val live = checkNotNull(VirtualDisplayRunRegistry.get(id))

@@ -87,6 +87,7 @@ class ChatTurnAgent(
                     // loop keeps the exact legacy non-durable behavior (the
                     // kernel's durablePath gate also requires them).
                     runId = runId.takeIf { hooks?.durable == true },
+                    screenRunId = hooks?.screenOwnerId ?: runId,
                     onTerminal = hooks?.takeIf { it.durable }?.let { h ->
                         { terminal -> h.onTerminal(runId, terminal) }
                     },
@@ -111,6 +112,7 @@ class ChatTurnAgent(
                                 sourceStartIndex = input.messageRangeStart,
                                 anchorNodeId = anchorNodeUuid,
                                 retractedMessageIds = chunk.retractedMessageIds,
+                                screenRunId = hooks?.backgroundScreenId?.invoke(),
                             )
                         }
                         hooks?.onStreamingMessages?.invoke(runId, chunk.messages)
@@ -153,6 +155,19 @@ class ChatTurnAgent(
                             }
                         }
                     }
+                }
+            }
+            val screenId = hooks?.backgroundScreenId?.invoke()
+            val result = lastMessages.lastOrNull()
+            if (screenId != null && result?.role == app.amber.ai.core.MessageRole.ASSISTANT) {
+                conversationAccess.updateConversationState(Uuid.parse(input.conversationId.value)) { current ->
+                    current.copy(messageNodes = current.messageNodes.map { node ->
+                        val message = node.currentMessage
+                        if (message.id != result.id || message.virtualScreenRunId != screenId) node
+                        else node.copy(messages = node.messages.map {
+                            if (it.id == result.id) it.copy(virtualScreenResult = true) else it
+                        })
+                    })
                 }
             }
         } catch (e: Exception) {
@@ -208,6 +223,7 @@ private fun mergeMessages(
     sourceStartIndex: Int? = null,
     anchorNodeId: Uuid? = null,
     retractedMessageIds: Set<Uuid> = emptySet(),
+    screenRunId: String? = null,
 ): Conversation {
     if (generatedMessages.isEmpty() && retractedMessageIds.isEmpty()) return conversation
     // Storage boundary: a credential that is still awaiting approval must not
@@ -222,6 +238,7 @@ private fun mergeMessages(
         sourceStartIndex = sourceStartIndex,
         anchorNodeId = anchorNodeId,
         retractedMessageIds = retractedMessageIds,
+        screenRunId = screenRunId,
     )
 }
 
@@ -231,6 +248,7 @@ private fun mergeMessagesIntoConversation(
     sourceStartIndex: Int? = null,
     anchorNodeId: Uuid? = null,
     retractedMessageIds: Set<Uuid> = emptySet(),
+    screenRunId: String? = null,
 ): Conversation {
     val baseConversation = if (retractedMessageIds.isEmpty()) {
         conversation
@@ -309,12 +327,15 @@ private fun mergeMessagesIntoConversation(
     } else {
         -1
     }
-    val ownedGeneratedMessages = if (anchorInGenerated >= 0) {
+    val owned = if (anchorInGenerated >= 0) {
         generatedMessages.subList(anchorInGenerated, generatedMessages.size)
     } else {
         generatedMessages
     }
 
+    val ownedGeneratedMessages = if (screenRunId == null || anchorInGenerated < 0) owned else owned.map {
+        if (it.role == app.amber.ai.core.MessageRole.ASSISTANT) it.copy(virtualScreenRunId = screenRunId) else it
+    }
     val generatedById = ownedGeneratedMessages.associateBy { it.id }
     var changed = baseConversation !== conversation
     val updatedNodes = baseConversation.messageNodes.map { node ->
@@ -421,6 +442,8 @@ class ChatRunHooks(
     val interjectionController: app.amber.core.ai.RunInterjectionController? = null,
     /** Arm the run before the loop's first write-ahead ledger prepare. */
     val onRunStarted: suspend (runId: String) -> Unit = {},
+    val screenOwnerId: String? = null,
+    val backgroundScreenId: () -> String? = { null },
     /** In-loop terminal signal (approval pause / step limit) to persist. */
     val onTerminal: suspend (runId: String, terminal: GenerationTerminal) -> Unit = { _, _ -> },
     /** Streaming message updates, forwarded to the live-status notification. */

@@ -26,6 +26,7 @@ class ScreenAutomationTools(
     probeStore: VirtualDisplayProbeStore? = null,
     virtualDisplayRunNotifier: VirtualDisplayRunNotifier? = null,
     processCaptures: ScreenProcessCaptures = ScreenProcessCaptures(context),
+    onVirtualRunStarted: (String) -> Unit = {},
 ) {
     constructor(
         context: Context,
@@ -51,6 +52,7 @@ class ScreenAutomationTools(
         jevScreenGoalRunner = jevScreenGoalRunner,
         operations = operations,
         processCaptures = processCaptures,
+        onVirtualRunStarted = onVirtualRunStarted,
         displaySessionFactory = displaySessionFactory,
         probeStore = probeStore,
         virtualDisplayRunNotifier = virtualDisplayRunNotifier,

@@ -1,6 +1,8 @@
 package app.amber.core.automation
 
 import android.content.Context
+import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import java.io.File
 import java.io.IOException
@@ -39,6 +41,18 @@ internal fun processCaptureFile(toolName: String, output: List<UIMessagePart>): 
 
 internal fun String.localImageFile(): File? =
     if (startsWith("file:")) runCatching { File(URI(this)) }.getOrNull() else null
+
+/** Keep the full tool transcript in storage for approvals, resumption and the run detail. */
+internal fun UIMessage.mainChatScreenProjection(showPending: Boolean): UIMessage? {
+    if (virtualScreenRunId == null) return this
+    val pending = parts.filterIsInstance<UIMessagePart.Tool>().filter { it.isPending }
+    if (pending.isNotEmpty()) return if (showPending) copy(parts = pending) else null
+    if (annotations.any { it is UIMessageAnnotation.GenerationInterrupted }) return copy(parts = emptyList())
+    if (!virtualScreenResult) return null
+    val answer = parts.drop(parts.indexOfLast { it is UIMessagePart.Tool } + 1)
+        .filterNot { it is UIMessagePart.Reasoning }
+    return if (answer.isEmpty()) null else copy(parts = answer)
+}
 
 internal data class ProcessFrame(val source: File, val image: File, val saved: Boolean)
 

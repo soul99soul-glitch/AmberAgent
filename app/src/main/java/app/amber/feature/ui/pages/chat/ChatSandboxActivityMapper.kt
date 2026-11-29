@@ -144,8 +144,8 @@ internal fun Conversation.idleSandboxActivity(context: Context): SandboxActivity
         stepTotal = null,
     )
 
-internal fun Conversation.sandboxActivityTools(): List<UIMessagePart.Tool> =
-    currentRunMessages().flatMap { message ->
+internal fun Conversation.sandboxActivityTools(screenRunId: String? = null): List<UIMessagePart.Tool> =
+    (if (screenRunId == null) currentRunMessages() else currentMessages.filter { it.virtualScreenRunId == screenRunId }).flatMap { message ->
         message.parts.filterIsInstance<UIMessagePart.Tool>()
             .filter { it.isSandboxActivityTool() }
     }

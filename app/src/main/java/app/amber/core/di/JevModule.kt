@@ -125,6 +125,7 @@ val jevModule = module {
             probeStore = get(),
             virtualDisplayRunNotifier = get(),
             processCaptures = get(),
+            onVirtualRunStarted = { id -> get<app.amber.core.service.LocalAsyncTaskCoordinator>().backgroundVirtualScreen(id) },
         )
     }
     single {
