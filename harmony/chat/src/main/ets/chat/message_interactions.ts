@@ -92,6 +92,10 @@ export const isAllowedReactionEmoji = (emoji: string, isProactive: boolean = fal
 };
 
 export const reactionChoicesForMessage = (message: UIMessage): string[] => {
+  if (message.role === 'user') {
+    const existing: string | undefined = message.reactions?.user?.emoji;
+    return existing ? [existing] : [];
+  }
   const choices: string[] = REACTION_EMOJI_WHITELIST.slice();
   if (extractProactiveSignalIdFromMessage(message).length > 0 && choices.indexOf('👎') < 0) {
     choices.push('👎');
@@ -113,8 +117,8 @@ export const extractProactiveSignalIdFromMessage = (message: UIMessage): string 
   return '';
 };
 
-export const resolveProactiveFeedbackActionForEmoji = (emoji: string): 'replied' | 'dismiss' | null => {
-  if (emoji === '👍') return 'replied';
+export const resolveProactiveFeedbackActionForEmoji = (emoji: string): 'opened' | 'dismiss' | null => {
+  if (emoji === '👍') return 'opened';
   if (emoji === '👎') return 'dismiss';
   return null;
 };

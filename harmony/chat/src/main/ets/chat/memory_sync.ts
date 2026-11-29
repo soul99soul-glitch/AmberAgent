@@ -592,10 +592,10 @@ export const markUnknownUidsDirtyAfterReset = (
     if (uid.length > 0 && seenCloudUids.has(uid)) return record;
     changed = true;
     markedCount += 1;
+    // 保留 syncedRev，云端凭 baseRev 识别已清理的墓碑。
     return makeMemoryRecord({
       ...record,
       uid: uid.length > 0 ? uid : generateUid(),
-      syncedRev: 0,
       dirty: true,
     });
   });

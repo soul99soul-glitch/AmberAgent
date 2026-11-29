@@ -225,6 +225,19 @@ test('M3 协议协商：携带 X-Amber-Dialogue-Features，老服务端降级，
   assert.equal(await client.getProactiveSummary(), null);
 });
 
+test('explicit private card feedback sends the original conversation as a single query parameter', async () => {
+  const conversationId = '会话/A&B';
+  const { mod, rcpCalls } = loadMacGatewayModule(async req => {
+    const url = new URL(req.url);
+    return createJsonResponse(url.searchParams.get('conversationId') === conversationId ? 200 : 404, {});
+  }, createMemoryKv());
+  await mod.MacGatewayClient.of(SAMPLE_CONNECTION).postProactiveSignalFeedback('sig_mail_1', 'opened', conversationId);
+  assert.equal(rcpCalls.length, 1);
+  assert.equal(rcpCalls[0].method, 'POST');
+  assert.equal(new URL(rcpCalls[0].url).pathname, '/v2/proactive/signals/sig_mail_1/feedback');
+  assert.deepEqual(JSON.parse(rcpCalls[0].body), { action: 'opened' });
+});
+
 test('M3 会话消费：反应先到折叠落盘、双账本同形 ID 隔离、历史回放无动画、主动反馈幂等与切云离线草稿保护', async () => {
   const kv = createMemoryKv({
     mac_gateway_connection_v1: JSON.stringify(SAMPLE_CONNECTION),
@@ -414,21 +427,24 @@ test('M3 会话消费：反应先到折叠落盘、双账本同形 ID 隔离、�
   assert.equal(updatedProactive.reactions?.agent?.emoji, '👍');
   assert.equal(session.isReactionNewlyAnimated(updatedProactive.id), true);
 
-  // 对主动消息贴 👎 → 映射负反馈 dismiss（幂等计一次）；撤回 👎 不解除静音并返回轻量说明
-  const rNeg = await session.setMessageReaction(updatedProactive, '👎');
+  // 云端在 PUT 中分别记录 opened 和 dismiss。
+  assert.equal((await session.setMessageReaction(updatedProactive, '👍')).ok, true);
+  const afterLike = conv.messageNodes.map((n) => n.messages[0]).find((m) => m.id === updatedProactive.id);
+  const rNeg = await session.setMessageReaction(afterLike, '👎');
   assert.equal(rNeg.ok, true);
-  assert.deepEqual(feedbackCalls, [{ signalId: 'sig_mail_1', action: 'dismiss' }]);
+  assert.deepEqual(feedbackCalls, []);
 
   const afterNeg = conv.messageNodes.map((n) => n.messages[0]).find((m) => m.id === updatedProactive.id);
   const rWithdraw = await session.setMessageReaction(afterNeg, null);
   assert.equal(rWithdraw.ok, true);
   assert.equal(rWithdraw.notice, domain.PROACTIVE_REACTION_WITHDRAW_NOTICE);
-  assert.equal(feedbackCalls.length, 1);
 
-  // 再次贴 👎 → 客户端侧也保持同一 signal 幂等计一次
   const afterWithdraw = conv.messageNodes.map((n) => n.messages[0]).find((m) => m.id === updatedProactive.id);
   await session.setMessageReaction(afterWithdraw, '👎');
-  assert.equal(feedbackCalls.length, 1);
+  assert.deepEqual(feedbackCalls, []);
+  assert.deepEqual(reactionPutCalls.map(call => [call.req.conversationId, call.req.emoji]), [
+    ['conv-main', '👍'], ['conv-main', '👎'], ['conv-main', null], ['conv-main', '👎'],
+  ]);
 
   // 切到云端发送前，若引用草稿指向未镜像的本地离线消息 → 拦下并提示取消引用，不发出 HTTP 请求
   const localOfflineMsg = domain.makeUIMessage('assistant', [{ type: 'text', text: '本地消息', metadata: null }], {
@@ -438,7 +454,7 @@ test('M3 会话消费：反应先到折叠落盘、双账本同形 ID 隔离、�
   const sent = await session.submitComposerText('这条带本地引用', localDraft);
   assert.equal(sent, false);
   assert.ok(errors.some((e) => e.includes('尚未镜像') || e.includes('取消引用')));
-  assert.equal(reactionPutCalls.length, 3);
+  assert.equal(reactionPutCalls.length, 4);
 });
 
 function dialogueHarness(events, clientOverrides = {}) {
@@ -617,6 +633,20 @@ test('explicit task followup validates quote against the destination task before
   assert.equal(sends, 0);
 });
 
+test('re-pairing during the Soul wait cannot redirect a pending message to the new gateway', async () => {
+  const messages = [];
+  const h = dialogueHarness([], { messages: async (...args) => { messages.push(args); } });
+  await h.session.refreshConfigAndStart();
+  let releaseSoul;
+  h.session.ports.beforeCloudMessage = () => new Promise(resolve => { releaseSoul = resolve; });
+  const pending = h.session.sendMessage('old gateway only', 'req-old');
+  await h.kv.put('mac_gateway_connection_v1', JSON.stringify({ ...SAMPLE_CONNECTION, gatewayId: 'new-gateway' }));
+  await h.session.refreshConfigAndStart();
+  releaseSoul();
+  await assert.rejects(pending, /云端连接已切换/);
+  assert.deepEqual(messages, []);
+});
+
 test('an offline badge cannot edit cloud CAS state or turn a local target into a cloud reaction', async () => {
   const h = dialogueHarness([{ seq: 1, id: 'evt', conversationId: 'c1', kind: 'assistant_reply', role: 'assistant', text: 'cloud' }]);
   await h.session.refreshConfigAndStart();
@@ -626,6 +656,33 @@ test('an offline badge cannot edit cloud CAS state or turn a local target into a
   await h.session.setCloudModeEnabled(false);
   assert.equal((await h.session.setMessageReaction(cloud, '👍')).ok, false);
   assert.equal(h.messages()[0].reactions, undefined);
+});
+
+test('a user bubble offers only withdrawal of a historical self-reaction and never sends a new one', async () => {
+  const target = { conversationId: 'c1', originLedgerId: 'cloud-main', eventId: 'mine' };
+  const events = [{ seq: 1, id: target.eventId, conversationId: 'c1', kind: 'user_message', role: 'user', text: 'hello' }];
+  const puts = [];
+  const h = dialogueHarness(events, {
+    putMessageReaction: async (eventId, req) => {
+      puts.push([eventId, req.baseSeq, req.emoji]);
+      return { ...target, actor: 'user', emoji: req.emoji, seq: 3 };
+    },
+  });
+  await h.session.refreshConfigAndStart();
+  const mine = h.messages()[0];
+  assert.equal(h.session.canReactToMessageInCurrentMode(mine), false);
+  assert.deepEqual(domain.reactionChoicesForMessage(mine), []);
+  assert.equal((await h.session.setMessageReaction(mine, '👍')).ok, false);
+
+  events.push({ seq: 2, id: 'old', conversationId: 'c1', kind: 'message_reaction', target, actor: 'user', emoji: '🫶' });
+  await h.session.pollOnce();
+  const historical = h.messages()[0];
+  assert.equal(h.session.canReactToMessageInCurrentMode(historical), true);
+  assert.deepEqual(domain.reactionChoicesForMessage(historical), ['🫶']);
+  assert.equal((await h.session.setMessageReaction(historical, '🎉')).ok, false);
+  assert.equal((await h.session.setMessageReaction(historical, null)).ok, true);
+  assert.deepEqual(puts, [['mine', 2, null]]);
+  assert.equal(h.session.canReactToMessageInCurrentMode(h.messages()[0]), false);
 });
 
 test('same-ID mirrored reaction events use their declared target ledger when no envelope ledger is supplied', async () => {

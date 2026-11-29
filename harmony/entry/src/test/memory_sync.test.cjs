@@ -709,14 +709,14 @@ test('tombstone deletion pushes delete op, hides from UI/recall, and purges afte
   }
 });
 
-test('resetRequired resets cursor to 0, pulls all pages, and re-pushes locally known uids unknown to cloud', async () => {
+test('resetRequired preserves the last known baseRev so a pruned tombstone wins while a new UID can upload', async () => {
   const harness = await createMemoryStoreHarness();
   try {
     const kv = createMemoryKv();
     const { mod: gatewayMod } = loadMacGatewayModule(async () => { throw new Error('unused'); }, kv);
     const { mod: syncMod } = harness.loadMemorySync(gatewayMod, kv);
 
-    // 预先写入两条已同步记录（假定游标=50，服务端清理线已超前）
+    // 旧游标下有两条已同步记录，还有一条从未同步的本地记录。
     await harness.memoryStore.getMemorySyncStorePort().mutateFromSync((_records, alloc) => ({
       changed: true,
       result: null,
@@ -730,6 +730,11 @@ test('resetRequired resets cursor to 0, pulls all pages, and re-pushes locally k
           id: alloc(), uid: 'uid-lost-on-cloud', syncedRev: 45, dirty: false,
           scope: 'core', kind: 'note', assistantId: '__global__', content: '云端未知需重推的本地记录',
           createdAt: 200, updatedAt: 200,
+        }),
+        domain.makeMemoryRecord({
+          id: alloc(), uid: 'uid-local-new', dirty: false,
+          scope: 'core', kind: 'note', assistantId: '__global__', content: '仅本地的新记录',
+          createdAt: 300, updatedAt: 300,
         }),
       ],
     }));
@@ -774,7 +779,10 @@ test('resetRequired resets cursor to 0, pulls all pages, and re-pushes locally k
         async postMemoryBatch(req) {
           postCalls.push(req);
           return {
-            results: req.ops.map(op => ({ opId: op.opId, uid: op.uid, status: 'applied', rev: 86 })),
+            results: req.ops.map(op => op.baseRev > 0 && op.baseRev <= 60
+              ? { opId: op.opId, uid: op.uid, status: 'conflict', rev: 60, reason: 'deleted_wins',
+                current: { uid: op.uid, rev: 60, deleted: true, scope: 'core', kind: 'note', content: '' } }
+              : { opId: op.opId, uid: op.uid, status: 'applied', rev: 86 }),
             memoryRev: 86,
           };
         },
@@ -787,17 +795,19 @@ test('resetRequired resets cursor to 0, pulls all pages, and re-pushes locally k
     assert.equal(res.cursor, 85);
     assert.deepEqual(getCalls, [50, 0, 80]);
 
-    // 云端未知的 uid-lost-on-cloud 被置 dirty 并立刻以 baseRev=0 重推
     assert.equal(postCalls.length, 1);
-    assert.equal(postCalls[0].ops.length, 1);
-    assert.equal(postCalls[0].ops[0].uid, 'uid-lost-on-cloud');
-    assert.equal(postCalls[0].ops[0].baseRev, 0);
+    assert.deepEqual(postCalls[0].ops.map(op => [op.uid, op.baseRev]), [
+      ['uid-lost-on-cloud', 45], ['uid-local-new', 0],
+    ]);
 
     const rows = await harness.memoryStore.getMemorySyncStorePort().readAllIncludingTombstones();
-    assert.equal(rows.length, 3);
+    assert.equal(rows.length, 4);
     assert.equal(rows.find(r => r.uid === 'uid-known-on-cloud').content, '云端已有记录-新版');
-    assert.equal(rows.find(r => r.uid === 'uid-lost-on-cloud').syncedRev, 86);
-    assert.equal(rows.find(r => r.uid === 'uid-lost-on-cloud').dirty, false);
+    const deleted = rows.find(r => r.uid === 'uid-lost-on-cloud');
+    assert.equal(deleted.syncedRev, 60);
+    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.dirty, false);
+    assert.equal(rows.find(r => r.uid === 'uid-local-new').syncedRev, 86);
     assert.equal(rows.find(r => r.uid === 'uid-new-from-reset').syncedRev, 85);
   } finally {
     await harness.cleanup();
@@ -1006,7 +1016,7 @@ test('reset interrupted after page one restarts the full inventory before markin
     const reloaded = syncHarness(harness, kv, client);
     assert.equal((await reloaded.syncMemory('foreground')).status, 'synced');
     assert.deepEqual(trace, [5, 0, 7, 5, 0, 7]);
-    assert.deepEqual(sent.map(op => [op.uid, op.baseRev]), [[source.uid, 0]]);
+    assert.deepEqual(sent.map(op => [op.uid, op.baseRev]), [[source.uid, 2]]);
   } finally { await harness.cleanup(); }
 });
 

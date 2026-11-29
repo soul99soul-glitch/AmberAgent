@@ -273,7 +273,7 @@ describe('M3 协议头、能力协商、双账本隔离与折叠反应夹具 (§
       metadata: buildProactiveSignalMetadata('sig_delivery_9'),
     }]);
     assert.equal(extractProactiveSignalIdFromMessage(msg), 'sig_delivery_9');
-    assert.equal(resolveProactiveFeedbackActionForEmoji('👍'), 'replied');
+    assert.equal(resolveProactiveFeedbackActionForEmoji('👍'), 'opened');
     assert.equal(resolveProactiveFeedbackActionForEmoji('👎'), 'dismiss');
     assert.equal(resolveProactiveFeedbackActionForEmoji('🎉'), null);
   });

@@ -55,6 +55,7 @@ export type AgentSoulSyncTrigger =
   | 'local_edit'
   | 'restore_backup'
   | 'pair'
+  | 'before_message'
   | 'manual';
 
 export interface AgentSoulAvatarPrefs {
@@ -213,7 +214,7 @@ interface QueuedReconcileRequest {
 export class AgentSoulCloudSynchronizer {
   private readonly deps: AgentSoulCloudSyncDeps;
   private readonly debounceMs: number;
-  private reconcileRunning: boolean = false;
+  private activeReconcile: Promise<AgentSoulState> | null = null;
   private queuedRequest: QueuedReconcileRequest | null = null;
   private queuedResolvers: Array<(result: Promise<AgentSoulState>) => void> = [];
   private debounceTimer: number = -1;
@@ -311,7 +312,7 @@ export class AgentSoulCloudSynchronizer {
       ? Math.max(0, Math.floor(hint))
       : undefined;
 
-    if (this.reconcileRunning) {
+    if (this.activeReconcile !== null) {
       // 合并排队中的下一轮请求,保证严格串行不并发踩踏
       const nextQueued: QueuedReconcileRequest = {
         epoch: this.pairingEpoch,
@@ -325,12 +326,12 @@ export class AgentSoulCloudSynchronizer {
       });
     }
 
-    this.reconcileRunning = true;
-    return this.drainReconcileLoop({
+    this.activeReconcile = this.drainReconcileLoop({
       epoch: this.pairingEpoch,
       hint: normalizedHint,
       explicitConn,
     });
+    return this.activeReconcile;
   }
 
   private async drainReconcileLoop(initial: QueuedReconcileRequest): Promise<AgentSoulState> {
@@ -349,9 +350,20 @@ export class AgentSoulCloudSynchronizer {
         for (const resolve of resolvers) resolve(active);
       }
     } finally {
-      this.reconcileRunning = false;
+      this.activeReconcile = null;
     }
     return first;
+  }
+
+  async reconcileBeforeMessage(): Promise<void> {
+    if (this.activeReconcile !== null) {
+      // The connection callback already started reconciliation, including any queued rounds.
+      await this.activeReconcile;
+      if (this.debounceTimer === -1) return;
+    }
+    if (this.deps.store.peekCached()?.pendingPush === true) {
+      await this.reconcile('before_message');
+    }
   }
 
   private async executeReconcileOnce(request: QueuedReconcileRequest): Promise<AgentSoulState> {

@@ -454,6 +454,68 @@ test('ChatCloudDialogueSession forwards connected gateway and polled soulRevisio
   session.dispose();
 });
 
+test('first cloud message and re-paired followup wait for Soul, steady sends make no Soul request', async () => {
+  const kv = createMemoryKv({
+    mac_gateway_connection_v1: JSON.stringify(TEST_CONN),
+    mac_gateway_cloud_dialogue_enabled_v1: 'true',
+  });
+  const offline = new domain.AgentSoulStore(kv);
+  await offline.applyRemoteSoul({ revision: 4, displayName: '云端' }, TEST_CONN.gatewayId);
+  await offline.updateLocal({ displayName: '离线编辑', source: 'harmony_ui' });
+
+  const calls = [];
+  let releaseSoul;
+  const { mod: gateway } = loadMacGatewayModule(async req => {
+    const path = new URL(req.url).pathname;
+    let response = {};
+    if (path === '/v2/soul') {
+      calls.push(req.method);
+      await new Promise(resolve => { releaseSoul = resolve; });
+      response = { revision: 5, displayName: req.method === 'PUT' ? JSON.parse(req.body).displayName : '新网关' };
+    } else if (req.method === 'POST') {
+      const input = JSON.parse(req.body);
+      calls.push(input.text);
+      response = { eventId: input.requestId, requestId: input.requestId, state: 'consumed', workItemIds: [] };
+    }
+    return { statusCode: 200, body: new TextEncoder().encode(JSON.stringify(response)).buffer };
+  }, kv);
+  const soul = loadAgentSoulSyncModule(gateway, kv, createAppStorageMock());
+  const { ChatCloudDialogueSession } = loadCloudDialogueModule(gateway);
+  const session = new ChatCloudDialogueSession();
+  session.ports = {
+    kvStore: kv, currentConversation: () => null, mutateConversation: async () => null,
+    autoScrollEnabled: () => false, jumpToBottom() {}, error: assert.fail,
+    onDialogueConnected: c => soul.syncAgentSoulFromCloud(c),
+    beforeCloudMessage: () => soul.getAgentSoulSynchronizer().reconcileBeforeMessage(),
+  };
+  await session.refreshConfigAndStart();
+  const first = session.sendMessage('首条', 'req-1', 'conversation');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['PUT']);
+  releaseSoul();
+  await first;
+  await session.sendMessage('第二条', 'req-2', 'conversation');
+  assert.deepEqual(calls, ['PUT', '首条', '第二条']);
+
+  await kv.put('mac_gateway_connection_v1', JSON.stringify({ ...TEST_CONN, gatewayId: 'new-gateway' }));
+  await session.refreshConfigAndStart();
+  const followup = session.sendFollowup('task', '补充', 'req-3');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['PUT', '首条', '第二条', 'GET']);
+  releaseSoul();
+  await followup;
+  assert.deepEqual(calls, ['PUT', '首条', '第二条', 'GET', '补充']);
+
+  // A new local edit can still be waiting on the debounce timer when the user sends.
+  await soul.getAgentSoulSynchronizer().updateLocalAndSync({ displayName: '新编辑' }, 'harmony_ui');
+  const afterEdit = session.sendMessage('编辑后', 'req-4', 'conversation');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1), 'PUT');
+  releaseSoul();
+  await afterEdit;
+  assert.deepEqual(calls.slice(-2), ['PUT', '编辑后']);
+});
+
 test('P0-2: C-SOUL-V1 isolates gateways via syncedGatewayId/originGatewayId and never cross-seeds blank new gateway', async () => {
   const kv = createMemoryKv();
   const appStorage = createAppStorageMock();

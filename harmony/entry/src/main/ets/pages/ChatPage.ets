@@ -187,7 +187,7 @@ import { ChatArtifactPanels } from '../components/chat/ChatArtifactPanels.ets';
 import { ChatTimelineSession, buildRows, buildRowsFromNodes, TIMELINE_PAGE_SIZE } from '../platform_impl/chat/ChatTimelineSession.ets';
 import { getChatSmartUiDraftStore } from '../platform_impl/SmartUiDraftSupport.ets';
 import { mimeByName, readUriBytes, loadAttachDataUrl } from '../platform_impl/chat/ChatAttachmentIO.ets';
-import { observeGatewaySoulRevision, syncAgentSoulFromCloud } from '../platform_impl/AgentSoulSync.ets';
+import { getAgentSoulSynchronizer, observeGatewaySoulRevision, syncAgentSoulFromCloud } from '../platform_impl/AgentSoulSync.ets';
 import { observeGatewayMemoryRev, syncMemoryNow } from '../platform_impl/MemorySync.ets';
 import { AgentEmbodimentSheet } from '../components/soul/AgentEmbodimentSheet.ets';
 import {
@@ -605,6 +605,7 @@ struct ChatPage {
         syncAgentSoulFromCloud(c);
         syncMemoryNow('dialogue_connected', c).catch((): void => {});
       },
+      beforeCloudMessage: (): Promise<void> => getAgentSoulSynchronizer().reconcileBeforeMessage(),
       onSoulRevision: (rev, c): void => { observeGatewaySoulRevision(rev, c); },
       onMemoryRev: (rev, c): void => { observeGatewayMemoryRev(rev, c); },
       onCloudSuggestionEligible: (events, replyId, conversationId): void => {

@@ -130,7 +130,6 @@ interface PersistedCloudDialogueSlice {
   tasks: CloudDialogueTaskRecord[];
   smartCards?: CloudDialogueCardModel[];
   foldedReactions?: FoldedReactionEntry[];
-  sentProactiveFeedbackKeys?: string[];
 }
 
 export interface ChatCloudDialoguePorts {
@@ -147,6 +146,7 @@ export interface ChatCloudDialoguePorts {
   taskRunner?: () => ConversationTaskRunner | null;
   onLocalTasksChanged?: () => void;
   onDialogueConnected?: (connection: MacGatewayConnection) => void;
+  beforeCloudMessage?: () => Promise<void>;
   onSoulRevision?: (soulRevision: number, connection: MacGatewayConnection) => void;
   onMemoryRev?: (memoryRev: number, connection: MacGatewayConnection) => void;
   onCloudSuggestionEligible?: (events: CloudDialogueEvent[], replyId: string, conversationId: string) => void;
@@ -231,7 +231,6 @@ export class ChatCloudDialogueSession {
   private conversationCursors: DialogueCursor[] = [];
   private persistTail: Promise<void> = Promise.resolve();
   private liveReactionConversation: string = '';
-  private sentProactiveFeedbackKeys: string[] = [];
   private liveReactionAnimationArmed: boolean = false;
   private recentEvents: CloudDialogueEvent[] = [];
   private retryingTasks: Set<string> = new Set<string>();
@@ -309,6 +308,7 @@ export class ChatCloudDialogueSession {
 
   canReactToMessageInCurrentMode(message: UIMessage): boolean {
     if (message.role !== 'user' && message.role !== 'assistant') return false;
+    if (message.role === 'user' && !message.reactions?.user?.emoji) return false;
     const cloudTarget: boolean = message.originRef !== undefined && message.originRef.originLedgerId !== LOCAL_ORIGIN_LEDGER_ID;
     if (!this.isActiveMode()) return !cloudTarget;
     return this.supportsCloudReaction() && cloudTarget;
@@ -620,9 +620,6 @@ export class ChatCloudDialogueSession {
       this.tasks = Array.isArray(slice.tasks) ? slice.tasks.slice(-MAX_STORED_TASKS) : [];
       this.smartCards = Array.isArray(slice.smartCards) ? slice.smartCards : [];
       this.foldedReactions = Array.isArray(slice.foldedReactions) ? slice.foldedReactions : [];
-      this.sentProactiveFeedbackKeys = Array.isArray(slice.sentProactiveFeedbackKeys)
-        ? slice.sentProactiveFeedbackKeys.slice(-200)
-        : [];
       this.supportedFeatures = { negotiated: false, replyRef: false, reaction: false, raw: [] };
       this.animatedReactionMessageIds = [];
       this.liveReactionAnimationArmed = false;
@@ -643,7 +640,6 @@ export class ChatCloudDialogueSession {
     this.tasks = [];
     this.smartCards = [];
     this.foldedReactions = [];
-    this.sentProactiveFeedbackKeys = [];
     this.animatedReactionMessageIds = [];
     this.liveReactionAnimationArmed = false;
     this.supportedFeatures = { negotiated: false, replyRef: false, reaction: false, raw: [] };
@@ -683,7 +679,6 @@ export class ChatCloudDialogueSession {
       tasks: this.tasks.slice(-MAX_STORED_TASKS),
       smartCards: this.smartCards,
       foldedReactions: this.foldedReactions,
-      sentProactiveFeedbackKeys: this.sentProactiveFeedbackKeys.slice(-200),
     };
     await this.ports.kvStore.put(CLOUD_DIALOGUE_STATE_KEY, JSON.stringify(slice));
     if (checkpoint !== undefined && slice.scopeKey === this.scopeKey(this.connection)) {
@@ -811,6 +806,17 @@ export class ChatCloudDialogueSession {
     return validation.cloudRef;
   }
 
+  private async clientForMessage(): Promise<CloudDialogueClientLike> {
+    const conn: MacGatewayConnection | null = this.connection;
+    const enabled: boolean = this.enabled;
+    await this.ports?.beforeCloudMessage?.();
+    if (this.scopeKey(conn) !== this.scopeKey(this.connection) || conn?.token !== this.connection?.token
+      || enabled !== this.enabled) {
+      throw new Error('云端连接已切换，请重新发送');
+    }
+    return this.client();
+  }
+
   async sendMessage(
     text: string,
     explicitRequestId?: string,
@@ -823,7 +829,8 @@ export class ChatCloudDialogueSession {
     const replyRef = this.cloudReplyRef(replyDraft, conversationId);
     const replyKey: string = replyRef !== undefined ? canonicalAnchorKey(replyRef) : '';
     const reqId: string = this.resolveRequestId('message', '', trimmed, conversationId, explicitRequestId, replyKey);
-    const rawReceipt: CloudDialogueReceipt = await this.client().messages(reqId, trimmed, conversationId, replyRef);
+    const client: CloudDialogueClientLike = await this.clientForMessage();
+    const rawReceipt: CloudDialogueReceipt = await client.messages(reqId, trimmed, conversationId, replyRef);
     const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
     this.absorbSupportedFeatures(receipt.supportedFeatures);
     this.clearPendingRetryIfMatched(reqId);
@@ -844,7 +851,8 @@ export class ChatCloudDialogueSession {
     const replyRef = this.cloudReplyRef(replyDraft, conversationId);
     const replyKey: string = replyRef !== undefined ? canonicalAnchorKey(replyRef) : '';
     const reqId: string = this.resolveRequestId('followup', targetId, trimmed, conversationId, explicitRequestId, replyKey);
-    const rawReceipt: CloudDialogueReceipt = await this.client().inputs(targetId, reqId, trimmed, conversationId, replyRef);
+    const client: CloudDialogueClientLike = await this.clientForMessage();
+    const rawReceipt: CloudDialogueReceipt = await client.inputs(targetId, reqId, trimmed, conversationId, replyRef);
     const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
     this.absorbSupportedFeatures(receipt.supportedFeatures);
     this.clearPendingRetryIfMatched(reqId);
@@ -1638,6 +1646,7 @@ export class ChatCloudDialogueSession {
     const cleanEmoji: string | null = emoji !== null && emoji.trim().length > 0 ? emoji.trim() : null;
     const prevEmoji: string | null = message.reactions?.user?.emoji ?? null;
     const effectiveEmoji: string | null = cleanEmoji === prevEmoji ? null : cleanEmoji;
+    if (message.role === 'user' && effectiveEmoji !== null) return { ok: false };
     const signalId: string = extractProactiveSignalIdFromMessage(message);
 
     // 云端已锚定消息走 PUT /v2/dialogue/messages/{eventId}/reaction
@@ -1680,12 +1689,10 @@ export class ChatCloudDialogueSession {
           await this.applyReactionByOriginRef(targetRef, res.actor, res.emoji, res.seq, res.updatedAtMs, true);
         }
         let notice: string | undefined;
-        if (signalId.length > 0 && res.conflict !== true) {
-          if (res.emoji !== null) {
-            await this.dispatchProactiveSignalFeedbackOnce(signalId, res.emoji);
-          } else if (prevEmoji === '👍' || prevEmoji === '👎') {
-            notice = PROACTIVE_REACTION_WITHDRAW_NOTICE;
-          }
+        // The reaction PUT also records the proactive opened or dismiss feedback.
+        if (signalId.length > 0 && res.conflict !== true && res.emoji === null
+          && prevEmoji !== null && resolveProactiveFeedbackActionForEmoji(prevEmoji) !== null) {
+          notice = PROACTIVE_REACTION_WITHDRAW_NOTICE;
         }
         await this.persistSlice();
         this.uiTick++;
@@ -1718,21 +1725,6 @@ export class ChatCloudDialogueSession {
     }
     this.uiTick++;
     return { ok: true };
-  }
-
-  private async dispatchProactiveSignalFeedbackOnce(signalId: string, emoji: string): Promise<void> {
-    const action: 'replied' | 'dismiss' | null = resolveProactiveFeedbackActionForEmoji(emoji);
-    if (action === null) return;
-    const dedupKey: string = `${signalId}:${action}`;
-    if (this.sentProactiveFeedbackKeys.indexOf(dedupKey) >= 0) return;
-    const cli: CloudDialogueClientLike = this.client();
-    if (cli.postProactiveSignalFeedback === undefined) return;
-    try {
-      await cli.postProactiveSignalFeedback(signalId, action);
-      this.sentProactiveFeedbackKeys = [...this.sentProactiveFeedbackKeys, dedupKey].slice(-200);
-    } catch (_e) {
-      // 主动反馈接口在老服务端可能不存在，不影响表情显示本身
-    }
   }
 
   private async applyReactionByOriginRef(

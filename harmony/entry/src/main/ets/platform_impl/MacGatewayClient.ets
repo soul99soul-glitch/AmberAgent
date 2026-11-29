@@ -242,6 +242,7 @@ export interface CloudDialogueClientLike {
   postProactiveSignalFeedback?(
     signalId: string,
     action: 'opened' | 'replied' | 'dismiss' | 'snooze' | 'mute_topic',
+    conversationId: string,
   ): Promise<ProactiveFeedbackResultDto>;
   getProactiveSummary?(): Promise<ProactiveSummaryDto | null>;
   patchProactiveRestraint?(
@@ -721,13 +722,14 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   async postProactiveSignalFeedback(
     signalId: string,
     action: 'opened' | 'replied' | 'dismiss' | 'snooze' | 'mute_topic',
+    conversationId: string,
   ): Promise<ProactiveFeedbackResultDto> {
     const cleanId: string = signalId.trim();
     if (cleanId.length === 0) {
       throw new MacGatewayError('server', 'invalid_signal_id', 400, 'invalid_signal_id');
     }
     const body: Record<string, string> = { 'action': action };
-    const path: string = `/v2/proactive/signals/${encodeURIComponent(cleanId)}/feedback`;
+    const path: string = `/v2/proactive/signals/${encodeURIComponent(cleanId)}/feedback?conversationId=${encodeURIComponent(conversationId)}`;
     return this.parseJson<ProactiveFeedbackResultDto>(await this.send('POST', path, JSON.stringify(body)));
   }
 
