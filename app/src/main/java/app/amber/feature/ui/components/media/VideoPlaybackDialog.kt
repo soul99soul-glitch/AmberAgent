@@ -1,6 +1,5 @@
 package app.amber.feature.ui.components.media
 
-import android.content.Context
 import android.content.Intent
 import android.widget.VideoView
 import androidx.compose.foundation.clickable
@@ -42,9 +41,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.content.FileProvider
-import androidx.core.net.toFile
-import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -181,7 +177,7 @@ internal fun VideoPlaybackDialog(url: String, onDismiss: () -> Unit) {
                                     runCatching {
                                         Intent(Intent.ACTION_VIEW).apply {
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            data = videoPlaybackUri(context, url)
+                                            data = mediaPlaybackUri(context, url)
                                         }
                                     }.getOrNull()
                                 }
@@ -244,7 +240,7 @@ internal fun VideoPlaybackDialog(url: String, onDismiss: () -> Unit) {
                                             setOnCompletionListener {
                                                 if (session.isAlive()) playing = false
                                             }
-                                            runCatching { setVideoURI(videoPlaybackUri(ctx, url)) }
+                                            runCatching { setVideoURI(mediaPlaybackUri(ctx, url)) }
                                                 .onFailure {
                                                     if (session.dispatchError()) failed = true
                                                 }
@@ -299,17 +295,6 @@ internal fun VideoPlaybackDialog(url: String, onDismiss: () -> Unit) {
         }
     }
 }
-
-internal fun videoPlaybackUri(context: Context, url: String) =
-    if (url.startsWith("http")) {
-        url.toUri()
-    } else {
-        FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            url.toUri().toFile(),
-        )
-    }
 
 @Composable
 private fun Modifier.consumeClicks(): Modifier = clickable(

@@ -118,7 +118,9 @@ internal class JvmMdNode(
      * Null when the node carries no destination token.
      */
     override val linkHref: String?
-        get() = ast.findChildOfTypeRecursive(MarkdownElementTypes.LINK_DESTINATION)?.getTextInNode(source)
+        // A link around an image has two destinations. Its own destination is a direct child.
+        get() = (ast.children.firstOrNull { it.type == MarkdownElementTypes.LINK_DESTINATION }
+            ?: ast.findChildOfTypeRecursive(MarkdownElementTypes.LINK_DESTINATION))?.getTextInNode(source)
 
     /**
      * Link title — today's renderer NEVER reads link titles (no `findChildOfTypeRecursive(

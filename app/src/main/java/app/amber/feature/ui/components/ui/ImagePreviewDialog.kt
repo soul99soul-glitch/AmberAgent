@@ -74,11 +74,12 @@ import kotlin.math.abs
 @Composable
 fun ImagePreviewDialog(
     images: List<String>,
+    initialPage: Int = 0,
     onDismissRequest: () -> Unit,
 ) {
     val context = LocalContext.current
     val filesManager: FilesManager = koinInject()
-    val state = rememberZoomablePagerState { images.size }
+    val state = rememberZoomablePagerState(initialPage) { images.size }
     val toaster = LocalToaster.current
     val savingMessage = stringResource(R.string.generated_image_saving)
     val savedMessage = stringResource(R.string.generated_image_saved)

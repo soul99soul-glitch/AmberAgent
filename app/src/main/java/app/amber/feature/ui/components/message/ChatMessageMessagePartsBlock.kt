@@ -10,7 +10,6 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -49,7 +48,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -74,16 +72,14 @@ import app.amber.ai.ui.streamToolIndex
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.FileText
 import com.composables.icons.lucide.Music
-import androidx.compose.foundation.layout.aspectRatio
-import com.composables.icons.lucide.Play
 import app.amber.agent.R
 import app.amber.agent.Screen
 import app.amber.core.model.AssistantRegex
 import app.amber.core.settings.ReplyDeliveryMode
 import app.amber.core.ai.generative.GenerativeWidgetCopy
 import app.amber.core.ai.generative.GenerativeWidgetParser
-import app.amber.feature.ui.components.media.VideoPlaybackDialog
-import app.amber.feature.ui.components.media.rememberVideoCover
+import app.amber.feature.ui.components.media.ChatVideoCard
+import app.amber.feature.ui.components.media.ChatAudioPlaybackDialog
 import app.amber.feature.ui.components.richtext.GlobalSegmentedBlockEntranceRegistry
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.components.richtext.SegmentedBlockEntranceScope
@@ -93,7 +89,6 @@ import app.amber.feature.ui.components.richtext.rememberStreamingPresentationLif
 import app.amber.feature.ui.components.richtext.ZoomableAsyncImage
 import app.amber.feature.ui.components.ui.ChainOfThought
 import app.amber.feature.ui.utils.AmberTraceSection
-import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.modifier.shimmer
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
@@ -158,7 +153,6 @@ internal fun MessagePartsBlock(
     }
     val context = LocalContext.current
     val navController = LocalNavController.current
-    val workspace = workspaceColors()
     val generativeWidgetCopy = remember(context) { GenerativeWidgetCopy.from(context) }
 
     // 消息输出HapticFeedback
@@ -431,6 +425,11 @@ internal fun MessagePartsBlock(
                             target = themeTryOnCardTarget!!,
                             onToolApproval = onToolApproval,
                         )
+                    }
+                    visibleSteps.filterIsInstance<ThinkingStep.ToolStep>().forEach { step ->
+                        step.tool.output.filterIsInstance<UIMessagePart.Video>().forEach { video ->
+                            ChatVideoCard(video)
+                        }
                     }
                     if (!hasVisibleWidgetContent) {
                         ReasoningWidgetRescue(
@@ -755,94 +754,15 @@ internal fun MessagePartsBlock(
                         }
                     }
 
-                    is UIMessagePart.Video -> {
-                        // 卡片本身不解析视频：预留固定比例，点击才创建播放器，
-                        // 关闭即停止。播放失败仍可走"用其他应用打开"。
-                        var playing by remember(part.url) { mutableStateOf(false) }
-                        val cover = rememberVideoCover(part.url)
-                        Surface(
-                            tonalElevation = 2.dp,
-                            onClick = { playing = true },
-                            modifier = Modifier.widthIn(max = 260.dp),
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 56.dp)
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                // 固定 44dp 缩略图：封面到位前后尺寸不变，timeline 不会因此跳一下。
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.08f)),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (cover != null) {
-                                        Image(
-                                            bitmap = cover,
-                                            contentDescription = null,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxWidth().aspectRatio(1f),
-                                        )
-                                    }
-                                    Icon(
-                                        imageVector = Lucide.Play,
-                                        contentDescription = null,
-                                        tint = if (cover != null) {
-                                            androidx.compose.ui.graphics.Color.White
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                                Text(
-                                    text = part.url.substringAfterLast('/').ifBlank { "video" },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                        if (playing) {
-                            VideoPlaybackDialog(
-                                url = part.url,
-                                onDismiss = { playing = false },
-                            )
-                        }
-                    }
+                    is UIMessagePart.Video -> ChatVideoCard(part)
 
                     is UIMessagePart.Audio -> {
-                        // Mirror the Document chip layout (icon + filename in a tonal pill)
-                        // — previously this was just a bare music-note icon with no
-                        // filename, which looked like a broken render rather than an
-                        // attachment. Falls back to URL last-segment for old persisted
-                        // Audio parts that don't carry fileName. Color-wise we use the
-                        // workspace blue chip recipe (matches Select / Tag.INFO across
-                        // the app) instead of Material `secondaryContainer`, which our
-                        // theme tints peach-grey and reads as a generic "sender" colour.
+                        var showPlayer by remember(part.url) { mutableStateOf(false) }
                         val displayName = part.fileName.ifBlank {
                             part.url.toUri().lastPathSegment.orEmpty().ifBlank { "audio" }
                         }
-                        val workspace = workspaceColors()
                         Surface(
-                            onClick = {
-                                val intent = Intent(Intent.ACTION_VIEW)
-                                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                intent.data = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    part.url.toUri().toFile()
-                                )
-                                val chooserIndent = Intent.createChooser(intent, null)
-                                context.startActivity(chooserIndent)
-                            },
+                            onClick = { showPlayer = true },
                             modifier = Modifier,
                             shape = RoundedCornerShape(50),
                             // 配色用 chatTheme.accent 系列, 跟随当前聊天主题
@@ -870,6 +790,7 @@ internal fun MessagePartsBlock(
                                 }
                             }
                         }
+                        if (showPlayer) ChatAudioPlaybackDialog(part, displayName) { showPlayer = false }
                     }
 
                     is UIMessagePart.Image -> {

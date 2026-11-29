@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.util.fastForEach
+import app.amber.feature.ui.components.media.ChatVideoCard
 import app.amber.feature.ui.components.message.LocalSearchSources
 import app.amber.feature.ui.components.message.SearchSourcesRegistry
 import app.amber.feature.ui.context.LocalSettings
@@ -80,9 +81,26 @@ internal fun Paragraph(
     val hasImageOrBlockMath = remember(node) {
         node.findChildOfTypeRecursive(MdNodeType.Image, MdNodeType.MathBlock) != null
     }
+    if (!hasImageOrBlockMath && liveSuffix.isBlank()) {
+        val video = remember(node, content) { standaloneMarkdownVideo(node, content) }
+        if (video != null) {
+            ChatVideoCard(video, modifier)
+            return
+        }
+    }
     if (hasImageOrBlockMath) {
+        val galleries = remember(node, content) { markdownGalleries(node, content) }
         FlowRow(modifier = modifier.fillWidthIf(LocalMarkdownFillWidth.current)) {
-            node.children.fastForEach { child ->
+            var index = 0
+            while (index < node.children.size) {
+                val child = node.children[index]
+                val gallery = galleries[index]
+                if (gallery != null) {
+                    StreamingBlockReveal(child) { MarkdownImageGallery(gallery, it) }
+                    index = gallery.last + 1
+                    continue
+                }
+                index++
                 val childLiveSuffix = streamingLiveSuffixForLastRenderableChild(
                     children = node.children,
                     child = child,
