@@ -1255,3 +1255,206 @@ test('C-SOUL-V1.1: reconcile serializes concurrent calls (mutex) and debounces b
   assert.equal((await store.load()).syncedRevision, 2);
   assert.equal((await store.load()).pendingPush, false);
 });
+
+function soulFixture(client, kv = createMemoryKv()) {
+  const { mod: gateway } = loadMacGatewayModule(() => { throw new Error('unexpected request'); }, kv);
+  const syncMod = loadAgentSoulSyncModule(gateway, kv, createAppStorageMock());
+  const store = new domain.AgentSoulStore(kv);
+  const sync = new syncMod.AgentSoulCloudSynchronizer({
+    store, loadConnection: async () => TEST_CONN,
+    clientFactory: () => client(gateway), localEditDebounceMs: 5000,
+  });
+  return { sync, store, kv };
+}
+
+test('a 400 rejects only the submitted draft, including a first seed across restart', async () => {
+  const blank = { revision: 0, displayName: 'Amber', isDefault: true };
+  let puts = 0;
+  let rejectFirst;
+  let started;
+  const sent = new Promise((resolve) => { started = resolve; });
+  const client = (gateway) => ({
+    getSoul: async () => blank,
+    async putSoul(req) {
+      puts++;
+      if (puts === 1) {
+        started();
+        await new Promise((resolve) => { rejectFirst = resolve; });
+        throw new gateway.MacGatewayError('server', 'invalid_soul_payload', 400);
+      }
+      return { ...req, revision: 1 };
+    },
+  });
+  const first = soulFixture(client);
+  await first.store.updateLocal({ displayName: 'old draft', source: 'harmony_chat' });
+  const request = first.sync.reconcile('pair');
+  await sent;
+  await first.store.updateLocal({ displayName: 'corrected', source: 'harmony_ui' });
+  rejectFirst();
+  await request;
+  assert.equal((await first.store.load()).pendingPush, true);
+  const resumed = soulFixture(client, first.kv);
+  assert.equal((await resumed.sync.notifyNetworkRecovered()).displayName, 'corrected');
+  assert.equal(puts, 2);
+
+  let rejects = 0;
+  const badSeed = (gateway) => ({
+    getSoul: async () => blank,
+    async putSoul() {
+      rejects++;
+      throw new gateway.MacGatewayError('server', 'invalid_soul_payload', 400);
+    },
+  });
+  const second = soulFixture(badSeed);
+  await second.store.updateLocal({ displayName: 'rejected seed', source: 'harmony_ui' });
+  await second.sync.reconcile('pair');
+  await soulFixture(badSeed, second.kv).sync.reconcile('foreground');
+  assert.equal(rejects, 1);
+});
+
+test('an unpaired edit retains the previous persona origin when connecting to a blank gateway', async () => {
+  let puts = 0;
+  const { sync, store } = soulFixture(() => ({
+    getSoul: async () => ({ revision: 0, isDefault: true }),
+    async putSoul(req) { puts++; return { ...req, revision: 1 }; },
+  }));
+  await store.applyRemoteSoul({ revision: 8, displayName: 'A', soulMarkdown: 'private to A' }, 'A');
+  await sync.handleGatewayUnpaired('A');
+  await store.updateLocal({ tagline: 'offline edit', source: 'harmony_ui' });
+  const next = await sync.reconcile('pair', undefined, { ...TEST_CONN, gatewayId: 'B' });
+  assert.equal(puts, 0);
+  assert.equal(next.conflictBackup.soulMarkdown, 'private to A');
+  assert.equal(next.isDefault, true);
+});
+
+test('unpair invalidates previously queued as well as in-flight requests on the old connection', async () => {
+  let release, started, calls = 0;
+  const sent = new Promise((resolve) => { started = resolve; });
+  const { sync, store } = soulFixture(() => ({
+    async getSoul() {
+      calls++;
+      if (calls === 1) { started(); await new Promise((resolve) => { release = resolve; }); }
+      return { revision: 3, displayName: 'old gateway' };
+    },
+  }));
+  await store.applyRemoteSoul({ revision: 2, displayName: 'old gateway' }, TEST_CONN.gatewayId);
+  const running = sync.reconcile('foreground', undefined, TEST_CONN);
+  await sent;
+  const queued = sync.reconcile('revision_hint', 3, TEST_CONN);
+  await sync.handleGatewayUnpaired(TEST_CONN.gatewayId);
+  release();
+  await Promise.all([running, queued]);
+  assert.equal(calls, 1);
+  assert.equal((await store.load()).syncedGatewayId, null);
+});
+
+test('a form submitting its original fields while editing a tagline keeps all untouched remote values', async () => {
+  const store = new domain.AgentSoulStore(createMemoryKv());
+  const form = { displayName: 'N'.repeat(80), userAddressing: 'U'.repeat(40), soulMarkdown: 'M'.repeat(32100) };
+  await store.applyRemoteSoul({ ...form, revision: 6 }, TEST_CONN.gatewayId);
+  const edited = await store.updateLocal({ ...form, tagline: 'new tagline', source: 'harmony_ui' });
+  for (const [field, original] of Object.entries(form)) assert.equal(edited.state[field].length, original.length, field);
+});
+
+test('a failed initial KV read releases the reconcile queue and preserves each caller result', { timeout: 3000 }, async () => {
+  const kv = createMemoryKv();
+  const read = kv.get;
+  let rejectRead, started;
+  const firstRead = new Promise((resolve) => { started = resolve; });
+  kv.get = async (key) => {
+    kv.get = read;
+    started();
+    return new Promise((_, reject) => { rejectRead = reject; });
+  };
+  const { sync } = soulFixture(() => ({ getSoul: async () => ({ revision: 5, displayName: 'new' }) }), kv);
+  const first = sync.reconcile('launch');
+  await firstRead;
+  const queued = sync.reconcile('foreground');
+  rejectRead(new Error('first preference read failed'));
+  await assert.rejects(first, /first preference read failed/);
+  assert.equal((await queued).syncedRevision, 5);
+  assert.equal((await sync.reconcile('revision_hint', 5)).displayName, 'new');
+});
+
+test('an empty cloud preset supersedes old local preset preferences after remote reset', async () => {
+  const kv = createMemoryKv({
+    agent_soul_avatar_prefs_v1: JSON.stringify({ preset: 'fox', customUri: '', spriteSheet: false }),
+  });
+  const appStorage = createAppStorageMock();
+  const { mod: gateway } = loadMacGatewayModule(() => { throw new Error('unexpected request'); }, kv);
+  const adapter = loadAgentSoulSyncModule(gateway, kv, appStorage);
+  const store = adapter.getAgentSoulSynchronizer().getStore();
+  await store.applyRemoteSoul({ revision: 4, avatarPresetId: '', isDefault: true }, TEST_CONN.gatewayId);
+  assert.equal((await adapter.loadAgentSoulAvatarPrefs()).preset, 'muse');
+  assert.equal(appStorage.get('agentSoulAvatarPreset'), 'muse');
+});
+
+test('first-connect seed remains pending on disk until its PUT is acknowledged', async () => {
+  let release, started;
+  const sent = new Promise((resolve) => { started = resolve; });
+  const { sync, store, kv } = soulFixture(() => ({
+    getSoul: async () => ({ revision: 0, displayName: 'Amber' }),
+    async putSoul(req) {
+      started();
+      await new Promise((resolve) => { release = resolve; });
+      return { ...req, revision: 1 };
+    },
+  }));
+  await store.updateLocal({ displayName: 'local seed', source: 'harmony_chat' });
+  const delivery = sync.reconcile('pair');
+  await sent;
+  const onDisk = await new domain.AgentSoulStore(kv).load();
+  release();
+  await delivery;
+  assert.equal(onDisk.pendingPush, true);
+  assert.equal(onDisk.syncedGatewayId, TEST_CONN.gatewayId);
+  assert.equal(onDisk.pendingPushSource, 'harmony_chat');
+});
+
+test('a failed preference write can be retried from the same store without losing the edit', async () => {
+  const kv = createMemoryKv();
+  const store = new domain.AgentSoulStore(kv);
+  const write = kv.put;
+  kv.put = async () => { kv.put = write; throw new Error('flush failed'); };
+  const edit = { displayName: 'offline edit', source: 'harmony_ui' };
+  await assert.rejects(store.updateLocal(edit), /flush failed/);
+  const retried = await store.updateLocal(edit);
+  assert.equal(retried.changed, true);
+  assert.equal((await new domain.AgentSoulStore(kv).load()).pendingPush, true);
+});
+
+test('simultaneous UI and chat patches persist both edits to the same persona', async () => {
+  const store = new domain.AgentSoulStore(createMemoryKv());
+  await store.load();
+  await Promise.all([
+    store.updateLocal({ tagline: 'edited in UI', source: 'harmony_ui' }),
+    store.updateLocal({ userAddressing: 'edited in chat', source: 'harmony_chat' }),
+  ]);
+  const result = await store.load(true);
+  assert.equal(result.tagline, 'edited in UI');
+  assert.equal(result.userAddressing, 'edited in chat');
+});
+
+test('a returning GET queued behind a local write cannot replace that unsent edit', async () => {
+  const store = new domain.AgentSoulStore(createMemoryKv());
+  await store.applyRemoteSoul({ revision: 2, displayName: 'original' }, TEST_CONN.gatewayId);
+  const sequenceAtRequest = store.getMutationSeq();
+  await Promise.all([
+    store.updateLocal({ displayName: 'unsent', source: 'harmony_chat' }),
+    store.applyRemoteSoul({ revision: 3, displayName: 'other device' }, TEST_CONN.gatewayId, sequenceAtRequest),
+  ]);
+  const result = await store.load(true);
+  assert.equal(result.displayName, 'unsent');
+  assert.equal(result.syncedRevision, 2);
+  assert.equal(result.pendingPush, true);
+});
+
+test('emoji at the Kotlin Soul DTO limit remain whole, and untouched cloud whitespace round-trips', async () => {
+  const store = new domain.AgentSoulStore(createMemoryKv());
+  const cloud = { revision: 6, displayName: 'Dr.  Amber', soulMarkdown: 'one\r\n  two' };
+  await store.applyRemoteSoul(cloud, TEST_CONN.gatewayId);
+  const result = await store.updateLocal({ tagline: 'a' + '🎉'.repeat(101), source: 'harmony_chat' });
+  assert.equal(result.state.tagline, 'a' + '🎉'.repeat(99));
+  assert.equal(result.state.displayName, cloud.displayName);
+  assert.equal((await store.load(true)).soulMarkdown, cloud.soulMarkdown);
+});

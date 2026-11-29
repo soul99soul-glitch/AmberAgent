@@ -213,7 +213,12 @@ describe('M3 协议头、能力协商、双账本隔离与折叠反应夹具 (§
     const persistedBlob = serializeMessageList(saved.messageNodes.map((n) => n.messages[0]));
     const reopened = parseMessageList(persistedBlob);
     assert.equal(reopened[1].replyTo?.eventId, 'local-msg-1');
-    assert.equal(findLoadedMessageIndexByReplyTo(reopened, reopened[1].replyTo!), 0);
+    assert.equal(findLoadedMessageIndexByReplyTo(reopened, reopened[1].replyTo!, 'conv-local'), 0);
+    assert.equal(findLoadedMessageIndexByReplyTo(reopened, reopened[1].replyTo!, 'forked-conv'), -1);
+    const cloudTwin = makeUIMessage('user', [], { id: localMsg.id, originRef: {
+      conversationId: 'conv-local', originLedgerId: 'cloud', eventId: localMsg.id,
+    } });
+    assert.equal(findLoadedMessageIndexByReplyTo([cloudTwin], reopened[1].replyTo!, 'conv-local'), -1);
 
     // 删除被引用消息后，引用方变为 unavailable 并清空缓存预览
     const afterMark = markReplyTargetsUnavailableInConversation(saved, {
@@ -304,7 +309,7 @@ describe('M3 心跳与自动表情设置 PATCH /v2/proactive/restraint 校验 (�
       },
     });
     assert.ok(summary !== null);
-    assert.equal(summary.restraint.autoReactionsEnabled, true);
+    assert.equal(summary.restraint.autoReactionsSupportedByServer, false);
     assert.equal(summary.restraint.heartbeatDigsToday, 3);
 
     // 仅改动 heartbeatIntervalMinutes → PATCH 只包含这 1 个键
@@ -323,10 +328,16 @@ describe('M3 心跳与自动表情设置 PATCH /v2/proactive/restraint 校验 (�
     assert.equal(buildProactiveRestraintPatch(summary.restraint, { heartbeatMaxDeliveriesPerDay: 6 }).ok, false);
     assert.equal(buildProactiveRestraintPatch(summary.restraint, { heartbeatIntervalMinutes: 10 }).ok, false);
 
-    // 切换自动表情开关 → 仅发送 autoReactionsEnabled
-    const patch2 = buildProactiveRestraintPatch(summary.restraint, { autoReactionsEnabled: false });
-    assert.equal(patch2.ok, true);
-    assert.deepEqual(patch2.changedKeys, ['autoReactionsEnabled']);
-    assert.deepEqual(patch2.patch, { autoReactionsEnabled: false });
+    // 当前 Cloud 的快照没有自动表情字段，PATCH 会忽略未知键。
+    const unsupported = buildProactiveRestraintPatch(summary.restraint, { autoReactionsEnabled: false });
+    assert.equal(unsupported.ok, false);
+    assert.deepEqual(unsupported.patch, {});
+    const supported = normalizeProactiveSummary({
+      restraint: { heartbeatIntervalMinutes: 30, autoReactionsEnabled: true },
+    });
+    assert.deepEqual(buildProactiveRestraintPatch(supported!.restraint, { autoReactionsEnabled: false }).patch,
+      { autoReactionsEnabled: false });
+    // 旧网关也有 summary 和 restraint，但尚未实现心跳。
+    assert.equal(normalizeProactiveSummary({ restraint: { quietHoursEnabled: true } }), null);
   });
 });

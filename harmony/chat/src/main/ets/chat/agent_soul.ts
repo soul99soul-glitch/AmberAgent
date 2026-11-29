@@ -135,25 +135,15 @@ const stripControlSingleLine = (raw: string): string =>
   raw.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
 
 const clampChars = (text: string, maxChars: number): string => {
-  const chars: string[] = Array.from(text);
-  return chars.length <= maxChars ? text : chars.slice(0, maxChars).join('');
+  if (text.length <= maxChars) return text;
+  // CloudSoulStore 使用 Kotlin String.take，以 UTF-16 计数；边界处保留完整代理对。
+  const lastUnit: number = text.charCodeAt(maxChars - 1);
+  return text.slice(0, lastUnit >= 0xd800 && lastUnit <= 0xdbff ? maxChars - 1 : maxChars);
 };
 
-// ===== 远端/读盘归一化(不截断,不变量 I4) =====
-
-const sanitizeUnclampedDisplayName = (raw: string): string => {
-  const cleaned: string = stripControlSingleLine(raw);
-  return cleaned.length === 0 ? DEFAULT_AGENT_SOUL_NAME : cleaned;
-};
-
-const sanitizeUnclampedTagline = (raw: string): string => stripControlSingleLine(raw);
-
-const sanitizeUnclampedMarkdown = (raw: string): string =>
-  raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-
-const sanitizeUnclampedUserAddressing = (raw: string): string => stripControlSingleLine(raw);
-
-const sanitizeUnclampedAvatarPresetId = (raw: string): string => stripControlSingleLine(raw);
+// 远端和本机存档保留原文。用户只改签名时，后续 PUT 也不能改写其他字段的空白。
+const readSoulText = (value: string | undefined, fallback: string = ''): string =>
+  typeof value === 'string' && value.length > 0 ? value : fallback;
 
 // ===== 用户输入归一化(按统一上限 clamp: 64/200/32_000/32/48) =====
 
@@ -170,7 +160,7 @@ export const normalizeAgentSoulTagline = (raw: string): string => {
 };
 
 export const normalizeAgentSoulMarkdown = (raw: string): string => {
-  const normalized: string = sanitizeUnclampedMarkdown(raw);
+  const normalized: string = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (normalized.length === 0) return '';
   return clampChars(normalized, MAX_AGENT_SOUL_MARKDOWN_CHARS);
 };
@@ -186,6 +176,10 @@ export const normalizeAgentSoulAvatarPresetId = (raw: string): string => {
   if (cleaned.length === 0) return '';
   return clampChars(cleaned, MAX_AGENT_SOUL_AVATAR_PRESET_CHARS);
 };
+
+// 两处人设表单都会回传未改字段，仅规范化实际修改的内容。
+const changedInput = (input: string | undefined, current: string, normalize: (raw: string) => string): string =>
+  typeof input === 'string' && input !== current ? normalize(input) : current;
 
 export const computeIsAgentSoulDefault = (
   displayName: string,
@@ -306,19 +300,11 @@ const normalizeHistoryList = (
   const result: AgentSoulHistoryEntry[] = [];
   for (const item of rawList) {
     if (item === null || item === undefined || typeof item !== 'object') continue;
-    const displayName: string = sanitizeUnclampedDisplayName(
-      typeof item.displayName === 'string' ? item.displayName : DEFAULT_AGENT_SOUL_NAME,
-    );
-    const tagline: string = sanitizeUnclampedTagline(typeof item.tagline === 'string' ? item.tagline : '');
-    const soulMarkdown: string = sanitizeUnclampedMarkdown(
-      typeof item.soulMarkdown === 'string' ? item.soulMarkdown : '',
-    );
-    const userAddressing: string = sanitizeUnclampedUserAddressing(
-      typeof item.userAddressing === 'string' ? item.userAddressing : '',
-    );
-    const avatarPresetId: string = sanitizeUnclampedAvatarPresetId(
-      typeof item.avatarPresetId === 'string' ? item.avatarPresetId : '',
-    );
+    const displayName: string = readSoulText(item.displayName, DEFAULT_AGENT_SOUL_NAME);
+    const tagline: string = readSoulText(item.tagline);
+    const soulMarkdown: string = readSoulText(item.soulMarkdown);
+    const userAddressing: string = readSoulText(item.userAddressing);
+    const avatarPresetId: string = readSoulText(item.avatarPresetId);
     if (computeIsAgentSoulDefault(displayName, tagline, soulMarkdown, userAddressing, avatarPresetId)) continue;
     const candidate: PersonaContentTuple = {
       displayName, tagline, soulMarkdown, userAddressing, avatarPresetId,
@@ -429,19 +415,11 @@ const normalizeConflictReason = (raw: string | undefined): AgentSoulConflictReas
 
 const parseConflictBackup = (raw: PersistedAgentSoulDraftJson | null | undefined): AgentSoulDraft | null => {
   if (raw === null || raw === undefined || typeof raw !== 'object') return null;
-  const displayName: string = sanitizeUnclampedDisplayName(
-    typeof raw.displayName === 'string' ? raw.displayName : DEFAULT_AGENT_SOUL_NAME,
-  );
-  const tagline: string = sanitizeUnclampedTagline(typeof raw.tagline === 'string' ? raw.tagline : '');
-  const soulMarkdown: string = sanitizeUnclampedMarkdown(
-    typeof raw.soulMarkdown === 'string' ? raw.soulMarkdown : '',
-  );
-  const userAddressing: string = sanitizeUnclampedUserAddressing(
-    typeof raw.userAddressing === 'string' ? raw.userAddressing : '',
-  );
-  const avatarPresetId: string = sanitizeUnclampedAvatarPresetId(
-    typeof raw.avatarPresetId === 'string' ? raw.avatarPresetId : '',
-  );
+  const displayName: string = readSoulText(raw.displayName, DEFAULT_AGENT_SOUL_NAME);
+  const tagline: string = readSoulText(raw.tagline);
+  const soulMarkdown: string = readSoulText(raw.soulMarkdown);
+  const userAddressing: string = readSoulText(raw.userAddressing);
+  const avatarPresetId: string = readSoulText(raw.avatarPresetId);
   const isDefault: boolean = computeIsAgentSoulDefault(
     displayName, tagline, soulMarkdown, userAddressing, avatarPresetId,
   );
@@ -474,19 +452,11 @@ export const parseAgentSoulState = (raw: string | null): AgentSoulState => {
     const parsed: PersistedAgentSoulJson = JSON.parse(raw) as PersistedAgentSoulJson;
     if (parsed === null || typeof parsed !== 'object') return defaultAgentSoulState();
     // 读盘不截断,保留此前从远端同步下来的完整内容(不变量 I4)
-    const displayName: string = sanitizeUnclampedDisplayName(
-      typeof parsed.displayName === 'string' ? parsed.displayName : DEFAULT_AGENT_SOUL_NAME,
-    );
-    const tagline: string = sanitizeUnclampedTagline(typeof parsed.tagline === 'string' ? parsed.tagline : '');
-    const soulMarkdown: string = sanitizeUnclampedMarkdown(
-      typeof parsed.soulMarkdown === 'string' ? parsed.soulMarkdown : '',
-    );
-    const userAddressing: string = sanitizeUnclampedUserAddressing(
-      typeof parsed.userAddressing === 'string' ? parsed.userAddressing : '',
-    );
-    const avatarPresetId: string = sanitizeUnclampedAvatarPresetId(
-      typeof parsed.avatarPresetId === 'string' ? parsed.avatarPresetId : '',
-    );
+    const displayName: string = readSoulText(parsed.displayName, DEFAULT_AGENT_SOUL_NAME);
+    const tagline: string = readSoulText(parsed.tagline);
+    const soulMarkdown: string = readSoulText(parsed.soulMarkdown);
+    const userAddressing: string = readSoulText(parsed.userAddressing);
+    const avatarPresetId: string = readSoulText(parsed.avatarPresetId);
     const isDefault: boolean = computeIsAgentSoulDefault(
       displayName, tagline, soulMarkdown, userAddressing, avatarPresetId,
     );
@@ -543,6 +513,13 @@ export class AgentSoulStore {
   private readonly storageKey: string;
   private cached: AgentSoulState | null = null;
   private mutationSeq: number = 0;
+  private pendingWrite: Promise<void> = Promise.resolve();
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const result: Promise<T> = this.pendingWrite.then(operation);
+    this.pendingWrite = result.then((): void => {}, (): void => {});
+    return result;
+  }
 
   constructor(kv: KeyValueStore, storageKey: string = AGENT_SOUL_STORAGE_KEY) {
     this.kv = kv;
@@ -553,7 +530,11 @@ export class AgentSoulStore {
     return this.mutationSeq;
   }
 
-  async load(forceReload: boolean = false): Promise<AgentSoulState> {
+  load(forceReload: boolean = false): Promise<AgentSoulState> {
+    return this.serialize(() => this.read(forceReload));
+  }
+
+  private async read(forceReload: boolean = false): Promise<AgentSoulState> {
     if (this.cached !== null && !forceReload) {
       return cloneAgentSoulState(this.cached);
     }
@@ -570,29 +551,27 @@ export class AgentSoulStore {
   private async saveInternal(next: AgentSoulState): Promise<AgentSoulState> {
     const normalized: AgentSoulState = cloneAgentSoulState(next);
     normalized.localLastSyncedRevision = normalized.syncedRevision;
-    this.cached = normalized;
     await this.kv.put(this.storageKey, serializeAgentSoulState(normalized));
+    this.cached = normalized;
     return cloneAgentSoulState(normalized);
   }
 
-  async updateLocal(patch: AgentSoulUpdatePatch): Promise<AgentSoulMutationResult> {
-    const current: AgentSoulState = await this.load();
+  updateLocal(patch: AgentSoulUpdatePatch): Promise<AgentSoulMutationResult> {
+    return this.serialize(() => this.writeLocal(patch));
+  }
+
+  private async writeLocal(patch: AgentSoulUpdatePatch): Promise<AgentSoulMutationResult> {
+    const current: AgentSoulState = await this.read();
     // 仅对本次用户输入字段做 clamp;未传入字段保持 current 原值,避免破坏远端超长内容(不变量 I4)
-    const nextDisplayName: string = patch.displayName !== undefined && patch.displayName !== null
-      ? normalizeAgentSoulDisplayName(patch.displayName)
-      : current.displayName;
-    const nextTagline: string = patch.tagline !== undefined && patch.tagline !== null
-      ? normalizeAgentSoulTagline(patch.tagline)
-      : current.tagline;
-    const nextSoulMarkdown: string = patch.soulMarkdown !== undefined && patch.soulMarkdown !== null
-      ? normalizeAgentSoulMarkdown(patch.soulMarkdown)
-      : current.soulMarkdown;
-    const nextUserAddressing: string = patch.userAddressing !== undefined && patch.userAddressing !== null
-      ? normalizeAgentSoulUserAddressing(patch.userAddressing)
-      : current.userAddressing;
-    const nextAvatarPresetId: string = patch.avatarPresetId !== undefined && patch.avatarPresetId !== null
-      ? normalizeAgentSoulAvatarPresetId(patch.avatarPresetId)
-      : current.avatarPresetId;
+    const nextDisplayName: string = changedInput(patch.displayName, current.displayName, normalizeAgentSoulDisplayName);
+    const nextTagline: string = changedInput(patch.tagline, current.tagline, normalizeAgentSoulTagline);
+    const nextSoulMarkdown: string = changedInput(patch.soulMarkdown, current.soulMarkdown, normalizeAgentSoulMarkdown);
+    const nextUserAddressing: string = changedInput(
+      patch.userAddressing, current.userAddressing, normalizeAgentSoulUserAddressing,
+    );
+    const nextAvatarPresetId: string = changedInput(
+      patch.avatarPresetId, current.avatarPresetId, normalizeAgentSoulAvatarPresetId,
+    );
 
     const nextContent: PersonaContentTuple = {
       displayName: nextDisplayName,
@@ -628,20 +607,28 @@ export class AgentSoulStore {
       pendingPush: true,
       pendingPushSource: nextSource,
       syncedGatewayId: current.syncedGatewayId,
-      originGatewayId: nextIsDefault ? null : current.syncedGatewayId,
+      originGatewayId: nextIsDefault ? null : (current.syncedGatewayId ?? current.originGatewayId),
       conflictBackup: cloneDraft(current.conflictBackup),
     };
-    this.mutationSeq++;
     const saved: AgentSoulState = await this.saveInternal(next);
+    this.mutationSeq++;
     return { state: saved, changed: true };
   }
 
-  async restoreHistory(
+  restoreHistory(
     snapshotId: string,
     source: string = 'harmony_ui',
     nowMs?: number,
   ): Promise<AgentSoulMutationResult> {
-    const current: AgentSoulState = await this.load();
+    return this.serialize(() => this.writeHistoryRestore(snapshotId, source, nowMs));
+  }
+
+  private async writeHistoryRestore(
+    snapshotId: string,
+    source: string = 'harmony_ui',
+    nowMs?: number,
+  ): Promise<AgentSoulMutationResult> {
+    const current: AgentSoulState = await this.read();
     const targetId: string = snapshotId.trim();
     const found: AgentSoulHistoryEntry | undefined = current.history.find(
       (item: AgentSoulHistoryEntry): boolean => item.id === targetId,
@@ -677,19 +664,26 @@ export class AgentSoulStore {
       pendingPush: true,
       pendingPushSource: nextSource,
       syncedGatewayId: current.syncedGatewayId,
-      originGatewayId: nextIsDefault ? null : current.syncedGatewayId,
+      originGatewayId: nextIsDefault ? null : (current.syncedGatewayId ?? current.originGatewayId),
       conflictBackup: cloneDraft(current.conflictBackup),
     };
-    this.mutationSeq++;
     const saved: AgentSoulState = await this.saveInternal(next);
+    this.mutationSeq++;
     return { state: saved, changed: true };
   }
 
-  async resetToDefault(
+  resetToDefault(
     source: string = 'harmony_ui',
     nowMs?: number,
   ): Promise<AgentSoulMutationResult> {
-    const current: AgentSoulState = await this.load();
+    return this.serialize(() => this.writeDefault(source, nowMs));
+  }
+
+  private async writeDefault(
+    source: string = 'harmony_ui',
+    nowMs?: number,
+  ): Promise<AgentSoulMutationResult> {
+    const current: AgentSoulState = await this.read();
     if (current.isDefault) {
       return { state: current, changed: false };
     }
@@ -715,8 +709,8 @@ export class AgentSoulStore {
       originGatewayId: null,
       conflictBackup: cloneDraft(current.conflictBackup),
     };
-    this.mutationSeq++;
     const saved: AgentSoulState = await this.saveInternal(next);
+    this.mutationSeq++;
     return { state: saved, changed: true };
   }
 
@@ -724,11 +718,18 @@ export class AgentSoulStore {
    * "恢复本机版本"(§3.1):把 conflictBackup 写回本地、清空备份槽、置 pendingPush=true,
    * syncedRevision 保持最新服务端值,随后走 reconcile(此时 baseRevision 为最新值)。
    */
-  async restoreConflictBackup(
+  restoreConflictBackup(
     source: string = 'harmony_ui',
     nowMs?: number,
   ): Promise<AgentSoulMutationResult> {
-    const current: AgentSoulState = await this.load();
+    return this.serialize(() => this.writeBackupRestore(source, nowMs));
+  }
+
+  private async writeBackupRestore(
+    source: string = 'harmony_ui',
+    nowMs?: number,
+  ): Promise<AgentSoulMutationResult> {
+    const current: AgentSoulState = await this.read();
     const backup: AgentSoulDraft | null = current.conflictBackup;
     if (backup === null) {
       return { state: current, changed: false };
@@ -755,96 +756,107 @@ export class AgentSoulStore {
       history: nextHistory,
       syncedRevision: current.syncedRevision,
       localLastSyncedRevision: current.syncedRevision,
-      pendingPush: contentChanged,
+      pendingPush: contentChanged || current.pendingPush,
       pendingPushSource: nextSource,
       syncedGatewayId: current.syncedGatewayId,
-      originGatewayId: nextIsDefault ? null : current.syncedGatewayId,
+      originGatewayId: nextIsDefault ? null : (current.syncedGatewayId ?? current.originGatewayId),
       conflictBackup: null,
     };
-    if (contentChanged) {
-      this.mutationSeq++;
-    }
     const saved: AgentSoulState = await this.saveInternal(next);
+    if (contentChanged) this.mutationSeq++;
     return { state: saved, changed: contentChanged };
   }
 
-  async dismissConflictBackup(): Promise<AgentSoulState> {
-    const current: AgentSoulState = await this.load();
-    if (current.conflictBackup === null) return current;
-    const next: AgentSoulState = cloneAgentSoulState(current);
-    next.conflictBackup = null;
-    return this.saveInternal(next);
+  dismissConflictBackup(): Promise<AgentSoulState> {
+    return this.serialize(async () => {
+      const current: AgentSoulState = await this.read();
+      if (current.conflictBackup === null) return current;
+      const next: AgentSoulState = cloneAgentSoulState(current);
+      next.conflictBackup = null;
+      return this.saveInternal(next);
+    });
   }
 
-  async clearPendingPush(): Promise<AgentSoulState> {
-    const current: AgentSoulState = await this.load();
-    if (!current.pendingPush) return current;
-    const next: AgentSoulState = cloneAgentSoulState(current);
-    next.pendingPush = false;
-    return this.saveInternal(next);
+  clearPendingPush(expectedMutationSeq?: number): Promise<AgentSoulState> {
+    return this.serialize(async () => {
+      const current: AgentSoulState = await this.read();
+      if (!current.pendingPush || (expectedMutationSeq !== undefined && expectedMutationSeq !== this.mutationSeq)) return current;
+      const next: AgentSoulState = cloneAgentSoulState(current);
+      next.pendingPush = false;
+      return this.saveInternal(next);
+    });
   }
 
-  async markPendingPush(source?: string): Promise<AgentSoulState> {
-    const current: AgentSoulState = await this.load();
-    const nextSource: string = source !== undefined && source.trim().length > 0
-      ? source.trim()
-      : current.pendingPushSource;
-    if (current.pendingPush && current.pendingPushSource === nextSource) return current;
-    const next: AgentSoulState = cloneAgentSoulState(current);
-    next.pendingPush = true;
-    next.pendingPushSource = nextSource;
-    return this.saveInternal(next);
+  markPendingPush(source?: string): Promise<AgentSoulState> {
+    return this.serialize(async () => {
+      const current: AgentSoulState = await this.read();
+      const nextSource: string = source !== undefined && source.trim().length > 0
+        ? source.trim()
+        : current.pendingPushSource;
+      if (current.pendingPush && current.pendingPushSource === nextSource) return current;
+      const next: AgentSoulState = cloneAgentSoulState(current);
+      next.pendingPush = true;
+      next.pendingPushSource = nextSource;
+      return this.saveInternal(next);
+    });
   }
 
   /**
    * 解绑当前网关时清理已同步网关归属、游标与 pendingPush;若当前存在未标来源的非默认人设,
    * 记录 originGatewayId,防止后续连接到空白新网关时把旧网关人设反向播种过去。
    */
-  async handleGatewayUnpaired(previousGatewayId?: string): Promise<AgentSoulState> {
-    const current: AgentSoulState = await this.load();
-    const previous: string | null = current.syncedGatewayId ??
-      (current.syncedRevision > 0 ? normalizeGatewayId(previousGatewayId) : null);
-    if (previous === null && current.syncedRevision > 0 && !current.isDefault) {
-      if (!current.pendingPush) return current;
-      const cleared: AgentSoulState = cloneAgentSoulState(current);
-      cleared.pendingPush = false;
-      return this.saveInternal(cleared);
-    }
-    const nextOrigin: string | null = !current.isDefault ? (current.originGatewayId ?? previous) : null;
-    if (
-      current.syncedGatewayId === null
-      && current.syncedRevision === 0
-      && !current.pendingPush
-      && nextOrigin === current.originGatewayId
-    ) {
-      return current;
-    }
-    const next: AgentSoulState = cloneAgentSoulState(current);
-    next.syncedGatewayId = null;
-    next.originGatewayId = nextOrigin;
-    next.syncedRevision = 0;
-    next.localLastSyncedRevision = 0;
-    next.pendingPush = false;
-    return this.saveInternal(next);
+  handleGatewayUnpaired(previousGatewayId?: string): Promise<AgentSoulState> {
+    return this.serialize(async () => {
+      const current: AgentSoulState = await this.read();
+      const previous: string | null = current.syncedGatewayId ??
+        (current.syncedRevision > 0 ? normalizeGatewayId(previousGatewayId) : null);
+      if (previous === null && current.syncedRevision > 0 && !current.isDefault) {
+        if (!current.pendingPush) return current;
+        const cleared: AgentSoulState = cloneAgentSoulState(current);
+        cleared.pendingPush = false;
+        return this.saveInternal(cleared);
+      }
+      const nextOrigin: string | null = !current.isDefault ? (current.originGatewayId ?? previous) : null;
+      if (
+        current.syncedGatewayId === null
+        && current.syncedRevision === 0
+        && !current.pendingPush
+        && nextOrigin === current.originGatewayId
+      ) {
+        return current;
+      }
+      const next: AgentSoulState = cloneAgentSoulState(current);
+      next.syncedGatewayId = null;
+      next.originGatewayId = nextOrigin;
+      next.syncedRevision = 0;
+      next.localLastSyncedRevision = 0;
+      next.pendingPush = false;
+      return this.saveInternal(next);
+    });
   }
 
   /**
    * 切换到新网关时重置同步游标,并标记此前人设所属的 originGatewayId。
    */
-  async prepareForGateway(gatewayId: string | null | undefined): Promise<AgentSoulState> {
-    const targetId: string | null = normalizeGatewayId(gatewayId);
-    const current: AgentSoulState = await this.load();
-    if (targetId === null || current.syncedGatewayId === targetId) return current;
-    const nextOrigin: string | null = (
-      current.syncedGatewayId !== null && current.originGatewayId === null && !current.isDefault
-    ) ? current.syncedGatewayId : current.originGatewayId;
+  prepareForGateway(gatewayId: string | null | undefined, seedLocal: boolean = false): Promise<AgentSoulState> {
+    return this.serialize(async () => {
+      const target: string | null = normalizeGatewayId(gatewayId);
+      const current: AgentSoulState = await this.read();
+      if (target === null || (current.syncedGatewayId === target && !seedLocal)) return current;
+      const next: AgentSoulState = this.stateForGateway(current, target);
+      next.pendingPush = seedLocal;
+      return this.saveInternal(next);
+    });
+  }
+
+  private stateForGateway(current: AgentSoulState, target: string): AgentSoulState {
     const next: AgentSoulState = cloneAgentSoulState(current);
-    next.syncedGatewayId = targetId;
-    next.originGatewayId = nextOrigin;
+    next.syncedGatewayId = target;
+    if (!next.isDefault && next.originGatewayId === null) next.originGatewayId = current.syncedGatewayId;
     next.syncedRevision = 0;
     next.localLastSyncedRevision = 0;
     next.pendingPush = false;
-    return this.saveInternal(next);
+    return next;
   }
 
   private canBootstrapToUninitializedGateway(state: AgentSoulState, gatewayId: string | null): boolean {
@@ -867,19 +879,19 @@ export class AgentSoulStore {
       : current.syncedRevision;
     // 远端内容一律不截断(不变量 I4)
     const displayName: string = typeof remote.displayName === 'string'
-      ? sanitizeUnclampedDisplayName(remote.displayName)
+      ? readSoulText(remote.displayName, DEFAULT_AGENT_SOUL_NAME)
       : (preserveCurrentFieldsWhenOmitted ? current.displayName : DEFAULT_AGENT_SOUL_NAME);
     const tagline: string = typeof remote.tagline === 'string'
-      ? sanitizeUnclampedTagline(remote.tagline)
+      ? remote.tagline
       : (preserveCurrentFieldsWhenOmitted ? current.tagline : '');
     const soulMarkdown: string = typeof remote.soulMarkdown === 'string'
-      ? sanitizeUnclampedMarkdown(remote.soulMarkdown)
+      ? remote.soulMarkdown
       : (preserveCurrentFieldsWhenOmitted ? current.soulMarkdown : '');
     const userAddressing: string = typeof remote.userAddressing === 'string'
-      ? sanitizeUnclampedUserAddressing(remote.userAddressing)
+      ? remote.userAddressing
       : (preserveCurrentFieldsWhenOmitted ? current.userAddressing : '');
     const avatarPresetId: string = typeof remote.avatarPresetId === 'string'
-      ? sanitizeUnclampedAvatarPresetId(remote.avatarPresetId)
+      ? remote.avatarPresetId
       : (preserveCurrentFieldsWhenOmitted ? current.avatarPresetId : '');
     const computedDefault: boolean = computeIsAgentSoulDefault(
       displayName, tagline, soulMarkdown, userAddressing, avatarPresetId,
@@ -933,12 +945,24 @@ export class AgentSoulStore {
    *     3) 云端 rev>0 & 本机自定义且从没与该网关同步过(syncedRevision==0)且内容不同 → 采用云端,本机进 conflictBackup;
    *   - applyRemote 不截断、不置 pendingPush、不覆盖既有 conflictBackup。
    */
-  async applyRemoteSoul(
+  applyRemoteSoul(
     remote: RemoteAgentSoulPayload,
     gatewayId?: string | null,
+    expectedMutationSeq?: number,
+  ): Promise<AgentSoulRemoteApplyResult> {
+    return this.serialize(() => this.acceptRemote(remote, gatewayId, expectedMutationSeq));
+  }
+
+  private async acceptRemote(
+    remote: RemoteAgentSoulPayload,
+    gatewayId?: string | null,
+    expectedMutationSeq?: number,
   ): Promise<AgentSoulRemoteApplyResult> {
     const incomingGatewayId: string | null = normalizeGatewayId(gatewayId);
-    let current: AgentSoulState = await this.load();
+    let current: AgentSoulState = await this.read();
+    if (expectedMutationSeq !== undefined && expectedMutationSeq !== this.mutationSeq) {
+      return { state: current, applied: false, shouldSeedRemote: false, conflictBackedUp: false };
+    }
     const remoteRevision: number = typeof remote.revision === 'number' && Number.isFinite(remote.revision)
       ? Math.max(0, Math.floor(remote.revision))
       : 0;
@@ -947,8 +971,8 @@ export class AgentSoulStore {
       return { state: current, applied: false, shouldSeedRemote: false, conflictBackedUp: false };
     }
     const switchingGateway: boolean = incomingGatewayId !== null && current.syncedGatewayId !== incomingGatewayId;
-    if (switchingGateway) {
-      current = await this.prepareForGateway(incomingGatewayId);
+    if (incomingGatewayId !== null && switchingGateway) {
+      current = this.stateForGateway(current, incomingGatewayId);
     }
     const effectiveGatewayId: string | null = incomingGatewayId ?? current.syncedGatewayId;
     const fromOtherGateway: boolean = !current.isDefault
@@ -995,7 +1019,7 @@ export class AgentSoulStore {
       if (this.canBootstrapToUninitializedGateway(current, effectiveGatewayId)) {
         return { state: current, applied: false, shouldSeedRemote: true, conflictBackedUp: false };
       }
-      if (current.pendingPush || current.syncedGatewayId !== effectiveGatewayId) {
+      if (switchingGateway || current.pendingPush || current.syncedRevision !== 0) {
         const aligned: AgentSoulState = cloneAgentSoulState(current);
         aligned.syncedGatewayId = effectiveGatewayId;
         aligned.syncedRevision = 0;
@@ -1008,19 +1032,11 @@ export class AgentSoulStore {
     }
 
     // 云端 rev > 0: 预解析远端内容(不截断)
-    const remoteDisplayName: string = sanitizeUnclampedDisplayName(
-      typeof remote.displayName === 'string' ? remote.displayName : DEFAULT_AGENT_SOUL_NAME,
-    );
-    const remoteTagline: string = sanitizeUnclampedTagline(typeof remote.tagline === 'string' ? remote.tagline : '');
-    const remoteMarkdown: string = sanitizeUnclampedMarkdown(
-      typeof remote.soulMarkdown === 'string' ? remote.soulMarkdown : '',
-    );
-    const remoteUserAddressing: string = sanitizeUnclampedUserAddressing(
-      typeof remote.userAddressing === 'string' ? remote.userAddressing : '',
-    );
-    const remoteAvatarPresetId: string = sanitizeUnclampedAvatarPresetId(
-      typeof remote.avatarPresetId === 'string' ? remote.avatarPresetId : '',
-    );
+    const remoteDisplayName: string = readSoulText(remote.displayName, DEFAULT_AGENT_SOUL_NAME);
+    const remoteTagline: string = readSoulText(remote.tagline);
+    const remoteMarkdown: string = readSoulText(remote.soulMarkdown);
+    const remoteUserAddressing: string = readSoulText(remote.userAddressing);
+    const remoteAvatarPresetId: string = readSoulText(remote.avatarPresetId);
     const remoteContent: PersonaContentTuple = {
       displayName: remoteDisplayName,
       tagline: remoteTagline,
@@ -1054,29 +1070,39 @@ export class AgentSoulStore {
    *   - 本机草稿写入独立 conflictBackup 槽(不被远端 history 覆盖);
    *   - 应用云端 current(不截断,不置 pendingPush,不自动重推)。
    */
-  async applyConflictFromPut(
+  applyConflictFromPut(
     remoteCurrent: RemoteAgentSoulPayload,
     gatewayId?: string | null,
   ): Promise<AgentSoulState> {
-    const current: AgentSoulState = await this.load();
-    const effectiveGatewayId: string | null = normalizeGatewayId(gatewayId) ?? current.syncedGatewayId;
-    const backup: AgentSoulDraft = buildConflictBackupFromState(current, 'conflict_409');
-    const next: AgentSoulState = this.buildStateFromRemotePayload(
-      current, remoteCurrent, effectiveGatewayId, backup, false,
-    );
-    return this.saveInternal(next);
+    return this.serialize(async () => {
+      const current: AgentSoulState = await this.read();
+      const effectiveGatewayId: string | null = normalizeGatewayId(gatewayId) ?? current.syncedGatewayId;
+      const backup: AgentSoulDraft = buildConflictBackupFromState(current, 'conflict_409');
+      const next: AgentSoulState = this.buildStateFromRemotePayload(
+        current, remoteCurrent, effectiveGatewayId, backup, false,
+      );
+      return this.saveInternal(next);
+    });
   }
 
   /**
    * 记录本地发起 PUT /v2/soul 成功后服务端返回的状态(§3.1: 200 → applyRemote(resp); pendingPush=false)。
    * 若在 PUT 飞行期间本地又发生了新编辑(expectedMutationSeq 失配),仅推进 syncedRevision 并保留新本地草稿与 pendingPush。
    */
-  async markSyncedFromPut(
+  markSyncedFromPut(
     remote: RemoteAgentSoulPayload,
     gatewayId?: string | null,
     expectedMutationSeq?: number,
   ): Promise<AgentSoulState> {
-    const current: AgentSoulState = await this.load();
+    return this.serialize(() => this.acceptAcknowledgement(remote, gatewayId, expectedMutationSeq));
+  }
+
+  private async acceptAcknowledgement(
+    remote: RemoteAgentSoulPayload,
+    gatewayId?: string | null,
+    expectedMutationSeq?: number,
+  ): Promise<AgentSoulState> {
+    const current: AgentSoulState = await this.read();
     const effectiveGatewayId: string | null = normalizeGatewayId(gatewayId) ?? current.syncedGatewayId;
     const rawRev: number = typeof remote.revision === 'number' && Number.isFinite(remote.revision)
       ? Math.max(0, Math.floor(remote.revision))

@@ -44,7 +44,9 @@ describe('parsePendingQueue(ignoreUnknownKeys + 默认值)', () => {
   it('round-trip 保持 answer/mode/createdAtMs/parts', () => {
     const src: PendingUserMessage[] = [
       msg('a', '甲', 'FOLLOWUP', true, 1),
-      msg('b', '乙', 'STEER', false, 2),
+      { ...msg('b', '乙', 'STEER', false, 2), replyTo: {
+        conversationId: 'conv', originLedgerId: 'local', eventId: 'old', role: 'assistant', preview: '原文',
+      } },
       { ...msg('c', '丙'), parts: [{ type: 'image', url: 'data:image/png;base64,xx', metadata: null }] },
     ];
     const out: PendingUserMessage[] = parsePendingQueue(serializePendingQueue(src), () => 999);

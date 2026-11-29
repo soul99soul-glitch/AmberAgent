@@ -11,7 +11,7 @@ import type {
 } from '@amber/chat-domain';
 
 import {
-  appendMemoryRecord, deleteMemoryRecord, tombstoneMemoryRecord, filterActiveMemoryRecords, memoriesOfAssistant,
+  appendMemoryRecord, tombstoneMemoryRecord, filterActiveMemoryRecords, memoriesOfAssistant,
   memoryRecordToAssistantMemory, touchMemoryRecords, updateMemoryRecordContent,
   applyMemoryExtractionActions, reinforceMemoryRecords, restoreMemoryRecord, isMemoryActive, makeMemoryEvent,
   applyMemoryTopicSuggestions, makeMemoryRecord, pruneMemoryTopics, memoryProfileSources, buildMemoryProfile,
@@ -149,9 +149,10 @@ export class MemoryDocumentRefreshError extends Error {
 
 // The successful source commit is never rolled back after a derived file failure.
 const saveRecords = async (snapshot: MemorySnapshot, records: MemoryRecord[],
-  topicResult: MemoryTopicApplyResult | null = null): Promise<void> => {
+  notifySync: boolean = false, topicResult: MemoryTopicApplyResult | null = null): Promise<void> => {
   const next: MemoryRecord[] = pruneMemoryTopics(records, Date.now()).records;
   await writeAll(snapshot, next);
+  if (notifySync) notifyLocalMemoryMutation();
   publishMemoryRevision();
   try {
     const profile: MemoryProfile | null = await refreshMemoryProfile(next, Date.now());
@@ -224,7 +225,7 @@ const readAllLiveForWrite = async (): Promise<MemoryRecord[]> =>
 
 // I2: fromSync 专用的静默写库通道，不置 dirty、不触发本地变更监听
 const saveRecordsFromSync = async (snapshot: MemorySnapshot, records: MemoryRecord[]): Promise<void> => {
-  const next: MemoryRecord[] = pruneMemoryTopics(records, Date.now()).records;
+  const next: MemoryRecord[] = pruneMemoryTopics(records, Date.now(), snapshot.records).records;
   await writeAll(snapshot, next);
   publishMemoryRevision();
   try {
@@ -236,7 +237,7 @@ const saveRecordsFromSync = async (snapshot: MemorySnapshot, records: MemoryReco
 };
 
 export const getMemorySyncStorePort = (): MemorySyncStorePort => ({
-  readAllIncludingTombstones: readAll,
+  readAllIncludingTombstones: readAllForWrite,
   mutateFromSync: <T>(
     mutator: (records: MemoryRecord[], allocateId: () => number) => MemorySyncStoreMutation<T>,
   ): Promise<T> => enqueueWrite(async (): Promise<T> => {
@@ -278,8 +279,7 @@ const addMemory = (params: MemoryAddParams): Promise<MemoryRecord> =>
   enqueueWrite(async (): Promise<MemoryRecord> => {
     const snapshot: MemorySnapshot = await readSnapshotForWrite();
     const out = appendMemoryRecord(snapshot.records, params, Date.now(), allocateMemoryId(snapshot));
-    await saveRecords(snapshot, out.records);
-    notifyLocalMemoryMutation();
+    await saveRecords(snapshot, out.records, true);
     return out.record;
   });
 
@@ -288,8 +288,7 @@ const updateContent = (id: number, content: string): Promise<MemoryRecord> =>
   enqueueWrite(async (): Promise<MemoryRecord> => {
     const snapshot: MemorySnapshot = await readSnapshotForWrite();
     const out = updateMemoryRecordContent(snapshot.records, id, content, Date.now());
-    await saveRecords(snapshot, out.records);
-    notifyLocalMemoryMutation();
+    await saveRecords(snapshot, out.records, true);
     return out.record;
   });
 
@@ -299,8 +298,7 @@ const deleteMemory = (id: number): Promise<void> =>
     const snapshot: MemorySnapshot = await readSnapshotForWrite();
     const next: MemoryRecord[] = tombstoneMemoryRecord(snapshot.records, id, Date.now());
     if (next !== snapshot.records) {
-      await saveRecords(snapshot, next);
-      notifyLocalMemoryMutation();
+      await saveRecords(snapshot, next, true);
     }
   });
 
@@ -331,8 +329,7 @@ const updatePinned = (id: number, pinned: boolean): Promise<MemoryRecord> =>
     };
     const next: MemoryRecord[] = [...all];
     next[index] = updated;
-    await saveRecords(snapshot, next);
-    if (changed) notifyLocalMemoryMutation();
+    await saveRecords(snapshot, next, changed);
     return updated;
   });
 
@@ -364,8 +361,7 @@ const updateLocalOnly = (id: number, localOnly: boolean): Promise<MemoryRecord> 
     };
     const next: MemoryRecord[] = [...all];
     next[index] = updated;
-    await saveRecords(snapshot, next);
-    if (!localOnly && shouldDirty) notifyLocalMemoryMutation();
+    await saveRecords(snapshot, next, shouldDirty);
     return updated;
   });
 
@@ -472,8 +468,7 @@ const applyExtractionActions = (actions: MemoryExtractionAction[], now: number, 
     const out: MemoryExtractionApplyResult = applyMemoryExtractionActions(snapshot.records, actions,
       Math.max(now, Date.now()), (): number => allocateMemoryId(snapshot));
     if (out.changed) {
-      await saveRecords(snapshot, out.records);
-      notifyLocalMemoryMutation();
+      await saveRecords(snapshot, out.records, true);
     }
     return out;
   });
@@ -519,8 +514,7 @@ const restoreMemory = (id: number): Promise<void> => enqueueWrite(async (): Prom
   const snapshot: MemorySnapshot = await readSnapshotForWrite();
   const now: number = Date.now();
   const next: MemoryRecord[] = restoreMemoryRecord(snapshot.records, id, now);
-  await saveRecords(snapshot, next);
-  notifyLocalMemoryMutation();
+  await saveRecords(snapshot, next, true);
   const events: MemoryEvent[] = await requireArrayForWrite<MemoryEvent>(memoryPath(EVENTS_FILE));
   const fields: MemoryChangeEventFields = {
     type: 'memory_restored', memoryId: id, message: '用户恢复记忆', createdAt: now,
@@ -592,8 +586,7 @@ const applyMemoryOptimization = (baseline: MemoryRecord[], suggestions: MemoryTo
       rejectedReasons: topic.rejectedReasons, profileUpdated: profile !== null,
       mergedIds: merges.map((merge: MemorySemanticMerge): number => merge.loser.id) };
     if (out.changed) {
-      await saveRecords(snapshot, out.records, out);
-      if (merges.length > 0) notifyLocalMemoryMutation();
+      await saveRecords(snapshot, out.records, merges.length > 0, out);
     }
     if (profile !== null) {
       await writeMemoryProfile(profile);
@@ -641,7 +634,7 @@ export const getMemoryTopicStoreOps = (): MemoryTopicStoreOps => {
     refreshMemoryProfile(await readAllForWrite(), Date.now())),
   applyOptimization: applyMemoryOptimization,
   snapshotForTopics: (): Promise<MemoryRecord[]> => enqueueWrite(async (): Promise<MemoryRecord[]> => {
-    const records: MemoryRecord[] = await readAllForWrite();
+    const records: MemoryRecord[] = await readAllLiveForWrite();
     return pruneMemoryTopics(records, Date.now()).records;
   }),
   applyTopics: (baseline: MemoryRecord[], suggestions: MemoryTopicSuggestion[], now: number,
@@ -652,7 +645,7 @@ export const getMemoryTopicStoreOps = (): MemoryTopicStoreOps => {
       const commitNow: number = Math.max(now, Date.now());
       const result: MemoryTopicApplyResult = applyMemoryTopicSuggestions(snapshot.records, baseline, suggestions, commitNow,
         (): number => allocateMemoryId(snapshot));
-      if (result.changed) await saveRecords(snapshot, result.records, result);
+      if (result.changed) await saveRecords(snapshot, result.records, false, result);
       else await syncProjection(result.records, commitNow, result);
       return result;
     }),

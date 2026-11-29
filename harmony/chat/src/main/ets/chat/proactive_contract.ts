@@ -8,7 +8,6 @@ export const HEARTBEAT_MAX_INTERVAL_MINUTES: number = 1440;
 export const HEARTBEAT_MAX_DIGS_PER_DAY_MAX: number = 48;
 export const HEARTBEAT_MAX_TOKENS_PER_DAY_MAX: number = 500000;
 export const HEARTBEAT_MAX_DELIVERIES_PER_DAY_MAX: number = 5;
-export const AUTO_REACTIONS_PREF_KEY: string = 'proactive_auto_reactions_enabled_v1';
 
 export interface ProactiveMutedTopicDto {
   topicKey: string;
@@ -131,8 +130,7 @@ export const validateHeartbeatIntervalInput = (raw: string | number): HeartbeatI
 };
 
 export const normalizeProactiveRestraintSnapshot = (
-  raw: Partial<ProactiveRestraintSnapshot> & { agentReactionsEnabled?: boolean } | null | undefined,
-  localAutoReactionsFallback: boolean = true,
+  raw: Partial<ProactiveRestraintSnapshot> | null | undefined,
 ): ProactiveRestraintSnapshot => {
   const src = raw ?? {};
   const muted: ProactiveMutedTopicDto[] = Array.isArray(src.mutedTopics)
@@ -144,11 +142,6 @@ export const normalizeProactiveRestraintSnapshot = (
         untilEpochMs: nonNegInt(m.untilEpochMs, 0),
       }))
     : [];
-  const hasServerAutoReact: boolean = typeof src.autoReactionsEnabled === 'boolean'
-    || typeof src.agentReactionsEnabled === 'boolean';
-  const autoReactionsEnabled: boolean = typeof src.autoReactionsEnabled === 'boolean'
-    ? src.autoReactionsEnabled
-    : (typeof src.agentReactionsEnabled === 'boolean' ? src.agentReactionsEnabled : localAutoReactionsFallback);
   return {
     quietHoursEnabled: typeof src.quietHoursEnabled === 'boolean' ? src.quietHoursEnabled : true,
     quietHoursStart: typeof src.quietHoursStart === 'string' && HH_MM_REGEX.test(src.quietHoursStart.trim())
@@ -180,13 +173,13 @@ export const normalizeProactiveRestraintSnapshot = (
     heartbeatNextEligibleAtMs: typeof src.heartbeatNextEligibleAtMs === 'number' && Number.isFinite(src.heartbeatNextEligibleAtMs)
       ? Math.floor(src.heartbeatNextEligibleAtMs) : null,
     heartbeatConfigVersion: nonNegInt(src.heartbeatConfigVersion, 0),
-    autoReactionsEnabled,
-    autoReactionsSupportedByServer: hasServerAutoReact,
+    autoReactionsEnabled: src.autoReactionsEnabled === true,
+    autoReactionsSupportedByServer: typeof src.autoReactionsEnabled === 'boolean',
   };
 };
 
 export interface RawProactiveSummaryPayload {
-  restraint?: Partial<ProactiveRestraintSnapshot> & { agentReactionsEnabled?: boolean };
+  restraint?: Partial<ProactiveRestraintSnapshot>;
   monitors?: Object[];
   webhooks?: Object[];
   wakeups?: Object[];
@@ -195,13 +188,13 @@ export interface RawProactiveSummaryPayload {
 
 export const normalizeProactiveSummary = (
   raw: RawProactiveSummaryPayload | null | undefined,
-  localAutoReactionsFallback: boolean = true,
 ): ProactiveSummaryDto | null => {
-  if (raw === null || raw === undefined || raw.restraint === undefined || raw.restraint === null) {
+  if (raw === null || raw === undefined || raw.restraint === undefined || raw.restraint === null
+    || !isStrictInt(raw.restraint.heartbeatIntervalMinutes)) {
     return null;
   }
   return {
-    restraint: normalizeProactiveRestraintSnapshot(raw.restraint, localAutoReactionsFallback),
+    restraint: normalizeProactiveRestraintSnapshot(raw.restraint),
     monitorsCount: Array.isArray(raw.monitors) ? raw.monitors.length : 0,
     webhooksCount: Array.isArray(raw.webhooks) ? raw.webhooks.length : 0,
     wakeupsCount: Array.isArray(raw.wakeups) ? raw.wakeups.length : 0,
@@ -299,6 +292,9 @@ export const buildProactiveRestraintPatch = (
     }
   }
 
+  if (draft.autoReactionsEnabled !== undefined && !current.autoReactionsSupportedByServer) {
+    return { ok: false, patch: {}, changedKeys: [], error: '当前网关不支持设置自动表情' };
+  }
   if (draft.autoReactionsEnabled !== undefined && draft.autoReactionsEnabled !== current.autoReactionsEnabled) {
     patch.autoReactionsEnabled = draft.autoReactionsEnabled;
     changedKeys.push('autoReactionsEnabled');

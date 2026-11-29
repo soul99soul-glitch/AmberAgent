@@ -114,6 +114,10 @@ export class ChatComposerSession {
   dispose(): void { this.hide(); this.pageAlive = false; this.invalidatePicker(true); }
   setInputFocused(focused: boolean): void { this.inputFocused = focused; }
   setReplyDraft(draft: ComposerReplyDraft | null): void {
+    if (draft !== null) {
+      this.editingNodeId = '';
+      this.editingMessageId = '';
+    }
     this.replyDraft = draft;
     if (draft !== null && this.ports?.requestInputFocus !== undefined) {
       this.ports.requestInputFocus();
@@ -193,6 +197,7 @@ export class ChatComposerSession {
 
   startEditMessage(row: MsgRow): void {
     if (this.conversation === null || this.sending) return;
+    this.clearReplyDraft();
     this.editingNodeId = row.nodeId;
     this.editingMessageId = row.message.id;
     this.setInputText(toText(row.message));
@@ -445,9 +450,9 @@ export class ChatComposerSession {
   }
 
   enqueuePendingParts(
-    parts: UIMessagePart[], answer: boolean, mode: PendingUserMessageMode = 'FOLLOWUP'): Promise<void> {
+    parts: UIMessagePart[], answer: boolean, mode: PendingUserMessageMode = 'FOLLOWUP', replyTo?: MessageReplyTo): Promise<void> {
     if (this.conversation === null) return Promise.reject(new Error('会话不存在'));
-    return this.deps.runService.enqueue(this.conversation.id, parts, answer, mode);
+    return this.deps.runService.enqueue(this.conversation.id, parts, answer, mode, replyTo);
   }
 
   async sendWithoutAnswer(): Promise<void> {
@@ -462,6 +467,9 @@ export class ChatComposerSession {
     const owner: string = this.conversation.id;
     const editingNodeId: string = this.editingNodeId;
     const editingMessageId: string = this.editingMessageId;
+    const localReplyTo: MessageReplyTo | undefined = editingNodeId.length === 0 && acceptedReplyDraft !== null
+      ? buildLocalReplyToFromDraft(acceptedReplyDraft)
+      : undefined;
     const continuation: SmartUiContinuationCapture | null = editingNodeId.length === 0
       ? this.deps.captureContinuation(text) : null;
     if (editingNodeId.length === 0 && isExplicitSmartUiContinuation(text) &&
@@ -490,12 +498,12 @@ export class ChatComposerSession {
       if (!await this.prepareComposerSend(inputParts, owner, sequence) || this.editingNodeId !== editingNodeId ||
         this.editingMessageId !== editingMessageId || !this.deps.continuationCurrent(continuation)) return;
       if (!await this.prepareLocalEpisode(owner, sequence, cloud, wasCloud, followupId, editingNodeId) ||
-        this.editingNodeId !== editingNodeId || this.editingMessageId !== editingMessageId ||
+        this.editingNodeId !== editingNodeId || this.editingMessageId !== editingMessageId || this.replyDraft !== acceptedReplyDraft ||
         !this.deps.continuationCurrent(continuation)) return;
       this.deps.dismissKeyboard();
-      if (this.sending) await this.enqueuePendingParts(inputParts, true, 'STEER');
-      else if (this.deps.runService.isBusy(owner)) await this.enqueuePendingParts(inputParts, false);
-      else await this.deps.runService.append(owner, inputParts);
+      if (this.sending) await this.enqueuePendingParts(inputParts, true, 'STEER', localReplyTo);
+      else if (this.deps.runService.isBusy(owner)) await this.enqueuePendingParts(inputParts, false, 'FOLLOWUP', localReplyTo);
+      else await this.deps.runService.append(owner, inputParts, localReplyTo);
       if (this.pageAlive && this.conversation?.id === owner) {
         this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
         if (editingNodeId.length > 0 && this.editingNodeId === editingNodeId && this.editingMessageId === editingMessageId) {
@@ -657,12 +665,12 @@ export class ChatComposerSession {
     const acceptedImages: string[] = this.pendingImages.slice();
     const acceptedDocs: PendingDoc[] = this.pendingDocs.slice();
     const acceptedReplyDraft: ComposerReplyDraft | null = this.replyDraft;
-    const localReplyTo: MessageReplyTo | undefined = editingNodeId.length === 0 && acceptedReplyDraft !== null
-      ? buildLocalReplyToFromDraft(acceptedReplyDraft)
-      : undefined;
     const owner: string = this.conversation.id;
     const editingNodeId: string = this.editingNodeId;
     const editingMessageId: string = this.editingMessageId;
+    const localReplyTo: MessageReplyTo | undefined = editingNodeId.length === 0 && acceptedReplyDraft !== null
+      ? buildLocalReplyToFromDraft(acceptedReplyDraft)
+      : undefined;
     const continuation: SmartUiContinuationCapture | null = editingNodeId.length === 0
       ? this.deps.captureContinuation(text) : null;
     if (editingNodeId.length === 0 && isExplicitSmartUiContinuation(text) &&
@@ -699,7 +707,7 @@ export class ChatComposerSession {
       if (!await this.prepareComposerSend(inputParts, owner, sequence) || this.editingNodeId !== editingNodeId ||
         this.editingMessageId !== editingMessageId || !this.deps.continuationCurrent(continuation)) return;
       if (!await this.prepareLocalEpisode(owner, sequence, cloud, wasCloud, followupId, editingNodeId) ||
-        this.editingNodeId !== editingNodeId || this.editingMessageId !== editingMessageId ||
+        this.editingNodeId !== editingNodeId || this.editingMessageId !== editingMessageId || this.replyDraft !== acceptedReplyDraft ||
         !this.deps.continuationCurrent(continuation)) return;
       this.deps.dismissKeyboard();
       if (this.sending && editingNodeId.length === 0) {
@@ -741,7 +749,7 @@ export class ChatComposerSession {
             : '任务已结束。';
           await this.deps.runService.mutateStoredConversation(owner, (latest: Conversation): Conversation => patchConversation(latest, {
             messageNodes: latest.messageNodes.concat([
-              toMessageNode(makeUIMessage('user', inputParts)),
+              toMessageNode(makeUIMessage('user', inputParts, { replyTo: localReplyTo })),
               toMessageNode(makeUIMessage(
                 'assistant',
                 withInterjectionMetadata([{ type: 'text', text: replyText, metadata: null }], 'stop'),
@@ -753,7 +761,7 @@ export class ChatComposerSession {
         } else if (decision.route === 'status') {
           await this.deps.runService.mutateStoredConversation(owner, (latest: Conversation): Conversation => patchConversation(latest, {
             messageNodes: latest.messageNodes.concat([
-              toMessageNode(makeUIMessage('user', inputParts)),
+              toMessageNode(makeUIMessage('user', inputParts, { replyTo: localReplyTo })),
               toMessageNode(makeUIMessage(
                 'assistant',
                 withInterjectionMetadata([{ type: 'text', text: decision.replyText, metadata: null }], 'status'),
@@ -765,12 +773,12 @@ export class ChatComposerSession {
         } else if (decision.route === 'independent' && cloud !== null && cloud.isLocalAsyncReady()) {
           await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce, localReplyTo);
         } else if (decision.route === 'independent') {
-          await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP');
+          await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP', localReplyTo);
         } else {
           if (this.deps.runService.submitLiveSteer !== undefined) {
-            await this.deps.runService.submitLiveSteer(owner, inputParts);
+            await this.deps.runService.submitLiveSteer(owner, inputParts, localReplyTo);
           } else {
-            await this.enqueuePendingParts(inputParts, true, 'STEER');
+            await this.enqueuePendingParts(inputParts, true, 'STEER', localReplyTo);
           }
         }
         return;
@@ -780,7 +788,7 @@ export class ChatComposerSession {
         if (sent) clearComposerOnce();
         return;
       }
-      if (this.sending) await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP');
+      if (this.sending) await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP', localReplyTo);
       else if (editingNodeId.length > 0) {
         if (!this.sendEdit(text)) return;
       } else if (!this.sendParts(inputParts, '', localReplyTo)) return;

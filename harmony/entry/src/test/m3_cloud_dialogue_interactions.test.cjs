@@ -198,7 +198,7 @@ test('M3 协议协商：携带 X-Amber-Dialogue-Features，老服务端降级，
     wakeups: [],
     recentRuns: [],
   }));
-  const summary = await client.getProactiveSummary(true);
+  const summary = await client.getProactiveSummary();
   assert.equal(summary.restraint.heartbeatIntervalMinutes, 30);
   assert.equal(summary.restraint.heartbeatDigsToday, 2);
 
@@ -218,6 +218,11 @@ test('M3 协议协商：携带 X-Amber-Dialogue-Features，老服务端降级，
   assert.equal(rcpCalls[4].method, 'PATCH');
   assert.deepEqual(JSON.parse(rcpCalls[4].body), { heartbeatIntervalMinutes: 120 });
   assert.equal(updated.heartbeatIntervalMinutes, 120);
+  // ProactiveRoutes ignores unknown fields and returns HTTP 200 with the unchanged restraint.
+  responses.push(createJsonResponse(200, { restraint: { heartbeatIntervalMinutes: 120 } }));
+  await assert.rejects(client.patchProactiveRestraint({ autoReactionsEnabled: false }), /网关未应用/);
+  responses.push(createJsonResponse(200, { restraint: { quietHoursEnabled: true } }));
+  assert.equal(await client.getProactiveSummary(), null);
 });
 
 test('M3 会话消费：反应先到折叠落盘、双账本同形 ID 隔离、历史回放无动画、主动反馈幂等与切云离线草稿保护', async () => {
@@ -434,4 +439,204 @@ test('M3 会话消费：反应先到折叠落盘、双账本同形 ID 隔离、�
   assert.equal(sent, false);
   assert.ok(errors.some((e) => e.includes('尚未镜像') || e.includes('取消引用')));
   assert.equal(reactionPutCalls.length, 3);
+});
+
+function dialogueHarness(events, clientOverrides = {}) {
+  const kv = createMemoryKv({
+    mac_gateway_connection_v1: JSON.stringify(SAMPLE_CONNECTION),
+    mac_gateway_cloud_dialogue_enabled_v1: 'true',
+  });
+  const conversations = new Map(['c1', 'c2'].map(id => [id, domain.makeConversation(id, [], { assistantId: 'agent' })]));
+  const harness = { owner: 'c1', failWrite: false, errors: [], kv, conversations };
+  const { mod } = loadMacGatewayModule(async () => createJsonResponse(200, {}), kv);
+  const { ChatCloudDialogueSession } = loadCloudDialogueModule(mod);
+  const session = new ChatCloudDialogueSession();
+  // Set ports, then await the normal refresh path so each test decides when the next poll happens.
+  session.ports = {
+    kvStore: kv,
+    currentConversation: () => conversations.get(harness.owner),
+    mutateConversation: async (id, update) => {
+      const next = update(conversations.get(id));
+      if (next && harness.failWrite) throw new Error('injected RDB failure');
+      if (next) conversations.set(id, next);
+      return next;
+    },
+    error: msg => harness.errors.push(msg),
+    autoScrollEnabled: () => false,
+    jumpToBottom() {},
+    clientFactory: () => ({
+      events: async (after, limit, conversationId) => {
+        const items = events.filter(x => x.conversationId === conversationId && x.seq > after).slice(0, limit);
+        return { items, nextCursor: items.at(-1)?.seq ?? after,
+          supportedFeatures: { negotiated: true, replyRef: true, reaction: true, raw: ['reply-ref-v1', 'reaction-v1'] } };
+      },
+      ...clientOverrides,
+    }),
+  };
+  return Object.assign(harness, { session, stateKey: mod.CLOUD_DIALOGUE_STATE_KEY, messages: (id = harness.owner) =>
+    conversations.get(id).messageNodes.map(n => n.messages[0]) });
+}
+
+test('cloud-main is the default ledger even for a Mac executor, and ACKs never capture an imported same-ID echo', async () => {
+  const events = [];
+  const sentRefs = [];
+  const h = dialogueHarness(events, {
+    messages: async (requestId, _text, conversationId, replyTo) => {
+      sentRefs.push(replyTo);
+      return { eventId: requestId, requestId, conversationId, ledgerId: null, workItemIds: [], state: 'consumed' };
+    },
+  });
+  await h.session.refreshConfigAndStart();
+  await h.session.sendMessage('from cloud', 'same');
+  events.push({ seq: 1, id: 'same', conversationId: 'c1', originLedgerId: 'mac-import', kind: 'user_message', role: 'user', text: 'Mac import' },
+    { seq: 2, id: 'reply', conversationId: 'c1', executorKind: 'mac', ledgerId: null, kind: 'assistant_reply', role: 'assistant', text: 'Mac executed' });
+  await h.session.pollOnce();
+  const msgs = h.messages();
+  assert.deepEqual(msgs.map(m => m.originRef.originLedgerId), ['cloud-main', 'mac-import', 'cloud-main']);
+  const draft = domain.buildComposerReplyDraft(msgs[2], 'c1');
+  assert.equal(await h.session.submitComposerText('follow up', draft), true);
+  assert.deepEqual(sentRefs.at(-1), { conversationId: 'c1', originLedgerId: 'cloud-main', eventId: 'reply' });
+});
+
+test('a failed RDB projection retries before committing its reaction cursor', async () => {
+  const target = { conversationId: 'c1', originLedgerId: 'ledger', eventId: 'evt' };
+  const events = [{ seq: 1, id: 'evt', conversationId: 'c1', originLedgerId: 'ledger', kind: 'assistant_reply', role: 'assistant', text: 'hi' }];
+  const h = dialogueHarness(events);
+  await h.session.refreshConfigAndStart();
+  events.push({ seq: 2, id: 'reaction', conversationId: 'c1', kind: 'message_reaction', target, actor: 'user', emoji: '👍' });
+  h.failWrite = true;
+  await h.session.pollOnce();
+  assert.equal(h.session.cursor, 1);
+  h.failWrite = false;
+  await h.session.pollOnce();
+  assert.equal(h.messages()[0].reactions?.user?.emoji, '👍');
+  assert.equal(JSON.parse(await h.kv.get(h.stateKey)).cursor, 2);
+});
+
+test('withdrawal survives reload and supplies the next CAS base, an older PUT reply cannot resurrect it', async () => {
+  const target = { conversationId: 'c1', originLedgerId: 'ledger', eventId: 'evt' };
+  const events = [
+    { seq: 1, id: 'evt', conversationId: 'c1', originLedgerId: 'ledger', kind: 'assistant_reply', role: 'assistant', text: 'hi' },
+    { seq: 2, id: 'withdraw', conversationId: 'c1', kind: 'message_reaction', target, actor: 'user', emoji: null },
+  ];
+  const bases = [];
+  const h = dialogueHarness(events, { putMessageReaction: async (_eventId, req) => {
+    bases.push(req.baseSeq);
+    return { ...target, actor: 'user', seq: 1, emoji: '👍' };
+  } });
+  await h.session.refreshConfigAndStart();
+  await h.session.restorePersistedSlice('gw-m3:dev-harmony-m3');
+  assert.equal(h.session.supportsCloudReaction(), false);
+  await h.session.pollOnce();
+  await h.session.setMessageReaction(h.messages()[0], '❤️');
+  assert.deepEqual(bases, [2]);
+  assert.equal(h.messages()[0].reactions?.user, undefined);
+});
+
+test('per-conversation event cursors survive switching to a quieter conversation and returning', async () => {
+  const events = ['c2', 'c1'].map((conversationId, i) => ({
+    seq: i + 1, id: 'same', conversationId, kind: 'assistant_reply', role: 'assistant', text: conversationId,
+  }));
+  const h = dialogueHarness(events);
+  await h.session.refreshConfigAndStart();
+  assert.equal(h.messages().length, 1);
+  h.owner = 'c2';
+  await h.session.pollOnce();
+  assert.equal(h.messages().length, 1);
+  h.owner = 'c1';
+  await h.session.pollOnce();
+  assert.equal(h.messages().length, 1);
+});
+
+test('a non-reaction 409 never becomes an authoritative withdrawal', async () => {
+  const { mod } = loadMacGatewayModule(async () => createJsonResponse(409, { error: 'idempotency_conflict' }), createMemoryKv());
+  await assert.rejects(mod.MacGatewayClient.of(SAMPLE_CONNECTION).putMessageReaction('evt', {
+    conversationId: 'c1', originLedgerId: 'cloud-main', requestId: 'req-1', baseSeq: 1, emoji: '👍',
+  }), e => e.statusCode === 409 && e.errorCode === 'idempotency_conflict');
+});
+
+test('when an older server starts negotiating reactions its previously filtered history is restored', async () => {
+  const target = { conversationId: 'c1', originLedgerId: 'cloud-main', eventId: 'one' };
+  const archive = [
+    { seq: 1, id: 'one', conversationId: 'c1', kind: 'user_message', role: 'user', text: 'one' },
+    { seq: 2, id: 'r', conversationId: 'c1', kind: 'message_reaction', target, actor: 'agent', emoji: '🎉' },
+    { seq: 3, id: 'two', conversationId: 'c1', kind: 'assistant_reply', role: 'assistant', text: 'two' },
+  ];
+  let supports = false;
+  const calls = [];
+  const h = dialogueHarness([], { events: async (after, limit, conv) => {
+    calls.push({after, conv});
+    const items = archive.filter(e => e.seq > after && (supports || e.kind !== 'message_reaction')).slice(0, limit);
+    const raw = supports ? ['reaction-v1'] : [];
+    return { items, nextCursor: items.at(-1)?.seq ?? after, supportedFeatures: { negotiated: supports, reaction: supports, replyRef: false, raw } };
+  }});
+  await h.session.refreshConfigAndStart();
+  assert.equal(h.session.cursor, 3);
+  supports = true;
+  await h.session.pollOnce();
+  assert.equal(h.messages()[0].reactions?.agent?.emoji, '🎉');
+  assert.equal(h.messages().length, 2);
+  assert.equal(h.session.animatedReactionMessageIds.length, 0);
+  await h.session.pollOnce();
+  assert.equal(calls.filter(c => c.after === 0).length, 2);
+});
+
+test('a KV failure leaves the committed cursor in place and the next poll can checkpoint the page', async () => {
+  const target = { conversationId: 'c1', originLedgerId: 'cloud-main', eventId: 'one' };
+  const events = [{ seq: 1, id: 'r', conversationId: 'c1', kind: 'message_reaction', target, actor: 'agent', emoji: '🎉' }];
+  const h = dialogueHarness(events);
+  const originalPut = h.kv.put;
+  h.kv.put = async () => { throw new Error('injected checkpoint failure'); };
+  await h.session.refreshConfigAndStart();
+  assert.equal(h.session.cursor, 0);
+  h.kv.put = originalPut;
+  await h.session.pollOnce();
+  const slice = JSON.parse(await h.kv.get(h.stateKey));
+  assert.equal(slice.cursor, 1);
+  assert.equal(slice.foldedReactions[0].agent.emoji, '🎉');
+});
+
+test('folded reactions for targets outside the window survive more than 256 later targets', () => {
+  let entries = [];
+  for (let i = 0; i < 257; i++) {
+    const ref = { conversationId: 'c1', originLedgerId: 'cloud-main', eventId: String(i) };
+    entries = domain.foldReactionEvent(entries, ref, 'agent', '🎉', i + 1).entries;
+  }
+  assert.equal(domain.projectFoldedReactionsForTarget(entries,
+    { conversationId: 'c1', originLedgerId: 'cloud-main', eventId: '0' })?.agent?.emoji, '🎉');
+});
+
+test('explicit task followup validates quote against the destination task before HTTP', async () => {
+  let sends = 0;
+  const h = dialogueHarness([], { inputs: async () => { sends++; throw new Error('cross-conversation request'); } });
+  await h.session.refreshConfigAndStart();
+  h.session.tasks = [{ conversationId: 'c2', workItemId: 'task2', topicId: 't', status: 'running' }];
+  const ref = { conversationId: 'c1', originLedgerId: 'cloud-main', eventId: 'one' };
+  const draft = domain.buildComposerReplyDraft(domain.makeUIMessage('assistant', [], { id: 'msg', originRef: ref }), 'c1');
+  assert.equal(await h.session.submitComposerText('@task:task2 hi', draft), false);
+  assert.equal(sends, 0);
+});
+
+test('an offline badge cannot edit cloud CAS state or turn a local target into a cloud reaction', async () => {
+  const h = dialogueHarness([{ seq: 1, id: 'evt', conversationId: 'c1', kind: 'assistant_reply', role: 'assistant', text: 'cloud' }]);
+  await h.session.refreshConfigAndStart();
+  const local = domain.makeUIMessage('assistant', [], { id: 'local' });
+  assert.equal((await h.session.setMessageReaction(local, '👍')).ok, false);
+  const cloud = h.messages()[0];
+  await h.session.setCloudModeEnabled(false);
+  assert.equal((await h.session.setMessageReaction(cloud, '👍')).ok, false);
+  assert.equal(h.messages()[0].reactions, undefined);
+});
+
+test('same-ID mirrored reaction events use their declared target ledger when no envelope ledger is supplied', async () => {
+  const events = ['cloud-main', 'mac-import'].flatMap((ledger, i) => {
+    const target = { conversationId: 'c1', originLedgerId: ledger, eventId: 'same' };
+    return [
+      { seq: 2 * i + 1, id: 'same', conversationId: 'c1', ledgerId: ledger, kind: 'assistant_reply', role: 'assistant', text: ledger },
+      { seq: 2 * i + 2, id: 'reaction:same', conversationId: 'c1', kind: 'message_reaction', target, actor: 'agent', emoji: i ? '❤️' : '🎉' },
+    ];
+  });
+  const h = dialogueHarness(events);
+  await h.session.refreshConfigAndStart();
+  assert.deepEqual(h.messages().map(m => m.reactions?.agent?.emoji), ['🎉', '❤️']);
 });

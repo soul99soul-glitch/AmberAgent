@@ -15,6 +15,27 @@ const record = (id, overrides = {}) => ({ id, content: '项目约定', scope: 'c
   expiresAt: null, createdAt: id, updatedAt: id, ...overrides });
 const now = 1000000;
 
+test('the add-memory form saves the chosen privacy on the first write', async () => {
+  const domain = await import('../main/ets/index.ts');
+  const page = fs.readFileSync(path.resolve(path.dirname(filename), '../pages/SettingAgentMemoryPageFull.ets'), 'utf8');
+  const method = page.match(/^  private add\(\): void \{[\s\S]*?^  \}/m)[0];
+  const form = ts.transpileModule('class Form {\n' + method + '\n} new Form()', {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const instance = vm.runInNewContext(form);
+  let saved;
+  instance.ops = { addMemory: async params => { saved = domain.appendMemoryRecord([], params, now).record; } };
+  instance.reload = () => {};
+  instance.draft = '仅保存在本机的笔记';
+  instance.draftLocalOnly = true;
+  instance.add();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saved.localOnly, true);
+  assert.deepEqual(domain.buildMemorySyncPushBatches([saved], 'phone'), []);
+  assert.equal(instance.draftLocalOnly, false);
+  assert.match(page, /checked: this\.draftLocalOnly[\s\S]*?onToggle:[^\n]*this\.draftLocalOnly = !this\.draftLocalOnly/);
+});
+
 test('active count excludes archived, expired and derived topics', () => {
   const records = [record(1), record(2, { archived: true }), record(3, { expiresAt: now }), record(4, { kind: 'topic' }), record(5, { invalidatedAt: now - 1 })];
   assert.equal(view.countActiveMemories(records, now), 1);

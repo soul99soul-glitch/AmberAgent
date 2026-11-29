@@ -19,7 +19,7 @@ import type {
 import {
   loadProviders, newId, normalizedCloudModelBaseUrl, isValidCloudModelBaseUrl,
   mapLocalProviderTypeToCloudKind,
-  AUTO_REACTIONS_PREF_KEY, HEARTBEAT_INTERVAL_PRESETS, HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES,
+  HEARTBEAT_INTERVAL_PRESETS, HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES,
   buildProactiveRestraintPatch, formatHeartbeatIntervalLabel, validateHeartbeatIntervalInput,
 } from '@amber/chat-domain';
 import {
@@ -79,7 +79,6 @@ struct SettingMacGatewayPage {
   @State private maxDigsDraft: string = '';
   @State private maxTokensDraft: string = '';
   @State private maxDeliveriesDraft: string = '';
-  @State private localAutoReactionsFallback: boolean = true;
   @State notice: string = '';
   @State noticeIsError: boolean = false;
   private timer: number = -1;
@@ -87,11 +86,10 @@ struct SettingMacGatewayPage {
 
   aboutToAppear(): void {
     const kv = getChatKvStore();
-    Promise.all([loadMacGatewayConnection(kv), loadCloudDialogueEnabled(kv), kv.get(AUTO_REACTIONS_PREF_KEY)])
-      .then((res: [MacGatewayConnection | null, boolean, string | null]): void => {
+    Promise.all([loadMacGatewayConnection(kv), loadCloudDialogueEnabled(kv)])
+      .then((res: [MacGatewayConnection | null, boolean]): void => {
         this.connection = res[0];
         this.cloudDialogueEnabled = res[0] !== null && res[1];
-        this.localAutoReactionsFallback = res[2] !== 'false';
         this.loaded = true;
         this.startPolling();
         this.loadLocalImportOptions();
@@ -246,12 +244,10 @@ struct SettingMacGatewayPage {
 
   private async refreshProactiveSummary(): Promise<void> {
     const c: MacGatewayConnection | null = this.connection;
-    if (c === null || this.proactiveLoading) return;
+    if (c === null || this.proactiveLoading || this.proactiveSaving) return;
     this.proactiveLoading = true;
     try {
-      const summary: ProactiveSummaryDto | null = await MacGatewayClient.of(c).getProactiveSummary(
-        this.localAutoReactionsFallback,
-      );
+      const summary: ProactiveSummaryDto | null = await MacGatewayClient.of(c).getProactiveSummary();
       if (this.connection !== c || this.disposed) return;
       if (summary === null) {
         this.proactiveSummary = null;
@@ -267,6 +263,8 @@ struct SettingMacGatewayPage {
       if (err instanceof MacGatewayError && err.statusCode === 404) {
         this.proactiveSummary = null;
         this.proactiveUnsupported = true;
+      } else {
+        await this.report(err);
       }
     } finally {
       if (this.connection === c && !this.disposed) {
@@ -278,7 +276,7 @@ struct SettingMacGatewayPage {
   private async applyProactiveRestraintDraft(draft: ProactiveRestraintDraft, successMessage: string): Promise<void> {
     const c: MacGatewayConnection | null = this.connection;
     const summary: ProactiveSummaryDto | null = this.proactiveSummary;
-    if (c === null || summary === null || this.proactiveSaving) return;
+    if (c === null || summary === null || this.proactiveLoading || this.proactiveSaving) return;
     const built = buildProactiveRestraintPatch(summary.restraint, draft);
     if (!built.ok) {
       this.showNotice(built.error ?? '心跳设置参数无效', true);
@@ -290,18 +288,8 @@ struct SettingMacGatewayPage {
     }
     this.proactiveSaving = true;
     try {
-      const fallbackAutoReact: boolean = draft.autoReactionsEnabled !== undefined
-        ? draft.autoReactionsEnabled
-        : this.localAutoReactionsFallback;
-      const updated: ProactiveRestraintSnapshot = await MacGatewayClient.of(c).patchProactiveRestraint(
-        built.patch,
-        fallbackAutoReact,
-      );
+      const updated: ProactiveRestraintSnapshot = await MacGatewayClient.of(c).patchProactiveRestraint(built.patch);
       if (this.connection !== c || this.disposed) return;
-      if (draft.autoReactionsEnabled !== undefined) {
-        this.localAutoReactionsFallback = draft.autoReactionsEnabled;
-        getChatKvStore().put(AUTO_REACTIONS_PREF_KEY, draft.autoReactionsEnabled ? 'true' : 'false').catch((): void => {});
-      }
       this.proactiveSummary = {
         restraint: updated,
         monitorsCount: summary.monitorsCount,
@@ -751,7 +739,7 @@ struct SettingMacGatewayPage {
     if (this.proactiveUnsupported) {
       NavRow({
         label: '心跳与自动表情设置',
-        desc: '当前 Gateway 版本暂未开放 /v2/proactive/summary（升级服务端后可用）',
+        desc: '当前网关版本尚未提供心跳配置',
         showChevron: false,
         isLast: true,
       })
@@ -772,7 +760,7 @@ struct SettingMacGatewayPage {
         onRowClick: (): void => { this.refreshProactiveSummary(); },
       })
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-        ForEach(HEARTBEAT_INTERVAL_PRESETS, (minutes: number): void => {
+        ForEach(HEARTBEAT_INTERVAL_PRESETS.slice(), (minutes: number): void => {
           Text(minutes === 0
             ? '关闭'
             : (minutes === HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES ? '30分 · 推荐' : (minutes >= 60 ? `${minutes / 60}小时` : `${minutes}分`)))
@@ -865,13 +853,15 @@ struct SettingMacGatewayPage {
         onToggle: (): void => { if (!this.proactiveSaving) this.toggleQuietHours(); },
       })
 
-      ToggleRow({
-        label: 'Agent 自动气泡表情',
-        desc: '默认开启（克制档：仅在已结束的云端文字轮次后贴表情，最近 5 条主人消息至多 1 次，保留文字答复）',
-        checked: this.proactiveSummary.restraint.autoReactionsEnabled,
-        isLast: true,
-        onToggle: (): void => { if (!this.proactiveSaving) this.toggleAutoReactions(); },
-      })
+      if (this.proactiveSummary.restraint.autoReactionsSupportedByServer) {
+        ToggleRow({
+          label: 'Agent 自动气泡表情',
+          desc: '允许 Amber 在已结束的云端文字对话中回应表情',
+          checked: this.proactiveSummary.restraint.autoReactionsEnabled,
+          isLast: true,
+          onToggle: (): void => { if (!this.proactiveSaving) this.toggleAutoReactions(); },
+        })
+      }
     }
   }
 

@@ -84,7 +84,7 @@ function composer(options = {}) {
   const sourceContext = () => ({ conversationId: state.conversation.id, messages: [] });
   const runService = {
     isBusy: () => false,
-    append: (id, parts) => { calls.push({ kind: 'append', id, parts }); return append.promise; },
+    append: (id, parts, replyTo) => { calls.push({ kind: 'append', id, parts, replyTo }); return append.promise; },
     start: (_id, command) => { calls.push(command); state.sending = true; return { runId: 'run', done: Promise.resolve() }; },
     enqueue: async (_id, parts) => { calls.push({ kind: 'queue', parts }); },
   };
@@ -108,6 +108,39 @@ function composer(options = {}) {
   page.setInputText('accepted draft');
   return { page, state, gate, append, calls, setChoice: value => { choicePromise = Promise.resolve(value); } };
 }
+test('M3 quote jump uses the loaded row index without paging a partial timeline', () => {
+  const source = domain.makeUIMessage('user', [{ type: 'text', text: 'loaded', metadata: null }]);
+  const quote = domain.buildLocalReplyToFromDraft(domain.buildComposerReplyDraft(source, 'conv'));
+  const page = actualPage('ChatPage', ['handleLocateReplyTarget'], {
+    findLoadedMessageIndexByReplyTo: domain.findLoadedMessageIndexByReplyTo,
+    setTimeout: () => -1,
+  });
+  const calls = [];
+  page.timeline = {
+    rows: [{ nodeId: 'node-80', message: source }], timelineLoadState: { oldestLoadedIndex: 80 },
+    positionToTargetNode: () => assert.fail('a loaded target needs no history fetch'),
+    applyInitialScroll: index => calls.push(index),
+  };
+  page.presentation = { conversation: { id: 'conv' } };
+  assert.equal(page.handleLocateReplyTarget(quote), true);
+  assert.deepEqual(calls, [0]);
+  assert.equal(page.highlightedMessageId, source.id);
+});
+
+for (const method of ['send', 'sendWithoutAnswer']) {
+  test('M3 production composer preserves the local quote through ' + method, async () => {
+    const f = composer();
+    const target = domain.makeUIMessage('assistant', [{ type: 'text', text: 'previous', metadata: null }]);
+    const draft = domain.buildComposerReplyDraft(target, 'c1');
+    f.page.setReplyDraft(draft);
+    f.gate.resolve({ model: {} });
+    f.append.resolve();
+    await f.page[method]();
+    assert.deepEqual(f.calls[0].replyTo, domain.buildLocalReplyToFromDraft(draft));
+    assert.equal(f.page.replyDraft, null);
+  });
+}
+
 test('UI-02 duplicate click/enter while model preflight is pending dispatches once', async () => {
   const f = composer(); f.page.send(); f.page.send(); f.gate.resolve({ model: {} }); await tick();
   assert.equal(f.calls.length, 1); assert.equal(f.calls[0].kind, 'send');

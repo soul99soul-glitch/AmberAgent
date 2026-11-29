@@ -28,6 +28,7 @@ import {
   MEMORY_TOMBSTONE_RETENTION_MS,
   prepareLegacyRecordsForCloudSync,
   buildMemorySyncPushBatches,
+  currentMemoryPushBatch,
   applyMemoryBatchPushResults,
   applyRemoteMemoryChanges,
   markUnknownUidsDirtyAfterReset,
@@ -39,6 +40,7 @@ import {
   MacGatewayError,
   forgetMacGatewayConnection,
   loadMacGatewayConnection,
+  sameApprovalPairing,
   type MacGatewayConnection,
 } from './MacGatewayClient.ets';
 import {
@@ -50,7 +52,6 @@ import {
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.MemorySync';
-const MAX_PULL_PAGES: number = 500;
 
 export const MEMORY_CLOUD_SYNC_ENABLED_KEY: string = 'memory_cloud_sync_enabled_v1';
 export const MEMORY_SYNC_CURSOR_KEY_PREFIX: string = 'memory_sync_cursor_v1:';
@@ -104,6 +105,7 @@ export interface MemoryCloudSyncDeps {
 }
 
 interface QueuedMemorySyncRequest {
+  epoch: number;
   trigger: MemorySyncTrigger;
   hintRev?: number;
   explicitConn?: MacGatewayConnection | null;
@@ -152,6 +154,7 @@ export class MemoryCloudSynchronizer {
   private queuedResolvers: Array<(res: MemorySyncRunResult) => void> = [];
   private debounceTimer: number = -1;
   private pairingEpoch: number = 0;
+  private interruptedStatus: 'unpaired' | 'disabled' = 'unpaired';
 
   constructor(deps: MemoryCloudSyncDeps) {
     this.deps = deps;
@@ -184,7 +187,7 @@ export class MemoryCloudSynchronizer {
       publishMemorySyncEnabledToAppStorage(enabled);
       return enabled;
     } catch (_e) {
-      return true;
+      return false;
     }
   }
 
@@ -192,6 +195,8 @@ export class MemoryCloudSynchronizer {
     await this.deps.kvStore.put(MEMORY_CLOUD_SYNC_ENABLED_KEY, enabled ? 'true' : 'false');
     publishMemorySyncEnabledToAppStorage(enabled);
     if (!enabled) {
+      this.pairingEpoch += 1;
+      this.interruptedStatus = 'disabled';
       this.clearDebounceTimer();
       return false;
     }
@@ -201,14 +206,10 @@ export class MemoryCloudSynchronizer {
 
   async getCursor(gatewayId: string): Promise<number> {
     if (gatewayId.trim().length === 0) return 0;
-    try {
-      const raw: string | null = await this.deps.kvStore.get(cursorKeyForGateway(gatewayId));
-      if (raw === null) return 0;
-      const parsed: number = Number(raw);
-      return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
-    } catch (_e) {
-      return 0;
-    }
+    const raw: string | null = await this.deps.kvStore.get(cursorKeyForGateway(gatewayId));
+    if (raw === null) return 0;
+    const parsed: number = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
   }
 
   async setCursor(gatewayId: string, rev: number): Promise<void> {
@@ -231,22 +232,24 @@ export class MemoryCloudSynchronizer {
 
   handleGatewayUnpaired(_previousGatewayId?: string): void {
     this.pairingEpoch += 1;
+    this.interruptedStatus = 'unpaired';
     this.clearDebounceTimer();
   }
 
   private async resolveConnection(
     explicitConn?: MacGatewayConnection | null,
   ): Promise<MacGatewayConnection | null> {
-    if (explicitConn !== undefined) return explicitConn;
+    if (explicitConn === null) return null;
     try {
-      return await this.deps.loadConnection();
+      const current: MacGatewayConnection | null = await this.deps.loadConnection();
+      return explicitConn === undefined || sameApprovalPairing(current, explicitConn) ? current : null;
     } catch (_e) {
       return null;
     }
   }
 
   private async handleRevoked(conn: MacGatewayConnection, err: MacGatewayError, epoch: number): Promise<void> {
-    if (epoch !== this.pairingEpoch) return;
+    if (await this.resolveConnection(conn) === null || epoch !== this.pairingEpoch) return;
     hilog.warn(DOMAIN, TAG, 'memory sync gateway auth revoked (%{public}d): %{public}s', err.statusCode, err.message);
     if (this.deps.onGatewayRevoked !== undefined) {
       try {
@@ -283,6 +286,7 @@ export class MemoryCloudSynchronizer {
         mergedHint = undefined;
       }
       const nextQueued: QueuedMemorySyncRequest = {
+        epoch: this.pairingEpoch,
         trigger: trigger === 'rev_hint' && this.queuedRequest !== null && this.queuedRequest.trigger !== 'rev_hint'
           ? this.queuedRequest.trigger
           : trigger,
@@ -297,6 +301,7 @@ export class MemoryCloudSynchronizer {
 
     this.syncRunning = true;
     const initial: QueuedMemorySyncRequest = {
+      epoch: this.pairingEpoch,
       trigger,
       hintRev: normalizedHint,
       explicitConn,
@@ -304,42 +309,31 @@ export class MemoryCloudSynchronizer {
     return await this.drainSyncLoop(initial);
   }
 
-  private async drainSyncLoop(initial: QueuedMemorySyncRequest): Promise<MemorySyncRunResult> {
-    let firstResult: MemorySyncRunResult;
-    try {
-      firstResult = await this.executeSyncOnce(initial.trigger, initial.hintRev, initial.explicitConn);
-    } finally {
-      if (this.queuedRequest === null) {
-        this.syncRunning = false;
-      }
+  private async runRequest(req: QueuedMemorySyncRequest): Promise<MemorySyncRunResult> {
+    if (req.epoch !== this.pairingEpoch) {
+      return { status: this.interruptedStatus, cursor: 0, pushedBatches: 0, pulledPages: 0, resetHandled: false, purgedTombstones: 0 };
     }
+    try {
+      return await this.executeSyncOnce(req.trigger, req.hintRev, req.explicitConn);
+    } catch (e) {
+      return {
+        status: 'error', cursor: 0, pushedBatches: 0, pulledPages: 0, resetHandled: false, purgedTombstones: 0,
+        errorMessage: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }
 
+  private async drainSyncLoop(initial: QueuedMemorySyncRequest): Promise<MemorySyncRunResult> {
+    const firstResult: MemorySyncRunResult = await this.runRequest(initial);
     while (this.queuedRequest !== null) {
       const nextReq: QueuedMemorySyncRequest = this.queuedRequest;
       const resolvers: Array<(res: MemorySyncRunResult) => void> = this.queuedResolvers;
       this.queuedRequest = null;
       this.queuedResolvers = [];
-      let nextResult: MemorySyncRunResult;
-      try {
-        nextResult = await this.executeSyncOnce(nextReq.trigger, nextReq.hintRev, nextReq.explicitConn);
-      } catch (e) {
-        nextResult = {
-          status: 'error',
-          cursor: 0,
-          pushedBatches: 0,
-          pulledPages: 0,
-          resetHandled: false,
-          purgedTombstones: 0,
-          errorMessage: e instanceof Error ? e.message : String(e),
-        };
-      }
-      for (const resolve of resolvers) {
-        resolve(nextResult);
-      }
-      if (this.queuedRequest === null) {
-        this.syncRunning = false;
-      }
+      const nextResult: MemorySyncRunResult = await this.runRequest(nextReq);
+      for (const resolve of resolvers) resolve(nextResult);
     }
+    this.syncRunning = false;
     return firstResult;
   }
 
@@ -369,16 +363,23 @@ export class MemoryCloudSynchronizer {
       records,
       conn.deviceId,
       this.deps.generateOpId,
+      undefined,
+      undefined,
+      (id: number): void => { hilog.warn(DOMAIN, TAG, 'oversized memory #%{public}d left pending', id); },
     );
-    for (const batch of batches) {
+    for (const planned of batches) {
+      // A previous HTTP round trip gave the user time to edit a pending row or make it private.
+      const batch: MemorySyncPushBatch = batchesSent === 0 ? planned :
+        currentMemoryPushBatch(planned, await this.deps.store.readAllIncludingTombstones());
       if (epoch !== this.pairingEpoch) {
-        return { ok: false, status: 'unpaired', batchesSent };
+        return { ok: false, status: this.interruptedStatus, batchesSent };
       }
+      if (batch.ops.length === 0) continue;
       try {
         const resp: MemorySyncBatchResponse = await client.postMemoryBatch({ ops: batch.ops });
         batchesSent += 1;
         if (epoch !== this.pairingEpoch) {
-          return { ok: false, status: 'unpaired', batchesSent };
+          return { ok: false, status: this.interruptedStatus, batchesSent };
         }
         const applyRes: MemoryBatchApplyResult = await this.deps.store.mutateFromSync<MemoryBatchApplyResult>(
           (latest: MemoryRecord[]): MemorySyncStoreMutation<MemoryBatchApplyResult> => {
@@ -425,18 +426,20 @@ export class MemoryCloudSynchronizer {
     epoch: number,
   ): Promise<PullLoopOutcome> {
     let cursor: number = 0;
-    await this.setCursor(conn.gatewayId, 0);
     const seenCloudUids: Set<string> = new Set<string>();
     let pagesPulled: number = 0;
 
-    for (let pageIndex: number = 0; pageIndex < MAX_PULL_PAGES; pageIndex++) {
+    while (true) {
       if (epoch !== this.pairingEpoch) {
-        return { ok: false, status: 'unpaired', cursor, pagesPulled, resetHandled: true, needsRepush: false };
+        return { ok: false, status: this.interruptedStatus, cursor, pagesPulled, resetHandled: true, needsRepush: false };
       }
       const resp: MemorySyncChangesResponse = await client.getMemoryChanges(cursor, MEMORY_SYNC_CHANGES_MAX_LIMIT);
       pagesPulled += 1;
       if (epoch !== this.pairingEpoch) {
-        return { ok: false, status: 'unpaired', cursor, pagesPulled, resetHandled: true, needsRepush: false };
+        return { ok: false, status: this.interruptedStatus, cursor, pagesPulled, resetHandled: true, needsRepush: false };
+      }
+      if (resp.resetRequired || (resp.hasMore && resp.nextRev <= cursor)) {
+        throw new Error('记忆全量拉取游标失效');
       }
       for (const item of resp.items) {
         if (item.uid.length > 0) seenCloudUids.add(item.uid);
@@ -449,9 +452,7 @@ export class MemoryCloudSynchronizer {
           },
         );
       }
-      const nextCursor: number = Math.max(cursor, resp.nextRev);
-      cursor = nextCursor;
-      await this.setCursor(conn.gatewayId, cursor);
+      cursor = Math.max(cursor, resp.nextRev);
       if (!resp.hasMore) break;
     }
 
@@ -462,6 +463,8 @@ export class MemoryCloudSynchronizer {
       },
     );
 
+    // Until the complete inventory and dirty marks are durable, keep the old reset-triggering cursor.
+    await this.setCursor(conn.gatewayId, cursor);
     return {
       ok: true,
       status: 'synced',
@@ -481,20 +484,21 @@ export class MemoryCloudSynchronizer {
     let cursor: number = initialCursor;
     let pagesPulled: number = 0;
     try {
-      for (let pageIndex: number = 0; pageIndex < MAX_PULL_PAGES; pageIndex++) {
+      while (true) {
         if (epoch !== this.pairingEpoch) {
-          return { ok: false, status: 'unpaired', cursor, pagesPulled, resetHandled: false, needsRepush: false };
+          return { ok: false, status: this.interruptedStatus, cursor, pagesPulled, resetHandled: false, needsRepush: false };
         }
         const resp: MemorySyncChangesResponse = await client.getMemoryChanges(cursor, MEMORY_SYNC_CHANGES_MAX_LIMIT);
         pagesPulled += 1;
         if (epoch !== this.pairingEpoch) {
-          return { ok: false, status: 'unpaired', cursor, pagesPulled, resetHandled: false, needsRepush: false };
+          return { ok: false, status: this.interruptedStatus, cursor, pagesPulled, resetHandled: false, needsRepush: false };
         }
         if (resp.resetRequired) {
           const resetRes: PullLoopOutcome = await this.pullFullAfterReset(client, conn, epoch);
           resetRes.pagesPulled += pagesPulled;
           return resetRes;
         }
+        if (resp.hasMore && resp.nextRev <= cursor) throw new Error('记忆增量拉取游标未推进');
         if (resp.items.length > 0) {
           await this.deps.store.mutateFromSync<MemoryRemoteApplyResult>(
             (latest: MemoryRecord[], allocateId: () => number): MemorySyncStoreMutation<MemoryRemoteApplyResult> => {
@@ -556,6 +560,7 @@ export class MemoryCloudSynchronizer {
     hintRev?: number,
     explicitConn?: MacGatewayConnection | null,
   ): Promise<MemorySyncRunResult> {
+    const epoch: number = this.pairingEpoch;
     const enabled: boolean = await this.isEnabled();
     if (!enabled) {
       return { status: 'disabled', cursor: 0, pushedBatches: 0, pulledPages: 0, resetHandled: false, purgedTombstones: 0 };
@@ -564,7 +569,9 @@ export class MemoryCloudSynchronizer {
     if (conn === null) {
       return { status: 'unpaired', cursor: 0, pushedBatches: 0, pulledPages: 0, resetHandled: false, purgedTombstones: 0 };
     }
-    const epoch: number = this.pairingEpoch;
+    if (epoch !== this.pairingEpoch) {
+      return { status: this.interruptedStatus, cursor: 0, pushedBatches: 0, pulledPages: 0, resetHandled: false, purgedTombstones: 0 };
+    }
     await this.ensureLegacyMigration(conn.gatewayId);
     let cursor: number = await this.getCursor(conn.gatewayId);
 

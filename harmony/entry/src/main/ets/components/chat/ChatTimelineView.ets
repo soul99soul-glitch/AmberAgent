@@ -1,4 +1,5 @@
 import type { UIMessage, UIMessagePartDocument, UIMessagePartTool, ChatTimelineRow, ToolApprovalPartLocator, ConversationCompact, MessageReplyTo } from '@amber/chat-domain';
+import { ChatCloudDialogueSession } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
 import { ChatTimelineSession } from '../../platform_impl/chat/ChatTimelineSession.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
 import { ChatSmartUiSession } from '../../platform_impl/chat/ChatSmartUiSession.ets';
@@ -73,7 +74,7 @@ export struct ChatTimelineView {
   onOpenTaskCenter: () => void = (): void => {};
   @Prop highlightedMessageId: string = '';
   @Prop animatedReactionMessageIds: string[] = [];
-  @Prop canReactToMessage: boolean = true;
+  @ObjectLink cloudDialogue: ChatCloudDialogueSession;
   @Prop agentDisplayName: string = 'Amber';
   onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
   onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
@@ -117,7 +118,7 @@ export struct ChatTimelineView {
           onOpenTaskCenter: this.onOpenTaskCenter,
           highlightedMessageId: this.highlightedMessageId,
           animatedReactionMessageIds: this.animatedReactionMessageIds,
-          canReactToMessage: this.canReactToMessage,
+          canReactToMessage: this.cloudDialogue.canReactToMessageInCurrentMode(item.message),
           agentDisplayName: this.agentDisplayName,
           onLocateReplyTarget: this.onLocateReplyTarget,
           onToggleUserReaction: this.onToggleUserReaction,

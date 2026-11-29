@@ -90,10 +90,12 @@ export const publishSoulAvatarPrefsToAppStorage = (prefs: AgentSoulAvatarPrefs):
 };
 
 export const loadAgentSoulAvatarPrefs = async (): Promise<AgentSoulAvatarPrefs> => {
-  let statePreset: string = '';
+  let statePreset: string | null = null;
   try {
     const soulState: AgentSoulState = await getAgentSoulSynchronizer().getStore().load();
-    statePreset = soulState.avatarPresetId.trim();
+    if (soulState.avatarPresetId.length > 0 || soulState.syncedGatewayId !== null || soulState.syncedRevision > 0) {
+      statePreset = soulState.avatarPresetId;
+    }
   } catch (_e) {
     // 忽略读取异常
   }
@@ -102,9 +104,7 @@ export const loadAgentSoulAvatarPrefs = async (): Promise<AgentSoulAvatarPrefs> 
     const raw: string | null = await kv.get(AGENT_SOUL_AVATAR_PREFS_KEY);
     if (raw !== null && raw.trim().length > 0) {
       const parsed = JSON.parse(raw) as Partial<AgentSoulAvatarPrefs>;
-      const rawPreset: string = statePreset.length > 0
-        ? statePreset
-        : (typeof parsed.preset === 'string' ? parsed.preset : 'muse');
+      const rawPreset: string = statePreset ?? (typeof parsed.preset === 'string' ? parsed.preset : 'muse');
       const prefs: AgentSoulAvatarPrefs = {
         preset: resolveHarmonyAvatarPreset(rawPreset),
         customUri: typeof parsed.customUri === 'string' ? parsed.customUri.trim() : '',
@@ -117,7 +117,7 @@ export const loadAgentSoulAvatarPrefs = async (): Promise<AgentSoulAvatarPrefs> 
     // 回退默认形象预设
   }
   const fallback: AgentSoulAvatarPrefs = {
-    preset: resolveHarmonyAvatarPreset(statePreset),
+    preset: resolveHarmonyAvatarPreset(statePreset ?? ''),
     customUri: '',
     spriteSheet: false,
   };
@@ -205,7 +205,7 @@ const isAuthRevokedError = (err: Error): boolean =>
   && (err.kind === 'unauthorized' || err.statusCode === 401 || err.statusCode === 403);
 
 interface QueuedReconcileRequest {
-  trigger: AgentSoulSyncTrigger;
+  epoch: number;
   hint?: number;
   explicitConn?: MacGatewayConnection | null;
 }
@@ -214,9 +214,8 @@ export class AgentSoulCloudSynchronizer {
   private readonly deps: AgentSoulCloudSyncDeps;
   private readonly debounceMs: number;
   private reconcileRunning: boolean = false;
-  private currentRunPromise: Promise<AgentSoulState> | null = null;
   private queuedRequest: QueuedReconcileRequest | null = null;
-  private queuedResolvers: Array<(state: AgentSoulState) => void> = [];
+  private queuedResolvers: Array<(result: Promise<AgentSoulState>) => void> = [];
   private debounceTimer: number = -1;
   private pairingEpoch: number = 0;
 
@@ -315,77 +314,58 @@ export class AgentSoulCloudSynchronizer {
     if (this.reconcileRunning) {
       // 合并排队中的下一轮请求,保证严格串行不并发踩踏
       const nextQueued: QueuedReconcileRequest = {
-        trigger,
+        epoch: this.pairingEpoch,
         hint: normalizedHint,
-        explicitConn: explicitConn !== undefined ? explicitConn : this.queuedRequest?.explicitConn,
+        explicitConn: explicitConn !== undefined || this.queuedRequest?.epoch !== this.pairingEpoch
+          ? explicitConn : this.queuedRequest.explicitConn,
       };
       this.queuedRequest = nextQueued;
-      return await new Promise<AgentSoulState>((resolve: (s: AgentSoulState) => void): void => {
+      return await new Promise<AgentSoulState>((resolve): void => {
         this.queuedResolvers.push(resolve);
       });
     }
 
     this.reconcileRunning = true;
-    const runPromise: Promise<AgentSoulState> = this.drainReconcileLoop({
-      trigger,
+    return this.drainReconcileLoop({
+      epoch: this.pairingEpoch,
       hint: normalizedHint,
       explicitConn,
     });
-    this.currentRunPromise = runPromise;
-    try {
-      return await runPromise;
-    } finally {
-      if (this.currentRunPromise === runPromise) {
-        this.currentRunPromise = null;
-      }
-    }
   }
 
   private async drainReconcileLoop(initial: QueuedReconcileRequest): Promise<AgentSoulState> {
-    let firstResult: AgentSoulState;
+    const first: Promise<AgentSoulState> = this.executeReconcileOnce(initial);
+    let active: Promise<AgentSoulState> = first;
     try {
-      firstResult = await this.executeReconcileOnce(initial.trigger, initial.hint, initial.explicitConn);
+      while (true) {
+        // 各轮的结果或错误由调用方接收；前一轮失败也必须处理已排队的请求。
+        try { await active; } catch (_e) {}
+        if (this.queuedRequest === null) break;
+        const next: QueuedReconcileRequest = this.queuedRequest;
+        this.queuedRequest = null;
+        const resolvers = this.queuedResolvers;
+        this.queuedResolvers = [];
+        active = this.executeReconcileOnce(next);
+        for (const resolve of resolvers) resolve(active);
+      }
     } finally {
-      // 若期间没有新排队请求,直接释放锁
-      if (this.queuedRequest === null) {
-        this.reconcileRunning = false;
-      }
+      this.reconcileRunning = false;
     }
-
-    while (this.queuedRequest !== null) {
-      const nextReq: QueuedReconcileRequest = this.queuedRequest;
-      const resolvers: Array<(state: AgentSoulState) => void> = this.queuedResolvers;
-      this.queuedRequest = null;
-      this.queuedResolvers = [];
-      let nextResult: AgentSoulState;
-      try {
-        nextResult = await this.executeReconcileOnce(nextReq.trigger, nextReq.hint, nextReq.explicitConn);
-      } catch (_e) {
-        nextResult = await this.deps.store.load();
-      }
-      for (const resolve of resolvers) {
-        resolve(nextResult);
-      }
-      if (this.queuedRequest === null) {
-        this.reconcileRunning = false;
-      }
-    }
-    return firstResult;
+    return first;
   }
 
-  private async executeReconcileOnce(
-    trigger: AgentSoulSyncTrigger,
-    hint: number | undefined,
-    explicitConn: MacGatewayConnection | null | undefined,
-  ): Promise<AgentSoulState> {
-    const conn: MacGatewayConnection | null = await this.resolveConnection(explicitConn);
+  private async executeReconcileOnce(request: QueuedReconcileRequest): Promise<AgentSoulState> {
+    const epoch: number = request.epoch;
+    if (epoch !== this.pairingEpoch) return this.deps.store.load();
+    const conn: MacGatewayConnection | null = await this.resolveConnection(request.explicitConn);
+    const seqBefore: number = this.deps.store.getMutationSeq();
     const local: AgentSoulState = await this.deps.store.load();
+    if (epoch !== this.pairingEpoch) return local;
     if (conn === null) {
       this.publish(local);
       return local;
     }
-    const epoch: number = this.pairingEpoch;
-    const seqBefore: number = this.deps.store.getMutationSeq();
+    const hint: number | undefined = request.hint;
 
     const boundToCurrentGateway: boolean = local.syncedGatewayId === conn.gatewayId;
     const fromOtherGateway: boolean = !local.isDefault
@@ -403,7 +383,7 @@ export class AgentSoulCloudSynchronizer {
     }
 
     // 其余情况(首次接入、切网关、冷启动/前台拉取、hint != syncedRevision):执行 GET /v2/soul 并套首次接入规则
-    return await this.pullAndApply(trigger, conn, epoch, seqBefore);
+    return await this.pullAndApply(conn, epoch, seqBefore);
   }
 
   private async pushPendingState(
@@ -435,8 +415,8 @@ export class AgentSoulCloudSynchronizer {
       );
       this.publish(synced);
       // 若 PUT 飞行期间又有新的本地编辑,keep pending 并排队再推一次
-      if (synced.pendingPush) {
-        this.queuedRequest = { trigger: 'local_edit', explicitConn: conn };
+      if (synced.pendingPush && this.queuedRequest === null && epoch === this.pairingEpoch) {
+        this.queuedRequest = { epoch, explicitConn: conn };
       }
       return synced;
     } catch (e) {
@@ -472,7 +452,7 @@ export class AgentSoulCloudSynchronizer {
       // 400: 清除 pendingPush 并记日志,防止死循环
       if (err instanceof MacGatewayError && err.statusCode === 400) {
         hilog.warn(DOMAIN, TAG, 'PUT /v2/soul rejected with 400 (%{public}s); clearing pendingPush', err.errorCode || err.message);
-        const cleared: AgentSoulState = await this.deps.store.clearPendingPush();
+        const cleared: AgentSoulState = await this.deps.store.clearPendingPush(seqBefore);
         this.publish(cleared);
         return cleared;
       }
@@ -484,7 +464,7 @@ export class AgentSoulCloudSynchronizer {
       }
 
       // 网络错误 / 5xx: 保持 pendingPush=true,下次切前台或网络恢复自动补推,绝不丢稿
-      const kept: AgentSoulState = await this.deps.store.markPendingPush(req.source);
+      const kept: AgentSoulState = await this.deps.store.markPendingPush();
       this.publish(kept);
       hilog.warn(DOMAIN, TAG, 'PUT /v2/soul failed (pendingPush retained): %{public}s', err.message);
       return kept;
@@ -492,12 +472,12 @@ export class AgentSoulCloudSynchronizer {
   }
 
   private async pullAndApply(
-    _trigger: AgentSoulSyncTrigger,
     conn: MacGatewayConnection,
     epoch: number,
     seqBefore: number,
   ): Promise<AgentSoulState> {
     const local: AgentSoulState = await this.deps.store.load();
+    if (epoch !== this.pairingEpoch) return local;
     this.publish(local);
     try {
       const client: SoulGatewayClientLike = this.deps.clientFactory(conn);
@@ -506,14 +486,16 @@ export class AgentSoulCloudSynchronizer {
 
       // 若 GET 飞行期间本地发生了新编辑,绝不覆盖本地草稿,转交 pendingPush 推送
       if (this.deps.store.getMutationSeq() !== seqBefore) {
+        const latestSeq: number = this.deps.store.getMutationSeq();
         const latestLocal: AgentSoulState = await this.deps.store.load();
+        if (epoch !== this.pairingEpoch) return latestLocal;
         if (latestLocal.pendingPush && latestLocal.syncedGatewayId === conn.gatewayId) {
           return await this.pushPendingState(
             latestLocal,
             latestLocal.syncedRevision,
             conn,
             epoch,
-            this.deps.store.getMutationSeq(),
+            latestSeq,
           );
         }
         return latestLocal;
@@ -524,10 +506,9 @@ export class AgentSoulCloudSynchronizer {
         ? Math.max(0, Math.floor(remotePayload.revision))
         : 0;
 
-      // 已绑定当前网关且非首次接入,若 remote.revision == syncedRevision 且 > 0,无需覆盖
+      // 已绑定当前网关且非首次接入,若 remote.revision == syncedRevision ，无需覆盖或重复播种
       if (
         local.syncedGatewayId === conn.gatewayId
-        && remoteRev > 0
         && remoteRev === local.syncedRevision
         && !local.pendingPush
       ) {
@@ -537,13 +518,16 @@ export class AgentSoulCloudSynchronizer {
       const applyRes: AgentSoulRemoteApplyResult = await this.deps.store.applyRemoteSoul(
         remotePayload,
         conn.gatewayId,
+        seqBefore,
       );
       if (epoch !== this.pairingEpoch) return await this.deps.store.load();
 
       if (applyRes.shouldSeedRemote) {
         // 首次接入规则 1: 云端 rev==0 & 本机自定义 & origin 为空或等于当前网关 → PUT(baseRevision=0) 写种子
         const seedSeq: number = this.deps.store.getMutationSeq();
-        return await this.pushPendingState(applyRes.state, 0, conn, epoch, seedSeq);
+        const seed: AgentSoulState = await this.deps.store.prepareForGateway(conn.gatewayId, true);
+        if (epoch !== this.pairingEpoch) return this.deps.store.load();
+        return await this.pushPendingState(seed, 0, conn, epoch, seedSeq);
       }
 
       if (applyRes.applied || applyRes.conflictBackedUp) {

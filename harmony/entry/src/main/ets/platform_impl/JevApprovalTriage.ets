@@ -3,7 +3,7 @@ import {
   readJevApprovalTriage, resolveJevPurposeMode, updateCurrentMessages, currentMessages,
 } from '@amber/chat-domain';
 import type {
-  Conversation, UIMessagePartTool, JevSettings, JevQuestion, JsonObject, JevEvaluateResult,
+  Conversation, UIMessage, UIMessagePartTool, JevSettings, JevQuestion, JsonObject, JevEvaluateResult,
   JevApprovalPolicy, JevPendingApproval, JevApprovalTriage, ToolApprovalPartLocator,
 } from '@amber/chat-domain';
 import type { AbortSignalLike, AbortControllerLike } from '@amber/deepread-domain';
@@ -109,7 +109,7 @@ export class JevApprovalTriageRuntime {
           if (target.parent.metadata !== null) for (const key of Object.keys(target.parent.metadata)) metadata[key] = target.parent.metadata[key];
           metadata['jev_approval_v1'] = { subjectHash: facts.subjectHash, readonly: facts.readonly,
             reversible: facts.reversible, goalAligned: facts.goalAligned };
-          const parts = currentMessages(canonical).map((message) => {
+          const parts = currentMessages(canonical).map((message: UIMessage): UIMessage => {
             if (message.id !== target.locator.messageId) return message;
             const updatedParts = message.parts.slice();
             const parent = target.parent;

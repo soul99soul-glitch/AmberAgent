@@ -20,7 +20,7 @@
 //     clear/move/pending_tool_* 事件随对应 UI/工具循环落地时接入
 
 import type { JsonObject, JsonValue } from './json.ts';
-import { serializePart, parsePart } from './serialize.ts';
+import { serializePart, parsePart, serializeReplyTo, parseReplyTo } from './serialize.ts';
 import type { KeyValueStore } from './kv_store.ts';
 import type { PendingUserMessage, PendingUserMessageMode } from './pending_queue.ts';
 import { makePendingUserMessage } from './pending_queue.ts';
@@ -59,13 +59,17 @@ const reqStr = (obj: JsonObject, key: string): string => {
 
 // ===== 序列化(kotlinx 线格式:声明序 id/parts/answer/mode/createdAtMs) =====
 
-export const serializePendingUserMessage = (m: PendingUserMessage): JsonObject => ({
-  id: m.id,
-  parts: m.parts.map(serializePart) as JsonValue[],
-  answer: m.answer,
-  mode: m.mode,
-  createdAtMs: m.createdAtMs,
-});
+export const serializePendingUserMessage = (m: PendingUserMessage): JsonObject => {
+  const obj: JsonObject = {
+    id: m.id,
+    parts: m.parts.map(serializePart) as JsonValue[],
+    answer: m.answer,
+    mode: m.mode,
+    createdAtMs: m.createdAtMs,
+  };
+  if (m.replyTo !== undefined) obj['replyTo'] = serializeReplyTo(m.replyTo);
+  return obj;
+};
 
 export const serializePendingQueue = (messages: PendingUserMessage[]): string =>
   JSON.stringify(messages.map(serializePendingUserMessage));
@@ -88,6 +92,7 @@ const parsePendingUserMessage = (v: JsonValue, now: () => number): PendingUserMe
   }
   return makePendingUserMessage({
     id,
+    replyTo: parseReplyTo(v['replyTo']),
     parts: partsRaw.map((p: JsonValue) => parsePart(p, () => new Date().toISOString())),
     answer: typeof answerRaw === 'boolean' ? answerRaw : true,
     mode,

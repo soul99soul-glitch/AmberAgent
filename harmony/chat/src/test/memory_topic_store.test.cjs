@@ -101,14 +101,19 @@ test('actual topic source/model/document chain is durable, idempotent, guarded a
     assert.deepEqual(calls[0].params.customBody, choice.model.customBodies); assert.equal(calls[0].options.signal.aborted, false);
     assert.equal(values.get('chatGenerating'), false);
 
+    let localChanges = 0;
+    const unsubscribeChanges = store.registerMemoryLocalMutationListener(() => { localChanges++; });
     documentFailure = true;
     await assert.rejects(library.updateContent(1, '编辑后的真实事实'), error => error instanceof store.MemoryDocumentRefreshError && error.sourceSaved);
+    assert.equal(localChanges, 1, 'A committed local edit must schedule sync even if document projection fails');
+    unsubscribeChanges();
     assert.equal(JSON.parse(await fsp.readFile(sourcePath, 'utf8')).records.find(row => row.id === 1).content, '编辑后的真实事实');
     assert.equal((await ops.snapshotForTopics()).find(row => row.id === topic.id).archived, true);
     await store.getMemoryReadRepository().touchMemories([1]); // Auxiliary recall is not coupled to failed document I/O.
     const preserved = await fsp.readFile(path.join(docs, document.relativePath), 'utf8');
     documentFailure = false; sourceReadFailure = true;
     await assert.rejects(ops.listDocuments(), /读取失败/);
+    await assert.rejects(store.getMemorySyncStorePort().readAllIncludingTombstones(), /读取失败/);
     assert.equal(await fsp.readFile(path.join(docs, document.relativePath), 'utf8'), preserved);
     sourceReadFailure = false; await ops.syncDocuments();
     assert.equal(fs.existsSync(path.join(docs, document.relativePath)), false);
@@ -244,6 +249,8 @@ test('actual topic source/model/document chain is durable, idempotent, guarded a
     await restarted.getMemoryReadRepository().reinforceMemories([removed.id], 'old-answer');
     const fresh = (await restartedLibrary.getAllRecords()).find(row => row.id === replacement.id);
     assert.equal(fresh.content, replacement.content); assert.equal(fresh.reinforcementCount, 0);
+    assert.equal((await restarted.getMemoryTopicStoreOps().snapshotForTopics()).some(row => row.id === removed.id), false,
+      'The topic page must not list deleted source text');
     for (const row of await restartedLibrary.getAllRecords()) {
       if (row.kind === 'topic') await restarted.getMemoryTopicStoreOps().deleteTopic(row.id);
       else await restartedLibrary.deleteMemory(row.id);
@@ -277,5 +284,21 @@ test('actual topic source/model/document chain is durable, idempotent, guarded a
     const secondTopic = await topicOps.applyTopics(batch.records, [{ title: '旅行', summary: '用户的旅行安排',
       memberIds: batch.added.map(row => row.id) }], Date.now());
     assert.ok(secondTopic.topicIds[0] > firstTopic.topicIds[0]);
+
+    // The cloud can edit a member without changing the set of member IDs.
+    const syncStore = emptyRestart.getMemorySyncStorePort(), created = [];
+    for (const content of ['计划去广州', '计划去杭州']) {
+      created.push(await emptyRestart.getMemoryLibraryOps().addMemory({ content, scope: 'long_term', kind: 'note' }));
+    }
+    const cloudTopic = await topicOps.applyTopics(created, [{ title: '行程', summary: '未来会去广州和杭州',
+      memberIds: created.map(row => row.id) }], Date.now());
+    const remote = { ...domain.toSyncMemoryPayload(created[0], 'desktop'), rev: 1, content: '改为去温州' };
+    await syncStore.mutateFromSync((records, allocate) => {
+      const updated = domain.applyRemoteMemoryChanges(records.map(row => row.id === created[0].id ?
+        domain.makeMemoryRecord({ ...row, dirty: false }) : row), [remote], allocate);
+      return { records: updated.records, changed: updated.changed, result: null };
+    });
+    assert.equal((await topicOps.snapshotForTopics()).find(row => row.id === cloudTopic.topicIds[0]).archived, true);
+    assert.doesNotMatch(await topicOps.readDocument('index.md'), /未来会去广州和杭州/);
   } finally { await fsp.rm(directory, { recursive: true, force: true }); }
 });

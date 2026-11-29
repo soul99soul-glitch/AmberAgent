@@ -104,17 +104,29 @@ export const invalidateMemoryTopicsForSource = (
   record.kind === 'topic' && !record.archived && record.memberIds.includes(sourceId)
     ? { ...record, archived: true, updatedAt: now } : record);
 
-export const pruneMemoryTopics = (records: MemoryRecord[], now: number): MemoryTopicPruneResult => {
+export const pruneMemoryTopics = (
+  records: MemoryRecord[], now: number, previous?: MemoryRecord[],
+): MemoryTopicPruneResult => {
   const sources: Map<number, MemoryRecord> = new Map<number, MemoryRecord>(records
     .filter((record: MemoryRecord): boolean => isMemoryTopicSource(record, now))
     .map((record: MemoryRecord): [number, MemoryRecord] => [record.id, record]));
+  const editedSources: Set<number> = new Set<number>();
+  if (previous !== undefined) {
+    for (const old of previous) {
+      const current: MemoryRecord | undefined = sources.get(old.id);
+      if (current !== undefined && (current.content !== old.content || current.kind !== old.kind || current.scope !== old.scope)) {
+        editedSources.add(old.id);
+      }
+    }
+  }
   let changed: boolean = false;
   const next: MemoryRecord[] = records.map((record: MemoryRecord): MemoryRecord => {
     if (record.kind !== 'topic') return record;
     const memberIds: number[] = uniqueIds(record.memberIds).filter((id: number): boolean => sources.has(id));
     const membershipChanged: boolean = memberIds.length !== record.memberIds.length
       || memberIds.some((id: number, index: number): boolean => id !== record.memberIds[index]);
-    const archived: boolean = record.archived || memberIds.length < 2 || membershipChanged;
+    const archived: boolean = record.archived || memberIds.length < 2 || membershipChanged
+      || memberIds.some((id: number): boolean => editedSources.has(id));
     if (!membershipChanged && archived === record.archived) return record;
     changed = true;
     return { ...record, memberIds, archived, updatedAt: now };

@@ -73,7 +73,7 @@ export {
   MEMORY_SYNC_CHANGES_MAX_LIMIT, MEMORY_TOMBSTONE_RETENTION_MS, MEMORY_SYNC_LOCAL_WRITE_DEBOUNCE_MS,
   utf8ByteLength, isSyncableMemoryScope, isSyncableMemoryKind, isGlobalMemoryRecord,
   isMemoryInSyncScope, isMemoryEligibleForCloudPush, prepareLegacyRecordsForCloudSync,
-  toSyncMemoryPayload, normalizeSyncMemory, buildMemorySyncPushBatches,
+  toSyncMemoryPayload, normalizeSyncMemory, buildMemorySyncPushBatches, currentMemoryPushBatch,
   applyMemoryBatchPushResults, applyRemoteMemoryChanges,
   markUnknownUidsDirtyAfterReset, purgeExpiredConfirmedTombstones,
 } from '../chat/memory_sync.ts';

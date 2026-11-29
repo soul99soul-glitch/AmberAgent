@@ -1142,7 +1142,7 @@ export class ConversationRunService {
       for (const message of steers) {
         const parts: UIMessagePart[] = await this.execution.materializeDocumentParts(
           applyUserInputRegexes(message.parts, context.seed.runtime.assistant.regexes));
-        accepted.push(makeUIMessage('user', parts));
+        accepted.push(makeUIMessage('user', parts, { replyTo: message.replyTo }));
       }
       session.queue = previous.filter((message): boolean => message.mode !== 'STEER');
       try {
@@ -1210,8 +1210,8 @@ export class ConversationRunService {
       activeTaskCount: 1,
     };
   }
-  async submitLiveSteer(conversationId: string, parts: UIMessagePart[]): Promise<void> {
-    await this.enqueue(conversationId, parts, true, 'STEER');
+  async submitLiveSteer(conversationId: string, parts: UIMessagePart[], replyTo?: MessageReplyTo): Promise<void> {
+    await this.enqueue(conversationId, parts, true, 'STEER', replyTo);
     const session: ConversationSession | undefined = this.sessions.get(conversationId);
     const record: ActiveRun | null = session?.record ?? null;
     if (record === null || record.controller.signal.aborted) return;
@@ -1220,12 +1220,12 @@ export class ConversationRunService {
     }
   }
   enqueue(conversationId: string, parts: UIMessagePart[], answer: boolean,
-    mode: PendingUserMessageMode = 'FOLLOWUP'): Promise<void> {
+    mode: PendingUserMessageMode = 'FOLLOWUP', replyTo?: MessageReplyTo): Promise<void> {
     const session: ConversationSession = this.session(conversationId);
     return this.queueOperation(session, async (): Promise<void> => {
       const record: ActiveRun | null = session.record;
       const message: PendingUserMessage = makePendingUserMessage({
-        parts: parts, answer: answer, mode: record === null ? 'FOLLOWUP' : mode,
+        parts: parts, answer: answer, mode: record === null ? 'FOLLOWUP' : mode, replyTo,
       });
       const result = enqueuePendingUserMessage(session.queue, message);
       const previous: PendingUserMessage[] = session.queue; session.queue = result.messages;
@@ -1286,8 +1286,10 @@ export class ConversationRunService {
       this.emit(session);
     });
   }
-  append(conversationId: string, parts: UIMessagePart[]): Promise<void> { return this.appendParts(this.session(conversationId), parts, false); }
-  private async appendParts(session: ConversationSession, parts: UIMessagePart[], fromDrain: boolean): Promise<void> {
+  append(conversationId: string, parts: UIMessagePart[], replyTo?: MessageReplyTo): Promise<void> {
+    return this.appendParts(this.session(conversationId), parts, false, replyTo);
+  }
+  private async appendParts(session: ConversationSession, parts: UIMessagePart[], fromDrain: boolean, replyTo?: MessageReplyTo): Promise<void> {
     if (session.record !== null || session.appendActive || (session.drainActive && !fromDrain)) throw new Error('该会话仍在运行，请稍后重试');
     const release: () => void = beginConversationRun(session.id);
     session.appendActive = true;
@@ -1298,7 +1300,7 @@ export class ConversationRunService {
         const assistants: Assistant[] = await this.storage.loadAssistants();
         const assistant: Assistant = assistants.find((item): boolean => item.id === latest.assistantId) ?? assistants[0];
         const accepted: UIMessagePart[] = await this.execution.materializeDocumentParts(applyUserInputRegexes(parts, assistant.regexes));
-        const out: Conversation = await runAppendUserMessage(latest, accepted, this.storage.repository);
+        const out: Conversation = await runAppendUserMessage(latest, accepted, this.storage.repository, replyTo);
         this.applyConversation(session, out);
       });
     } finally { session.appendActive = false; release(); this.releaseIdle(session); }
@@ -1337,12 +1339,12 @@ export class ConversationRunService {
       let dispatchedRun: ActiveRun | null = null;
       try {
         if (message.answer) {
-          const command: ConversationSendCommand = { kind: 'send', parts: message.parts, dispatchMessageId: message.id };
+          const command: ConversationSendCommand = { kind: 'send', parts: message.parts, dispatchMessageId: message.id, replyTo: message.replyTo };
           const handle: ConversationRunHandle = this.reserve(session, command, true);
           dispatchedRun = this.sessions.get(session.id)?.record ?? null;
           await handle.done;
         }
-        else await this.appendParts(session, message.parts, true);
+        else await this.appendParts(session, message.parts, true, message.replyTo);
       } catch (error) {
         // A provider failure after user/answer persistence must not append the same input again.
         if (dispatchedRun !== null && dispatchedRun.inputCommitted) continue;

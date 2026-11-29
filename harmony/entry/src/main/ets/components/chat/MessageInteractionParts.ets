@@ -167,7 +167,7 @@ export struct MessageReactionBadges {
         .backgroundColor(accentSoftBg(this.accentColorStore))
         .borderRadius(999)
         .border({ width: 0.75, color: this.accentColorStore })
-        .accessibilityText(`你对这条消息回应了 ${this.reactions.user.emoji}，轻点可撤回`)
+        .accessibilityText(`你对这条消息回应了 ${this.reactions.user.emoji}${this.canReact ? '，轻点可撤回' : ''}`)
         .onClick((): void => {
           if (this.canReact) {
             this.onToggleUserReaction(null);

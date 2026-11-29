@@ -481,6 +481,9 @@ test('local_agent_async: same conversation长 A → 问 B → 补充 A → 停�
   assert.ok(!activeAfterA[0].progressText.includes('\n'), 'Progress text must be single-line');
 
   // 2. While Task A is still running Step 1, send Question B (explicit independent prefix -> concurrent task B)
+  const source = domain.currentMessages(convMap.get('conv-local-1'))[0];
+  const quote = domain.buildComposerReplyDraft(source, 'conv-local-1');
+  composer.setReplyDraft(quote);
   composer.setInputText('独立问题 B：1+1等于几？');
   await composer.send();
   assert.equal(composer.inputText, '');
@@ -499,6 +502,7 @@ test('local_agent_async: same conversation长 A → 问 B → 补充 A → 停�
   // 3. Explicitly select Task A for follow-up (`补充`) and send Follow-up 1 while Task A is still in Step 1
   cloudSession.toggleFollowupTarget(taskAId);
   assert.equal(cloudSession.followupTargetWorkItemId, taskAId);
+  composer.setReplyDraft(quote);
   composer.setInputText('请重点补充性能部分');
   await composer.send();
   assert.equal(cloudSession.followupTargetWorkItemId, '', 'Follow-up target should reset after sending');
@@ -540,6 +544,10 @@ test('local_agent_async: same conversation长 A → 问 B → 补充 A → 停�
   // Step 1 uncommitted streaming draft was withdrawn on thinking-phase preemption,
   // so Task B stays anchored right after User B and Task A's replanned continuation anchors right below Follow-up 1.
   const finalConv = convMap.get('conv-local-1');
+  for (const body of ['独立问题 B：1+1等于几？', '请重点补充性能部分']) {
+    const posted = domain.currentMessages(finalConv).find(m => m.role === 'user' && domain.toText(m).includes(body));
+    assert.deepEqual(posted?.replyTo, domain.buildLocalReplyToFromDraft(quote));
+  }
   const nodeIds = finalConv.messageNodes.map((n) => n.id);
   const idxUserB = nodeIds.indexOf(taskBRec.userNodeId);
   const idxAssistantB = nodeIds.indexOf(taskBRec.assistantNodeId);

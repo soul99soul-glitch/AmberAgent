@@ -60,8 +60,7 @@ import {
   normalizeCloudDialogueReceipt,
   normalizeCloudDialogueEvent,
   normalizeCloudDialogueReactionResult,
-  normalizeProactiveSummary,
-  normalizeProactiveRestraintSnapshot,
+  buildProactiveRestraintPatch, normalizeProactiveSummary,
   MEMORY_SYNC_BATCH_MAX_OPS,
   MEMORY_SYNC_BATCH_MAX_BYTES,
   MEMORY_SYNC_CHANGES_MAX_LIMIT,
@@ -244,10 +243,9 @@ export interface CloudDialogueClientLike {
     signalId: string,
     action: 'opened' | 'replied' | 'dismiss' | 'snooze' | 'mute_topic',
   ): Promise<ProactiveFeedbackResultDto>;
-  getProactiveSummary?(localAutoReactionsFallback?: boolean): Promise<ProactiveSummaryDto | null>;
+  getProactiveSummary?(): Promise<ProactiveSummaryDto | null>;
   patchProactiveRestraint?(
     patch: ProactiveRestraintPatchPayload,
-    localAutoReactionsFallback?: boolean,
   ): Promise<ProactiveRestraintSnapshot>;
   negotiatedDialogueFeatures?(): CloudDialogueFeatureSupport;
   decide?(
@@ -377,17 +375,6 @@ interface SendResponse {
 interface ReactionConflictEnvelope {
   error?: string;
   current?: Partial<CloudDialogueReactionResult>;
-  eventId?: string;
-  conversationId?: string;
-  originLedgerId?: string;
-  actor?: 'user' | 'agent';
-  emoji?: string | null;
-  seq?: number;
-  updatedAtMs?: number;
-}
-
-interface ProactiveRestraintEnvelope {
-  restraint?: Partial<ProactiveRestraintSnapshot> & { agentReactionsEnabled?: boolean };
 }
 
 interface CloudDialogueMessagePayload {
@@ -697,39 +684,38 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     this.captureNegotiatedFeatures(resp.headers);
     if (resp.statusCode === 409) {
       const envelope: ReactionConflictEnvelope = this.parseJson<ReactionConflictEnvelope>(resp.text);
-      const currentRaw: Partial<CloudDialogueReactionResult> = envelope.current !== undefined && envelope.current !== null
-        ? envelope.current
-        : {
-          eventId: envelope.eventId,
-          conversationId: envelope.conversationId,
-          originLedgerId: envelope.originLedgerId,
-          actor: envelope.actor,
-          emoji: envelope.emoji,
-          seq: envelope.seq,
-          updatedAtMs: envelope.updatedAtMs,
-        };
-      return normalizeCloudDialogueReactionResult(currentRaw, fallbackTarget, true);
+      if (envelope.current == null || typeof envelope.current.seq !== 'number'
+        || !Number.isSafeInteger(envelope.current.seq) || envelope.current.seq < 0
+        || (envelope.current.emoji !== null && typeof envelope.current.emoji !== 'string')) {
+        const code: string = envelope.error ?? 'reaction_conflict';
+        throw new MacGatewayError('server', code, 409, code);
+      }
+      return normalizeCloudDialogueReactionResult(envelope.current, fallbackTarget, true);
     }
     const raw: Partial<CloudDialogueReactionResult> = this.parseJson<Partial<CloudDialogueReactionResult>>(resp.text);
     return normalizeCloudDialogueReactionResult(raw, fallbackTarget, false);
   }
 
-  async getProactiveSummary(localAutoReactionsFallback: boolean = true): Promise<ProactiveSummaryDto | null> {
+  async getProactiveSummary(): Promise<ProactiveSummaryDto | null> {
     const text: string = await this.send('GET', '/v2/proactive/summary', undefined);
     const raw: RawProactiveSummaryPayload = this.parseJson<RawProactiveSummaryPayload>(text);
-    return normalizeProactiveSummary(raw, localAutoReactionsFallback);
+    return normalizeProactiveSummary(raw);
   }
 
   async patchProactiveRestraint(
     patch: ProactiveRestraintPatchPayload,
-    localAutoReactionsFallback: boolean = true,
   ): Promise<ProactiveRestraintSnapshot> {
     const text: string = await this.send('PATCH', '/v2/proactive/restraint', JSON.stringify(patch));
-    const parsed: ProactiveRestraintEnvelope = this.parseJson<ProactiveRestraintEnvelope>(text);
-    if (parsed.restraint === undefined || parsed.restraint === null) {
+    const parsed: RawProactiveSummaryPayload = this.parseJson<RawProactiveSummaryPayload>(text);
+    const summary: ProactiveSummaryDto | null = normalizeProactiveSummary(parsed);
+    if (summary === null) {
       throw new MacGatewayError('invalid', 'invalid restraint response');
     }
-    return normalizeProactiveRestraintSnapshot(parsed.restraint, localAutoReactionsFallback);
+    const remaining = buildProactiveRestraintPatch(summary.restraint, patch);
+    if (!remaining.ok || remaining.changedKeys.length > 0) {
+      throw new MacGatewayError('invalid', '网关未应用请求的设置');
+    }
+    return summary.restraint;
   }
 
   async postProactiveSignalFeedback(

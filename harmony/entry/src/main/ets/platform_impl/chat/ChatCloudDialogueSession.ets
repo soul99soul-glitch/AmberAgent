@@ -15,13 +15,13 @@ import {
   PROACTIVE_REACTION_WITHDRAW_NOTICE,
   isKnownCloudDialogueEventKind, isRemoteApprovalForbidden,
   isStopTooLate, isOutcomeUnknown,
-  normalizeCloudDialogueReceipt, normalizeCloudDialogueEvent,
+  normalizeCloudDialogueReceipt,
   extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
   updateCloudDialogueCardStatus, buildCloudDialogueCardMetadata, readCloudDialogueCardFromMetadata,
   buildProactiveSignalMetadata,
   isMacExecutorKind, sortCloudDialogueEventsAscending,
   canonicalAnchorKey, sameOriginRef,
-  validateReplyDraftForExecutionTarget, buildLocalReplyToFromDraft,
+  validateReplyDraftForExecutionTarget,
   extractProactiveSignalIdFromMessage, resolveProactiveFeedbackActionForEmoji,
   foldReactionEvent, projectFoldedReactionsForTarget, mergeReactionsWithFolded,
   applyReactionToUIMessage,
@@ -51,6 +51,7 @@ const MAX_SINGLE_LINE_CHARS: number = 140;
 export interface CloudDialogueInputRecord {
   requestId: string;
   eventId: string;
+  originLedgerId?: string;
   kind: 'message' | 'followup' | 'stop';
   text: string;
   topicId: string;
@@ -102,17 +103,34 @@ interface ExplicitFollowupTarget {
   text: string;
 }
 
+interface DialogueCursor {
+  conversationId: string;
+  cursor: number;
+  supportsReactions: boolean;
+  replayAfter?: number;
+  replayUntil?: number;
+}
+
+interface DialogueCheckpoint extends DialogueCursor {
+  seenEventIds: string[];
+}
+
+const cloudBubbleId = (kind: string, ledgerId: string, eventId: string): string =>
+  ledgerId === DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+    ? `cloud-${kind}-${eventId}`
+    : `cloud-ledger-${kind}-${JSON.stringify([ledgerId, eventId])}`;
+
 interface PersistedCloudDialogueSlice {
   scopeKey: string;
   boundConversationId: string;
   cursor: number;
+  conversationCursors?: DialogueCursor[];
   seenEventIds: string[];
   inputs: CloudDialogueInputRecord[];
   tasks: CloudDialogueTaskRecord[];
   smartCards?: CloudDialogueCardModel[];
   foldedReactions?: FoldedReactionEntry[];
   sentProactiveFeedbackKeys?: string[];
-  supportedFeatures?: CloudDialogueFeatureSupport;
 }
 
 export interface ChatCloudDialoguePorts {
@@ -210,6 +228,9 @@ export class ChatCloudDialogueSession {
   private ports: ChatCloudDialoguePorts | null = null;
   private connection: MacGatewayConnection | null = null;
   private seenEventIds: string[] = [];
+  private conversationCursors: DialogueCursor[] = [];
+  private persistTail: Promise<void> = Promise.resolve();
+  private liveReactionConversation: string = '';
   private sentProactiveFeedbackKeys: string[] = [];
   private liveReactionAnimationArmed: boolean = false;
   private recentEvents: CloudDialogueEvent[] = [];
@@ -237,6 +258,7 @@ export class ChatCloudDialogueSession {
 
   hide(): void {
     this.pageVisible = false;
+    this.liveReactionAnimationArmed = false;
     this.stopPolling();
   }
 
@@ -287,9 +309,9 @@ export class ChatCloudDialogueSession {
 
   canReactToMessageInCurrentMode(message: UIMessage): boolean {
     if (message.role !== 'user' && message.role !== 'assistant') return false;
-    if (!this.isActiveMode()) return true;
-    if (!this.supportsCloudReaction()) return false;
-    return message.originRef !== undefined && message.originRef.originLedgerId !== LOCAL_ORIGIN_LEDGER_ID;
+    const cloudTarget: boolean = message.originRef !== undefined && message.originRef.originLedgerId !== LOCAL_ORIGIN_LEDGER_ID;
+    if (!this.isActiveMode()) return !cloudTarget;
+    return this.supportsCloudReaction() && cloudTarget;
   }
 
   isReactionNewlyAnimated(messageId: string): boolean {
@@ -592,6 +614,7 @@ export class ChatCloudDialogueSession {
       }
       this.boundConversationId = typeof slice.boundConversationId === 'string' ? slice.boundConversationId : '';
       this.cursor = typeof slice.cursor === 'number' && slice.cursor >= 0 ? Math.floor(slice.cursor) : 0;
+      this.conversationCursors = Array.isArray(slice.conversationCursors) ? slice.conversationCursors : [];
       this.seenEventIds = Array.isArray(slice.seenEventIds) ? slice.seenEventIds.slice(-MAX_SEEN_EVENT_IDS) : [];
       this.inputs = Array.isArray(slice.inputs) ? slice.inputs.slice(-MAX_STORED_INPUTS) : [];
       this.tasks = Array.isArray(slice.tasks) ? slice.tasks.slice(-MAX_STORED_TASKS) : [];
@@ -600,14 +623,7 @@ export class ChatCloudDialogueSession {
       this.sentProactiveFeedbackKeys = Array.isArray(slice.sentProactiveFeedbackKeys)
         ? slice.sentProactiveFeedbackKeys.slice(-200)
         : [];
-      if (slice.supportedFeatures !== undefined && slice.supportedFeatures !== null) {
-        this.supportedFeatures = {
-          negotiated: slice.supportedFeatures.negotiated === true,
-          replyRef: slice.supportedFeatures.replyRef === true,
-          reaction: slice.supportedFeatures.reaction === true,
-          raw: Array.isArray(slice.supportedFeatures.raw) ? slice.supportedFeatures.raw.slice() : [],
-        };
-      }
+      this.supportedFeatures = { negotiated: false, replyRef: false, reaction: false, raw: [] };
       this.animatedReactionMessageIds = [];
       this.liveReactionAnimationArmed = false;
       this.uiTick++;
@@ -620,6 +636,7 @@ export class ChatCloudDialogueSession {
     this.boundConversationId = '';
     this.cursor = 0;
     this.seenEventIds = [];
+    this.conversationCursors = [];
     this.pendingRetry = null;
     this.recentEvents = [];
     this.inputs = [];
@@ -639,21 +656,41 @@ export class ChatCloudDialogueSession {
     this.uiTick++;
   }
 
-  private async persistSlice(): Promise<void> {
+  private persistSlice(checkpoint?: DialogueCheckpoint): Promise<void> {
+    const scope: string = this.scopeKey(this.connection);
+    const write = this.persistTail.then(async (): Promise<void> => {
+      if (scope === this.scopeKey(this.connection)) await this.writeSlice(checkpoint);
+    });
+    this.persistTail = write.catch((): void => {});
+    return write;
+  }
+
+  private async writeSlice(checkpoint?: DialogueCheckpoint): Promise<void> {
     if (this.ports === null || this.connection === null) return;
+    let cursors: DialogueCursor[] = this.conversationCursors;
+    if (checkpoint !== undefined) {
+      const position: DialogueCursor = { conversationId: checkpoint.conversationId, cursor: checkpoint.cursor,
+        supportsReactions: checkpoint.supportsReactions, replayAfter: checkpoint.replayAfter, replayUntil: checkpoint.replayUntil };
+      cursors = [...cursors.filter((item: DialogueCursor): boolean => item.conversationId !== position.conversationId), position];
+    }
     const slice: PersistedCloudDialogueSlice = {
       scopeKey: this.scopeKey(this.connection),
       boundConversationId: this.boundConversationId,
-      cursor: this.cursor,
-      seenEventIds: this.seenEventIds.slice(-MAX_SEEN_EVENT_IDS),
+      cursor: checkpoint?.cursor ?? this.cursor,
+      conversationCursors: cursors,
+      seenEventIds: checkpoint?.seenEventIds ?? this.seenEventIds,
       inputs: this.inputs.slice(-MAX_STORED_INPUTS),
       tasks: this.tasks.slice(-MAX_STORED_TASKS),
       smartCards: this.smartCards,
       foldedReactions: this.foldedReactions,
       sentProactiveFeedbackKeys: this.sentProactiveFeedbackKeys.slice(-200),
-      supportedFeatures: this.supportedFeatures,
     };
     await this.ports.kvStore.put(CLOUD_DIALOGUE_STATE_KEY, JSON.stringify(slice));
+    if (checkpoint !== undefined && slice.scopeKey === this.scopeKey(this.connection)) {
+      this.conversationCursors = cursors;
+      this.cursor = checkpoint.cursor;
+      this.seenEventIds = checkpoint.seenEventIds;
+    }
   }
 
   private shouldPollCloud(): boolean {
@@ -738,17 +775,6 @@ export class ChatCloudDialogueSession {
       this.ports.error(validationError);
       return false;
     }
-    const convId: string = this.resolveStableConversationId();
-    const replyValidation = validateReplyDraftForExecutionTarget(
-      replyDraft,
-      true,
-      this.supportsCloudReplyRef(),
-      convId,
-    );
-    if (!replyValidation.ok) {
-      this.ports.error(replyValidation.reason);
-      return false;
-    }
     const explicitFollowup = this.parseExplicitFollowupPrefix(trimmed);
     if (explicitFollowup !== null) {
       return await this.submitFollowupInternal(explicitFollowup.workItemId, explicitFollowup.text, replyDraft);
@@ -779,6 +805,12 @@ export class ChatCloudDialogueSession {
     return null;
   }
 
+  private cloudReplyRef(draft: ComposerReplyDraft | null, conversationId: string): CloudDialogueReplyRefInput | undefined {
+    const validation = validateReplyDraftForExecutionTarget(draft, true, this.supportsCloudReplyRef(), conversationId);
+    if (!validation.ok) throw new Error(validation.reason);
+    return validation.cloudRef;
+  }
+
   async sendMessage(
     text: string,
     explicitRequestId?: string,
@@ -788,20 +820,14 @@ export class ChatCloudDialogueSession {
     const trimmed: string = text.trim();
     const conversationId: string = this.resolveStableConversationId(owner);
     if (this.boundConversationId.length === 0 && conversationId.length > 0) this.boundConversationId = conversationId;
-    const replyRef: CloudDialogueReplyRefInput | undefined = replyDraft !== null && replyDraft.isCloudAnchored
-      ? {
-        conversationId: replyDraft.conversationId,
-        originLedgerId: replyDraft.originLedgerId,
-        eventId: replyDraft.eventId,
-      }
-      : undefined;
+    const replyRef = this.cloudReplyRef(replyDraft, conversationId);
     const replyKey: string = replyRef !== undefined ? canonicalAnchorKey(replyRef) : '';
     const reqId: string = this.resolveRequestId('message', '', trimmed, conversationId, explicitRequestId, replyKey);
     const rawReceipt: CloudDialogueReceipt = await this.client().messages(reqId, trimmed, conversationId, replyRef);
     const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
     this.absorbSupportedFeatures(receipt.supportedFeatures);
     this.clearPendingRetryIfMatched(reqId);
-    await this.recordInputReceipt('message', reqId, trimmed, '', receipt, conversationId, replyDraft);
+    await this.recordInputReceipt('message', reqId, trimmed, '', receipt, conversationId);
     await this.pollOnce();
     return receipt;
   }
@@ -815,20 +841,14 @@ export class ChatCloudDialogueSession {
     const trimmed: string = text.trim();
     const targetId: string = workItemId.trim();
     const conversationId: string = this.resolveStableConversationId(this.conversationIdForTask(targetId));
-    const replyRef: CloudDialogueReplyRefInput | undefined = replyDraft !== null && replyDraft.isCloudAnchored
-      ? {
-        conversationId: replyDraft.conversationId,
-        originLedgerId: replyDraft.originLedgerId,
-        eventId: replyDraft.eventId,
-      }
-      : undefined;
+    const replyRef = this.cloudReplyRef(replyDraft, conversationId);
     const replyKey: string = replyRef !== undefined ? canonicalAnchorKey(replyRef) : '';
     const reqId: string = this.resolveRequestId('followup', targetId, trimmed, conversationId, explicitRequestId, replyKey);
     const rawReceipt: CloudDialogueReceipt = await this.client().inputs(targetId, reqId, trimmed, conversationId, replyRef);
     const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
     this.absorbSupportedFeatures(receipt.supportedFeatures);
     this.clearPendingRetryIfMatched(reqId);
-    await this.recordInputReceipt('followup', reqId, trimmed, targetId, receipt, conversationId, replyDraft);
+    await this.recordInputReceipt('followup', reqId, trimmed, targetId, receipt, conversationId);
     if (this.followupTargetWorkItemId === targetId) {
       this.followupTargetWorkItemId = '';
     }
@@ -855,7 +875,7 @@ export class ChatCloudDialogueSession {
         for (const p of parts) {
           if (p.type !== 'text') followupParts.push(p);
         }
-        await runner.submitFollowup(conversationId, explicitFollowup.workItemId, followupParts, explicitFollowup.text);
+        await runner.submitFollowup(conversationId, explicitFollowup.workItemId, followupParts, explicitFollowup.text, replyTo);
         onUserMessagePersisted?.();
         if (this.followupTargetWorkItemId === explicitFollowup.workItemId) {
           this.followupTargetWorkItemId = '';
@@ -866,7 +886,7 @@ export class ChatCloudDialogueSession {
       }
       const targetTask: CloudDialogueTaskRecord | null = this.followupTargetTask();
       if (targetTask !== null && targetTask.topicId === conversationId) {
-        await runner.submitFollowup(conversationId, targetTask.workItemId, parts, trimmed);
+        await runner.submitFollowup(conversationId, targetTask.workItemId, parts, trimmed, replyTo);
         onUserMessagePersisted?.();
         this.followupTargetWorkItemId = '';
         if (this.ports.autoScrollEnabled()) this.ports.jumpToBottom();
@@ -1165,29 +1185,25 @@ export class ChatCloudDialogueSession {
     explicitWorkItemId: string,
     receipt: CloudDialogueReceipt,
     conversationId: string = '',
-    replyDraft: ComposerReplyDraft | null = null,
   ): Promise<void> {
     const resolvedWorkItemId: string = explicitWorkItemId.length > 0
       ? explicitWorkItemId
       : (receipt.workItemIds.length > 0 ? receipt.workItemIds[0] : '');
     const topicId: string = receipt.topicId ?? '';
+    const ledgerId: string = receipt.originLedgerId?.trim() || DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
     const existingIdx: number = this.inputs.findIndex(
-      (item: CloudDialogueInputRecord): boolean => item.requestId === requestId || item.eventId === receipt.eventId,
+      (item: CloudDialogueInputRecord): boolean => item.requestId === requestId,
     );
     const previous: CloudDialogueInputRecord | undefined = existingIdx >= 0 ? this.inputs[existingIdx] : undefined;
     const serverConvId: string = typeof receipt.conversationId === 'string' ? receipt.conversationId.trim() : '';
     const ownerId: string = previous?.conversationId ?? (serverConvId.length > 0 ? serverConvId : conversationId);
-    const messageId: string = kind === 'stop' ? '' : (previous?.messageId || `cloud-input-${receipt.eventId}`);
+    const messageId: string = kind === 'stop' ? '' : (previous?.messageId || cloudBubbleId('input', ledgerId, receipt.eventId));
     if (kind !== 'stop') {
       const display: string = formatUserCloudMessageText(kind, text, receipt.state, resolvedWorkItemId);
-      const ledgerId: string = typeof receipt.originLedgerId === 'string' && receipt.originLedgerId.trim().length > 0
-        ? receipt.originLedgerId.trim()
-        : DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
       const originRef: MessageOriginRef | undefined = ownerId.length > 0 && receipt.eventId.length > 0
         ? { conversationId: ownerId, originLedgerId: ledgerId, eventId: receipt.eventId }
         : undefined;
-      const replyTo: MessageReplyTo | undefined = receipt.replyTo
-        ?? (replyDraft !== null ? buildLocalReplyToFromDraft(replyDraft) : undefined);
+      const replyTo: MessageReplyTo | undefined = receipt.replyTo ?? undefined;
       const folded: MessageReactions | undefined = projectFoldedReactionsForTarget(this.foldedReactions, originRef);
       await this.appendOrUpdateConversationMessage(
         ownerId, messageId, 'user', display, null, 'cloud', originRef, replyTo, folded,
@@ -1196,6 +1212,7 @@ export class ChatCloudDialogueSession {
     const record: CloudDialogueInputRecord = {
       requestId: requestId,
       eventId: receipt.eventId,
+      originLedgerId: ledgerId,
       kind: kind,
       text: text,
       topicId: topicId,
@@ -1464,7 +1481,11 @@ export class ChatCloudDialogueSession {
     try {
       await this.refreshPendingReceipts();
       const convId: string = this.resolveStableConversationId();
-      const page: CloudDialogueEventsPage = await this.client().events(this.cursor, 100, convId);
+      const scope: string = this.scopeKey(this.connection);
+      const saved = this.conversationCursors.find((c: DialogueCursor): boolean => c.conversationId === convId);
+      const after: number = saved?.cursor ?? 0;
+      const page: CloudDialogueEventsPage = await this.client().events(after, 100, convId);
+      if (scope !== this.scopeKey(this.connection)) return;
       this.absorbSupportedFeatures(page.supportedFeatures);
       if (typeof page.soulRevision === 'number' && this.connection !== null && this.ports.onSoulRevision !== undefined) {
         this.ports.onSoulRevision(page.soulRevision, this.connection);
@@ -1473,39 +1494,50 @@ export class ChatCloudDialogueSession {
         && this.connection !== null && this.ports.onMemoryRev !== undefined) {
         this.ports.onMemoryRev(page.memoryRev, this.connection);
       }
-      const isLiveReactionPoll: boolean = this.liveReactionAnimationArmed && this.pageVisible;
-      let changed: boolean = false;
-      if (Array.isArray(page.items) && page.items.length > 0) {
-        const orderedEvents: CloudDialogueEvent[] = sortCloudDialogueEventsAscending(page.items);
-        for (const ev of orderedEvents) {
-          const evLedger: string = typeof ev.originLedgerId === 'string' ? ev.originLedgerId.trim() : '';
-          const seenKey: string = ev.id.length > 0
-            ? (evLedger.length > 0 ? `${evLedger}:${ev.id}` : ev.id)
-            : '';
-          if (seenKey.length > 0 && this.seenEventIds.indexOf(seenKey) >= 0) {
-            if (ev.seq > this.cursor) this.cursor = ev.seq;
-            continue;
+      const supportsReactions: boolean = this.supportsCloudReaction();
+      let replayAfter: number | undefined;
+      let replayUntil: number | undefined;
+      if (supportsReactions && saved !== undefined && after > 0) {
+        replayAfter = saved.supportsReactions ? saved.replayAfter : 0;
+        replayUntil = saved.replayUntil ?? after;
+        if (replayAfter !== undefined) {
+          // Rows previously filtered by the server can precede the text cursor. Process one history page per poll.
+          const archive = await this.client().events(replayAfter, 100, convId);
+          if (scope !== this.scopeKey(this.connection)) return;
+          for (const ev of sortCloudDialogueEventsAscending(archive.items)) {
+            if (ev.seq <= replayUntil && ev.kind === 'message_reaction') await this.applyEvent(ev, false);
           }
+          replayAfter = archive.items.length < 100 || archive.nextCursor >= replayUntil ? undefined : archive.nextCursor;
+        }
+        if (replayAfter === undefined) replayUntil = undefined;
+      }
+      const isLiveReactionPoll: boolean = this.liveReactionAnimationArmed && this.pageVisible
+        && this.liveReactionConversation === convId;
+      let cursor: number = after;
+      let seen: string[] = this.seenEventIds;
+      for (const ev of sortCloudDialogueEventsAscending(page.items)) {
+        const ledger: string = ev.originLedgerId
+          ?? (ev.kind === 'message_reaction' ? ev.target?.originLedgerId : undefined) ?? DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
+        const key: string = canonicalAnchorKey({
+          conversationId: ev.conversationId ?? convId, originLedgerId: ledger, eventId: ev.id,
+        });
+        if (ev.id.length === 0 || seen.indexOf(key) < 0) {
           await this.applyEvent(ev, isLiveReactionPoll);
-          if (seenKey.length > 0) {
-            this.seenEventIds = [...this.seenEventIds, seenKey].slice(-MAX_SEEN_EVENT_IDS);
-          }
-          if (ev.seq > this.cursor) this.cursor = ev.seq;
-          changed = true;
+          if (ev.id.length > 0) seen = [...seen, key].slice(-MAX_SEEN_EVENT_IDS);
         }
-        if (typeof page.nextCursor === 'number' && page.nextCursor > this.cursor) {
-          this.cursor = page.nextCursor;
-          changed = true;
-        }
-      } else if (typeof page.nextCursor === 'number' && page.nextCursor > this.cursor) {
-        this.cursor = page.nextCursor;
-        changed = true;
+        cursor = Math.max(cursor, ev.seq);
       }
-      this.liveReactionAnimationArmed = true;
-      if (changed) {
-        await this.persistSlice();
+      cursor = Math.max(cursor, page.nextCursor);
+      if (cursor > after || seen !== this.seenEventIds || supportsReactions !== saved?.supportsReactions
+        || replayAfter !== saved?.replayAfter) {
+        await this.persistSlice({ conversationId: convId, cursor, seenEventIds: seen,
+          supportsReactions, replayAfter, replayUntil });
         this.uiTick++;
+      } else {
+        this.cursor = after;
       }
+      this.liveReactionConversation = convId;
+      this.liveReactionAnimationArmed = page.items.length < 100;
     } catch (e) {
       await this.handleGatewayError(e as Error);
     } finally {
@@ -1553,6 +1585,7 @@ export class ChatCloudDialogueSession {
           const updated: CloudDialogueInputRecord = {
             requestId: item.requestId,
             eventId: item.eventId,
+            originLedgerId: item.originLedgerId,
             kind: item.kind,
             text: item.text,
             topicId: resolvedTopic,
@@ -1600,26 +1633,24 @@ export class ChatCloudDialogueSession {
   ): Promise<SetMessageReactionOutcome> {
     if (this.ports === null) return { ok: false };
     const conv: Conversation | null = this.ports.currentConversation();
-    if (conv === null) return { ok: false };
+    if (conv === null || !this.canReactToMessageInCurrentMode(message)
+      || (message.originRef !== undefined && message.originRef.conversationId !== conv.id)) return { ok: false };
     const cleanEmoji: string | null = emoji !== null && emoji.trim().length > 0 ? emoji.trim() : null;
     const prevEmoji: string | null = message.reactions?.user?.emoji ?? null;
     const effectiveEmoji: string | null = cleanEmoji === prevEmoji ? null : cleanEmoji;
     const signalId: string = extractProactiveSignalIdFromMessage(message);
 
     // 云端已锚定消息走 PUT /v2/dialogue/messages/{eventId}/reaction
-    if (this.isActiveMode() && message.originRef !== undefined
-      && message.originRef.originLedgerId !== LOCAL_ORIGIN_LEDGER_ID) {
-      if (!this.supportsCloudReaction()) {
-        this.ports.error('当前连接的 Gateway 暂不支持云端气泡表情');
-        return { ok: false };
-      }
+    if (this.isActiveMode() && message.originRef !== undefined) {
       const cli: CloudDialogueClientLike = this.client();
       if (cli.putMessageReaction === undefined) {
         this.ports.error('当前客户端未接入云端气泡表情接口');
         return { ok: false };
       }
       const ref: MessageOriginRef = message.originRef;
-      const baseSeq: number = message.reactions?.user?.seq ?? 0;
+      const key: string = canonicalAnchorKey(ref);
+      const knownUser = this.foldedReactions.find((entry: FoldedReactionEntry): boolean => entry.key === key)?.user;
+      const baseSeq: number = message.reactions?.user?.seq ?? (knownUser?.emoji === null ? knownUser.seq : 0);
       const reqId: string = explicitRequestId !== undefined && explicitRequestId.trim().length > 0
         ? explicitRequestId.trim()
         : `react-${Date.now()}-${newId().substring(0, 12)}`;
@@ -1644,8 +1675,10 @@ export class ChatCloudDialogueSession {
           res.seq,
           res.updatedAtMs,
         );
-        this.foldedReactions = folded.entries;
-        await this.applyReactionByOriginRef(targetRef, res.actor, res.emoji, res.seq, res.updatedAtMs, true);
+        if (folded.changed) {
+          this.foldedReactions = folded.entries;
+          await this.applyReactionByOriginRef(targetRef, res.actor, res.emoji, res.seq, res.updatedAtMs, true);
+        }
         let notice: string | undefined;
         if (signalId.length > 0 && res.conflict !== true) {
           if (res.emoji !== null) {
@@ -1747,9 +1780,10 @@ export class ChatCloudDialogueSession {
     }
     if (ev.kind === 'message_reaction') {
       // message_reaction 不触发生成、不创建新气泡、不进入建议/记忆抽取
-      const actor: MessageReactionActor = ev.actor === 'agent' ? 'agent' : 'user';
+      if ((ev.actor !== 'user' && ev.actor !== 'agent') || ev.emoji === undefined) return;
+      const actor: MessageReactionActor = ev.actor;
       const targetRef: MessageOriginRef | undefined = ev.target ?? undefined;
-      if (targetRef === undefined) return;
+      if (targetRef === undefined || (ev.conversationId && ev.conversationId !== targetRef.conversationId)) return;
       const folded = foldReactionEvent(
         this.foldedReactions,
         targetRef,
@@ -1759,12 +1793,14 @@ export class ChatCloudDialogueSession {
         ev.updatedAtMs ?? undefined,
       );
       this.foldedReactions = folded.entries;
-      if (folded.changed) {
+      const entry = folded.entries.find((item: FoldedReactionEntry): boolean => sameOriginRef(item.target, targetRef));
+      const slot = actor === 'agent' ? entry?.agent : entry?.user;
+      if (slot !== undefined && slot.seq === ev.seq) {
         await this.applyReactionByOriginRef(
           targetRef,
           actor,
-          folded.appliedEmoji,
-          ev.seq,
+          slot.emoji,
+          slot.seq,
           ev.updatedAtMs ?? undefined,
           isLiveReactionPoll,
         );
@@ -1784,7 +1820,7 @@ export class ChatCloudDialogueSession {
     const remoteSource: 'cloud' | 'mac' = isMacExecutorKind(executorKind) ? 'mac' : 'cloud';
     const resolvedLedgerId: string = typeof ev.originLedgerId === 'string' && ev.originLedgerId.trim().length > 0
       ? ev.originLedgerId.trim()
-      : (remoteSource === 'mac' ? 'mac' : DEFAULT_CLOUD_ORIGIN_LEDGER_ID);
+      : DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
 
     if (ev.kind === 'user_message' || ev.kind === 'followup') {
       if (wid.length > 0) {
@@ -1800,17 +1836,14 @@ export class ChatCloudDialogueSession {
         };
         const folded: MessageReactions | undefined = projectFoldedReactionsForTarget(this.foldedReactions, originRef);
         const existingInput: CloudDialogueInputRecord | undefined = this.inputs.find(
-          (item: CloudDialogueInputRecord): boolean => item.eventId === ev.id,
+          (item: CloudDialogueInputRecord): boolean => item.eventId === ev.id
+            && (item.conversationId ?? this.boundConversationId) === owner
+            && (item.originLedgerId ?? DEFAULT_CLOUD_ORIGIN_LEDGER_ID) === resolvedLedgerId,
         );
         if (existingInput !== undefined && existingInput.messageId.length > 0) {
           await this.syncMessageAnchorMetadata(owner, existingInput.messageId, originRef, ev.replyTo ?? undefined, folded);
         } else if (ev.text.trim().length > 0) {
-          const ledgerPrefix: string = typeof ev.originLedgerId === 'string'
-            && ev.originLedgerId.trim().length > 0
-            && ev.originLedgerId.trim() !== DEFAULT_CLOUD_ORIGIN_LEDGER_ID
-            ? `${ev.originLedgerId.trim()}:`
-            : '';
-          const msgId: string = `cloud-input-${ledgerPrefix}${ev.id}`;
+          const msgId: string = cloudBubbleId('input', resolvedLedgerId, ev.id);
           await this.appendOrUpdateConversationMessage(
             owner, msgId, 'user', ev.text, null, remoteSource, originRef, ev.replyTo ?? undefined, folded,
           );
@@ -1952,12 +1985,7 @@ export class ChatCloudDialogueSession {
       if (!isAck && !isProactive) {
         await this.markTopicInputsConsumed(topicId, wid, causedByInputId, causedByRequestId, evConvId);
       }
-      const ledgerPrefix: string = typeof ev.originLedgerId === 'string'
-        && ev.originLedgerId.trim().length > 0
-        && ev.originLedgerId.trim() !== DEFAULT_CLOUD_ORIGIN_LEDGER_ID
-        ? `${ev.originLedgerId.trim()}:`
-        : '';
-      const msgId: string = isProactive ? `cloud-proactive-${ledgerPrefix}${ev.id}` : `cloud-reply-${ledgerPrefix}${ev.id}`;
+      const msgId: string = cloudBubbleId(isProactive ? 'proactive' : 'reply', resolvedLedgerId, ev.id);
       const owner: string = this.conversationIdForTask(wid, topicId, evConvId)
         || (isProactive ? this.resolveStableConversationId(evConvId) : '');
       const card = await this.rememberEventCard(ev, owner);
@@ -2041,12 +2069,7 @@ export class ChatCloudDialogueSession {
             : (finalStatus === 'failed' ? '失败' : '未知状态')));
       const header: string = `[${taskTitle} · ${statusLabel}]`;
       const body: string = ev.text.trim().length > 0 ? `${header}\n${ev.text}` : header;
-      const ledgerPrefix: string = typeof ev.originLedgerId === 'string'
-        && ev.originLedgerId.trim().length > 0
-        && ev.originLedgerId.trim() !== DEFAULT_CLOUD_ORIGIN_LEDGER_ID
-        ? `${ev.originLedgerId.trim()}:`
-        : '';
-      const msgId: string = `cloud-result-${ledgerPrefix}${ev.id}`;
+      const msgId: string = cloudBubbleId('result', resolvedLedgerId, ev.id);
       let meta: JsonObject | null = null;
       if (card !== null) {
         meta = buildCloudDialogueCardMetadata(card);
@@ -2145,6 +2168,7 @@ export class ChatCloudDialogueSession {
     const updated: CloudDialogueInputRecord = {
       requestId: cur.requestId,
       eventId: cur.eventId,
+      originLedgerId: cur.originLedgerId,
       kind: cur.kind,
       text: cur.text,
       topicId: nextTopic,
@@ -2206,7 +2230,8 @@ export class ChatCloudDialogueSession {
       const nodes: MessageNode[] = latest.messageNodes.slice();
       for (let i: number = 0; i < nodes.length; i++) {
         const node: MessageNode = nodes[i];
-        const msgIdx: number = node.messages.findIndex((m: UIMessage): boolean => m.id === messageId);
+        const msgIdx: number = node.messages.findIndex((m: UIMessage): boolean =>
+          m.id === messageId || sameOriginRef(m.originRef, originRef));
         if (msgIdx < 0) continue;
         const oldMsg: UIMessage = node.messages[msgIdx];
         const nextOrigin: MessageOriginRef | undefined = originRef ?? oldMsg.originRef;
@@ -2252,7 +2277,8 @@ export class ChatCloudDialogueSession {
       const nodes: MessageNode[] = latest.messageNodes.slice();
       for (let i: number = 0; i < nodes.length; i++) {
         const node: MessageNode = nodes[i];
-        const msgIdx: number = node.messages.findIndex((m: UIMessage): boolean => m.id === messageId);
+        const msgIdx: number = node.messages.findIndex((m: UIMessage): boolean =>
+          m.id === messageId || sameOriginRef(m.originRef, originRef));
         if (msgIdx >= 0) {
           const oldMsg: UIMessage = node.messages[msgIdx];
           const prevMeta: JsonObject | null = oldMsg.parts.length > 0 && oldMsg.parts[0].type === 'text'

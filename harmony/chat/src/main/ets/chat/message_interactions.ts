@@ -11,9 +11,8 @@ import type { CloudDialogueReplyRefInput } from './cloud_dialogue_contract.ts';
 import { readProactiveSignalId } from './cloud_dialogue_contract.ts';
 
 export const LOCAL_ORIGIN_LEDGER_ID: string = 'local';
-export const DEFAULT_CLOUD_ORIGIN_LEDGER_ID: string = 'cloud';
+export const DEFAULT_CLOUD_ORIGIN_LEDGER_ID: string = 'cloud-main';
 export const MAX_REPLY_PREVIEW_GRAPHEMES: number = 80;
-export const MAX_FOLDED_REACTIONS: number = 256;
 export const REACTION_EMOJI_WHITELIST: ReadonlyArray<string> = ['👍', '🫶', '🎉', '❤️'];
 export const PROACTIVE_FEEDBACK_EMOJIS: ReadonlyArray<string> = ['👍', '👎'];
 export const PROACTIVE_REACTION_WITHDRAW_NOTICE: string = '已撤回表情；如已触发静音或降频，不会自动解除，可在网关设置中调整';
@@ -246,7 +245,7 @@ export const foldReactionEvent = (
     const created: FoldedReactionEntry = { key, target: cleanTarget };
     if (actor === 'user') created.user = incoming;
     else created.agent = incoming;
-    const next: FoldedReactionEntry[] = [...entries, created].slice(-MAX_FOLDED_REACTIONS);
+    const next: FoldedReactionEntry[] = [...entries, created];
     return { entries: next, changed: true, appliedEmoji: incoming.emoji };
   }
   const existing: FoldedReactionEntry = entries[idx];
@@ -463,6 +462,7 @@ export const markReplyTargetsUnavailableInConversation = (
 export const findLoadedMessageIndexByReplyTo = (
   messages: UIMessage[],
   replyTo: MessageReplyTo,
+  conversationId: string,
 ): number => {
   if (replyTo.unavailable === true) return -1;
   const targetRef: MessageOriginRef = {
@@ -475,7 +475,8 @@ export const findLoadedMessageIndexByReplyTo = (
     if (msg.originRef !== undefined && sameOriginRef(msg.originRef, targetRef)) {
       return i;
     }
-    if (replyTo.originLedgerId === LOCAL_ORIGIN_LEDGER_ID && msg.id === replyTo.eventId) {
+    if (msg.originRef === undefined && replyTo.originLedgerId === LOCAL_ORIGIN_LEDGER_ID &&
+      replyTo.conversationId === conversationId && msg.id === replyTo.eventId) {
       return i;
     }
   }

@@ -86,9 +86,7 @@ export interface MemorySyncOpSnapshot {
   opId: string;
   localId: number;
   uid: string;
-  submittedUpdatedAt: number;
-  submittedDeleted: boolean;
-  submittedContent: string;
+  submitted: MemoryRecord;
 }
 
 export interface MemorySyncPushBatch {
@@ -271,23 +269,26 @@ export const buildMemorySyncPushBatches = (
   generateOpId: () => string = newId,
   maxOps: number = MEMORY_SYNC_BATCH_MAX_OPS,
   maxBytes: number = MEMORY_SYNC_BATCH_MAX_BYTES,
+  onOversized?: (localId: number) => void,
 ): MemorySyncPushBatch[] => {
   const safeMaxOps: number = Math.max(1, Math.min(MEMORY_SYNC_BATCH_MAX_OPS, Math.floor(maxOps)));
-  const safeMaxBytes: number = Math.max(1024, Math.min(MEMORY_SYNC_BATCH_MAX_BYTES, Math.floor(maxBytes)));
+  const safeMaxBytes: number = Math.max(1, Math.min(MEMORY_SYNC_BATCH_MAX_BYTES, Math.floor(maxBytes)));
   const batches: MemorySyncPushBatch[] = [];
   let currentOps: MemorySyncBatchOp[] = [];
   let currentSnapshots: MemorySyncOpSnapshot[] = [];
+  const envelopeBytes: number = utf8ByteLength(JSON.stringify({ ops: [] }));
+  let currentBytes: number = envelopeBytes;
 
   const flush = (): void => {
     if (currentOps.length === 0) return;
-    const req: MemorySyncBatchRequest = { ops: currentOps };
     batches.push({
       ops: currentOps,
-      byteLength: utf8ByteLength(JSON.stringify(req)),
+      byteLength: currentBytes,
       snapshots: currentSnapshots,
     });
     currentOps = [];
     currentSnapshots = [];
+    currentBytes = envelopeBytes;
   };
 
   for (const record of records) {
@@ -306,20 +307,14 @@ export const buildMemorySyncPushBatches = (
           op: 'upsert',
           record: toSyncMemoryPayload(record, originDeviceId),
         };
-    const snap: MemorySyncOpSnapshot = {
-      opId,
-      localId: record.id,
-      uid,
-      submittedUpdatedAt: record.updatedAt,
-      submittedDeleted: isDelete,
-      submittedContent: record.content,
-    };
-
-    const candidateOps: MemorySyncBatchOp[] = [...currentOps, op];
-    const candidateBytes: number = utf8ByteLength(JSON.stringify({ ops: candidateOps }));
-    if (currentOps.length > 0 && (candidateOps.length > safeMaxOps || candidateBytes > safeMaxBytes)) {
-      flush();
+    const opBytes: number = utf8ByteLength(JSON.stringify(op));
+    if (envelopeBytes + opBytes > safeMaxBytes) {
+      if (onOversized !== undefined) onOversized(record.id);
+      continue;
     }
+    const snap: MemorySyncOpSnapshot = { opId, localId: record.id, uid, submitted: record };
+    if (currentOps.length > 0 && currentBytes + 1 + opBytes > safeMaxBytes) flush();
+    currentBytes += (currentOps.length === 0 ? 0 : 1) + opBytes;
     currentOps.push(op);
     currentSnapshots.push(snap);
     if (currentOps.length >= safeMaxOps) {
@@ -328,6 +323,30 @@ export const buildMemorySyncPushBatches = (
   }
   flush();
   return batches;
+};
+
+// Local-only fields such as lastUsedAt may change independently of the wire operation.
+const matchesSubmission = (latest: MemoryRecord, sent: MemoryRecord): boolean =>
+  latest.uid === sent.uid && latest.syncedRev === sent.syncedRev
+  && latest.scope === sent.scope && latest.kind === sent.kind && latest.content === sent.content
+  && latest.pinned === sent.pinned && latest.archived === sent.archived && latest.deleted === sent.deleted
+  && latest.expiresAt === sent.expiresAt && latest.confidence === sent.confidence
+  && latest.updatedAt === sent.updatedAt && latest.createdAt === sent.createdAt;
+
+export const currentMemoryPushBatch = (batch: MemorySyncPushBatch, latest: MemoryRecord[]): MemorySyncPushBatch => {
+  const rows = new Map<number, MemoryRecord>();
+  for (const row of latest) rows.set(row.id, row);
+  const ops: MemorySyncBatchOp[] = [];
+  const snapshots: MemorySyncOpSnapshot[] = [];
+  for (let i = 0; i < batch.ops.length; i++) {
+    const snap: MemorySyncOpSnapshot = batch.snapshots[i];
+    const row: MemoryRecord | undefined = rows.get(snap.localId);
+    if (row?.dirty === true && isMemoryEligibleForCloudPush(row) && matchesSubmission(row, snap.submitted)) {
+      ops.push(batch.ops[i]);
+      snapshots.push(snap);
+    }
+  }
+  return { ops, snapshots, byteLength: utf8ByteLength(JSON.stringify({ ops })) };
 };
 
 const mergeRemoteFieldsIntoLocal = (
@@ -350,6 +369,7 @@ const mergeRemoteFieldsIntoLocal = (
     content: remote.content,
     pinned: remote.pinned,
     archived: remote.archived,
+    invalidatedAt: remote.archived ? existing.invalidatedAt : null,
     expiresAt: remote.expiresAt,
     confidence: remote.confidence,
     createdAt: remote.createdAtMs > 0 ? remote.createdAtMs : existing.createdAt,
@@ -379,17 +399,16 @@ export const applyMemoryBatchPushResults = (
 
   for (const res of results) {
     const snap: MemorySyncOpSnapshot | undefined = snapshotByOpId.get(res.opId);
+    if (snap === undefined || res.uid !== snap.uid) continue;
     const targetIndex: number = next.findIndex((r: MemoryRecord): boolean =>
-      (snap !== undefined && r.id === snap.localId) || (r.uid ?? '') === res.uid);
+      r.id === snap.localId && r.uid === snap.uid);
     if (targetIndex < 0) continue;
     const existing: MemoryRecord = next[targetIndex];
+    if (!isMemoryEligibleForCloudPush(existing)) continue;
     const safeRev: number = typeof res.rev === 'number' && Number.isFinite(res.rev) && res.rev >= 0
       ? Math.floor(res.rev) : (existing.syncedRev ?? 0);
-    const mutatedDuringFlight: boolean = snap !== undefined && (
-      existing.updatedAt !== snap.submittedUpdatedAt
-      || existing.content !== snap.submittedContent
-      || (existing.deleted === true) !== snap.submittedDeleted
-    );
+    const mutatedDuringFlight: boolean = !matchesSubmission(existing, snap.submitted);
+    const remoteCurrent: SyncMemory | null = normalizeSyncMemory(res.current);
 
     if (res.status === 'applied' || res.status === 'unchanged') {
       if (res.status === 'applied') appliedCount += 1;
@@ -397,12 +416,13 @@ export const applyMemoryBatchPushResults = (
       const updated: MemoryRecord = makeMemoryRecord({
         ...existing,
         syncedRev: Math.max(existing.syncedRev ?? 0, safeRev),
-        dirty: mutatedDuringFlight ? true : false,
+        dirty: mutatedDuringFlight,
         deletedSyncedAt: existing.deleted === true && !mutatedDuringFlight
           ? (existing.deletedSyncedAt ?? now)
           : existing.deletedSyncedAt,
       });
-      next[targetIndex] = updated;
+      next[targetIndex] = !mutatedDuringFlight && remoteCurrent !== null
+        ? mergeRemoteFieldsIntoLocal(updated, remoteCurrent, now) : updated;
       changed = true;
       continue;
     }
@@ -412,14 +432,22 @@ export const applyMemoryBatchPushResults = (
       const canonicalUid: string = typeof res.canonicalUid === 'string' && res.canonicalUid.trim().length > 0
         ? res.canonicalUid.trim()
         : (res.uid.trim().length > 0 ? res.uid.trim() : (existing.uid ?? ''));
-      const remoteCurrent: SyncMemory | null = normalizeSyncMemory(res.current);
       const canonicalIdx: number = next.findIndex((r: MemoryRecord, idx: number): boolean =>
         idx !== targetIndex && (r.uid ?? '') === canonicalUid);
+      if (mutatedDuringFlight) {
+        // A distinct local canonical row may have edits of its own. Keep both local edits for reconciliation.
+        if (canonicalIdx < 0) {
+          next[targetIndex] = makeMemoryRecord({ ...existing, uid: canonicalUid, syncedRev: safeRev, dirty: true });
+          changed = true;
+        }
+        continue;
+      }
       if (canonicalIdx >= 0) {
         const canonicalExisting: MemoryRecord = next[canonicalIdx];
-        next[canonicalIdx] = remoteCurrent !== null
-          ? mergeRemoteFieldsIntoLocal(canonicalExisting, remoteCurrent, now)
-          : makeMemoryRecord({
+        if (canonicalExisting.dirty !== true && isMemoryEligibleForCloudPush(canonicalExisting)) {
+          next[canonicalIdx] = remoteCurrent !== null
+            ? mergeRemoteFieldsIntoLocal(canonicalExisting, remoteCurrent, now)
+            : makeMemoryRecord({
               ...canonicalExisting,
               uid: canonicalUid,
               syncedRev: Math.max(canonicalExisting.syncedRev ?? 0, safeRev),
@@ -427,6 +455,7 @@ export const applyMemoryBatchPushResults = (
               pinned: canonicalExisting.pinned || existing.pinned,
               confidence: Math.max(canonicalExisting.confidence, existing.confidence),
             });
+        }
         next.splice(targetIndex, 1);
       } else {
         const updatedBase: MemoryRecord = remoteCurrent !== null
@@ -435,7 +464,7 @@ export const applyMemoryBatchPushResults = (
               ...existing,
               uid: canonicalUid,
               syncedRev: Math.max(existing.syncedRev ?? 0, safeRev),
-              dirty: mutatedDuringFlight ? true : false,
+              dirty: false,
             });
         next[targetIndex] = updatedBase;
       }
@@ -445,7 +474,7 @@ export const applyMemoryBatchPushResults = (
 
     if (res.status === 'conflict') {
       conflictCount += 1;
-      const remoteCurrent: SyncMemory | null = normalizeSyncMemory(res.current);
+      if (mutatedDuringFlight) continue;
       if (remoteCurrent !== null) {
         next[targetIndex] = mergeRemoteFieldsIntoLocal(existing, remoteCurrent, now);
       } else {
@@ -461,6 +490,7 @@ export const applyMemoryBatchPushResults = (
 
     if (res.status === 'rejected') {
       rejectedCount += 1;
+      if (mutatedDuringFlight) continue;
       rejectedReasons.push(`${res.uid}:${res.reason ?? 'rejected'}`);
       next[targetIndex] = makeMemoryRecord({
         ...existing,
@@ -502,7 +532,8 @@ export const applyRemoteMemoryChanges = (
     if (index >= 0) {
       const existing: MemoryRecord = next[index];
       // 保护本机专属记忆不被远端覆盖
-      if (existing.localOnly === true) continue;
+      if (existing.localOnly === true || !isMemoryInSyncScope(existing)
+        || existing.dirty === true || item.rev <= (existing.syncedRev ?? 0)) continue;
       const merged: MemoryRecord = mergeRemoteFieldsIntoLocal(existing, item, now);
       next[index] = merged;
       changed = true;
@@ -580,8 +611,8 @@ export const purgeExpiredConfirmedTombstones = (
   const next: MemoryRecord[] = records.filter((record: MemoryRecord): boolean => {
     if (record.deleted !== true) return true;
     if (record.dirty === true) return true;
-    const confirmedAt: number = record.deletedSyncedAt ?? record.updatedAt;
-    if (confirmedAt > 0 && now - confirmedAt >= retentionMs) {
+    const confirmedAt = record.deletedSyncedAt;
+    if (typeof confirmedAt === 'number' && confirmedAt > 0 && now - confirmedAt >= retentionMs) {
       purgedCount += 1;
       return false;
     }

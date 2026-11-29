@@ -18,7 +18,7 @@
 //     循环无条件排空
 //   - previewText else 分支:Kotlin data class toString 无对应,用 JSON.stringify
 
-import type { UIMessagePart, UIMessagePartText } from './message.ts';
+import type { MessageReplyTo, UIMessagePart, UIMessagePartText } from './message.ts';
 import { newId } from './ids.ts';
 
 // 保留常量导出兼容既有签名；实时插话模式下底层防丢缓冲不再以条数上限阻断发送
@@ -34,6 +34,7 @@ export interface PendingUserMessage {
   answer: boolean;
   mode: PendingUserMessageMode;
   createdAtMs: number;
+  replyTo?: MessageReplyTo;
 }
 
 export interface PendingUserMessageOpts {
@@ -42,21 +43,26 @@ export interface PendingUserMessageOpts {
   answer?: boolean;
   mode?: PendingUserMessageMode;
   createdAtMs?: number;
+  replyTo?: MessageReplyTo;
 }
 
 export const makePendingUserMessage = (
   opts: PendingUserMessageOpts = {},
-): PendingUserMessage => ({
-  id: opts.id ?? newId(),
-  parts: opts.parts ?? [],
-  answer: opts.answer ?? true,
-  mode: opts.mode ?? 'FOLLOWUP',
-  createdAtMs: opts.createdAtMs ?? Date.now(),
-});
+): PendingUserMessage => {
+  const message: PendingUserMessage = {
+    id: opts.id ?? newId(),
+    parts: opts.parts ?? [],
+    answer: opts.answer ?? true,
+    mode: opts.mode ?? 'FOLLOWUP',
+    createdAtMs: opts.createdAtMs ?? Date.now(),
+  };
+  if (opts.replyTo !== undefined) message.replyTo = opts.replyTo;
+  return message;
+};
 
 // PendingUserMessage.kt:24-25
 export const isCollectablePending = (m: PendingUserMessage): boolean =>
-  m.mode === 'COLLECT' && m.parts.every((p: UIMessagePart): boolean => p.type === 'text');
+  m.mode === 'COLLECT' && m.replyTo === undefined && m.parts.every((p: UIMessagePart): boolean => p.type === 'text');
 
 // PendingUserMessage.kt:27-29(已是 FOLLOWUP 原样返回 — 引用相等,测试锁定)
 export const pendingAsFollowup = (m: PendingUserMessage): PendingUserMessage =>

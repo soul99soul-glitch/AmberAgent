@@ -115,7 +115,7 @@ const serializeOriginRef = (ref: MessageOriginRef): JsonObject => ({
   eventId: ref.eventId,
 });
 
-const serializeReplyTo = (reply: MessageReplyTo): JsonObject => {
+export const serializeReplyTo = (reply: MessageReplyTo): JsonObject => {
   const obj: JsonObject = {
     conversationId: reply.conversationId,
     originLedgerId: reply.originLedgerId,
@@ -295,7 +295,7 @@ const parseOriginRef = (v: JsonValue | undefined): MessageOriginRef | undefined 
   return { conversationId, originLedgerId, eventId };
 };
 
-const parseReplyTo = (v: JsonValue | undefined): MessageReplyTo | undefined => {
+export const parseReplyTo = (v: JsonValue | undefined): MessageReplyTo | undefined => {
   if (!isObj(v)) return undefined;
   const conversationId: string = strOr(v['conversationId'], '').trim();
   const originLedgerId: string = strOr(v['originLedgerId'], '').trim();

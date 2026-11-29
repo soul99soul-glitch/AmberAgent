@@ -824,6 +824,7 @@ test('batch chunking splits >50 ops and >128 KiB payloads and syncMemory seriali
   const sizeBatches = domain.buildMemorySyncPushBatches(heavyRecords, 'dev-1');
   assert.ok(sizeBatches.length >= 2);
   for (const b of sizeBatches) {
+    assert.equal(b.byteLength, Buffer.byteLength(JSON.stringify({ ops: b.ops })));
     assert.ok(b.byteLength <= domain.MEMORY_SYNC_BATCH_MAX_BYTES);
   }
 
@@ -925,4 +926,169 @@ test('updateLocalOnly blocks upload and protects localOnly record from remote ov
   } finally {
     await harness.cleanup();
   }
+});
+
+const syncRecord = (id, extras = {}) => domain.makeMemoryRecord({
+  id, uid: 'mem-' + id, scope: 'long_term', kind: 'note', content: 'record ' + id,
+  createdAt: 1, updatedAt: 2, dirty: true, ...extras,
+});
+
+function syncHarness(harness, kv, client, overrides = {}) {
+  const { mod: gateway } = loadMacGatewayModule(async () => { throw new Error('unused'); }, kv);
+  const { mod } = harness.loadMemorySync(gateway, kv);
+  return new mod.MemoryCloudSynchronizer({
+    kvStore: kv, store: harness.memoryStore.getMemorySyncStorePort(),
+    loadConnection: async () => TEST_CONN, createClient: () => client, ...overrides,
+  });
+}
+
+test('an oversized UTF-8 record cannot block other operations; purge requires a cloud acknowledgement date', () => {
+  const oversized = syncRecord(1, { content: '汉'.repeat(50_000) });
+  const ok = syncRecord(2);
+  const batches = domain.buildMemorySyncPushBatches([oversized, ok], 'dev');
+  assert.deepEqual(batches.flatMap(b => b.ops.map(op => op.uid)), [ok.uid]);
+  const exactSize = Buffer.byteLength(JSON.stringify({ ops: domain.buildMemorySyncPushBatches([ok], 'dev', () => 'op')[0].ops }));
+  assert.equal(domain.buildMemorySyncPushBatches([ok], 'dev', () => 'op', 50, exactSize).length, 1);
+  assert.equal(domain.buildMemorySyncPushBatches([ok], 'dev', () => 'op', 50, exactSize - 1).length, 0);
+  const unconfirmed = syncRecord(1, { deleted: true, dirty: false, deletedSyncedAt: null });
+  const confirmed = syncRecord(2, { deleted: true, dirty: false, deletedSyncedAt: 3 });
+  assert.deepEqual(domain.purgeExpiredConfirmedTombstones([unconfirmed, confirmed], 100, 10).records, [unconfirmed]);
+});
+
+test('late receipts and pull echoes preserve edits, identity and the server redaction', () => {
+  const original = syncRecord(1);
+  const batch = domain.buildMemorySyncPushBatches([original], 'dev', () => 'op')[0];
+  const pinned = { ...original, pinned: true }; // same-millisecond local edit
+  const remote = { ...batch.ops[0].record, rev: 3, content: 'server-redacted' };
+  for (const status of ['applied', 'unchanged', 'conflict', 'rejected', 'duplicate']) {
+    const receipt = { uid: original.uid, opId: 'op', rev: 3, current: remote, status };
+    const [ack] = domain.applyMemoryBatchPushResults([pinned], batch, [receipt]).records;
+    assert.equal(ack.pinned, true, status);
+    assert.equal(ack.dirty, true, status);
+    assert.equal(domain.applyRemoteMemoryChanges([ack], [remote], () => 99).records[0].pinned, true, status);
+  }
+  const receipt = { uid: original.uid, opId: 'op', rev: 3, current: remote, status: 'applied' };
+  const clean = domain.applyMemoryBatchPushResults([original], batch, [receipt]).records[0];
+  assert.equal(clean.content, 'server-redacted');
+  const [replayed] = domain.applyRemoteMemoryChanges([clean], [{ ...remote, rev: 2, content: 'old' }], () => 3).records;
+  assert.equal(replayed.content, clean.content);
+  const privateRow = { ...original, localOnly: true, dirty: false };
+  assert.deepEqual(domain.applyMemoryBatchPushResults([privateRow], batch, [{ ...receipt, status: 'conflict' }]).records[0], privateRow);
+  const invalidated = { ...clean, archived: true, invalidatedAt: 100 };
+  const restored = domain.applyRemoteMemoryChanges([invalidated], [{ ...remote, rev: 4, archived: false }], () => 3).records[0];
+  assert.equal(restored.invalidatedAt, null);
+});
+
+test('reset interrupted after page one restarts the full inventory before marking missing uids', async () => {
+  const source = syncRecord(1, { dirty: false, syncedRev: 2 });
+  const harness = await createMemoryStoreHarness(JSON.stringify([source]));
+  try {
+    const kv = createMemoryKv();
+    const trace = [];
+    const sent = [];
+    let first = true;
+    const client = {
+      async getMemoryChanges(since) {
+        trace.push(since);
+        if (since === 5) return { items: [], nextRev: 9, hasMore: false, resetRequired: true };
+        if (since === 0) return { items: [], nextRev: 7, hasMore: true };
+        if (first) { first = false; throw new Error('offline during reset'); }
+        return { items: [], nextRev: 9, hasMore: false };
+      },
+      async postMemoryBatch(req) {
+        sent.push(...req.ops);
+        return { results: req.ops.map(op => ({ opId: op.opId, uid: op.uid, rev: 10, status: 'applied' })), memoryRev: 10 };
+      },
+    };
+    const firstRun = syncHarness(harness, kv, client);
+    await firstRun.setCursor(TEST_CONN.gatewayId, 5);
+    assert.equal((await firstRun.syncMemory('foreground')).status, 'error');
+    const reloaded = syncHarness(harness, kv, client);
+    assert.equal((await reloaded.syncMemory('foreground')).status, 'synced');
+    assert.deepEqual(trace, [5, 0, 7, 5, 0, 7]);
+    assert.deepEqual(sent.map(op => [op.uid, op.baseRev]), [[source.uid, 0]]);
+  } finally { await harness.cleanup(); }
+});
+
+test('subsequent batch rechecks privacy after the first request and the master switch stops uploads', async () => {
+  for (const masterSwitch of [false, true]) {
+    const rows = Array.from({ length: 51 }, (_, i) => syncRecord(i + 1));
+    const harness = await createMemoryStoreHarness(JSON.stringify(rows));
+    try {
+      const kv = createMemoryKv();
+      const sent = [];
+      const client = {
+        async postMemoryBatch(req) {
+          sent.push(...req.ops.map(op => op.uid));
+          if (sent.length === 50) {
+            if (masterSwitch) await sync.setEnabled(false);
+            else await harness.memoryStore.getMemoryLibraryOps().updateLocalOnly(51, true);
+          }
+          return { results: req.ops.map(op => ({ opId: op.opId, uid: op.uid, status: 'applied', rev: 1 })), memoryRev: 1 };
+        },
+        async getMemoryChanges() { return { items: [], nextRev: 1, hasMore: false }; },
+      };
+      const sync = syncHarness(harness, kv, client);
+      await sync.syncMemory('manual');
+      assert.equal(sent.length, 50, 'masterSwitch=' + masterSwitch);
+      assert.equal(sent.includes('mem-51'), false);
+    } finally { await harness.cleanup(); }
+  }
+});
+
+test('a local storage failure releases queued sync calls and preserves the sync switch on read failure', async () => {
+  const harness = await createMemoryStoreHarness();
+  try {
+    const kv = createMemoryKv();
+    const client = { async getMemoryChanges() { return { items: [], nextRev: 1, hasMore: false }; } };
+    const port = harness.memoryStore.getMemorySyncStorePort();
+    let once = true;
+    const sync = syncHarness(harness, kv, client, { store: {
+      ...port, async mutateFromSync(cb) {
+        if (once) { once = false; throw new Error('store temporarily unavailable'); }
+        return await port.mutateFromSync(cb);
+      },
+    } });
+    const first = sync.syncMemory('manual');
+    const second = sync.syncMemory('foreground');
+    assert.equal((await first).status, 'error');
+    assert.equal((await second).status, 'synced');
+    const failingKv = { ...kv, async get() { throw new Error('preferences unavailable'); } };
+    assert.equal(await syncHarness(harness, failingKv, client).isEnabled(), false);
+    const lostCursor = { ...kv, async get(key) {
+      if (key.includes('memory_sync_cursor')) throw new Error('cursor unavailable');
+      return kv.get(key);
+    } };
+    assert.equal((await syncHarness(harness, lostCursor, client).syncMemory('manual')).status, 'error');
+  } finally { await harness.cleanup(); }
+});
+
+test('a queued explicit connection cannot send after unpairing or switching the pairing', async () => {
+  const harness = await createMemoryStoreHarness();
+  try {
+    let conn = TEST_CONN;
+    let release, started;
+    const firstGet = new Promise(resolve => { started = resolve; });
+    const hold = new Promise(resolve => { release = resolve; });
+    let requests = 0;
+    const client = {
+      async getMemoryChanges() {
+        requests++;
+        started();
+        await hold;
+        return { items: [], nextRev: 1, hasMore: false };
+      },
+    };
+    const sync = syncHarness(harness, createMemoryKv(), client, { loadConnection: async () => conn });
+    const inFlight = sync.syncMemory('foreground', undefined, TEST_CONN);
+    await firstGet;
+    const queued = sync.syncMemory('rev_hint', 9, TEST_CONN);
+    sync.handleGatewayUnpaired(TEST_CONN.gatewayId);
+    release();
+    assert.equal((await inFlight).status, 'unpaired');
+    assert.equal((await queued).status, 'unpaired');
+    conn = { ...TEST_CONN, token: 'different-token' };
+    assert.equal((await sync.syncMemory('manual', undefined, TEST_CONN)).status, 'unpaired');
+    assert.equal(requests, 1);
+  } finally { await harness.cleanup(); }
 });

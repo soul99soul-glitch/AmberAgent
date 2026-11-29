@@ -7,7 +7,7 @@ import type {
   FastInterjectionClassifier, LiveInterjectionDecision, PersonaStatusRequest,
 } from '@amber/chat-domain';
 import {
-  newId, nowIso, currentMessages, makeUIMessage, makeMessageNode, toMessageNode,
+  newId, nowIso, currentMessages, makeUIMessage, cloneUIMessageWithParts, makeMessageNode, toMessageNode,
   patchConversation, applyStopGeneration, createChatKernelHost, runAgenticToolLoop,
   conversationHasPendingTools, applyUserInputRegexes, finishReasoning, finishPendingTools,
   cancelToolByUser, toText, withFollowupReceiptMetadata, withInterjectionMetadata,
@@ -181,10 +181,7 @@ const updateFollowupReceiptById = (
       const nextParts: UIMessagePart[] = withFollowupReceiptMetadata(
         msg.parts, receiptState, followupId, taskId,
       );
-      return makeUIMessage(msg.role, nextParts, {
-        id: msg.id, createdAt: msg.createdAt, finishedAt: msg.finishedAt,
-        modelId: msg.modelId, usage: msg.usage, annotations: msg.annotations,
-      });
+      return cloneUIMessageWithParts(msg, nextParts);
     });
     return nodeChanged ? makeMessageNode(msgs, node.selectIndex, node.id) : node;
   });
@@ -632,7 +629,7 @@ export class ConversationTaskRunner {
       const replyText: string = stoppedCount === 0
         ? '任务已结束。'
         : (fastLocal.stopAll ? '已停止全部任务。' : '已停止当前任务。');
-      const userMsg: UIMessage = makeUIMessage('user', baseParts);
+      const userMsg: UIMessage = makeUIMessage('user', baseParts, { replyTo: options.replyTo });
       const replyMsg: UIMessage = makeUIMessage(
         'assistant',
         withInterjectionMetadata([{ type: 'text', text: replyText, metadata: null }], 'stop'),
@@ -654,7 +651,7 @@ export class ConversationTaskRunner {
 
     if (fastLocal.decided && fastLocal.route === 'independent') {
       const created: LocalTaskRecord = await this.submitQuestion(
-        conversationId, baseParts, cleanText, fallbackConversation);
+        conversationId, baseParts, cleanText, fallbackConversation, null, options.replyTo);
       options.onUserMessagePersisted?.();
       return {
         route: 'independent',
@@ -669,7 +666,7 @@ export class ConversationTaskRunner {
       const existing: Conversation | null = await repo.getById(conversationId);
       if (existing === null) await repo.save(fallbackConversation);
     }
-    const userMsg: UIMessage = makeUIMessage('user', baseParts);
+    const userMsg: UIMessage = makeUIMessage('user', baseParts, { replyTo: options.replyTo });
     const userNode: MessageNode = toMessageNode(userMsg);
     const persisted: Conversation | null = await this.runService.mutateStoredConversation(
       conversationId,
@@ -830,6 +827,7 @@ export class ConversationTaskRunner {
     targetTaskId: string,
     parts: UIMessagePart[],
     text: string,
+    replyTo?: MessageReplyTo,
   ): Promise<LocalTaskInputRecord> {
     await this.ensureHydrated();
     const task: LocalTaskRecord | undefined = this.tasks.find(
@@ -846,6 +844,7 @@ export class ConversationTaskRunner {
     const userDisplayMsg: UIMessage = makeUIMessage(
       'user',
       withFollowupReceiptMetadata(baseParts, 'queued', requestId, targetTaskId),
+      { replyTo },
     );
     const userNode: MessageNode = toMessageNode(userDisplayMsg);
 

@@ -176,6 +176,7 @@ export const applyMemoryExtractionActions = (
     const appended = appendMemoryRecord(records, {
       content: item.content, scope: target?.scope ?? item.scope, kind: target?.kind ?? item.kind,
       assistantId: target?.assistantId,
+      agentId: target?.agentId, localOnly: target?.localOnly,
       sourceConversationId: item.sourceConversationId, sourceMessageIds: [item.sourceMessageId],
       supersedesIds: target === undefined ? [] : [target.id],
       expiresAt: item.expiresAt ?? target?.expiresAt ?? null,

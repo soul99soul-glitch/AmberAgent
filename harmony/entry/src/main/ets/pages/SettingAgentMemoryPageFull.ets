@@ -33,6 +33,7 @@ struct SettingAgentMemoryPageFull {
   @StorageProp('memoryRevision') @Watch('memoryChanged') memoryRevision: number = 0;
   @State loaded: boolean = false;
   @State draft: string = '';
+  @State draftLocalOnly: boolean = false;
   @State editingId: number = -1;
   @State editDraft: string = '';
   @State soulMarkdown: string = '';
@@ -152,8 +153,8 @@ struct SettingAgentMemoryPageFull {
     const text: string = this.draft.trim();
     if (text.length === 0 || this.adding) return;
     this.adding = true; this.memoryError = '';
-    this.ops.addMemory({ scope: 'core', kind: 'note', content: text })
-      .then((): void => { this.draft = ''; this.reload(); })
+    this.ops.addMemory({ scope: 'core', kind: 'note', content: text, localOnly: this.draftLocalOnly })
+      .then((): void => { this.draft = ''; this.draftLocalOnly = false; this.reload(); })
       .catch((error: Error): void => { this.memoryError = error.message; })
       .finally((): void => { this.adding = false; });
   }
@@ -163,6 +164,7 @@ struct SettingAgentMemoryPageFull {
   private AddMemoryCard(): void {
     Row() {
       TextInput({ text: this.draft, placeholder: '记一条核心记忆…' })
+        .enabled(!this.adding)
         .fontSize(TEXT_STYLES.secondary.size)
         .fontWeight(TEXT_STYLES.secondary.weight)
         .lineHeight(TEXT_STYLES.secondary.lineHeight)
@@ -187,6 +189,9 @@ struct SettingAgentMemoryPageFull {
     .width('100%')
     .alignItems(VerticalAlign.Center)
     .padding({ left: 14, right: 10, top: 4, bottom: 4 })
+    CardToggleRow({ label: '仅本机保存', checked: this.draftLocalOnly, isLast: true,
+      onToggle: (): void => { this.draftLocalOnly = !this.draftLocalOnly; } })
+      .enabled(!this.adding)
   }
 
   // 单条记忆行:正文(点按进入编辑)+ kind/pinned 状态 chip + 删除

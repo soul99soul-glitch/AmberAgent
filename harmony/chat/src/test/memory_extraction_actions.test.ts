@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { makeMemoryRecord } from '../main/ets/chat/memory_models.ts';
+import { buildMemorySyncPushBatches } from '../main/ets/chat/memory_sync.ts';
 import { makeUIMessage } from '../main/ets/chat/message.ts';
 import { applyMemoryExtractionActions, collectMemoryExtractionSources, isGroundedMemoryRewrite,
   memoryExpiryOn, normalizeMemoryRelativeDates } from '../main/ets/chat/memory_extraction_actions.ts';
@@ -33,6 +34,16 @@ test('stale CAS and expired targets skip locally while valid add still succeeds'
   assert.equal(result.added.length, 1);
   const expired = { ...original(), expiresAt: NOW };
   assert.equal(applyMemoryExtractionActions([expired], [action({ action: 'invalidate' })], NOW).changed, false);
+});
+test('an extraction rewrite retains the source privacy and agent boundary in cloud batches', () => {
+  for (const boundary of [{ localOnly: true }, { agentId: 'hub-agent' }]) {
+    const source = makeMemoryRecord({ ...original(), scope: 'long_term', assistantId: '__long_term__', ...boundary });
+    const result = applyMemoryExtractionActions([source], [action()], NOW);
+    assert.equal(result.updated.length, 1);
+    assert.equal(result.updated[0].localOnly, source.localOnly);
+    assert.equal(result.updated[0].agentId, source.agentId);
+    assert.equal(buildMemorySyncPushBatches(result.records, 'phone').length, 0);
+  }
 });
 test('invalidate archives but preserves content, protects pinned/core/topic targets', () => {
   const result = applyMemoryExtractionActions([original()], [action({ action: 'invalidate' })], NOW);

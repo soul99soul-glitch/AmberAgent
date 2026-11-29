@@ -668,7 +668,12 @@ struct ChatPage {
         this.timeline.followMode = 'paused';
         this.timeline.positionToTargetNode(nodeId, index);
       },
-      onMessageCleanup: (id: string, messageId: string): void => { this.smartUi.cleanupSmartUiMessage(id, messageId); },
+      onMessageCleanup: (id: string, messageId: string): void => {
+        this.smartUi.cleanupSmartUiMessage(id, messageId);
+        if (this.presentation.conversation?.id === id && this.composer.replyDraft?.sourceMessageId === messageId) {
+          this.composer.clearReplyDraft();
+        }
+      },
       onError: (message: string): void => { this.presentation.errorMsg = message; },
       getShareContext: (): common.UIAbilityContext => getContext(this) as common.UIAbilityContext,
     });
@@ -1547,11 +1552,11 @@ struct ChatPage {
 
   private handleLocateReplyTarget(reply: MessageReplyTo): boolean {
     const rowMessages: UIMessage[] = this.timeline.rows.map((r: MsgRow): UIMessage => r.message);
-    const idx: number = findLoadedMessageIndexByReplyTo(rowMessages, reply);
+    const idx: number = findLoadedMessageIndexByReplyTo(rowMessages, reply, this.presentation.conversation?.id ?? '');
     if (idx < 0 || idx >= this.timeline.rows.length) return false;
     const targetRow: MsgRow = this.timeline.rows[idx];
     this.timeline.followMode = 'paused';
-    this.timeline.positionToTargetNode(targetRow.nodeId, idx);
+    this.timeline.applyInitialScroll(idx);
     this.highlightedMessageId = targetRow.message.id;
     if (this.highlightTimer >= 0) {
       clearTimeout(this.highlightTimer);
@@ -1712,7 +1717,7 @@ struct ChatPage {
         },
         highlightedMessageId: this.highlightedMessageId,
         animatedReactionMessageIds: this.cloudDialogue.animatedReactionMessageIds,
-        canReactToMessage: !this.cloudDialogue.isActiveMode() || this.cloudDialogue.supportsCloudReaction(),
+        cloudDialogue: this.cloudDialogue,
         agentDisplayName: this.agentSoulDisplayName,
         onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.handleLocateReplyTarget(reply),
         onToggleUserReaction: (row: MsgRow, emoji: string | null): void => { this.handleToggleMessageReaction(row, emoji); },
