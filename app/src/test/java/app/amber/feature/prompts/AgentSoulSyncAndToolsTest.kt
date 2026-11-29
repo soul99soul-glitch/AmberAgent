@@ -1,5 +1,6 @@
 package app.amber.feature.prompts
 
+import app.amber.agent.warmupMacGatewayRepository
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.ai.buildAgentPersonaPrompt
 import app.amber.core.ai.buildAgentSoulPrompt
@@ -11,6 +12,8 @@ import app.amber.feature.macgateway.CloudDialogueCoordinator
 import app.amber.feature.macgateway.CloudDialogueTimelineSink
 import app.amber.feature.macgateway.MacGatewayClient
 import app.amber.feature.macgateway.MacGatewayConnection
+import app.amber.feature.macgateway.MacGatewayException
+import app.amber.feature.macgateway.SoulSyncTarget
 import app.amber.feature.tools.ToolExposureState
 import app.amber.feature.tools.ToolRegistry
 import com.sun.net.httpserver.HttpServer
@@ -19,6 +22,7 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,9 +38,11 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import kotlinx.serialization.json.longOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -373,6 +379,636 @@ class AgentSoulSyncAndToolsTest {
                 source = AgentSoulStore.SOURCE_ANDROID_UI,
             )
             assertEquals("离线人设", store.state.value.displayName)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun limitsClampLocalInputOnlyAndNeverTruncate20kRemoteSoulOnApplyOrTaglineEdit() {
+        val tempDir = Files.createTempDirectory("agent_soul_20k_test").toFile()
+        try {
+            val storageFile = File(tempDir, "agent_soul_state.json")
+            val store = AgentSoulStore(storageFile = storageFile, clock = { 1700000100000L })
+
+            // Local input clamps to unified C-SOUL-V1.1 limits: 64 / 200 / 32_000 / 32 / 48
+            store.update(
+                displayName = "名".repeat(80),
+                tagline = "签".repeat(250),
+                soulMarkdown = "文".repeat(35_000),
+                userAddressing = "称".repeat(50),
+                avatarPresetId = "p".repeat(60),
+                source = AgentSoulStore.SOURCE_ANDROID_UI,
+            )
+            assertEquals(64, store.state.value.displayName.length)
+            assertEquals(200, store.state.value.tagline.length)
+            assertEquals(32_000, store.state.value.soulMarkdown.length)
+            assertEquals(32, store.state.value.userAddressing.length)
+            assertEquals(48, store.state.value.avatarPresetId.length)
+
+            // Remote 20,000-char (and even >32,000-char) soul must NEVER be truncated on applyRemoteSoul
+            val remote20k = "长人设正文".repeat(4_000) // 20,000 chars
+            val remote36k = "超长远端正文".repeat(6_000) // 36,000 chars (>32k local limit)
+            store.applyRemoteSoul(
+                remote = AgentSoulState(
+                    revision = 3L,
+                    updatedAtMs = 1700000100500L,
+                    displayName = "远程超长名称".repeat(15), // 90 chars > 64
+                    tagline = "远程签名",
+                    soulMarkdown = remote20k,
+                    userAddressing = "师兄",
+                    avatarPresetId = "unknown_preset_v9",
+                    isDefault = false,
+                    source = "macos_ui",
+                ),
+                gatewayId = "gw-mac",
+            )
+            assertEquals(90, store.state.value.displayName.length)
+            assertEquals(20_000, store.state.value.soulMarkdown.length)
+            assertEquals(remote20k, store.state.value.soulMarkdown)
+            assertEquals("师兄", store.state.value.userAddressing)
+            assertEquals("unknown_preset_v9", store.state.value.avatarPresetId)
+            // Unknown avatar preset gracefully resolves to null (default Amber avatar)
+            assertNull(AgentSoulStore.resolveAvatarPresetId(store.state.value.avatarPresetId))
+            // userAddressing is injected into persona prompt
+            val prompt = buildAgentPersonaPrompt(store.state.value)
+            assertTrue(prompt.contains("师兄"))
+
+            // Apply >32k remote soul and edit ONLY tagline -> remote soulMarkdown stays completely intact!
+            store.applyRemoteSoul(
+                remote = AgentSoulState(
+                    revision = 4L,
+                    updatedAtMs = 1700000100900L,
+                    displayName = "远端角色",
+                    tagline = "旧签名",
+                    soulMarkdown = remote36k,
+                    userAddressing = "老板",
+                    avatarPresetId = "preset_unknown",
+                    isDefault = false,
+                    source = "macos_ui",
+                ),
+                gatewayId = "gw-mac",
+            )
+            assertEquals(36_000, store.state.value.soulMarkdown.length)
+
+            // Reload from disk also preserves full remote soul without truncation
+            val reloaded = AgentSoulStore(storageFile = storageFile)
+            assertEquals(36_000, reloaded.state.value.soulMarkdown.length)
+            assertEquals(4L, reloaded.syncedRevisionFor("gw-mac"))
+
+            // Edit ONLY tagline -> unspecified soulMarkdown is preserved intact (no truncation)
+            reloaded.bindActiveGateway("gw-mac")
+            reloaded.update(tagline = "安卓端更新后的签名", source = AgentSoulStore.SOURCE_ANDROID_UI)
+            assertEquals("安卓端更新后的签名", reloaded.state.value.tagline)
+            assertEquals(36_000, reloaded.state.value.soulMarkdown.length)
+            assertEquals(remote36k, reloaded.toPutRequest(baseRevision = 4L).soulMarkdown)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localAndServerRevisionsStaySeparatedAndPerGatewayMetadataPersists() {
+        val tempDir = Files.createTempDirectory("agent_soul_rev_split").toFile()
+        try {
+            val storageFile = File(tempDir, "agent_soul_state.json")
+            val store = AgentSoulStore(storageFile = storageFile, clock = { 1700000200000L })
+            store.applyRemoteSoul(
+                remote = AgentSoulState(
+                    revision = 7L,
+                    updatedAtMs = 1700000200000L,
+                    displayName = "云端初始",
+                    tagline = "v7",
+                    soulMarkdown = "内容",
+                    isDefault = false,
+                    source = "cloud",
+                ),
+                gatewayId = "gw-a",
+            )
+            assertEquals(7L, store.state.value.revision)
+            assertEquals(7L, store.syncedRevisionFor("gw-a"))
+            assertEquals(0L, store.syncedRevisionFor("gw-b"))
+            assertEquals(0L, store.localRevision)
+            assertFalse(store.pendingPush)
+
+            // Multiple local edits advance ONLY localRevision, NEVER server syncedRevision or state.revision
+            repeat(5) { idx ->
+                store.update(tagline = "离线改-$idx", source = AgentSoulStore.SOURCE_ANDROID_UI)
+            }
+            assertEquals(5L, store.localRevision)
+            assertEquals(7L, store.state.value.revision)
+            assertEquals(7L, store.syncedRevisionFor("gw-a"))
+            assertTrue(store.isPendingPushFor("gw-a"))
+            assertEquals("gw-a", store.syncedGatewayId)
+            assertEquals("gw-a", store.originGatewayId)
+            // Foreign gateway does NOT treat gw-a's pending edit as pending push for gw-b
+            assertFalse(store.isPendingPushFor("gw-b"))
+            assertTrue(store.isForeignOriginFor("gw-b"))
+
+            // Reload from disk preserves separated revisions and pendingPush
+            val reloaded = AgentSoulStore(storageFile = storageFile)
+            assertEquals(5L, reloaded.localRevision)
+            assertEquals(7L, reloaded.syncedRevisionFor("gw-a"))
+            assertEquals(0L, reloaded.syncedRevisionFor("gw-b"))
+            assertTrue(reloaded.isPendingPushFor("gw-a"))
+            assertEquals("gw-a", reloaded.originGatewayId)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun offlineEditPersistsPendingPushAndReconnectPushesBeforePullingWithBaseRevision() = runBlocking {
+        val tempDir = Files.createTempDirectory("agent_soul_offline_push").toFile()
+        val observedMethods = CopyOnWriteArrayList<Pair<String, JsonObject?>>()
+        val failNetwork = AtomicBoolean(false)
+        val serverRev = AtomicReference(2L)
+        val serverSoul = AtomicReference(
+            AgentSoulState(
+                revision = 2L,
+                updatedAtMs = 1700000300000L,
+                displayName = "初始云端",
+                tagline = "rev2",
+                soulMarkdown = "原始设定",
+                isDefault = false,
+                source = "ios_ui",
+            ),
+        )
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/soul") { exchange ->
+            val body = exchange.requestBody.bufferedReader().readText()
+            val bodyJson = body.takeIf { it.isNotBlank() }?.let { json.parseToJsonElement(it).jsonObject }
+            observedMethods += exchange.requestMethod to bodyJson
+            if (failNetwork.get()) {
+                exchange.close()
+                return@createContext
+            }
+            val (code, payload) = when (exchange.requestMethod) {
+                "GET" -> 200 to json.encodeToString(AgentSoulState.serializer(), serverSoul.get())
+                "PUT" -> {
+                    val req = bodyJson!!
+                    val baseRev = req["baseRevision"]?.jsonPrimitive?.longOrNull
+                    val cur = serverSoul.get()
+                    if (baseRev != null && baseRev != cur.revision) {
+                        val conflictPayload = """{"error":"soul_revision_conflict","current":${json.encodeToString(AgentSoulState.serializer(), cur)}}"""
+                        409 to conflictPayload
+                    } else {
+                        val nextRev = cur.revision + 1L
+                        val updated = AgentSoulState(
+                            revision = nextRev,
+                            updatedAtMs = req["updatedAtMs"]?.jsonPrimitive?.longOrNull ?: 1700000300500L,
+                            displayName = req["displayName"]!!.jsonPrimitive.content,
+                            tagline = req["tagline"]!!.jsonPrimitive.content,
+                            soulMarkdown = req["soulMarkdown"]!!.jsonPrimitive.content,
+                            userAddressing = req["userAddressing"]?.jsonPrimitive?.content.orEmpty(),
+                            avatarPresetId = req["avatarPresetId"]?.jsonPrimitive?.content.orEmpty(),
+                            isDefault = req["isDefault"]!!.jsonPrimitive.boolean,
+                            source = req["source"]!!.jsonPrimitive.content,
+                        )
+                        serverRev.set(nextRev)
+                        serverSoul.set(updated)
+                        200 to json.encodeToString(AgentSoulState.serializer(), updated)
+                    }
+                }
+                else -> 405 to """{"error":"method_not_allowed"}"""
+            }
+            val bytes = payload.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(code, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val storageFile = File(tempDir, "agent_soul_state.json")
+            val client = MacGatewayClient(
+                addrs = listOf("127.0.0.1"),
+                port = server.address.port,
+                fingerprint = "unused",
+                token = "tok",
+                scheme = "http",
+            )
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+            // Initial sync pulls rev=2
+            val store1 = AgentSoulStore(storageFile = storageFile, clock = { 1700000301000L })
+            val coord1 = AgentSoulCloudSyncCoordinator(
+                store = store1,
+                scope = scope,
+                targetProvider = { SoulSyncTarget("gw-1", client) },
+                debounceMs = 20L,
+            )
+            coord1.reconcile("cold_start")
+            assertEquals(2L, store1.syncedRevisionFor("gw-1"))
+            assertFalse(store1.isPendingPushFor("gw-1"))
+
+            // Go offline and edit locally -> PUT fails -> pendingPush remains true on disk!
+            failNetwork.set(true)
+            observedMethods.clear()
+            store1.update(
+                displayName = "离线新名称",
+                tagline = "断网编辑",
+                userAddressing = "掌柜",
+                source = AgentSoulStore.SOURCE_ANDROID_UI,
+            )
+            delay(80L)
+            assertTrue(store1.isPendingPushFor("gw-1"))
+            assertEquals(2L, store1.syncedRevisionFor("gw-1"))
+
+            // Simulate process restart & network recovery -> reconnect MUST push PUT(baseRevision=2) first, NOT GET!
+            failNetwork.set(false)
+            observedMethods.clear()
+            val store2 = AgentSoulStore(storageFile = storageFile, clock = { 1700000302000L })
+            assertTrue(store2.isPendingPushFor("gw-1"))
+            val coord2 = AgentSoulCloudSyncCoordinator(
+                store = store2,
+                scope = scope,
+                targetProvider = { SoulSyncTarget("gw-1", client) },
+                debounceMs = 20L,
+            )
+            // Even when hint == 2 (equals syncedRevision), pendingPush MUST still push first!
+            coord2.reconcile(trigger = "network_recovered", hint = 2L)
+
+            assertEquals(1, observedMethods.size)
+            assertEquals("PUT", observedMethods.first().first)
+            assertEquals(2L, observedMethods.first().second!!["baseRevision"]!!.jsonPrimitive.long)
+            assertEquals("掌柜", observedMethods.first().second!!["userAddressing"]!!.jsonPrimitive.content)
+            assertEquals(3L, store2.syncedRevisionFor("gw-1"))
+            assertFalse(store2.isPendingPushFor("gw-1"))
+            assertEquals("离线新名称", serverSoul.get().displayName)
+            assertEquals(3L, serverSoul.get().revision)
+        } finally {
+            server.stop(0)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun conflict409SavesIndependentConflictBackupDoesNotLoopAndOneClickRestorePushesWithLatestBaseRevision() = runBlocking {
+        val tempDir = Files.createTempDirectory("agent_soul_409_test").toFile()
+        val observedPuts = CopyOnWriteArrayList<JsonObject>()
+        val serverSoul = AtomicReference(
+            AgentSoulState(
+                revision = 10L,
+                updatedAtMs = 1700000400000L,
+                displayName = "Mac新版人设",
+                tagline = "Mac 刚改的",
+                soulMarkdown = "来自 Mac 端 rev=10",
+                userAddressing = "船长",
+                isDefault = false,
+                source = "macos_ui",
+                history = listOf(
+                    AgentSoulSnapshot(
+                        id = "remote-h1",
+                        displayName = "更早云端版本",
+                        tagline = "old",
+                        soulMarkdown = "old md",
+                        updatedAtMs = 1700000399000L,
+                        source = "ios_ui",
+                    ),
+                ),
+            ),
+        )
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/soul") { exchange ->
+            val body = exchange.requestBody.bufferedReader().readText()
+            val (code, payload) = when (exchange.requestMethod) {
+                "GET" -> 200 to json.encodeToString(AgentSoulState.serializer(), serverSoul.get())
+                "PUT" -> {
+                    val req = json.parseToJsonElement(body).jsonObject
+                    observedPuts += req
+                    val baseRev = req["baseRevision"]?.jsonPrimitive?.longOrNull
+                    val cur = serverSoul.get()
+                    if (baseRev != null && baseRev != cur.revision) {
+                        409 to """{"error":"soul_revision_conflict","current":${json.encodeToString(AgentSoulState.serializer(), cur)}}"""
+                    } else {
+                        val updated = AgentSoulState(
+                            revision = cur.revision + 1L,
+                            updatedAtMs = req["updatedAtMs"]?.jsonPrimitive?.longOrNull ?: 1700000405000L,
+                            displayName = req["displayName"]!!.jsonPrimitive.content,
+                            tagline = req["tagline"]!!.jsonPrimitive.content,
+                            soulMarkdown = req["soulMarkdown"]!!.jsonPrimitive.content,
+                            userAddressing = req["userAddressing"]?.jsonPrimitive?.content.orEmpty(),
+                            avatarPresetId = req["avatarPresetId"]?.jsonPrimitive?.content.orEmpty(),
+                            isDefault = req["isDefault"]!!.jsonPrimitive.boolean,
+                            source = req["source"]!!.jsonPrimitive.content,
+                            history = cur.history,
+                        )
+                        serverSoul.set(updated)
+                        200 to json.encodeToString(AgentSoulState.serializer(), updated)
+                    }
+                }
+                else -> 405 to """{"error":"method_not_allowed"}"""
+            }
+            val bytes = payload.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(code, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val storageFile = File(tempDir, "agent_soul_state.json")
+            val client = MacGatewayClient(
+                addrs = listOf("127.0.0.1"),
+                port = server.address.port,
+                fingerprint = "unused",
+                token = "tok",
+                scheme = "http",
+            )
+            val store = AgentSoulStore(storageFile = storageFile, clock = { 1700000401000L })
+            // Seed synced state at rev=9 before Mac concurrently moved cloud to rev=10
+            store.applyRemoteSoul(
+                remote = AgentSoulState(
+                    revision = 9L,
+                    displayName = "共同基线",
+                    tagline = "rev9",
+                    soulMarkdown = "baseline",
+                    isDefault = false,
+                ),
+                gatewayId = "gw-1",
+            )
+            // User edits locally while stale at syncedRevision=9
+            store.update(
+                displayName = "Android本地草稿",
+                tagline = "本机并发修改",
+                soulMarkdown = "本机并发正文",
+                userAddressing = "搭档",
+                source = AgentSoulStore.SOURCE_ANDROID_UI,
+            )
+            assertTrue(store.isPendingPushFor("gw-1"))
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val coord = AgentSoulCloudSyncCoordinator(
+                store = store,
+                scope = scope,
+                targetProvider = { SoulSyncTarget("gw-1", client) },
+                debounceMs = 20L,
+            )
+
+            // Reconcile sends PUT(baseRevision=9) -> gets 409 -> adopts cloud rev=10 & writes conflictBackup
+            coord.reconcile("foreground")
+            delay(80L) // Verify I1: 409 backup NEVER auto-repushes!
+
+            assertEquals(1, observedPuts.size)
+            assertEquals(9L, observedPuts[0]["baseRevision"]!!.jsonPrimitive.long)
+            assertEquals("Mac新版人设", store.state.value.displayName)
+            assertEquals(10L, store.syncedRevisionFor("gw-1"))
+            assertFalse(store.isPendingPushFor("gw-1"))
+
+            // Verify conflictBackup lives in independent slot (not in remote history)
+            val backup = store.conflictBackup.value
+            assertNotNull(backup)
+            assertEquals("Android本地草稿", backup!!.displayName)
+            assertEquals("本机并发正文", backup.soulMarkdown)
+            assertEquals("搭档", backup.userAddressing)
+            assertEquals(AgentSoulStore.CONFLICT_REASON_REVISION, backup.reason)
+            assertTrue(store.state.value.history.none { it.displayName == "Android本地草稿" })
+
+            // Even if another remote pull overwrites history, conflictBackup MUST survive!
+            store.applyRemoteSoul(
+                remote = serverSoul.get().copy(
+                    history = listOf(AgentSoulSnapshot(id = "remote-h2", displayName = "新远端历史")),
+                ),
+                gatewayId = "gw-1",
+            )
+            assertEquals("Android本地草稿", store.conflictBackup.value?.displayName)
+
+            // One-click "恢复本机版本" writes conflictBackup back to local, sets pending, and pushes with baseRevision=10 -> rev=11!
+            val restored = coord.restoreConflictBackupAndReconcile(source = AgentSoulStore.SOURCE_ANDROID_UI)
+            assertNotNull(restored)
+            assertEquals(2, observedPuts.size)
+            assertEquals(10L, observedPuts[1]["baseRevision"]!!.jsonPrimitive.long)
+            assertEquals("Android本地草稿", store.state.value.displayName)
+            assertEquals("本机并发正文", store.state.value.soulMarkdown)
+            assertEquals("搭档", store.state.value.userAddressing)
+            assertEquals(11L, store.syncedRevisionFor("gw-1"))
+            assertFalse(store.isPendingPushFor("gw-1"))
+            assertNull(store.conflictBackup.value)
+        } finally {
+            server.stop(0)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun http400ClearsPendingPushToPreventLoopAnd401TriggersRevocationCallback() = runBlocking {
+        val statusToReturn = AtomicInteger(400)
+        val putCount = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/soul") { exchange ->
+            exchange.requestBody.bufferedReader().readText()
+            if (exchange.requestMethod == "PUT") putCount.incrementAndGet()
+            val status = statusToReturn.get()
+            val payload = if (status == 400) {
+                """{"error":"invalid_soul_payload"}"""
+            } else {
+                """{"error":"unauthorized"}"""
+            }
+            val bytes = payload.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val client = MacGatewayClient(
+                addrs = listOf("127.0.0.1"),
+                port = server.address.port,
+                fingerprint = "unused",
+                token = "tok",
+                scheme = "http",
+            )
+            val store = AgentSoulStore(storageFile = null, clock = { 1700000500000L })
+            store.bindActiveGateway("gw-1")
+            val revoked = AtomicBoolean(false)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val coord = AgentSoulCloudSyncCoordinator(
+                store = store,
+                scope = scope,
+                targetProvider = { SoulSyncTarget("gw-1", client) },
+                onAuthFailure = { _, error ->
+                    if (error is MacGatewayException.Unauthorized) revoked.set(true)
+                },
+                debounceMs = 60_000L,
+            )
+
+            // 1. 400 clears pendingPush so subsequent reconcile with same hint doesn't spin in a PUT loop
+            store.update(displayName = "非法载荷", source = AgentSoulStore.SOURCE_ANDROID_UI)
+            assertTrue(store.isPendingPushFor("gw-1"))
+            coord.reconcile("manual")
+            assertFalse(store.isPendingPushFor("gw-1"))
+            assertEquals(1, putCount.get())
+
+            // 2. 401 invokes revocation callback
+            statusToReturn.set(401)
+            store.update(displayName = "吊销测试", source = AgentSoulStore.SOURCE_ANDROID_UI)
+            coord.reconcile("manual")
+            assertTrue(revoked.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun firstConnectRulesProtectForeignGatewayOriginAndRemoteExistingSoul() = runBlocking {
+        val observedRequests = CopyOnWriteArrayList<String>()
+        val serverSoul = AtomicReference(
+            AgentSoulState(
+                revision = 4L,
+                updatedAtMs = 1700000600000L,
+                displayName = "网关B云端人设",
+                tagline = "from gw-b",
+                soulMarkdown = "云端已有内容",
+                isDefault = false,
+                source = "macos_ui",
+            ),
+        )
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/soul") { exchange ->
+            exchange.requestBody.bufferedReader().readText()
+            observedRequests += exchange.requestMethod
+            val payload = json.encodeToString(AgentSoulState.serializer(), serverSoul.get())
+            val bytes = payload.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val client = MacGatewayClient(
+                addrs = listOf("127.0.0.1"),
+                port = server.address.port,
+                fingerprint = "unused",
+                token = "tok",
+                scheme = "http",
+            )
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+            // Rule 2: local persona came from gw-a (even with pendingPush=true) -> connecting to gw-b MUST NOT PUT!
+            val storeForeign = AgentSoulStore(storageFile = null, clock = { 1700000601000L })
+            storeForeign.applyRemoteSoul(
+                remote = AgentSoulState(
+                    revision = 3L,
+                    displayName = "网关A旧人设",
+                    tagline = "from gw-a",
+                    soulMarkdown = "来自A",
+                    isDefault = false,
+                ),
+                gatewayId = "gw-a",
+            )
+            storeForeign.update(tagline = "在A下离线改过", source = AgentSoulStore.SOURCE_ANDROID_UI)
+            val coordForeign = AgentSoulCloudSyncCoordinator(
+                store = storeForeign,
+                scope = scope,
+                targetProvider = { SoulSyncTarget("gw-b", client) },
+                debounceMs = 60_000L,
+            )
+            coordForeign.reconcile("pairing")
+            assertEquals(listOf("GET"), observedRequests)
+            assertEquals("网关B云端人设", storeForeign.state.value.displayName)
+            assertEquals("gw-b", storeForeign.originGatewayId)
+            assertEquals("网关A旧人设", storeForeign.conflictBackup.value?.displayName)
+            assertEquals(AgentSoulStore.CONFLICT_REASON_DIFFERENT_GATEWAY, storeForeign.conflictBackup.value?.reason)
+
+            // Rule 3: local custom persona never synced with gw-b (origin==null, pendingPush==false) & cloud rev > 0 -> adopt cloud + conflictBackup
+            observedRequests.clear()
+            val storeFresh = AgentSoulStore(storageFile = null, clock = { 1700000602000L })
+            storeFresh.update(displayName = "本地未同步自定义", tagline = "local", soulMarkdown = "local md")
+            storeFresh.clearPendingPush()
+            val coordFresh = AgentSoulCloudSyncCoordinator(
+                store = storeFresh,
+                scope = scope,
+                targetProvider = { SoulSyncTarget("gw-b", client) },
+                debounceMs = 60_000L,
+            )
+            coordFresh.reconcile("pairing")
+            assertEquals(listOf("GET"), observedRequests)
+            assertEquals("网关B云端人设", storeFresh.state.value.displayName)
+            assertEquals("本地未同步自定义", storeFresh.conflictBackup.value?.displayName)
+            assertEquals(AgentSoulStore.CONFLICT_REASON_FIRST_CONNECT, storeFresh.conflictBackup.value?.reason)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun coldStartWarmupBindsSoulListenerBeforeChatPageOpens() = runBlocking {
+        val observedPuts = CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/soul") { exchange ->
+            val body = exchange.requestBody.bufferedReader().readText()
+            if (exchange.requestMethod == "PUT") observedPuts += body
+            val resp = """
+                {
+                  "revision": 1,
+                  "updatedAtMs": 1700000700000,
+                  "displayName": "冷启直改",
+                  "tagline": "不进聊天页",
+                  "soulMarkdown": "冷启动预热验证",
+                  "userAddressing": "",
+                  "avatarPresetId": "",
+                  "isDefault": false,
+                  "source": "android_ui",
+                  "history": []
+                }
+            """.trimIndent()
+            val bytes = resp.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val client = MacGatewayClient(
+                addrs = listOf("127.0.0.1"),
+                port = server.address.port,
+                fingerprint = "unused",
+                token = "tok",
+                scheme = "http",
+            )
+            val store = AgentSoulStore(storageFile = null, clock = { 1700000700000L })
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+            // Simulate lazy singleton MacGatewayRepository warmed up by AmberAgentApp.onCreate
+            val lazyCoordinator = lazy {
+                AgentSoulCloudSyncCoordinator(
+                    store = store,
+                    scope = scope,
+                    targetProvider = { SoulSyncTarget("gw-cold", client) },
+                    debounceMs = 20L,
+                )
+            }
+            assertFalse(lazyCoordinator.isInitialized())
+
+            val warmupJob = warmupMacGatewayRepository(
+                scope = scope,
+                resolve = { lazyCoordinator.value },
+            )
+            warmupJob.join()
+            assertTrue(lazyCoordinator.isInitialized())
+
+            // User edits persona directly without opening chat page -> listener is already bound and pushes PUT /v2/soul
+            store.update(
+                displayName = "冷启直改",
+                tagline = "不进聊天页",
+                soulMarkdown = "冷启动预热验证",
+                source = AgentSoulStore.SOURCE_ANDROID_UI,
+            )
+            withTimeout(2_000L) {
+                while (observedPuts.isEmpty()) {
+                    delay(10L)
+                }
+            }
+            assertEquals(1, observedPuts.size)
+            assertEquals(1L, store.syncedRevisionFor("gw-cold"))
+            assertFalse(store.isPendingPushFor("gw-cold"))
         } finally {
             server.stop(0)
         }

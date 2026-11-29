@@ -1,6 +1,8 @@
 package app.amber.feature.macgateway
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.util.Log
 import androidx.datastore.core.DataStore
@@ -31,6 +33,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,105 +50,327 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private val Context.macGatewayDataStore by preferencesDataStore(name = "mac_gateway")
 
+data class SoulSyncTarget(
+    val gatewayId: String,
+    val client: MacGatewayClient,
+)
+
 /**
- * Coordinates `C-SOUL-V1` (`/v2/soul`) bidirectional synchronization between local [AgentSoulStore]
+ * Coordinates `C-SOUL-V1.1` (`/v2/soul`) bidirectional synchronization between local [AgentSoulStore]
  * and the paired [MacGatewayClient].
  *
- * - Remote pull (`GET /v2/soul`) uses [AgentSoulStore.applyRemoteSoul], which never triggers a loop `PUT`.
- * - First connect when server `revision == 0` and local store has a non-default persona uploads once via `PUT /v2/soul`.
- * - Local UI / chat tool mutations asynchronously `PUT /v2/soul` and silently degrade on `404` or network errors.
+ * All sync paths flow serially through [reconcile] under a single [Mutex]:
+ * - Pending local edits push first with `baseRevision = syncedRevision`.
+ * - `409 soul_revision_conflict` saves local draft into `conflictBackup` and adopts server `current`.
+ * - Network/5xx failures preserve `pendingPush` for foreground/network-recovery retry; `400` clears
+ *   `pendingPush` and logs to prevent infinite retry loops; `401/403` delegates to existing revocation.
+ * - Steady state (`!pendingPush && hint == syncedRevision`) issues zero HTTP requests.
+ * - Remote pulls use [AgentSoulStore.applyRemoteSoul] (no truncation, no pending flag, no loop `PUT`).
  */
 class AgentSoulCloudSyncCoordinator(
     private val store: AgentSoulStore,
     private val scope: CoroutineScope,
-    private val clientProvider: suspend () -> MacGatewayClient?,
+    private val targetProvider: suspend () -> SoulSyncTarget?,
+    private val onAuthFailure: suspend (MacGatewayClient, MacGatewayException) -> Unit = { _, _ -> },
+    private val debounceMs: Long = DEFAULT_LOCAL_DEBOUNCE_MS,
 ) {
+    constructor(
+        store: AgentSoulStore,
+        scope: CoroutineScope,
+        clientProvider: suspend () -> MacGatewayClient?,
+        gatewayIdProvider: suspend () -> String? = { DEFAULT_TEST_GATEWAY_ID },
+        onAuthFailure: suspend (MacGatewayClient, MacGatewayException) -> Unit = { _, _ -> },
+        debounceMs: Long = DEFAULT_LOCAL_DEBOUNCE_MS,
+    ) : this(
+        store = store,
+        scope = scope,
+        targetProvider = {
+            clientProvider()?.let { client ->
+                val gatewayId = gatewayIdProvider()?.takeIf { it.isNotBlank() } ?: DEFAULT_TEST_GATEWAY_ID
+                SoulSyncTarget(gatewayId = gatewayId, client = client)
+            }
+        },
+        onAuthFailure = onAuthFailure,
+        debounceMs = debounceMs,
+    )
+
     private val syncMutex = Mutex()
+    private val debounceLock = Any()
+    private var debouncedReconcileJob: Job? = null
 
     @Volatile
-    private var initialZeroRevisionUploaded = false
+    private var reconciledInSession = false
 
     init {
-        store.setLocalMutationListener { mutatedState ->
-            scope.launch {
-                pushLocalSoul(mutatedState)
-            }
+        store.setLocalMutationListener {
+            scheduleDebouncedReconcile(TRIGGER_LOCAL_MUTATION)
         }
     }
 
     fun resetConnectionSession() {
-        initialZeroRevisionUploaded = false
+        reconciledInSession = false
+        synchronized(debounceLock) {
+            debouncedReconcileJob?.cancel()
+            debouncedReconcileJob = null
+        }
     }
 
-    suspend fun pushLocalSoul(state: AgentSoulState = store.state.value): AgentSoulState? =
-        syncMutex.withLock {
-            val client = clientProvider() ?: return@withLock null
-            pushLocalSoulLocked(state, client)
+    fun hasPendingPush(): Boolean = store.hasPendingPush()
+
+    fun scheduleDebouncedReconcile(trigger: String = TRIGGER_LOCAL_MUTATION) {
+        synchronized(debounceLock) {
+            debouncedReconcileJob?.cancel()
+            debouncedReconcileJob = scope.launch {
+                if (debounceMs > 0L) {
+                    delay(debounceMs)
+                }
+                reconcile(trigger = trigger)
+            }
         }
+    }
+
+    fun restoreConflictBackup(source: String = AgentSoulStore.SOURCE_ANDROID_UI): Boolean {
+        val restored = store.restoreConflictBackup(source = source, notifyListener = false)
+        if (restored) {
+            synchronized(debounceLock) {
+                debouncedReconcileJob?.cancel()
+                debouncedReconcileJob = null
+            }
+            scope.launch {
+                reconcile(trigger = TRIGGER_CONFLICT_RESTORE)
+            }
+        }
+        return restored
+    }
+
+    suspend fun restoreConflictBackupAndReconcile(
+        source: String = AgentSoulStore.SOURCE_ANDROID_UI,
+    ): AgentSoulState? {
+        val restored = store.restoreConflictBackup(source = source, notifyListener = false)
+        if (!restored) return null
+        synchronized(debounceLock) {
+            debouncedReconcileJob?.cancel()
+            debouncedReconcileJob = null
+        }
+        return reconcile(trigger = TRIGGER_CONFLICT_RESTORE)
+    }
+
+    suspend fun reconcileBeforeFirstMessage() {
+        if (!reconciledInSession || store.hasPendingPush()) {
+            reconcile(trigger = TRIGGER_BEFORE_FIRST_MESSAGE)
+        }
+    }
 
     suspend fun onRemoteSoulRevision(serverSoulRevision: Long?, source: MacGatewayClient? = null) {
         val rev = serverSoulRevision ?: return
-        syncMutex.withLock {
-            val client = clientProvider() ?: return
-            if (source != null && source !== client) return
-            if (rev == 0L) {
-                if (!store.state.value.isDefault && !initialZeroRevisionUploaded) {
-                    initialZeroRevisionUploaded = true
-                    pushLocalSoulLocked(store.state.value, client)
-                }
-                return@withLock
-            }
-            if (rev > store.lastSyncedRevision) {
-                pullRemoteSoulLocked(client)
-            }
-        }
+        reconcile(trigger = TRIGGER_REVISION_HINT, hint = rev, source = source)
     }
 
-    suspend fun syncOnce(source: MacGatewayClient? = null) {
-        syncMutex.withLock {
-            val client = clientProvider() ?: return
-            if (source != null && source !== client) return
-            pullRemoteSoulLocked(client)
+    suspend fun syncOnce(source: MacGatewayClient? = null): AgentSoulState? =
+        reconcile(trigger = TRIGGER_SYNC_ONCE, hint = null, source = source)
+
+    suspend fun reconcile(
+        trigger: String,
+        hint: Long? = null,
+        source: MacGatewayClient? = null,
+    ): AgentSoulState? = syncMutex.withLock {
+        val target = targetProvider() ?: return@withLock null
+        val client = target.client
+        val gatewayId = target.gatewayId
+        if (source != null && source !== client) return@withLock null
+
+        store.bindActiveGateway(gatewayId)
+        val localState = store.state.value
+        val syncedRev = store.syncedRevisionFor(gatewayId)
+        val isForeignOrigin = store.isForeignOriginFor(gatewayId)
+        val isPending = !isForeignOrigin && store.isPendingPushFor(gatewayId)
+
+        if (isPending) {
+            return@withLock pushPendingLocked(
+                client = client,
+                gatewayId = gatewayId,
+                baseRevision = syncedRev,
+                trigger = trigger,
+            )
         }
+
+        val needsInitialSeedCheck = !isForeignOrigin &&
+            syncedRev == 0L &&
+            !localState.isDefault
+        val isSteadyState = !isForeignOrigin &&
+            !needsInitialSeedCheck &&
+            store.syncedGatewayId == gatewayId &&
+            hint != null &&
+            hint == syncedRev
+
+        if (isSteadyState) {
+            reconciledInSession = true
+            return@withLock null
+        }
+
+        pullAndApplyFirstConnectRulesLocked(
+            client = client,
+            gatewayId = gatewayId,
+            trigger = trigger,
+        )
     }
 
-    private suspend fun pullRemoteSoulLocked(client: MacGatewayClient): AgentSoulState? {
+    private suspend fun pushPendingLocked(
+        client: MacGatewayClient,
+        gatewayId: String,
+        baseRevision: Long,
+        trigger: String,
+    ): AgentSoulState? {
+        val pushedLocalRevision = store.localRevision
+        val snapshotState = store.state.value
         return try {
-            val remote = client.getSoul()
-            if (clientProvider() !== client) return null
-            if (remote.revision == 0L && !store.state.value.isDefault) {
-                if (!initialZeroRevisionUploaded) {
-                    initialZeroRevisionUploaded = true
-                    return pushLocalSoulLocked(store.state.value, client)
-                }
-                return remote
-            }
-            if (remote.revision > store.lastSyncedRevision ||
-                (remote.revision > 0L && store.state.value.isDefault && !remote.isDefault)
-            ) {
-                store.applyRemoteSoul(remote)
-            }
-            remote
-        } catch (_: MacGatewayException.NotFound) {
-            // Silently degrade when talking to an older gateway without /v2/soul.
-            null
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private suspend fun pushLocalSoulLocked(state: AgentSoulState, client: MacGatewayClient): AgentSoulState? {
-        return try {
-            val updated = client.putSoul(store.toPutRequest(state))
-            if (clientProvider() !== client) return null
-            store.applyRemoteSoul(updated)
+            val updated = client.putSoul(
+                store.toPutRequest(
+                    state = snapshotState,
+                    baseRevision = baseRevision,
+                ),
+            )
+            if (targetProvider()?.client !== client) return null
+            store.onPushSucceeded(
+                remote = updated,
+                gatewayId = gatewayId,
+                expectedLocalRevision = pushedLocalRevision,
+            )
+            reconciledInSession = true
             updated
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (conflict: MacGatewayException.Conflict) {
+            if (targetProvider()?.client !== client) return null
+            val current = client.decodeSoulConflictCurrent(conflict)
+                ?: runCatching { client.getSoul() }.getOrNull()
+                ?: return null
+            if (targetProvider()?.client !== client) return null
+            store.applyConflictAndBackup(
+                remote = current,
+                gatewayId = gatewayId,
+                reason = AgentSoulStore.CONFLICT_REASON_REVISION,
+                backupLocal = true,
+            )
+            reconciledInSession = true
+            current
+        } catch (auth: MacGatewayException.Unauthorized) {
+            onAuthFailure(client, auth)
+            null
+        } catch (forbidden: MacGatewayException.Forbidden) {
+            onAuthFailure(client, forbidden)
+            null
+        } catch (server: MacGatewayException.Server) {
+            if (server.statusCode == 400) {
+                Log.w(
+                    TAG,
+                    "PUT /v2/soul rejected with HTTP 400 (${server.message}) on trigger=$trigger; clearing pendingPush",
+                )
+                store.clearPendingPush(gatewayId)
+            }
+            null
         } catch (_: MacGatewayException.NotFound) {
             // Silently degrade when talking to an older gateway without /v2/soul.
             null
         } catch (_: Throwable) {
+            // Network/transient error: preserve pendingPush for foreground/network-recovery retry.
             null
         }
+    }
+
+    private suspend fun pullAndApplyFirstConnectRulesLocked(
+        client: MacGatewayClient,
+        gatewayId: String,
+        trigger: String,
+    ): AgentSoulState? {
+        val remote = try {
+            client.getSoul()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            onAuthFailure(client, auth)
+            return null
+        } catch (forbidden: MacGatewayException.Forbidden) {
+            onAuthFailure(client, forbidden)
+            return null
+        } catch (_: MacGatewayException.NotFound) {
+            // Silently degrade when talking to an older gateway without /v2/soul.
+            return null
+        } catch (_: Throwable) {
+            return null
+        }
+
+        if (targetProvider()?.client !== client) return null
+
+        val localState = store.state.value
+        val syncedRev = store.syncedRevisionFor(gatewayId)
+        val isForeignOrigin = store.isForeignOriginFor(gatewayId)
+
+        // First-connect Rule 2: local persona originated from a different gateway -> never push;
+        // back up local into conflictBackup and adopt remote (or default).
+        if (isForeignOrigin) {
+            val shouldBackup = !localState.isDefault && !AgentSoulStore.contentEquals(localState, remote)
+            store.applyConflictAndBackup(
+                remote = remote,
+                gatewayId = gatewayId,
+                reason = AgentSoulStore.CONFLICT_REASON_DIFFERENT_GATEWAY,
+                backupLocal = shouldBackup,
+            )
+            reconciledInSession = true
+            return remote
+        }
+
+        // First-connect Rule 1: cloud rev == 0 & local has custom persona (origin null or current gateway)
+        // -> seed cloud with PUT(baseRevision = 0). Simultaneous seeding returns 409 and enters conflict flow.
+        if (remote.revision == 0L && !localState.isDefault) {
+            store.markPendingPush(gatewayId)
+            return pushPendingLocked(
+                client = client,
+                gatewayId = gatewayId,
+                baseRevision = 0L,
+                trigger = trigger,
+            )
+        }
+
+        // First-connect Rule 3: cloud rev > 0 & local has custom persona never synced with this gateway
+        // & content differs -> adopt cloud and back up local into conflictBackup.
+        if (remote.revision > 0L &&
+            !localState.isDefault &&
+            syncedRev == 0L &&
+            !AgentSoulStore.contentEquals(localState, remote)
+        ) {
+            store.applyConflictAndBackup(
+                remote = remote,
+                gatewayId = gatewayId,
+                reason = AgentSoulStore.CONFLICT_REASON_FIRST_CONNECT,
+                backupLocal = true,
+            )
+            reconciledInSession = true
+            return remote
+        }
+
+        // Normal pull: adopt remote whenever server revision differs or gateway binding is not yet persisted.
+        if (remote.revision != syncedRev || store.syncedGatewayId != gatewayId) {
+            store.applyRemoteSoul(remote = remote, gatewayId = gatewayId, clearPending = true)
+        }
+        reconciledInSession = true
+        return remote
+    }
+
+    companion object {
+        private const val TAG = "AgentSoulCloudSync"
+        private const val DEFAULT_TEST_GATEWAY_ID = "default-gateway"
+        const val DEFAULT_LOCAL_DEBOUNCE_MS = 1_000L
+        const val TRIGGER_COLD_START = "cold_start"
+        const val TRIGGER_PAIRING = "pairing"
+        const val TRIGGER_FOREGROUND = "foreground"
+        const val TRIGGER_NETWORK_RECOVERED = "network_recovered"
+        const val TRIGGER_STATUS = "status"
+        const val TRIGGER_REVISION_HINT = "revision_hint"
+        const val TRIGGER_LOCAL_MUTATION = "local_mutation"
+        const val TRIGGER_CONFLICT_RESTORE = "conflict_restore"
+        const val TRIGGER_BEFORE_FIRST_MESSAGE = "before_first_message"
+        const val TRIGGER_SYNC_ONCE = "sync_once"
     }
 }
 
@@ -261,7 +486,10 @@ class MacGatewayRepository(
             AgentSoulCloudSyncCoordinator(
                 store = store,
                 scope = appScope,
-                clientProvider = { activeClient() },
+                targetProvider = { activeSoulSyncTarget() },
+                onAuthFailure = { rejectedClient, error ->
+                    forget(rejectedClient, error)
+                },
             )
         }
 
@@ -314,10 +542,20 @@ class MacGatewayRepository(
                 previousForeground = foreground
                 if (foreground) {
                     requestImmediatePoll(REASON_FOREGROUND)
+                    if (soulSyncCoordinator != null) {
+                        appScope.launch {
+                            ready.await()
+                            soulSyncCoordinator.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_FOREGROUND)
+                        }
+                    }
                 } else {
                     reconcileCloudPolling()
                 }
             }
+        }
+
+        if (soulSyncCoordinator != null) {
+            registerSoulNetworkRecoveryObserver()
         }
 
         appScope.launch {
@@ -334,6 +572,7 @@ class MacGatewayRepository(
             }
             if (connection != null && token != null) client = clientFactory(connection, token)
             val activeConnection = connection.takeIf { client != null }
+            agentSoulStore?.bindActiveGateway(activeConnection?.gatewayId)
             cloudCoordinator.restore(
                 enabled = cloudEnabled && activeConnection != null,
                 connection = activeConnection,
@@ -349,7 +588,7 @@ class MacGatewayRepository(
             if (root == null) slot(GatewayEndpointRole.MAC)
             reconcileCloudPolling()
             if (activeConnection != null) {
-                soulSyncCoordinator?.syncOnce()
+                soulSyncCoordinator?.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_COLD_START)
             }
         }.invokeOnCompletion { failure ->
             if (failure != null) ready.completeExceptionally(failure)
@@ -378,7 +617,10 @@ class MacGatewayRepository(
         reconcileCloudPolling()
         runCatching { uploadPushToken(pairedClient) }.onFailure { Log.w(TAG, "push token upload after pairing failed") }
         refresh(pairedClient)
-        soulSyncCoordinator?.syncOnce(pairedClient)
+        soulSyncCoordinator?.reconcile(
+            trigger = AgentSoulCloudSyncCoordinator.TRIGGER_PAIRING,
+            source = pairedClient,
+        )
     }
 
     private suspend fun establishPairing(payload: MacGatewayPairingPayload): MacGatewayClient {
@@ -420,6 +662,7 @@ class MacGatewayRepository(
                     val next = _connectionGeneration.value + 1L
                     _connectionGeneration.value = next
                     client = pairedClient
+                    agentSoulStore?.bindActiveGateway(connection.gatewayId)
                     soulSyncCoordinator?.resetConnectionSession()
                     _state.value = State(loaded = true, generation = next, connection = connection, cloudDialogueEnabled = enabled)
                 }
@@ -513,6 +756,7 @@ class MacGatewayRepository(
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         ready.await()
+        soulSyncCoordinator?.reconcileBeforeFirstMessage()
         val sub = cloudCoordinator.sendMessage(
             conversationId = conversationId,
             text = text,
@@ -534,6 +778,7 @@ class MacGatewayRepository(
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         ready.await()
+        soulSyncCoordinator?.reconcileBeforeFirstMessage()
         val sub = cloudCoordinator.sendFollowup(
             conversationId = conversationId,
             workItemId = workItemId,
@@ -619,11 +864,11 @@ class MacGatewayRepository(
                 }
                 _state.update { it.copy(status = status, reachable = true, error = null) }
             }
-            if (status.soulRevision != null) {
-                soulSyncCoordinator?.onRemoteSoulRevision(status.soulRevision, client)
-            } else {
-                soulSyncCoordinator?.syncOnce(client)
-            }
+            soulSyncCoordinator?.reconcile(
+                trigger = AgentSoulCloudSyncCoordinator.TRIGGER_STATUS,
+                hint = status.soulRevision,
+                source = client,
+            )
         } catch (error: MacGatewayException.Unauthorized) {
             forget(client, error)
         } catch (error: MacGatewayException) {
@@ -709,11 +954,46 @@ class MacGatewayRepository(
         Result.failure(failure)
     }
 
-    /** Pulls `/v2/soul` once (e.g. on foreground connect or opening the「形象人设」panel). */
+    /** Reconciles `/v2/soul` (e.g. on foreground connect or opening the「形象人设」panel). */
     fun syncSoulWithCloud() {
         appScope.launch {
             ready.await()
-            soulSyncCoordinator?.syncOnce()
+            soulSyncCoordinator?.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_SYNC_ONCE)
+        }
+    }
+
+    /** Restores the local `conflictBackup` slot and immediately reconciles against the cloud gateway. */
+    fun restoreSoulConflictBackup(source: String = AgentSoulStore.SOURCE_ANDROID_UI): Boolean {
+        val coordinator = soulSyncCoordinator
+        return if (coordinator != null) {
+            coordinator.restoreConflictBackup(source = source)
+        } else {
+            agentSoulStore?.restoreConflictBackup(source = source) ?: false
+        }
+    }
+
+    internal fun onNetworkAvailableForSoulSync() {
+        val coordinator = soulSyncCoordinator ?: return
+        if (!coordinator.hasPendingPush()) return
+        appScope.launch {
+            ready.await()
+            coordinator.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
+        }
+    }
+
+    private fun registerSoulNetworkRecoveryObserver() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        runCatching {
+            val connectivity = context.getSystemService(ConnectivityManager::class.java) ?: return
+            connectivity.registerDefaultNetworkCallback(
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        onNetworkAvailableForSoulSync()
+                    }
+                },
+            )
+        }.onFailure {
+            Log.w(TAG, "failed to register ConnectivityManager callback for soul sync")
         }
     }
 
@@ -1023,6 +1303,13 @@ class MacGatewayRepository(
         return client
     }
 
+    private suspend fun activeSoulSyncTarget(): SoulSyncTarget? {
+        ready.await()
+        val activeClient = client ?: return null
+        val gatewayId = _state.value.connection?.gatewayId?.takeIf { it.isNotBlank() } ?: return null
+        return SoulSyncTarget(gatewayId = gatewayId, client = activeClient)
+    }
+
     private suspend fun updateStateFor(source: MacGatewayClient, change: (State) -> State) {
         pairingMutex.withLock {
             if (client === source) _state.update(change)
@@ -1081,6 +1368,7 @@ class MacGatewayRepository(
                     client = null
                     immediatePollRequested.set(false)
                     immediatePollForceWhenDisabled.set(false)
+                    agentSoulStore?.bindActiveGateway(null)
                     soulSyncCoordinator?.resetConnectionSession()
                     _state.value = State(loaded = true, generation = next, error = reason)
                     _cloudConfigurationState.value = CloudConfigurationUiState()

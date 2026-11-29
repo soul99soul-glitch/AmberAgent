@@ -176,6 +176,7 @@ fun AgentSoulSheet(
     macGatewayRepository: MacGatewayRepository = koinInject(),
 ) {
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
+    val conflictBackup by agentSoulStore.conflictBackup.collectAsStateWithLifecycle()
     val avatarStore: AgentPersonaAvatarStore = koinInject()
     val avatar by avatarStore.avatar.collectAsStateWithLifecycle()
     val tokens = LocalAmberTokens.current
@@ -184,6 +185,7 @@ fun AgentSoulSheet(
 
     var editing by rememberSaveable { mutableStateOf(false) }
     var draftName by rememberSaveable { mutableStateOf("") }
+    var draftUserAddressing by rememberSaveable { mutableStateOf("") }
     var draftTagline by rememberSaveable { mutableStateOf("") }
     var draftSoul by rememberSaveable { mutableStateOf("") }
     var textEdited by rememberSaveable { mutableStateOf(false) }
@@ -200,6 +202,7 @@ fun AgentSoulSheet(
         if (editing) return
         val current = agentSoulStore.state.value
         draftName = current.displayName
+        draftUserAddressing = current.userAddressing
         draftTagline = current.tagline
         draftSoul = current.soulMarkdown
         textEdited = false
@@ -305,6 +308,72 @@ fun AgentSoulSheet(
                 }
             }
 
+            // Non-blocking Conflict / First-Connect Backup Banner
+            conflictBackup?.let { backup ->
+                val isFirstConnect = backup.reason == AgentSoulStore.CONFLICT_REASON_FIRST_CONNECT ||
+                    backup.reason == AgentSoulStore.CONFLICT_REASON_DIFFERENT_GATEWAY
+                val bannerText = if (isFirstConnect) {
+                    "已同步云端人设，本机原有人设「${backup.displayName}」已单独备份，可一键切换回本机版本。"
+                } else {
+                    "检测到人设同步冲突，已采用云端版本，你的本机修改「${backup.displayName}」已单独备份。"
+                }
+                val restoreLabel = if (isFirstConnect) "使用本机人设" else "恢复本机版本"
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp)
+                        .testTag("agent-soul-conflict-banner"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = tokens.surface2),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                    border = BorderStroke(1.dp, tokens.accent.copy(alpha = 0.35f)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = bannerText,
+                            style = type.secondary,
+                            color = tokens.ink,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = { agentSoulStore.dismissConflictBackup() },
+                                enabled = !saving,
+                                modifier = Modifier.testTag("agent-soul-dismiss-backup-button"),
+                            ) {
+                                Text("忽略", style = type.secondary.copy(color = tokens.ink3))
+                            }
+                            TextButton(
+                                onClick = {
+                                    closeEditor()
+                                    macGatewayRepository.restoreSoulConflictBackup(
+                                        source = AgentSoulStore.SOURCE_ANDROID_UI,
+                                    )
+                                },
+                                enabled = !saving,
+                                modifier = Modifier.testTag("agent-soul-restore-backup-button"),
+                            ) {
+                                Text(
+                                    text = restoreLabel,
+                                    style = type.secondary.copy(
+                                        color = tokens.accent,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Hero Persona Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -390,6 +459,15 @@ fun AgentSoulSheet(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (soulState.userAddressing.isNotBlank()) {
+                                Text(
+                                    text = "对你的称呼：${soulState.userAddressing}",
+                                    style = type.secondary,
+                                    color = tokens.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         TextButton(
                             onClick = {
@@ -478,6 +556,20 @@ fun AgentSoulSheet(
                                         colors = fieldColors,
                                     )
                                     OutlinedTextField(
+                                        value = draftUserAddressing,
+                                        enabled = editing && !saving,
+                                        onValueChange = {
+                                            draftUserAddressing = it.take(AgentSoulStore.MAX_USER_ADDRESSING_LENGTH)
+                                            textEdited = true
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("agent-soul-user-addressing-input"),
+                                        singleLine = true,
+                                        label = { Text("对你的称呼（可选）", style = type.secondary) },
+                                        colors = fieldColors,
+                                    )
+                                    OutlinedTextField(
                                         value = draftTagline,
                                         enabled = editing && !saving,
                                         onValueChange = {
@@ -495,7 +587,7 @@ fun AgentSoulSheet(
                                         value = draftSoul,
                                         enabled = editing && !saving,
                                         onValueChange = {
-                                            draftSoul = it.take(AgentSoulStore.MAX_SOUL_LENGTH)
+                                            draftSoul = it.take(maxOf(AgentSoulStore.MAX_SOUL_LENGTH, draftSoul.length))
                                             textEdited = true
                                         },
                                         modifier = Modifier
@@ -531,10 +623,12 @@ fun AgentSoulSheet(
                                                         saving = false
                                                     }
                                                     if (textEdited) {
+                                                        val current = agentSoulStore.state.value
                                                         agentSoulStore.update(
-                                                            displayName = draftName,
-                                                            tagline = draftTagline,
-                                                            soulMarkdown = draftSoul,
+                                                            displayName = draftName.takeIf { it != current.displayName },
+                                                            tagline = draftTagline.takeIf { it != current.tagline },
+                                                            soulMarkdown = draftSoul.takeIf { it != current.soulMarkdown },
+                                                            userAddressing = draftUserAddressing.takeIf { it != current.userAddressing },
                                                             source = AgentSoulStore.SOURCE_ANDROID_UI,
                                                         )
                                                     }

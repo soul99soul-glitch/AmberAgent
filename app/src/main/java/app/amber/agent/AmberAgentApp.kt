@@ -14,6 +14,8 @@ import com.google.firebase.FirebaseOptions
 import com.google.firebase.crashlytics.crashlytics
 import com.google.firebase.remoteconfig.FirebaseRemoteConfig
 import com.google.firebase.remoteconfig.remoteConfigSettings
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -41,6 +43,7 @@ import app.amber.core.di.workspaceModule
 import app.amber.core.files.FilesManager
 import app.amber.core.files.SkillManager
 import app.amber.feature.cron.AgentCronManager
+import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.reminder.ReminderScheduler
 import app.amber.feature.chat.impl.ChatEventProjector
 import app.amber.feature.runtime.ColdStartRuntimeRecoveryGate
@@ -110,6 +113,10 @@ class AmberAgentApp : Application() {
         // Move Remote Config + NativePath switch installation off the main thread;
         // every native switch falls back safely to JVM until installed.
         initRemoteConfigAndNativePathsAsync()
+
+        // Warm up MacGatewayRepository off the main thread on cold start so AgentSoulStore's
+        // local mutation listener is bound even if the user edits persona before opening chat.
+        warmupMacGatewayRepositoryAsync()
 
         // Attach best-effort app-level cleanup for singleton services that own process lifecycle observers.
         registerChatServiceCleanup()
@@ -189,6 +196,14 @@ class AmberAgentApp : Application() {
                     runCatching { Firebase.crashlytics.recordException(it) }
                 }
         }
+    }
+
+    private fun warmupMacGatewayRepositoryAsync() {
+        warmupMacGatewayRepository(
+            scope = get<AppScope>(),
+            resolve = { get<MacGatewayRepository>() },
+            onFailure = { Log.w(TAG, "MacGatewayRepository warmup failed", it) },
+        )
     }
 
     private fun startTaskBubbleControllerDeferred() {
@@ -351,3 +366,12 @@ class AmberAgentApp : Application() {
 }
 
 typealias AppScope = app.amber.core.infra.AppScope
+
+internal fun warmupMacGatewayRepository(
+    scope: CoroutineScope,
+    resolve: () -> Any,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    onFailure: (Throwable) -> Unit = {},
+) = scope.launch(dispatcher) {
+    runCatching { resolve() }.onFailure(onFailure)
+}

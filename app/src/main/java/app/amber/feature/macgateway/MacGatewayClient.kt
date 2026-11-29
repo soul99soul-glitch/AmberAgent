@@ -202,8 +202,8 @@ sealed class MacGatewayException(message: String) : Exception(message) {
     class CertificateMismatch : MacGatewayException("certificate mismatch")
     class Unauthorized : MacGatewayException("unauthorized")
     class NotFound(val code: String) : MacGatewayException(code)
-    class Conflict(val code: String) : MacGatewayException(code)
-    open class Server(message: String) : MacGatewayException(message)
+    class Conflict(val code: String, val rawBody: String? = null) : MacGatewayException(code)
+    open class Server(message: String, val statusCode: Int? = null) : MacGatewayException(message)
     class MutationUnconfirmed : Server("gateway_request_unconfirmed")
     class Forbidden(
         val code: String,
@@ -462,7 +462,7 @@ class MacGatewayClient(
         conversationId?.let { put(CloudDialogueContract.CONVERSATION_HEADER, it) }
     }
 
-    /** `GET /v2/soul` — fetch authoritative cross-platform Agent Soul state (`C-SOUL-V1`). */
+    /** `GET /v2/soul` — fetch authoritative cross-platform Agent Soul state (`C-SOUL-V1.1`). */
     suspend fun getSoul(): AgentSoulState =
         decode(
             send(
@@ -471,22 +471,35 @@ class MacGatewayClient(
             ),
         )
 
-    /** `PUT /v2/soul` — update cross-platform Agent Soul state (`C-SOUL-V1`). */
+    /** `PUT /v2/soul` — update cross-platform Agent Soul state (`C-SOUL-V1.1`). */
     suspend fun putSoul(request: AgentSoulPutRequest): AgentSoulState =
         decode(
             send(
                 method = "PUT",
                 segments = listOf("v2", "soul"),
-                body = mapOf(
-                    "displayName" to request.displayName,
-                    "tagline" to request.tagline,
-                    "soulMarkdown" to request.soulMarkdown,
-                    "isDefault" to request.isDefault,
-                    "updatedAtMs" to request.updatedAtMs,
-                    "source" to request.source,
-                ),
+                body = buildMap<String, Any> {
+                    put("displayName", request.displayName)
+                    put("tagline", request.tagline)
+                    put("soulMarkdown", request.soulMarkdown)
+                    put("userAddressing", request.userAddressing)
+                    put("avatarPresetId", request.avatarPresetId)
+                    put("isDefault", request.isDefault)
+                    put("updatedAtMs", request.updatedAtMs)
+                    put("source", request.source)
+                    request.baseRevision?.let { put("baseRevision", it) }
+                },
             ),
         )
+
+    /** Decodes `{"error":"soul_revision_conflict","current":AgentSoulState}` from a 409 Conflict body. */
+    fun decodeSoulConflictCurrent(conflict: MacGatewayException.Conflict): AgentSoulState? {
+        val raw = conflict.rawBody?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching {
+            val obj = MacGatewayJson.parseToJsonElement(raw).jsonObject
+            val currentEl = obj["current"] ?: return null
+            MacGatewayJson.decodeFromJsonElement(AgentSoulState.serializer(), currentEl)
+        }.getOrNull()
+    }
 
     /** `GET /v2/proactive/summary` — fetch monitors, webhooks, restraint, recent runs, and pending wakeups. */
     suspend fun proactiveSummary(): CloudProactiveSummary =
@@ -765,8 +778,8 @@ class MacGatewayClient(
                         diffPreview = errorJson?.get("diffPreview")?.jsonPrimitive?.content,
                     )
                     code == 404 -> throw MacGatewayException.NotFound(errorMessage ?: "HTTP 404")
-                    code == 409 -> throw MacGatewayException.Conflict(errorMessage ?: "HTTP 409")
-                    else -> throw MacGatewayException.Server(errorMessage ?: "HTTP $code")
+                    code == 409 -> throw MacGatewayException.Conflict(errorMessage ?: "HTTP 409", rawBody = text)
+                    else -> throw MacGatewayException.Server(errorMessage ?: "HTTP $code", statusCode = code)
                 }
             }
             throw when {

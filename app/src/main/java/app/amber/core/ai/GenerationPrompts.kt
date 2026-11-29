@@ -31,10 +31,17 @@ internal fun buildAgentPersonaPrompt(soul: AgentSoulState): String = buildString
     val name = soul.displayName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
     val tagline = soul.tagline.trim()
     val markdown = soul.soulMarkdown.trim()
+    val userAddressing = soul.userAddressing.trim()
     if (soul.isDefault) {
         appendLine("- 当前默认称呼：「$name」（默认形象人设）。")
+        if (userAddressing.isNotEmpty()) {
+            appendLine("- 你对用户的称呼是「$userAddressing」，请在交流中自然使用这个称呼。")
+        }
     } else {
         appendLine("- 你在本对话中的当前称呼是「$name」，请以这个名字自然地指代自己。")
+        if (userAddressing.isNotEmpty()) {
+            appendLine("- 你对用户的称呼是「$userAddressing」，请在交流中自然使用这个称呼。")
+        }
         if (tagline.isNotEmpty()) {
             appendLine("- 一句话签名：$tagline")
         }

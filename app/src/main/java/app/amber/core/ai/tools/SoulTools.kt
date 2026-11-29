@@ -50,6 +50,10 @@ fun createAgentSoulTools(
                 put("tagline", state.tagline)
                 put("soulMarkdown", state.soulMarkdown)
                 put("soul_markdown", state.soulMarkdown)
+                put("userAddressing", state.userAddressing)
+                put("user_addressing", state.userAddressing)
+                put("avatarPresetId", state.avatarPresetId)
+                put("avatar_preset_id", state.avatarPresetId)
                 put("isDefault", state.isDefault)
                 put("is_default", state.isDefault)
                 put("source", state.source)
@@ -62,6 +66,8 @@ fun createAgentSoulTools(
                             put("displayName", snap.displayName)
                             put("tagline", snap.tagline)
                             put("soulMarkdown", snap.soulMarkdown)
+                            put("userAddressing", snap.userAddressing)
+                            put("avatarPresetId", snap.avatarPresetId)
                             put("updatedAtMs", snap.updatedAtMs)
                             put("source", snap.source)
                         })
@@ -88,6 +94,14 @@ fun createAgentSoulTools(
                     put("soul_markdown", buildJsonObject {
                         put("type", "string")
                         put("description", "Optional full persona markdown: character identity, personality, speaking tone, background, and how you interact with the user.")
+                    })
+                    put("user_addressing", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Optional how you address the user (≤32 chars, e.g. 老板, 师兄).")
+                    })
+                    put("avatar_preset_id", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Optional cross-platform preset avatar identifier (≤48 chars).")
                     })
                     put("reset_to_default", buildJsonObject {
                         put("type", "boolean")
@@ -116,17 +130,23 @@ fun createAgentSoulTools(
                     ?: obj?.get("soul_prompt")
                     ?: obj?.get("soulPrompt")
                 )?.jsonPrimitive?.contentOrNull
+            val userAddressing = (obj?.get("user_addressing") ?: obj?.get("userAddressing"))
+                ?.jsonPrimitive?.contentOrNull
+            val avatarPresetId = (obj?.get("avatar_preset_id") ?: obj?.get("avatarPresetId"))
+                ?.jsonPrimitive?.contentOrNull
 
             if (
                 !resetToDefault &&
                 displayName.isNullOrBlank() &&
                 tagline == null &&
-                soulMarkdown.isNullOrBlank()
+                soulMarkdown.isNullOrBlank() &&
+                userAddressing == null &&
+                avatarPresetId == null
             ) {
                 val errorPayload = buildJsonObject {
                     put("status", "error")
                     put("error_code", "empty_update")
-                    put("message", "Provide at least one of display_name, tagline, soul_markdown, or set reset_to_default=true.")
+                    put("message", "Provide at least one of display_name, tagline, soul_markdown, user_addressing, avatar_preset_id, or set reset_to_default=true.")
                 }
                 return@Tool listOf(UIMessagePart.Text(errorPayload.toString()))
             }
@@ -135,6 +155,8 @@ fun createAgentSoulTools(
                 displayName = displayName,
                 tagline = tagline,
                 soulMarkdown = soulMarkdown,
+                userAddressing = userAddressing,
+                avatarPresetId = avatarPresetId,
                 resetToDefault = resetToDefault,
                 source = AgentSoulStore.SOURCE_ANDROID_CHAT,
             )
@@ -150,6 +172,10 @@ fun createAgentSoulTools(
                 put("tagline", updated.tagline)
                 put("soulMarkdown", updated.soulMarkdown)
                 put("soul_markdown", updated.soulMarkdown)
+                put("userAddressing", updated.userAddressing)
+                put("user_addressing", updated.userAddressing)
+                put("avatarPresetId", updated.avatarPresetId)
+                put("avatar_preset_id", updated.avatarPresetId)
                 put("isDefault", updated.isDefault)
                 put("is_default", updated.isDefault)
                 put("source", updated.source)
