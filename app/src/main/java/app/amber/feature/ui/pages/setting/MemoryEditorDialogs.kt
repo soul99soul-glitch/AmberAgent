@@ -488,6 +488,37 @@ private fun MemoryClassificationEditor(
                 enabled = classificationEditable,
             )
         }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = classificationEditable) {
+                    onChange(memory.copy(localOnly = !memory.localOnly))
+                }
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.setting_agent_memory_local_only),
+                    style = LocalAmberType.current.body,
+                    color = workspaceColors().ink,
+                )
+                Text(
+                    text = stringResource(R.string.setting_agent_memory_local_only_desc),
+                    style = LocalAmberType.current.secondary,
+                    color = workspaceColors().muted,
+                )
+            }
+            Switch(
+                checked = memory.localOnly,
+                onCheckedChange = { onChange(memory.copy(localOnly = it)) },
+                enabled = classificationEditable,
+            )
+        }
     }
 }
 

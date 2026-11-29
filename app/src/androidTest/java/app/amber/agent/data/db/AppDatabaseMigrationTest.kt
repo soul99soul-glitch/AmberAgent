@@ -289,6 +289,47 @@ class AppDatabaseMigrationTest {
         db.close()
     }
 
+    @Test
+    fun migration_23_24_adds_memory_sync_columns_and_preserves_revision() {
+        val version23 = helper.createDatabase(TEST_DB, 23)
+        version23.execSQL(
+            "INSERT INTO MemoryEntity (" +
+                "id, assistant_id, content, scope, kind, source_conversation_id, " +
+                "source_message_ids_json, supersedes_ids_json, expires_at, confidence, " +
+                "pinned, archived, created_at, updated_at, last_used_at, revision, " +
+                "source_run_id, source_trigger, topic_title, member_ids_json, use_count" +
+                ") VALUES (" +
+                "1, '__long_term__', 'User likes black coffee', 'long_term', 'user', NULL, " +
+                "'[]', '[]', NULL, 1.0, 1, 0, 1000, 2000, NULL, 7, " +
+                "NULL, 'manual', NULL, '[]', 2)"
+        )
+        version23.close()
+
+        val db = helper.runMigrationsAndValidate(
+            TEST_DB,
+            24,
+            true,
+            AppDatabase.MIGRATION_23_24,
+        )
+
+        assertEquals(1, db.countRows("MemoryEntity", "id = 1"))
+        assertEquals(7, db.intValue("MemoryEntity", "revision", "id = 1"))
+        assertTrue(db.isNullValue("MemoryEntity", "uid", "id = 1"))
+        assertEquals(0, db.intValue("MemoryEntity", "synced_rev", "id = 1"))
+        assertEquals(0, db.intValue("MemoryEntity", "dirty", "id = 1"))
+        assertEquals(0, db.intValue("MemoryEntity", "local_only", "id = 1"))
+        assertEquals(0, db.intValue("MemoryEntity", "deleted", "id = 1"))
+
+        db.query(
+            "SELECT COUNT(*) FROM sqlite_master " +
+                "WHERE type = 'index' AND name = 'index_MemoryEntity_uid'"
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(1, cursor.getInt(0))
+        }
+        db.close()
+    }
+
     private fun SupportSQLiteDatabase.countRows(table: String, where: String): Int {
         query("SELECT COUNT(*) FROM $table WHERE $where").use { cursor ->
             assertTrue(cursor.moveToFirst())

@@ -109,6 +109,16 @@ data class MemoryRecord(
      * short-term record.
      */
     val useCount: Int = 0,
+    /** C-MEM-V1: globally stable UUID assigned for cloud memory sync. */
+    val uid: String? = null,
+    /** C-MEM-V1: last cloud-assigned monotonic revision (never reused for local CAS revision). */
+    val syncedRev: Long = 0L,
+    /** C-MEM-V1: true when local changes are pending push to cloud. */
+    val dirty: Boolean = false,
+    /** C-MEM-V1: keep on this device only and exclude from cloud sync. */
+    val localOnly: Boolean = false,
+    /** C-MEM-V1: soft-delete tombstone persisted until confirmed and purged. */
+    val deleted: Boolean = false,
 )
 
 @Serializable

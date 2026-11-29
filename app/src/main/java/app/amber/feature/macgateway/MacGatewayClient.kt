@@ -26,7 +26,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
-internal val MacGatewayJson = Json { ignoreUnknownKeys = true }
+internal val MacGatewayJson = Json {
+    ignoreUnknownKeys = true
+    coerceInputValues = true
+}
 
 @Serializable
 enum class GatewayEndpointRole {
@@ -106,6 +109,8 @@ data class MacGatewayStatus(
     val synaraURL: String? = null,
     /** Monotonic server revision for the unified Agent Soul (`C-SOUL-V1`). */
     val soulRevision: Long? = null,
+    /** Monotonic server revision hint for cross-platform memory sync (`C-MEM-V1`). */
+    val memoryRev: Long = 0L,
     val sessions: List<Session>,
 ) {
     @Serializable
@@ -501,6 +506,29 @@ class MacGatewayClient(
         }.getOrNull()
     }
 
+    /** `GET /v2/memory/changes?since=<rev>&limit=1..200` — incremental memory pull (`C-MEM-V1`). */
+    suspend fun getMemoryChanges(since: Long, limit: Int = 200): MemoryChangesResponseDto =
+        decode(
+            send(
+                method = "GET",
+                segments = listOf("v2", "memory", "changes"),
+                queryParameters = mapOf(
+                    "since" to since.coerceAtLeast(0L).toString(),
+                    "limit" to limit.coerceIn(1, 200).toString(),
+                ),
+            ),
+        )
+
+    /** `POST /v2/memory/batch` — state-idempotent memory batch push (`C-MEM-V1`). */
+    suspend fun postMemoryBatch(request: MemoryBatchRequestDto): MemoryBatchResponseDto =
+        decode(
+            send(
+                method = "POST",
+                segments = listOf("v2", "memory", "batch"),
+                rawJsonBody = MemorySyncWireJson.encodeToString(MemoryBatchRequestDto.serializer(), request),
+            ),
+        )
+
     /** `GET /v2/proactive/summary` — fetch monitors, webhooks, restraint, recent runs, and pending wakeups. */
     suspend fun proactiveSummary(): CloudProactiveSummary =
         decode(
@@ -709,22 +737,24 @@ class MacGatewayClient(
         method: String,
         segments: List<String>,
         body: Map<String, Any>? = null,
+        rawJsonBody: String? = null,
         queryParameters: Map<String, String> = emptyMap(),
         headers: Map<String, String> = emptyMap(),
         singleAttempt: Boolean = false,
         requireFixedPeer: Boolean = false,
     ): String =
         withContext(Dispatchers.IO) {
-            val requestBody = body?.let { map ->
-                JsonObject(map.mapValues { (_, value) ->
-                    when (value) {
-                        is JsonElement -> value
-                        is Boolean -> JsonPrimitive(value)
-                        is Number -> JsonPrimitive(value)
-                        else -> JsonPrimitive(value.toString())
-                    }
-                }).toString().toRequestBody("application/json".toMediaType())
-            }
+            val requestBody = rawJsonBody?.toRequestBody("application/json".toMediaType())
+                ?: body?.let { map ->
+                    JsonObject(map.mapValues { (_, value) ->
+                        when (value) {
+                            is JsonElement -> value
+                            is Boolean -> JsonPrimitive(value)
+                            is Number -> JsonPrimitive(value)
+                            else -> JsonPrimitive(value.toString())
+                        }
+                    }).toString().toRequestBody("application/json".toMediaType())
+                }
             val ordered = preferredAddress?.let { preferred -> listOf(preferred) + addrs.filter { it != preferred } } ?: addrs
             var sawPinMismatch = false
             // A lost response may follow a successful mutation. Do not replay it at another address.

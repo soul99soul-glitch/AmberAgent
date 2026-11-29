@@ -158,6 +158,7 @@ class SettingAgentMemoryVM(
                     pinned = memory.pinned,
                     sourceRunId = memory.sourceRunId,
                     sourceTrigger = memory.sourceTrigger,
+                    localOnly = memory.localOnly,
                 )
                 _memoryMutation.value = MemoryMutationState.Saved(
                     memoryId = created.id,

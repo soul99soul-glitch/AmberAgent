@@ -14,6 +14,7 @@ import app.amber.core.utils.EmojiUtils
 import app.amber.core.utils.JsonInstant
 import android.content.Context
 import app.amber.agent.data.db.dao.ProactiveCardDao
+import app.amber.core.memory.store.MemoryRepository
 import app.amber.core.settings.secret.SecretStore
 import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.ConversationStoreCloudDialogueSink
@@ -66,6 +67,7 @@ val appModule = module {
             appScope = get<AppScope>(),
             timelineSink = ConversationStoreCloudDialogueSink(get()),
             agentSoulStore = get<AgentSoulStore>(),
+            memoryRepository = get<MemoryRepository>(),
             secretStore = get<SecretStore>(),
             onProactiveCard = receipts::insertEvent,
         )

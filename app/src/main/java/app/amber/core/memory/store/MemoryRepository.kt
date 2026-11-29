@@ -19,10 +19,12 @@ import app.amber.core.memory.model.MemoryEventType
 import app.amber.core.memory.model.MemoryKind
 import app.amber.core.memory.model.MemoryRecord
 import app.amber.core.memory.model.MemoryScope
+import app.amber.core.memory.safety.isSensitiveMemoryContent
 import app.amber.core.model.AssistantMemory
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.utils.JsonInstant
 import app.amber.feature.runtime.ContentDigest
+import java.util.UUID
 
 open class MemoryRepository(
     private val memoryDAO: MemoryDAO,
@@ -36,6 +38,8 @@ open class MemoryRepository(
         const val GLOBAL_MEMORY_ID = "__global__"
         const val SHORT_TERM_MEMORY_ID = "__short_term__"
         const val LONG_TERM_MEMORY_ID = "__long_term__"
+        /** Cross-platform C-MEM-V1 global agent scope identifier. */
+        const val GLOBAL_MEMORY_AGENT_ID = "global"
 
         /** Trigger label for tool-driven writes (P2-06 provenance). */
         const val TRIGGER_TOOL = "tool"
@@ -43,6 +47,53 @@ open class MemoryRepository(
         /** Trigger label for automatic extraction writes (P2-06 provenance). */
         const val TRIGGER_AUTO_EXTRACTION = "auto_extraction"
         const val TRIGGER_DREAM = "dream"
+        /** Trigger label for remote C-MEM-V1 cloud sync writes. */
+        const val TRIGGER_CLOUD_SYNC = "cloud_sync"
+
+        val SYNC_ALLOWED_SCOPES: Set<String> = setOf(
+            MemoryScope.CORE.wireName,
+            MemoryScope.LONG_TERM.wireName,
+        )
+
+        val SYNC_ALLOWED_KINDS: Set<String> = setOf(
+            MemoryKind.USER.wireName,
+            MemoryKind.FEEDBACK.wireName,
+            MemoryKind.PROJECT.wireName,
+            MemoryKind.REFERENCE.wireName,
+            MemoryKind.ROUTINE.wireName,
+            MemoryKind.NOTE.wireName,
+        )
+
+        val SYNC_GLOBAL_ASSISTANT_IDS: Set<String> = setOf(
+            GLOBAL_MEMORY_ID,
+            LONG_TERM_MEMORY_ID,
+            GLOBAL_MEMORY_AGENT_ID,
+        )
+
+        /**
+         * C-MEM-V1 eligibility check (I6): only global core/long_term records in the allowed
+         * kind set are eligible for cloud synchronization. Excludes short_term, topic,
+         * localOnly, sensitive content, and Hub/isolated agent memories.
+         */
+        fun isSyncEligibleBucketAndClassification(
+            assistantId: String,
+            scope: String,
+            kind: String,
+        ): Boolean =
+            assistantId in SYNC_GLOBAL_ASSISTANT_IDS &&
+                scope in SYNC_ALLOWED_SCOPES &&
+                kind in SYNC_ALLOWED_KINDS
+
+        fun isSyncEligibleForUpload(entity: MemoryEntity): Boolean {
+            if (entity.localOnly) return false
+            if (!isSyncEligibleBucketAndClassification(entity.assistantId, entity.scope, entity.kind)) {
+                return false
+            }
+            if (!entity.deleted && isSensitiveMemoryContent(entity.content)) {
+                return false
+            }
+            return true
+        }
 
         /**
          * Prefix MemoryExtractor puts on a pending candidate's reason to carry
@@ -51,6 +102,24 @@ open class MemoryRepository(
          * "invalidates" archives the target, "confirms" reinforces it.
          */
         private val INTENT_TARGET_REASON = Regex("^(updates|invalidates|confirms) memory #(\\d+)")
+    }
+
+    @Volatile
+    private var localMutationListener: (() -> Unit)? = null
+
+    /**
+     * Registers a callback invoked only on local sync-eligible memory writes.
+     * Remote `fromSync` writes never invoke this listener (C-MEM-V1 invariant I2).
+     */
+    fun setLocalMutationListener(listener: (() -> Unit)?) {
+        localMutationListener = listener
+    }
+
+    private fun notifyLocalMutationIfEligible(entity: MemoryEntity?) {
+        if (entity == null) return
+        if (!isSyncEligibleForUpload(entity)) return
+        if (entity.deleted && entity.syncedRev <= 0L) return
+        localMutationListener?.invoke()
     }
 
     fun getMemoriesOfAssistantFlow(assistantId: String): Flow<List<AssistantMemory>> =
@@ -110,7 +179,17 @@ open class MemoryRepository(
         memoryDAO.getAllMemories().map { it.toRecord() }
 
     suspend fun deleteMemoriesOfAssistant(assistantId: String) = withMemoryWriter {
-        memoryDAO.deleteMemoriesOfAssistant(assistantId)
+        val existing = memoryDAO.getMemoriesOfAssistant(assistantId)
+        val now = System.currentTimeMillis()
+        memoryDAO.softDeleteMemoriesOfAssistant(assistantId, now)
+        if (existing.any {
+                !it.localOnly &&
+                    it.syncedRev > 0L &&
+                    isSyncEligibleBucketAndClassification(it.assistantId, it.scope, it.kind)
+            }
+        ) {
+            localMutationListener?.invoke()
+        }
     }
 
     suspend fun updateContent(
@@ -133,8 +212,10 @@ open class MemoryRepository(
                 updatedAt = System.currentTimeMillis(),
             )
             check(affected > 0) { "Memory record #$id not found" }
-            memoryDAO.getMemoryById(id)?.toAssistantMemory()
+            val updatedEntity = memoryDAO.getMemoryById(id)
                 ?: error("Memory record #$id not found after update")
+            notifyLocalMutationIfEligible(updatedEntity)
+            updatedEntity.toAssistantMemory()
         }
     }
 
@@ -164,6 +245,7 @@ open class MemoryRepository(
         sourceTrigger: String? = null,
         topicTitle: String? = null,
         memberIds: List<Int> = emptyList(),
+        localOnly: Boolean = false,
     ): MemoryRecord = withMemoryWriter {
         addMemoryInternal(
             scope = scope,
@@ -180,6 +262,7 @@ open class MemoryRepository(
             sourceTrigger = sourceTrigger,
             topicTitle = topicTitle,
             memberIds = memberIds,
+            localOnly = localOnly,
         )
     }
 
@@ -200,8 +283,17 @@ open class MemoryRepository(
         memberIds: List<Int> = emptyList(),
         lastUsedAt: Long? = null,
         useCount: Int = 0,
+        localOnly: Boolean = false,
     ): MemoryRecord {
         val now = System.currentTimeMillis()
+        val eligibleForSync = !localOnly &&
+            isSyncEligibleBucketAndClassification(assistantId, scope.wireName, kind.wireName) &&
+            !isSensitiveMemoryContent(content)
+        val assignedUid = if (isSyncEligibleBucketAndClassification(assistantId, scope.wireName, kind.wireName)) {
+            UUID.randomUUID().toString()
+        } else {
+            null
+        }
         val id = memoryDAO.insertMemory(
             MemoryEntity(
                 assistantId = assistantId,
@@ -224,9 +316,16 @@ open class MemoryRepository(
                 memberIdsJson = JsonInstant.encodeToString(memberIds.distinct()),
                 lastUsedAt = lastUsedAt,
                 useCount = useCount,
+                uid = assignedUid,
+                syncedRev = 0L,
+                dirty = eligibleForSync,
+                localOnly = localOnly,
+                deleted = false,
             )
         ).toInt()
-        return memoryDAO.getMemoryById(id)?.toRecord() ?: error("Created memory #$id not found")
+        val createdEntity = memoryDAO.getMemoryById(id) ?: error("Created memory #$id not found")
+        notifyLocalMutationIfEligible(createdEntity)
+        return createdEntity.toRecord()
     }
 
     suspend fun upsertRecord(record: MemoryRecord): MemoryRecord = withMemoryWriter {
@@ -234,40 +333,58 @@ open class MemoryRepository(
     }
 
     private suspend fun upsertRecordInternal(record: MemoryRecord): MemoryRecord {
-        val entity = record.toEntity()
+        val baseEntity = record.toEntity()
         if (record.id == 0) {
-            val id = memoryDAO.insertMemory(entity).toInt()
-            return memoryDAO.getMemoryById(id)?.toRecord() ?: record.copy(id = id)
+            val eligibleForSync = !baseEntity.localOnly &&
+                !baseEntity.deleted &&
+                isSyncEligibleBucketAndClassification(baseEntity.assistantId, baseEntity.scope, baseEntity.kind) &&
+                !isSensitiveMemoryContent(baseEntity.content)
+            val entityToInsert = baseEntity.copy(
+                uid = baseEntity.uid?.takeIf { it.isNotBlank() }
+                    ?: if (isSyncEligibleBucketAndClassification(baseEntity.assistantId, baseEntity.scope, baseEntity.kind)) {
+                        UUID.randomUUID().toString()
+                    } else {
+                        null
+                    },
+                dirty = eligibleForSync,
+            )
+            val id = memoryDAO.insertMemory(entityToInsert).toInt()
+            val created = memoryDAO.getMemoryById(id)
+            notifyLocalMutationIfEligible(created)
+            return created?.toRecord() ?: record.copy(id = id)
         }
         val updatedAt = System.currentTimeMillis()
         val affected = memoryDAO.updateRecordCas(
-            id = entity.id,
-            assistantId = entity.assistantId,
-            content = entity.content,
-            scope = entity.scope,
-            kind = entity.kind,
-            sourceConversationId = entity.sourceConversationId,
-            sourceMessageIdsJson = entity.sourceMessageIdsJson,
-            supersedesIdsJson = entity.supersedesIdsJson,
-            expiresAt = entity.expiresAt,
-            confidence = entity.confidence,
-            pinned = entity.pinned,
-            archived = entity.archived,
-            createdAt = entity.createdAt,
+            id = baseEntity.id,
+            assistantId = baseEntity.assistantId,
+            content = baseEntity.content,
+            scope = baseEntity.scope,
+            kind = baseEntity.kind,
+            sourceConversationId = baseEntity.sourceConversationId,
+            sourceMessageIdsJson = baseEntity.sourceMessageIdsJson,
+            supersedesIdsJson = baseEntity.supersedesIdsJson,
+            expiresAt = baseEntity.expiresAt,
+            confidence = baseEntity.confidence,
+            pinned = baseEntity.pinned,
+            archived = baseEntity.archived,
+            createdAt = baseEntity.createdAt,
             updatedAt = updatedAt,
-            lastUsedAt = entity.lastUsedAt,
-            sourceRunId = entity.sourceRunId,
-            sourceTrigger = entity.sourceTrigger,
-            topicTitle = entity.topicTitle,
-            memberIdsJson = entity.memberIdsJson,
-            useCount = entity.useCount,
-            expectedRevision = entity.revision,
+            lastUsedAt = baseEntity.lastUsedAt,
+            sourceRunId = baseEntity.sourceRunId,
+            sourceTrigger = baseEntity.sourceTrigger,
+            topicTitle = baseEntity.topicTitle,
+            memberIdsJson = baseEntity.memberIdsJson,
+            useCount = baseEntity.useCount,
+            expectedRevision = baseEntity.revision,
+            localOnly = baseEntity.localOnly,
         )
         if (affected == 0) {
             val current = memoryDAO.getMemoryById(record.id)
-            throw MemoryStaleException(record.id, entity.revision, current?.revision ?: 0)
+            throw MemoryStaleException(record.id, baseEntity.revision, current?.revision ?: 0)
         }
-        return memoryDAO.getMemoryById(record.id)?.toRecord() ?: record
+        val updated = memoryDAO.getMemoryById(record.id)
+        notifyLocalMutationIfEligible(updated)
+        return updated?.toRecord() ?: record
     }
 
     /** Room commits a dream suggestion's record changes and events together, or none of them. */
@@ -357,7 +474,9 @@ open class MemoryRepository(
     }
 
     suspend fun deleteMemory(id: Int) = withMemoryWriter {
-        memoryDAO.deleteMemory(id)
+        val old = memoryDAO.getMemoryById(id) ?: return@withMemoryWriter
+        memoryDAO.softDeleteMemory(id, System.currentTimeMillis())
+        notifyLocalMutationIfEligible(old.copy(deleted = true))
     }
 
     // ---- P2-06 memory write CAS and pollution audit ----
@@ -415,8 +534,10 @@ open class MemoryRepository(
             val current = memoryDAO.getMemoryById(id)
             throw MemoryStaleException(id, expectedRevision, current?.revision ?: 0)
         }
-        val updated = memoryDAO.getMemoryById(id)?.toAssistantMemory()
+        val updatedEntity = memoryDAO.getMemoryById(id)
             ?: error("Memory record #$id not found after update")
+        notifyLocalMutationIfEligible(updatedEntity)
+        val updated = updatedEntity.toAssistantMemory()
         return MemoryCasUpdateResult(
             memory = updated,
             oldDigest = ContentDigest.sha256(old.content),
@@ -436,9 +557,10 @@ open class MemoryRepository(
     private suspend fun updateMemoryCasInternal(memory: AssistantMemory): MemoryCasUpdateResult {
         val old = memoryDAO.getMemoryById(memory.id) ?: error("Memory record #${memory.id} not found")
         val updatedAt = System.currentTimeMillis()
+        val nextAssistantId = bucketForScope(memory.scope)
         val affected = memoryDAO.updateRecordCas(
             id = old.id,
-            assistantId = bucketForScope(memory.scope),
+            assistantId = nextAssistantId,
             content = memory.content,
             scope = memory.scope.wireName,
             kind = old.kind,
@@ -458,13 +580,32 @@ open class MemoryRepository(
             memberIdsJson = old.memberIdsJson,
             useCount = old.useCount,
             expectedRevision = memory.revision,
+            localOnly = memory.localOnly,
         )
         if (affected == 0) {
             val current = memoryDAO.getMemoryById(memory.id)
             throw MemoryStaleException(memory.id, memory.revision, current?.revision ?: 0)
         }
-        val updated = memoryDAO.getMemoryById(memory.id)?.toAssistantMemory()
+        var updatedEntity = memoryDAO.getMemoryById(memory.id)
             ?: error("Memory record #${memory.id} not found after update")
+        if (!updatedEntity.localOnly &&
+            updatedEntity.uid.isNullOrBlank() &&
+            isSyncEligibleBucketAndClassification(updatedEntity.assistantId, updatedEntity.scope, updatedEntity.kind)
+        ) {
+            val assignedUid = UUID.randomUUID().toString()
+            memoryDAO.updateSyncMetadata(
+                id = updatedEntity.id,
+                uid = assignedUid,
+                syncedRev = updatedEntity.syncedRev,
+                dirty = !isSensitiveMemoryContent(updatedEntity.content),
+            )
+            updatedEntity = updatedEntity.copy(
+                uid = assignedUid,
+                dirty = !isSensitiveMemoryContent(updatedEntity.content),
+            )
+        }
+        notifyLocalMutationIfEligible(updatedEntity)
+        val updated = updatedEntity.toAssistantMemory()
         return MemoryCasUpdateResult(
             memory = updated,
             oldDigest = ContentDigest.sha256(old.content),
@@ -475,6 +616,8 @@ open class MemoryRepository(
     /**
      * Compare-and-set delete. The revision the approval was bound to must
      * still match, otherwise the delete is rejected (no blind removal).
+     * Persists a C-MEM-V1 tombstone (`deleted = true, dirty = true`) instead of
+     * immediate physical deletion so the deletion propagates across devices.
      * Returns the digest of the removed content for the audit trail.
      */
     suspend fun deleteMemoryCas(id: Int, expectedRevision: Long): MemoryCasDeleteResult = withMemoryWriter {
@@ -486,11 +629,12 @@ open class MemoryRepository(
         if (old.revision != expectedRevision) {
             throw MemoryStaleException(id, expectedRevision, old.revision)
         }
-        val affected = memoryDAO.deleteCas(id, expectedRevision)
+        val affected = memoryDAO.softDeleteCas(id, expectedRevision, System.currentTimeMillis())
         if (affected == 0) {
             val current = memoryDAO.getMemoryById(id)
             throw MemoryStaleException(id, expectedRevision, current?.revision ?: 0)
         }
+        notifyLocalMutationIfEligible(old.copy(deleted = true))
         return MemoryCasDeleteResult(
             memoryId = id,
             oldDigest = ContentDigest.sha256(old.content),
@@ -562,12 +706,15 @@ open class MemoryRepository(
             memberIdsJson = old.memberIdsJson,
             useCount = old.useCount,
             expectedRevision = expectedRevision,
+            localOnly = old.localOnly,
         )
         if (affected == 0) {
             val current = memoryDAO.getMemoryById(id)
             throw MemoryStaleException(id, expectedRevision, current?.revision ?: 0)
         }
-        memoryDAO.getMemoryById(id)?.toRecord() ?: error("Memory record #$id not found after restore")
+        val restored = memoryDAO.getMemoryById(id) ?: error("Memory record #$id not found after restore")
+        notifyLocalMutationIfEligible(restored)
+        restored.toRecord()
     }
 
     /**
@@ -678,12 +825,15 @@ open class MemoryRepository(
             memberIdsJson = old.memberIdsJson,
             useCount = old.useCount,
             expectedRevision = expectedRevision,
+            localOnly = old.localOnly,
         )
         if (affected == 0) {
             val current = memoryDAO.getMemoryById(old.id)
             throw MemoryStaleException(old.id, expectedRevision, current?.revision ?: 0)
         }
-        return memoryDAO.getMemoryById(old.id) ?: old
+        val archivedEntity = memoryDAO.getMemoryById(old.id) ?: old
+        notifyLocalMutationIfEligible(archivedEntity)
+        return archivedEntity
     }
 
     fun getPendingCandidatesFlow(): Flow<List<MemoryCandidate>> =
@@ -832,6 +982,246 @@ open class MemoryRepository(
         eventDAO.insert(event.toEntity())
     }
 
+    // ---- C-MEM-V1 cloud sync helpers (`fromSync` never touches `revision` or local listener) ----
+
+    suspend fun getDirtyMemories(): List<MemoryEntity> = memoryDAO.getDirtyMemories()
+
+    suspend fun hasDirtyMemories(): Boolean = memoryDAO.hasDirtyMemories()
+
+    suspend fun getAllMemoriesIncludingDeleted(): List<MemoryEntity> =
+        memoryDAO.getAllMemoriesIncludingDeleted()
+
+    suspend fun getMemoryByUidIncludingDeleted(uid: String): MemoryEntity? =
+        memoryDAO.getMemoryByUidIncludingDeleted(uid)
+
+    /**
+     * Backfills UUIDs and sets `dirty = true` on existing sync-eligible local records when cloud
+     * memory sync is enabled for the first time (or after switching gateways). Never increments
+     * `MemoryEntity.revision` and never triggers the local mutation listener.
+     */
+    suspend fun backfillSyncEligibleRecordsForFirstSync(resetSyncedRev: Boolean = false): Int = withMemoryWriter {
+        if (resetSyncedRev) {
+            memoryDAO.resetAllSyncedRev()
+        }
+        var updatedCount = 0
+        val all = memoryDAO.getAllMemoriesIncludingDeleted()
+        for (entity in all) {
+            if (entity.deleted || entity.localOnly) continue
+            if (!isSyncEligibleBucketAndClassification(entity.assistantId, entity.scope, entity.kind)) continue
+            if (isSensitiveMemoryContent(entity.content)) continue
+            val needsUid = entity.uid.isNullOrBlank()
+            val needsDirty = resetSyncedRev || entity.syncedRev == 0L || needsUid
+            if (needsUid || needsDirty) {
+                val uid = entity.uid?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+                val nextSyncedRev = if (resetSyncedRev) 0L else entity.syncedRev
+                memoryDAO.updateSyncMetadata(
+                    id = entity.id,
+                    uid = uid,
+                    syncedRev = nextSyncedRev,
+                    dirty = true,
+                )
+                updatedCount++
+            }
+        }
+        updatedCount
+    }
+
+    suspend fun ensureUidForSync(entity: MemoryEntity): MemoryEntity = withMemoryWriter {
+        val existing = entity.uid?.takeIf { it.isNotBlank() }
+        if (existing != null) return@withMemoryWriter entity
+        val assigned = UUID.randomUUID().toString()
+        memoryDAO.updateSyncMetadata(
+            id = entity.id,
+            uid = assigned,
+            syncedRev = entity.syncedRev,
+            dirty = entity.dirty,
+        )
+        entity.copy(uid = assigned)
+    }
+
+    /**
+     * Marks a pushed record as confirmed by the cloud (`applied` / `unchanged`).
+     * Preserves `dirty = true` if a concurrent local edit modified the row while the push was in flight.
+     * Never increments `MemoryEntity.revision`.
+     */
+    suspend fun markPushResultApplied(pushed: MemoryEntity, newRev: Long) = withMemoryWriter {
+        val current = memoryDAO.getMemoryByIdIncludingDeleted(pushed.id) ?: return@withMemoryWriter
+        val nextRev = maxOf(current.syncedRev, newRev)
+        val stillMatchesPushed = current.updatedAt == pushed.updatedAt &&
+            current.deleted == pushed.deleted &&
+            current.content == pushed.content &&
+            current.scope == pushed.scope &&
+            current.kind == pushed.kind &&
+            current.pinned == pushed.pinned &&
+            current.archived == pushed.archived &&
+            current.localOnly == pushed.localOnly
+        memoryDAO.updateSyncMetadata(
+            id = current.id,
+            uid = current.uid ?: pushed.uid,
+            syncedRev = nextRev,
+            dirty = !stillMatchesPushed && !current.localOnly,
+        )
+    }
+
+    /**
+     * Handles a server `duplicate` result by remapping the local record's `uid` to `canonicalUid`.
+     * If another local record already owns `canonicalUid`, merges sync metadata and removes the duplicate row.
+     * Never increments `MemoryEntity.revision`.
+     */
+    suspend fun markPushResultDuplicate(
+        pushed: MemoryEntity,
+        canonicalUid: String,
+        newRev: Long,
+    ) = withMemoryWriter {
+        val current = memoryDAO.getMemoryByIdIncludingDeleted(pushed.id) ?: return@withMemoryWriter
+        val existingCanonical = memoryDAO.getMemoryByUidIncludingDeleted(canonicalUid)
+            ?.takeIf { it.id != current.id }
+        if (existingCanonical != null) {
+            memoryDAO.updateFromSync(
+                id = existingCanonical.id,
+                assistantId = existingCanonical.assistantId,
+                content = existingCanonical.content,
+                scope = existingCanonical.scope,
+                kind = existingCanonical.kind,
+                expiresAt = existingCanonical.expiresAt,
+                confidence = maxOf(existingCanonical.confidence, current.confidence),
+                pinned = existingCanonical.pinned || current.pinned,
+                archived = existingCanonical.archived,
+                deleted = existingCanonical.deleted,
+                createdAt = minOf(existingCanonical.createdAt, current.createdAt),
+                updatedAt = maxOf(existingCanonical.updatedAt, current.updatedAt),
+                uid = canonicalUid,
+                syncedRev = maxOf(existingCanonical.syncedRev, newRev),
+            )
+            memoryDAO.deleteMemory(current.id)
+        } else {
+            memoryDAO.updateSyncMetadata(
+                id = current.id,
+                uid = canonicalUid,
+                syncedRev = maxOf(current.syncedRev, newRev),
+                dirty = false,
+            )
+        }
+    }
+
+    /**
+     * Applies an authoritative remote `SyncMemory` record (`fromSync`) for pull or push-conflict overwrite.
+     * Strictly satisfies C-MEM-V1 invariants:
+     * - sets `dirty = false`
+     * - does NOT touch `MemoryEntity.revision`
+     * - does NOT invoke [localMutationListener] (I2)
+     */
+    suspend fun applyRemoteMemoryFromSync(
+        uid: String,
+        rev: Long,
+        scopeWire: String,
+        kindWire: String,
+        content: String,
+        pinned: Boolean,
+        archived: Boolean,
+        deleted: Boolean,
+        expiresAt: Long?,
+        confidence: Float,
+        createdAtMs: Long,
+        updatedAtMs: Long,
+        fallbackLocalId: Int? = null,
+    ) = withMemoryWriter {
+        if (scopeWire !in SYNC_ALLOWED_SCOPES || kindWire !in SYNC_ALLOWED_KINDS) {
+            return@withMemoryWriter
+        }
+        val scope = MemoryScope.fromWireName(scopeWire)
+        val assistantId = bucketForScope(scope)
+        val existingByUid = memoryDAO.getMemoryByUidIncludingDeleted(uid)
+        val target = existingByUid ?: fallbackLocalId?.let { memoryDAO.getMemoryByIdIncludingDeleted(it) }
+        val safeCreatedAt = createdAtMs.takeIf { it > 0L } ?: target?.createdAt ?: System.currentTimeMillis()
+        val safeUpdatedAt = updatedAtMs.takeIf { it > 0L } ?: safeCreatedAt
+        if (target != null) {
+            if (target.localOnly) return@withMemoryWriter
+            memoryDAO.updateFromSync(
+                id = target.id,
+                assistantId = assistantId,
+                content = content,
+                scope = scopeWire,
+                kind = kindWire,
+                expiresAt = expiresAt,
+                confidence = confidence.coerceIn(0f, 1f),
+                pinned = pinned,
+                archived = archived,
+                deleted = deleted,
+                createdAt = safeCreatedAt,
+                updatedAt = safeUpdatedAt,
+                uid = uid,
+                syncedRev = maxOf(target.syncedRev, rev),
+            )
+        } else if (!deleted) {
+            memoryDAO.insertMemory(
+                MemoryEntity(
+                    assistantId = assistantId,
+                    content = content,
+                    scope = scopeWire,
+                    kind = kindWire,
+                    expiresAt = expiresAt,
+                    confidence = confidence.coerceIn(0f, 1f),
+                    pinned = pinned,
+                    archived = archived,
+                    createdAt = safeCreatedAt,
+                    updatedAt = safeUpdatedAt,
+                    revision = 1,
+                    sourceTrigger = TRIGGER_CLOUD_SYNC,
+                    uid = uid,
+                    syncedRev = rev,
+                    dirty = false,
+                    localOnly = false,
+                    deleted = false,
+                ),
+            )
+        }
+    }
+
+    /** Clears `dirty` without incrementing `revision` or firing local mutation listeners. */
+    suspend fun clearDirtyWithoutSync(id: Int) = withMemoryWriter {
+        val current = memoryDAO.getMemoryByIdIncludingDeleted(id) ?: return@withMemoryWriter
+        if (!current.dirty) return@withMemoryWriter
+        memoryDAO.updateSyncMetadata(
+            id = current.id,
+            uid = current.uid,
+            syncedRev = current.syncedRev,
+            dirty = false,
+        )
+    }
+
+    /**
+     * `resetRequired` recovery: after full pull from `since = 0`, marks any sync-eligible active
+     * local record whose `uid` is unknown to the cloud as `dirty = true` (`syncedRev = 0`) so it
+     * will be re-pushed in the follow-up pass. Never modifies `MemoryEntity.revision`.
+     */
+    suspend fun markUnknownLocalMemoriesDirtyForReset(knownRemoteUids: Set<String>): Int = withMemoryWriter {
+        var marked = 0
+        val all = memoryDAO.getAllMemoriesIncludingDeleted()
+        for (entity in all) {
+            if (entity.deleted || entity.localOnly) continue
+            if (!isSyncEligibleBucketAndClassification(entity.assistantId, entity.scope, entity.kind)) continue
+            if (isSensitiveMemoryContent(entity.content)) continue
+            val existingUid = entity.uid?.takeIf { it.isNotBlank() }
+            if (existingUid == null || existingUid !in knownRemoteUids) {
+                val uid = existingUid ?: UUID.randomUUID().toString()
+                memoryDAO.updateSyncMetadata(
+                    id = entity.id,
+                    uid = uid,
+                    syncedRev = 0L,
+                    dirty = true,
+                )
+                marked++
+            }
+        }
+        marked
+    }
+
+    /** Physically deletes tombstones confirmed by cloud (`syncedRev > 0`) older than [cutoffMs]. */
+    suspend fun purgeConfirmedTombstones(cutoffMs: Long): Int = withMemoryWriter {
+        memoryDAO.purgeConfirmedTombstones(cutoffMs)
+    }
+
     private suspend fun <T> withMemoryWriter(block: suspend () -> T): T {
         val gate = restoreWriteGate
         return if (gate == null) block() else gate.withCurrentWriterOrCancel(block)
@@ -858,6 +1248,7 @@ open class MemoryRepository(
         updatedAt = updatedAt,
         lastUsedAt = lastUsedAt,
         useCount = useCount,
+        localOnly = localOnly,
     )
 
     private fun MemoryRecord.toAssistantMemory() = AssistantMemory(
@@ -881,6 +1272,7 @@ open class MemoryRepository(
         updatedAt = updatedAt,
         lastUsedAt = lastUsedAt,
         useCount = useCount,
+        localOnly = localOnly,
     )
 
     private fun MemoryEntity.toRecord() = MemoryRecord(
@@ -905,6 +1297,11 @@ open class MemoryRepository(
         sourceRunId = sourceRunId,
         sourceTrigger = sourceTrigger,
         useCount = useCount,
+        uid = uid,
+        syncedRev = syncedRev,
+        dirty = dirty,
+        localOnly = localOnly,
+        deleted = deleted,
     )
 
     private fun MemoryRecord.toEntity() = MemoryEntity(
@@ -931,6 +1328,11 @@ open class MemoryRepository(
         sourceRunId = sourceRunId,
         sourceTrigger = sourceTrigger,
         useCount = useCount,
+        uid = uid,
+        syncedRev = syncedRev,
+        dirty = dirty,
+        localOnly = localOnly,
+        deleted = deleted,
     )
 
     private fun MemoryCandidateEntity.toCandidate() = MemoryCandidate(

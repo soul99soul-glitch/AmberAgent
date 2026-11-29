@@ -176,6 +176,7 @@ private class FailingMemoryCasDao(
         memberIdsJson: String,
         useCount: Int,
         expectedRevision: Long,
+        localOnly: Boolean,
     ): Int {
         val affected = delegate.updateRecordCas(
             id = id,
@@ -199,6 +200,7 @@ private class FailingMemoryCasDao(
             memberIdsJson = memberIdsJson,
             useCount = useCount,
             expectedRevision = if (id == conflictId) expectedRevision - 1 else expectedRevision,
+            localOnly = localOnly,
         )
         if (id == conflictId && affected == 0) conflicts++
         if (archived && affected == 1) archivedIds += id

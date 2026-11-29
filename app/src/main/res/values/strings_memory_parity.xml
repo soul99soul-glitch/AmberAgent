@@ -26,6 +26,10 @@
     <string name="setting_agent_memory_scope_desc">Controls when this memory is used in chat.</string>
     <string name="setting_agent_memory_pinned">Pinned</string>
     <string name="setting_agent_memory_pinned_desc">Pinned memories are considered first during recall.</string>
+    <string name="setting_agent_memory_local_only">Local only</string>
+    <string name="setting_agent_memory_local_only_desc">Keep this memory on this device only and exclude it from cloud sync.</string>
+    <string name="memory_cloud_sync_title">Cloud memory sync</string>
+    <string name="memory_cloud_sync_desc">Enabled by default. Syncs core and long-term memories with cloud; individual items can still be marked local-only.</string>
     <string name="setting_agent_memory_scope_core">Core</string>
     <string name="setting_agent_memory_scope_short_term">Short-term</string>
     <string name="setting_agent_memory_scope_long_term">Long-term</string>

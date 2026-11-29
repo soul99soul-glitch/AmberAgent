@@ -70,6 +70,7 @@ data class CloudDialogueReceipt(
     val state: String,
     val replayed: Boolean = false,
     val soulRevision: Long? = null,
+    val memoryRev: Long = 0L,
     val conversationId: String? = null,
     val causedByInputId: String? = null,
     val causedByRequestId: String? = null,
@@ -183,6 +184,8 @@ data class CloudDialogueEventsPage(
     val nextCursor: Long = 0L,
     /** Optional top-level monotonic revision for cross-platform Agent Soul (`C-SOUL-V1`). */
     val soulRevision: Long? = null,
+    /** Optional top-level monotonic revision hint for cross-platform Memory Sync (`C-MEM-V1`). */
+    val memoryRev: Long = 0L,
     val schemaVersion: Int? = null,
 )
 
@@ -320,6 +323,7 @@ class CloudDialogueCoordinator(
     private val onDialogueSupport: suspend (MacGatewayClient, Boolean) -> Unit = { _, _ -> },
     private val onStateChanged: (CloudDialogueUiState) -> Unit = {},
     private val onSoulRevision: suspend (Long, MacGatewayClient) -> Unit = { _, _ -> },
+    private val onMemoryRev: suspend (Long, MacGatewayClient) -> Unit = { _, _ -> },
     private val persistScope: CoroutineScope? = null,
     private val persistCoalesceWindowMs: Long = DEFAULT_PERSIST_COALESCE_WINDOW_MS,
     private val maxSettledTasks: Int = DEFAULT_MAX_SETTLED_TASKS,
@@ -813,6 +817,9 @@ class CloudDialogueCoordinator(
                         runCatching { onSoulRevision(rev, client) }
                     }
                 }
+            }
+            if (page.memoryRev > 0L && isGenerationCurrentFast(pollGen)) {
+                runCatching { onMemoryRev(page.memoryRev, client) }
             }
             val pageResult = mutex.withLock {
                 if (!isGenerationCurrentLocked(pollGen)) {

@@ -377,25 +377,25 @@ private class FakeMemoryDao(
     val failCasIds = mutableSetOf<Int>()
 
     override fun getMemoriesOfAssistantFlow(assistantId: String): Flow<List<MemoryEntity>> =
-        flowOf(memories.filter { it.assistantId == assistantId })
+        flowOf(memories.filter { !it.deleted && it.assistantId == assistantId })
 
     override suspend fun getMemoriesOfAssistant(assistantId: String): List<MemoryEntity> =
-        memories.filter { it.assistantId == assistantId }
+        memories.filter { !it.deleted && it.assistantId == assistantId }
 
     override suspend fun getActiveMemories(now: Long?): List<MemoryEntity> =
-        memories.filter { !it.archived && (now == null || it.expiresAt == null || it.expiresAt > now) }
+        memories.filter { !it.deleted && !it.archived && (now == null || it.expiresAt == null || it.expiresAt > now) }
 
     override suspend fun getActiveMemoriesByScopes(scopes: List<String>, now: Long?): List<MemoryEntity> =
         getActiveMemories(now).filter { it.scope in scopes }
 
-    override fun getAllMemoriesFlow(): Flow<List<MemoryEntity>> = flowOf(memories.toList())
+    override fun getAllMemoriesFlow(): Flow<List<MemoryEntity>> = flowOf(memories.filter { !it.deleted })
 
     override fun getMemoryCountsFlow(): Flow<List<MemoryCount>> =
-        flowOf(memories.groupBy { it.assistantId }.map { (assistantId, rows) -> MemoryCount(assistantId, rows.size) })
+        flowOf(memories.filter { !it.deleted }.groupBy { it.assistantId }.map { (assistantId, rows) -> MemoryCount(assistantId, rows.size) })
 
-    override suspend fun getAllMemories(): List<MemoryEntity> = memories.toList()
+    override suspend fun getAllMemories(): List<MemoryEntity> = memories.filter { !it.deleted }
 
-    override suspend fun getMemoryById(id: Int): MemoryEntity? = memories.firstOrNull { it.id == id }
+    override suspend fun getMemoryById(id: Int): MemoryEntity? = memories.firstOrNull { !it.deleted && it.id == id }
 
     override suspend fun insertMemory(memory: MemoryEntity): Long {
         val id = memory.id.takeIf { it != 0 } ?: nextId++
@@ -441,8 +441,9 @@ private class FakeMemoryDao(
         memberIdsJson: String,
         useCount: Int,
         expectedRevision: Long,
+        localOnly: Boolean,
     ): Int {
-        val index = memories.indexOfFirst { it.id == id }
+        val index = memories.indexOfFirst { !it.deleted && it.id == id }
         if (index < 0) return 0
         val current = memories[index]
         if (id in failCasIds || current.revision != expectedRevision) return 0
@@ -467,6 +468,8 @@ private class FakeMemoryDao(
             topicTitle = topicTitle,
             memberIdsJson = memberIdsJson,
             useCount = useCount,
+            localOnly = localOnly,
+            dirty = !localOnly,
         )
         return 1
     }
@@ -494,6 +497,15 @@ private class FakeMemoryDao(
         return 1
     }
 
+    override suspend fun softDeleteCas(id: Int, expectedRevision: Long, updatedAt: Long): Int {
+        val index = memories.indexOfFirst { !it.deleted && it.id == id }
+        if (index < 0) return 0
+        val current = memories[index]
+        if (current.revision != expectedRevision) return 0
+        memories[index] = current.copy(deleted = true, dirty = !current.localOnly, updatedAt = updatedAt, revision = current.revision + 1)
+        return 1
+    }
+
     override suspend fun deleteCas(id: Int, expectedRevision: Long): Int {
         val current = memories.firstOrNull { it.id == id } ?: return 0
         if (current.revision != expectedRevision) return 0
@@ -501,15 +513,34 @@ private class FakeMemoryDao(
         return 1
     }
 
-    override suspend fun revisionOf(id: Int): Long? = memories.firstOrNull { it.id == id }?.revision
+    override suspend fun revisionOf(id: Int): Long? = memories.firstOrNull { !it.deleted && it.id == id }?.revision
 
     override fun getArchivedMemoriesFlow(): Flow<List<MemoryEntity>> =
-        flowOf(memories.filter { it.archived })
+        flowOf(memories.filter { !it.deleted && it.archived })
 
     override suspend fun touchMemories(ids: List<Int>, usedAt: Long) {
         memories.replaceAll {
-            if (it.id in ids) it.copy(lastUsedAt = usedAt, useCount = it.useCount + 1) else it
+            if (!it.deleted && it.id in ids) it.copy(lastUsedAt = usedAt, useCount = it.useCount + 1) else it
         }
+    }
+
+    override suspend fun softDeleteMemory(id: Int, updatedAt: Long): Int {
+        val index = memories.indexOfFirst { !it.deleted && it.id == id }
+        if (index < 0) return 0
+        val current = memories[index]
+        memories[index] = current.copy(deleted = true, dirty = !current.localOnly, updatedAt = updatedAt, revision = current.revision + 1)
+        return 1
+    }
+
+    override suspend fun softDeleteMemoriesOfAssistant(assistantId: String, updatedAt: Long): Int {
+        var count = 0
+        memories.replaceAll {
+            if (!it.deleted && it.assistantId == assistantId) {
+                count++
+                it.copy(deleted = true, dirty = !it.localOnly, updatedAt = updatedAt, revision = it.revision + 1)
+            } else it
+        }
+        return count
     }
 
     override suspend fun deleteMemory(id: Int) {
@@ -518,6 +549,42 @@ private class FakeMemoryDao(
 
     override suspend fun deleteMemoriesOfAssistant(assistantId: String) {
         memories.removeAll { it.assistantId == assistantId }
+    }
+
+    override suspend fun getMemoryByUidIncludingDeleted(uid: String): MemoryEntity? = memories.firstOrNull { it.uid == uid }
+    override suspend fun getMemoryByIdIncludingDeleted(id: Int): MemoryEntity? = memories.firstOrNull { it.id == id }
+    override suspend fun getDirtyMemories(): List<MemoryEntity> = memories.filter { it.dirty }
+    override suspend fun hasDirtyMemories(): Boolean = memories.any { it.dirty }
+    override suspend fun getAllMemoriesIncludingDeleted(): List<MemoryEntity> = memories.toList()
+    override suspend fun updateSyncMetadata(id: Int, uid: String?, syncedRev: Long, dirty: Boolean): Int {
+        val index = memories.indexOfFirst { it.id == id }
+        if (index < 0) return 0
+        memories[index] = memories[index].copy(uid = uid, syncedRev = syncedRev, dirty = dirty)
+        return 1
+    }
+    override suspend fun updateFromSync(
+        id: Int, assistantId: String, content: String, scope: String, kind: String,
+        expiresAt: Long?, confidence: Float, pinned: Boolean, archived: Boolean, deleted: Boolean,
+        createdAt: Long, updatedAt: Long, uid: String, syncedRev: Long,
+    ): Int {
+        val index = memories.indexOfFirst { it.id == id }
+        if (index < 0) return 0
+        memories[index] = memories[index].copy(
+            assistantId = assistantId, content = content, scope = scope, kind = kind,
+            expiresAt = expiresAt, confidence = confidence, pinned = pinned, archived = archived,
+            deleted = deleted, createdAt = createdAt, updatedAt = updatedAt,
+            uid = uid, syncedRev = syncedRev, dirty = false,
+        )
+        return 1
+    }
+    override suspend fun resetAllSyncedRev(): Int {
+        memories.replaceAll { it.copy(syncedRev = 0L) }
+        return memories.size
+    }
+    override suspend fun purgeConfirmedTombstones(cutoffMs: Long): Int {
+        val before = memories.size
+        memories.removeAll { it.deleted && !it.dirty && ((it.syncedRev > 0L && it.updatedAt <= cutoffMs) || it.syncedRev == 0L) }
+        return before - memories.size
     }
 }
 

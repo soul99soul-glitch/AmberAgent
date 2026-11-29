@@ -149,7 +149,7 @@ import kotlinx.serialization.json.JsonPrimitive
         ConversationActivityBaselineEntity::class,
         ProactiveCardEntity::class,
     ],
-    version = 23
+    version = 24
 )
 @TypeConverters(TokenUsageConverter::class)
 abstract class AppDatabase : RoomDatabase() {
@@ -686,6 +686,28 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     "CREATE INDEX IF NOT EXISTS `index_proactive_cards_gateway_id_signal_id` " +
                         "ON `proactive_cards` (`gateway_id`, `signal_id`)"
+                )
+            }
+        }
+
+        /** C-MEM-V1 cloud memory sync columns; keeps local CAS `revision` untouched. */
+        val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `MemoryEntity` ADD COLUMN `uid` TEXT")
+                db.execSQL(
+                    "ALTER TABLE `MemoryEntity` ADD COLUMN `synced_rev` INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `MemoryEntity` ADD COLUMN `dirty` INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `MemoryEntity` ADD COLUMN `local_only` INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `MemoryEntity` ADD COLUMN `deleted` INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_MemoryEntity_uid` ON `MemoryEntity` (`uid`)"
                 )
             }
         }

@@ -371,6 +371,15 @@ private fun GatewayEndpointSettings(
                         onOpenProactiveCenter = if (role == GatewayEndpointRole.CLOUD) {
                             { navController.navigate(Screen.CloudProactiveCenter) }
                         } else null,
+                        memorySyncEnabled = if (role == GatewayEndpointRole.CLOUD) state.cloudMemorySyncEnabled else null,
+                        onMemorySyncEnabledChange = if (role == GatewayEndpointRole.CLOUD) {
+                            { checked ->
+                                perform {
+                                    notice = null
+                                    repository.setCloudMemorySyncEnabled(checked, state.generation)
+                                }
+                            }
+                        } else null,
                     )
                 }
                 if (role == GatewayEndpointRole.CLOUD && active) {
@@ -444,6 +453,8 @@ internal fun CloudDialogueSection(
     paired: Boolean,
     onEnabledChange: (Boolean) -> Unit,
     onOpenProactiveCenter: (() -> Unit)? = null,
+    memorySyncEnabled: Boolean? = null,
+    onMemorySyncEnabledChange: ((Boolean) -> Unit)? = null,
     supported: Boolean = true,
     role: GatewayEndpointRole = GatewayEndpointRole.CLOUD,
     busy: Boolean = false,
@@ -481,6 +492,35 @@ internal fun CloudDialogueSection(
                 enabled = paired && supported && !busy,
                 onCheckedChange = onEnabledChange,
             )
+        }
+        if (memorySyncEnabled != null && onMemorySyncEnabledChange != null) {
+            ExperimentDivider(startPadding = 0.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.memory_cloud_sync_title),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = workspace.ink,
+                    )
+                    Text(
+                        text = stringResource(R.string.memory_cloud_sync_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = workspace.muted,
+                    )
+                }
+                Switch(
+                    checked = memorySyncEnabled && paired,
+                    enabled = paired && !busy,
+                    onCheckedChange = onMemorySyncEnabledChange,
+                )
+            }
         }
         if (onOpenProactiveCenter != null) {
             ExperimentDivider(startPadding = 0.dp)

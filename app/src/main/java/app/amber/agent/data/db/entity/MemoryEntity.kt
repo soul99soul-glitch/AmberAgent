@@ -2,9 +2,14 @@ package app.amber.agent.data.db.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity
+@Entity(
+    indices = [
+        Index(value = ["uid"]),
+    ],
+)
 data class MemoryEntity(
     @PrimaryKey(true)
     val id: Int = 0,
@@ -56,4 +61,15 @@ data class MemoryEntity(
     // Promotion requires useCount >= 2 (a single recall is not a stable fact).
     @ColumnInfo(name = "use_count", defaultValue = "0")
     val useCount: Int = 0,
+    // C-MEM-V1 cloud memory sync metadata — strictly separate from local CAS `revision`.
+    @ColumnInfo(name = "uid")
+    val uid: String? = null,
+    @ColumnInfo(name = "synced_rev", defaultValue = "0")
+    val syncedRev: Long = 0L,
+    @ColumnInfo(name = "dirty", defaultValue = "0")
+    val dirty: Boolean = false,
+    @ColumnInfo(name = "local_only", defaultValue = "0")
+    val localOnly: Boolean = false,
+    @ColumnInfo(name = "deleted", defaultValue = "0")
+    val deleted: Boolean = false,
 )

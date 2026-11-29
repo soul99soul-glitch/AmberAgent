@@ -26,6 +26,10 @@
     <string name="setting_agent_memory_scope_desc">决定聊天参考这条记忆的场景。</string>
     <string name="setting_agent_memory_pinned">置顶</string>
     <string name="setting_agent_memory_pinned_desc">置顶记忆会更优先被聊天参考。</string>
+    <string name="setting_agent_memory_local_only">仅本机</string>
+    <string name="setting_agent_memory_local_only_desc">开启后仅保存在本设备，不会参与记忆云同步。</string>
+    <string name="memory_cloud_sync_title">记忆云同步</string>
+    <string name="memory_cloud_sync_desc">默认开启。与云端双向同步核心与长期记忆；单条记忆仍可在编辑页标记为“仅本机”。</string>
     <string name="setting_agent_memory_scope_core">核心</string>
     <string name="setting_agent_memory_scope_short_term">短期</string>
     <string name="setting_agent_memory_scope_long_term">长期</string>

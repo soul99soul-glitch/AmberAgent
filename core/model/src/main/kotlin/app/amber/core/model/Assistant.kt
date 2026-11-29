@@ -44,6 +44,8 @@ data class AssistantMemory(
     val lastUsedAt: Long? = null,
     /** Reinforcement counter shared with MemoryRecord (surfaced/confirmed count). */
     val useCount: Int = 0,
+    /** C-MEM-V1: keep on this device only and never upload to cloud memory sync. */
+    val localOnly: Boolean = false,
 )
 
 @Serializable

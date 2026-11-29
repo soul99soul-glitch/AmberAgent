@@ -16,6 +16,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import app.amber.agent.data.db.entity.ProactiveCardEntity
+import app.amber.core.memory.store.MemoryRepository
 import app.amber.core.settings.secret.SecretStore
 import app.amber.core.settings.secret.createAndroidSecretStore
 import app.amber.feature.prompts.AgentSoulState
@@ -383,6 +384,7 @@ class MacGatewayRepository(
     private val appScope: CoroutineScope,
     timelineSink: CloudDialogueTimelineSink = CloudDialogueTimelineSink.NoOp,
     private val agentSoulStore: AgentSoulStore? = null,
+    private val memoryRepository: MemoryRepository? = null,
     secretStore: SecretStore = createAndroidSecretStore(context),
     private val dataStore: DataStore<Preferences> = context.macGatewayDataStore,
     foregroundFlow: StateFlow<Boolean>? = null,
@@ -406,6 +408,8 @@ class MacGatewayRepository(
         val cloudDialogueEnabled: Boolean = false,
         /** Capability of this pairing's /v2/dialogue/events endpoint, unknown until it answers. */
         val cloudDialogueSupported: Boolean? = null,
+        /** Per-gateway toggle for `C-MEM-V1` cloud memory sync (enabled by default). */
+        val cloudMemorySyncEnabled: Boolean = true,
         val macTasks: MacTaskSnapshot = MacTaskSnapshot(),
     ) {
         val canSelectCloud: Boolean get() = connection != null && cloudDialogueSupported != false
@@ -481,6 +485,8 @@ class MacGatewayRepository(
         }
     }
 
+    private val memorySyncStateStore: MemorySyncStateStore = DataStoreMemorySyncStateStore(dataStore)
+
     private val soulSyncCoordinator: AgentSoulCloudSyncCoordinator? =
         agentSoulStore?.let { store ->
             AgentSoulCloudSyncCoordinator(
@@ -490,6 +496,20 @@ class MacGatewayRepository(
                 onAuthFailure = { rejectedClient, error ->
                     forget(rejectedClient, error)
                 },
+            )
+        }
+
+    private val memorySyncCoordinator: MemoryCloudSyncCoordinator? =
+        memoryRepository?.let { repo ->
+            MemoryCloudSyncCoordinator(
+                repository = repo,
+                stateStore = memorySyncStateStore,
+                scope = appScope,
+                targetProvider = { activeMemorySyncTarget() },
+                onAuthFailure = { rejectedClient, error ->
+                    forget(rejectedClient, error)
+                },
+                nowMs = nowMs,
             )
         }
 
@@ -518,6 +538,9 @@ class MacGatewayRepository(
         },
         onSoulRevision = { rev, source ->
             soulSyncCoordinator?.onRemoteSoulRevision(rev, source)
+        },
+        onMemoryRev = { rev, source ->
+            memorySyncCoordinator?.onRemoteMemoryRev(rev, source)
         },
         persistScope = appScope,
     )
@@ -548,13 +571,19 @@ class MacGatewayRepository(
                             soulSyncCoordinator.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_FOREGROUND)
                         }
                     }
+                    if (memorySyncCoordinator != null) {
+                        appScope.launch {
+                            ready.await()
+                            memorySyncCoordinator.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_FOREGROUND)
+                        }
+                    }
                 } else {
                     reconcileCloudPolling()
                 }
             }
         }
 
-        if (soulSyncCoordinator != null) {
+        if (soulSyncCoordinator != null || memorySyncCoordinator != null) {
             registerSoulNetworkRecoveryObserver()
         }
 
@@ -578,17 +607,22 @@ class MacGatewayRepository(
                 connection = activeConnection,
                 persisted = persistedDialogue,
             )
+            val memorySyncEnabled = activeConnection?.let {
+                memorySyncStateStore.isEnabledFor(it.gatewayId)
+            } ?: true
             if (cloudEnabled && activeConnection != null) _selectedDialogueRole.value = endpointRole
             _state.value = State(
                 loaded = true,
                 connection = activeConnection,
                 cloudDialogueEnabled = cloudEnabled && activeConnection != null,
+                cloudMemorySyncEnabled = memorySyncEnabled,
             )
             ready.complete(Unit)
             if (root == null) slot(GatewayEndpointRole.MAC)
             reconcileCloudPolling()
             if (activeConnection != null) {
                 soulSyncCoordinator?.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_COLD_START)
+                memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_COLD_START)
             }
         }.invokeOnCompletion { failure ->
             if (failure != null) ready.completeExceptionally(failure)
@@ -619,6 +653,10 @@ class MacGatewayRepository(
         refresh(pairedClient)
         soulSyncCoordinator?.reconcile(
             trigger = AgentSoulCloudSyncCoordinator.TRIGGER_PAIRING,
+            source = pairedClient,
+        )
+        memorySyncCoordinator?.syncMemory(
+            trigger = MemoryCloudSyncCoordinator.TRIGGER_PAIRING,
             source = pairedClient,
         )
     }
@@ -658,13 +696,21 @@ class MacGatewayRepository(
                     throw failure
                 }
                 val enabled = _selectedDialogueRole.value == endpointRole
+                val memorySyncEnabled = memorySyncStateStore.isEnabledFor(connection.gatewayId)
                 cloudCoordinator.restore(enabled = enabled, connection = connection, persisted = null) {
                     val next = _connectionGeneration.value + 1L
                     _connectionGeneration.value = next
                     client = pairedClient
                     agentSoulStore?.bindActiveGateway(connection.gatewayId)
                     soulSyncCoordinator?.resetConnectionSession()
-                    _state.value = State(loaded = true, generation = next, connection = connection, cloudDialogueEnabled = enabled)
+                    memorySyncCoordinator?.resetConnectionSession()
+                    _state.value = State(
+                        loaded = true,
+                        generation = next,
+                        connection = connection,
+                        cloudDialogueEnabled = enabled,
+                        cloudMemorySyncEnabled = memorySyncEnabled,
+                    )
                 }
                 previousCredential?.let { runCatching { tokenVault.delete(it) } }
             }
@@ -869,6 +915,10 @@ class MacGatewayRepository(
                 hint = status.soulRevision,
                 source = client,
             )
+            memorySyncCoordinator?.onRemoteMemoryRev(
+                serverMemoryRev = status.memoryRev,
+                source = client,
+            )
         } catch (error: MacGatewayException.Unauthorized) {
             forget(client, error)
         } catch (error: MacGatewayException) {
@@ -962,6 +1012,34 @@ class MacGatewayRepository(
         }
     }
 
+    /** Triggers a C-MEM-V1 bidirectional memory sync against the paired cloud gateway. */
+    fun syncMemoryWithCloud() {
+        appScope.launch {
+            ready.await()
+            memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_MANUAL)
+        }
+    }
+
+    /** Toggles per-gateway C-MEM-V1 cloud memory sync (enabled by default). */
+    suspend fun setCloudMemorySyncEnabled(enabled: Boolean, expectedGeneration: Long? = null): Boolean {
+        ready.await()
+        val gatewayId = pairingMutex.withLock {
+            if (expectedGeneration != null && _connectionGeneration.value != expectedGeneration) {
+                return@withLock null
+            }
+            val conn = _state.value.connection ?: return@withLock null
+            memorySyncStateStore.setEnabledFor(conn.gatewayId, enabled)
+            _state.update { it.copy(cloudMemorySyncEnabled = enabled) }
+            conn.gatewayId
+        } ?: return false
+        if (enabled && _state.value.connection?.gatewayId == gatewayId) {
+            appScope.launch {
+                memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_TOGGLE_ENABLED)
+            }
+        }
+        return true
+    }
+
     /** Restores the local `conflictBackup` slot and immediately reconciles against the cloud gateway. */
     fun restoreSoulConflictBackup(source: String = AgentSoulStore.SOURCE_ANDROID_UI): Boolean {
         val coordinator = soulSyncCoordinator
@@ -973,11 +1051,23 @@ class MacGatewayRepository(
     }
 
     internal fun onNetworkAvailableForSoulSync() {
-        val coordinator = soulSyncCoordinator ?: return
-        if (!coordinator.hasPendingPush()) return
+        val coordinator = soulSyncCoordinator
+        if (coordinator != null && coordinator.hasPendingPush()) {
+            appScope.launch {
+                ready.await()
+                coordinator.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
+            }
+        }
+        onNetworkAvailableForMemorySync()
+    }
+
+    internal fun onNetworkAvailableForMemorySync() {
+        val coordinator = memorySyncCoordinator ?: return
         appScope.launch {
             ready.await()
-            coordinator.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
+            if (coordinator.hasDirtyMemories()) {
+                coordinator.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
+            }
         }
     }
 
@@ -1310,6 +1400,18 @@ class MacGatewayRepository(
         return SoulSyncTarget(gatewayId = gatewayId, client = activeClient)
     }
 
+    private suspend fun activeMemorySyncTarget(): MemorySyncTarget? {
+        ready.await()
+        val activeClient = client ?: return null
+        val connection = _state.value.connection ?: return null
+        val gatewayId = connection.gatewayId.takeIf { it.isNotBlank() } ?: return null
+        return MemorySyncTarget(
+            gatewayId = gatewayId,
+            deviceId = connection.deviceId,
+            client = activeClient,
+        )
+    }
+
     private suspend fun updateStateFor(source: MacGatewayClient, change: (State) -> State) {
         pairingMutex.withLock {
             if (client === source) _state.update(change)
@@ -1370,6 +1472,7 @@ class MacGatewayRepository(
                     immediatePollForceWhenDisabled.set(false)
                     agentSoulStore?.bindActiveGateway(null)
                     soulSyncCoordinator?.resetConnectionSession()
+                    memorySyncCoordinator?.resetConnectionSession()
                     _state.value = State(loaded = true, generation = next, error = reason)
                     _cloudConfigurationState.value = CloudConfigurationUiState()
                     if (_selectedDialogueRole.value == endpointRole) _selectedDialogueRole.value = null

@@ -65,15 +65,15 @@ class MemoryLifecycleTest {
 
         override fun getMemoriesOfAssistantFlow(assistantId: String): Flow<List<MemoryEntity>> = emptyFlow()
         override suspend fun getMemoriesOfAssistant(assistantId: String): List<MemoryEntity> =
-            rows.values.filter { it.assistantId == assistantId }
+            rows.values.filter { !it.deleted && it.assistantId == assistantId }
         override suspend fun getActiveMemories(now: Long?): List<MemoryEntity> =
-            rows.values.filter { !it.archived && (it.expiresAt == null || now == null || it.expiresAt > now) }
+            rows.values.filter { !it.deleted && !it.archived && (it.expiresAt == null || now == null || it.expiresAt > now) }
         override suspend fun getActiveMemoriesByScopes(scopes: List<String>, now: Long?): List<MemoryEntity> =
-            rows.values.filter { it.scope in scopes && !it.archived && (it.expiresAt == null || now == null || it.expiresAt > now) }
+            rows.values.filter { !it.deleted && it.scope in scopes && !it.archived && (it.expiresAt == null || now == null || it.expiresAt > now) }
         override fun getAllMemoriesFlow(): Flow<List<MemoryEntity>> = emptyFlow()
         override fun getMemoryCountsFlow(): Flow<List<app.amber.agent.data.db.dao.MemoryCount>> = emptyFlow()
-        override suspend fun getAllMemories(): List<MemoryEntity> = rows.values.toList()
-        override suspend fun getMemoryById(id: Int): MemoryEntity? = rows[id]
+        override suspend fun getAllMemories(): List<MemoryEntity> = rows.values.filter { !it.deleted }
+        override suspend fun getMemoryById(id: Int): MemoryEntity? = rows[id]?.takeIf { !it.deleted }
         override suspend fun insertMemory(memory: MemoryEntity): Long {
             val id = if (memory.id == 0) nextId++ else memory.id
             rows[id] = memory.copy(id = id)
@@ -93,9 +93,9 @@ class MemoryLifecycleTest {
             expiresAt: Long?, confidence: Float, pinned: Boolean, archived: Boolean,
             createdAt: Long, updatedAt: Long, lastUsedAt: Long?, sourceRunId: String?,
             sourceTrigger: String?, topicTitle: String?, memberIdsJson: String,
-            useCount: Int, expectedRevision: Long,
+            useCount: Int, expectedRevision: Long, localOnly: Boolean,
         ): Int {
-            val current = rows[id] ?: return 0
+            val current = rows[id]?.takeIf { !it.deleted } ?: return 0
             if (current.revision != expectedRevision) return 0
             rows[id] = current.copy(
                 assistantId = assistantId, content = content, scope = scope, kind = kind,
@@ -107,7 +107,7 @@ class MemoryLifecycleTest {
                 lastUsedAt = lastUsedAt, revision = current.revision + 1,
                 sourceRunId = sourceRunId, sourceTrigger = sourceTrigger,
                 topicTitle = topicTitle, memberIdsJson = memberIdsJson,
-                useCount = useCount,
+                useCount = useCount, localOnly = localOnly, dirty = !localOnly,
             )
             return 1
         }
@@ -115,12 +115,19 @@ class MemoryLifecycleTest {
             id: Int, content: String, expectedRevision: Long,
             updatedAt: Long, sourceRunId: String?, sourceTrigger: String?,
         ): Int {
-            val current = rows[id] ?: return 0
+            val current = rows[id]?.takeIf { !it.deleted } ?: return 0
             if (current.revision != expectedRevision) return 0
             rows[id] = current.copy(
                 content = content, revision = expectedRevision + 1, updatedAt = updatedAt,
                 sourceRunId = sourceRunId, sourceTrigger = sourceTrigger,
+                dirty = !current.localOnly,
             )
+            return 1
+        }
+        override suspend fun softDeleteCas(id: Int, expectedRevision: Long, updatedAt: Long): Int {
+            val current = rows[id]?.takeIf { !it.deleted } ?: return 0
+            if (current.revision != expectedRevision) return 0
+            rows[id] = current.copy(deleted = true, dirty = !current.localOnly, updatedAt = updatedAt, revision = current.revision + 1)
             return 1
         }
         override suspend fun deleteCas(id: Int, expectedRevision: Long): Int {
@@ -129,18 +136,67 @@ class MemoryLifecycleTest {
             rows.remove(id)
             return 1
         }
-        override suspend fun revisionOf(id: Int): Long? = rows[id]?.revision
+        override suspend fun revisionOf(id: Int): Long? = rows[id]?.takeIf { !it.deleted }?.revision
         override fun getArchivedMemoriesFlow(): Flow<List<MemoryEntity>> = emptyFlow()
         override suspend fun touchMemories(ids: List<Int>, usedAt: Long) {
             ids.forEach { id ->
-                rows[id]?.let { rows[id] = it.copy(lastUsedAt = usedAt, useCount = it.useCount + 1) }
+                rows[id]?.takeIf { !it.deleted }?.let { rows[id] = it.copy(lastUsedAt = usedAt, useCount = it.useCount + 1) }
             }
+        }
+        override suspend fun softDeleteMemory(id: Int, updatedAt: Long): Int {
+            val current = rows[id]?.takeIf { !it.deleted } ?: return 0
+            rows[id] = current.copy(deleted = true, dirty = !current.localOnly, updatedAt = updatedAt, revision = current.revision + 1)
+            return 1
+        }
+        override suspend fun softDeleteMemoriesOfAssistant(assistantId: String, updatedAt: Long): Int {
+            var count = 0
+            rows.keys.toList().forEach { id ->
+                val current = rows[id]
+                if (current != null && !current.deleted && current.assistantId == assistantId) {
+                    rows[id] = current.copy(deleted = true, dirty = !current.localOnly, updatedAt = updatedAt, revision = current.revision + 1)
+                    count++
+                }
+            }
+            return count
         }
         override suspend fun deleteMemory(id: Int) {
             rows.remove(id)
         }
         override suspend fun deleteMemoriesOfAssistant(assistantId: String) {
             rows.entries.removeAll { it.value.assistantId == assistantId }
+        }
+        override suspend fun getMemoryByUidIncludingDeleted(uid: String): MemoryEntity? = rows.values.firstOrNull { it.uid == uid }
+        override suspend fun getMemoryByIdIncludingDeleted(id: Int): MemoryEntity? = rows[id]
+        override suspend fun getDirtyMemories(): List<MemoryEntity> = rows.values.filter { it.dirty }
+        override suspend fun hasDirtyMemories(): Boolean = rows.values.any { it.dirty }
+        override suspend fun getAllMemoriesIncludingDeleted(): List<MemoryEntity> = rows.values.toList()
+        override suspend fun updateSyncMetadata(id: Int, uid: String?, syncedRev: Long, dirty: Boolean): Int {
+            val current = rows[id] ?: return 0
+            rows[id] = current.copy(uid = uid, syncedRev = syncedRev, dirty = dirty)
+            return 1
+        }
+        override suspend fun updateFromSync(
+            id: Int, assistantId: String, content: String, scope: String, kind: String,
+            expiresAt: Long?, confidence: Float, pinned: Boolean, archived: Boolean, deleted: Boolean,
+            createdAt: Long, updatedAt: Long, uid: String, syncedRev: Long,
+        ): Int {
+            val current = rows[id] ?: return 0
+            rows[id] = current.copy(
+                assistantId = assistantId, content = content, scope = scope, kind = kind,
+                expiresAt = expiresAt, confidence = confidence, pinned = pinned, archived = archived,
+                deleted = deleted, createdAt = createdAt, updatedAt = updatedAt,
+                uid = uid, syncedRev = syncedRev, dirty = false,
+            )
+            return 1
+        }
+        override suspend fun resetAllSyncedRev(): Int {
+            rows.keys.toList().forEach { id -> rows[id]?.let { rows[id] = it.copy(syncedRev = 0L) } }
+            return rows.size
+        }
+        override suspend fun purgeConfirmedTombstones(cutoffMs: Long): Int {
+            val before = rows.size
+            rows.entries.removeAll { (_, it) -> it.deleted && !it.dirty && ((it.syncedRev > 0L && it.updatedAt <= cutoffMs) || it.syncedRev == 0L) }
+            return before - rows.size
         }
     }
 
@@ -468,7 +524,8 @@ class MemoryLifecycleTest {
 
         val record = repo.acceptCandidate("deleted-target")
 
-        assertTrue("an invalidated fact must not return to active recall", dao.rows.isEmpty())
+        assertTrue("an invalidated fact must not return to active recall", repo.getAllRecords().isEmpty())
+        assertTrue("deleted target stays as tombstone until purged", dao.rows.values.all { it.deleted })
         assertNull(record)
         assertEquals("accepted", candidateDAO.rows.getValue("deleted-target").status)
         val event = eventDAO.events.single { it.eventType == "candidate_accepted" }
