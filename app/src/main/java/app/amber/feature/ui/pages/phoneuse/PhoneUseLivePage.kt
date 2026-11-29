@@ -49,6 +49,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.amber.agent.R
+import app.amber.feature.ui.components.message.ScreenProcessMaterials
 import app.amber.core.automation.display.VirtualDisplayRunControlState
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.VirtualDisplaySessionState
@@ -118,7 +119,7 @@ fun PhoneUseLivePage(runId: String) {
     Scaffold(
         topBar = {
             WorkspaceTopBar(
-                title = stringResource(R.string.phone_use_vd_live_title),
+                title = stringResource(if (activeRun == null) R.string.screen_process_run_title else R.string.phone_use_vd_live_title),
                 navigationIcon = { BackButton() },
                 scrollBehavior = scrollBehavior,
             )
@@ -136,15 +137,9 @@ fun PhoneUseLivePage(runId: String) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (activeRun == null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center,
-                ) {
+                ScreenProcessMaterials(runId, source = null) {
                     Text(
                         text = stringResource(R.string.phone_use_vd_live_no_active_run),
-                        style = MaterialTheme.typography.bodyMedium,
                         color = workspaceColors().muted,
                     )
                 }
@@ -342,6 +337,7 @@ fun PhoneUseLivePage(runId: String) {
                         )
                     }
                 }
+                ScreenProcessMaterials(runId, source = null)
             }
         }
     }

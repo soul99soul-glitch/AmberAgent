@@ -107,12 +107,14 @@ class ChatApprovalActions(
         approved: Boolean,
         reason: String,
         answer: String?,
+        screenTask: ManagedLocalTask? = null,
         matchesPending: (UIMessagePart.Tool) -> Boolean = { true },
     ): ApprovalDecisionResult {
         val conversation = conversationStore.ensureFullConversationLoaded(conversationId)
         // The predecessor can finish another decision while this request waits for its handoff.
         // Only a still-pending tool on the selected history can consume this user action.
         val pendingTool = conversation.currentMessages.asSequence()
+            .filter { screenTask == null || it.id in screenTask.streamedMessageIds }
             .flatMap { it.getTools().asSequence() }
             .singleOrNull { it.toolCallId == toolCallId && it.isPending }
             ?: return ApprovalDecisionResult(shouldResume = false, applied = false)
@@ -126,29 +128,50 @@ class ChatApprovalActions(
             approved -> ToolApprovalState.Approved
             else -> ToolApprovalState.Denied(reason)
         }
-        if (approved && approvedToolName in screenSessionTrustTools()) {
-            trustedRunToolNames[conversationId] = screenSessionTrustTools()
-        }
-
         // Update the tool approval state
         val resumeInput = if (approved && answer == null) recipeResumeInputForApproval(pendingTool) else pendingTool.input
         val settledTool = pendingTool.copy(input = resumeInput, approvalState = newApprovalState)
             .withSettledCredentialArgumentsRedacted()
-        val updatedNodes = conversation.messageNodes.map { node ->
+        fun replaceTool(
+            nodes: List<app.amber.core.model.MessageNode>,
+            from: UIMessagePart.Tool,
+            to: UIMessagePart.Tool,
+        ) = nodes.map { node ->
             val selected = node.messages.getOrNull(node.selectIndex)
-            if (selected == null || selected.parts.none { it === pendingTool }) return@map node
+            if (selected == null || selected.parts.none { it === from }) return@map node
             val messages = node.messages.toMutableList()
-            messages[node.selectIndex] = selected.copy(parts = selected.parts.map { if (it === pendingTool) settledTool else it })
+            messages[node.selectIndex] = selected.copy(parts = selected.parts.map { if (it === from) to else it })
             node.copy(messages = messages)
         }
-        conversationStore.saveConversation(conversationId, conversation.copy(messageNodes = updatedNodes))
+        val updatedNodes = if (screenTask == null) {
+            replaceTool(conversation.messageNodes, pendingTool, settledTool).also { conversationStore.saveConversation(conversationId, conversation.copy(messageNodes = it)) }
+        } else {
+            conversationStore.updateConversationState(conversationId) { current -> current.copy(messageNodes = replaceTool(current.messageNodes, pendingTool, settledTool)) }
+            val current = conversationStore.getConversationFlow(conversationId).value
+            if (current.currentMessages.none { msg -> msg.parts.any { it === settledTool } }) {
+                return ApprovalDecisionResult(shouldResume = false, applied = false)
+            }
+            if (!conversationStore.checkpointConversation(conversationId, current, force = true)) {
+                conversationStore.updateConversationState(conversationId) { latest ->
+                    latest.copy(messageNodes = replaceTool(latest.messageNodes, settledTool, pendingTool))
+                }
+                error("Could not persist screen tool approval")
+            }
+            current.messageNodes
+        }
+        if (approved && approvedToolName in screenSessionTrustTools()) {
+            if (screenTask != null) screenTask.trustedScreenTools = screenSessionTrustTools()
+            else trustedRunToolNames[conversationId] = screenSessionTrustTools()
+        }
         recordCapabilityApproval(
             toolCallId, approvedToolName, resumeInput, approved, source = "user",
             bindScreenApproval = pendingTool.requiresIndividualScreenApproval(),
         )
 
         // Check if there are still pending tools
-        val hasPendingTools = updatedNodes.any { node -> node.currentMessage.getTools().any { it.isPending } }
+        val hasPendingTools = updatedNodes.any { node ->
+            (screenTask == null || node.currentMessage.id in screenTask.streamedMessageIds) && node.currentMessage.getTools().any { it.isPending }
+        }
         return ApprovalDecisionResult(shouldResume = !hasPendingTools)
     }
 

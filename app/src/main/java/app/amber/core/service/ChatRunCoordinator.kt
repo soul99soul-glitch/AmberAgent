@@ -100,6 +100,7 @@ class ChatRunCoordinator(
     private val personaLivingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
 ) {
+    internal var localScreenTasks: LocalAsyncTaskCoordinator? = null
     private val _generationDoneFlow = MutableSharedFlow<Uuid>(extraBufferCapacity = 16)
     val generationDoneFlow: SharedFlow<Uuid> = _generationDoneFlow.asSharedFlow()
     private val restoreWriteGateRegistration: AutoCloseable?
@@ -941,6 +942,21 @@ class ChatRunCoordinator(
         val session = getOrCreateSession(conversationId)
         val writeContext = restoreWriteContext()
         appScope.launch(writeContext) {
+            val screenTasks = localScreenTasks
+            val owner = screenTasks?.pendingScreenTask(conversationId, toolCallId)
+            if (owner != null) {
+                try {
+                    screenTasks.applyScreenDecision(owner) {
+                        approvalActions.applyToolApprovalDecision(conversationId, toolCallId, approved, reason, answer,
+                            screenTask = owner, matchesPending = matchesPending)
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    errorStore.addError(error, conversationId, title = context.getString(R.string.error_title_tool_approval))
+                }
+                return@launch
+            }
             session.dispatchToolApproval(
                 scope = appScope,
                 context = writeContext,
@@ -977,6 +993,20 @@ class ChatRunCoordinator(
     ): Boolean = withCapturedRestoreWriteContext restore@{
         val registry = notificationApprovalTokens ?: return@restore false
         val binding = registry.consume(token) ?: return@restore false
+        val screenTasks = localScreenTasks
+        val owner = screenTasks?.pendingScreenTask(conversationId, toolCallId)
+        if (owner != null) {
+            return@restore screenTasks.applyScreenDecision(owner) {
+                if (binding.isExpired() || (binding.runId != null && binding.runId != owner.runId)) {
+                    return@applyScreenDecision ApprovalDecisionResult(shouldResume = false, applied = false)
+                }
+                approvalActions.applyToolApprovalDecision(conversationId, toolCallId, approved, reason, answer, screenTask = owner) { tool ->
+                    NotificationApprovalCheck.isValid(binding, runId, conversationId.toString(), toolCallId,
+                        argsDigest(tool.input), tool.isPending) &&
+                        (!approved || !app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(tool))
+                }
+            }
+        }
         val session = getOrCreateSession(conversationId)
         session.dispatchToolApproval(
             scope = appScope,
@@ -1016,7 +1046,7 @@ class ChatRunCoordinator(
         onDecisionPersisted: () -> Unit = {},
     ) {
         val result = approvalActions.applyToolApprovalDecision(
-            conversationId, toolCallId, approved, reason, answer, matchesPending,
+            conversationId, toolCallId, approved, reason, answer, matchesPending = matchesPending,
         )
         if (!result.applied) return
         onDecisionPersisted()

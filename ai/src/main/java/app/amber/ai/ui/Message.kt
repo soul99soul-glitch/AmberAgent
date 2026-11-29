@@ -119,6 +119,9 @@ data class UIMessage(
     val hasProactiveSignal: Boolean = false,
     val replyTo: MessageReplyTo? = null,
     val reactions: Map<String, MessageReactionState> = emptyMap(),
+    /** Private work stays in the run transcript. Only its result and pending decisions project into chat. */
+    val virtualScreenRunId: String? = null,
+    val virtualScreenResult: Boolean = false,
 ) {
     private fun appendChunk(chunk: MessageChunk): UIMessage {
         val choice = chunk.choices.getOrNull(0)

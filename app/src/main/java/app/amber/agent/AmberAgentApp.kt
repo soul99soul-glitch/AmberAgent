@@ -151,6 +151,7 @@ class AmberAgentApp : Application() {
 
         // delete temp files
         deleteTempFiles()
+        app.amber.core.automation.ScreenCaptureExpiryWorker.schedule(this)
 
         // sync upload files to DB
         syncManagedFiles()

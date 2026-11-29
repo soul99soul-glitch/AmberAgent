@@ -264,6 +264,7 @@ val chatModule = module {
             agentSoulStore = get(),
         ).also { coordinator ->
             get<ChatRunHooksFactory>().bindLocalAsyncTaskCoordinator(coordinator)
+            get<ChatRunCoordinator>().localScreenTasks = coordinator
         }
     }
 

@@ -27,6 +27,7 @@ import kotlinx.coroutines.withContext
 internal data class ChatSandboxProjection(
     val timeline: List<SandboxActivityUiState>,
     val scopedLiveActivity: SandboxActivityUiState?,
+    val virtualRunId: String? = null,
 )
 
 internal fun shouldShowDockedVirtualDisplaySlot(
@@ -94,6 +95,7 @@ internal fun rememberChatSandboxProjection(
     liveSandboxActivity: SandboxActivityUiState?,
     resourceContext: Context,
     localeTag: String,
+    screenOwners: Map<String, String>,
 ): ChatSandboxProjection {
     val conversationIdText = conversation.id.toString()
     val latestSandboxLoading by rememberUpdatedState(loading)
@@ -101,16 +103,19 @@ internal fun rememberChatSandboxProjection(
     val latestSandboxLocaleTag by rememberUpdatedState(localeTag)
     val activeVirtualDisplayRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val dockedVirtualDisplayRunIds by VirtualDisplayRunRegistry.dockedRunIds.collectAsStateWithLifecycle()
-    val activeVirtualDisplayRun = activeVirtualDisplayRuns.values.lastOrNull()
+    val activeVirtualDisplayRun = activeVirtualDisplayRuns.values.lastOrNull { screenOwners[it.runId] == conversationIdText }
+        ?: activeVirtualDisplayRuns.values.lastOrNull { it.runId !in screenOwners }
+    val screenRunId = activeVirtualDisplayRun?.runId?.takeIf(screenOwners::containsKey)
     val messageSandboxActivities by produceState(
         initialValue = emptyList<SandboxActivityUiState>(),
         key1 = conversation.id,
+        key2 = screenRunId,
     ) {
         combine(
             conversationFlow.map { latestConversation ->
                 SandboxToolsSnapshot(
                     conversationId = latestConversation.id.toString(),
-                    tools = latestConversation.sandboxActivityTools(),
+                    tools = latestConversation.sandboxActivityTools(screenRunId),
                 )
             }.distinctUntilChanged { previous, current ->
                 previous.conversationId == current.conversationId &&
@@ -134,7 +139,7 @@ internal fun rememberChatSandboxProjection(
         }.collectLatest { input ->
             value = withContext(Dispatchers.Default) {
                 input.tools.deriveSandboxActivities(
-                    loading = input.loading,
+                    loading = input.loading || screenRunId != null,
                     processingStatus = input.processingStatus,
                     context = resourceContext,
                 )
@@ -142,8 +147,8 @@ internal fun rememberChatSandboxProjection(
         }
     }
     val scopedLiveSandboxActivity = liveSandboxActivity?.takeIf { live ->
-        live.conversationId == conversationIdText ||
-            (live.conversationId == null && messageSandboxActivities.any { it.toolCallId == live.toolCallId })
+        (screenRunId == null && live.conversationId == conversationIdText) ||
+            messageSandboxActivities.any { it.toolCallId == live.toolCallId }
     }
     val rawSandboxTimeline = mergeSandboxTimeline(
         messageActivities = messageSandboxActivities,
@@ -159,5 +164,11 @@ internal fun rememberChatSandboxProjection(
         conversationId = conversationIdText,
         idleActivityProvider = { conversation.idleSandboxActivity(resourceContext) },
     )
-    return ChatSandboxProjection(timeline, scopedLiveSandboxActivity)
+    val scopedTimeline = timeline.map { step ->
+        if (activeVirtualDisplayRun == null) step else step.copy(
+            virtualScreenRunId = activeVirtualDisplayRun.runId,
+            canCancel = true,
+        )
+    }
+    return ChatSandboxProjection(scopedTimeline, scopedLiveSandboxActivity, activeVirtualDisplayRun?.runId)
 }

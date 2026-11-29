@@ -49,6 +49,8 @@ import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessagePart
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.FileText
+import app.amber.core.automation.localImageFile
+import app.amber.core.automation.processCaptureFile
 import app.amber.agent.R
 import app.amber.feature.ui.components.richtext.ZoomableAsyncImage
 import app.amber.feature.ui.components.ui.ChainOfThoughtScope
@@ -88,7 +90,10 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             null
         }
     }
-    val images = tool.output.filterIsInstance<UIMessagePart.Image>()
+    val images = remember(tool.toolName, tool.output) {
+        val capture = processCaptureFile(tool.toolName, tool.output)
+        tool.output.filterIsInstance<UIMessagePart.Image>().filterNot { capture != null && it.url.localImageFile() == capture }
+    }
     val title = toolDisplayTitle(tool.toolName, arguments, memoryAction)
     val status = toolStatusFromMessagePart(tool = tool, loading = loading, content = content)
     val workspace = workspaceColors()

@@ -1,5 +1,6 @@
 package app.amber.feature.chat.impl
 
+import app.amber.core.automation.mainChatScreenProjection
 import android.content.Context
 import android.util.Log
 import app.amber.agent.R
@@ -136,6 +137,7 @@ class ChatSessionResolverImpl(
             conversationId = conversationId,
             runId = runId,
             conversation = conversation,
+            screenRunId = managedTask?.taskId ?: runId,
             durablePath = hooks.durable,
             conversationProvider = { conversationStore.getConversationFlow(conversationId).value },
             conversationQueueTools = pendingMessageQueue.createTools(conversationId, PendingUserMessageDisplayCopy.from(context)),
@@ -193,43 +195,45 @@ class ChatSessionResolverImpl(
         )
     }
 
-    private fun resolveMessagesForAnchoredTask(
-        conversation: Conversation,
-        anchorNodeId: Uuid,
-    ): List<UIMessage> {
-        val nodes = conversation.messageNodes
-        val anchorIndex = nodes.indexOfFirst { it.id == anchorNodeId }
-        if (anchorIndex < 0) return conversation.currentMessages
+}
 
-        var endInclusive = anchorIndex
-        for (idx in (anchorIndex + 1) until nodes.size) {
-            if (nodes[idx].currentMessage.role == MessageRole.ASSISTANT) {
-                endInclusive = idx
-            } else {
-                break
-            }
-        }
+internal fun resolveMessagesForAnchoredTask(
+    conversation: Conversation,
+    anchorNodeId: Uuid,
+): List<UIMessage> {
+    val nodes = conversation.messageNodes
+    val anchorIndex = nodes.indexOfFirst { it.id == anchorNodeId }
+    if (anchorIndex < 0) return conversation.currentMessages
 
-        val result = ArrayList<UIMessage>(endInclusive + 1)
-        for (idx in 0..endInclusive) {
-            val msg = nodes[idx].currentMessage
-            if (msg.isEphemeralInterjectionMessage) continue
-            if (idx < anchorIndex && msg.role == MessageRole.ASSISTANT) {
-                // Sanitize in-flight unexecuted tool parts from earlier concurrent tasks
-                // so this task's prompt remains valid without mutating ConversationStore.
-                val validParts = msg.parts.filter { part ->
-                    part !is UIMessagePart.Tool ||
-                        part.isExecuted ||
-                        part.isPending ||
-                        part.approvalState.canResumeToolExecution()
-                }
-                if (validParts.isNotEmpty()) {
-                    result += if (validParts.size == msg.parts.size) msg else msg.copy(parts = validParts)
-                }
-            } else {
-                result += msg
-            }
+    var endInclusive = anchorIndex
+    for (idx in (anchorIndex + 1) until nodes.size) {
+        if (nodes[idx].currentMessage.role == MessageRole.ASSISTANT) {
+            endInclusive = idx
+        } else {
+            break
         }
-        return result
     }
+
+    val result = ArrayList<UIMessage>(endInclusive + 1)
+    for (idx in 0..endInclusive) {
+        val stored = nodes[idx].currentMessage
+        val msg = if (idx < anchorIndex) stored.mainChatScreenProjection(showPending = false) ?: continue else stored
+        if (msg.isEphemeralInterjectionMessage) continue
+        if (idx < anchorIndex && msg.role == MessageRole.ASSISTANT) {
+            // Sanitize in-flight unexecuted tool parts from earlier concurrent tasks
+            // so this task's prompt remains valid without mutating ConversationStore.
+            val validParts = msg.parts.filter { part ->
+                part !is UIMessagePart.Tool ||
+                    part.isExecuted ||
+                    part.isPending ||
+                    part.approvalState.canResumeToolExecution()
+            }
+            if (validParts.isNotEmpty()) {
+                result += if (validParts.size == msg.parts.size) msg else msg.copy(parts = validParts)
+            }
+        } else {
+            result += msg
+        }
+    }
+    return result
 }

@@ -107,6 +107,7 @@ class RunToolCatalogFactory(
         conversationId: Uuid,
         runId: String?,
         conversation: Conversation,
+        screenRunId: String? = runId,
         durablePath: Boolean,
         conversationProvider: () -> Conversation,
         conversationQueueTools: List<Tool>,
@@ -118,6 +119,7 @@ class RunToolCatalogFactory(
         settings,
         conversationId,
         runId,
+        screenRunId = screenRunId,
         casAuditEnabled = capabilityFlags?.isEnabled(
             app.amber.core.settings.Capability.CapabilityPermissions
         ) == true,
@@ -194,6 +196,7 @@ class RunToolCatalogFactory(
         settings: Settings,
         conversationId: Uuid?,
         runId: String? = null,
+        screenRunId: String? = runId,
         casAuditEnabled: Boolean = false,
         conversationProvider: (() -> Conversation)? = null,
         conversationQueueTools: List<Tool> = emptyList(),
@@ -221,6 +224,7 @@ class RunToolCatalogFactory(
         val assistantLocalTools = localTools.getTools(
             options = AMBER_AGENT_LOCAL_TOOLS,
             conversationId = conversationId,
+            screenRunId = screenRunId,
             runId = runId,
         )
         val themePackTools = themePackageManager?.let(::createThemePackTools).orEmpty()

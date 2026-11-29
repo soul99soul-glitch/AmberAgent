@@ -1,5 +1,6 @@
 package app.amber.core.service
 
+import app.amber.core.automation.mainChatScreenProjection
 import android.content.ContextWrapper
 import app.amber.agent.data.db.fts.MessageFtsManager
 import app.amber.ai.core.MessageRole
@@ -72,6 +73,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -89,6 +91,80 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
     fun closeFixtures() {
         fixtures.forEach { it.close() }
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun `virtual worker releases chat and writes its result at the original anchor`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture(maxConcurrentTasks = 3)
+            val id = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(id))
+            fixture.store.ensureInitialized(id)
+            val ready = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            fixture.runner.onTurn("翻笔记") { session ->
+                val task = fixture.coordinator.uiState.value.activeTasksForConversation(id.toString()).single()
+                fixture.coordinator.backgroundVirtualScreen(task.workItemId)
+                val activity = UIMessage.assistant("查看下一页")
+                emit(GenerationChunk.Messages(session.messages + activity))
+                ready.complete(Unit)
+                finish.await()
+                emit(GenerationChunk.Messages(session.messages + activity + UIMessage.assistant("整理好了")))
+            }
+            assertTrue(fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("翻笔记"))))
+            ready.await()
+            val background = fixture.coordinator.uiState.value.activeTasksForConversation(id.toString()).single()
+            assertEquals(VIRTUAL_SCREEN_EXECUTOR, background.executorKind)
+            assertNull(fixture.store.session(id).getJob())
+            // An ordinary status question would be intercepted by the live-interjection fast path.
+            assertTrue(fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("现在进展如何？"))))
+            fixture.runner.awaitTurnCompleted("现在进展如何？")
+            val live = fixture.store.getConversationFlow(id).value.currentMessages
+            assertTrue(live.any { it.toText() == "Reply:现在进展如何？" })
+            assertNull(live.single { it.toText() == "查看下一页" }.mainChatScreenProjection(true))
+            assertTrue(fixture.coordinator.uiState.value.activeTasksForConversation(id.toString()).any { it.active && it.workItemId == background.workItemId })
+            finish.complete(Unit)
+            fixture.runner.awaitTurnCompleted("翻笔记")
+            val final = fixture.store.getConversationFlow(id).value.currentMessages.mapNotNull { it.mainChatScreenProjection(true)?.toText() }
+            assertEquals(listOf("翻笔记", "整理好了", "现在进展如何？", "Reply:现在进展如何？"), final)
+        }
+    }
+
+    @Test
+    fun `virtual screen approval resumes only its owner after an intervening chat turn`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture()
+            val id = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(id))
+            fixture.store.ensureInitialized(id)
+            val pending = UIMessagePart.Tool("open-screen", "screen_open_app",
+                """{"display_mode":"virtual","package_name":"example.target"}""", approvalState = ToolApprovalState.Pending)
+            var activations = 0
+            fixture.runner.onTurn("打开虚拟屏") { session ->
+                activations++
+                if (activations == 1) {
+                    emit(GenerationChunk.Messages(session.messages + UIMessage(role = MessageRole.ASSISTANT, parts = listOf(pending))))
+                } else {
+                    assertEquals(ToolApprovalState.Approved, session.messages.last().getTools().single().approvalState)
+                    assertTrue(session.messages.none { it.toText() == "另一件事" })
+                    emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("已打开")))
+                }
+            }
+            fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("打开虚拟屏")))
+            fixture.runner.awaitTurnCompleted("打开虚拟屏")
+            fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("另一件事")))
+            fixture.runner.awaitTurnCompleted("另一件事")
+            val task = checkNotNull(fixture.coordinator.pendingScreenTask(id, "open-screen"))
+            val approvals = ChatApprovalActions(context, JsonInstant, fixture.store)
+            assertTrue(fixture.coordinator.applyScreenDecision(task) {
+                approvals.applyToolApprovalDecision(id, "open-screen", true, "", null, screenTask = task)
+            })
+            fixture.coordinator.awaitTaskSettledByTitle("打开虚拟屏")
+            assertEquals(2, activations)
+            assertEquals(1, fixture.store.getConversationFlow(id).value.currentMessages.count { it.toText() == "已打开" })
+            assertNull(fixture.coordinator.pendingScreenTask(id, "open-screen"))
+            assertTrue(approvals.trustedToolNames(id).isEmpty())
+        }
     }
 
     @Test
@@ -792,14 +868,10 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
                     val anchorId = Uuid.parse(input.messageNodeId.value)
                     coordinator.bindRunToAnchorNode(anchorId, runId)
                     val conv = conversationStore.getConversationFlow(convId).value
-                    val anchorIndex = conv.messageNodes.indexOfFirst { it.id == anchorId }
-                    val slicedMessages = if (anchorIndex >= 0) {
-                        conv.messageNodes.subList(0, anchorIndex + 1).map { it.currentMessage }
-                    } else {
-                        conv.currentMessages
-                    }
+                    val slicedMessages = app.amber.feature.chat.impl.resolveMessagesForAnchoredTask(conv, anchorId)
                     val hooks = ChatRunHooks(
                         durable = true,
+                        backgroundScreenId = { coordinator.findTaskForRun(runId, anchorId)?.takeIf { it.backgroundScreen }?.taskId },
                         processingStatus = coordinator.processingStatusForRun(runId, anchorId) ?: MutableStateFlow(null),
                         consumeSteerMessages = { coordinator.consumeFollowupsForRun(runId, anchorId) },
                         interjectionController = coordinator.interjectionControllerForRun(runId, anchorId),

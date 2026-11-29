@@ -1,5 +1,16 @@
 package app.amber.feature.ui.pages.chat
 
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import app.amber.core.automation.ScreenProcessCaptures
+import app.amber.core.automation.localImageFile
+import app.amber.feature.ui.context.LocalToaster
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.launch
+import org.koin.compose.koinInject
 import app.amber.core.settings.Settings
 import app.amber.core.service.ConversationTimelineLoadState
 import app.amber.core.recap.RecapState
@@ -87,6 +98,12 @@ internal fun ChatRecapPanelHost(
     }
 }
 
+private data class ShelfContents(
+    val items: List<ShelfItem>,
+    val legacy: Map<File, String>,
+    val runs: List<ScreenCaptureRun>,
+)
+
 @Composable
 internal fun ChatShelfPanelHost(
     conversationFlow: StateFlow<Conversation>,
@@ -95,6 +112,7 @@ internal fun ChatShelfPanelHost(
     visible: Boolean,
     onDismiss: () -> Unit,
     onOpen: (ShelfItem) -> Unit,
+    onOpenRun: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     ChatTopPanel(
@@ -114,18 +132,60 @@ internal fun ChatShelfPanelHost(
         val refreshKey by refreshKeyFlow.collectAsStateWithLifecycle(initialValue = null)
         val settings by settingsFlow.collectAsStateWithLifecycle()
         val generativeUiSetting = settings.agentRuntime.generativeUi
-        val items by produceState<List<ShelfItem>?>(initialValue = null, refreshKey, generativeUiSetting) {
+        val captures = koinInject<ScreenProcessCaptures>()
+        val revision by captures.revision.collectAsStateWithLifecycle()
+        val contents by produceState<ShelfContents?>(null, refreshKey, generativeUiSetting, revision) {
             // Streaming replaces the newest message every flush; let bursts settle first.
             if (value != null) delay(400)
             value = runCatching {
                 val full = loadFullConversation()
-                withContext(Dispatchers.Default) { full.collectShelfItems(generativeUiSetting) }
+                withContext(Dispatchers.IO) {
+                    val items = full.collectShelfItems(generativeUiSetting, captures.savedImages())
+                    val regularFiles = items.mapNotNull { it.target.localImageFile() }.toSet()
+                    val runs = full.screenCaptureRuns()
+                    val legacy = buildMap {
+                        for (run in runs) for (file in run.files) {
+                            if (file !in regularFiles && captures.needsMigration(run.id, file)) put(file, run.id)
+                        }
+                    }
+                    ShelfContents(items, legacy, runs.filter { captures.frames(it.id, null).isNotEmpty() })
+                }
             }.getOrElse { error ->
                 if (error is kotlinx.coroutines.CancellationException) throw error
-                value.orEmpty()
+                value
             }
         }
-        ChatShelfPanelContent(items = items, onOpen = onOpen, onClose = onDismiss)
+        val scope = rememberCoroutineScope()
+        val context = LocalContext.current
+        val toaster = LocalToaster.current
+        val legacy = contents?.legacy.orEmpty()
+        ChatShelfPanelContent(items = contents?.items, onOpen = onOpen, onClose = onDismiss) {
+            val runs = contents?.runs.orEmpty()
+            var showRuns by remember(conversationFlow) { mutableStateOf(false) }
+            if (runs.isNotEmpty()) {
+                TextButton(onClick = {
+                    if (runs.size == 1) onOpenRun(runs.single().id) else showRuns = !showRuns
+                }) { Text(stringResource(R.string.screen_process_view_runs)) }
+                if (showRuns && runs.size > 1) {
+                    runs.forEach { run ->
+                        TextButton(onClick = { onOpenRun(run.id) }) { Text(run.label) }
+                    }
+                }
+            }
+            if (legacy.isNotEmpty()) {
+                TextButton(onClick = {
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { captures.migrate(legacy) }
+                        } catch (_: IOException) {
+                            toaster.show(context.getString(R.string.screen_process_migrate_failed))
+                        }
+                    }
+                }) {
+                    Text(stringResource(R.string.screen_process_migrate, legacy.size))
+                }
+            }
+        }
     }
 }
 
