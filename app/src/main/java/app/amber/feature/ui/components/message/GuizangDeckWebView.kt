@@ -61,6 +61,7 @@ internal fun GuizangHtmlDeckWebView(
         deck?.let { GuizangHtmlDeckValidator.validateDeck(it) }
             ?: GuizangHtmlDeckValidator.ValidationResult(false, "expected spec.html")
     }
+    val isSlideDeck = validated.kind == GuizangHtmlDeckValidator.DocumentKind.SLIDES
     var activeWebView by remember { mutableStateOf<WebView?>(null) }
     var pageReady by remember(specJson) { mutableStateOf(false) }
     var currentSlide by remember { mutableStateOf(0) }
@@ -105,7 +106,8 @@ internal fun GuizangHtmlDeckWebView(
         activeWebView?.evaluateJavascript(js, null)
     }
 
-    LaunchedEffect(activeWebView) {
+    LaunchedEffect(activeWebView, pageReady, isSlideDeck) {
+        if (!pageReady || !isSlideDeck) return@LaunchedEffect
         while (true) {
             val target = activeWebView ?: break
             val nextCount = evaluateJsAwait(target, "window.__getSlideCount && window.__getSlideCount()")
@@ -154,20 +156,20 @@ internal fun GuizangHtmlDeckWebView(
                 WebView(ctx).apply {
                     overScrollMode = android.view.View.OVER_SCROLL_NEVER
                     isHorizontalScrollBarEnabled = false
-                    isVerticalScrollBarEnabled = false
+                    isVerticalScrollBarEnabled = !isSlideDeck
                     setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
-                    setBackgroundColor(android.graphics.Color.BLACK)
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
                     settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
+                    settings.domStorageEnabled = false
                     settings.databaseEnabled = false
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
                     settings.allowFileAccessFromFileURLs = false
                     settings.allowUniversalAccessFromFileURLs = false
-                    settings.setSupportZoom(false)
-                    settings.builtInZoomControls = false
+                    settings.setSupportZoom(!isSlideDeck)
+                    settings.builtInZoomControls = !isSlideDeck
                     settings.displayZoomControls = false
-                    settings.useWideViewPort = false
+                    settings.useWideViewPort = true
                     settings.loadWithOverviewMode = false
                     settings.javaScriptCanOpenWindowsAutomatically = false
                     settings.mediaPlaybackRequiresUserGesture = true
@@ -187,33 +189,30 @@ internal fun GuizangHtmlDeckWebView(
                         override fun shouldOverrideUrlLoading(
                             view: WebView?,
                             request: WebResourceRequest?,
-                        ): Boolean = true
+                        ): Boolean {
+                            val target = request?.url ?: return true
+                            // An article's table of contents may link to headings within this document.
+                            return target.fragment == null || target.toString().substringBefore('#') != view?.url?.substringBefore('#')
+                        }
 
                         override fun shouldInterceptRequest(
                             view: WebView?,
                             request: WebResourceRequest?,
                         ): WebResourceResponse? {
-                            val url = request?.url?.toString() ?: return null
+                            val url = request?.url?.toString() ?: return blockedGuizangResponse()
+                            if (request.url.scheme == "data") return null
                             GuizangHtmlDeckValidator.runtimeAssetForUrl(url)?.let { asset ->
-                                return guizangAssetResponse(asset)
+                                return guizangAssetResponse(asset) ?: blockedGuizangResponse()
                             }
-                            interceptBuiltinFontRequest(request)?.let { return it }
-
-                            val uri = request.url
-                            val scheme = uri.scheme?.lowercase()
-                            if (scheme == "file" || scheme == "content" || scheme == "intent") {
-                                return blockedGuizangResponse()
-                            }
-                            if (scheme == "http" || scheme == "https") {
-                                if (uri.host == "amberagent.local") return blockedGuizangResponse()
-                                if (deck.allowRemoteImages && GuizangHtmlDeckValidator.isAllowedRemoteImage(url)) return null
-                                if (deck.allowRemoteFonts && GuizangHtmlDeckValidator.isAllowedRemoteFontOrStylesheet(url)) return null
-                                return blockedGuizangResponse()
-                            }
-                            return super.shouldInterceptRequest(view, request)
+                            return interceptBuiltinFontRequest(request) ?: blockedGuizangResponse()
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
+                            if (!isSlideDeck) {
+                                view?.evaluateJavascript("window.lucide && window.lucide.createIcons()", null)
+                                if (view === activeWebView) pageReady = true
+                                return
+                            }
                             view?.evaluateJavascript(buildGuizangDeckBootstrapJs()) {
                                 view.evaluateJavascript(guizangSetLowPowerModeJs(lowPowerState), null)
                                 if (view === activeWebView) pageReady = true
@@ -240,7 +239,7 @@ internal fun GuizangHtmlDeckWebView(
             },
         )
 
-        Surface(
+        if (isSlideDeck && slideCount > 0) Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(14.dp),
@@ -265,7 +264,7 @@ internal fun GuizangHtmlDeckWebView(
                     )
                 }
                 Text(
-                    text = if (slideCount > 0) "${currentSlide + 1}/$slideCount" else "0/0",
+                    text = "${currentSlide + 1}/$slideCount",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
@@ -334,20 +333,6 @@ private fun buildGuizangDeckBootstrapJs(): String = """
   if (window.__amberGuizangReady) return true;
   window.__amberGuizangReady = true;
 
-  function installViewportHeightFallback(){
-    var style = document.getElementById('amber-full-html-viewport-fallback');
-    if (!style) {
-      style = document.createElement('style');
-      style.id = 'amber-full-html-viewport-fallback';
-      document.head.appendChild(style);
-    }
-    style.textContent = [
-      'html,body{height:100%!important;min-height:100%!important;}',
-      'canvas.bg,#deck{height:100%!important;min-height:100%!important;}',
-      '#deck .slide{height:100%!important;min-height:100%!important;}'
-    ].join('\n');
-  }
-
   function slideSelector(){ return '.slide, section[data-slide], article[data-slide], div[data-slide]'; }
   function ensureSlideClass(el){
     if (el && el.classList && !el.classList.contains('slide')) el.classList.add('slide');
@@ -377,7 +362,14 @@ private fun buildGuizangDeckBootstrapJs(): String = """
     return deck ? Array.prototype.slice.call(deck.querySelectorAll(slideSelector())).map(ensureSlideClass) : [];
   }
   function count(){ return slideList().length; }
+  function usesScrollSnap(deck){
+    return deck && typeof go !== 'function' && deck.clientWidth > 0 &&
+      deck.clientWidth <= document.documentElement.clientWidth + 1 &&
+      /auto|scroll/.test(getComputedStyle(deck).overflowX);
+  }
   function getIndex(){
+    var deck = deckEl();
+    if (usesScrollSnap(deck)) return Math.round(deck.scrollLeft / deck.clientWidth);
     try {
       if (typeof idx !== 'undefined' && Number.isFinite(idx)) return idx;
     } catch(e) {}
@@ -401,7 +393,9 @@ private fun buildGuizangDeckBootstrapJs(): String = """
     window.__currentSlideIndex = n;
     window.__amberGuizangCurrent = n;
     var deck = deckEl();
-    if (deck) {
+    if (usesScrollSnap(deck)) {
+      deck.scrollTo({left: n * deck.clientWidth, behavior: animate ? 'smooth' : 'instant'});
+    } else if (deck) {
       var previousTransition = deck.style.transition;
       if (!animate) deck.style.transition = 'none';
       deck.style.width = (total * 100) + 'vw';
@@ -462,7 +456,6 @@ private fun buildGuizangDeckBootstrapJs(): String = """
     var style = document.getElementById('amber-capture-style');
     if (style) style.remove();
   };
-  installViewportHeightFallback();
   setIndex(getIndex(), false);
   if (window.lucide && window.lucide.createIcons) window.lucide.createIcons();
   return true;

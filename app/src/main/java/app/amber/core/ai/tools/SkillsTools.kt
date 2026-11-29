@@ -11,6 +11,7 @@ import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.workspace.WorkspaceManager
+import app.amber.core.ai.HTML_DOCUMENT_OUTPUT_GUIDANCE
 import app.amber.core.ai.generative.GuizangHtmlDeckValidator
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.files.SkillManager
@@ -178,23 +179,20 @@ internal fun buildSkillMobileRuntimePrompt(skillName: String, filePath: String?,
         appendLine("You are running inside AmberAgent on an Android phone/tablet — NOT desktop Claude Code, NOT Codex, NOT a CLI environment.")
         appendLine("These mobile constraints OVERRIDE any conflicting instruction in the skill body:")
         appendLine("- The user has no physical keyboard, no mouse, no system shell. Never write \"press ← →\", \"F for fullscreen\", \"S for speaker mode\", \"Ctrl+C to quit\", or any keyboard/mouse hint into your visible reply or into widget content.")
-        appendLine("- There is no system browser to open .html / .pdf / .pptx files for preview. Visual previews should render inside the chat as show-widget blocks (SVG, HTML, vchart, slides) so they appear as cards in the conversation timeline.")
-        appendLine("- For multi-page presentations / decks / PPT / 幻灯片 / 演示文稿, emit one final show-widget deck preview only after the deck HTML is complete. Use renderer \"${GuizangHtmlDeckValidator.RENDERER}\" with the full live deck HTML in spec.html. During generation, use short progress text or a tiny SVG widget_code cover/status; never emit partial spec.html. Do NOT generate a .pptx file as the only deliverable; do NOT pack a multi-page deck into a single SVG grid; do NOT turn PPT requests into MiniApps.")
+        appendLine("- Visual previews open in the chat. Use show-widget for SVG graphics and charts.")
+        appendLine("- $HTML_DOCUMENT_OUTPUT_GUIDANCE")
+        appendLine("- HTML previews run offline. Use inline styles and embedded media. Size your layout for phone screens and keep the HTML compact enough to close the fence.")
         appendLine("- Do NOT recommend running npm/pip/curl/python or installing desktop tooling unless the skill explicitly invokes the in-app terminal_execute tool (Alpine sandbox).")
         appendLine("- File outputs go to /workspace via file_write; users browse them through the in-app file sheet, not through Finder/Explorer.")
-        appendLine("- If the skill describes a desktop-only workflow, translate it into the mobile equivalent: replace \"open in PowerPoint\" with \"emit a show-widget deck preview\", \"open in browser\" with \"emit the appropriate show-widget renderer\", etc.")
         appendLine("- IMPORTANT about use_skill paths: many skills installed via download only ship the SKILL.md file — the references/, scripts/, assets/ subfolders mentioned in the SKILL.md links may NOT exist locally. Do NOT chain a second use_skill(path=...) call just because SKILL.md links to it; treat SKILL.md as self-contained instructions and only retry with a path if a previous call confirms that file exists.")
         if (skillName.contains("guizang-ppt", ignoreCase = true)) {
-            appendLine("- guizang-ppt-skill SPECIAL MOBILE ADAPTER: the default and preferred final output is a complete `show-widget` using `renderer:\"${GuizangHtmlDeckValidator.RENDERER}\"`, not renderer:\"slides\", not widget_code HTML, not a MiniApp, and not a standalone saved HTML page. Give the user an inline PPT preview card in the chat after the HTML is complete; while generating, show only concise progress or a tiny SVG cover/status.")
-            appendLine("- Required full_html skeleton: `spec.html` contains one `<div id=\"deck\">` wrapper and 6-10 `<section class=\"slide ...\" data-animate=\"...\">...</section>` pages copied from/adapted to the guizang template style. `widget_code` is only a tiny static SVG cover.")
+            appendLine("- guizang-ppt-skill SPECIAL MOBILE ADAPTER: deliver the presentation in one `html-deck` fence. Adapt the skill's slide layouts and data-animate recipes inside the HTML.")
             appendLine("- Runtime scripts must be AmberAgent bundled assets: Lucide `<script src=\"${GuizangHtmlDeckValidator.LOCAL_LUCIDE_URL}\"></script>`, Motion `await import('${GuizangHtmlDeckValidator.LOCAL_MOTION_URL}')`, and three.js `<script src=\"${GuizangHtmlDeckValidator.LOCAL_THREE_URL}\"></script>` (global `THREE` with `THREE.OrbitControls`). Do NOT use unpkg/jsdelivr/skypack/CDN script URLs.")
             appendLine("- Keep the skill's look directly in HTML/CSS: magazine/Swiss typography, grid layout, canvas/WebGL/ASCII backgrounds, Motion data-animate recipes, lucide `<i data-lucide=\"...\">` icons, touch-friendly swipe. Do NOT add Android bridge calls, popups, downloads, file/content/intent/android_asset URLs, flat non-deck pages, or keyboard-only instructions.")
         }
         if (skillName.contains("guizang-social-card", ignoreCase = true)) {
-            appendLine("- guizang-social-card-skill SPECIAL MOBILE ADAPTER: default chat preview output is one complete `show-widget` using `renderer:\"${GuizangHtmlDeckValidator.RENDERER}\"`. Do not output raw HTML as ordinary Markdown/code, a MiniApp, or a standalone saved HTML page as the only deliverable.")
-            appendLine("- Required social-card full_html skeleton: `spec.html` contains one `<div id=\"deck\">` wrapper. Each card is one deck page: `<section class=\"slide social-card poster xhs\">...</section>`, `<section class=\"slide social-card poster wide\">...</section>`, or `<section class=\"slide social-card poster square\">...</section>`. A single social card is a one-slide deck; a carousel is a multi-slide deck.")
-            appendLine("- `widget_code` is only a tiny static SVG cover/status thumbnail. Keep progress visible with concise text or the tiny cover; emit the full_html show-widget only after `spec.html` is complete, and never emit a partial or truncated `spec.html`.")
-            appendLine("- Preview and export are separate: for normal \"show me / preview / make a card\" requests, render the inline full_html preview in chat. Only create /workspace files, PNG/JPG exports, or screenshot workflows when the user explicitly asks to export, save, share, or download image files.")
+            appendLine("- guizang-social-card-skill SPECIAL MOBILE ADAPTER: use one `html-deck` fence. Place each card in its own slide, e.g. `<section class=\"slide social-card poster xhs\">...</section>`. Choose `xhs`, `wide` or `square` according to the requested format.")
+            appendLine("- Preview and export are separate: show the card or carousel in chat. Create files only when the user asks to export, save, share, or download.")
             appendLine("- Social-card HTML must stay mobile-native: inline CSS, touch-friendly sizing, no external CSS/CDN/runtime scripts, no iframe/form/nav/download/popups, no file/content/intent/android_asset URLs, and no desktop/browser/keyboard instructions.")
         }
         appendLine()

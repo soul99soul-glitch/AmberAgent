@@ -37,17 +37,18 @@ class GenerationPromptsTest {
         assertTrue(prompt.contains("animateTransform"))
         assertTrue(prompt.contains("begin=\"0s\""))
         assertFalse(prompt.contains("high-fidelity exception"))
-        assertTrue(prompt.contains("full_html"))
-        assertTrue(prompt.contains("single full-featured HTML deck path"))
-        assertTrue(prompt.contains("Do NOT generate or save an AmberAgent MiniApp for PPT requests."))
+        assertTrue(prompt.contains("`html-page`"))
+        assertTrue(prompt.contains("<article>"))
+        assertTrue(prompt.contains("`html-deck`"))
         assertTrue(prompt.contains("""<div id="deck">"""))
+        assertTrue(prompt.contains("""<section class="slide">"""))
         assertTrue(prompt.contains(GuizangHtmlDeckValidator.LOCAL_LUCIDE_URL))
         assertTrue(prompt.contains(GuizangHtmlDeckValidator.LOCAL_MOTION_URL))
-        assertTrue(prompt.contains("Reveal-style"))
+        assertTrue(prompt.contains(GuizangHtmlDeckValidator.LOCAL_THREE_URL))
         assertTrue(prompt.contains("canvas, WebGL, SVG, Motion animations"))
-        assertTrue(prompt.contains("tiny widget_code cover/status"))
-        assertTrue(prompt.contains("never emit a partial or truncated spec.html"))
-        assertFalse(prompt.contains("stream the show-widget block"))
+        assertTrue(prompt.contains("close the fence"))
+        assertFalse(prompt.contains("spec.html"))
+        assertFalse(prompt.contains("widget_code cover/status"))
     }
 
     @Test
@@ -60,11 +61,9 @@ class GenerationPromptsTest {
             )
         )
 
-        assertTrue(prompt.contains("renderer \"${GuizangHtmlDeckValidator.RENDERER}\""))
-        assertTrue(prompt.contains("final full_html output shape"))
-        assertTrue(prompt.contains("spec.html"))
+        assertTrue(prompt.contains("`html-page`"))
+        assertTrue(prompt.contains("`html-deck`"))
         assertTrue(prompt.contains("""<div id="deck">"""))
-        assertTrue(prompt.contains("never emit a partial or truncated spec.html"))
         assertFalse(prompt.contains("renderer \"vchart\""))
         assertFalse(prompt.contains("renderer/spec only for compact chart"))
     }
@@ -79,7 +78,7 @@ class GenerationPromptsTest {
         assertTrue(prompt.contains("DeepSeek"))
         assertTrue(prompt.contains("keep hidden reasoning extremely brief"))
         assertTrue(prompt.contains("start visible content"))
-        assertTrue(prompt.contains("emit full_html only when the payload is complete"))
+        assertFalse(prompt.contains("widget_code cover/status"))
     }
 
     @Test

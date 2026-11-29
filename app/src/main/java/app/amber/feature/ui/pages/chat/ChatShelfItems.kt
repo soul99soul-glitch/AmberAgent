@@ -91,14 +91,22 @@ fun Conversation.collectShelfItems(
                             GenerativeWidgetParser.parse(part.text, streaming = false)
                                 .filterIsInstance<GenerativeWidgetSegment.Widget>()
                                 .forEach { widget ->
-                                    val sanitized = GenerativeWidgetSanitizer.sanitize(widget.widgetCode, generativeUiSetting)
-                                    val openable = sanitized.status == GenerativeWidgetSanitizeStatus.READY &&
-                                        (widget.renderer != GuizangHtmlDeckValidator.RENDERER ||
-                                            !widget.specJson.isNullOrBlank())
+                                    val fullHtml = widget.renderer == GuizangHtmlDeckValidator.RENDERER
+                                    val documentKind = if (fullHtml) {
+                                        widget.specJson?.let { GuizangHtmlDeckValidator.validateSpecJson(it).kind }
+                                    } else null
+                                    val openable = if (fullHtml) {
+                                        documentKind != null
+                                    } else {
+                                        GenerativeWidgetSanitizer.sanitize(widget.widgetCode, generativeUiSetting).status ==
+                                            GenerativeWidgetSanitizeStatus.READY
+                                    }
                                     if (openable) {
                                         val label = widget.title?.takeIf { it.isNotBlank() }
                                             ?: when (widget.renderer) {
-                                                GuizangHtmlDeckValidator.RENDERER, "slides" -> "HTML 演示"
+                                                GuizangHtmlDeckValidator.RENDERER ->
+                                                    if (documentKind == GuizangHtmlDeckValidator.DocumentKind.PAGE) "互动网页" else "HTML 演示"
+                                                "slides" -> "HTML 演示"
                                                 "vchart", "chart" -> "图表"
                                                 else -> ""
                                             }

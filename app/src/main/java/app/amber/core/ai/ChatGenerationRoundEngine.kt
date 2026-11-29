@@ -24,15 +24,10 @@ import app.amber.ai.util.ImageEncodingException
 import app.amber.core.ai.transformers.transforms
 import app.amber.core.ai.transformers.OcrStrings
 import app.amber.core.ai.generative.GenerativeUiPlanner
-import app.amber.core.ai.generative.GenerativeUiWidgetRequirement
 import app.amber.core.ai.generative.GenerativeWidgetCopy
-import app.amber.core.ai.generative.GENERATIVE_UI_REASONING_ONLY_FALLBACK_MS
-import app.amber.core.ai.generative.GENERATIVE_UI_REASONING_ONLY_FALLBACK_CHARS
-import app.amber.core.ai.generative.GenerativeUiReasoningOnlyStreamException
-import app.amber.core.ai.generative.GenerativeUiInvalidWidgetStreamException
-import app.amber.core.ai.generative.GenerativeUiRepairPolicy.hasVisibleWidgetFence
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.visibleWidgetIssue
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.hasMeaningfulVisibleAssistantText
+import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withDocumentProseOrNotice
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withGenerativeUiVisibleFallbackPrompt
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withLocalGenerativeUiFallbackWidget
 import app.amber.core.context.ConversationContextEngine
@@ -225,196 +220,15 @@ class ChatGenerationRoundEngine(
             // Stable conversation owner; standalone calls get a fresh UUID here.
             sessionId = conversation?.id?.toString() ?: Uuid.random().toString(),
         )
-        val generativeUiWidgetRequirement =
+        val requirement =
             GenerativeUiPlanner.widgetRequirement(settings.generativeUi, messages)
-        val shouldGuardGenerativeUiReasoningOnly =
-            GenerativeUiPlanner.needsVisibleStreamingFallback(settings.generativeUi, messages)
-        if (stream) {
-            runProviderCallWithRetry(
-                retrySetting = settings.generationRetry,
-                processingStatus = processingStatus,
-                providerName = provider.name,
-                modelName = model.displayName,
-                onBeforeRetry = {
-                    messages = baseMessages
-                    onUpdateMessages(GenerationUpdate.full(messages))
-                },
-            ) {
-                aiLoggingManager.addLog(
-                    AILogging.Generation(
-                        params = params,
-                        messages = baseMessages,
-                        providerSetting = provider,
-                        stream = true
-                    )
-                )
-                suspend fun streamWith(
-                    providerMessages: List<UIMessage>,
-                    streamParams: TextGenerationParams,
-                    guardReasoningOnly: Boolean,
-                    widgetRequirement: GenerativeUiWidgetRequirement,
-                    kind: String,
-                ) {
-                    val chunks = attempts.stream(providerMessages, streamParams, kind)
-                    val accumulator = MessageStreamAccumulator(baseMessages, model)
-                    var lastFlushAt = 0L
-                    val streamStartedAt = System.currentTimeMillis()
-                    var visibleTextChars = 0
-                    var reasoningChars = 0
-                    chunks.collect { chunk ->
-                        val deltaParts = chunk.choices.getOrNull(0)?.let { choice ->
-                            choice.delta?.parts ?: choice.message?.parts
-                        }.orEmpty()
-                        visibleTextChars += deltaParts
-                            .filterIsInstance<UIMessagePart.Text>()
-                            .sumOf { it.text.length }
-                        reasoningChars += deltaParts
-                            .filterIsInstance<UIMessagePart.Reasoning>()
-                            .sumOf { it.reasoning.length }
-                        accumulator.append(chunk)
-                        val now = System.currentTimeMillis()
-                        if (lastFlushAt == 0L || now - lastFlushAt >= STREAM_UI_FLUSH_INTERVAL_MS) {
-                            messages = accumulator.snapshot()
-                            speculativeRunner?.observe(
-                                messages.lastOrNull()?.getTools().orEmpty(),
-                                tools.associateBy { it.name }
-                            )
-                            onUpdateMessages(GenerationUpdate.streamingTail(messages))
-                            lastFlushAt = now
-                        }
-                        if (
-                            guardReasoningOnly &&
-                            visibleTextChars == 0 &&
-                            reasoningChars > 0 &&
-                            (
-                                reasoningChars >= GENERATIVE_UI_REASONING_ONLY_FALLBACK_CHARS ||
-                                    now - streamStartedAt >= GENERATIVE_UI_REASONING_ONLY_FALLBACK_MS
-                                )
-                        ) {
-                            throw GenerativeUiReasoningOnlyStreamException()
-                        }
-                    }
-                    messages = accumulator.snapshot()
-                    speculativeRunner?.observe(
-                        messages.lastOrNull()?.getTools().orEmpty(),
-                        tools.associateBy { it.name }
-                    )
-                    onUpdateMessages(GenerationUpdate.full(messages))
-                    if (widgetRequirement.required && !messages.hasPendingToolCalls()) {
-                        messages.visibleWidgetIssue(widgetRequirement, generativeWidgetCopy)?.let { issue ->
-                            throw GenerativeUiInvalidWidgetStreamException(issue)
-                        }
-                    }
-                }
-
-                try {
-                    streamWith(
-                        providerMessages = internalMessages,
-                        streamParams = params,
-                        guardReasoningOnly = shouldGuardGenerativeUiReasoningOnly,
-                        widgetRequirement = generativeUiWidgetRequirement,
-                        kind = "primary",
-                    )
-                } catch (error: Throwable) {
-                    if (
-                        error is GenerativeUiReasoningOnlyStreamException ||
-                        error is GenerativeUiInvalidWidgetStreamException
-                    ) {
-                        val widgetIssue = (error as? GenerativeUiInvalidWidgetStreamException)?.issue
-                        messages = baseMessages
-                        onUpdateMessages(GenerationUpdate.full(messages))
-                        processingStatus.value = if (generativeUiWidgetRequirement.expectSlides) {
-                            generativeWidgetCopy.repairingPresentation
-                        } else {
-                            generativeWidgetCopy.switchingToVisibleOutput
-                        }
-                        // Streaming speculative execution may already have started a
-                        // side-effectful tool before the widget guard rejects this
-                        // attempt. Do not expose the same tools on the fallback retry;
-                        // keep the user's reasoning level unchanged.
-                        streamWith(
-                            providerMessages = internalMessages.withGenerativeUiVisibleFallbackPrompt(
-                                requirement = generativeUiWidgetRequirement,
-                                previousIssue = widgetIssue,
-                            ),
-                            streamParams = params.copy(tools = emptyList()),
-                            guardReasoningOnly = false,
-                            widgetRequirement = GenerativeUiWidgetRequirement.None,
-                            kind = "generative_ui_repair",
-                        )
-                        // Only force-inject the local fallback widget when the retry
-                        // ALSO produced no meaningful visible text. Previously we
-                        // injected unconditionally on "no widget fence", which meant a
-                        // model that legitimately decided "this question doesn't need a
-                        // visualisation, here's a normal answer" had a synthetic
-                        // skeleton widget appended to its perfectly good text — visible
-                        // as the "widget keeps appearing on every reply" loop the user
-                        // reported.
-                        val retryIssue = messages.visibleWidgetIssue(
-                            generativeUiWidgetRequirement,
-                            generativeWidgetCopy,
-                        )
-                        val shouldAppendLocalFallback = if (generativeUiWidgetRequirement.required) {
-                            retryIssue != null && !messages.hasPendingToolCalls()
-                        } else {
-                            !messages.hasVisibleWidgetFence(generativeWidgetCopy) &&
-                                !messages.hasMeaningfulVisibleAssistantText()
-                        }
-                        if (shouldAppendLocalFallback) {
-                            messages = messages.withLocalGenerativeUiFallbackWidget(
-                                baseMessages = baseMessages,
-                                model = model,
-                                requirement = generativeUiWidgetRequirement,
-                            )
-                            onUpdateMessages(GenerationUpdate.full(messages))
-                        }
-                        return@runProviderCallWithRetry
-                    }
-                    if (!canUseVisionFallback || !shouldFallbackToVisionRecognition(error)) throw error
-                    processingStatus.value = ocrStrings.visionFallback
-                    streamWith(
-                        providerMessages = prepareInternalMessages(forceImageToText = true),
-                        streamParams = params,
-                        guardReasoningOnly = shouldGuardGenerativeUiReasoningOnly,
-                        widgetRequirement = generativeUiWidgetRequirement,
-                        kind = "vision_fallback",
-                    )
-                }
-            }
-        } else {
-            runProviderCallWithRetry(
-                retrySetting = settings.generationRetry,
-                processingStatus = processingStatus,
-                providerName = provider.name,
-                modelName = model.displayName,
-                onBeforeRetry = {
-                    messages = baseMessages
-                    onUpdateMessages(GenerationUpdate.full(messages))
-                },
-            ) {
-                aiLoggingManager.addLog(
-                    AILogging.Generation(
-                        params = params,
-                        messages = baseMessages,
-                        providerSetting = provider,
-                        stream = false
-                    )
-                )
-                val chunk = try {
-                    attempts.complete(
-                        messages = internalMessages,
-                        params = params,
-                        kind = "primary",
-                    )
-                } catch (error: Throwable) {
-                    if (!canUseVisionFallback || !shouldFallbackToVisionRecognition(error)) throw error
-                    processingStatus.value = ocrStrings.visionFallback
-                    attempts.complete(
-                        messages = prepareInternalMessages(forceImageToText = true),
-                        params = params,
-                        kind = "vision_fallback",
-                    )
-                }
+        suspend fun runAttempt(
+            providerMessages: List<UIMessage>,
+            attemptParams: TextGenerationParams,
+            kind: String,
+        ) {
+            if (!stream) {
+                val chunk = attempts.complete(providerMessages, attemptParams, kind)
                 messages = baseMessages.handleMessageChunk(chunk = chunk, model = model)
                 chunk.usage?.let { usage ->
                     messages = messages.mapIndexed { index, message ->
@@ -427,56 +241,98 @@ class ChatGenerationRoundEngine(
                         }
                     }
                 }
-                val widgetIssue = messages.visibleWidgetIssue(
-                    generativeUiWidgetRequirement,
-                    generativeWidgetCopy,
-                )
-                if (widgetIssue != null && !messages.hasPendingToolCalls()) {
-                    processingStatus.value = if (generativeUiWidgetRequirement.expectSlides) {
-                        generativeWidgetCopy.repairingPresentation
-                    } else {
-                        generativeWidgetCopy.switchingToVisibleOutput
-                    }
-                    // The first non-streaming response can already contain tool calls;
-                    // the fallback is a visible-output repair, not a second tool turn.
-                    val retryChunk = attempts.complete(
-                        messages = internalMessages.withGenerativeUiVisibleFallbackPrompt(
-                            requirement = generativeUiWidgetRequirement,
-                            previousIssue = widgetIssue,
-                        ),
-                        params = params.copy(tools = emptyList()),
-                        kind = "generative_ui_repair",
+                return
+            }
+            val chunks = attempts.stream(providerMessages, attemptParams, kind)
+            val accumulator = MessageStreamAccumulator(baseMessages, model)
+            var lastFlushAt = 0L
+            chunks.collect { chunk ->
+                accumulator.append(chunk)
+                val now = System.currentTimeMillis()
+                if (lastFlushAt == 0L || now - lastFlushAt >= STREAM_UI_FLUSH_INTERVAL_MS) {
+                    messages = accumulator.snapshot()
+                    speculativeRunner?.observe(
+                        messages.lastOrNull()?.getTools().orEmpty(),
+                        tools.associateBy { it.name }
                     )
-                    messages = baseMessages.handleMessageChunk(chunk = retryChunk, model = model)
-                    retryChunk.usage?.let { usage ->
-                        messages = messages.mapIndexed { index, message ->
-                            if (index == messages.lastIndex) {
-                                message.copy(
-                                    usage = message.usage.merge(usage)
-                                )
-                            } else {
-                                message
-                            }
+                    onUpdateMessages(GenerationUpdate.streamingTail(messages))
+                    lastFlushAt = now
+                }
+            }
+            messages = accumulator.snapshot()
+            speculativeRunner?.observe(
+                messages.lastOrNull()?.getTools().orEmpty(),
+                tools.associateBy { it.name }
+            )
+        }
+
+        var outputLimitReached = false
+        runProviderCallWithRetry(
+            retrySetting = settings.generationRetry,
+            processingStatus = processingStatus,
+            providerName = provider.name,
+            modelName = model.displayName,
+            onBeforeRetry = {
+                messages = baseMessages
+                onUpdateMessages(GenerationUpdate.full(messages))
+            },
+        ) {
+            aiLoggingManager.addLog(
+                AILogging.Generation(
+                    params = params,
+                    messages = baseMessages,
+                    providerSetting = provider,
+                    stream = stream,
+                )
+            )
+            try {
+                runAttempt(internalMessages, params, "primary")
+            } catch (error: Throwable) {
+                if (!canUseVisionFallback || !shouldFallbackToVisionRecognition(error)) throw error
+                processingStatus.value = ocrStrings.visionFallback
+                runAttempt(prepareInternalMessages(forceImageToText = true), params, "vision_fallback")
+            }
+            outputLimitReached = attempts.outputLimitReached
+            val issue = messages.visibleWidgetIssue(requirement, generativeWidgetCopy)
+            if (issue != null && !messages.hasPendingToolCalls()) {
+                val primary = messages
+                val documentRequested = requirement.expectFullHtmlDeck || requirement.expectSlides
+                processingStatus.value = if (requirement.expectSlides) {
+                    generativeWidgetCopy.repairingPresentation
+                } else {
+                    generativeWidgetCopy.switchingToVisibleOutput
+                }
+                // Both transports retry once, without replaying tools from the original turn.
+                try {
+                    runAttempt(
+                        internalMessages.withGenerativeUiVisibleFallbackPrompt(requirement, issue),
+                        params.copy(tools = emptyList()),
+                        "generative_ui_repair",
+                    )
+                } catch (error: java.io.IOException) {
+                    currentCoroutineContext().ensureActive()
+                    if (!documentRequested || !primary.hasMeaningfulVisibleAssistantText()) throw error
+                    messages = primary.withDocumentProseOrNotice(model, generativeWidgetCopy.incompleteFullHtmlMessage)
+                    onUpdateMessages(GenerationUpdate.full(messages))
+                    return@runProviderCallWithRetry
+                }
+                val primaryOutputLimit = outputLimitReached
+                outputLimitReached = attempts.outputLimitReached
+                if (!messages.hasPendingToolCalls() && messages.visibleWidgetIssue(requirement, generativeWidgetCopy) != null) {
+                    if (documentRequested) {
+                        if (!messages.hasMeaningfulVisibleAssistantText() && primary.hasMeaningfulVisibleAssistantText()) {
+                            messages = primary
+                            outputLimitReached = primaryOutputLimit
                         }
-                    }
-                    if (
-                        messages.visibleWidgetIssue(
-                            generativeUiWidgetRequirement,
-                            generativeWidgetCopy,
-                        ) != null &&
-                        !messages.hasPendingToolCalls()
-                    ) {
-                        messages = messages.withLocalGenerativeUiFallbackWidget(
-                            baseMessages = baseMessages,
-                            model = model,
-                            requirement = generativeUiWidgetRequirement,
-                        )
+                        messages = messages.withDocumentProseOrNotice(model, generativeWidgetCopy.incompleteFullHtmlMessage)
+                    } else if (!messages.hasMeaningfulVisibleAssistantText()) {
+                        messages = messages.withLocalGenerativeUiFallbackWidget(baseMessages, model, requirement)
                     }
                 }
-                onUpdateMessages(GenerationUpdate.full(messages))
             }
+            onUpdateMessages(GenerationUpdate.full(messages))
         }
-        return GenerationRoundOutcome(outputLimitReached = attempts.outputLimitReached)
+        return GenerationRoundOutcome(outputLimitReached = outputLimitReached)
     }
 
     private suspend fun buildSystemPromptParts(

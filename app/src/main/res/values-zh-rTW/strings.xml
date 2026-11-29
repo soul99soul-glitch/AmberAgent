@@ -2071,7 +2071,6 @@
   <string name="generative_widget_low_power">低功耗</string>
   <string name="generative_widget_next_slide">下一頁</string>
   <string name="generative_widget_open_interactive_chart">▶ 開啟互動式圖表</string>
-  <string name="generative_widget_open_live_presentation">▶ 開啟 Live 簡報</string>
   <string name="generative_widget_open_presentation">▶ 開啟簡報</string>
   <string name="generative_widget_pack_failed">封裝失敗</string>
   <string name="generative_widget_pack_full_html">正在封裝完整 HTML……</string>
@@ -2543,11 +2542,12 @@
   <string name="council_room_debug_title">Council Room 調試</string>
   <string name="generative_widget_core_chart_label">圖表</string>
   <string name="generative_widget_core_default_series_name">數值</string>
-  <string name="generative_widget_core_full_html_deck_badge">完整 HTML 簡報</string>
-  <string name="generative_widget_core_full_html_deck_meta">Canvas · 動態效果 · 全螢幕簡報</string>
-  <string name="generative_widget_core_full_html_deck_title">完整 HTML 簡報</string>
+  <string name="generative_widget_core_full_html_deck_title">網頁文件</string>
+  <string name="generative_widget_html_slides">HTML 簡報</string>
+  <string name="generative_widget_html_page">互動網頁</string>
+  <string name="generative_widget_fullscreen_read">點一下即可全螢幕閱讀</string>
   <string name="generative_widget_core_generating">正在產生</string>
-  <string name="generative_widget_core_incomplete_full_html_message">視覺預覽未完整生成，已隱藏未完成的 HTML 內容。請重新生成或縮短內容。</string>
+  <string name="generative_widget_core_incomplete_full_html_message">暫時無法預覽此網頁，可以重新產生。</string>
   <string name="generative_widget_core_invalid_spec_shape">%1$s：spec 結構無效</string>
   <string name="generative_widget_core_more_slides">還有 %1$d 頁…</string>
   <string name="generative_widget_core_no_renderable_data">%1$s：沒有可呈現的資料</string>
@@ -2654,11 +2654,10 @@
   <string name="generative_widget_core_switching_to_visible_output">正在切換為可見輸出模式產生視覺化...</string>
   <string name="generative_widget_core_action_prompt_without_title">請基於上一張生成式 UI繼續處理：%1$s</string>
   <string name="generative_widget_full_html_readme_cover_svg">- `cover.svg`：可選的聊天預覽封面。</string>
-  <string name="generative_widget_full_html_readme_index_html">- `index.html`：完整 HTML 簡報，Motion One 與 Lucide 的 URL 已改寫為本機檔案。</string>
+  <string name="generative_widget_full_html_readme_index_html">在瀏覽器中開啟 `index.html` 即可閱讀。</string>
   <string name="generative_widget_full_html_readme_lucide_js">- `assets/lucide.min.js`：封裝的 Lucide 執行環境。</string>
   <string name="generative_widget_full_html_readme_motion_js">- `assets/motion.min.js`：封裝的 Motion One 執行環境。</string>
   <string name="generative_widget_full_html_readme_three_js">- `assets/three.min.js`：內建的 three.js 執行環境（含 OrbitControls）。</string>
-  <string name="generative_widget_full_html_readme_remote_assets">- 如果 deck 引用了遠端圖片／字型，且檢視器可連線，它們仍可能載入。</string>
   <string name="generative_widget_slides_default_title">AmberAgent 投影片</string>
   <string name="html_asset_markdown_title">Markdown 預覽</string>
   <string name="tool_activity_bilibili_hot_videos">查看 B 站熱門影片</string>

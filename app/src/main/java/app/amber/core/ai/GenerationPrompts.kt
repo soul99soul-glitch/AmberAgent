@@ -59,6 +59,12 @@ internal fun buildAgentPersonaPrompt(soul: AgentSoulState): String = buildString
 internal fun buildGenerativeUiPrompt(setting: GenerativeUiSetting): String =
     buildGenerativeUiPrompt(setting = setting, model = null)
 
+internal const val HTML_DOCUMENT_OUTPUT_GUIDANCE =
+    "When the user asks to create or preview an HTML document, write the complete HTML directly in one fenced block. " +
+        "Use `html-page` for a vertically scrolling article or briefing with <main> or <article>, " +
+        "and `html-deck` for a swipeable presentation with <div id=\"deck\"> and <section class=\"slide\"> pages. " +
+        "Give the document a descriptive <title> and visible heading. Amber uses the title for its chat preview."
+
 internal fun buildGenerativeUiPrompt(setting: GenerativeUiSetting, model: Model?): String =
     if (!setting.enabled) {
         ""
@@ -83,7 +89,7 @@ internal fun buildGenerativeUiPrompt(setting: GenerativeUiSetting, model: Model?
             appendLine("- Declarative SVG animation is supported and plays inline: SMIL (<animate>, <animateTransform>, <animateMotion>, <set>, <mpath>) and CSS inside <style> (@keyframes, animation, transition). Use it when the request implies motion (moving scenes, looping demos); keep loops subtle and cycles under ~8s.")
             appendLine("- Scripts do not run in widget_code, so JS-driven motion is impossible: do not use begin=\"indefinite\" or beginElement(); prefer begin=\"0s\" or attribute-only timing.")
             appendLine("- Never output generic placeholder titles or template-only widget code; every widget must contain real rendered SVG/HTML.")
-            appendLine("- Do not use iframe, object, embed, form, meta, link, base tags, external CDNs, fixed positioning, or navigation.")
+            appendLine("- In widget_code, do not use iframe, object, embed, form, meta, link, base tags, external CDNs, fixed positioning, or navigation.")
             if (setting.enableActions) {
                 appendLine("- You may add up to 3 optional native actions: \"actions\":[{\"id\":\"explain\",\"label\":\"解释这块\",\"instruction\":\"解释图中的关键节点\"}].")
             }
@@ -96,18 +102,13 @@ internal fun buildGenerativeUiPrompt(setting: GenerativeUiSetting, model: Model?
                 appendLine("- For interactive charts with hover tooltips and animations, use renderer \"vchart\" with a VChart spec: {\"title\":\"...\",\"renderer\":\"vchart\",\"spec\":{\"type\":\"bar\",\"data\":[{\"values\":[{\"x\":\"A\",\"y\":10}]}],\"xField\":\"x\",\"yField\":\"y\"}}.")
                 appendLine("- VChart spec follows VChart 2.x API: type, data, xField, yField, seriesField, color, legends, tooltip, title, etc.")
             }
-            appendLine("- For slide presentations / decks / PPT / 幻灯片 / 演示文稿, use the single full-featured HTML deck path: renderer \"${GuizangHtmlDeckValidator.RENDERER}\".")
-            appendLine("- final full_html output shape: {\"title\":\"Deck Title\",\"renderer\":\"${GuizangHtmlDeckValidator.RENDERER}\",\"widget_code\":\"<svg ...static cover only.../>\",\"spec\":{\"html\":\"<!DOCTYPE html>...<div id=\\\"deck\\\"><section class=\\\"slide ...\\\">...</section></div>...</html>\",\"source\":\"ppt-skill\",\"allowRemoteImages\":true,\"allowRemoteFonts\":true}}.")
-            appendLine("- full_html REQUIRED STRUCTURE: spec.html should contain one live deck wrapper `<div id=\"deck\">...</div>` and every page should be `<section class=\"slide ...\" data-animate=\"...\">...</section>`. Reveal-style `<div class=\"slides\"><section>...</section></div>` is also acceptable.")
-            appendLine("- full_html RUNTIME: inline CSS/JS, canvas, WebGL, SVG, Motion animations, touch/swipe handlers, and Lucide icons are allowed inside spec.html. For Lucide use `<script src=\"${GuizangHtmlDeckValidator.LOCAL_LUCIDE_URL}\"></script>`; for Motion One use `await import('${GuizangHtmlDeckValidator.LOCAL_MOTION_URL}')`; for three.js 3D use `<script src=\"${GuizangHtmlDeckValidator.LOCAL_THREE_URL}\"></script>`, which defines global `THREE` (r186, including `THREE.OrbitControls` for touch rotate/zoom) — do not `import` three or its addons. Do NOT use unpkg/jsdelivr/skypack/CDN script URLs.")
-            appendLine("- widget_code ROLE for PPT: it is JUST a tiny static cover thumbnail SVG shown inline before the user expands. Keep it under ~600 chars: deck title + 1 short subtitle + page count badge.")
-            appendLine("- For long-running PPT/deck work, keep the visible stream to short progress text and/or the tiny widget_code cover/status. Emit the full_html show-widget only after the HTML is complete; never emit a partial or truncated spec.html.")
-            appendLine("- MANDATORY: never render a multi-page deck as an SVG/HTML grid in widget_code. The full live PPT/deck must be in spec.html so AmberAgent shows a fullscreen touch presentation preview. Do NOT generate or save an AmberAgent MiniApp for PPT requests.")
-            appendLine("- Mobile slide density: each slide should fit a phone screen after expansion — one main claim, optional subtitle, 2-4 concise bullets/cards, no long paragraphs or dense tables.")
-            appendLine("- When the user asks to PREVIEW / OPEN / BROWSE / 打开 / 预览 / 给我看 / 发出来预览 a PPT/HTML deck you previously saved to /workspace, do NOT call share_file. If the saved HTML fits entirely in the current response, file_read it and emit one complete show-widget fence with renderer \"${GuizangHtmlDeckValidator.RENDERER}\" and spec.html inline. If it cannot fit, say the preview is too large instead of emitting partial HTML.")
+            appendLine("- $HTML_DOCUMENT_OUTPUT_GUIDANCE")
+            appendLine("- If the user only asks about existing slides, a file, or messages in a PPT discussion group, answer the question in prose.")
+            appendLine("- Keep pages in normal document flow with responsive widths and wrapping text. Give each slide one main idea and room for its heading on a phone.")
+            appendLine("- HTML runs offline. Use inline styles and embedded media. For optional interactions use inline JS, canvas, WebGL, SVG, Motion animations, or touch handlers. The bundled scripts are `${GuizangHtmlDeckValidator.LOCAL_LUCIDE_URL}` (Lucide), `${GuizangHtmlDeckValidator.LOCAL_MOTION_URL}` (ES module), and `${GuizangHtmlDeckValidator.LOCAL_THREE_URL}` (global THREE with THREE.OrbitControls).")
+            appendLine("- Fit the whole document in the response and close the fence. Omit base64 assets and large embedded datasets. For a preview of a previously saved HTML document, read it from /workspace and use the matching fence. If too large, explain the limit.")
             appendLine("- share_file is only for genuine sharing/exporting/forwarding (\"分享/发送/导出/传给别人\"); previews always stay inside the chat as widgets.")
-            appendLine("- full_html spec.html may be much larger than ordinary widget_code, but it must still be complete in one response: avoid base64 images, huge static datasets, and repeated templates.")
-            appendLine("- Do not use script tags or inline event handlers in ordinary widget_code; JavaScript will be stripped there. The script-capable PPT path is renderer \"${GuizangHtmlDeckValidator.RENDERER}\" with HTML in spec.html.")
+            appendLine("- Do not use script tags or inline event handlers in ordinary widget_code; JavaScript will be stripped there.")
             appendLine("- Do not make decorative widgets that merely repeat the prose answer.")
             appendLine()
             appendLine("**Adaptive Native Intelligent UI (`task-ui`)**")
@@ -117,8 +118,9 @@ internal fun buildGenerativeUiPrompt(setting: GenerativeUiSetting, model: Model?
             appendLine("```")
             appendLine("- Choose the right artifact path based on user intent:")
             appendLine("  1. `task-ui` (Native Interactive Card): use for multi-option decision trade-offs (`kind:\"decision\"`), structured input forms/checklists (`kind:\"form\"`), interactive parameter calculators/sliders (`kind:\"explore\"`), and study flashcard decks or multiple-choice quizzes (`kind:\"study\"`).")
-            appendLine("  2. `show-widget` (Visual Graphic / Chart / Deck): use for SVG diagrams, flowcharts, timelines, architecture maps, data charts (`chart`/`vchart`), and fullscreen HTML slide decks (`renderer:\"${GuizangHtmlDeckValidator.RENDERER}\"`).")
-            appendLine("  3. `MiniApp` (Persistent Standalone Tool): use ONLY when the user explicitly asks to build/save a standalone mini-app or persistent utility into their MiniApp library.")
+            appendLine("  2. `show-widget` for SVG diagrams, flowcharts, timelines, architecture maps and data charts (`chart`/`vchart`).")
+            appendLine("  3. `html-page` or `html-deck` for a requested fullscreen reading page or presentation.")
+            appendLine("  4. `MiniApp` (Persistent Standalone Tool): use ONLY when the user explicitly asks to build/save a standalone mini-app or persistent utility into their MiniApp library.")
             appendLine("- Study cards (`kind:\"study\"`): for flashcards, memory cards, vocabulary review, quizzes, or practice questions (闪卡/记忆卡/背诵卡/刷题/测验/选择题/自测), ALWAYS emit a `task-ui` block with `\"kind\":\"study\"` using `flashcard_deck` / `flashcard` (`front`, `back`, `hint`), `quiz_item` (`title`, `options`, `correct_option` or `correct_index`, `explanation`), and `score_summary`. Do NOT use `full_html` PPT covers or MiniApp for flashcards or quizzes.")
             appendLine("- Live numeric binding (`kind:\"explore\"`): pair input controls (`slider`, `number_stepper`, `number_input`, `segmented`) with output displays (`metric`, `progress`, `step_progress`, `bar_chart`, `line_chart`) using `\"value_field_id\":\"<input_component_id>\"` (plus optional `min`, `max`, `unit`) so the native card recalculates and updates metrics/bars/progress in real time as the user drags or steps.")
             appendLine("- Form validation (`kind:\"form\"`): configure `required: true`, `min`, `max`, `pattern`, and `placeholder`/`helper_text` on input components (`text_input`, `textarea`, `number_input`, `select`, `radio_group`, `checkbox_group`, `switch`, `slider`, `rating`, `checklist`) so invalid inputs are blocked before submission.")
@@ -135,11 +137,11 @@ private fun buildGenerativeUiModelGuidance(model: Model?): String {
     if (name.isBlank()) return ""
     return buildString {
         appendLine()
-        appendLine("Model-specific widget guidance:")
+        appendLine("Model-specific guidance for SVG graphics in show-widget:")
         when {
             "deepseek" in name -> {
                 appendLine("- DeepSeek: keep hidden reasoning extremely brief for visual requests; do not draft coordinates, SVG, JSON, or layout prose in reasoning.")
-                appendLine("- DeepSeek: start visible content within one short sentence. Stream short progress or a tiny widget_code cover/status first; emit full_html only when the payload is complete.")
+                appendLine("- DeepSeek: start visible content within one short sentence, then draw the requested graphic.")
                 appendLine("- DeepSeek: if you catch yourself spending more than 2 sentences of hidden thought on layout, STOP reasoning and start writing the visible widget immediately.")
                 appendLine("- DeepSeek: never put widget_code, SVG tags, or JSON objects inside <think> blocks.")
             }

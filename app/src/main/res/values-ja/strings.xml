@@ -2034,7 +2034,6 @@
   <string name="generative_widget_low_power">低消費電力</string>
   <string name="generative_widget_next_slide">次のスライド</string>
   <string name="generative_widget_open_interactive_chart">▶ インタラクティブチャートを開く</string>
-  <string name="generative_widget_open_live_presentation">▶ Live プレゼンテーションを開く</string>
   <string name="generative_widget_open_presentation">▶ プレゼンテーションを開く</string>
   <string name="generative_widget_pack_failed">パッケージ化に失敗しました</string>
   <string name="generative_widget_pack_full_html">完全な HTML をパッケージ化中…</string>
@@ -2506,11 +2505,12 @@
   <string name="council_room_debug_title">Council Room デバッグ</string>
   <string name="generative_widget_core_chart_label">チャート</string>
   <string name="generative_widget_core_default_series_name">値</string>
-  <string name="generative_widget_core_full_html_deck_badge">HTML デッキ</string>
-  <string name="generative_widget_core_full_html_deck_meta">Canvas · モーション · 全画面デッキ</string>
-  <string name="generative_widget_core_full_html_deck_title">完全な HTML デッキ</string>
+  <string name="generative_widget_core_full_html_deck_title">HTML 文書</string>
+  <string name="generative_widget_html_slides">HTML プレゼンテーション</string>
+  <string name="generative_widget_html_page">インタラクティブページ</string>
+  <string name="generative_widget_fullscreen_read">タップして全画面で読む</string>
   <string name="generative_widget_core_generating">生成中</string>
-  <string name="generative_widget_core_incomplete_full_html_message">ビジュアルプレビューが未完成のため、未完了の HTML コンテンツを非表示にしました。再生成するか、内容を短くしてください。</string>
+  <string name="generative_widget_core_incomplete_full_html_message">このページをプレビューできません。もう一度生成してください。</string>
   <string name="generative_widget_core_invalid_spec_shape">%1$s: spec の形式が無効です</string>
   <string name="generative_widget_core_more_slides">他に %1$d ページ…</string>
   <string name="generative_widget_core_no_renderable_data">%1$s: 描画可能なデータがありません</string>
@@ -2617,11 +2617,10 @@
   <string name="generative_widget_core_switching_to_visible_output">可視出力モードに切り替えてビジュアライゼーションを生成中...</string>
   <string name="generative_widget_core_action_prompt_without_title">前の生成 UI に基づいて続行します: %1$s</string>
   <string name="generative_widget_full_html_readme_cover_svg">- `cover.svg`: チャットプレビュー用の任意のカバーです。</string>
-  <string name="generative_widget_full_html_readme_index_html">- `index.html`: Motion One と Lucide の URL をローカルファイルに書き換えた完全な HTML デッキです。</string>
+  <string name="generative_widget_full_html_readme_index_html">ブラウザーで `index.html` を開いて閲覧できます。</string>
   <string name="generative_widget_full_html_readme_lucide_js">- `assets/lucide.min.js`: Lucide の同梱ランタイムです。</string>
   <string name="generative_widget_full_html_readme_motion_js">- `assets/motion.min.js`: Motion One の同梱ランタイムです。</string>
   <string name="generative_widget_full_html_readme_three_js">- `assets/three.min.js`: three.js の同梱ランタイムです（OrbitControls を含む）。</string>
-  <string name="generative_widget_full_html_readme_remote_assets">- デッキが参照していて閲覧環境にネットワーク接続がある場合、リモート画像やフォントも読み込まれることがあります。</string>
   <string name="generative_widget_slides_default_title">AmberAgent スライド</string>
   <string name="html_asset_markdown_title">Markdown プレビュー</string>
   <string name="tool_activity_bilibili_hot_videos">Bilibili 人気動画を表示</string>

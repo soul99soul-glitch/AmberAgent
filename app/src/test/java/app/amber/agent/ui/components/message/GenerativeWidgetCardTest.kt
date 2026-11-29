@@ -2,6 +2,8 @@ package app.amber.feature.ui.components.message
 
 import app.amber.core.ai.generative.GuizangHtmlDeckValidator
 import app.amber.core.settings.GenerativeUiSetting
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,6 +16,16 @@ class GenerativeWidgetCardTest {
         assertTrue(shouldRenderRichWidgetRenderer("slides", setting))
         assertTrue(shouldRenderRichWidgetRenderer(GuizangHtmlDeckValidator.RENDERER, setting))
         assertFalse(shouldRenderRichWidgetRenderer("vchart", setting))
+    }
+
+    @Test
+    fun documentCoverKeepsScalableIllustrationsAndMovesFixedTextToCompose() {
+        val settings = GenerativeUiSetting()
+        val picture = """<svg viewBox="0 0 240 60"><circle cx="30" cy="30" r="20"/></svg>"""
+        assertEquals(picture, fullHtmlCoverIllustration(picture, settings))
+        assertNull(fullHtmlCoverIllustration("", settings))
+        assertNull(fullHtmlCoverIllustration("""<svg width="600"><circle r="20"/></svg>""", settings))
+        assertNull(fullHtmlCoverIllustration("""<svg viewBox="0 0 240 60"><text>Q3 发布计划和本次讨论的重点</text></svg>""", settings))
     }
 
     @Test

@@ -2139,7 +2139,6 @@ Pending candidates: %1$d · recent events: %2$d.</string>
   <string name="generative_widget_low_power">Low power</string>
   <string name="generative_widget_next_slide">Next slide</string>
   <string name="generative_widget_open_interactive_chart">▶ Open interactive chart</string>
-  <string name="generative_widget_open_live_presentation">▶ Open live presentation</string>
   <string name="generative_widget_open_presentation">▶ Open presentation</string>
   <string name="generative_widget_pack_failed">Packaging failed</string>
   <string name="generative_widget_pack_full_html">Packaging full HTML…</string>
@@ -2611,11 +2610,12 @@ Rule of thumb: “Make it moving” → @writer. “Translate this announcement�
   <string name="council_room_debug_title">Council Room debug</string>
   <string name="generative_widget_core_chart_label">chart</string>
   <string name="generative_widget_core_default_series_name">Value</string>
-  <string name="generative_widget_core_full_html_deck_badge">FULL HTML DECK</string>
-  <string name="generative_widget_core_full_html_deck_meta">Canvas · Motion · fullscreen deck</string>
-  <string name="generative_widget_core_full_html_deck_title">Full HTML Deck</string>
+  <string name="generative_widget_core_full_html_deck_title">HTML document</string>
+  <string name="generative_widget_html_slides">HTML presentation</string>
+  <string name="generative_widget_html_page">Interactive page</string>
+  <string name="generative_widget_fullscreen_read">Tap to read full screen</string>
   <string name="generative_widget_core_generating">Generating</string>
-  <string name="generative_widget_core_incomplete_full_html_message">The visual preview was incomplete, so unfinished HTML content was hidden. Please regenerate or shorten the content.</string>
+  <string name="generative_widget_core_incomplete_full_html_message">This document could not be previewed. Try generating it again.</string>
   <string name="generative_widget_core_invalid_spec_shape">%1$s: invalid spec shape</string>
   <string name="generative_widget_core_more_slides">%1$d more pages…</string>
   <string name="generative_widget_core_no_renderable_data">%1$s: no renderable data</string>
@@ -2722,11 +2722,10 @@ Rule of thumb: “Make it moving” → @writer. “Translate this announcement�
   <string name="generative_widget_core_switching_to_visible_output">Switching to visible output mode to generate a visualization...</string>
   <string name="generative_widget_core_action_prompt_without_title">Based on the previous generative UI, continue processing: %1$s</string>
   <string name="generative_widget_full_html_readme_cover_svg">- `cover.svg`: Optional chat preview cover.</string>
-  <string name="generative_widget_full_html_readme_index_html">- `index.html`: Full HTML deck, with Motion One and Lucide URLs rewritten to local files.</string>
+  <string name="generative_widget_full_html_readme_index_html">Open `index.html` in a browser to view the document.</string>
   <string name="generative_widget_full_html_readme_lucide_js">- `assets/lucide.min.js`: Bundled Lucide runtime.</string>
   <string name="generative_widget_full_html_readme_motion_js">- `assets/motion.min.js`: Bundled Motion One runtime.</string>
   <string name="generative_widget_full_html_readme_three_js">- `assets/three.min.js`: Bundled three.js runtime (with OrbitControls).</string>
-  <string name="generative_widget_full_html_readme_remote_assets">- Remote images/fonts may still load if the deck references them and the viewer has network access.</string>
   <string name="generative_widget_slides_default_title">AmberAgent Slides</string>
   <string name="html_asset_markdown_title">Markdown Preview</string>
   <string name="tool_activity_bilibili_hot_videos">Browse Bilibili hot videos</string>

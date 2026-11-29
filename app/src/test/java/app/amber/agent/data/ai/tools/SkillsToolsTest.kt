@@ -73,7 +73,8 @@ class SkillsToolsTest {
         )
 
         assertTrue(prompt.contains("guizang-social-card-skill SPECIAL MOBILE ADAPTER"))
-        assertTrue(prompt.contains("renderer:\"full_html\""))
+        assertTrue(prompt.contains("use one `html-deck` fence"))
+        assertFalse(prompt.contains("spec.html"))
         assertTrue(prompt.contains("<div id=\"deck\">"))
         assertTrue(prompt.contains("<section class=\"slide social-card poster xhs\">"))
         assertTrue(prompt.contains("Preview and export are separate"))
@@ -89,9 +90,10 @@ class SkillsToolsTest {
         )
 
         assertTrue(prompt.contains("guizang-ppt-skill SPECIAL MOBILE ADAPTER"))
-        assertTrue(prompt.contains("renderer:\"full_html\""))
+        assertTrue(prompt.contains("deliver the presentation in one `html-deck` fence"))
+        assertFalse(prompt.contains("spec.html"))
         assertTrue(prompt.contains("<div id=\"deck\">"))
-        assertTrue(prompt.contains("<section class=\"slide ...\""))
+        assertTrue(prompt.contains("<section class=\"slide\">"))
         assertTrue(prompt.contains("Skill: guizang-ppt-skill  (references/layouts.md)"))
     }
 
@@ -105,6 +107,8 @@ class SkillsToolsTest {
 
         assertFalse(prompt.contains("guizang-ppt-skill SPECIAL MOBILE ADAPTER"))
         assertFalse(prompt.contains("guizang-social-card-skill SPECIAL MOBILE ADAPTER"))
+        assertTrue(prompt.contains("`html-page`"))
+        assertTrue(prompt.contains("<article>"))
     }
 
     private fun skillMd(name: String): String = """

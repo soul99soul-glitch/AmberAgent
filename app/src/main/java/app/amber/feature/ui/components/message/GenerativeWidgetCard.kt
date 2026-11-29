@@ -7,8 +7,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Surface
@@ -20,10 +24,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -39,6 +46,13 @@ import app.amber.core.font.SlidesFontRepository
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.context.LocalSettings
 import app.amber.feature.ui.context.LocalToaster
+import app.amber.feature.ui.pages.chat.LocalChatTheme
+import com.composables.icons.lucide.ArrowRight
+import com.composables.icons.lucide.BookOpen
+import com.composables.icons.lucide.FileArchive
+import com.composables.icons.lucide.Layers
+import com.composables.icons.lucide.Lucide
+import org.jsoup.Jsoup
 import org.koin.compose.koinInject
 
 @Composable
@@ -48,6 +62,11 @@ fun GenerativeWidgetCard(
     isStreaming: Boolean = !widget.complete,
     onAction: (String) -> Unit = {},
 ) {
+
+    if (widget.renderer == GuizangHtmlDeckValidator.RENDERER) {
+        FullHtmlDocumentCard(widget, modifier, isStreaming, onAction)
+        return
+    }
 
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -71,18 +90,6 @@ fun GenerativeWidgetCard(
             .joinToString("|")
             .ifBlank { "widget-${widget.widgetCode.hashCode()}" }
     }
-    val revealIdentity = remember(widget.title, widget.renderer) {
-        "${widget.renderer.ifBlank { "widget" }}:${widget.title.orEmpty()}"
-    }
-    val fullHtmlRevealState = remember(revealIdentity) { UIGenerationRevealState("full-html:$revealIdentity") }
-    var fullHtmlRevealPending by remember(revealIdentity) { mutableStateOf(false) }
-    LaunchedEffect(isStreaming, widget.complete, widget.renderer) {
-        if (widget.renderer == GuizangHtmlDeckValidator.RENDERER &&
-            fullHtmlRevealState.update(isStreaming = isStreaming || !widget.complete, complete = widget.complete)
-        ) {
-            fullHtmlRevealPending = true
-        }
-    }
     var showExpanded by remember { mutableStateOf(false) }
     val canOpenExpanded = sanitized.status == GenerativeWidgetSanitizeStatus.READY &&
         (widget.complete || sanitized.html.length >= WIDGET_MIN_PARTIAL_RENDER_CHARS)
@@ -93,15 +100,13 @@ fun GenerativeWidgetCard(
             html = sanitized.html,
             setting = settings,
             onDismissRequest = { showExpanded = false },
-            initialFullscreen = widget.renderer == "slides" || widget.renderer == GuizangHtmlDeckValidator.RENDERER,
-            generationRevealRequested = fullHtmlRevealPending,
-            onGenerationRevealConsumed = { fullHtmlRevealPending = false },
+            initialFullscreen = widget.renderer == "slides",
         )
     }
 
     // 画板风 widget 卡片: 底色用 chatTheme.widgetCanvas (比 bg 略深, 暗色略浅), 默认无描边;
     // 若主题显式给了 widgetCanvasBorder 才画 1dp 描边.
-    val chatTheme = app.amber.feature.ui.pages.chat.LocalChatTheme.current
+    val chatTheme = LocalChatTheme.current
     val widgetSurfaceColor = chatTheme.widgetCanvas.takeIf { it.isSpecified } ?: MaterialTheme.colorScheme.surface
     val widgetBorder = chatTheme.widgetCanvasBorder
         .takeIf { it.alpha > 0f }
@@ -157,7 +162,7 @@ fun GenerativeWidgetCard(
                             html = sanitized.html,
                             setting = settings,
                             streaming = !widget.complete,
-                            liveStreaming = isStreaming && widget.renderer != GuizangHtmlDeckValidator.RENDERER,
+                            liveStreaming = isStreaming,
                             complete = widget.complete,
                             widgetKey = widgetKey,
                             onTap = { showExpanded = true },
@@ -199,7 +204,7 @@ fun GenerativeWidgetCard(
                     onAction = onAction,
                 )
             }
-            if (widget.complete && widget.renderer in setOf("vchart", "slides", GuizangHtmlDeckValidator.RENDERER) &&
+            if (widget.complete && widget.renderer in setOf("vchart", "slides") &&
                 widget.specJson != null && canOpenExpanded
             ) {
                 FlowRow(
@@ -215,34 +220,23 @@ fun GenerativeWidgetCard(
                         Text(
                             text = when (widget.renderer) {
                                 "slides" -> stringResource(R.string.generative_widget_open_presentation)
-                                GuizangHtmlDeckValidator.RENDERER -> stringResource(R.string.generative_widget_open_live_presentation)
                                 else -> stringResource(R.string.generative_widget_open_interactive_chart)
                             },
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             style = MaterialTheme.typography.labelMedium,
                         )
                     }
-                    if (widget.renderer == "slides" || widget.renderer == GuizangHtmlDeckValidator.RENDERER) {
+                    if (widget.renderer == "slides") {
                         Surface(
                             onClick = {
                                 scope.launch {
-                                    if (widget.renderer == GuizangHtmlDeckValidator.RENDERER) {
-                                        shareGuizangDeckArchive(
-                                            context = context,
-                                            title = widget.title,
-                                            specJson = widget.specJson,
-                                            coverHtml = sanitized.html,
-                                            toaster = toaster,
-                                        )
-                                    } else {
-                                        shareSlidesDeckArchive(
-                                            context = context,
-                                            title = widget.title,
-                                            specJson = widget.specJson,
-                                            coverHtml = sanitized.html,
-                                            toaster = toaster,
-                                        )
-                                    }
+                                    shareSlidesDeckArchive(
+                                        context = context,
+                                        title = widget.title,
+                                        specJson = widget.specJson,
+                                        coverHtml = sanitized.html,
+                                        toaster = toaster,
+                                    )
                                 }
                             },
                             shape = RoundedCornerShape(6.dp),
@@ -266,6 +260,139 @@ fun GenerativeWidgetCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun FullHtmlDocumentCard(
+    widget: GenerativeWidgetSegment.Widget,
+    modifier: Modifier,
+    isStreaming: Boolean,
+    onAction: (String) -> Unit,
+) {
+    val revealState = remember(widget.title) { UIGenerationRevealState("full-html:${widget.title.orEmpty()}") }
+    var revealPending by remember(widget.title) { mutableStateOf(false) }
+    LaunchedEffect(isStreaming, widget.complete) {
+        if (revealState.update(isStreaming || !widget.complete, widget.complete)) revealPending = true
+    }
+    if (!widget.complete) {
+        GenerativeWidgetLoading(modifier)
+        return
+    }
+    val specJson = widget.specJson
+    val kind = remember(specJson) { specJson?.let { GuizangHtmlDeckValidator.validateSpecJson(it).kind } }
+    if (kind == null || specJson == null) {
+        Text(
+            text = stringResource(R.string.generative_widget_core_incomplete_full_html_message),
+            modifier = modifier,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        return
+    }
+
+    val settings = LocalSettings.current.agentRuntime.generativeUi
+    val cover = remember(widget.widgetCode, settings) { fullHtmlCoverIllustration(widget.widgetCode, settings) }
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val scope = rememberCoroutineScope()
+    val theme = LocalChatTheme.current
+    val isDeck = kind == GuizangHtmlDeckValidator.DocumentKind.SLIDES
+    val format = stringResource(
+        if (isDeck) R.string.generative_widget_html_slides else R.string.generative_widget_html_page,
+    )
+    val openLabel = stringResource(R.string.generative_widget_fullscreen_read)
+    var expanded by remember { mutableStateOf(false) }
+    if (expanded) {
+        ExpandedGenerativeWidgetDialog(
+            widget = widget,
+            html = cover.orEmpty(),
+            setting = settings,
+            onDismissRequest = { expanded = false },
+            initialFullscreen = true,
+            generationRevealRequested = revealPending,
+            onGenerationRevealConsumed = { revealPending = false },
+            documentKind = kind,
+        )
+    }
+
+    Surface(
+        modifier = modifier.fillMaxWidth().clickable(onClickLabel = openLabel, role = Role.Button) { expanded = true },
+        color = theme.paper,
+        contentColor = theme.ink,
+        border = BorderStroke(1.dp, theme.hair),
+        shape = RoundedCornerShape(14.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(shape = RoundedCornerShape(6.dp), color = theme.accentSoft, contentColor = theme.accentDeep) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(if (isDeck) Lucide.Layers else Lucide.BookOpen, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Text(format, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            widget.title?.takeIf { it.isNotBlank() }?.let { title ->
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            cover?.let {
+                SafeGenerativeWidgetWebView(
+                    html = it,
+                    setting = settings,
+                    streaming = false,
+                    widgetKey = it.toStableWidgetKeyFragment(),
+                    onTap = { expanded = true },
+                )
+            }
+            widget.description?.takeUnless { it == widget.title }?.let { description ->
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = theme.inkSoft,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (settings.enableActions && widget.actions.isNotEmpty()) {
+                GenerativeWidgetActions(widget, onAction)
+            }
+            HorizontalDivider(color = theme.hair)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Lucide.ArrowRight, contentDescription = null, tint = theme.accent, modifier = Modifier.size(16.dp))
+                Text(
+                    text = openLabel,
+                    modifier = Modifier.weight(1f).padding(start = 8.dp),
+                    color = theme.accentDeep,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                IconButton(onClick = {
+                    scope.launch {
+                        shareGuizangDeckArchive(context, widget.title, specJson, cover.orEmpty(), toaster)
+                    }
+                }) {
+                    Icon(Lucide.FileArchive, contentDescription = stringResource(R.string.generative_widget_share_zip))
+                }
+            }
+        }
+    }
+}
+
+/** SVG text uses fixed positions and cannot wrap with the chat width or the system font scale. */
+internal fun fullHtmlCoverIllustration(code: String, settings: GenerativeUiSetting): String? {
+    val clean = GenerativeWidgetSanitizer.sanitize(code, settings)
+    if (clean.status != GenerativeWidgetSanitizeStatus.READY) return null
+    val root = Jsoup.parseBodyFragment(clean.html).body().children().singleOrNull() ?: return null
+    return clean.html.takeIf {
+        root.normalName() == "svg" && root.hasAttr("viewBox") && root.selectFirst("text, tspan, foreignObject") == null
     }
 }
 
@@ -305,7 +432,7 @@ private fun GenerativeWidgetActions(
 
 @Composable
 fun GenerativeWidgetLoading(modifier: Modifier = Modifier) {
-    val chatTheme = app.amber.feature.ui.pages.chat.LocalChatTheme.current
+    val chatTheme = LocalChatTheme.current
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),

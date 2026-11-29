@@ -2034,7 +2034,6 @@
   <string name="generative_widget_low_power">저전력</string>
   <string name="generative_widget_next_slide">다음 슬라이드</string>
   <string name="generative_widget_open_interactive_chart">▶ 대화형 차트 열기</string>
-  <string name="generative_widget_open_live_presentation">▶ Live 프레젠테이션 열기</string>
   <string name="generative_widget_open_presentation">▶ 프레젠테이션 열기</string>
   <string name="generative_widget_pack_failed">패키징 실패</string>
   <string name="generative_widget_pack_full_html">전체 HTML 패키징 중…</string>
@@ -2506,11 +2505,12 @@
   <string name="council_room_debug_title">Council Room 디버그</string>
   <string name="generative_widget_core_chart_label">차트</string>
   <string name="generative_widget_core_default_series_name">값</string>
-  <string name="generative_widget_core_full_html_deck_badge">전체 HTML 덱</string>
-  <string name="generative_widget_core_full_html_deck_meta">Canvas · 모션 · 전체 화면 덱</string>
-  <string name="generative_widget_core_full_html_deck_title">전체 HTML 덱</string>
+  <string name="generative_widget_core_full_html_deck_title">HTML 문서</string>
+  <string name="generative_widget_html_slides">HTML 프레젠테이션</string>
+  <string name="generative_widget_html_page">인터랙티브 웹 페이지</string>
+  <string name="generative_widget_fullscreen_read">눌러서 전체 화면으로 읽기</string>
   <string name="generative_widget_core_generating">생성 중</string>
-  <string name="generative_widget_core_incomplete_full_html_message">시각화 미리보기가 완성되지 않아 완료되지 않은 HTML 콘텐츠를 숨겼습니다. 다시 생성하거나 내용을 줄여 주세요.</string>
+  <string name="generative_widget_core_incomplete_full_html_message">이 페이지를 미리 볼 수 없습니다. 다시 생성해 주세요.</string>
   <string name="generative_widget_core_invalid_spec_shape">%1$s: 잘못된 spec 형식</string>
   <string name="generative_widget_core_more_slides">외 %1$d페이지…</string>
   <string name="generative_widget_core_no_renderable_data">%1$s: 렌더링 가능한 데이터 없음</string>
@@ -2617,11 +2617,10 @@
   <string name="generative_widget_core_switching_to_visible_output">가시적 출력 모드로 전환하여 시각화를 생성하는 중...</string>
   <string name="generative_widget_core_action_prompt_without_title">이전 생성형 UI를 바탕으로 계속 처리: %1$s</string>
   <string name="generative_widget_full_html_readme_cover_svg">- `cover.svg`: 선택 사항인 채팅 미리보기 표지입니다.</string>
-  <string name="generative_widget_full_html_readme_index_html">- `index.html`: Motion One 및 Lucide URL을 로컬 파일로 바꾼 전체 HTML 덱입니다.</string>
+  <string name="generative_widget_full_html_readme_index_html">브라우저에서 `index.html`을 열어 문서를 읽을 수 있습니다.</string>
   <string name="generative_widget_full_html_readme_lucide_js">- `assets/lucide.min.js`: 번들된 Lucide 런타임입니다.</string>
   <string name="generative_widget_full_html_readme_motion_js">- `assets/motion.min.js`: 번들된 Motion One 런타임입니다.</string>
   <string name="generative_widget_full_html_readme_three_js">- `assets/three.min.js`: 번들된 three.js 런타임입니다(OrbitControls 포함).</string>
-  <string name="generative_widget_full_html_readme_remote_assets">- 덱에서 원격 이미지/글꼴을 참조하고 뷰어가 네트워크에 연결되어 있으면 계속 로드될 수 있습니다.</string>
   <string name="generative_widget_slides_default_title">AmberAgent 슬라이드</string>
   <string name="html_asset_markdown_title">Markdown 미리보기</string>
   <string name="tool_activity_bilibili_hot_videos">Bilibili 인기 동영상 보기</string>

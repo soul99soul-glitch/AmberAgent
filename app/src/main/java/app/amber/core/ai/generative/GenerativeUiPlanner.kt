@@ -17,7 +17,7 @@ import app.amber.core.settings.GenerativeUiSetting
  *  - **`generate_image` tool call** — best for photographic, painted,
  *    illustrated, textured imagery. Aesthetic content where vector code
  *    can't fake depth / lighting / texture.
- *  - **renderer show-widget for slides** — multi-slide presentations.
+ *  - **HTML document fences** — multi-slide presentations or scrollable reading pages.
  *
  * Layer 1 (strong keywords) deterministically classifies obvious requests
  * either way. Layer 3 (the AMBIGUOUS prompt) gives the model criteria to
@@ -30,13 +30,11 @@ enum class VisualRoute {
     /** Strong photographic / artistic signal — call generate_image (if available). Keep tools enabled. */
     IMAGE_GEN,
 
-    /**
-     * Strong "this is a multi-slide presentation" signal — emit show-widget
-     * renderer/spec. Different prompt from DIAGRAM_WIDGET because the
-     * renderer path explicitly DOES want a renderer/spec block, not an
-     * inline SVG.
-     */
+    /** A requested presentation, including the explicit slides shortcut. */
     SLIDES,
+
+    /** An explicitly requested scrollable webpage or mobile briefing. */
+    READABLE_PAGE,
 
     /**
      * Strong interactive task card signal (study flashcards/quiz, multi-option
@@ -115,18 +113,18 @@ object GenerativeUiPlanner {
                     }
                 }
 
-                VisualRoute.SLIDES -> {
+                VisualRoute.SLIDES, VisualRoute.READABLE_PAGE -> {
                     if (toolMediated) {
-                        appendLine("The user asked for a presentation/deck but also requested tools, skills, subagents, files, or external context.")
-                        appendLine("Use the requested tool/skill/subagent first. Do NOT create a widget for routing, progress, plan, or status summaries.")
-                        appendLine("After the real tool/skill/subagent result exists, the final artifact must be one full_html show-widget deck preview in the chat. Do NOT turn the deck into a MiniApp, a standalone webpage, or an ordinary HTML widget.")
-                    } else {
-                        appendLine("The user asked for a multi-slide presentation / deck. Emit one show-widget with renderer \"${GuizangHtmlDeckValidator.RENDERER}\" and a complete HTML deck in spec.html, NOT an inline SVG.")
+                        appendLine("Use the requested tools or skills to collect the source material first. Do NOT create a widget for routing, progress, plan, or status summaries.")
                     }
-                    appendLine("All PPT/deck HTML previews use renderer \"${GuizangHtmlDeckValidator.RENDERER}\". This is the single full-featured HTML path for normal decks and guizang-style dynamic PPTs.")
-                    appendLine("For full_html, spec.html must use `<div id=\"deck\">` with `<section class=\"slide ...\">` pages and AmberAgent local Motion/Lucide runtime URLs when those libraries are needed, not CDN scripts.")
-                    appendLine("Pick a sensible deck length (4-8 slides) unless the user specified a count. Use a complete HTML document with CSS and any needed inline JS.")
-                    appendLine("Keep slide content concise; each slide is one idea.")
+                    if (route == VisualRoute.SLIDES) {
+                        appendLine("Deliver the presentation as one ```html-deck fence containing the complete HTML document.")
+                        appendLine("""Use <div id="deck"> with one <section class="slide"> per idea. Support touch paging and keep each slide legible on a phone.""")
+                    } else {
+                        appendLine("Deliver the reading page as one ```html-page fence containing the complete HTML document.")
+                        appendLine("Use a single vertically scrolling <main> or <article>, descriptive headings, and wrapping text. Allow long sections to grow with their content.")
+                    }
+                    appendLine("Write raw HTML inside the fence with a descriptive <title> and visible heading. Amber creates the chat cover. Use self-contained styles and only bundled runtime scripts.")
                 }
 
                 VisualRoute.TASK_UI -> {
@@ -149,7 +147,7 @@ object GenerativeUiPlanner {
                         appendLine("  1. Call `generate_image` for photographic / painted / textured imagery (landscapes, characters, posters, illustrations, concept art).")
                     }
                     appendLine("  2. Emit a show-widget SVG for diagrams, charts, schematics, simple icons, line-art logos.")
-                    appendLine("  3. Emit a show-widget renderer for slides if multi-slide presentation is the right form.")
+                    appendLine("  3. Use a complete html-deck or html-page document only if the user requested a presentation or reading page.")
                     appendLine("  4. Emit a `task-ui` block if the user wants an interactive decision card, form, parameter explorer, or study flashcards/quiz.")
                     appendLine("Use the subject and any style cues in the request to decide. If genuinely 50/50, ask once: \"Would you like a vector sketch (precise, editable) or a generated image (rich texture, more realistic)?\"")
                     if (toolMediated) {
@@ -186,9 +184,9 @@ object GenerativeUiPlanner {
         if (text.isBlank()) return GenerativeUiWidgetRequirement.None
         val route = classifyRoute(text)
         return when (route) {
-            VisualRoute.SLIDES -> GenerativeUiWidgetRequirement(
+            VisualRoute.SLIDES, VisualRoute.READABLE_PAGE -> GenerativeUiWidgetRequirement(
                 required = true,
-                expectSlides = true,
+                expectSlides = route == VisualRoute.SLIDES,
                 expectFullHtmlDeck = true,
             )
 
@@ -244,20 +242,11 @@ object GenerativeUiPlanner {
             STYLE_MODIFIER_REGEX.containsMatchIn(lower)
         val diagramStrong = DIAGRAM_STRONG_KEYWORDS.any { it in lower } ||
             DIAGRAM_STRONG_REGEX.containsMatchIn(lower)
-        val guizangDeckStrong = GUIZANG_DECK_KEYWORDS.any { it in lower }
-        val slidesStrong = SLIDES_STRONG_KEYWORDS.any { it in lower } ||
-            SLIDES_STRONG_REGEX.containsMatchIn(lower) ||
-            guizangDeckStrong
         val taskUiStrong = TASK_UI_STRONG_KEYWORDS.any { it in lower } ||
             TASK_UI_STRONG_REGEX.containsMatchIn(lower)
 
-        // Slides win over diagram/image when explicitly named — "5 张幻灯片"
-        // means a deck, not an SVG diagram, even if a diagram word slipped
-        // in. Guizang is always a deck runtime request; for other slide
-        // requests, image-gen still wins if a paint-style word is present
-        // ("油画风格的演示稿" reads as a single art piece).
-        if (guizangDeckStrong) return VisualRoute.SLIDES
-        if (slidesStrong && !imageGenStrong && !taskUiStrong) return VisualRoute.SLIDES
+        if (GUIZANG_DECK_KEYWORDS.any { it in lower }) return VisualRoute.SLIDES
+        if (!taskUiStrong) requestedDocumentRoute(lower)?.let { return it }
         if (taskUiStrong && !imageGenStrong && !diagramStrong) return VisualRoute.TASK_UI
 
         return when {
@@ -318,7 +307,8 @@ object GenerativeUiPlanner {
             "读取",
             "搜索",
             "联网",
-            "网页",
+            "浏览网页",
+            "打开网页",
             "网址",
             "http://",
             "https://",
@@ -414,19 +404,56 @@ object GenerativeUiPlanner {
         RegexOption.IGNORE_CASE,
     )
 
-    /** Slide / deck / presentation terms — explicit multi-slide signal. */
-    private val SLIDES_STRONG_KEYWORDS = listOf(
-        "幻灯片", "ppt", "slide deck", "presentation deck", "演示文稿", "演示稿",
+    private val GUIZANG_DECK_KEYWORDS = listOf("guizang", "归藏")
+    private val DOCUMENT_CLAUSE_BREAK = Regex("""[，,。.!！?？;；\n]+""")
+    private val DOCUMENT_CREATION = Regex(
+        """制作|生成|创建|输出|(?:整理|总结|汇总)(?:成|为|一份)|转(?:换)?(?:成|为)|[做写]成?|""" +
+            """\b(?:create|generate|make|build|write|draft|design|prepare)\b|\b(?:turn|convert|transform|summari[sz]e)\b.{1,60}?\b(?:into|as|to)\b""",
     )
-    private val GUIZANG_DECK_KEYWORDS = listOf(
-        "guizang",
-        "guizang-ppt",
-        "归藏",
+    private val DOCUMENT_FORMAT = Regex(
+        """(幻灯片|演示文稿|演示稿|演示|(?<![a-z0-9])(?:pptx?|powerpoint|slide\s*decks?|slides?|presentations?|decks?)(?![a-z0-9]))|""" +
+            """阅读页(?:面)?|网页|html\s*(?:页面|文档)|简报|(?<![a-z0-9])(?:web\s*pages?|reading\s+pages?|briefings?)(?![a-z0-9])""",
     )
-    private val SLIDES_STRONG_REGEX = Regex(
-        """\b(slide\s*deck|presentation\s+deck|powerpoint)\b""",
-        RegexOption.IGNORE_CASE,
+    // A topic can be anything ("新品发布会 PPT", "product launch deck"). Stop if the verb
+    // already governs another deliverable or another action introduces the referenced file.
+    private val OTHER_REQUESTED_OBJECT = Regex(
+        """(?:一封|一条|一段|回复|回信|邮件|问问|询问|看看|查查|提到|查阅)|""" +
+            """\b(?:reply|response|e?mail|message|ask|discuss|check)\b""",
     )
+    // Require an instruction directed at the assistant, including a source/conversion
+    // clause ("把…整理成") or a follow-up action ("看完后做"). A reported action
+    // such as "他们正在制作 PPT" does not establish an output requirement.
+    private val DOCUMENT_REQUEST_LEAD = Regex(
+        """(?:^|请你?|麻烦你?|帮我|帮忙|给我|为我|我想(?:要你?)?|我需要你|你能否|能不能|可不可以|可以|顺便|直接|最后|然后|再|后|并|先|""" +
+            """\b(?:please|can you|could you|would you|then))\s*(?:(?:把|将|用|根据|按|基于|针对|结合|为|这些|这份|以上|上面).{1,64})?$""",
+    )
+    private val DOCUMENT_MENTION_CONTEXT = Regex(
+        """不要|不必|不用|无需|别|不想|如何|怎么|怎样|\b(?:how (?:to|do|can|should)|do not|don't|did (?:he|she|they))\b""",
+    )
+    private val DOCUMENT_REFERENCE_SUFFIX = Regex(
+        """^\s*(?:讨论群|群|的|进度|教程|步骤|方法|软件|工具|封面|大纲|提纲|回复|怎么|如何|(?:discussion|group|progress|tutorial|outline|cover)\b)""",
+    )
+
+    /** Match the output of a creation/conversion verb within the same clause as the format. */
+    private fun requestedDocumentRoute(text: String): VisualRoute? {
+        if (!DOCUMENT_FORMAT.containsMatchIn(text)) return null
+        for (clause in DOCUMENT_CLAUSE_BREAK.split(text)) {
+            val request = clause.trim()
+            for (verb in DOCUMENT_CREATION.findAll(request)) {
+                val lead = request.substring(0, verb.range.first)
+                if (!DOCUMENT_REQUEST_LEAD.containsMatchIn(lead) || DOCUMENT_MENTION_CONTEXT.containsMatchIn(lead)) continue
+                val output = request.substring(verb.range.last + 1)
+                if (output.trimStart().firstOrNull() in listOf('了', '的', '过')) continue
+                val format = DOCUMENT_FORMAT.findAll(output).firstOrNull {
+                    val before = output.substring(0, it.range.first)
+                    val after = output.substring(it.range.last + 1)
+                    !OTHER_REQUESTED_OBJECT.containsMatchIn(before) && !DOCUMENT_REFERENCE_SUFFIX.containsMatchIn(after)
+                } ?: continue
+                return if (format.groups[1] != null) VisualRoute.SLIDES else VisualRoute.READABLE_PAGE
+            }
+        }
+        return null
+    }
 
     /**
      * Strong interactive task-card terms (study flashcards / quiz, decision cards,
@@ -450,15 +477,10 @@ object GenerativeUiPlanner {
      * Generic visual verbs that don't pin down medium. Match these last —
      * everything here routes to AMBIGUOUS_VISUAL so the model can decide
      * based on full context.
-     *
-     * `演示 / 汇报` were left in despite FP risk ("向领导汇报") because the
-     * downstream prompt asks the model to clarify before committing to a
-     * visual artifact — low harm.
      */
     private val GENERIC_VISUAL_KEYWORDS = listOf(
         "画一下", "画一个", "画个", "画出", "画一张", "画一幅",
         "可视化", "做一张图", "做张图", "生成一张图", "生成张图",
-        "简报", "演示",
     )
     private val GENERIC_VISUAL_REGEX = Regex(
         """\b(draw|sketch|chart|graph|visualize|visualise|plot)\b""",

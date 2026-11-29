@@ -10,6 +10,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -66,6 +69,7 @@ fun ExpandedGenerativeWidgetDialog(
     initialFullscreen: Boolean = false,
     generationRevealRequested: Boolean = false,
     onGenerationRevealConsumed: () -> Unit = {},
+    documentKind: GuizangHtmlDeckValidator.DocumentKind? = null,
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -78,7 +82,7 @@ fun ExpandedGenerativeWidgetDialog(
     val isGuizangRenderer = widget.renderer == GuizangHtmlDeckValidator.RENDERER
     val isRichRenderer = shouldRenderRichWidgetRenderer(widget.renderer, setting)
     val isSlidesRenderer = widget.renderer == "slides"
-    val isPresentationRenderer = isSlidesRenderer || isGuizangRenderer
+    val isDocumentRenderer = isSlidesRenderer || isGuizangRenderer
 
     Dialog(
         onDismissRequest = onDismissRequest,
@@ -116,10 +120,14 @@ fun ExpandedGenerativeWidgetDialog(
                 shadowElevation = if (isFullscreen) 0.dp else 12.dp,
             ) {
                 Column(
-                    modifier = Modifier.padding(if (isFullscreen) 0.dp else 12.dp),
+                    modifier = if (isFullscreen && isGuizangRenderer) {
+                        Modifier.windowInsetsPadding(WindowInsets.displayCutout)
+                    } else {
+                        Modifier.padding(if (isFullscreen) 0.dp else 12.dp)
+                    },
                     verticalArrangement = Arrangement.spacedBy(if (isFullscreen) 0.dp else 10.dp),
                 ) {
-                    val headerCompact = isFullscreen && isPresentationRenderer
+                    val headerCompact = isFullscreen && isDocumentRenderer
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -131,7 +139,10 @@ fun ExpandedGenerativeWidgetDialog(
                     ) {
                         Text(
                             text = widget.title?.takeIf { it.isNotBlank() }
-                                ?: stringResource(R.string.generative_widget_card_title),
+                                ?: stringResource(
+                                    if (isGuizangRenderer) R.string.generative_widget_core_full_html_deck_title
+                                    else R.string.generative_widget_card_title,
+                                ),
                             style = if (headerCompact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -139,7 +150,7 @@ fun ExpandedGenerativeWidgetDialog(
                             modifier = Modifier.weight(1f),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        if (widget.specJson != null && isPresentationRenderer) {
+                        if (widget.specJson != null && isDocumentRenderer) {
                             IconButton(
                                 onClick = {
                                     scope.launch {
@@ -180,7 +191,8 @@ fun ExpandedGenerativeWidgetDialog(
                                     )
                                     return@IconButton
                                 }
-                                val isPresentation = isPresentationRenderer && widget.specJson != null
+                                val isPresentation = widget.specJson != null &&
+                                    (isSlidesRenderer || documentKind == GuizangHtmlDeckValidator.DocumentKind.SLIDES)
                                 if (isPresentation) {
                                     scope.launch {
                                         captureSlidesToJpg(

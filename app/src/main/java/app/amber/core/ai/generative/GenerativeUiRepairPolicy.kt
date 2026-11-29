@@ -1,38 +1,21 @@
 package app.amber.core.ai.generative
 
 import app.amber.ai.core.MessageRole
+import app.amber.ai.provider.Model
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal const val GENERATIVE_UI_REASONING_ONLY_FALLBACK_MS = 5_000L
-internal const val GENERATIVE_UI_REASONING_ONLY_FALLBACK_CHARS = 800
-private const val MEANINGFUL_TEXT_MIN_CHARS = 30
-
-internal class GenerativeUiReasoningOnlyStreamException : RuntimeException(
-    "Generative UI stream emitted only hidden reasoning without visible content"
-)
-
-internal class GenerativeUiInvalidWidgetStreamException(
-    val issue: String,
-) : RuntimeException("Generative UI stream completed without a valid widget: $issue")
-
 /** Widget acceptance, visible-output repair prompts and local artifact templates. */
 internal object GenerativeUiRepairPolicy {
-    fun List<UIMessage>.hasVisibleWidgetFence(copy: GenerativeWidgetCopy): Boolean =
-        lastOrNull { it.role == MessageRole.ASSISTANT }
-            ?.parts
-            ?.filterIsInstance<UIMessagePart.Text>()
-            ?.any { GenerativeWidgetParser.hasRenderableWidget(it.text, copy = copy) } == true
-
     fun List<UIMessage>.visibleWidgetIssue(
         requirement: GenerativeUiWidgetRequirement,
         copy: GenerativeWidgetCopy,
     ): String? {
         if (!requirement.required) return null
-        val content = lastOrNull { it.role == MessageRole.ASSISTANT }
+        val content = lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
             ?.parts
             ?.filterIsInstance<UIMessagePart.Text>()
             ?.joinToString("\n") { it.text }
@@ -40,25 +23,30 @@ internal object GenerativeUiRepairPolicy {
         return GenerativeWidgetParser.widgetQualityIssue(content, requirement, copy = copy)
     }
 
-    /**
-     * "Did the retry give a real answer?" — joined visible Text parts of the last
-     * assistant message, with the widget fence stripped, must contain non-trivial
-     * prose. Used to decide whether the local-fallback skeleton widget should still
-     * be appended after the second pass.
-     */
-    fun List<UIMessage>.hasMeaningfulVisibleAssistantText(): Boolean {
-        val text = lastOrNull { it.role == MessageRole.ASSISTANT }
-            ?.parts
+    fun List<UIMessage>.hasMeaningfulVisibleAssistantText(): Boolean =
+        lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.parts
             ?.filterIsInstance<UIMessagePart.Text>()
-            ?.joinToString("\n") { it.text }
-            .orEmpty()
-        // Strip any ```show-widget``` or ```task-ui``` fence so the check measures *prose*, not the
-        // widget JSON the model may have already produced.
-        val withoutWidget = text.replace(
-            Regex("```\\s*(?:show-widget|widget|generative-ui|task-ui|task_ui|intelligent-ui|intelligent_ui|adaptive-ui)[\\s\\S]*?```"),
-            "",
-        ).trim()
-        return withoutWidget.length >= MEANINGFUL_TEXT_MIN_CHARS
+            ?.any { GenerativeWidgetParser.textOutsideWidgetFences(it.text).isNotBlank() } == true
+
+    /** Keep the actual answer and tool history when the requested document could not be produced. */
+    fun List<UIMessage>.withDocumentProseOrNotice(model: Model, notice: String): List<UIMessage> {
+        val last = lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+            ?: return this + UIMessage.assistant(notice).copy(modelId = model.id)
+        val parts = last.parts.mapNotNull { part ->
+            if (part !is UIMessagePart.Text) return@mapNotNull part
+            val prose = GenerativeWidgetParser.textOutsideWidgetFences(part.text)
+            when {
+                prose == part.text -> part
+                prose.isBlank() -> null
+                else -> part.copy(text = prose.trimEnd())
+            }
+        }
+        val visible = if (parts.filterIsInstance<UIMessagePart.Text>().any { it.text.isNotBlank() }) {
+            parts
+        } else {
+            parts + UIMessagePart.Text(notice)
+        }
+        return dropLast(1) + last.copy(parts = visible)
     }
 
     fun List<UIMessage>.withGenerativeUiVisibleFallbackPrompt(
@@ -92,28 +80,17 @@ internal object GenerativeUiRepairPolicy {
                 Do not put `task-ui` JSON inside hidden reasoning, and do not use `full_html` PPT covers or MiniApp for flashcards/quizzes.
             """.trimIndent()
         }
-        if (requirement.expectFullHtmlDeck) {
+        if (requirement.expectFullHtmlDeck || requirement.expectSlides) {
+            val format = if (requirement.expectSlides) {
+                "使用 html-deck 围栏，正文为包含 <div id=\"deck\"> 和 <section class=\"slide\"> 的横滑幻灯片。"
+            } else {
+                "使用 html-page 围栏，正文为用 <main> 或 <article> 排版、可竖向滚动的手机阅读页。"
+            }
             return """
-                **Visible Full HTML Deck Repair**
-                The previous output did not produce a valid full_html deck: $issue
-                Reply in visible content immediately with exactly one fenced `show-widget` JSON block, but do not begin the block until the full JSON can be completed in this response. Do not output a MiniApp, standalone webpage, generic HTML app, Markdown-only answer, or hidden-only reasoning.
-                Required JSON shape:
-                - `renderer` must be `"${GuizangHtmlDeckValidator.RENDERER}"`.
-                - `widget_code` is only a static SVG cover preview.
-                - `spec.html` is the full live deck HTML as one JSON string.
-                - `spec.html` must contain `<div id="deck">` and one or more `<section class="slide ...">` pages.
-                - Scripts may only use `${GuizangHtmlDeckValidator.LOCAL_MOTION_URL}`, `${GuizangHtmlDeckValidator.LOCAL_LUCIDE_URL}`, and `${GuizangHtmlDeckValidator.LOCAL_THREE_URL}`. Do not use CDN script URLs.
-                - Preserve the requested PPT/deck content and style; keep the JSON valid, complete, and compact enough to fit. Never emit partial spec.html.
-            """.trimIndent()
-        }
-        if (requirement.expectSlides) {
-            return """
-                **Visible Slide Deck Repair**
-                The previous output did not produce a valid deck card: $issue
-                Reply in visible content immediately with exactly one fenced `show-widget` JSON block, but do not begin the block until the full JSON can be completed in this response. Do not output a MiniApp, standalone webpage, generic HTML app, Markdown-only answer, or hidden-only reasoning.
-                Use renderer `"${GuizangHtmlDeckValidator.RENDERER}"`.
-                Put a complete mobile-readable HTML deck in `spec.html` with `<div id="deck">` and `<section class="slide ...">` pages.
-                Keep the deck concise and the JSON valid. Never emit partial spec.html.
+                上一次回复未生成所需的完整文档（$issue）。请根据已有材料补全。
+                $format
+                在可见回复中直接写入完整 HTML，设置有意义的 title 和首个标题，并闭合围栏。
+                只使用内嵌素材或 Amber 自带的离线资源。如果材料不足，请在正文中如实说明。
             """.trimIndent()
         }
         return """
@@ -135,13 +112,12 @@ internal object GenerativeUiRepairPolicy {
 
     fun List<UIMessage>.withLocalGenerativeUiFallbackWidget(
         baseMessages: List<UIMessage>,
-        model: app.amber.ai.provider.Model,
+        model: Model,
         requirement: GenerativeUiWidgetRequirement = GenerativeUiWidgetRequirement.None,
     ): List<UIMessage> {
         val labels = fallbackWidgetLabels(baseMessages)
         val fallbackText = when {
             requirement.expectTaskUi -> buildLocalTaskUiFallbackWidget(labels)
-            requirement.expectFullHtmlDeck || requirement.expectSlides -> buildLocalFullHtmlDeckFallbackWidget(labels)
             else -> buildLocalGenerativeUiFallbackWidget(labels)
         }
         val lastAssistantIndex = indexOfLast { it.role == MessageRole.ASSISTANT }
@@ -265,66 +241,4 @@ internal object GenerativeUiRepairPolicy {
         ```
         """.trimIndent()
     }
-
-
-    private fun buildLocalFullHtmlDeckFallbackWidget(labels: List<String>): String {
-        val safeLabels = labels.ifEmpty { listOf("演示预览", "结构", "要点", "结论") }.take(4)
-        val title = safeLabels.first().take(24).ifBlank { "演示预览" }
-        val html = buildString {
-            appendLine("<!DOCTYPE html>")
-            appendLine("<html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
-            appendLine("<style>")
-            appendLine("html,body{margin:0;width:100%;height:100%;background:#f8fafc;color:#111827;font-family:-apple-system,BlinkMacSystemFont,'Noto Sans SC',sans-serif;overflow:hidden}")
-            appendLine("#deck{width:100vw;height:100vh;display:flex;overflow-x:auto;scroll-snap-type:x mandatory;touch-action:pan-x}")
-            appendLine(".slide{min-width:100vw;height:100vh;box-sizing:border-box;padding:9vh 8vw;scroll-snap-align:start;display:flex;flex-direction:column;justify-content:center;gap:22px}")
-            appendLine(".slide:nth-child(odd){background:#0f172a;color:#f8fafc}.kicker{font-size:13px;letter-spacing:.18em;text-transform:uppercase;color:#38bdf8}.title{font-size:clamp(34px,9vw,84px);line-height:1.02;font-weight:800}.body{font-size:clamp(18px,4vw,34px);line-height:1.45;max-width:760px}.rule{width:88px;height:6px;background:#ef4444}")
-            appendLine("</style></head><body><div id=\"deck\">")
-            safeLabels.forEachIndexed { index, label ->
-                val safe = escapeHtml(label)
-                appendLine("<section class=\"slide ${if (index == 0) "dark" else "light"}\" data-slide=\"${index + 1}\">")
-                appendLine("<div class=\"kicker\">FULL HTML DECK</div><div class=\"rule\"></div>")
-                appendLine("<div class=\"title\">$safe</div>")
-                appendLine("<div class=\"body\">${if (index == 0) "移动端可左右滑动浏览。" else safe}</div>")
-                appendLine("</section>")
-            }
-            appendLine("</div><script>window.__pipeAdvance=function(){return false};window.__setLowPowerMode=function(){}</script></body></html>")
-        }
-        val cover = """
-            <svg width="100%" viewBox="0 0 680 220" xmlns="http://www.w3.org/2000/svg">
-              <rect width="680" height="220" rx="16" fill="#0f172a"/>
-              <rect x="32" y="30" width="616" height="160" rx="10" fill="none" stroke="#38bdf8" stroke-width="2"/>
-              <text x="54" y="72" font-size="13" letter-spacing="3" fill="#7dd3fc">FULL HTML DECK</text>
-              <text x="54" y="126" font-size="30" font-weight="800" fill="#f8fafc">${escapeHtml(title)}</text>
-              <text x="54" y="164" font-size="15" fill="#cbd5e1">fallback live deck preview</text>
-            </svg>
-        """.trimIndent()
-        val widget = buildJsonObject {
-            put("title", title)
-            put("renderer", GuizangHtmlDeckValidator.RENDERER)
-            put("widget_code", cover)
-            put(
-                "spec",
-                buildJsonObject {
-                    put("title", title)
-                    put("html", html)
-                    put("source", "amberagent-fallback")
-                    put("allowRemoteImages", true)
-                    put("allowRemoteFonts", true)
-                }
-            )
-        }
-        return """
-        ```show-widget
-        $widget
-        ```
-        """.trimIndent()
-    }
-
-    private fun escapeHtml(value: String): String =
-        value
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
-
 }

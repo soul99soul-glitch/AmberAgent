@@ -4,6 +4,7 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.settings.GenerativeUiSetting
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -128,9 +129,9 @@ class GenerativeUiPlannerTest {
         )
 
         assertTrue(prompt.contains("Do NOT create a widget for routing, progress, plan, or status summaries."))
-        assertTrue(prompt.contains("final artifact must be one full_html show-widget deck preview"))
-        assertTrue(prompt.contains("Do NOT turn the deck into a MiniApp"))
-        assertTrue(prompt.contains("renderer \"full_html\""))
+        assertTrue(prompt.contains("```html-deck"))
+        assertTrue(prompt.contains("complete HTML document"))
+        assertFalse(prompt.contains("spec.html"))
     }
 
     @Test
@@ -144,8 +145,7 @@ class GenerativeUiPlannerTest {
             messages = listOf(userMessage("用 guizang skill 做一个演示")),
         )
 
-        assertTrue(prompt.contains("renderer \"full_html\""))
-        assertTrue(prompt.contains("Do NOT turn the deck into a MiniApp"))
+        assertTrue(prompt.contains("```html-deck"))
         assertTrue(requirement.required)
         assertTrue(requirement.expectSlides)
         assertTrue(requirement.expectFullHtmlDeck)
@@ -163,11 +163,87 @@ class GenerativeUiPlannerTest {
         val prompt = GenerativeUiPlanner.buildPrompt(setting = setting, messages = messages)
         val requirement = GenerativeUiPlanner.widgetRequirement(setting = setting, messages = messages)
 
-        assertTrue(prompt.contains("renderer \"full_html\""))
+        assertTrue(prompt.contains("```html-deck"))
         assertTrue(prompt.contains("""<div id="deck">"""))
         assertTrue(requirement.required)
         assertTrue(requirement.expectSlides)
         assertTrue(requirement.expectFullHtmlDeck)
+    }
+
+    @Test
+    fun referencesToDocumentsInChatAreProse() {
+        val setting = GenerativeUiSetting(enabled = true)
+        for (text in listOf(
+            "宝宝，赵大哥进 Q3 PPT 讨论群看董思伽那几条",
+            "帮我看下群里 PPT 进度",
+            "他发了个 PPT 怎么回",
+            "读一下演示文稿里的结论",
+            "他正在制作 PPT，帮我问问进度",
+            "怎么做一份 PPT？",
+            "不要做 PPT，给我说说思路",
+            "别帮我做一份幻灯片",
+            "写一段回复给 Q3 PPT 讨论群",
+            "帮我生成一条回复问问 PPT 进展",
+            "给我写一封邮件讨论 PPT",
+            "帮我做个总结看看这个 PPT",
+            "Write a reply about the quarterly presentation",
+            "写一份关于 PPT 的文字评价",
+            "请查一下上周的简报和阅读网页",
+            "How do I create a slide deck?",
+        )) {
+            val messages = listOf(userMessage(text))
+            assertEquals(text, VisualRoute.PROSE, GenerativeUiPlanner.classifyRoute(text))
+            assertEquals(text, GenerativeUiWidgetRequirement.None, GenerativeUiPlanner.widgetRequirement(setting, messages))
+        }
+    }
+
+    @Test
+    fun explicitRequestsForPresentationsRequireSlides() {
+        val setting = GenerativeUiSetting(enabled = true)
+        for (text in listOf(
+            "做份 PPT",
+            "做份 Q3 项目汇报 PPT",
+            "请帮我做一份新品发布会 PPT",
+            "Draft a product launch deck",
+            "写一份 Q3 项目汇报幻灯片",
+            "进群看完后把结论整理成 5 页演示文稿",
+            "制作一个演示",
+            "Please create a PowerPoint",
+            "Turn these notes into a slide deck",
+            "[ROUTE:slides] 讨论进度",
+            "用 guizang",
+        )) {
+            assertEquals(text, VisualRoute.SLIDES, GenerativeUiPlanner.classifyRoute(text))
+            val requirement = GenerativeUiPlanner.widgetRequirement(setting, listOf(userMessage(text)))
+            assertTrue(text, requirement.required && requirement.expectFullHtmlDeck && requirement.expectSlides)
+        }
+    }
+
+    @Test
+    fun readingRequestsProduceScrollableDocuments() {
+        val setting = GenerativeUiSetting(enabled = true)
+        for (text in listOf(
+            "生成适合阅读的网页",
+            "把群聊总结成网页",
+            "帮我把 PPT 转成适合手机阅读的简报",
+            "做个阅读页",
+            "把群聊整理成一份竖屏信息简报",
+            "以上讨论整理成一个 HTML 页面",
+            "生成一份介绍 PPT 的阅读网页",
+            "给我写一份关于 PPT 的阅读页",
+            "不要做 PPT，请把资料整理成阅读页",
+            "Can you make a readable web page?",
+        )) {
+            val messages = listOf(userMessage(text))
+            assertEquals(text, VisualRoute.READABLE_PAGE, GenerativeUiPlanner.classifyRoute(text))
+            val requirement = GenerativeUiPlanner.widgetRequirement(setting, messages)
+            assertTrue(text, requirement.required && requirement.expectFullHtmlDeck)
+            assertFalse(text, requirement.expectSlides)
+            val prompt = GenerativeUiPlanner.buildPrompt(setting, messages)
+            assertTrue(text, prompt.contains("```html-page"))
+            assertFalse(text, prompt.contains("```html-deck"))
+        }
+        assertFalse(GenerativeUiPlanner.isToolMediatedRequest("生成适合阅读的网页"))
     }
 
     @Test

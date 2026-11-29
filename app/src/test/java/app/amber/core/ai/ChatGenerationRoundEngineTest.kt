@@ -24,6 +24,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.util.ImageEncodingException
 import app.amber.core.agent.runtime.AgentEventPayload
 import app.amber.core.agent.runtime.AgentEventWriter
+import app.amber.core.ai.generative.GenerativeWidgetCopy
 import app.amber.core.ai.transformers.MessageTransformer
 import app.amber.core.ai.transformers.OcrTransformer
 import app.amber.feature.chat.api.ChatEventPayload
@@ -532,6 +533,83 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
         )
         assertEquals(sha256Hex(params.tools.map { it.name }.sorted().joinToString("\n")), snapshot.toolCatalogDigest)
         assertEquals(params.tools.size, snapshot.exposedToolCount)
+    }
+
+    @Test
+    fun `reading a PPT discussion keeps the answer without a repair request`() = runBlocking {
+        val answer = "群里这几条是在核对跑分，董思伽关心的是换机意愿。"
+        for (stream in listOf(false, true)) {
+            val gateway = ScriptedGateway(listOf(ScriptedGateway.Attempt(listOf(completeChunk(answer)))))
+            val model = visionModel()
+            val turn = request(
+                model, widgetSettings(model, providerSetting(model)),
+                listOf(UIMessage.user("宝宝，赵大哥进 Q3 PPT 讨论群看董思伽那几条")), stream = stream,
+            )
+            var finalMessages = emptyList<UIMessage>()
+            engine(gateway).generateRound(turn) { finalMessages = it.messages }
+            assertEquals(answer, finalMessages.assistantText())
+            assertEquals(1, gateway.received.size)
+            assertEquals(null, turn.processingStatus.value)
+        }
+    }
+
+    @Test
+    fun `failed document repair keeps readable prose from the adopted attempt`() = runBlocking {
+        val incomplete = "```html-page\n<main><h1>简报</h1><p>未完成"
+        val summary = "群里还在核对数据，周五前更新。"
+        val repaired = "核对结果分三部分，优先确认换机意愿。"
+        for (stream in listOf(false, true)) {
+            for ((repair, expected) in listOf(incomplete to summary, "$repaired\n$incomplete" to repaired)) {
+                val gateway = ScriptedGateway(listOf(
+                    ScriptedGateway.Attempt(listOf(completeChunk(summary, "stop"))),
+                    ScriptedGateway.Attempt(listOf(completeChunk(repair, "length"))),
+                ))
+                val model = visionModel()
+                val turn = request(
+                    model, widgetSettings(model, providerSetting(model)),
+                    listOf(UIMessage.user("把群聊总结成网页")), stream = stream,
+                )
+                var finalMessages = emptyList<UIMessage>()
+                val outcome = engine(gateway).generateRound(turn) { finalMessages = it.messages }
+                assertEquals(2, gateway.received.size)
+                assertTrue(gateway.received.last().any { "html-page" in it.toText() })
+                assertEquals(expected, finalMessages.assistantText())
+                assertEquals(expected == repaired, outcome.outputLimitReached)
+            }
+        }
+    }
+
+    @Test
+    fun `an interrupted document repair preserves the first answer and its finish reason`() = runBlocking {
+        val answer = "目前只收到了两组数据，第三组还在核对。"
+        val model = visionModel()
+        val gateway = ScriptedGateway(listOf(
+            ScriptedGateway.Attempt(listOf(completeChunk(answer, "length"))),
+            ScriptedGateway.Attempt(emptyList(), java.net.SocketException("connection reset")),
+        ))
+        val turn = request(
+            model, widgetSettings(model, providerSetting(model)), listOf(UIMessage.user("做份 PPT")), stream = true,
+        )
+        var finalMessages = emptyList<UIMessage>()
+        val outcome = engine(gateway).generateRound(turn) { finalMessages = it.messages }
+        assertTrue(outcome.outputLimitReached)
+        assertEquals(answer, finalMessages.assistantText())
+        assertEquals(2, gateway.received.size)
+    }
+
+    @Test
+    fun `two incomplete decks yield an honest notice without a synthetic artifact`() = runBlocking {
+        val incomplete = "```html-deck\n<div id='deck'><section class='slide'>"
+        val model = visionModel()
+        val gateway = ScriptedGateway(List(2) { ScriptedGateway.Attempt(listOf(completeChunk(incomplete))) })
+        val turn = request(
+            model, widgetSettings(model, providerSetting(model)), listOf(UIMessage.user("做份 PPT")), stream = true,
+        )
+        var finalMessages = emptyList<UIMessage>()
+        engine(gateway).generateRound(turn) { finalMessages = it.messages }
+        val text = finalMessages.assistantText()
+        assertEquals(GenerativeWidgetCopy.from(context).incompleteFullHtmlMessage, text)
+        assertFalse("FULL HTML DECK" in text || "fallback live deck preview" in text)
     }
 
     @Test
