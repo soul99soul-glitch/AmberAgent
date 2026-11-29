@@ -3,6 +3,9 @@ package app.amber.feature.ui.pages.chat
 import androidx.compose.runtime.Immutable
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
+import app.amber.ai.ui.MESSAGE_REACTION_WHITELIST
+import app.amber.ai.ui.PROACTIVE_MESSAGE_REACTION_WHITELIST
 import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
@@ -124,6 +127,12 @@ fun canOfferQuoteReply(
     return !isCloudHost || (cloudSupportsReplyRef && message.hasCloudAnchor(conversationId, gatewayId))
 }
 
+internal fun UIMessage.bubbleReactionChoices(): List<String> = when (role) {
+    MessageRole.USER -> listOfNotNull(reactions[MESSAGE_REACTION_ACTOR_USER]?.emoji)
+    MessageRole.ASSISTANT -> if (hasProactiveSignal) PROACTIVE_MESSAGE_REACTION_WHITELIST else MESSAGE_REACTION_WHITELIST
+    else -> emptyList()
+}
+
 fun canOfferBubbleReaction(
     message: UIMessage,
     isCloudHost: Boolean,
@@ -132,7 +141,7 @@ fun canOfferBubbleReaction(
     gatewayId: String?,
 ): Boolean {
     return isCloudHost && cloudSupportsReaction &&
-        (message.role == MessageRole.USER || message.role == MessageRole.ASSISTANT) &&
+        message.bubbleReactionChoices().isNotEmpty() &&
         message.hasCloudAnchor(conversationId, gatewayId)
 }
 

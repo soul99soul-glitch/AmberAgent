@@ -1,6 +1,7 @@
 package app.amber.feature.macgateway
 
 import app.amber.agent.data.db.dao.ProactiveCardDao
+import app.amber.ai.ui.MessageReplyTo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -19,7 +20,7 @@ class CloudProactiveRepository internal constructor(
     private val connectionProviderOverride: (() -> MacGatewayConnection?)?,
     private val generationProviderOverride: (() -> Long)?,
     private val activeConversationIdProviderOverride: (() -> String?)?,
-    private val sendCloudMainMessageOverride: (suspend (conversationId: String, text: String) -> Boolean)?,
+    private val sendCloudMainMessageOverride: (suspend (conversationId: String, text: String, replyTo: MessageReplyTo?) -> Boolean)?,
     private val receipts: ProactiveDeliveryReceipts = ProactiveDeliveryReceipts(dao, null),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
@@ -64,12 +65,13 @@ class CloudProactiveRepository internal constructor(
 
         val client = resolveClient(connection, generation) ?: return null
         val event = try {
-            client.proactiveSignal(trimmed)
+            client.proactiveSignal(trimmed, request.conversationId)
         } catch (_: MacGatewayException.NotFound) {
             return null
         } ?: return null
 
         if (currentGeneration() != generation || currentConnection() != connection || event.proactive?.signalId != trimmed) return null
+        if (event.privateAudienceOnly && event.conversationId != request.conversationId) return null
         return ProactiveCard.fromEventOrNull(
             event = event,
             gatewayId = connection.gatewayId,
@@ -79,21 +81,19 @@ class CloudProactiveRepository internal constructor(
     }
 
     /**
-     * Submits user feedback for [signalId] and mirrors `feedback_state` locally on success.
+     * Submits feedback in the card's original scope and mirrors public card feedback locally.
      * HTTP 200 with `applied=false` (already applied on server) is treated as idempotent success.
      */
     suspend fun sendFeedback(
-        gatewayId: String,
-        signalId: String,
+        card: ProactiveCard,
         action: ProactiveFeedbackAction,
-        deviceId: String,
         snoozeMinutes: Int? = null,
         muteHours: Int? = null,
     ): Boolean {
-        val trimmedSignalId = signalId.trim()
+        val trimmedSignalId = card.signalId.trim()
         if (!ProactiveContract.isValidSignalId(trimmedSignalId)) return false
         val connection = currentConnection() ?: return false
-        if (connection.gatewayId != gatewayId || connection.deviceId != deviceId) return false
+        if (connection.gatewayId != card.gatewayId || connection.deviceId != card.deviceId) return false
 
         val generationBefore = currentGeneration()
         val client = resolveClient(connection, generationBefore) ?: return false
@@ -103,6 +103,7 @@ class CloudProactiveRepository internal constructor(
                 action = action.wire,
                 snoozeMinutes = snoozeMinutes,
                 muteHours = muteHours,
+                conversationId = card.privateReplyTo?.conversationId,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -112,20 +113,20 @@ class CloudProactiveRepository internal constructor(
         if (!result.ok) return false
         if (currentGeneration() != generationBefore) return false
 
-        receipts.feedback(gatewayId, deviceId, trimmedSignalId, action.wire)
+        if (card.privateReplyTo == null) receipts.feedback(card.gatewayId, card.deviceId, trimmedSignalId, action.wire)
         return true
     }
 
     /**
-     * Hands a proactive card to the normal cloud main-dialogue flow.
-     * Uses `checkPrompt` when present, otherwise `"关于这条主动提醒「{title}」，请帮我处理：\n\n" + text.take(600)`.
+     * Private cards are handled by reference in their original conversation.
      * Only reports `replied` feedback after the cloud main message submission is accepted.
      */
     suspend fun act(
         card: ProactiveCard,
         conversationId: String? = null,
     ): Boolean {
-        val targetConversationId = conversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val targetConversationId = card.privateReplyTo?.conversationId
+            ?: conversationId?.trim()?.takeIf { it.isNotEmpty() }
             ?: currentActiveConversationId()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return false
         val generation = currentGeneration()
@@ -135,7 +136,7 @@ class CloudProactiveRepository internal constructor(
         if (prompt.isBlank()) return false
 
         val accepted = try {
-            submitCloudMainMessage(targetConversationId, prompt, generation)
+            submitCloudMainMessage(targetConversationId, prompt, generation, card.privateReplyTo)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -144,12 +145,7 @@ class CloudProactiveRepository internal constructor(
         if (!accepted) return false
 
         runCatching {
-            sendFeedback(
-                gatewayId = card.gatewayId,
-                signalId = card.signalId,
-                deviceId = card.deviceId,
-                action = ProactiveFeedbackAction.REPLIED,
-            )
+            sendFeedback(card, ProactiveFeedbackAction.REPLIED)
         }
         return true
     }
@@ -191,10 +187,10 @@ class CloudProactiveRepository internal constructor(
         requireClient().proactiveCancelWakeup(id)
     }
 
-    private suspend fun submitCloudMainMessage(conversationId: String, text: String, generation: Long): Boolean {
-        sendCloudMainMessageOverride?.let { return it(conversationId, text) }
+    private suspend fun submitCloudMainMessage(conversationId: String, text: String, generation: Long, replyTo: MessageReplyTo?): Boolean {
+        sendCloudMainMessageOverride?.let { return it(conversationId, text, replyTo) }
         val repo = gateway ?: return false
-        val submission = repo.sendCloudMessage(conversationId = conversationId, text = text, expectedConnectionGeneration = generation)
+        val submission = repo.sendCloudMessage(conversationId = conversationId, text = text, replyTo = replyTo, expectedConnectionGeneration = generation)
         return submission.error == null && !submission.eventId.isNullOrBlank()
     }
 

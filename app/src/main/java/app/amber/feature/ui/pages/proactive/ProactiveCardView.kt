@@ -223,35 +223,27 @@ internal fun TimelineProactiveCardItem(
         },
         onSnooze = { target ->
             repository?.sendFeedback(
-                gatewayId = target.gatewayId,
-                deviceId = target.deviceId,
-                signalId = target.signalId,
+                card = target,
                 action = ProactiveFeedbackAction.SNOOZE,
                 snoozeMinutes = DEFAULT_SNOOZE_MINUTES,
             ) ?: false
         },
         onMute = { target ->
             repository?.sendFeedback(
-                gatewayId = target.gatewayId,
-                deviceId = target.deviceId,
-                signalId = target.signalId,
+                card = target,
                 action = ProactiveFeedbackAction.MUTE_TOPIC,
                 muteHours = DEFAULT_MUTE_HOURS,
             ) ?: false
         },
         onPositiveReaction = { target ->
             repository?.sendFeedback(
-                gatewayId = target.gatewayId,
-                deviceId = target.deviceId,
-                signalId = target.signalId,
+                card = target,
                 action = ProactiveFeedbackAction.OPENED,
             ) ?: false
         },
         onNegativeReaction = { target ->
             repository?.sendFeedback(
-                gatewayId = target.gatewayId,
-                deviceId = target.deviceId,
-                signalId = target.signalId,
+                card = target,
                 action = ProactiveFeedbackAction.DISMISS,
             ) ?: false
         },
@@ -260,7 +252,7 @@ internal fun TimelineProactiveCardItem(
     val fallbackSignal = localDetailSignalId
     if (fallbackSignal != null && repository != null) {
         ProactiveDetailSheet(
-            request = ProactiveDetailRequest(fallbackSignal, card.gatewayId, card.deviceId),
+            request = ProactiveDetailRequest(fallbackSignal, card.gatewayId, card.deviceId, conversationId),
             conversationId = conversationId,
             repository = repository,
             onDismiss = { localDetailSignalId = null },

@@ -1182,8 +1182,8 @@ open class MemoryRepository(
 
     /**
      * `resetRequired` recovery: after full pull from `since = 0`, marks any sync-eligible active
-     * local record whose `uid` is unknown to the cloud as `dirty = true` (`syncedRev = 0`) so it
-     * will be re-pushed in the follow-up pass. Never modifies `MemoryEntity.revision`.
+     * local record missing from the snapshot dirty. Preserve its last synced revision so the
+     * server can distinguish a pruned tombstone from a never-synced UID.
      */
     suspend fun markUnknownLocalMemoriesDirtyForReset(knownRemoteUids: Set<String>): Int = withMemoryWriter {
         var marked = 0
@@ -1198,7 +1198,7 @@ open class MemoryRepository(
                 memoryDAO.updateSyncMetadata(
                     id = entity.id,
                     uid = uid,
-                    syncedRev = 0L,
+                    syncedRev = entity.syncedRev,
                     dirty = true,
                 )
                 marked++

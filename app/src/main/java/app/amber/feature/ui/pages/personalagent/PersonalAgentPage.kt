@@ -168,7 +168,7 @@ fun PersonalAgentPage(
 
     CompositionLocalProvider(
         LocalProactiveCardDetailOpener provides { signalId ->
-            proactiveDeepLinkInbox.submit(signalId, activeConnection?.gatewayId, activeConnection?.deviceId)
+            proactiveDeepLinkInbox.submit(signalId, activeConnection?.gatewayId, activeConnection?.deviceId, resolvedId)
         },
     ) {
         Box(modifier = Modifier.fillMaxSize()) {

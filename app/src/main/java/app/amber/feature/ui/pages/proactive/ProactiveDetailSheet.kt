@@ -100,19 +100,17 @@ fun ProactiveDetailSheet(
             loadSignal = { repository.loadSignal(request) },
             sendOpenedFeedback = { card ->
                 repository.sendFeedback(
-                    gatewayId = card.gatewayId,
-                    deviceId = card.deviceId,
-                    signalId = card.signalId,
+                    card = card,
                     action = ProactiveFeedbackAction.OPENED,
                 )
             },
         )
     }
 
-    var retryTick by remember(signalId) { mutableIntStateOf(0) }
-    var loadState by remember(signalId) { mutableStateOf<ProactiveDetailLoadState>(ProactiveDetailLoadState.Loading) }
+    var retryTick by remember(detailSession) { mutableIntStateOf(0) }
+    var loadState by remember(detailSession) { mutableStateOf<ProactiveDetailLoadState>(ProactiveDetailLoadState.Loading) }
 
-    LaunchedEffect(signalId, retryTick) {
+    LaunchedEffect(detailSession, retryTick) {
         loadState = ProactiveDetailLoadState.Loading
         loadState = detailSession.load(signalId)
     }
@@ -246,18 +244,14 @@ fun ProactiveDetailSheet(
                         },
                         onSnooze = { target ->
                             repository.sendFeedback(
-                                gatewayId = target.gatewayId,
-                                deviceId = target.deviceId,
-                                signalId = target.signalId,
+                                card = target,
                                 action = ProactiveFeedbackAction.SNOOZE,
                                 snoozeMinutes = DEFAULT_SNOOZE_MINUTES,
                             )
                         },
                         onMute = { target ->
                             repository.sendFeedback(
-                                gatewayId = target.gatewayId,
-                                deviceId = target.deviceId,
-                                signalId = target.signalId,
+                                card = target,
                                 action = ProactiveFeedbackAction.MUTE_TOPIC,
                                 muteHours = DEFAULT_MUTE_HOURS,
                             )

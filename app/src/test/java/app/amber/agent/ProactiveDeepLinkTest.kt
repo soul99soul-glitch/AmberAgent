@@ -49,7 +49,15 @@ class ProactiveDeepLinkTest {
     }
 
     @Test
-    fun `rejects multi-segment paths, query strings, fragments, traversal, and illegal characters`() {
+    fun `scoped private link carries the source conversation through the inbox`() {
+        val inbox = ProactiveDeepLinkInbox()
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("amber://proactive/sig_1?conversationId=source%3Achat"))
+        assertEquals("sig_1", consumeProactiveDeepLink(intent, inbox))
+        assertEquals("source:chat", inbox.pending.value?.conversationId)
+    }
+
+    @Test
+    fun `rejects multi-segment paths, invalid query strings, fragments, traversal, and illegal characters`() {
         val invalidUris = listOf(
             "",
             "amber://proactive",
@@ -58,6 +66,9 @@ class ProactiveDeepLinkTest {
             "amber://proactive/sig_1/",
             "amber://proactive//sig_1",
             "amber://proactive/sig_1?foo=bar",
+            "amber://proactive/sig_1?conversationId=",
+            "amber://proactive/sig_1?conversationId=a&conversationId=b",
+            "amber://proactive/sig_1?conversationId=a&unknown=b",
             "amber://proactive/sig_1?",
             "amber://proactive/sig_1#section",
             "amber://proactive/../secret",

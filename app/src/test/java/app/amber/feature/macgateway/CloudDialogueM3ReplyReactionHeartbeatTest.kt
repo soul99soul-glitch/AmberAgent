@@ -16,6 +16,7 @@ import app.amber.core.utils.JsonInstant
 import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import app.amber.feature.ui.pages.chat.ReplySendGuardResult
 import app.amber.feature.ui.pages.chat.canOfferBubbleReaction
+import app.amber.feature.ui.pages.chat.bubbleReactionChoices
 import app.amber.feature.ui.pages.chat.canOfferQuoteReply
 import app.amber.feature.ui.pages.chat.evaluateReplySendGuard
 import app.amber.feature.ui.pages.chat.findLoadedReplyTargetNode
@@ -756,6 +757,22 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
         assertTrue(canOfferBubbleReaction(cloudMsg, isCloudHost = true, cloudSupportsReaction = true, conversationId = convId, gatewayId = "gw"))
         assertFalse(canOfferBubbleReaction(cloudMsg, isCloudHost = true, cloudSupportsReaction = false, conversationId = convId, gatewayId = "gw"))
         assertFalse(canOfferBubbleReaction(localMsg, isCloudHost = false, cloudSupportsReaction = true, conversationId = convId, gatewayId = "gw"))
+    }
+
+    @Test
+    fun ownBubbleOnlyOffersWithdrawalOfTheUsersExistingReaction() {
+        val own = UIMessage.user("我的消息").copy(
+            originRef = MessageOriginRef("chat", "cloud-main", "event"),
+            originGatewayId = "gw",
+            reactions = mapOf(MESSAGE_REACTION_ACTOR_AGENT to MessageReactionState("🎉")),
+        )
+        assertFalse(canOfferBubbleReaction(own, true, true, "chat", "gw"))
+        assertTrue(own.bubbleReactionChoices().isEmpty())
+        val legacy = own.copy(reactions = own.reactions + (MESSAGE_REACTION_ACTOR_USER to MessageReactionState("👍")))
+        assertTrue(canOfferBubbleReaction(legacy, true, true, "chat", "gw"))
+        assertEquals(listOf("👍"), legacy.bubbleReactionChoices())
+        assertFalse(canOfferBubbleReaction(legacy, true, true, "another-chat", "gw"))
+        assertTrue("🎉" in own.copy(role = MessageRole.ASSISTANT).bubbleReactionChoices())
     }
 
     @Test

@@ -637,12 +637,13 @@ class MacGatewayClient(
         )
 
     /** `GET /v2/proactive/signals/{signalId}` — fetch a single proactive card event; returns `null` on 404. */
-    suspend fun proactiveSignal(signalId: String): CloudDialogueEvent? {
+    suspend fun proactiveSignal(signalId: String, conversationId: String? = null): CloudDialogueEvent? {
         val validSignalId = ProactiveContract.requireValidSignalId(signalId)
         val raw = try {
             send(
                 method = "GET",
                 segments = listOf("v2", "proactive", "signals", validSignalId),
+                queryParameters = conversationId?.let { mapOf("conversationId" to it) }.orEmpty(),
             )
         } catch (_: MacGatewayException.NotFound) {
             return null
@@ -656,6 +657,7 @@ class MacGatewayClient(
         action: String,
         snoozeMinutes: Int? = null,
         muteHours: Int? = null,
+        conversationId: String? = null,
     ): ProactiveFeedbackResult {
         val validSignalId = ProactiveContract.requireValidSignalId(signalId)
         val validAction = ProactiveContract.requireValidFeedbackAction(action)
@@ -668,6 +670,7 @@ class MacGatewayClient(
             send(
                 method = "POST",
                 segments = listOf("v2", "proactive", "signals", validSignalId, "feedback"),
+                queryParameters = conversationId?.let { mapOf("conversationId" to it) }.orEmpty(),
                 body = payload,
             ),
         )

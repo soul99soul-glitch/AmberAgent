@@ -502,7 +502,7 @@ class CloudProactiveCenterVMTest {
                 connectionProviderOverride = { conn },
                 generationProviderOverride = { 1L },
                 activeConversationIdProviderOverride = { "conv-cloud-main" },
-                sendCloudMainMessageOverride = { _, _ -> true },
+                sendCloudMainMessageOverride = { _, _, _ -> true },
             )
 
             val inbox = ProactiveDeepLinkInbox()
@@ -512,7 +512,7 @@ class CloudProactiveCenterVMTest {
             val session = ProactiveDetailSession(
                 loadSignal = repo::loadSignal,
                 sendOpenedFeedback = { card ->
-                    repo.sendFeedback(card.gatewayId, card.signalId, ProactiveFeedbackAction.OPENED, card.deviceId)
+                    repo.sendFeedback(card, ProactiveFeedbackAction.OPENED)
                 },
             )
 

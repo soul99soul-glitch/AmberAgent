@@ -1,6 +1,7 @@
 package app.amber.feature.macgateway
 
 import app.amber.agent.data.db.entity.ProactiveCardEntity
+import app.amber.ai.ui.MessageReplyTo
 import kotlinx.serialization.Serializable
 
 /**
@@ -338,8 +339,10 @@ data class ProactiveCard(
     val receivedAt: Long,
     val notifiedAt: Long? = null,
     val feedbackState: String? = null,
+    val privateReplyTo: MessageReplyTo? = null,
 ) {
     fun buildActPrompt(): String {
+        if (privateReplyTo != null) return "请帮我处理这条提醒"
         val explicit = meta.checkPrompt?.trim()?.takeIf { it.isNotEmpty() }
         if (explicit != null) return explicit
         return "关于这条主动提醒「${meta.title}」，请帮我处理：\n\n" +
@@ -375,6 +378,13 @@ data class ProactiveCard(
             if (!ProactiveContract.isValidSignalId(meta.signalId)) return null
             if (meta.topicKey.isBlank() || meta.category.isBlank() || meta.title.isBlank()) return null
             val resolvedEventId = event.id.ifBlank { "proactive:${meta.signalId}" }
+            val privateReplyTo = if (event.privateAudienceOnly) {
+                val source = event.conversationId?.takeIf { it.isNotBlank() } ?: return null
+                val ref = MessageReplyTo(source, event.resolvedLedgerId(), event.id, role = "assistant", targetGatewayId = gatewayId)
+                val origin = ref.toOriginRef()
+                if (!origin.isValid() || origin.isLocalLedger()) return null
+                ref
+            } else null
             return ProactiveCard(
                 gatewayId = gatewayId,
                 deviceId = deviceId,
@@ -384,6 +394,7 @@ data class ProactiveCard(
                 text = event.text.take(ProactiveContract.MAX_CARD_TEXT_LENGTH),
                 meta = meta,
                 receivedAt = receivedAt,
+                privateReplyTo = privateReplyTo,
                 notifiedAt = null,
                 feedbackState = null,
             )

@@ -58,6 +58,7 @@ import com.composables.icons.lucide.Share2
 import com.composables.icons.lucide.TextSelect
 import app.amber.agent.R
 import app.amber.feature.ui.components.ui.workspaceColors
+import app.amber.feature.ui.pages.chat.bubbleReactionChoices
 import app.amber.core.utils.toLocalString
 import app.amber.core.utils.toQuoteBlock
 
@@ -142,7 +143,7 @@ fun ChatMessageActionsSheet(
         ) {
             if (canReact && onSelectReaction != null) {
                 ChatMessageReactionPickerBar(
-                    hasProactiveSignal = message.hasProactiveSignal,
+                    choices = message.bubbleReactionChoices(),
                     currentUserEmoji = message.reactions[MESSAGE_REACTION_ACTOR_USER]?.emoji,
                     onSelectEmoji = { emoji -> dismissThen { onSelectReaction(emoji) } },
                 )

@@ -7,7 +7,8 @@ import androidx.navigation3.runtime.NavKey
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.VirtualDisplayRunNotifier
 import app.amber.feature.macgateway.ProactiveNotificationPresenter
-import app.amber.feature.macgateway.ProactiveContract
+import app.amber.feature.macgateway.CloudDialogueContract
+import app.amber.feature.macgateway.ProactiveDetailRequest
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
 import app.amber.feature.runtime.RunTerminal
 import app.amber.core.utils.base64Encode
@@ -17,22 +18,25 @@ internal const val EXTRA_OPEN_PERSONAL_AGENT = "openPersonalAgent"
 private val PROACTIVE_DEEP_LINK_REGEX = Regex("^amber://proactive/([A-Za-z0-9_-]{1,48})$")
 
 /**
- * Strictly parses `amber://proactive/<signalId>`.
- * Rejects any multi-segment path, trailing slash, query string, fragment, userinfo, port,
- * percent-encoded traversal, or illegal `signalId` character outside `^[A-Za-z0-9_-]{1,48}$`.
+ * Accepts the canonical signal link with an optional explicit conversation scope.
  */
-internal fun proactiveDeepLinkSignalIdFrom(rawUri: String?): String? {
-    if (rawUri == null) return null
-    val match = PROACTIVE_DEEP_LINK_REGEX.matchEntire(rawUri) ?: return null
-    val signalId = match.groupValues[1]
-    return signalId.takeIf { ProactiveContract.isValidSignalId(it) }
+private fun proactiveDetailFrom(uri: Uri?): ProactiveDetailRequest? {
+    if (uri == null) return null
+    val base = uri.toString().substringBefore('?')
+    val signalId = PROACTIVE_DEEP_LINK_REGEX.matchEntire(base)?.groupValues?.get(1) ?: return null
+    if (uri.fragment != null) return null
+    val conversationId = if (uri.encodedQuery != null) {
+        if (uri.queryParameterNames != setOf("conversationId")) return null
+        CloudDialogueContract.normalizeConversationId(uri.getQueryParameters("conversationId").singleOrNull()) ?: return null
+    } else null
+    return ProactiveDetailRequest(signalId, null, null, conversationId)
 }
 
-internal fun proactiveDeepLinkSignalIdFrom(uri: Uri?): String? =
-    proactiveDeepLinkSignalIdFrom(uri?.toString())
+internal fun proactiveDeepLinkSignalIdFrom(rawUri: String?): String? =
+    proactiveDetailFrom(rawUri?.let(Uri::parse))?.signalId
 
 internal fun proactiveDeepLinkSignalIdFrom(intent: Intent?): String? =
-    proactiveDeepLinkSignalIdFrom(intent?.data)
+    proactiveDetailFrom(intent?.data)?.signalId
 
 /**
  * One-shot consumer for `amber://proactive/<signalId>`: validates, clears `intent.data`,
@@ -44,11 +48,11 @@ internal fun consumeProactiveDeepLink(
     alreadyConsumed: Boolean = false,
 ): String? {
     if (alreadyConsumed || intent == null) return null
-    val signalId = proactiveDeepLinkSignalIdFrom(intent) ?: return null
+    val detail = proactiveDetailFrom(intent.data) ?: return null
     intent.data = null
-    inbox.submit(signalId, intent.getStringExtra(ProactiveNotificationPresenter.EXTRA_GATEWAY_ID),
-        intent.getStringExtra(ProactiveNotificationPresenter.EXTRA_DEVICE_ID))
-    return signalId
+    inbox.submit(detail.signalId, intent.getStringExtra(ProactiveNotificationPresenter.EXTRA_GATEWAY_ID),
+        intent.getStringExtra(ProactiveNotificationPresenter.EXTRA_DEVICE_ID), detail.conversationId)
+    return detail.signalId
 }
 
 /** Ensures the navigation stack resolves to `[Screen.PersonalAgent]`. */

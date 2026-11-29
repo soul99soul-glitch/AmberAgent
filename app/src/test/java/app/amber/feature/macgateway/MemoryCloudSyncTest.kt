@@ -502,7 +502,7 @@ class MemoryCloudSyncTest {
         stateStore.setCursor("gw-1", 50L)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        // Seed 2 clean previously-synced local records: one still known to cloud, one lost on cloud
+        // The full snapshot contains one known UID and omits both a pruned UID and a new local UID.
         db.memoryDao().insertMemory(
             MemoryEntity(
                 assistantId = MemoryRepository.LONG_TERM_MEMORY_ID,
@@ -518,12 +518,24 @@ class MemoryCloudSyncTest {
         db.memoryDao().insertMemory(
             MemoryEntity(
                 assistantId = MemoryRepository.LONG_TERM_MEMORY_ID,
-                content = "Only on local device after cloud reset",
+                content = "Offline copy whose cloud tombstone was pruned",
                 scope = MemoryScope.LONG_TERM.wireName,
                 kind = MemoryKind.NOTE.wireName,
                 revision = 5L,
-                uid = "uid-local-only-orphan",
+                uid = "uid-pruned",
                 syncedRev = 45L,
+                dirty = false,
+            ),
+        )
+
+        db.memoryDao().insertMemory(
+            MemoryEntity(
+                assistantId = MemoryRepository.LONG_TERM_MEMORY_ID,
+                content = "Never uploaded",
+                scope = MemoryScope.LONG_TERM.wireName,
+                kind = MemoryKind.NOTE.wireName,
+                uid = "uid-never-synced",
+                syncedRev = 0L,
                 dirty = false,
             ),
         )
@@ -532,7 +544,15 @@ class MemoryCloudSyncTest {
         val server = FakeMemorySyncServer(
             batchHandler = { req ->
                 val results = req.ops.map { op ->
-                    MemoryBatchResultItemDto(opId = op.opId, uid = op.uid, status = "applied", rev = 102L)
+                    if (op.baseRev in 1L..55L) {
+                        MemoryBatchResultItemDto(
+                            opId = op.opId, uid = op.uid, status = "conflict", rev = 55L,
+                            current = SyncMemoryDto(op.uid, 55L, "long_term", "note", "", deleted = true),
+                            reason = "deleted_wins",
+                        )
+                    } else {
+                        MemoryBatchResultItemDto(opId = op.opId, uid = op.uid, status = "applied", rev = 102L)
+                    }
                 }
                 200 to MemorySyncWireJson.encodeToString(
                     MemoryBatchResponseDto.serializer(),
@@ -616,15 +636,17 @@ class MemoryCloudSyncTest {
             // New cloud record inserted
             assertNotNull(repo.getMemoryByUidIncludingDeleted("uid-brand-new"))
 
-            // Unknown local record was marked dirty with baseRev=0 and immediately re-pushed!
-            assertEquals(1, server.batches.size)
-            val rePushedOp = server.batches.single().request.ops.single()
-            assertEquals("uid-local-only-orphan", rePushedOp.uid)
-            assertEquals(0L, rePushedOp.baseRev)
-            val orphan = repo.getMemoryByUidIncludingDeleted("uid-local-only-orphan")!!
-            assertEquals(102L, orphan.syncedRev)
-            assertFalse(orphan.dirty)
-            assertEquals(5L, orphan.revision)
+            val ops = server.batches.single().request.ops
+            assertEquals(mapOf("uid-pruned" to 45L, "uid-never-synced" to 0L), ops.associate { it.uid to it.baseRev })
+            val pruned = repo.getMemoryByUidIncludingDeleted("uid-pruned")!!
+            assertTrue(pruned.deleted)
+            assertFalse(pruned.dirty)
+            assertEquals(55L, pruned.syncedRev)
+            assertEquals(5L, pruned.revision)
+            val created = repo.getMemoryByUidIncludingDeleted("uid-never-synced")!!
+            assertFalse(created.deleted)
+            assertFalse(created.dirty)
+            assertEquals(102L, created.syncedRev)
         } finally {
             server.close()
             scope.cancel()

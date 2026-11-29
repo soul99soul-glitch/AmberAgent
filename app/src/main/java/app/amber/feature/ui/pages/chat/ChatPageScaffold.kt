@@ -645,7 +645,7 @@ internal fun ChatPageScaffold(
             onToggleReaction = { msg, emoji ->
                 val gateway = remoteGateway
                 val origin = msg.originRef
-                if (gateway != null && origin != null && canOfferBubbleReaction(
+                if (gateway != null && origin != null && emoji in msg.bubbleReactionChoices() && canOfferBubbleReaction(
                         msg, true, gateway.cloudDialogueState.value.supportsReaction,
                         conversationIdString, gateway.state.value.connection?.gatewayId,
                     )) {

@@ -46,14 +46,13 @@ import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
-import app.amber.ai.ui.PROACTIVE_MESSAGE_REACTION_WHITELIST
-import app.amber.ai.ui.MESSAGE_REACTION_WHITELIST
 import app.amber.ai.ui.MessageReactionState
 import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import app.amber.feature.ui.pages.chat.LocalChatTheme
+import app.amber.feature.ui.pages.chat.bubbleReactionChoices
 import com.composables.icons.lucide.CornerUpLeft
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.X
@@ -292,7 +291,7 @@ internal fun ChatMessageReactionRow(
                     .semantics { contentDescription = a11yDescription }
                     .testTag("chat-reaction-badge-${group.emoji}")
                     .then(
-                        if (canToggle && onToggleEmoji != null) {
+                        if (canToggle && onToggleEmoji != null && group.emoji in message.bubbleReactionChoices()) {
                             Modifier.clickable(role = Role.Button) { onToggleEmoji(group.emoji) }
                         } else {
                             Modifier
@@ -330,7 +329,7 @@ internal fun ChatMessageReactionRow(
  */
 @Composable
 internal fun ChatMessageReactionPickerBar(
-    hasProactiveSignal: Boolean,
+    choices: List<String>,
     currentUserEmoji: String?,
     onSelectEmoji: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -351,7 +350,6 @@ internal fun ChatMessageReactionPickerBar(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val choices = if (hasProactiveSignal) PROACTIVE_MESSAGE_REACTION_WHITELIST else MESSAGE_REACTION_WHITELIST
             choices.forEach { emoji ->
                 val selected = currentUserEmoji == emoji
                 val description = if (selected) {

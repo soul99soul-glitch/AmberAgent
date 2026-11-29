@@ -159,6 +159,7 @@ class RouteActivity : FragmentActivity() {
         private const val STATE_DETAIL_SIGNAL = "pendingProactiveSignal"
         private const val STATE_DETAIL_GATEWAY = "pendingProactiveGateway"
         private const val STATE_DETAIL_DEVICE = "pendingProactiveDevice"
+        private const val STATE_DETAIL_CONVERSATION = "pendingProactiveConversation"
         private const val STATE_PROACTIVE_DEEP_LINK_CONSUMED = "proactiveDeepLinkConsumed"
     }
 
@@ -207,7 +208,7 @@ class RouteActivity : FragmentActivity() {
         }
         savedInstanceState?.getString(STATE_DETAIL_SIGNAL)?.let { pending ->
             proactiveDeepLinkInbox.submit(pending, savedInstanceState.getString(STATE_DETAIL_GATEWAY),
-                savedInstanceState.getString(STATE_DETAIL_DEVICE))
+                savedInstanceState.getString(STATE_DETAIL_DEVICE), savedInstanceState.getString(STATE_DETAIL_CONVERSATION))
         }
         val coldSignalId = consumeProactiveDeepLink(
             intent = intent,
@@ -383,6 +384,7 @@ class RouteActivity : FragmentActivity() {
             outState.putString(STATE_DETAIL_SIGNAL, request.signalId)
             outState.putString(STATE_DETAIL_GATEWAY, request.gatewayId)
             outState.putString(STATE_DETAIL_DEVICE, request.deviceId)
+            outState.putString(STATE_DETAIL_CONVERSATION, request.conversationId)
         }
         super.onSaveInstanceState(outState)
     }

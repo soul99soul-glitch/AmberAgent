@@ -2,6 +2,7 @@ package app.amber.feature.macgateway
 
 import app.amber.agent.data.db.dao.ProactiveCardDao
 import app.amber.agent.data.db.entity.ProactiveCardEntity
+import app.amber.ai.ui.MessageReplyTo
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
@@ -137,7 +138,7 @@ class CloudProactiveRepositoryTest {
                 connectionProviderOverride = { conn },
                 generationProviderOverride = { 1L },
                 activeConversationIdProviderOverride = { "conv-1" },
-                sendCloudMainMessageOverride = { _, _ -> true },
+                sendCloudMainMessageOverride = { _, _, _ -> true },
                 nowMs = { 5_000L },
             )
 
@@ -193,7 +194,9 @@ class CloudProactiveRepositoryTest {
 
         try {
             val dao = FakeProactiveCardDao()
-            dao.insert(sampleEntity(signalId = "sig_fb_1"))
+            val entity = sampleEntity(signalId = "sig_fb_1")
+            dao.insert(entity)
+            val card = requireNotNull(ProactiveCard.fromEntityOrNull(entity))
             val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "tok", scheme = "http")
             val conn = MacGatewayConnection("gw-1", "Cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev-1")
             val gen = AtomicLong(1L)
@@ -204,18 +207,18 @@ class CloudProactiveRepositoryTest {
                 connectionProviderOverride = { conn },
                 generationProviderOverride = { gen.get() },
                 activeConversationIdProviderOverride = { "conv-1" },
-                sendCloudMainMessageOverride = { _, _ -> true },
+                sendCloudMainMessageOverride = { _, _, _ -> true },
             )
 
             // applied=false still counts as success and updates local feedback_state.
-            assertTrue(repo.sendFeedback("gw-1", "sig_fb_1", ProactiveFeedbackAction.SNOOZE, deviceId = "dev-1", snoozeMinutes = 60))
+            assertTrue(repo.sendFeedback(card, ProactiveFeedbackAction.SNOOZE, snoozeMinutes = 60))
             assertEquals("snooze", dao.findBySignal("gw-1", "dev-1", "sig_fb_1")?.feedbackState)
 
-            assertTrue(repo.sendFeedback("gw-1", "sig_fb_1", ProactiveFeedbackAction.MUTE_TOPIC, deviceId = "dev-1", muteHours = 168))
+            assertTrue(repo.sendFeedback(card, ProactiveFeedbackAction.MUTE_TOPIC, muteHours = 168))
             assertEquals("mute_topic", dao.findBySignal("gw-1", "dev-1", "sig_fb_1")?.feedbackState)
 
             // Gateway mismatch is rejected without hitting network.
-            assertFalse(repo.sendFeedback("gw-other", "sig_fb_1", ProactiveFeedbackAction.DISMISS, deviceId = "dev-1"))
+            assertFalse(repo.sendFeedback(card.copy(gatewayId = "gw-other"), ProactiveFeedbackAction.DISMISS))
             assertEquals(2, feedbackCalls.size)
         } finally {
             server.stop(0)
@@ -266,7 +269,8 @@ class CloudProactiveRepositoryTest {
                 connectionProviderOverride = { conn },
                 generationProviderOverride = { 1L },
                 activeConversationIdProviderOverride = { "conv-cloud-main" },
-                sendCloudMainMessageOverride = { convId, text ->
+                sendCloudMainMessageOverride = { convId, text, replyTo ->
+                    assertNull(replyTo)
                     sentMessages += convId to text
                     acceptSend
                 },
@@ -294,6 +298,58 @@ class CloudProactiveRepositoryTest {
             val expectedFallback = "关于这条主动提醒「版本发布」，请帮我处理：\n\n" + "X".repeat(600)
             assertEquals("conv-cloud-main" to expectedFallback, sentMessages.last())
             assertEquals("replied", dao.findBySignal("gw-1", "dev-1", "sig_fallback")?.feedbackState)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun privateDetailAndFeedbackRequireSourceConversationAndActSendsOnlyItsReference() = runBlocking {
+        val signalPath = "/v2/proactive/signals/private_1"
+        val feedback = CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext(signalPath) { exchange ->
+            val (status, body) = when {
+                exchange.requestURI.query != "conversationId=source-chat" -> 404 to """{"error":"signal_not_found"}"""
+                exchange.requestMethod == "GET" && exchange.requestURI.path == signalPath -> 200 to """
+                    {"event":{"seq":42,"id":"proactive:private_1","kind":"proactive_message","privateAudienceOnly":true,
+                    "conversationId":"source-chat","originLedgerId":"imported-ledger","text":"private mail body",
+                    "proactive":{"signalId":"private_1","topicKey":"mail","category":"MAIL_WATCH",
+                    "title":"private subject","checkPrompt":"private instructions"}}}
+                """.trimIndent()
+                exchange.requestMethod == "POST" && exchange.requestURI.path == "$signalPath/feedback" -> {
+                    feedback += exchange.requestBody.bufferedReader().readText()
+                    200 to """{"ok":true,"applied":true}"""
+                }
+                else -> 400 to "{}"
+            }
+            val bytes = body.toByteArray()
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val dao = FakeProactiveCardDao()
+            val conn = MacGatewayConnection("gw", "Cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev")
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "tok", scheme = "http")
+            val sent = mutableListOf<Triple<String, String, MessageReplyTo?>>()
+            val repo = CloudProactiveRepository(
+                dao = dao, gateway = null, clientProviderOverride = { client }, connectionProviderOverride = { conn },
+                generationProviderOverride = { 1L }, activeConversationIdProviderOverride = { "active-chat" },
+                sendCloudMainMessageOverride = { conversation, text, ref ->
+                    sent.add(Triple(conversation, text, ref))
+                },
+            )
+            val request = ProactiveDetailRequest("private_1", "gw", "dev", "source-chat")
+            assertNull(repo.loadSignal(request.copy(conversationId = null)))
+            assertNull(repo.loadSignal(request.copy(conversationId = "other-chat")))
+            val card = requireNotNull(repo.loadSignal(request))
+            assertTrue(repo.sendFeedback(card, ProactiveFeedbackAction.OPENED))
+            assertTrue(repo.act(card, conversationId = "other-chat"))
+            val ref = MessageReplyTo("source-chat", "imported-ledger", "proactive:private_1", role = "assistant", targetGatewayId = "gw")
+            assertEquals(listOf(Triple("source-chat", "请帮我处理这条提醒", ref)), sent)
+            assertEquals(listOf("""{"action":"opened"}""", """{"action":"replied"}"""), feedback)
+            assertTrue(dao.snapshot().isEmpty())
         } finally {
             server.stop(0)
         }

@@ -26,6 +26,10 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
+import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReactionState
 import app.amber.ai.ui.UIMessage
 import app.amber.agent.R
 import app.amber.core.model.MessageNode
@@ -33,6 +37,7 @@ import app.amber.core.settings.Settings
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
 import app.amber.feature.ui.context.Navigator
+import app.amber.feature.ui.pages.chat.canOfferBubbleReaction
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -64,6 +69,45 @@ class ChatMessageLongPressTest {
         }
         openMenuAndRegenerate(text)
         assertEquals(1, regenerations)
+    }
+
+    @Test
+    fun ownBubbleMenuOnlyWithdrawsItsExistingReaction() {
+        val text = "My message"
+        val own = UIMessage.user(text).copy(
+            originRef = MessageOriginRef("chat", "cloud-main", "user-message"),
+            originGatewayId = "gw",
+            reactions = mapOf(
+                MESSAGE_REACTION_ACTOR_USER to MessageReactionState("👍"),
+                MESSAGE_REACTION_ACTOR_AGENT to MessageReactionState("🎉"),
+            ),
+        )
+        val toggles = mutableListOf<String>()
+        content {
+            var message by remember { mutableStateOf(own) }
+            val interaction = ChatMessageInteractionCallbacks(
+                canReact = { canOfferBubbleReaction(it, true, true, "chat", "gw") },
+                onToggleReaction = { target, emoji ->
+                    toggles += emoji
+                    message = target.copy(reactions = target.reactions - MESSAGE_REACTION_ACTOR_USER)
+                },
+            )
+            CompositionLocalProvider(LocalChatMessageInteraction provides interaction) {
+                ChatMessage(
+                    node = MessageNode.of(message),
+                    onFork = {}, onRegenerate = {}, onEdit = {},
+                    onShare = {}, onDelete = {}, onQuote = {}, onUpdate = {},
+                )
+            }
+        }
+        compose.onNodeWithText(text).performTouchInput { longClick() }
+        compose.onNodeWithTag("chat-reaction-pick-🎉").assertDoesNotExist()
+        compose.onNodeWithTag("chat-reaction-pick-👍").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("👍"), toggles)
+        compose.onNodeWithText(text).performTouchInput { longClick() }
+        compose.onNodeWithText(RuntimeEnvironment.getApplication().getString(R.string.copy)).assertExists()
+        compose.onNodeWithTag("chat-reaction-picker-bar").assertDoesNotExist()
     }
 
     @Test

@@ -289,7 +289,12 @@ data class CloudDialogueEvent(
     val actor: String? = null,
     val emoji: String? = "",
     val updatedAtMs: Long? = null,
-)
+) {
+    internal fun resolvedLedgerId(default: String = DEFAULT_CLOUD_ORIGIN_LEDGER_ID): String =
+        originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: ledgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: default
+}
 
 @Serializable
 data class CloudDialogueEventsPage(
@@ -1209,7 +1214,7 @@ class CloudDialogueCoordinator(
                         stale = true
                         break
                     }
-                    val key = eventKey(resolvedEventLedgerId(event), event.id)
+                    val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
                     if (key in seenEventIds) {
                         if (event.seq > lastAppliedSeq) lastAppliedSeq = event.seq
                         continue
@@ -1409,7 +1414,7 @@ class CloudDialogueCoordinator(
                 if (reaction) {
                     if (!includesReactions || event.seq <= reactionAfter) continue
                 } else if (!event.privateAudienceOnly || event.seq <= privateAfter) continue
-                val key = eventKey(resolvedEventLedgerId(event), event.id)
+                val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
                 if (key in seenEventIds) continue
                 val applied = if (reaction) handleReactionEventLocked(event, animate = false) else applyEventLocked(event, generation)
                 when (applied) {
@@ -1462,7 +1467,7 @@ class CloudDialogueCoordinator(
         val provenConversation = event.conversationId?.takeIf(String::isNotBlank)
             ?: submission?.conversationId ?: resolveConversationIdLocked(event.topicId, event.workItemId)
         val resolvedConvId = provenConversation ?: activeConversationId
-        val resolvedLedger = resolvedEventLedgerId(event)
+        val resolvedLedger = event.resolvedLedgerId(defaultOriginLedgerId)
         val resolvedReplyTo = event.replyTo?.toMessageReplyToOrNull()
             ?.takeIf { it.conversationId == provenConversation && !it.toOriginRef().isLocalLedger() }
             ?.copy(targetGatewayId = gatewayId)
@@ -1757,7 +1762,7 @@ class CloudDialogueCoordinator(
             if (conversationId == null || event.text.isBlank() || (event.replyTo != null && reply == null)) {
                 return ApplyEventOutcome.SkippedMalformedProactive
             }
-            val ref = MessageOriginRef(conversationId, resolvedEventLedgerId(event), event.id)
+            val ref = MessageOriginRef(conversationId, event.resolvedLedgerId(defaultOriginLedgerId), event.id)
             richTimelineSink?.appendAssistantReplyWithMeta(conversationId, event.text, event.id, event.topicId,
                 originRef = ref, replyTo = reply, initialReactions = foldedReactionMapForTargetLocked(ref), hasProactiveSignal = true)
                 ?: timelineSink.appendAssistantReply(conversationId, event.text, event.id, event.topicId)
@@ -1812,7 +1817,7 @@ class CloudDialogueCoordinator(
         }
         if (emoji != null && emoji !in allowed) return ApplyEventOutcome.Applied
         val updatedAtMs = (payload?.updatedAtMs ?: event.updatedAtMs)?.takeIf { it > 0L } ?: nextMonotonicTimestampLocked()
-        val sourceLedgerId = resolvedEventLedgerId(event)
+        val sourceLedgerId = event.resolvedLedgerId(defaultOriginLedgerId)
         if (sourceLedgerId != target.originLedgerId) return ApplyEventOutcome.Applied
         val applied = upsertFoldedReactionLocked(
             target = target,
@@ -1845,11 +1850,6 @@ class CloudDialogueCoordinator(
 
     private fun eventKey(ledger: String, eventId: String): String =
         if (ledger == defaultOriginLedgerId) eventId else "$ledger\u0000$eventId"
-
-    private fun resolvedEventLedgerId(event: CloudDialogueEvent): String =
-        event.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
-            ?: event.ledgerId?.trim()?.takeIf { it.isNotEmpty() }
-            ?: defaultOriginLedgerId
 
     private fun resolvedReceiptLedgerId(receipt: CloudDialogueReceipt): String =
         receipt.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1986,7 +1986,7 @@ class CloudDialogueCoordinator(
         val inputId = event.causedByInputId?.takeIf(String::isNotBlank)
         fun sameOrigin(sub: CloudDialogueSubmission): Boolean =
             (event.conversationId.isNullOrBlank() || sub.conversationId == event.conversationId) &&
-                (sub.originRef?.originLedgerId ?: defaultOriginLedgerId) == resolvedEventLedgerId(event)
+                (sub.originRef?.originLedgerId ?: defaultOriginLedgerId) == event.resolvedLedgerId(defaultOriginLedgerId)
         fun findInput(id: String) = submissionsByRequestId.values.firstOrNull { it.eventId == id && sameOrigin(it) }
         if (inputId != null) findInput(inputId)?.let { return it }
 
