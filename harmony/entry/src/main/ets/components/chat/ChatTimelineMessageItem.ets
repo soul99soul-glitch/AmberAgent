@@ -1,4 +1,4 @@
-import type { UIMessagePartDocument, UIMessagePartTool, ChatTimelineRow, SmartUiStateValue, SmartUiScalar, SmartUiDocument, SmartUiDraftSource, ToolApprovalPartLocator } from '@amber/chat-domain';
+import type { UIMessagePartDocument, UIMessagePartTool, ChatTimelineRow, SmartUiStateValue, SmartUiScalar, SmartUiDocument, SmartUiDraftSource, ToolApprovalPartLocator, MessageReplyTo } from '@amber/chat-domain';
 import { ChatTimelineSession } from '../../platform_impl/chat/ChatTimelineSession.ets';
 import { ChatTimelineItem } from '../../platform_impl/chat/ChatTimelineDataSource.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
@@ -62,6 +62,13 @@ export struct ChatTimelineMessageItem {
   onRejectCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onReviseCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onOpenTaskCenter: () => void = (): void => {};
+  @Prop highlightedMessageId: string = '';
+  @Prop animatedReactionMessageIds: string[] = [];
+  @Prop canReactToMessage: boolean = true;
+  @Prop agentDisplayName: string = 'Amber';
+  onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
+  onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
+  onReactionAnimationConsumed: (messageId: string) => void = (_id: string): void => {};
 
   @Builder
   private CompactMarker(): void {
@@ -201,6 +208,13 @@ export struct ChatTimelineMessageItem {
         onRejectCloudCard: (card: CloudDialogueCardModel): void => { this.onRejectCloudCard(card); },
         onReviseCloudCard: (card: CloudDialogueCardModel): void => { this.onReviseCloudCard(card); },
         onOpenTaskCenter: (): void => { this.onOpenTaskCenter(); },
+        highlighted: this.highlightedMessageId.length > 0 && this.highlightedMessageId === this.item.message.id,
+        animateReaction: this.animatedReactionMessageIds.indexOf(this.item.message.id) >= 0,
+        canReact: this.canReactToMessage,
+        agentDisplayName: this.agentDisplayName,
+        onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.onLocateReplyTarget(reply),
+        onToggleUserReaction: (emoji: string | null): void => { this.onToggleUserReaction(this.item.row, emoji); },
+        onReactionAnimationConsumed: (): void => { this.onReactionAnimationConsumed(this.item.message.id); },
       })
     }
   }

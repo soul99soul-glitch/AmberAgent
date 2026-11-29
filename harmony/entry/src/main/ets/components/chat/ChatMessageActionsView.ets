@@ -20,6 +20,12 @@ export struct ChatMessageActionsView {
     if (this.session.actionsSheetRow !== null) {
       if (this.session.actionsSheetMessage().role === 'assistant') {
         AgentMessageActionsSheet({
+          canQuote: this.session.actionsSheetCanQuote(),
+          canReact: this.session.actionsSheetCanReact(),
+          reactionChoices: this.session.actionsSheetReactionChoices(),
+          userReactionEmoji: this.session.actionsSheetUserReactionEmoji(),
+          onQuote: (): void => { this.session.quoteActionsSheetMessage(); },
+          onReact: (emoji: string | null): void => { this.session.reactActionsSheetMessage(emoji); },
           onSelectText: (): void => { this.session.copyActionsSheetMessage(); },
           onCopy: (): void => { this.session.copyAssistantMessage(); },
           onRegenerate: (): void => { this.session.regenerateActionsSheetMessage(); },
@@ -30,6 +36,12 @@ export struct ChatMessageActionsView {
           message: this.session.actionsSheetMessage(),
           isUser: this.session.actionsSheetIsUser(),
           isLastAssistant: this.session.actionsSheetIsLastAssistant(),
+          canQuote: this.session.actionsSheetCanQuote(),
+          canReact: this.session.actionsSheetCanReact(),
+          reactionChoices: this.session.actionsSheetReactionChoices(),
+          userReactionEmoji: this.session.actionsSheetUserReactionEmoji(),
+          onQuote: (): void => { this.session.quoteActionsSheetMessage(); },
+          onReact: (emoji: string | null): void => { this.session.reactActionsSheetMessage(emoji); },
           onCopy: (): void => { this.session.copyActionsSheetMessage(); },
           onEdit: (): void => { this.session.editActionsSheetMessage(); },
           onRegenerate: (): void => { this.session.regenerateActionsSheetMessage(); },

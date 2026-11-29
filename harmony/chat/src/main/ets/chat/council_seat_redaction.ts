@@ -14,6 +14,7 @@
 
 import type { Conversation, MessageNode } from './conversation.ts';
 import type { JsonObject, JsonValue } from './json.ts';
+import { cloneUIMessageWithParts } from './message.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartTool } from './message.ts';
 import { redactStoredToolInput, toolInputNeedsStoredRedaction } from './tool_input_redaction.ts';
 
@@ -44,11 +45,7 @@ const redactPart = (part: UIMessagePart): UIMessagePart => {
 
 const redactMessage = (message: UIMessage): UIMessage => {
   const parts: UIMessagePart[] = message.parts.map((part: UIMessagePart): UIMessagePart => redactPart(part));
-  return {
-    id: message.id, role: message.role, parts, annotations: message.annotations,
-    createdAt: message.createdAt, finishedAt: message.finishedAt,
-    modelId: message.modelId, usage: message.usage, translation: message.translation,
-  };
+  return cloneUIMessageWithParts(message, parts);
 };
 
 const redactNode = (node: MessageNode): MessageNode => ({

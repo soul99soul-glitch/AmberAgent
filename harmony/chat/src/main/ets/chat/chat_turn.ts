@@ -21,7 +21,7 @@
 import type { Conversation } from './conversation.ts';
 import { currentMessages, toMessageNode } from './conversation.ts';
 import { makeUserMessage } from './message.ts';
-import type { MessageChunk, UIMessage, UIMessagePart } from './message.ts';
+import type { MessageChunk, MessageReplyTo, UIMessage, UIMessagePart } from './message.ts';
 import { isEmptyInputMessage } from './message.ts';
 import { makeUIMessage, finishAssistantMessage } from './message.ts';
 import { MessageStreamAccumulator } from './stream_accumulator.ts';
@@ -164,6 +164,7 @@ const isEmptyInput = (parts: UIMessagePart[]): boolean => isEmptyInputMessage(pa
 // 队列循环中 answer=false 的派发走此路径;空输入与 runChatTurn 同 no-op 语义。
 export const runAppendUserMessage = async (
   conversation: Conversation, userInput: string | UIMessagePart[], store: ConversationStore,
+  replyTo?: MessageReplyTo,
 ): Promise<Conversation> => {
   const userParts: UIMessagePart[] = typeof userInput === 'string'
     ? makeUserMessage(userInput).parts
@@ -171,7 +172,10 @@ export const runAppendUserMessage = async (
   if (isEmptyInput(userParts)) {
     return conversation;
   }
-  const conv: Conversation = appendNode(conversation, makeUIMessage('user', userParts));
+  const userMsg: UIMessage = replyTo !== undefined
+    ? makeUIMessage('user', userParts, { replyTo })
+    : makeUIMessage('user', userParts);
+  const conv: Conversation = appendNode(conversation, userMsg);
   await store.save(conv);
   return conv;
 };
@@ -179,6 +183,7 @@ export const runAppendUserMessage = async (
 // userInput:string(纯文本)或 UIMessagePart[](多模态,D-038)
 export const runChatTurn = async (
   conversation: Conversation, userInput: string | UIMessagePart[], deps: ChatTurnDeps,
+  replyTo?: MessageReplyTo,
 ): Promise<Conversation> => {
   const userParts: UIMessagePart[] = typeof userInput === 'string'
     ? makeUserMessage(userInput).parts
@@ -187,7 +192,10 @@ export const runChatTurn = async (
     return conversation;
   }
   // 1. user 消息入列 + 持久化(对齐 Android 先落 user 再生成)
-  const conv: Conversation = appendNode(conversation, makeUIMessage('user', userParts));
+  const userMsg: UIMessage = replyTo !== undefined
+    ? makeUIMessage('user', userParts, { replyTo })
+    : makeUIMessage('user', userParts);
+  const conv: Conversation = appendNode(conversation, userMsg);
   await deps.store.save(conv);
   return runAssistantReply(conv, deps);
 };

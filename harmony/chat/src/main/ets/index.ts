@@ -17,10 +17,12 @@ export type {
   UIMessagePartAudio, UIMessagePartDocument, UIMessagePartMiniApp,
   UIMessagePartReasoning, UIMessagePartTool,
   UIMessageUrlContextAnnotation, UIMessageGoogleSearchSuggestionsAnnotation,
-  UIMessageAnnotation, UIMessage, UIMessageOpts, UIMessageChoice, MessageChunk,
+  UIMessageAnnotation,
+  MessageOriginRef, MessageReplyTo, MessageReactionActor, MessageReactionValue, MessageReactions,
+  UIMessage, UIMessageOpts, UIMessageChoice, MessageChunk,
 } from './chat/message.ts';
 export {
-  makeUIMessage, makeSystemMessage, makeUserMessage, makeAssistantMessage, finishAssistantMessage,
+  makeUIMessage, cloneUIMessageWithParts, makeSystemMessage, makeUserMessage, makeAssistantMessage, finishAssistantMessage,
   canResumeToolExecution, isToolExecuted, isToolPending, canToolResumeExecution,
   toolInputAsJson, toText, reasoningPartText, summaryAsText, getTools, isValidToUpload,
   hasBase64Part, isEmptyInputMessage, isEmptyUIMessage,
@@ -1566,8 +1568,14 @@ export type {
 } from './chat/tool_safety_net.ts';
 export {
   CLOUD_DIALOGUE_VERSION_HEADER, CLOUD_DIALOGUE_CONTRACT_VERSION,
+  CLOUD_DIALOGUE_FEATURES_HEADER, CLOUD_DIALOGUE_FEATURE_REPLY_REF,
+  CLOUD_DIALOGUE_FEATURE_REACTION, CLOUD_DIALOGUE_DEFAULT_FEATURES,
   CLOUD_LOCAL_APPROVAL_NOTICE, CLOUD_DIALOGUE_CARD_METADATA_KEY,
+  PROACTIVE_SIGNAL_METADATA_KEY,
   isKnownCloudDialogueEventKind, buildCloudDialogueHeaders,
+  parseNegotiatedDialogueFeatures, normalizeCloudDialogueReplyTo,
+  normalizeCloudDialogueOriginRef, normalizeCloudDialogueReactionResult,
+  buildProactiveSignalMetadata, readProactiveSignalId,
   normalizeCloudDialogueRiskLevel, isRemoteApprovalForbidden,
   isStopTooLate, isOutcomeUnknown, extractCloudDialogueSources,
   normalizeCloudDialogueReceipt, normalizeCloudDialogueEvent,
@@ -1579,12 +1587,50 @@ export {
 } from './chat/cloud_dialogue_contract.ts';
 export type {
   CloudExecutionTarget,
+  CloudDialogueFeatureSupport, CloudDialogueReplyRefInput,
+  CloudDialogueReactionRequest, CloudDialogueReactionResult,
   CloudDialogueInputState, CloudDialogueKnownEventKind, CloudDialogueEventKind,
   CloudDialogueEventRole, CloudDialogueRiskLevel, CloudDialogueSourceRefInput,
   CloudDialogueSourceRefEntry, CloudDialogueSourceChip, CloudDialogueApprovalPayload,
   CloudDialogueReceipt, CloudDialogueEvent, CloudDialogueEventsPage,
   CloudDialogueCardKind, CloudDialogueCardStatus, CloudDialogueCardModel,
 } from './chat/cloud_dialogue_contract.ts';
+
+export {
+  LOCAL_ORIGIN_LEDGER_ID, DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+  MAX_REPLY_PREVIEW_GRAPHEMES, MAX_FOLDED_REACTIONS,
+  REACTION_EMOJI_WHITELIST, PROACTIVE_FEEDBACK_EMOJIS,
+  PROACTIVE_REACTION_WITHDRAW_NOTICE,
+  canonicalAnchorKey, sameOriginRef, sanitizeReplyPreview,
+  isAllowedReactionEmoji, reactionChoicesForMessage,
+  extractProactiveSignalIdFromMessage, resolveProactiveFeedbackActionForEmoji,
+  buildComposerReplyDraft, validateReplyDraftForExecutionTarget,
+  buildLocalReplyToFromDraft, foldReactionEvent, projectFoldedReactionsForTarget,
+  mergeReactionsWithFolded, applyReactionToUIMessage,
+  applyFoldedReactionsToConversation, markReplyTargetsUnavailableInConversation,
+  findLoadedMessageIndexByReplyTo, describeMessageReactionsAccessibility,
+} from './chat/message_interactions.ts';
+export type {
+  ComposerReplyDraft, ReplyDraftValidation, FoldedReactionSlot,
+  FoldedReactionEntry, FoldReactionResult, ApplyReactionMessageResult,
+  ApplyFoldedReactionsConversationResult,
+} from './chat/message_interactions.ts';
+
+export {
+  HEARTBEAT_INTERVAL_PRESETS, HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES,
+  HEARTBEAT_MIN_ACTIVE_INTERVAL_MINUTES, HEARTBEAT_MAX_INTERVAL_MINUTES,
+  HEARTBEAT_MAX_DIGS_PER_DAY_MAX, HEARTBEAT_MAX_TOKENS_PER_DAY_MAX,
+  HEARTBEAT_MAX_DELIVERIES_PER_DAY_MAX, AUTO_REACTIONS_PREF_KEY,
+  validateHeartbeatIntervalInput, normalizeProactiveRestraintSnapshot,
+  normalizeProactiveSummary, buildProactiveRestraintPatch,
+  formatHeartbeatIntervalLabel,
+} from './chat/proactive_contract.ts';
+export type {
+  ProactiveMutedTopicDto, ProactiveRestraintSnapshot, ProactiveSummaryDto,
+  ProactiveRestraintDraft, ProactiveRestraintPatchPayload,
+  ProactiveRestraintPatchBuildResult, HeartbeatIntervalValidation,
+  ProactiveFeedbackResultDto, RawProactiveSummaryPayload,
+} from './chat/proactive_contract.ts';
 
 export { buildPersonaStatusPrompt, cleanPersonaStatus, PersonaStatusRequest,
   PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE,

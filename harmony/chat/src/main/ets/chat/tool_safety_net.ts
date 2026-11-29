@@ -7,6 +7,7 @@ import type { Conversation, MessageNode } from './conversation.ts';
 import { patchConversation } from './conversation.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartTool } from './message.ts';
+import { cloneUIMessageWithParts } from './message.ts';
 import type { ToolApprovalPartLocator } from './tool_approval.ts';
 import type { WorkspaceFsPort } from './workspace.ts';
 import { assertWorkspacePathHasNoLinks, normalizeWorkspacePath } from './workspace.ts';
@@ -696,17 +697,7 @@ export const markInterruptedSideEffectToolsUnknown = (
   if (!changed) return { message, changed: false };
   return {
     changed: true,
-    message: {
-      id: message.id,
-      role: message.role,
-      parts: nextParts,
-      annotations: message.annotations,
-      createdAt: message.createdAt,
-      finishedAt: message.finishedAt,
-      modelId: message.modelId,
-      usage: message.usage,
-      translation: message.translation,
-    },
+    message: cloneUIMessageWithParts(message, nextParts),
   };
 };
 
@@ -772,17 +763,7 @@ export const applyToolOutcomeResolutionToConversation = (
       if (!msgChanged) return msg;
       nodeChanged = true;
       changed = true;
-      return {
-        id: msg.id,
-        role: msg.role,
-        parts: nextParts,
-        annotations: msg.annotations,
-        createdAt: msg.createdAt,
-        finishedAt: msg.finishedAt,
-        modelId: msg.modelId,
-        usage: msg.usage,
-        translation: msg.translation,
-      };
+      return cloneUIMessageWithParts(msg, nextParts);
     });
     return nodeChanged ? { id: node.id, messages: nextMessages, selectIndex: node.selectIndex } : node;
   });

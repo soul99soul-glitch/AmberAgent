@@ -14,6 +14,7 @@ import type {
 import type {
   UIMessage, UIMessagePart, UIMessagePartImage,
 } from './message.ts';
+import { cloneUIMessageWithParts } from './message.ts';
 import { redactStoredToolInput } from './tool_input_redaction.ts';
 
 export const CHAT_BLOB_PREFIX: string = 'blob://';
@@ -133,11 +134,7 @@ const mapMessageParts = async (
   const parts: UIMessagePart[] = await Promise.all(
     message.parts.map((part: UIMessagePart): Promise<UIMessagePart> =>
       externalizePart(part, port, hashes)));
-  return {
-    id: message.id, role: message.role, parts, annotations: message.annotations,
-    createdAt: message.createdAt, finishedAt: message.finishedAt,
-    modelId: message.modelId, usage: message.usage, translation: message.translation,
-  };
+  return cloneUIMessageWithParts(message, parts);
 };
 
 export const externalizeConversation = async (
@@ -190,11 +187,7 @@ export const resolveMessages = async (
 ): Promise<UIMessage[]> => Promise.all(messages.map(async (message: UIMessage): Promise<UIMessage> => {
   const parts: UIMessagePart[] = await Promise.all(
     message.parts.map((part: UIMessagePart): Promise<UIMessagePart> => resolvePart(part, port)));
-  return {
-    id: message.id, role: message.role, parts, annotations: message.annotations,
-    createdAt: message.createdAt, finishedAt: message.finishedAt,
-    modelId: message.modelId, usage: message.usage, translation: message.translation,
-  };
+  return cloneUIMessageWithParts(message, parts);
 }));
 
 export const resolveConversation = async (

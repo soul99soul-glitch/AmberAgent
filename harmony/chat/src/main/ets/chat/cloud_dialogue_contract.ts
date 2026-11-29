@@ -2,14 +2,55 @@
 // 严格遵循 ArkTS V1 / strict mode 规范：无 any、无对象展开未知字段、API 12 兼容。
 
 import type { JsonObject } from '@amber/deepread-domain';
-import type { UIMessage } from './message.ts';
+import type {
+  MessageOriginRef, MessageReactionActor, MessageReplyTo, UIMessage,
+} from './message.ts';
 
 export type CloudExecutionTarget = 'local' | 'cloud' | 'mac';
 
 export const CLOUD_DIALOGUE_VERSION_HEADER: string = 'X-Amber-Dialogue-Version';
 export const CLOUD_DIALOGUE_CONTRACT_VERSION: string = '1';
+export const CLOUD_DIALOGUE_FEATURES_HEADER: string = 'X-Amber-Dialogue-Features';
+export const CLOUD_DIALOGUE_FEATURE_REPLY_REF: string = 'reply-ref-v1';
+export const CLOUD_DIALOGUE_FEATURE_REACTION: string = 'reaction-v1';
+export const CLOUD_DIALOGUE_DEFAULT_FEATURES: string = `${CLOUD_DIALOGUE_FEATURE_REPLY_REF},${CLOUD_DIALOGUE_FEATURE_REACTION}`;
 export const CLOUD_LOCAL_APPROVAL_NOTICE: string = '此高危操作请在 Mac 上批准';
 export const CLOUD_DIALOGUE_CARD_METADATA_KEY: string = 'cloudDialogueCard';
+export const PROACTIVE_SIGNAL_METADATA_KEY: string = 'proactiveSignalId';
+
+export interface CloudDialogueFeatureSupport {
+  negotiated: boolean;
+  replyRef: boolean;
+  reaction: boolean;
+  raw: string[];
+}
+
+export interface CloudDialogueReplyRefInput {
+  conversationId: string;
+  originLedgerId: string;
+  eventId: string;
+}
+
+export interface CloudDialogueReactionRequest {
+  conversationId: string;
+  originLedgerId: string;
+  requestId: string;
+  baseSeq: number;
+  emoji: string | null;
+}
+
+export interface CloudDialogueReactionResult {
+  eventId: string;
+  conversationId: string;
+  originLedgerId: string;
+  actor: MessageReactionActor;
+  emoji: string | null;
+  seq: number;
+  updatedAtMs?: number;
+  replayed?: boolean;
+  unchanged?: boolean;
+  conflict?: boolean;
+}
 
 export type CloudDialogueInputState = 'received' | 'consumed' | 'cancelled';
 
@@ -19,6 +60,8 @@ export type CloudDialogueKnownEventKind =
   | 'stop_too_late'
   | 'stop_requested'
   | 'assistant_reply'
+  | 'proactive_message'
+  | 'message_reaction'
   | 'input_consumed'
   | 'input_cancelled'
   | 'process_event'
@@ -76,6 +119,10 @@ export interface CloudDialogueReceipt {
   replayed: boolean;
   // Contract v1 optional fields
   conversationId?: string | null;
+  originLedgerId?: string | null;
+  ledgerId?: string | null;
+  replyTo?: MessageReplyTo | null;
+  supportedFeatures?: CloudDialogueFeatureSupport;
   causedByInputId?: string | null;
   causedByRequestId?: string | null;
   parentRunId?: string | null;
@@ -101,6 +148,19 @@ export interface CloudDialogueEvent {
   outcome?: string | null;
   // Contract v1 optional causal / runtime fields
   conversationId?: string | null;
+  originLedgerId?: string | null;
+  ledgerId?: string | null;
+  replyTo?: MessageReplyTo | null;
+  proactiveSignalId?: string | null;
+  signalId?: string | null;
+  // M3 message_reaction payload (nested target or flat fields)
+  target?: MessageOriginRef | null;
+  targetConversationId?: string | null;
+  targetOriginLedgerId?: string | null;
+  targetEventId?: string | null;
+  actor?: MessageReactionActor | string | null;
+  emoji?: string | null;
+  updatedAtMs?: number | null;
   causedByInputId?: string | null;
   causedByRequestId?: string | null;
   parentRunId?: string | null;
@@ -137,6 +197,7 @@ export interface CloudDialogueEventsPage {
   memoryRev?: number;
   conversationId?: string | null;
   epoch?: number | null;
+  supportedFeatures?: CloudDialogueFeatureSupport;
 }
 
 export type CloudDialogueCardKind = 'diff' | 'approval';
@@ -174,6 +235,8 @@ const KNOWN_KINDS: ReadonlyArray<string> = [
   'stop_too_late',
   'stop_requested',
   'assistant_reply',
+  'proactive_message',
+  'message_reaction',
   'input_consumed',
   'input_cancelled',
   'process_event',
@@ -186,7 +249,10 @@ export const isKnownCloudDialogueEventKind = (kind: string): boolean => {
   return KNOWN_KINDS.indexOf(kind) >= 0;
 };
 
-export const buildCloudDialogueHeaders = (extra?: Record<string, string>): Record<string, string> => {
+export const buildCloudDialogueHeaders = (
+  extra?: Record<string, string>,
+  includeFeatures: boolean = true,
+): Record<string, string> => {
   const headers: Record<string, string> = {};
   if (extra !== undefined) {
     const keys: string[] = Object.keys(extra);
@@ -195,7 +261,127 @@ export const buildCloudDialogueHeaders = (extra?: Record<string, string>): Recor
     }
   }
   headers[CLOUD_DIALOGUE_VERSION_HEADER] = CLOUD_DIALOGUE_CONTRACT_VERSION;
+  if (includeFeatures && headers[CLOUD_DIALOGUE_FEATURES_HEADER] === undefined) {
+    headers[CLOUD_DIALOGUE_FEATURES_HEADER] = CLOUD_DIALOGUE_DEFAULT_FEATURES;
+  }
   return headers;
+};
+
+export const parseNegotiatedDialogueFeatures = (
+  headerValue: string | string[] | null | undefined,
+): CloudDialogueFeatureSupport => {
+  let rawText: string = '';
+  if (typeof headerValue === 'string') {
+    rawText = headerValue;
+  } else if (Array.isArray(headerValue)) {
+    rawText = headerValue.join(',');
+  }
+  const trimmed: string = rawText.trim();
+  if (trimmed.length === 0) {
+    return { negotiated: false, replyRef: false, reaction: false, raw: [] };
+  }
+  const tokens: string[] = [];
+  const seen: Set<string> = new Set<string>();
+  const parts: string[] = trimmed.split(',');
+  for (const part of parts) {
+    const tok: string = part.trim().toLowerCase();
+    if (tok.length > 0 && !seen.has(tok)) {
+      seen.add(tok);
+      tokens.push(tok);
+    }
+  }
+  return {
+    negotiated: true,
+    replyRef: seen.has(CLOUD_DIALOGUE_FEATURE_REPLY_REF),
+    reaction: seen.has(CLOUD_DIALOGUE_FEATURE_REACTION),
+    raw: tokens,
+  };
+};
+
+export const normalizeCloudDialogueReplyTo = (
+  raw: Partial<MessageReplyTo> | null | undefined,
+): MessageReplyTo | undefined => {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return undefined;
+  const eventId: string = readTrimmedString(raw.eventId);
+  if (eventId.length === 0) return undefined;
+  const conversationId: string = readTrimmedString(raw.conversationId);
+  const originLedgerId: string = readTrimmedString(raw.originLedgerId);
+  const role: 'user' | 'assistant' = raw.role === 'assistant' ? 'assistant' : 'user';
+  const unavailable: boolean = raw.unavailable === true;
+  const preview: string = unavailable ? '' : (typeof raw.preview === 'string' ? raw.preview : '');
+  const out: MessageReplyTo = {
+    conversationId,
+    originLedgerId,
+    eventId,
+    role,
+    preview,
+  };
+  if (unavailable) out.unavailable = true;
+  return out;
+};
+
+export const normalizeCloudDialogueOriginRef = (
+  raw: Partial<MessageOriginRef> | null | undefined,
+): MessageOriginRef | undefined => {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return undefined;
+  const conversationId: string = readTrimmedString(raw.conversationId);
+  const originLedgerId: string = readTrimmedString(raw.originLedgerId);
+  const eventId: string = readTrimmedString(raw.eventId);
+  if (conversationId.length === 0 || originLedgerId.length === 0 || eventId.length === 0) {
+    return undefined;
+  }
+  return { conversationId, originLedgerId, eventId };
+};
+
+export const normalizeCloudDialogueReactionResult = (
+  raw: Partial<CloudDialogueReactionResult> | null | undefined,
+  fallbackTarget?: MessageOriginRef,
+  conflict: boolean = false,
+): CloudDialogueReactionResult => {
+  const obj: Partial<CloudDialogueReactionResult> = raw ?? {};
+  const eventId: string = readTrimmedString(obj.eventId) || (fallbackTarget?.eventId ?? '');
+  const conversationId: string = readTrimmedString(obj.conversationId) || (fallbackTarget?.conversationId ?? '');
+  const originLedgerId: string = readTrimmedString(obj.originLedgerId) || (fallbackTarget?.originLedgerId ?? '');
+  const actor: MessageReactionActor = obj.actor === 'agent' ? 'agent' : 'user';
+  const emoji: string | null = typeof obj.emoji === 'string' && obj.emoji.trim().length > 0
+    ? obj.emoji.trim()
+    : null;
+  const seq: number = typeof obj.seq === 'number' && Number.isFinite(obj.seq) && obj.seq >= 0
+    ? Math.floor(obj.seq)
+    : 0;
+  const result: CloudDialogueReactionResult = {
+    eventId,
+    conversationId,
+    originLedgerId,
+    actor,
+    emoji,
+    seq,
+  };
+  if (typeof obj.updatedAtMs === 'number' && Number.isFinite(obj.updatedAtMs)) {
+    result.updatedAtMs = Math.floor(obj.updatedAtMs);
+  }
+  if (obj.replayed === true) result.replayed = true;
+  if (obj.unchanged === true) result.unchanged = true;
+  if (conflict || obj.conflict === true) result.conflict = true;
+  return result;
+};
+
+export const buildProactiveSignalMetadata = (signalId: string, existing?: JsonObject | null): JsonObject => {
+  const meta: JsonObject = {};
+  if (existing !== null && existing !== undefined) {
+    const keys: string[] = Object.keys(existing);
+    for (const k of keys) {
+      meta[k] = existing[k];
+    }
+  }
+  meta[PROACTIVE_SIGNAL_METADATA_KEY] = signalId;
+  return meta;
+};
+
+export const readProactiveSignalId = (metadata: JsonObject | null | undefined): string => {
+  if (metadata === null || metadata === undefined) return '';
+  const raw: Object | null | undefined = metadata[PROACTIVE_SIGNAL_METADATA_KEY] as Object | null | undefined;
+  return typeof raw === 'string' ? raw.trim() : '';
 };
 
 const readTrimmedString = (raw: string | null | undefined): string => {
@@ -365,6 +551,11 @@ export const normalizeCloudDialogueReceipt = (raw: Partial<CloudDialogueReceipt>
   };
   const conversationId: string | undefined = readOptionalString(raw.conversationId);
   if (conversationId !== undefined) receipt.conversationId = conversationId;
+  const originLedgerId: string | undefined = readOptionalString(raw.originLedgerId) ?? readOptionalString(raw.ledgerId);
+  if (originLedgerId !== undefined) receipt.originLedgerId = originLedgerId;
+  const replyTo: MessageReplyTo | undefined = normalizeCloudDialogueReplyTo(raw.replyTo);
+  if (replyTo !== undefined) receipt.replyTo = replyTo;
+  if (raw.supportedFeatures !== undefined) receipt.supportedFeatures = raw.supportedFeatures;
   const causedByInputId: string | undefined = readOptionalString(raw.causedByInputId);
   if (causedByInputId !== undefined) receipt.causedByInputId = causedByInputId;
   const causedByRequestId: string | undefined = readOptionalString(raw.causedByRequestId);
@@ -412,6 +603,39 @@ export const normalizeCloudDialogueEvent = (raw: Partial<CloudDialogueEvent>): C
   };
   const conversationId: string | undefined = readOptionalString(raw.conversationId);
   if (conversationId !== undefined) ev.conversationId = conversationId;
+  const originLedgerId: string | undefined = readOptionalString(raw.originLedgerId) ?? readOptionalString(raw.ledgerId);
+  if (originLedgerId !== undefined) ev.originLedgerId = originLedgerId;
+  const replyTo: MessageReplyTo | undefined = normalizeCloudDialogueReplyTo(raw.replyTo);
+  if (replyTo !== undefined) ev.replyTo = replyTo;
+  const signalId: string | undefined = readOptionalString(raw.proactiveSignalId)
+    ?? readOptionalString(raw.signalId)
+    ?? (ev.id.startsWith('proactive:') && ev.id.length > 'proactive:'.length
+      ? ev.id.substring('proactive:'.length)
+      : undefined);
+  if (signalId !== undefined) ev.proactiveSignalId = signalId;
+  const nestedTarget: MessageOriginRef | undefined = normalizeCloudDialogueOriginRef(raw.target);
+  if (nestedTarget !== undefined) {
+    ev.target = nestedTarget;
+  } else {
+    const flatConv: string = readTrimmedString(raw.targetConversationId) || (conversationId ?? '');
+    const flatLedger: string = readTrimmedString(raw.targetOriginLedgerId) || (originLedgerId ?? '');
+    const flatEventId: string = readTrimmedString(raw.targetEventId);
+    if (flatConv.length > 0 && flatLedger.length > 0 && flatEventId.length > 0) {
+      ev.target = { conversationId: flatConv, originLedgerId: flatLedger, eventId: flatEventId };
+    }
+  }
+  const actorRaw: string = readTrimmedString(raw.actor as string | null | undefined).toLowerCase();
+  if (actorRaw === 'user' || actorRaw === 'agent') {
+    ev.actor = actorRaw;
+  }
+  if (raw.emoji === null) {
+    ev.emoji = null;
+  } else if (typeof raw.emoji === 'string') {
+    const cleanEmoji: string = raw.emoji.trim();
+    ev.emoji = cleanEmoji.length > 0 ? cleanEmoji : null;
+  }
+  const updatedAtMs: number | undefined = readOptionalFiniteNumber(raw.updatedAtMs);
+  if (updatedAtMs !== undefined) ev.updatedAtMs = Math.floor(updatedAtMs);
   const causedByInputId: string | undefined = readOptionalString(raw.causedByInputId);
   if (causedByInputId !== undefined) ev.causedByInputId = causedByInputId;
   const causedByRequestId: string | undefined = readOptionalString(raw.causedByRequestId);

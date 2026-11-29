@@ -5,9 +5,10 @@ import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import type { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type { Conversation, ChatTimelineRow, UIMessage, MessageNode, ChatMessageArchiveSource,
-  ConversationRepository, CompactStore } from '@amber/chat-domain';
+  ConversationRepository, CompactStore, MessageOriginRef } from '@amber/chat-domain';
 import { messageCopyText, toText, nodeCurrentMessage, deleteMessage, forkConversation,
-  copyValidCompactsToConversation, newId } from '@amber/chat-domain';
+  copyValidCompactsToConversation, newId, LOCAL_ORIGIN_LEDGER_ID,
+  markReplyTargetsUnavailableInConversation, reactionChoicesForMessage } from '@amber/chat-domain';
 import type { ConversationRunService } from '../ConversationRunService.ets';
 import { ERROR } from '../../design/tokens.ets';
 import { invalidateChatConversationCompacts } from './ChatCompactionSupport.ets';
@@ -23,6 +24,10 @@ export interface ChatMessageActionsDependencies {
   listFavoriteNodeIds: (conversationId: string) => Promise<string[]>;
   setNodeFavorite: (conversationId: string, nodeId: string, selected: boolean) => Promise<void>;
   onEdit: (row: ChatTimelineRow) => void;
+  onQuote?: (row: ChatTimelineRow) => void;
+  onReact?: (row: ChatTimelineRow, emoji: string | null) => void;
+  canQuote?: (row: ChatTimelineRow) => boolean;
+  canReact?: (row: ChatTimelineRow) => boolean;
   onRegenerate: (nodeId: string) => void;
   onForkSaved: (conversationId: string) => void;
   onLocateArchive: (conversation: Conversation, nodeId: string, index: number) => void;
@@ -132,6 +137,32 @@ export class ChatMessageActionsSession {
     const row: ChatTimelineRow | null = this.currentActionsRow();
     return row !== null && this.favoriteNodeIds.indexOf(row.nodeId) >= 0;
   }
+  actionsSheetCanQuote(): boolean {
+    const row: ChatTimelineRow | null = this.currentActionsRow();
+    if (row === null) return false;
+    return this.dependencies?.canQuote !== undefined ? this.dependencies.canQuote(row) : true;
+  }
+  actionsSheetCanReact(): boolean {
+    const row: ChatTimelineRow | null = this.currentActionsRow();
+    if (row === null) return false;
+    return this.dependencies?.canReact !== undefined ? this.dependencies.canReact(row) : true;
+  }
+  actionsSheetReactionChoices(): string[] {
+    const row: ChatTimelineRow | null = this.currentActionsRow();
+    return row !== null ? reactionChoicesForMessage(row.message) : [];
+  }
+  actionsSheetUserReactionEmoji(): string {
+    const row: ChatTimelineRow | null = this.currentActionsRow();
+    return row?.message.reactions?.user?.emoji ?? '';
+  }
+  quoteActionsSheetMessage(): void {
+    const row: ChatTimelineRow | null = this.currentActionsRow();
+    if (row !== null) this.dependencies?.onQuote?.(row);
+  }
+  reactActionsSheetMessage(emoji: string | null): void {
+    const row: ChatTimelineRow | null = this.currentActionsRow();
+    if (row !== null) this.dependencies?.onReact?.(row, emoji);
+  }
   copyActionsSheetMessage(): void {
     const row: ChatTimelineRow | null = this.currentActionsRow();
     if (row !== null) this.openCopySheet(row.message);
@@ -198,7 +229,13 @@ export class ChatMessageActionsSession {
         const current: ChatTimelineRow = deps.resolveRow(row);
         deps.runService.mutateStoredConversation(id, (latest: Conversation): Conversation | null => {
           if (deps.runService.isBusy(id)) throw new Error('生成中无法删除消息');
-          return deleteMessage(latest, current.message.id, false);
+          const afterDelete: Conversation = deleteMessage(latest, current.message.id, false);
+          const deletedRef: MessageOriginRef = current.message.originRef ?? {
+            conversationId: id,
+            originLedgerId: LOCAL_ORIGIN_LEDGER_ID,
+            eventId: current.message.id,
+          };
+          return markReplyTargetsUnavailableInConversation(afterDelete, deletedRef);
         }).then((updated: Conversation | null): Promise<void> => {
           if (updated === null) return Promise.resolve();
           deps.onMessageCleanup(id, current.message.id);

@@ -1,9 +1,9 @@
 // AgentMessageRow — chat/novel 共用的完整 agent 消息行。
 // host 通过静态 capabilities 决定可交互入口，并用具名 hostFooter slot 注入宿主尾部。
 
-import { MOTION_OVERLAY, INK, INK3, SURFACE, SURFACE2, USER_BG, USER_INK, ACCENT, LINE } from '../design/tokens.ets';
+import { MOTION_OVERLAY, INK, INK3, SURFACE, SURFACE2, USER_BG, USER_INK, ACCENT, accentSoftBg, LINE } from '../design/tokens.ets';
 import type {
-  AskUserQuestion, MessagePartBlock, ReasoningCardState, ThinkingStep, UIMessage, UIMessagePart,
+  AskUserQuestion, MessagePartBlock, MessageReplyTo, ReasoningCardState, ThinkingStep, UIMessage, UIMessagePart,
   UIMessagePartDocument, UIMessagePartReasoning, UIMessagePartTool,
 } from '@amber/chat-domain';
 import {
@@ -39,6 +39,7 @@ import { ImagePreviewDialog } from './ui/ImagePreviewDialog.ets';
 import { MediaImage } from './MediaImage.ets';
 import { MessageVideoCard } from './MessageVideoCard.ets';
 import { MessageRowViewState } from './MessageRowViewState.ets';
+import { MessageReactionBadges, MessageReplyQuoteCard } from './chat/MessageInteractionParts.ets';
 
 const EMPTY_SMART_UI_ACCESSOR: SmartUiStateAccessor = {
   get: (_sourceKey: string, _stateId: string): SmartUiScalar | undefined => undefined,
@@ -293,6 +294,13 @@ export struct AgentMessageRow {
   onRejectCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onReviseCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onOpenTaskCenter: () => void = (): void => {};
+  @Prop highlighted: boolean = false;
+  @Prop animateReaction: boolean = false;
+  @Prop canReact: boolean = true;
+  @Prop agentDisplayName: string = 'Amber';
+  onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
+  onToggleUserReaction: (emoji: string | null) => void = (_e: string | null): void => {};
+  onReactionAnimationConsumed: () => void = (): void => {};
   @BuilderParam hostHeader: () => void;
   @BuilderParam hostFooter: () => void;
   // D-053:reasoning 卡片态(part 下标 → 用户显式选择;未选走默认迁移)
@@ -1166,7 +1174,27 @@ export struct AgentMessageRow {
         })
       }
       this.hostHeader()
+      if (this.message.replyTo !== undefined) {
+        MessageReplyQuoteCard({
+          replyTo: this.message.replyTo,
+          isUserBubble: this.message.role === 'user',
+          agentDisplayName: this.agentDisplayName,
+          onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.onLocateReplyTarget(reply),
+        })
+      }
       this.MessageContent()
+      if (this.message.reactions !== undefined
+        && (this.message.reactions.user !== undefined || this.message.reactions.agent !== undefined)) {
+        MessageReactionBadges({
+          reactions: this.message.reactions,
+          isUserBubble: this.message.role === 'user',
+          canReact: this.canReact,
+          animateArrival: this.animateReaction,
+          agentDisplayName: this.agentDisplayName,
+          onToggleUserReaction: (emoji: string | null): void => { this.onToggleUserReaction(emoji); },
+          onAnimationConsumed: (): void => { this.onReactionAnimationConsumed(); },
+        })
+      }
       if (this.paragraphBubbleMode && this.isTurnTail && this.tailTurnHeadline.length > 0) {
         ChatTurnProgressRow({
           statusKind: this.tailTurnStatusKind,
@@ -1208,7 +1236,9 @@ export struct AgentMessageRow {
       if (Number(oldSize.height) !== Number(newSize.height)) this.onTextGrow();
     })
     .alignItems(this.message.role === 'user' ? HorizontalAlign.End : HorizontalAlign.Start)
-    .padding({ top: 8, bottom: 8 })
+    .padding({ top: 8, bottom: 8, left: this.highlighted ? 6 : 0, right: this.highlighted ? 6 : 0 })
+    .backgroundColor(this.highlighted ? accentSoftBg(ACCENT) : Color.Transparent)
+    .borderRadius(this.highlighted ? 14 : 0)
     .opacity(this.animateEntrance && !this.reduceMotion ? this.enterOpacity : 1)
     .translate({ y: this.animateEntrance && !this.reduceMotion ? this.enterY : 0 })
     .bindContentCover(this.imagePreviewOpen, this.MessageImagePreview(), {

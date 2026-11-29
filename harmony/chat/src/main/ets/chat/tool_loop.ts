@@ -22,7 +22,7 @@
 
 import type { Conversation, MessageNode } from './conversation.ts';
 import { currentMessages, makeMessageNode, nodeCurrentMessage, toMessageNode } from './conversation.ts';
-import type { UIMessage, UIMessagePart, UIMessagePartTool } from './message.ts';
+import type { MessageReplyTo, UIMessage, UIMessagePart, UIMessagePartTool } from './message.ts';
 import { canToolResumeExecution, isToolExecuted, makeUIMessage } from './message.ts';
 import { toolOutputJson } from './tool_activity.ts';
 import { nowIso } from './ids.ts';
@@ -869,14 +869,15 @@ const runToolLoopAtBranch = async (
 export const runChatTurnWithTools = async (
   conversation: Conversation, userInput: string | UIMessagePart[],
   deps: ChatTurnDeps, loop: ToolLoopOptions,
+  replyTo?: MessageReplyTo,
 ): Promise<Conversation> => {
   // 空工具集且未接入 steer 消费 → 单跑(chat_turn 行为逐字节一致)
   if (loop.tools.length === 0 && loop.consumeSteerMessages === undefined) {
-    return runChatTurn(conversation, userInput, deps);
+    return runChatTurn(conversation, userInput, deps, replyTo);
   }
   // user 消息入列 + 持久化(D-051 runAppendUserMessage 同语义;
   //   空输入 no-op 引用原样返回)
-  const conv: Conversation = await runAppendUserMessage(conversation, userInput, deps.store);
+  const conv: Conversation = await runAppendUserMessage(conversation, userInput, deps.store, replyTo);
   if (conv === conversation) {
     return conversation;
   }

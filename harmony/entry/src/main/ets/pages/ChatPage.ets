@@ -32,7 +32,7 @@ import type {
   AgentTool, MessageChunk, OpenAIChatApi, AskedAnswers, ConversationCompact, ImageGuardSettings,
   VisionModelHealth, VisionProbeDeps, ProviderModel, ProviderSetting, SandboxActivityUiState,
   InteractiveTurnRunResult, ChatTimelineRow, SmartUiDocument, SmartUiDraftSource, SmartUiScalar,
-  SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord,
+  SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft,
 } from '@amber/chat-domain';
 import {
   currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
@@ -49,6 +49,7 @@ import {
   FOLLOW_BOTTOM_TOLERANCE_VP, makeMiniAppSetting, loadMiniAppSetting, runInteractiveTurn, type KernelPhase,
   appendSmartUiDraft, appendSmartUiContinuation, isExplicitSmartUiContinuation,
   buildCloudSuggestionContext, runContextAwareSuggestions,
+  buildComposerReplyDraft, findLoadedMessageIndexByReplyTo,
 } from '@amber/chat-domain';
 import type { MiniAppSetting } from '@amber/chat-domain';
 import type { ConversationRecap, ConversationRecapNode, RecapState } from '@amber/chat-domain';
@@ -260,6 +261,8 @@ struct ChatPage {
   // 空态 hero 问候语轮换(3.2s 淡入淡出)
   @State greetIdx: number = 0;
   @State greetOpacity: number = 1;
+  @State highlightedMessageId: string = '';
+  private highlightTimer: number = -1;
   private greetTimer: number = -1;
   private cursorTimer: number = -1;
   private pageAlive: boolean = false;
@@ -376,6 +379,7 @@ struct ChatPage {
     }
     if (this.greetTimer !== -1) { clearInterval(this.greetTimer); this.greetTimer = -1; }
     if (this.cursorTimer !== -1) { clearInterval(this.cursorTimer); this.cursorTimer = -1; }
+    if (this.highlightTimer !== -1) { clearTimeout(this.highlightTimer); this.highlightTimer = -1; }
   }
 
   private stopGreetTimer(): void {
@@ -638,6 +642,18 @@ struct ChatPage {
       ensureFullConversation: (): Promise<void> => this.presentation.ensureFullConversationForMutation(),
       listFavoriteNodeIds: listFavoriteNodeIds, setNodeFavorite: setNodeFavorite,
       onEdit: (row: MsgRow): void => { this.composer.startEditMessage(row); },
+      canQuote: (row: MsgRow): boolean => this.cloudDialogue.canQuoteMessageInCurrentMode(row.message),
+      canReact: (row: MsgRow): boolean => this.cloudDialogue.canReactToMessageInCurrentMode(row.message),
+      onQuote: (row: MsgRow): void => {
+        const convId: string = this.presentation.conversation?.id ?? '';
+        const draft: ComposerReplyDraft | null = buildComposerReplyDraft(row.message, convId);
+        if (draft !== null) {
+          this.composer.setReplyDraft(draft);
+        }
+      },
+      onReact: (row: MsgRow, emoji: string | null): void => {
+        this.handleToggleMessageReaction(row, emoji);
+      },
       onRegenerate: (nodeId: string): void => { this.presentation.regenerate(nodeId); },
       onForkSaved: (id: string): void => { router.pushUrl({ url: 'pages/ChatPage', params: { conversationId: id } }); },
       onLocateArchive: (full: Conversation, nodeId: string, index: number): void => {
@@ -1515,6 +1531,38 @@ struct ChatPage {
     }
   }
 
+  private handleToggleMessageReaction(row: MsgRow, emoji: string | null): void {
+    const resolved: MsgRow = resolveChatTimelineRow(this.timeline.rows, this.presentation.streamingTail, row);
+    this.cloudDialogue.setMessageReaction(resolved.message, emoji).then((outcome): void => {
+      if (!this.pageAlive) return;
+      if (outcome.notice !== undefined && outcome.notice.length > 0) {
+        promptAction.showToast({ message: outcome.notice, duration: 2200 });
+      } else if (outcome.conflict === true) {
+        promptAction.showToast({ message: '已同步另一端最新表情状态', duration: 1600 });
+      }
+    }).catch((e: Error): void => {
+      if (this.pageAlive) this.presentation.errorMsg = e.message;
+    });
+  }
+
+  private handleLocateReplyTarget(reply: MessageReplyTo): boolean {
+    const rowMessages: UIMessage[] = this.timeline.rows.map((r: MsgRow): UIMessage => r.message);
+    const idx: number = findLoadedMessageIndexByReplyTo(rowMessages, reply);
+    if (idx < 0 || idx >= this.timeline.rows.length) return false;
+    const targetRow: MsgRow = this.timeline.rows[idx];
+    this.timeline.followMode = 'paused';
+    this.timeline.positionToTargetNode(targetRow.nodeId, idx);
+    this.highlightedMessageId = targetRow.message.id;
+    if (this.highlightTimer >= 0) {
+      clearTimeout(this.highlightTimer);
+    }
+    this.highlightTimer = setTimeout((): void => {
+      this.highlightTimer = -1;
+      if (this.pageAlive) this.highlightedMessageId = '';
+    }, 1800);
+    return true;
+  }
+
   private onSmartUiDraft(nodeId: string, sourceKey: string): void {
     const draft: string | null = this.smartUi.draft(nodeId, sourceKey, this.smartUiSourceContext());
     if (draft === null) return;
@@ -1662,6 +1710,13 @@ struct ChatPage {
         onOpenTaskCenter: (): void => {
           this.selectBottomDockTab('tasks');
         },
+        highlightedMessageId: this.highlightedMessageId,
+        animatedReactionMessageIds: this.cloudDialogue.animatedReactionMessageIds,
+        canReactToMessage: !this.cloudDialogue.isActiveMode() || this.cloudDialogue.supportsCloudReaction(),
+        agentDisplayName: this.agentSoulDisplayName,
+        onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.handleLocateReplyTarget(reply),
+        onToggleUserReaction: (row: MsgRow, emoji: string | null): void => { this.handleToggleMessageReaction(row, emoji); },
+        onReactionAnimationConsumed: (messageId: string): void => { this.cloudDialogue.clearAnimatedReaction(messageId); },
       })
 
       // 空状态 hero：居中于消息舞台上，顶栏已展示形象徽章，此处不再重复渲染第二枚头像

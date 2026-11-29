@@ -9,15 +9,18 @@ import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { FONT_SANS } from '../design/fonts.ets';
-import { BG, INK3, ERROR, LABEL, META, TEXT_STYLES } from '../design/tokens.ets';
+import { ACCENT, accentSoftBg, BG, INK, INK2, INK3, ERROR, LABEL, LINE, META, SURFACE2, TEXT_STYLES } from '../design/tokens.ets';
 import { CenteredTitleBar, PlainSection, CardGroup, FooterNote, NavRow, ToggleRow, BtnFill, BtnGhost, PageSpacer } from '../components/PageTemplate.ets';
 import { getChatKvStore } from '../di/AppContainer.ets';
 import type {
   CloudConfigViewDto, CloudConfigViewModelDto, CloudConfigCredentialsPatch, ProviderSetting, ProviderSettingOpenAIVariant, ProviderSettingClaude,
+  ProactiveRestraintDraft, ProactiveRestraintSnapshot, ProactiveSummaryDto,
 } from '@amber/chat-domain';
 import {
   loadProviders, newId, normalizedCloudModelBaseUrl, isValidCloudModelBaseUrl,
   mapLocalProviderTypeToCloudKind,
+  AUTO_REACTIONS_PREF_KEY, HEARTBEAT_INTERVAL_PRESETS, HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES,
+  buildProactiveRestraintPatch, formatHeartbeatIntervalLabel, validateHeartbeatIntervalInput,
 } from '@amber/chat-domain';
 import {
   MacGatewayClient, MacGatewayError, describeMacGatewayError, parsePairingLink, loadMacGatewayConnection,
@@ -53,6 +56,7 @@ const NOTIFICATIONS_OFF: string = '未允许通知，无法接收推送。请在
 @Component
 struct SettingMacGatewayPage {
   @StorageProp('themeEpoch') themeEpoch: number = 0; // 主题重建订阅(勿删):epoch 递增即重读令牌
+  @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @State loaded: boolean = false;
   @State connection: MacGatewayConnection | null = null;
   @State status: MacGatewayStatus | null = null;
@@ -67,6 +71,15 @@ struct SettingMacGatewayPage {
   @State private cloudModelDraft: string = '';
   @State importKeyChanged: boolean = false;
   @State localImportOptions: LocalCloudImportOption[] = [];
+  @State proactiveSummary: ProactiveSummaryDto | null = null;
+  @State proactiveUnsupported: boolean = false;
+  @State proactiveLoading: boolean = false;
+  @State proactiveSaving: boolean = false;
+  @State private customHeartbeatMinutesDraft: string = '';
+  @State private maxDigsDraft: string = '';
+  @State private maxTokensDraft: string = '';
+  @State private maxDeliveriesDraft: string = '';
+  @State private localAutoReactionsFallback: boolean = true;
   @State notice: string = '';
   @State noticeIsError: boolean = false;
   private timer: number = -1;
@@ -74,14 +87,18 @@ struct SettingMacGatewayPage {
 
   aboutToAppear(): void {
     const kv = getChatKvStore();
-    Promise.all([loadMacGatewayConnection(kv), loadCloudDialogueEnabled(kv)])
-      .then((res: [MacGatewayConnection | null, boolean]): void => {
+    Promise.all([loadMacGatewayConnection(kv), loadCloudDialogueEnabled(kv), kv.get(AUTO_REACTIONS_PREF_KEY)])
+      .then((res: [MacGatewayConnection | null, boolean, string | null]): void => {
         this.connection = res[0];
         this.cloudDialogueEnabled = res[0] !== null && res[1];
+        this.localAutoReactionsFallback = res[2] !== 'false';
         this.loaded = true;
         this.startPolling();
         this.loadLocalImportOptions();
-        if (res[0] !== null) this.refreshCloudConfig();
+        if (res[0] !== null) {
+          this.refreshCloudConfig();
+          this.refreshProactiveSummary();
+        }
       }).catch((): void => { this.loaded = true; });
   }
 
@@ -165,6 +182,14 @@ struct SettingMacGatewayPage {
     this.cloudConfig = null;
     this.cloudModelDraft = '';
     this.cloudConfigUnsupported = false;
+    this.proactiveSummary = null;
+    this.proactiveUnsupported = false;
+    this.proactiveLoading = false;
+    this.proactiveSaving = false;
+    this.customHeartbeatMinutesDraft = '';
+    this.maxDigsDraft = '';
+    this.maxTokensDraft = '';
+    this.maxDeliveriesDraft = '';
     this.importKeyChanged = false;
     this.status = null;
     this.reachable = 0;
@@ -208,6 +233,144 @@ struct SettingMacGatewayPage {
     } catch (_e) {
       this.localImportOptions = [];
     }
+  }
+
+  private syncProactiveDraftsFromRestraint(restraint: ProactiveRestraintSnapshot): void {
+    this.customHeartbeatMinutesDraft = restraint.heartbeatIntervalMinutes > 0
+      ? `${restraint.heartbeatIntervalMinutes}`
+      : '';
+    this.maxDigsDraft = `${restraint.heartbeatMaxDigsPerDay}`;
+    this.maxTokensDraft = `${restraint.heartbeatMaxTokensPerDay}`;
+    this.maxDeliveriesDraft = `${restraint.heartbeatMaxDeliveriesPerDay}`;
+  }
+
+  private async refreshProactiveSummary(): Promise<void> {
+    const c: MacGatewayConnection | null = this.connection;
+    if (c === null || this.proactiveLoading) return;
+    this.proactiveLoading = true;
+    try {
+      const summary: ProactiveSummaryDto | null = await MacGatewayClient.of(c).getProactiveSummary(
+        this.localAutoReactionsFallback,
+      );
+      if (this.connection !== c || this.disposed) return;
+      if (summary === null) {
+        this.proactiveSummary = null;
+        this.proactiveUnsupported = true;
+      } else {
+        this.proactiveSummary = summary;
+        this.proactiveUnsupported = false;
+        this.syncProactiveDraftsFromRestraint(summary.restraint);
+      }
+    } catch (e) {
+      if (this.connection !== c || this.disposed) return;
+      const err: Error = e as Error;
+      if (err instanceof MacGatewayError && err.statusCode === 404) {
+        this.proactiveSummary = null;
+        this.proactiveUnsupported = true;
+      }
+    } finally {
+      if (this.connection === c && !this.disposed) {
+        this.proactiveLoading = false;
+      }
+    }
+  }
+
+  private async applyProactiveRestraintDraft(draft: ProactiveRestraintDraft, successMessage: string): Promise<void> {
+    const c: MacGatewayConnection | null = this.connection;
+    const summary: ProactiveSummaryDto | null = this.proactiveSummary;
+    if (c === null || summary === null || this.proactiveSaving) return;
+    const built = buildProactiveRestraintPatch(summary.restraint, draft);
+    if (!built.ok) {
+      this.showNotice(built.error ?? '心跳设置参数无效', true);
+      return;
+    }
+    if (built.changedKeys.length === 0) {
+      this.showNotice('当前配置未变化', false);
+      return;
+    }
+    this.proactiveSaving = true;
+    try {
+      const fallbackAutoReact: boolean = draft.autoReactionsEnabled !== undefined
+        ? draft.autoReactionsEnabled
+        : this.localAutoReactionsFallback;
+      const updated: ProactiveRestraintSnapshot = await MacGatewayClient.of(c).patchProactiveRestraint(
+        built.patch,
+        fallbackAutoReact,
+      );
+      if (this.connection !== c || this.disposed) return;
+      if (draft.autoReactionsEnabled !== undefined) {
+        this.localAutoReactionsFallback = draft.autoReactionsEnabled;
+        getChatKvStore().put(AUTO_REACTIONS_PREF_KEY, draft.autoReactionsEnabled ? 'true' : 'false').catch((): void => {});
+      }
+      this.proactiveSummary = {
+        restraint: updated,
+        monitorsCount: summary.monitorsCount,
+        webhooksCount: summary.webhooksCount,
+        wakeupsCount: summary.wakeupsCount,
+        recentRunsCount: summary.recentRunsCount,
+      };
+      this.syncProactiveDraftsFromRestraint(updated);
+      this.showNotice(successMessage, false);
+    } catch (e) {
+      if (this.connection !== c || this.disposed) return;
+      await this.report(e as Error);
+    } finally {
+      if (this.connection === c && !this.disposed) {
+        this.proactiveSaving = false;
+      }
+    }
+  }
+
+  private selectHeartbeatPreset(minutes: number): void {
+    const label: string = minutes === 0 ? '已关闭心跳检查' : `心跳检查间隔已设为 ${formatHeartbeatIntervalLabel(minutes)}`;
+    this.applyProactiveRestraintDraft({ heartbeatIntervalMinutes: minutes }, label).catch((): void => {});
+  }
+
+  private saveCustomHeartbeatInterval(): void {
+    const check = validateHeartbeatIntervalInput(this.customHeartbeatMinutesDraft);
+    if (!check.ok || check.value === undefined) {
+      this.showNotice(check.error ?? '心跳间隔须为 0 或 15–1440 的整数', true);
+      return;
+    }
+    const label: string = check.value === 0 ? '已关闭心跳检查' : `心跳检查间隔已设为 ${check.value} 分钟`;
+    this.applyProactiveRestraintDraft({ heartbeatIntervalMinutes: check.value }, label).catch((): void => {});
+  }
+
+  private saveHeartbeatDailyCaps(): void {
+    const digsTrimmed: string = this.maxDigsDraft.trim();
+    const tokensTrimmed: string = this.maxTokensDraft.trim();
+    const delivTrimmed: string = this.maxDeliveriesDraft.trim();
+    const intRegex: RegExp = /^\d+$/;
+    if (!intRegex.test(digsTrimmed) || !intRegex.test(tokensTrimmed) || !intRegex.test(delivTrimmed)) {
+      this.showNotice('每日上限必须为非负整数', true);
+      return;
+    }
+    const draft: ProactiveRestraintDraft = {
+      heartbeatMaxDigsPerDay: Number.parseInt(digsTrimmed, 10),
+      heartbeatMaxTokensPerDay: Number.parseInt(tokensTrimmed, 10),
+      heartbeatMaxDeliveriesPerDay: Number.parseInt(delivTrimmed, 10),
+    };
+    this.applyProactiveRestraintDraft(draft, '已更新每日心跳配额上限').catch((): void => {});
+  }
+
+  private toggleQuietHours(): void {
+    const current: ProactiveRestraintSnapshot | undefined = this.proactiveSummary?.restraint;
+    if (current === undefined) return;
+    const next: boolean = !current.quietHoursEnabled;
+    this.applyProactiveRestraintDraft(
+      { quietHoursEnabled: next },
+      next ? `已开启静默时段（${current.quietHoursStart}–${current.quietHoursEnd}）` : '已关闭静默时段',
+    ).catch((): void => {});
+  }
+
+  private toggleAutoReactions(): void {
+    const current: ProactiveRestraintSnapshot | undefined = this.proactiveSummary?.restraint;
+    if (current === undefined) return;
+    const next: boolean = !current.autoReactionsEnabled;
+    this.applyProactiveRestraintDraft(
+      { autoReactionsEnabled: next },
+      next ? '已开启 Agent 自动气泡表情（克制档）' : '已关闭 Agent 自动气泡表情',
+    ).catch((): void => {});
   }
 
   private async refreshCloudConfig(): Promise<void> {
@@ -347,6 +510,8 @@ struct SettingMacGatewayPage {
         }
       }
       this.startPolling();
+      this.refreshCloudConfig();
+      this.refreshProactiveSummary();
     } catch (e) {
       this.showNotice(describeMacGatewayError(e as Error), true);
     } finally {
@@ -582,6 +747,143 @@ struct SettingMacGatewayPage {
   }
 
   @Builder
+  ProactiveHeartbeatCard(): void {
+    if (this.proactiveUnsupported) {
+      NavRow({
+        label: '心跳与自动表情设置',
+        desc: '当前 Gateway 版本暂未开放 /v2/proactive/summary（升级服务端后可用）',
+        showChevron: false,
+        isLast: true,
+      })
+    } else if (this.proactiveSummary === null) {
+      NavRow({
+        label: this.proactiveLoading ? '正在读取心跳配置与用量…' : '点击读取心跳配置与用量',
+        showChevron: false,
+        isLast: true,
+        onRowClick: (): void => { this.refreshProactiveSummary(); },
+      })
+    } else {
+      NavRow({
+        label: '心跳检查间隔',
+        valueText: formatHeartbeatIntervalLabel(this.proactiveSummary.restraint.heartbeatIntervalMinutes),
+        desc: '30 分钟为推荐检查资格间隔；0 表示关闭，不会强制每半小时读取邮箱',
+        linkText: this.proactiveLoading ? '刷新中…' : '刷新',
+        showChevron: false,
+        onRowClick: (): void => { this.refreshProactiveSummary(); },
+      })
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+        ForEach(HEARTBEAT_INTERVAL_PRESETS, (minutes: number): void => {
+          Text(minutes === 0
+            ? '关闭'
+            : (minutes === HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES ? '30分 · 推荐' : (minutes >= 60 ? `${minutes / 60}小时` : `${minutes}分`)))
+            .fontSize(12.5)
+            .fontWeight(this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes ? this.accentColorStore : INK2)
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .margin({ right: 8, bottom: 8 })
+            .borderRadius(999)
+            .backgroundColor(this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes
+              ? accentSoftBg(this.accentColorStore) : SURFACE2)
+            .border({
+              width: this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes ? 1 : 0.75,
+              color: this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes ? this.accentColorStore : LINE,
+            })
+            .accessibilityText(`设置心跳间隔为 ${formatHeartbeatIntervalLabel(minutes)}`)
+            .onClick((): void => {
+              if (!this.proactiveSaving) this.selectHeartbeatPreset(minutes);
+            })
+        }, (minutes: number): string => `hb-preset-${minutes}-${this.proactiveSummary?.restraint.heartbeatIntervalMinutes}`)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 2, bottom: 6 })
+
+      Row({ space: 8 }) {
+        TextInput({ text: this.customHeartbeatMinutesDraft, placeholder: '自定义间隔 15–1440 分钟' })
+          .type(InputType.Number)
+          .layoutWeight(1)
+          .onChange((value: string): void => { this.customHeartbeatMinutesDraft = value; })
+        Button(this.proactiveSaving ? '保存中…' : '应用')
+          .enabled(!this.proactiveSaving && this.customHeartbeatMinutesDraft.trim().length > 0)
+          .onClick((): void => { this.saveCustomHeartbeatInterval(); })
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, bottom: 10 })
+
+      NavRow({
+        label: '今日心跳用量（只读）',
+        valueText: `检查 ${this.proactiveSummary.restraint.heartbeatDigsToday}/${this.proactiveSummary.restraint.heartbeatMaxDigsPerDay}`,
+        desc: `Token ${this.proactiveSummary.restraint.heartbeatTokensUsedToday}/${this.proactiveSummary.restraint.heartbeatMaxTokensPerDay} · 会话补充 ${this.proactiveSummary.restraint.heartbeatDeliveriesToday}/${this.proactiveSummary.restraint.heartbeatMaxDeliveriesPerDay}`,
+        showChevron: false,
+      })
+
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Column({ space: 2 }) {
+            Text('检查上限 (0-48)').fontSize(11).fontColor(INK3)
+            TextInput({ text: this.maxDigsDraft })
+              .type(InputType.Number)
+              .onChange((v: string): void => { this.maxDigsDraft = v; })
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+          Column({ space: 2 }) {
+            Text('Token 上限').fontSize(11).fontColor(INK3)
+            TextInput({ text: this.maxTokensDraft })
+              .type(InputType.Number)
+              .onChange((v: string): void => { this.maxTokensDraft = v; })
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+          Column({ space: 2 }) {
+            Text('补充上限 (0-5)').fontSize(11).fontColor(INK3)
+            TextInput({ text: this.maxDeliveriesDraft })
+              .type(InputType.Number)
+              .onChange((v: string): void => { this.maxDeliveriesDraft = v; })
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+
+        Row() {
+          Text(`时区 ${this.proactiveSummary.restraint.zoneId}${this.proactiveSummary.restraint.heartbeatLastCheckAtMs !== null ? ` · 上次检查 ${relativeTime(Math.floor(this.proactiveSummary.restraint.heartbeatLastCheckAtMs / 1000))}` : ''}`)
+            .fontSize(11)
+            .fontColor(INK3)
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Button(this.proactiveSaving ? '保存中…' : '保存上限')
+            .enabled(!this.proactiveSaving)
+            .onClick((): void => { this.saveHeartbeatDailyCaps(); })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 4, bottom: 10 })
+
+      ToggleRow({
+        label: '静默时段',
+        desc: `${this.proactiveSummary.restraint.quietHoursStart}–${this.proactiveSummary.restraint.quietHoursEnd}（静默期不对外检查、不新调模型）`,
+        checked: this.proactiveSummary.restraint.quietHoursEnabled,
+        onToggle: (): void => { if (!this.proactiveSaving) this.toggleQuietHours(); },
+      })
+
+      ToggleRow({
+        label: 'Agent 自动气泡表情',
+        desc: '默认开启（克制档：仅在已结束的云端文字轮次后贴表情，最近 5 条主人消息至多 1 次，保留文字答复）',
+        checked: this.proactiveSummary.restraint.autoReactionsEnabled,
+        isLast: true,
+        onToggle: (): void => { if (!this.proactiveSaving) this.toggleAutoReactions(); },
+      })
+    }
+  }
+
+  @Builder
+  ProactiveHeartbeatSection(): void {
+    PlainSection({ label: '主动心跳与气泡表情' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.ProactiveHeartbeatCard(); } })
+      .margin({ left: 16, right: 16 })
+    FooterNote({ text: '仅提交有变动的字段至云端 PATCH /v2/proactive/restraint，本地不会覆盖你在其他设备上修改过的其余项。' })
+  }
+
+  @Builder
   CloudConfigCard(): void {
     if (this.cloudConfigUnsupported) {
       NavRow({ label: '云端配置同步', desc: '接口待接入（当前 Gateway 版本暂未开放 /v2/configuration）', showChevron: false, isLast: true })
@@ -724,6 +1026,7 @@ struct SettingMacGatewayPage {
             } else if (this.connection !== null) {
               this.MacSection()
               this.CloudDialogueSection()
+              this.ProactiveHeartbeatSection()
               this.CloudConfigSection()
               if (this.health() !== undefined) {
                 this.HealthSection()

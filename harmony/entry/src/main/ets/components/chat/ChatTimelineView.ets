@@ -1,4 +1,4 @@
-import type { UIMessage, UIMessagePartDocument, UIMessagePartTool, ChatTimelineRow, ToolApprovalPartLocator, ConversationCompact } from '@amber/chat-domain';
+import type { UIMessage, UIMessagePartDocument, UIMessagePartTool, ChatTimelineRow, ToolApprovalPartLocator, ConversationCompact, MessageReplyTo } from '@amber/chat-domain';
 import { ChatTimelineSession } from '../../platform_impl/chat/ChatTimelineSession.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
 import { ChatSmartUiSession } from '../../platform_impl/chat/ChatSmartUiSession.ets';
@@ -71,6 +71,13 @@ export struct ChatTimelineView {
   onRejectCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onReviseCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onOpenTaskCenter: () => void = (): void => {};
+  @Prop highlightedMessageId: string = '';
+  @Prop animatedReactionMessageIds: string[] = [];
+  @Prop canReactToMessage: boolean = true;
+  @Prop agentDisplayName: string = 'Amber';
+  onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
+  onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
+  onReactionAnimationConsumed: (messageId: string) => void = (_id: string): void => {};
 
   private previewScrollChanged(scrolling: boolean): void {
     if (AppStorage.get<boolean>('threePreviewScrolling') !== scrolling) {
@@ -108,6 +115,13 @@ export struct ChatTimelineView {
           onRejectCloudCard: this.onRejectCloudCard,
           onReviseCloudCard: this.onReviseCloudCard,
           onOpenTaskCenter: this.onOpenTaskCenter,
+          highlightedMessageId: this.highlightedMessageId,
+          animatedReactionMessageIds: this.animatedReactionMessageIds,
+          canReactToMessage: this.canReactToMessage,
+          agentDisplayName: this.agentDisplayName,
+          onLocateReplyTarget: this.onLocateReplyTarget,
+          onToggleUserReaction: this.onToggleUserReaction,
+          onReactionAnimationConsumed: this.onReactionAnimationConsumed,
         })
       }
     }, (item: ChatTimelineItem): string => item.key)

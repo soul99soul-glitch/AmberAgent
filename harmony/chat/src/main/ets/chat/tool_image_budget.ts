@@ -13,6 +13,7 @@
 import type {
   UIMessage, UIMessagePart, UIMessagePartImage, UIMessagePartTool,
 } from './message.ts';
+import { cloneUIMessageWithParts } from './message.ts';
 import { isMissingBlobImage } from './conversation_blobs.ts';
 
 export const TOOL_IMAGE_KEEP_RECENT: number = 2;
@@ -127,11 +128,7 @@ export const applyToolImageRequestBudget = (
       return budgetToolPart(part, replacements.get(key) ?? null, replacements.get(key) === null);
     });
     if (!changed) return message;
-    return {
-      id: message.id, role: message.role, parts, annotations: message.annotations,
-      createdAt: message.createdAt, finishedAt: message.finishedAt,
-      modelId: message.modelId, usage: message.usage, translation: message.translation,
-    };
+    return cloneUIMessageWithParts(message, parts);
   });
 };
 

@@ -116,6 +116,34 @@ export type UIMessageAnnotation =
   | UIMessageUrlContextAnnotation
   | UIMessageGoogleSearchSuggestionsAnnotation;
 
+export interface MessageOriginRef {
+  conversationId: string;
+  originLedgerId: string;
+  eventId: string;
+}
+
+export interface MessageReplyTo {
+  conversationId: string;
+  originLedgerId: string;
+  eventId: string;
+  role: 'user' | 'assistant';
+  preview: string;
+  unavailable?: boolean;
+}
+
+export type MessageReactionActor = 'user' | 'agent';
+
+export interface MessageReactionValue {
+  emoji: string;
+  seq: number;
+  updatedAtMs?: number;
+}
+
+export interface MessageReactions {
+  user?: MessageReactionValue;
+  agent?: MessageReactionValue;
+}
+
 export interface UIMessage {
   id: string;
   role: MessageRole;
@@ -126,25 +154,58 @@ export interface UIMessage {
   modelId: string | null;
   usage: TokenUsage | null;
   translation: string | null;
+  originRef?: MessageOriginRef;
+  replyTo?: MessageReplyTo;
+  reactions?: MessageReactions;
 }
 
 export type UIMessageOpts = Partial<Omit<UIMessage, 'role' | 'parts'>>;
+
+const hasAnyReaction = (reactions: MessageReactions | undefined): boolean =>
+  reactions !== undefined && (reactions.user !== undefined || reactions.agent !== undefined);
 
 export const makeUIMessage = (
   role: MessageRole,
   parts: UIMessagePart[] = [],
   opts: UIMessageOpts = {},
-): UIMessage => ({
-  id: opts.id ?? newId(),
-  role,
-  parts,
-  annotations: opts.annotations ?? [],
-  createdAt: opts.createdAt ?? nowIso(),
-  finishedAt: opts.finishedAt ?? null,
-  modelId: opts.modelId ?? null,
-  usage: opts.usage ?? null,
-  translation: opts.translation ?? null,
-});
+): UIMessage => {
+  const msg: UIMessage = {
+    id: opts.id ?? newId(),
+    role,
+    parts,
+    annotations: opts.annotations ?? [],
+    createdAt: opts.createdAt ?? nowIso(),
+    finishedAt: opts.finishedAt ?? null,
+    modelId: opts.modelId ?? null,
+    usage: opts.usage ?? null,
+    translation: opts.translation ?? null,
+  };
+  if (opts.originRef !== undefined) msg.originRef = opts.originRef;
+  if (opts.replyTo !== undefined) msg.replyTo = opts.replyTo;
+  if (hasAnyReaction(opts.reactions)) msg.reactions = opts.reactions;
+  return msg;
+};
+
+export const cloneUIMessageWithParts = (
+  source: UIMessage,
+  parts: UIMessagePart[],
+): UIMessage => {
+  const next: UIMessage = {
+    id: source.id,
+    role: source.role,
+    parts,
+    annotations: source.annotations,
+    createdAt: source.createdAt,
+    finishedAt: source.finishedAt,
+    modelId: source.modelId,
+    usage: source.usage,
+    translation: source.translation,
+  };
+  if (source.originRef !== undefined) next.originRef = source.originRef;
+  if (source.replyTo !== undefined) next.replyTo = source.replyTo;
+  if (hasAnyReaction(source.reactions)) next.reactions = source.reactions;
+  return next;
+};
 
 const textPart = (text: string): UIMessagePartText => ({ type: 'text', text, metadata: null });
 

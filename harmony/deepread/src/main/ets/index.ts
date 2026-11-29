@@ -46,10 +46,12 @@ export type {
   UIMessagePartAudio, UIMessagePartDocument, UIMessagePartMiniApp,
   UIMessagePartReasoning, UIMessagePartTool,
   UIMessageUrlContextAnnotation, UIMessageGoogleSearchSuggestionsAnnotation,
-  UIMessageAnnotation, UIMessage, UIMessageOpts, UIMessageChoice, MessageChunk,
+  UIMessageAnnotation,
+  MessageOriginRef, MessageReplyTo, MessageReactionActor, MessageReactionValue, MessageReactions,
+  UIMessage, UIMessageOpts, UIMessageChoice, MessageChunk,
 } from './agent/message.ts';
 export {
-  makeUIMessage, makeSystemMessage, makeUserMessage, makeAssistantMessage, finishAssistantMessage,
+  makeUIMessage, cloneUIMessageWithParts, makeSystemMessage, makeUserMessage, makeAssistantMessage, finishAssistantMessage,
   canResumeToolExecution, isToolExecuted, isToolPending, canToolResumeExecution,
   isToolAwaitingExecution, toolInputAsJson, toText, reasoningPartText, summaryAsText,
   getTools, latestAssistantText, isValidToUpload, hasBase64Part,

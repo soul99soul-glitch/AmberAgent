@@ -28,6 +28,16 @@ import type {
   CloudDialogueReceipt,
   CloudDialogueEvent,
   CloudDialogueEventsPage,
+  CloudDialogueFeatureSupport,
+  CloudDialogueReplyRefInput,
+  CloudDialogueReactionRequest,
+  CloudDialogueReactionResult,
+  ProactiveRestraintSnapshot,
+  ProactiveSummaryDto,
+  ProactiveRestraintPatchPayload,
+  ProactiveFeedbackResultDto,
+  RawProactiveSummaryPayload,
+  MessageOriginRef,
   SyncMemory,
   MemorySyncChangesResponse,
   MemorySyncBatchRequest,
@@ -42,10 +52,16 @@ import {
   describeCloudConfigErrorCode,
   CLOUD_DIALOGUE_VERSION_HEADER,
   CLOUD_DIALOGUE_CONTRACT_VERSION,
+  CLOUD_DIALOGUE_FEATURES_HEADER,
+  CLOUD_DIALOGUE_DEFAULT_FEATURES,
   CLOUD_LOCAL_APPROVAL_NOTICE,
   buildCloudDialogueHeaders,
+  parseNegotiatedDialogueFeatures,
   normalizeCloudDialogueReceipt,
   normalizeCloudDialogueEvent,
+  normalizeCloudDialogueReactionResult,
+  normalizeProactiveSummary,
+  normalizeProactiveRestraintSnapshot,
   MEMORY_SYNC_BATCH_MAX_OPS,
   MEMORY_SYNC_BATCH_MAX_BYTES,
   MEMORY_SYNC_CHANGES_MAX_LIMIT,
@@ -56,6 +72,8 @@ import {
 export {
   CLOUD_DIALOGUE_VERSION_HEADER,
   CLOUD_DIALOGUE_CONTRACT_VERSION,
+  CLOUD_DIALOGUE_FEATURES_HEADER,
+  CLOUD_DIALOGUE_DEFAULT_FEATURES,
   CLOUD_LOCAL_APPROVAL_NOTICE,
 };
 export type {
@@ -65,6 +83,14 @@ export type {
   CloudDialogueReceipt,
   CloudDialogueEvent,
   CloudDialogueEventsPage,
+  CloudDialogueFeatureSupport,
+  CloudDialogueReplyRefInput,
+  CloudDialogueReactionRequest,
+  CloudDialogueReactionResult,
+  ProactiveRestraintSnapshot,
+  ProactiveSummaryDto,
+  ProactiveRestraintPatchPayload,
+  ProactiveFeedbackResultDto,
 };
 
 const DOMAIN: number = 0x0001;
@@ -193,12 +219,37 @@ export interface CloudAgentSoulPutRequest {
 }
 
 export interface CloudDialogueClientLike {
-  messages(requestId: string, text: string, conversationId?: string): Promise<CloudDialogueReceipt>;
-  inputs(workItemId: string, requestId: string, text: string, conversationId?: string): Promise<CloudDialogueReceipt>;
+  messages(
+    requestId: string,
+    text: string,
+    conversationId?: string,
+    replyTo?: CloudDialogueReplyRefInput,
+  ): Promise<CloudDialogueReceipt>;
+  inputs(
+    workItemId: string,
+    requestId: string,
+    text: string,
+    conversationId?: string,
+    replyTo?: CloudDialogueReplyRefInput,
+  ): Promise<CloudDialogueReceipt>;
   stop(workItemId: string, requestId: string, conversationId?: string): Promise<CloudDialogueReceipt>;
   receipts(requestId: string, conversationId?: string): Promise<CloudDialogueReceipt>;
   events(after?: number, limit?: number, conversationId?: string): Promise<CloudDialogueEventsPage>;
   timeline?(limit?: number, conversationId?: string): Promise<CloudDialogueEventsPage>;
+  putMessageReaction?(
+    eventId: string,
+    req: CloudDialogueReactionRequest,
+  ): Promise<CloudDialogueReactionResult>;
+  postProactiveSignalFeedback?(
+    signalId: string,
+    action: 'opened' | 'replied' | 'dismiss' | 'snooze' | 'mute_topic',
+  ): Promise<ProactiveFeedbackResultDto>;
+  getProactiveSummary?(localAutoReactionsFallback?: boolean): Promise<ProactiveSummaryDto | null>;
+  patchProactiveRestraint?(
+    patch: ProactiveRestraintPatchPayload,
+    localAutoReactionsFallback?: boolean,
+  ): Promise<ProactiveRestraintSnapshot>;
+  negotiatedDialogueFeatures?(): CloudDialogueFeatureSupport;
   decide?(
     sessionKey: string,
     toolCallId: string,
@@ -317,12 +368,62 @@ export const parsePairingLink = (text: string): MacGatewayPairingPayload | null 
   }
 };
 
+interface SendResponse {
+  statusCode: number;
+  text: string;
+  headers: Record<string, string | string[] | undefined>;
+}
+
+interface ReactionConflictEnvelope {
+  error?: string;
+  current?: Partial<CloudDialogueReactionResult>;
+  eventId?: string;
+  conversationId?: string;
+  originLedgerId?: string;
+  actor?: 'user' | 'agent';
+  emoji?: string | null;
+  seq?: number;
+  updatedAtMs?: number;
+}
+
+interface ProactiveRestraintEnvelope {
+  restraint?: Partial<ProactiveRestraintSnapshot> & { agentReactionsEnabled?: boolean };
+}
+
+interface CloudDialogueMessagePayload {
+  requestId: string;
+  text: string;
+  conversationId?: string;
+  replyTo?: CloudDialogueReplyRefInput;
+}
+
+const readResponseHeaderCaseInsensitive = (
+  headers: Record<string, string | string[] | undefined> | undefined,
+  headerName: string,
+): string | string[] | undefined => {
+  if (headers === undefined) return undefined;
+  const target: string = headerName.toLowerCase();
+  const keys: string[] = Object.keys(headers);
+  for (const key of keys) {
+    if (key.toLowerCase() === target) {
+      return headers[key];
+    }
+  }
+  return undefined;
+};
+
 export class MacGatewayClient implements CloudDialogueClientLike {
   private addrs: string[];
   private port: number;
   private fingerprint: string;
   private token: string | null;
   private preferred: string | null = null;
+  private lastDialogueFeatures: CloudDialogueFeatureSupport = {
+    negotiated: false,
+    replyRef: false,
+    reaction: false,
+    raw: [],
+  };
 
   constructor(addrs: string[], port: number, fingerprint: string, token: string | null) {
     this.addrs = addrs;
@@ -380,7 +481,31 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     await this.send('POST', '/v1/unpair', '{}');
   }
 
-  async messages(requestId: string, text: string, conversationId?: string): Promise<CloudDialogueReceipt> {
+  negotiatedDialogueFeatures(): CloudDialogueFeatureSupport {
+    return {
+      negotiated: this.lastDialogueFeatures.negotiated,
+      replyRef: this.lastDialogueFeatures.replyRef,
+      reaction: this.lastDialogueFeatures.reaction,
+      raw: this.lastDialogueFeatures.raw.slice(),
+    };
+  }
+
+  private captureNegotiatedFeatures(headers: Record<string, string | string[] | undefined>): CloudDialogueFeatureSupport {
+    const rawHeader: string | string[] | undefined = readResponseHeaderCaseInsensitive(
+      headers,
+      CLOUD_DIALOGUE_FEATURES_HEADER,
+    );
+    const parsed: CloudDialogueFeatureSupport = parseNegotiatedDialogueFeatures(rawHeader);
+    this.lastDialogueFeatures = parsed;
+    return parsed;
+  }
+
+  async messages(
+    requestId: string,
+    text: string,
+    conversationId?: string,
+    replyTo?: CloudDialogueReplyRefInput,
+  ): Promise<CloudDialogueReceipt> {
     if (!isValidCloudRequestId(requestId)) {
       throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
     }
@@ -388,16 +513,36 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     if (textError !== null) {
       throw new MacGatewayError('server', textError, 400, 'invalid_request');
     }
-    const body: Record<string, string> = { 'requestId': requestId, 'text': text };
+    const body: CloudDialogueMessagePayload = { requestId: requestId, text: text };
     const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
-    if (convId.length > 0) body['conversationId'] = convId;
-    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(
-      await this.send('POST', '/v2/dialogue/messages', JSON.stringify(body), buildCloudDialogueHeaders()),
+    if (convId.length > 0) body.conversationId = convId;
+    if (replyTo !== undefined) {
+      body.replyTo = {
+        conversationId: replyTo.conversationId.trim(),
+        originLedgerId: replyTo.originLedgerId.trim(),
+        eventId: replyTo.eventId.trim(),
+      };
+    }
+    const resp: SendResponse = await this.sendWithResponse(
+      'POST',
+      '/v2/dialogue/messages',
+      JSON.stringify(body),
+      buildCloudDialogueHeaders(),
     );
-    return normalizeCloudDialogueReceipt(raw);
+    const features: CloudDialogueFeatureSupport = this.captureNegotiatedFeatures(resp.headers);
+    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(resp.text);
+    const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(raw);
+    receipt.supportedFeatures = features;
+    return receipt;
   }
 
-  async inputs(workItemId: string, requestId: string, text: string, conversationId?: string): Promise<CloudDialogueReceipt> {
+  async inputs(
+    workItemId: string,
+    requestId: string,
+    text: string,
+    conversationId?: string,
+    replyTo?: CloudDialogueReplyRefInput,
+  ): Promise<CloudDialogueReceipt> {
     const targetId: string = workItemId.trim();
     if (targetId.length === 0 || !isValidCloudRequestId(requestId)) {
       throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
@@ -406,14 +551,28 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     if (textError !== null) {
       throw new MacGatewayError('server', textError, 400, 'invalid_request');
     }
-    const body: Record<string, string> = { 'requestId': requestId, 'text': text };
+    const body: CloudDialogueMessagePayload = { requestId: requestId, text: text };
     const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
-    if (convId.length > 0) body['conversationId'] = convId;
+    if (convId.length > 0) body.conversationId = convId;
+    if (replyTo !== undefined) {
+      body.replyTo = {
+        conversationId: replyTo.conversationId.trim(),
+        originLedgerId: replyTo.originLedgerId.trim(),
+        eventId: replyTo.eventId.trim(),
+      };
+    }
     const path: string = `/v2/work-items/${encodeURIComponent(targetId)}/inputs`;
-    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(
-      await this.send('POST', path, JSON.stringify(body), buildCloudDialogueHeaders()),
+    const resp: SendResponse = await this.sendWithResponse(
+      'POST',
+      path,
+      JSON.stringify(body),
+      buildCloudDialogueHeaders(),
     );
-    return normalizeCloudDialogueReceipt(raw);
+    const features: CloudDialogueFeatureSupport = this.captureNegotiatedFeatures(resp.headers);
+    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(resp.text);
+    const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(raw);
+    receipt.supportedFeatures = features;
+    return receipt;
   }
 
   async stop(workItemId: string, requestId: string, conversationId?: string): Promise<CloudDialogueReceipt> {
@@ -425,10 +584,17 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
     if (convId.length > 0) body['conversationId'] = convId;
     const path: string = `/v2/work-items/${encodeURIComponent(targetId)}/stop`;
-    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(
-      await this.send('POST', path, JSON.stringify(body), buildCloudDialogueHeaders()),
+    const resp: SendResponse = await this.sendWithResponse(
+      'POST',
+      path,
+      JSON.stringify(body),
+      buildCloudDialogueHeaders(),
     );
-    return normalizeCloudDialogueReceipt(raw);
+    const features: CloudDialogueFeatureSupport = this.captureNegotiatedFeatures(resp.headers);
+    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(resp.text);
+    const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(raw);
+    receipt.supportedFeatures = features;
+    return receipt;
   }
 
   async receipts(requestId: string, conversationId?: string): Promise<CloudDialogueReceipt> {
@@ -438,10 +604,12 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
     const query: string = convId.length > 0 ? `?conversationId=${encodeURIComponent(convId)}` : '';
     const path: string = `/v2/dialogue/receipts/${encodeURIComponent(requestId)}${query}`;
-    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(
-      await this.send('GET', path, undefined, buildCloudDialogueHeaders()),
-    );
-    return normalizeCloudDialogueReceipt(raw);
+    const resp: SendResponse = await this.sendWithResponse('GET', path, undefined, buildCloudDialogueHeaders());
+    const features: CloudDialogueFeatureSupport = this.captureNegotiatedFeatures(resp.headers);
+    const raw: CloudDialogueReceipt = this.parseJson<CloudDialogueReceipt>(resp.text);
+    const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(raw);
+    receipt.supportedFeatures = features;
+    return receipt;
   }
 
   async events(after: number = 0, limit: number = 100, conversationId?: string): Promise<CloudDialogueEventsPage> {
@@ -450,15 +618,16 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
     const convQuery: string = convId.length > 0 ? `&conversationId=${encodeURIComponent(convId)}` : '';
     const path: string = `/v2/dialogue/events?after=${safeAfter}&limit=${safeLimit}${convQuery}`;
-    const page: CloudDialogueEventsPage = this.parseJson<CloudDialogueEventsPage>(
-      await this.send('GET', path, undefined, buildCloudDialogueHeaders()),
-    );
+    const resp: SendResponse = await this.sendWithResponse('GET', path, undefined, buildCloudDialogueHeaders());
+    const features: CloudDialogueFeatureSupport = this.captureNegotiatedFeatures(resp.headers);
+    const page: CloudDialogueEventsPage = this.parseJson<CloudDialogueEventsPage>(resp.text);
     const items: CloudDialogueEvent[] = Array.isArray(page.items)
       ? page.items.map((item: CloudDialogueEvent): CloudDialogueEvent => normalizeCloudDialogueEvent(item))
       : [];
     const normalized: CloudDialogueEventsPage = {
       items: items,
       nextCursor: typeof page.nextCursor === 'number' && Number.isFinite(page.nextCursor) ? page.nextCursor : safeAfter,
+      supportedFeatures: features,
     };
     if (typeof page.soulRevision === 'number') normalized.soulRevision = page.soulRevision;
     normalized.memoryRev = typeof page.memoryRev === 'number' && Number.isFinite(page.memoryRev) && page.memoryRev >= 0
@@ -475,15 +644,16 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
     const convQuery: string = convId.length > 0 ? `&conversationId=${encodeURIComponent(convId)}` : '';
     const path: string = `/v2/dialogue/timeline?limit=${safeLimit}${convQuery}`;
-    const page: CloudDialogueEventsPage = this.parseJson<CloudDialogueEventsPage>(
-      await this.send('GET', path, undefined, buildCloudDialogueHeaders()),
-    );
+    const resp: SendResponse = await this.sendWithResponse('GET', path, undefined, buildCloudDialogueHeaders());
+    const features: CloudDialogueFeatureSupport = this.captureNegotiatedFeatures(resp.headers);
+    const page: CloudDialogueEventsPage = this.parseJson<CloudDialogueEventsPage>(resp.text);
     const items: CloudDialogueEvent[] = Array.isArray(page.items)
       ? page.items.map((item: CloudDialogueEvent): CloudDialogueEvent => normalizeCloudDialogueEvent(item))
       : [];
     const normalized: CloudDialogueEventsPage = {
       items: items,
       nextCursor: typeof page.nextCursor === 'number' && Number.isFinite(page.nextCursor) ? page.nextCursor : 0,
+      supportedFeatures: features,
     };
     if (typeof page.soulRevision === 'number') normalized.soulRevision = page.soulRevision;
     normalized.memoryRev = typeof page.memoryRev === 'number' && Number.isFinite(page.memoryRev) && page.memoryRev >= 0
@@ -493,6 +663,86 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     }
     if (typeof page.epoch === 'number' && Number.isFinite(page.epoch)) normalized.epoch = page.epoch;
     return normalized;
+  }
+
+  async putMessageReaction(
+    eventId: string,
+    req: CloudDialogueReactionRequest,
+  ): Promise<CloudDialogueReactionResult> {
+    const cleanEventId: string = eventId.trim();
+    if (cleanEventId.length === 0 || !isValidCloudRequestId(req.requestId)) {
+      throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
+    }
+    const payload: CloudDialogueReactionRequest = {
+      conversationId: req.conversationId.trim(),
+      originLedgerId: req.originLedgerId.trim(),
+      requestId: req.requestId.trim(),
+      baseSeq: Number.isFinite(req.baseSeq) && req.baseSeq >= 0 ? Math.floor(req.baseSeq) : 0,
+      emoji: req.emoji !== null && req.emoji.trim().length > 0 ? req.emoji.trim() : null,
+    };
+    const fallbackTarget: MessageOriginRef = {
+      conversationId: payload.conversationId,
+      originLedgerId: payload.originLedgerId,
+      eventId: cleanEventId,
+    };
+    const path: string = `/v2/dialogue/messages/${encodeURIComponent(cleanEventId)}/reaction`;
+    const resp: SendResponse = await this.sendWithResponse(
+      'PUT',
+      path,
+      JSON.stringify(payload),
+      buildCloudDialogueHeaders(),
+      undefined,
+      [409],
+    );
+    this.captureNegotiatedFeatures(resp.headers);
+    if (resp.statusCode === 409) {
+      const envelope: ReactionConflictEnvelope = this.parseJson<ReactionConflictEnvelope>(resp.text);
+      const currentRaw: Partial<CloudDialogueReactionResult> = envelope.current !== undefined && envelope.current !== null
+        ? envelope.current
+        : {
+          eventId: envelope.eventId,
+          conversationId: envelope.conversationId,
+          originLedgerId: envelope.originLedgerId,
+          actor: envelope.actor,
+          emoji: envelope.emoji,
+          seq: envelope.seq,
+          updatedAtMs: envelope.updatedAtMs,
+        };
+      return normalizeCloudDialogueReactionResult(currentRaw, fallbackTarget, true);
+    }
+    const raw: Partial<CloudDialogueReactionResult> = this.parseJson<Partial<CloudDialogueReactionResult>>(resp.text);
+    return normalizeCloudDialogueReactionResult(raw, fallbackTarget, false);
+  }
+
+  async getProactiveSummary(localAutoReactionsFallback: boolean = true): Promise<ProactiveSummaryDto | null> {
+    const text: string = await this.send('GET', '/v2/proactive/summary', undefined);
+    const raw: RawProactiveSummaryPayload = this.parseJson<RawProactiveSummaryPayload>(text);
+    return normalizeProactiveSummary(raw, localAutoReactionsFallback);
+  }
+
+  async patchProactiveRestraint(
+    patch: ProactiveRestraintPatchPayload,
+    localAutoReactionsFallback: boolean = true,
+  ): Promise<ProactiveRestraintSnapshot> {
+    const text: string = await this.send('PATCH', '/v2/proactive/restraint', JSON.stringify(patch));
+    const parsed: ProactiveRestraintEnvelope = this.parseJson<ProactiveRestraintEnvelope>(text);
+    if (parsed.restraint === undefined || parsed.restraint === null) {
+      throw new MacGatewayError('invalid', 'invalid restraint response');
+    }
+    return normalizeProactiveRestraintSnapshot(parsed.restraint, localAutoReactionsFallback);
+  }
+
+  async postProactiveSignalFeedback(
+    signalId: string,
+    action: 'opened' | 'replied' | 'dismiss' | 'snooze' | 'mute_topic',
+  ): Promise<ProactiveFeedbackResultDto> {
+    const cleanId: string = signalId.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', 'invalid_signal_id', 400, 'invalid_signal_id');
+    }
+    const body: Record<string, string> = { 'action': action };
+    const path: string = `/v2/proactive/signals/${encodeURIComponent(cleanId)}/feedback`;
+    return this.parseJson<ProactiveFeedbackResultDto>(await this.send('POST', path, JSON.stringify(body)));
   }
 
   async getSoul(): Promise<CloudAgentSoulPayload> {
@@ -629,6 +879,18 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     extraHeaders?: Record<string, string>,
     canSend?: () => Promise<boolean>,
   ): Promise<string> {
+    const resp: SendResponse = await this.sendWithResponse(method, path, body, extraHeaders, canSend);
+    return resp.text;
+  }
+
+  private async sendWithResponse(
+    method: rcp.HttpMethod,
+    path: string,
+    body: string | undefined,
+    extraHeaders?: Record<string, string>,
+    canSend?: () => Promise<boolean>,
+    acceptedErrorCodes?: number[],
+  ): Promise<SendResponse> {
     const headers: rcp.RequestHeaders = { 'content-type': 'application/json' };
     if (this.token !== null) headers['authorization'] = `Bearer ${this.token}`;
     if (extraHeaders !== undefined) {
@@ -665,7 +927,14 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       this.preferred = address;
       const text: string = response.body === undefined ? ''
         : util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(response.body));
-      if (response.statusCode >= 200 && response.statusCode < 300) return text;
+      const respHeaders: Record<string, string | string[] | undefined> =
+        response.headers !== undefined && response.headers !== null
+          ? response.headers as Record<string, string | string[] | undefined>
+          : {};
+      if ((response.statusCode >= 200 && response.statusCode < 300)
+        || (acceptedErrorCodes !== undefined && acceptedErrorCodes.indexOf(response.statusCode) >= 0)) {
+        return { statusCode: response.statusCode, text: text, headers: respHeaders };
+      }
       if (response.statusCode === 401) throw new MacGatewayError('unauthorized', 'unauthorized', 401, 'unauthorized');
       let message: string = `HTTP ${response.statusCode}`;
       let errorCode: string = '';

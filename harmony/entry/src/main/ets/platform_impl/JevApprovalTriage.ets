@@ -117,9 +117,15 @@ export class JevApprovalTriageRuntime {
               toolName: parent.toolName, input: parent.input, output: parent.output,
               approvalState: parent.approvalState, metadata };
             updatedParts[target.locator.partIndex] = updated;
-            return { id: message.id, role: message.role, parts: updatedParts, annotations: message.annotations,
+            const nextMessage: UIMessage = {
+              id: message.id, role: message.role, parts: updatedParts, annotations: message.annotations,
               modelId: message.modelId, createdAt: message.createdAt, usage: message.usage,
-              finishedAt: message.finishedAt, translation: message.translation };
+              finishedAt: message.finishedAt, translation: message.translation,
+            };
+            if (message.originRef !== undefined) nextMessage.originRef = message.originRef;
+            if (message.replyTo !== undefined) nextMessage.replyTo = message.replyTo;
+            if (message.reactions !== undefined) nextMessage.reactions = message.reactions;
+            return nextMessage;
           });
           return updateCurrentMessages(canonical, parts);
         });

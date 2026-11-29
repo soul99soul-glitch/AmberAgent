@@ -4,6 +4,7 @@ import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConve
 import { ChatCloudDialogueSession } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
 import { ChatModelContextSession } from '../../platform_impl/chat/ChatModelContextSession.ets';
 import { ChatCloudDialogueStrip } from './ChatCloudDialogueStrip.ets';
+import { ComposerReplyDraftBar } from './MessageInteractionParts.ets';
 import { AmberBottomModeBar, type BottomDockTab } from './AmberBottomModeBar.ets';
 import { AmberTaskCenterSheet } from './AmberTaskCenterSheet.ets';
 import { AmberHubsSheet } from './AmberHubsSheet.ets';
@@ -20,6 +21,7 @@ export struct ChatComposerPane {
   @ObjectLink modelContext: ChatModelContextSession;
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  @StorageProp('agentSoulDisplayName') agentSoulDisplayName: string = 'Amber';
   @Prop navBarHeight: number = 0;
   @Prop keyboardVisible: boolean = false;
   @Prop storageDegraded: boolean = false;
@@ -324,6 +326,15 @@ export struct ChatComposerPane {
 
         // 点「任务」或「中心」时临时收起输入框，保持组件挂载以保留草稿不丢失
         Column() {
+          if (this.composer.replyDraft !== null && this.composer.editingNodeId.length === 0) {
+            ComposerReplyDraftBar({
+              draft: this.composer.replyDraft,
+              isCloudMode: this.cloudDialogue.isActiveMode(),
+              replyRefSupported: this.cloudDialogue.supportsCloudReplyRef(),
+              agentDisplayName: this.agentSoulDisplayName,
+              onCancel: (): void => { this.composer.clearReplyDraft(); },
+            })
+          }
           if (this.presentation.suggestions.length > 0
             && this.composer.inputText.trim().length === 0
             && !this.effectiveSending()

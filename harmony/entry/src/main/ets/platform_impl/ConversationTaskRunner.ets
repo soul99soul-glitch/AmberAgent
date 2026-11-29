@@ -1,7 +1,7 @@
 import type { Context } from '@kit.AbilityKit';
 import type {
   ActiveTaskPhaseKind, ActiveTaskStatusSummary,
-  Conversation, MessageNode, UIMessage, UIMessagePart,
+  Conversation, MessageNode, UIMessage, UIMessagePart, MessageReplyTo,
   UIMessagePartTool, KeyValueStore,
   ChatTurnDeps, ToolLoopExecutionStage, ToolLoopOptions, ChatKernelHost, SandboxActivityUiState,
   FastInterjectionClassifier, LiveInterjectionDecision, PersonaStatusRequest,
@@ -79,6 +79,7 @@ export interface LiveInterjectionSubmitOptions {
   explicitTargetTaskId?: string;
   onUserMessagePersisted?: () => void;
   timeoutMs?: number;
+  replyTo?: MessageReplyTo;
 }
 
 export interface LiveInterjectionResult {
@@ -488,13 +489,14 @@ export class ConversationTaskRunner {
     rawText: string,
     fallbackConversation: Conversation | null = null,
     existingAnchor: ExistingUserMessageAnchor | null = null,
+    replyTo?: MessageReplyTo,
   ): Promise<LocalTaskRecord> {
     const taskId: string = newId();
     this.pendingAdmissions.set(taskId, conversationId);
     try {
       await this.ensureHydrated();
       await this.runService.waitForSubAgentWakeup(conversationId);
-      return await this.admitQuestion(taskId, conversationId, parts, rawText, fallbackConversation, existingAnchor);
+      return await this.admitQuestion(taskId, conversationId, parts, rawText, fallbackConversation, existingAnchor, replyTo);
     } finally {
       this.pendingAdmissions.delete(taskId);
       this.emit();
@@ -505,6 +507,7 @@ export class ConversationTaskRunner {
     taskId: string, conversationId: string, parts: UIMessagePart[], rawText: string,
     fallbackConversation: Conversation | null,
     existingAnchor: ExistingUserMessageAnchor | null = null,
+    replyTo?: MessageReplyTo,
   ): Promise<LocalTaskRecord> {
     const repo = this.runService.getStorage().repository;
     if (fallbackConversation !== null && fallbackConversation.id === conversationId) {
@@ -519,8 +522,8 @@ export class ConversationTaskRunner {
     const initialProgress: string = willQueue ? '排队等待并发槽位 [queued]' : '正在思考';
 
     const userMsg: UIMessage = existingAnchor !== null
-      ? makeUIMessage('user', parts, { id: existingAnchor.userMessageId })
-      : makeUIMessage('user', parts);
+      ? makeUIMessage('user', parts, { id: existingAnchor.userMessageId, replyTo })
+      : makeUIMessage('user', parts, { replyTo });
     const userNode: MessageNode = existingAnchor !== null
       ? makeMessageNode([userMsg], 0, existingAnchor.userNodeId)
       : toMessageNode(userMsg);
@@ -607,7 +610,7 @@ export class ConversationTaskRunner {
 
     if (activeLocal.length === 0) {
       const created: LocalTaskRecord = await this.submitQuestion(
-        conversationId, baseParts, cleanText, fallbackConversation);
+        conversationId, baseParts, cleanText, fallbackConversation, null, options.replyTo);
       options.onUserMessagePersisted?.();
       return { route: 'new_task', decision: null, taskId: created.taskId };
     }

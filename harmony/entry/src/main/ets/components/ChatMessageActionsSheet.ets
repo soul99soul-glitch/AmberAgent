@@ -16,18 +16,25 @@
 //   5) share 仅暴露回调,组件内不做外部调用。
 
 import type { UIMessage } from '@amber/chat-domain';
-import { INK, INK2, INK3, SURFACE, LINE, ERROR, BODY, LABEL } from '../design/tokens.ets';
+import { ACCENT, accentSoftBg, INK, INK2, INK3, SURFACE, SURFACE2, LINE, ERROR, BODY, LABEL } from '../design/tokens.ets';
 import { Icon } from './ui/Icon.ets';
 
 @Component
 export struct ChatMessageActionsSheet {
   @StorageProp('themeEpoch') themeEpoch: number = 0; // 主题重建订阅(勿删):epoch 递增即重读令牌
+  @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @Prop message: UIMessage;
   @Prop isUser: boolean = false;
   @Prop isLastAssistant: boolean = false;
   @Prop canFavorite: boolean = false;
   @Prop isFavorite: boolean = false;
   @Prop canArchive: boolean = false;
+  @Prop canQuote: boolean = true;
+  @Prop canReact: boolean = true;
+  @Prop reactionChoices: string[] = ['👍', '🫶', '🎉', '❤️'];
+  @Prop userReactionEmoji: string = '';
+  onQuote: () => void = (): void => {};
+  onReact: (emoji: string | null) => void = (_e: string | null): void => {};
   onCopy: () => void = (): void => {};
   onEdit: () => void = (): void => {};
   onRegenerate: () => void = (): void => {};
@@ -41,9 +48,47 @@ export struct ChatMessageActionsSheet {
   onDismiss: () => void = (): void => {};
 
   build(): void {
-    Column() {
+    Column({ space: 10 }) {
+      if (this.canReact && this.reactionChoices.length > 0) {
+        Row({ space: 8 }) {
+          ForEach(this.reactionChoices, (emoji: string): void => {
+            Row() {
+              Text(emoji).fontSize(20)
+            }
+            .width(44)
+            .height(44)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .borderRadius(22)
+            .backgroundColor(this.userReactionEmoji === emoji ? accentSoftBg(this.accentColorStore) : SURFACE2)
+            .border({
+              width: this.userReactionEmoji === emoji ? 1 : 0.75,
+              color: this.userReactionEmoji === emoji ? this.accentColorStore : LINE,
+            })
+            .accessibilityText(this.userReactionEmoji === emoji ? `撤回表情 ${emoji}` : `贴上表情 ${emoji}`)
+            .onClick((): void => {
+              const next: string | null = this.userReactionEmoji === emoji ? null : emoji;
+              this.onDismiss();
+              this.onReact(next);
+            })
+          }, (emoji: string): string => `chat-react-${emoji}-${this.userReactionEmoji === emoji}`)
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.SpaceEvenly)
+        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+        .backgroundColor(SURFACE)
+        .borderRadius(12)
+        .border({ width: 1, color: LINE })
+      }
       // 单卡(细线边框 + 圆角,行间细分隔线;clip 遮圆角处分割线)
       Column() {
+        if (this.canQuote) {
+          this.actionRow('reply', '引用回复', false, (): void => {
+            this.onDismiss();
+            this.onQuote();
+          })
+          this.rowDivider()
+        }
         // copy:恒为第一项(Android 旧 actions row 顺序)
         this.actionRow('copy', '复制', false, (): void => {
           this.onDismiss();
@@ -154,6 +199,8 @@ export struct ChatMessageActionsSheet {
           .fontSize(18)
           .fontColor([danger ? ERROR : INK2])
           .margin({ right: 14 })
+      } else if (iconName === 'reply') {
+        Icon({ name: 'hi_message', iconSize: 18, color: INK2 }).margin({ right: 14 })
       } else {
         Icon({ name: iconName, iconSize: 18, color: danger ? ERROR : INK2 }).margin({ right: 14 })
       }

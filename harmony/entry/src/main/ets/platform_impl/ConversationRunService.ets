@@ -3,7 +3,7 @@ import type { AbortSignalLike } from '@amber/deepread-domain';
 import BuildProfile from 'BuildProfile';
 import type {
   ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState, PersonaStatusRequest,
-  Conversation, UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool,
+  Conversation, UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool, MessageReplyTo,
   PendingUserMessage, PendingUserMessageMode, ConversationCompact, KernelPhase,
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
   ToolLoopExecutionStage, ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
@@ -51,7 +51,7 @@ export interface ConversationRunHandle {
   conversationId: string; runId: string; done: Promise<void>;
 }
 export interface ConversationSendCommand {
-  kind: 'send'; parts: UIMessagePart[]; dispatchMessageId: string;
+  kind: 'send'; parts: UIMessagePart[]; dispatchMessageId: string; replyTo?: MessageReplyTo;
 }
 export interface ConversationRegenerateCommand { kind: 'regenerate'; nodeId: string; }
 export interface ConversationResumeCommand { kind: 'resume'; manualToolCallId: string; }
@@ -993,7 +993,7 @@ export class ConversationRunService {
             if (command.kind !== 'send') throw new Error('会话命令没有生成入口');
             const accepted: UIMessagePart[] = await this.execution.materializeDocumentParts(userParts);
             if (record.controller.signal.aborted) throw new Error('会话运行已取消');
-            return await runChatTurnWithTools(context.conversation, accepted, runtimeDeps, loop);
+            return await runChatTurnWithTools(context.conversation, accepted, runtimeDeps, loop, command.replyTo);
           });
         finalized = outcome.conversation;
       }

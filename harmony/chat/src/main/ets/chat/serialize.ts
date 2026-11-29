@@ -12,6 +12,7 @@
 import { newId, nowIso } from './ids.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
+  MessageOriginRef, MessageReactionValue, MessageReactions, MessageReplyTo,
   MessageRole, ToolApprovalState, UIMessage, UIMessageAnnotation,
   UIMessagePart, UIMessagePartTool,
 } from './message.ts';
@@ -108,6 +109,49 @@ const serializeUsage = (u: TokenUsage): JsonObject => ({
   totalTokens: u.totalTokens,
 });
 
+const serializeOriginRef = (ref: MessageOriginRef): JsonObject => ({
+  conversationId: ref.conversationId,
+  originLedgerId: ref.originLedgerId,
+  eventId: ref.eventId,
+});
+
+const serializeReplyTo = (reply: MessageReplyTo): JsonObject => {
+  const obj: JsonObject = {
+    conversationId: reply.conversationId,
+    originLedgerId: reply.originLedgerId,
+    eventId: reply.eventId,
+    role: reply.role,
+    preview: reply.unavailable === true ? '' : reply.preview,
+  };
+  if (reply.unavailable === true) obj['unavailable'] = true;
+  return obj;
+};
+
+const serializeReactionValue = (val: MessageReactionValue): JsonObject => {
+  const obj: JsonObject = {
+    emoji: val.emoji,
+    seq: val.seq,
+  };
+  if (typeof val.updatedAtMs === 'number' && Number.isFinite(val.updatedAtMs)) {
+    obj['updatedAtMs'] = val.updatedAtMs;
+  }
+  return obj;
+};
+
+const serializeReactions = (reactions: MessageReactions): JsonObject | null => {
+  const obj: JsonObject = {};
+  let hasEntry: boolean = false;
+  if (reactions.user !== undefined && reactions.user.emoji.length > 0) {
+    obj['user'] = serializeReactionValue(reactions.user);
+    hasEntry = true;
+  }
+  if (reactions.agent !== undefined && reactions.agent.emoji.length > 0) {
+    obj['agent'] = serializeReactionValue(reactions.agent);
+    hasEntry = true;
+  }
+  return hasEntry ? obj : null;
+};
+
 export const serializeUIMessage = (m: UIMessage): JsonObject => {
   const obj: JsonObject = {
     id: m.id,
@@ -120,6 +164,12 @@ export const serializeUIMessage = (m: UIMessage): JsonObject => {
   if (m.modelId !== null) obj['modelId'] = m.modelId;
   if (m.usage !== null) obj['usage'] = serializeUsage(m.usage);
   if (m.translation !== null) obj['translation'] = m.translation;
+  if (m.originRef !== undefined) obj['originRef'] = serializeOriginRef(m.originRef);
+  if (m.replyTo !== undefined) obj['replyTo'] = serializeReplyTo(m.replyTo);
+  if (m.reactions !== undefined) {
+    const serializedReactions: JsonObject | null = serializeReactions(m.reactions);
+    if (serializedReactions !== null) obj['reactions'] = serializedReactions;
+  }
   return obj;
 };
 
@@ -234,6 +284,65 @@ const parseUsage = (v: JsonValue | undefined): TokenUsage | null => {
   };
 };
 
+const parseOriginRef = (v: JsonValue | undefined): MessageOriginRef | undefined => {
+  if (!isObj(v)) return undefined;
+  const conversationId: string = strOr(v['conversationId'], '').trim();
+  const originLedgerId: string = strOr(v['originLedgerId'], '').trim();
+  const eventId: string = strOr(v['eventId'], '').trim();
+  if (conversationId.length === 0 || originLedgerId.length === 0 || eventId.length === 0) {
+    return undefined;
+  }
+  return { conversationId, originLedgerId, eventId };
+};
+
+const parseReplyTo = (v: JsonValue | undefined): MessageReplyTo | undefined => {
+  if (!isObj(v)) return undefined;
+  const conversationId: string = strOr(v['conversationId'], '').trim();
+  const originLedgerId: string = strOr(v['originLedgerId'], '').trim();
+  const eventId: string = strOr(v['eventId'], '').trim();
+  if (eventId.length === 0) return undefined;
+  const roleRaw: string = strOr(v['role'], 'user');
+  const role: 'user' | 'assistant' = roleRaw === 'assistant' ? 'assistant' : 'user';
+  const unavailable: boolean = v['unavailable'] === true;
+  const preview: string = unavailable ? '' : strOr(v['preview'], '');
+  const out: MessageReplyTo = {
+    conversationId,
+    originLedgerId,
+    eventId,
+    role,
+    preview,
+  };
+  if (unavailable) out.unavailable = true;
+  return out;
+};
+
+const parseReactionValue = (v: JsonValue | undefined): MessageReactionValue | undefined => {
+  if (!isObj(v)) return undefined;
+  const emoji: string = strOr(v['emoji'], '').trim();
+  const seqRaw: JsonValue | undefined = v['seq'];
+  const seq: number = typeof seqRaw === 'number' && Number.isFinite(seqRaw) && seqRaw >= 0
+    ? Math.floor(seqRaw)
+    : -1;
+  if (emoji.length === 0 || seq < 0) return undefined;
+  const out: MessageReactionValue = { emoji, seq };
+  const updatedRaw: JsonValue | undefined = v['updatedAtMs'];
+  if (typeof updatedRaw === 'number' && Number.isFinite(updatedRaw)) {
+    out.updatedAtMs = Math.floor(updatedRaw);
+  }
+  return out;
+};
+
+const parseReactions = (v: JsonValue | undefined): MessageReactions | undefined => {
+  if (!isObj(v)) return undefined;
+  const user: MessageReactionValue | undefined = parseReactionValue(v['user']);
+  const agent: MessageReactionValue | undefined = parseReactionValue(v['agent']);
+  if (user === undefined && agent === undefined) return undefined;
+  const out: MessageReactions = {};
+  if (user !== undefined) out.user = user;
+  if (agent !== undefined) out.agent = agent;
+  return out;
+};
+
 export const parseUIMessage = (obj: JsonObject, now: () => string = nowIso): UIMessage => {
   const roleRaw: string = reqStr(obj, 'role');
   const role: MessageRole | undefined = ROLE_MAP[roleRaw];
@@ -241,7 +350,7 @@ export const parseUIMessage = (obj: JsonObject, now: () => string = nowIso): UIM
   const partsRaw: JsonValue | undefined = obj['parts'];
   if (!Array.isArray(partsRaw)) throw new Error('missing field parts');
   const annotationsRaw: JsonValue | undefined = obj['annotations'];
-  return {
+  const msg: UIMessage = {
     id: strOr(obj['id'], newId()),
     role,
     parts: partsRaw.map((p: JsonValue): UIMessagePart => parsePart(p, now)),
@@ -252,6 +361,13 @@ export const parseUIMessage = (obj: JsonObject, now: () => string = nowIso): UIM
     usage: parseUsage(obj['usage']),
     translation: typeof obj['translation'] === 'string' ? obj['translation'] : null,
   };
+  const originRef: MessageOriginRef | undefined = parseOriginRef(obj['originRef']);
+  if (originRef !== undefined) msg.originRef = originRef;
+  const replyTo: MessageReplyTo | undefined = parseReplyTo(obj['replyTo']);
+  if (replyTo !== undefined) msg.replyTo = replyTo;
+  const reactions: MessageReactions | undefined = parseReactions(obj['reactions']);
+  if (reactions !== undefined) msg.reactions = reactions;
+  return msg;
 };
 
 export const parseMessageList = (blob: string, now: () => string = nowIso): UIMessage[] => {

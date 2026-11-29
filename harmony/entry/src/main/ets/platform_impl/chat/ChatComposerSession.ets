@@ -5,8 +5,8 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { util } from '@kit.ArkTS';
 import type { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { ActiveTaskStatusSummary, Conversation, FastInterjectionClassifier, LiveInterjectionDecision, UIMessage, UIMessagePart, PendingUserMessage, PendingUserMessageMode, KeyValueStore, ChatTimelineRow, ImageGuardSettings, VisionModelHealth, DeepReadOpenEvent, MentionRoleItem, JevCompletionNotice, JevCompletionFacts, JevVerificationComposerAction } from '@amber/chat-domain';
-import { currentMessages, toText, loadSearchPrefs, SearchSettings, firstImageBlockingIssueForSend, inspectImageAttachment, imageAttachmentBlocksSend, appendSmartUiContinuation, isExplicitSmartUiContinuation, appendSmartUiDraft, jevUnverifiedChanges, jevVerificationComposerAction, resolveLiveInterjection, withInterjectionMetadata, makeUIMessage, toMessageNode, patchConversation, nowIso } from '@amber/chat-domain';
+import type { ActiveTaskStatusSummary, Conversation, FastInterjectionClassifier, LiveInterjectionDecision, UIMessage, UIMessagePart, PendingUserMessage, PendingUserMessageMode, KeyValueStore, ChatTimelineRow, ImageGuardSettings, VisionModelHealth, DeepReadOpenEvent, MentionRoleItem, JevCompletionNotice, JevCompletionFacts, JevVerificationComposerAction, ComposerReplyDraft, MessageReplyTo } from '@amber/chat-domain';
+import { currentMessages, toText, loadSearchPrefs, SearchSettings, firstImageBlockingIssueForSend, inspectImageAttachment, imageAttachmentBlocksSend, appendSmartUiContinuation, isExplicitSmartUiContinuation, appendSmartUiDraft, jevUnverifiedChanges, jevVerificationComposerAction, resolveLiveInterjection, withInterjectionMetadata, makeUIMessage, toMessageNode, patchConversation, nowIso, buildLocalReplyToFromDraft } from '@amber/chat-domain';
 import type { ChatProviderChoice } from '../../di/ChatRuntimeContracts.ets';
 import type { ConversationRunService, ConversationRunCommand, ConversationRunSnapshot, ConversationEditCommand, ConversationSendCommand } from '../ConversationRunService.ets';
 import type { SmartUiContinuationCapture } from './ChatSmartUiSession.ets';
@@ -80,6 +80,7 @@ export class ChatComposerSession {
   pendingDocs: PendingDoc[] = [];
   editingNodeId: string = '';
   editingMessageId: string = '';
+  replyDraft: ComposerReplyDraft | null = null;
   materializingImages: boolean = false;
   pickerToken: number = 0;
   sendPrechecking: boolean = false;
@@ -112,6 +113,13 @@ export class ChatComposerSession {
   hide(): void { this.pageVisible = false; this.inputFocused = false; this.sendPreflightSeq++; this.sendPrechecking = false; this.flushInputDraft(); }
   dispose(): void { this.hide(); this.pageAlive = false; this.invalidatePicker(true); }
   setInputFocused(focused: boolean): void { this.inputFocused = focused; }
+  setReplyDraft(draft: ComposerReplyDraft | null): void {
+    this.replyDraft = draft;
+    if (draft !== null && this.ports?.requestInputFocus !== undefined) {
+      this.ports.requestInputFocus();
+    }
+  }
+  clearReplyDraft(): void { this.replyDraft = null; }
   setInputText(value: string): void {
     this.inputText = value;
     if (value.trim().length > 0 && this.ports?.clearSuggestions !== undefined) {
@@ -450,6 +458,7 @@ export class ChatComposerSession {
     const acceptedText: string = this.inputText;
     const acceptedImages: string[] = this.pendingImages.slice();
     const acceptedDocs: PendingDoc[] = this.pendingDocs.slice();
+    const acceptedReplyDraft: ComposerReplyDraft | null = this.replyDraft;
     const owner: string = this.conversation.id;
     const editingNodeId: string = this.editingNodeId;
     const editingMessageId: string = this.editingMessageId;
@@ -475,7 +484,7 @@ export class ChatComposerSession {
     const sequence: number = ++this.sendPreflightSeq;
     try {
       if (editingNodeId.length === 0 && wasCloud && cloud !== null) {
-        await this.sendCloudText(cloud, sendText, owner, acceptedText, acceptedImages, acceptedDocs);
+        await this.sendCloudText(cloud, sendText, owner, acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
         return;
       }
       if (!await this.prepareComposerSend(inputParts, owner, sequence) || this.editingNodeId !== editingNodeId ||
@@ -488,7 +497,7 @@ export class ChatComposerSession {
       else if (this.deps.runService.isBusy(owner)) await this.enqueuePendingParts(inputParts, false);
       else await this.deps.runService.append(owner, inputParts);
       if (this.pageAlive && this.conversation?.id === owner) {
-        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs);
+        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
         if (editingNodeId.length > 0 && this.editingNodeId === editingNodeId && this.editingMessageId === editingMessageId) {
           this.editingNodeId = '';
           this.editingMessageId = '';
@@ -523,15 +532,16 @@ export class ChatComposerSession {
   }
 
   private async sendCloudText(cloud: ChatCloudDialogueSession, text: string, owner: string,
-    acceptedText: string, acceptedImages: string[], acceptedDocs: PendingDoc[]): Promise<void> {
+    acceptedText: string, acceptedImages: string[], acceptedDocs: PendingDoc[],
+    acceptedReplyDraft: ComposerReplyDraft | null): Promise<void> {
     if (acceptedImages.length > 0 || acceptedDocs.length > 0) {
       this.errorMsg = '云主对话暂不支持图片或文件附件';
       return;
     }
     this.deps.dismissKeyboard();
-    const sent: boolean = await cloud.submitComposerText(text);
+    const sent: boolean = await cloud.submitComposerText(text, acceptedReplyDraft);
     if (sent && this.pageAlive && this.conversation?.id === owner) {
-      this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs);
+      this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
     }
   }
 
@@ -646,6 +656,10 @@ export class ChatComposerSession {
     const acceptedText: string = this.inputText;
     const acceptedImages: string[] = this.pendingImages.slice();
     const acceptedDocs: PendingDoc[] = this.pendingDocs.slice();
+    const acceptedReplyDraft: ComposerReplyDraft | null = this.replyDraft;
+    const localReplyTo: MessageReplyTo | undefined = editingNodeId.length === 0 && acceptedReplyDraft !== null
+      ? buildLocalReplyToFromDraft(acceptedReplyDraft)
+      : undefined;
     const owner: string = this.conversation.id;
     const editingNodeId: string = this.editingNodeId;
     const editingMessageId: string = this.editingMessageId;
@@ -674,12 +688,12 @@ export class ChatComposerSession {
       if (clearedComposer) return;
       clearedComposer = true;
       if (this.pageAlive && this.conversation?.id === owner) {
-        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs);
+        this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
       }
     };
     try {
       if (editingNodeId.length === 0 && wasCloud && cloud !== null) {
-        await this.sendCloudText(cloud, sendText, owner, acceptedText, acceptedImages, acceptedDocs);
+        await this.sendCloudText(cloud, sendText, owner, acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
         return;
       }
       if (!await this.prepareComposerSend(inputParts, owner, sequence) || this.editingNodeId !== editingNodeId ||
@@ -749,7 +763,7 @@ export class ChatComposerSession {
             updateAt: nowIso(),
           }));
         } else if (decision.route === 'independent' && cloud !== null && cloud.isLocalAsyncReady()) {
-          await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce);
+          await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce, localReplyTo);
         } else if (decision.route === 'independent') {
           await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP');
         } else {
@@ -762,14 +776,14 @@ export class ChatComposerSession {
         return;
       }
       if (editingNodeId.length === 0 && cloud !== null && cloud.isLocalAsyncReady()) {
-        const sent: boolean = await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce);
+        const sent: boolean = await cloud.submitLocalComposer(owner, inputParts, sendText, clearComposerOnce, localReplyTo);
         if (sent) clearComposerOnce();
         return;
       }
       if (this.sending) await this.enqueuePendingParts(inputParts, true, 'FOLLOWUP');
       else if (editingNodeId.length > 0) {
         if (!this.sendEdit(text)) return;
-      } else if (!this.sendParts(inputParts)) return;
+      } else if (!this.sendParts(inputParts, '', localReplyTo)) return;
       clearComposerOnce();
     } catch (error) {
       if (this.pageAlive && this.conversation?.id === owner) this.errorMsg = (error as Error).message;
@@ -778,8 +792,16 @@ export class ChatComposerSession {
     }
   }
 
-  clearAcceptedComposer(text: string, images: string[], docs: PendingDoc[]): void {
+  clearAcceptedComposer(
+    text: string,
+    images: string[],
+    docs: PendingDoc[],
+    replyDraft: ComposerReplyDraft | null = null,
+  ): void {
     if (this.inputText === text) this.setInputText('');
+    if (replyDraft !== null && this.replyDraft === replyDraft) {
+      this.replyDraft = null;
+    }
     const remainingImages: string[] = this.pendingImages.slice();
     for (const url of images) {
       const index: number = remainingImages.indexOf(url);
@@ -796,9 +818,14 @@ export class ChatComposerSession {
   }
 
   sendParts(
-    inputParts: UIMessagePart[], dispatchMessageId: string = '',
+    inputParts: UIMessagePart[], dispatchMessageId: string = '', replyTo?: MessageReplyTo,
   ): boolean {
-    const command: ConversationSendCommand = { kind: 'send', parts: inputParts, dispatchMessageId: dispatchMessageId };
+    const command: ConversationSendCommand = {
+      kind: 'send',
+      parts: inputParts,
+      dispatchMessageId: dispatchMessageId,
+      replyTo: replyTo,
+    };
     if (!this.deps.submit(command)) return false;
     if (this.deps.autoScrollEnabled()) this.deps.jumpToBottom();
     return true;
