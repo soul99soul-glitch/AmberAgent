@@ -140,6 +140,7 @@ internal fun ChatPageTimelineHost(
     onPreviewWorkspaceFile: (String) -> Unit,
     onSaveToWorkspace: ((UIMessage) -> Unit)?,
     innerPadding: PaddingValues,
+    imeController: ChatImeInsetsController? = null,
     floatingTopContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
     previewMode: Boolean,
     onExitPreview: () -> Unit,
@@ -272,6 +273,7 @@ internal fun ChatPageTimelineHost(
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = timelineFade.value }) {
                 ChatList(
                     innerPadding = innerPadding,
+                    imeController = imeController,
                     floatingTopContentPadding = floatingTopContentPadding,
                     conversation = timelineConversation,
                     timelineLoadState = timelineLoadState,

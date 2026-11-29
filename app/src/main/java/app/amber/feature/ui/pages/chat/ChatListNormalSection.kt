@@ -15,16 +15,19 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imeNestedScroll
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -79,9 +82,11 @@ import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 import org.koin.compose.koinInject
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatListNormal(
     innerPadding: PaddingValues,
+    imeController: ChatImeInsetsController? = null,
     floatingTopContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
     conversation: Conversation,
     timelineLoadState: ConversationTimelineLoadState,
@@ -311,12 +316,16 @@ internal fun ChatListNormal(
                     val effectiveTopPadding = TimelineTopPadding + floatingTopContentPadding
                     val timelineTopPaddingPx = with(density) { effectiveTopPadding.roundToPx() }
                     val timelineBaseBottomPaddingPx = with(density) { timelineBottomPadding.roundToPx() }
+                    val bottomClearancePxProvider = remember(imeController) {
+                        imeController?.let { controller -> controller::settledBottomClearancePx } ?: { 0 }
+                    }
                     val timelineContentPadding = remember(
                         readingGutter,
                         effectiveTopPadding,
                         timelineBottomPadding,
                         density,
                         sendStage,
+                        bottomClearancePxProvider,
                     ) {
                         SendStageContentPaddingValues(
                             start = TimelineHorizontalPadding + readingGutter,
@@ -325,11 +334,13 @@ internal fun ChatListNormal(
                             baseBottom = timelineBottomPadding,
                             density = density,
                             sendStage = sendStage,
+                            bottomClearancePx = bottomClearancePxProvider,
                         )
                     }
                     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.beginSection("Amber chatlist lazy column")
-                    // Defer reading Scaffold's innerPadding to layout phase so 120Hz IME frames
-                    // never recompose the whole ChatListNormal tree on every animation tick.
+                    // When hosted inside ChatImeStageLayout, LazyColumn keeps full-screen constraints
+                    // and reads settled bottom clearance in contentPadding while its GPU layer tracks
+                    // 120Hz IME frames; fallback path still defers Scaffold innerPadding to layout.
                     val verticalInnerPadding = remember(innerPadding) {
                         object : PaddingValues {
                             override fun calculateLeftPadding(layoutDirection: androidx.compose.ui.unit.LayoutDirection) = 0.dp
@@ -349,6 +360,16 @@ internal fun ChatListNormal(
                         modifier = Modifier
                             .testTag("chat-timeline-list")
                             .fillMaxSize()
+                            .imeNestedScroll()
+                            .then(
+                                if (imeController != null) {
+                                    Modifier.graphicsLayer {
+                                        translationY = imeController.timelineTranslationYPx()
+                                    }
+                                } else {
+                                    Modifier.padding(verticalInnerPadding)
+                                },
+                            )
                             .amberTraceMeasure("Amber Chat list measure")
                             .then(
                                 if (ChatPerfTrace.enabled) {
@@ -361,13 +382,13 @@ internal fun ChatListNormal(
                                     Modifier
                                 },
                             )
-                            .padding(verticalInnerPadding)
                             .chatSendStageLayout(
                                 listState = state,
                                 sendStage = sendStage,
                                 topPaddingPx = timelineTopPaddingPx,
                                 baseBottomPaddingPx = timelineBaseBottomPaddingPx,
                                 stagedLazyTopIndex = stagedLazyTopIndex,
+                                bottomClearancePx = bottomClearancePxProvider,
                             ),
                     ) {
                         chatTimelineItems(
@@ -408,10 +429,17 @@ internal fun ChatListNormal(
                     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.endSection()
 
                     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.beginSection("Amber chatlist overlays")
+                    val bottomOverlayImeTranslate = if (imeController != null) {
+                        Modifier.graphicsLayer {
+                            translationY = -imeController.imeAboveNavPx()
+                        }
+                    } else {
+                        Modifier
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(innerPadding),
+                            .padding(imeController?.restingInnerPadding ?: innerPadding),
                     ) {
                         // Fade only the message layer. Keep this behind every floating
                         // control so suggestion chips retain their text and fill contrast.
@@ -420,6 +448,7 @@ internal fun ChatListNormal(
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
+                                    .then(bottomOverlayImeTranslate)
                                     .fillMaxWidth()
                                     .height(56.dp)
                                     .background(
@@ -436,6 +465,7 @@ internal fun ChatListNormal(
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
+                                    .then(bottomOverlayImeTranslate)
                                     .fillMaxWidth()
                                     .zIndex(4f)
                                     .padding(horizontal = TimelineHorizontalPadding, vertical = 8.dp),
@@ -452,6 +482,7 @@ internal fun ChatListNormal(
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
+                                .then(bottomOverlayImeTranslate)
                                 .zIndex(5f),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {

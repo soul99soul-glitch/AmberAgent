@@ -213,6 +213,7 @@ internal fun rememberComposerContextSnapshot(
     conversation: Conversation,
     contextCompacts: List<ConversationCompact>,
     currentChatModel: Model?,
+    tokenCache: ContextFootprintEstimator.ConversationInputTokenCache? = null,
 ): ComposerContextSnapshot {
     val activeMessages = remember(conversation.messageNodes) {
         conversation.messageNodes.mapNotNull { it.messages.getOrNull(it.selectIndex) }
@@ -226,7 +227,7 @@ internal fun rememberComposerContextSnapshot(
     }
     val usage = lastAssistant?.usage
     val measuredPromptTokens = usage?.promptTokens?.takeIf { it > 0 }
-    val cache = remember(conversation.id) { ContextFootprintEstimator.ConversationInputTokenCache() }
+    val cache = tokenCache ?: remember(conversation.id) { ContextFootprintEstimator.ConversationInputTokenCache() }
     val estimatedInputTokens by produceState(
         initialValue = 0,
         conversation.id,

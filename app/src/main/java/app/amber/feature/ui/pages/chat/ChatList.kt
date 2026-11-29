@@ -71,6 +71,7 @@ internal fun Modifier.dashedRoundedBorder(color: Color, radius: androidx.compose
 @Composable
 internal fun ChatList(
     innerPadding: PaddingValues,
+    imeController: ChatImeInsetsController? = null,
     floatingTopContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
     conversation: Conversation,
     timelineLoadState: ConversationTimelineLoadState = ConversationTimelineLoadState(),
@@ -136,6 +137,7 @@ internal fun ChatList(
     } else {
         ChatListNormal(
             innerPadding = innerPadding,
+            imeController = imeController,
             floatingTopContentPadding = floatingTopContentPadding,
             conversation = conversation,
             timelineLoadState = timelineLoadState,

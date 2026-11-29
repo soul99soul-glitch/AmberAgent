@@ -13,10 +13,12 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
@@ -40,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -272,7 +275,6 @@ internal fun ChatPageComposerHost(
             localPlaceholder = localComposerPlaceholder,
         )
     }
-    val imeVisible = WindowInsets.isImeVisible
     val inputHasContent = inputState.textContent.text.isNotEmpty() ||
         inputState.messageContent.isNotEmpty() || inputState.attachmentImports.isNotEmpty()
     val defaultReplySuggestion = stringResource(R.string.amber_redesign_suggestion_reply)
@@ -280,24 +282,9 @@ internal fun ChatPageComposerHost(
     val visibleConfigurationIssue = configurationIssue?.takeIf {
         !loading && (inputState.isEditing() || !inputActions.canSendWithoutChatModel())
     }
-    val duetSuggestions = if (visibleConfigurationIssue == null &&
-        !loading && !suggestionsPaused && !inputFocused && !imeVisible && !modelPickerOpen &&
+    val suggestionsEligible = visibleConfigurationIssue == null &&
+        !loading && !suggestionsPaused && !modelPickerOpen &&
         !inputHasContent && !inputState.isEditing()
-    ) {
-        if (conversation.messageNodes.isEmpty()) {
-            startSuggestions.ifEmpty {
-                listOf(defaultReplySuggestion, defaultConceptSuggestion)
-            }
-        } else {
-            // The input snapshot omits chatSuggestions and same-ID streaming edits.
-            val suggestionsFlow = remember(conversationFlow) {
-                conversationFlow.map(Conversation::actionSuggestionTexts).distinctUntilChanged()
-            }
-            suggestionsFlow.collectAsStateWithLifecycle(initialValue = emptyList()).value
-        }
-    } else {
-        emptyList()
-    }
 
     Column(
         Modifier
@@ -331,39 +318,19 @@ internal fun ChatPageComposerHost(
                 },
             )
         }
-        var lastNonEmptyDuetSuggestions by remember(conversation.id) {
-            mutableStateOf(duetSuggestions)
-        }
-        if (duetSuggestions.isNotEmpty()) {
-            lastNonEmptyDuetSuggestions = duetSuggestions
-        }
-        val renderedDuetSuggestions = if (duetSuggestions.isNotEmpty()) {
-            duetSuggestions
-        } else {
-            lastNonEmptyDuetSuggestions
-        }
-        AnimatedVisibility(
-            visible = duetSuggestions.isNotEmpty(),
-            enter = fadeIn(tween(durationMillis = 240, easing = FastOutSlowInEasing)) +
-                expandVertically(
-                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                    expandFrom = Alignment.Bottom,
-                ),
-            exit = fadeOut(tween(durationMillis = 140, easing = FastOutSlowInEasing)) +
-                shrinkVertically(
-                    animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                    shrinkTowards = Alignment.Bottom,
-                ),
-            label = "personal_agent_suggestion_strip",
-        ) {
-            if (renderedDuetSuggestions.isNotEmpty()) {
-                PersonalAgentSuggestionStrip(
-                    suggestions = renderedDuetSuggestions,
-                    onClickSuggestion = onFillSuggestion,
-                    onLongClickSuggestion = { onSendSuggestion(it) },
-                )
-            }
-        }
+        ChatComposerSuggestionSlot(
+            conversationId = conversation.id,
+            hasMessages = conversation.messageNodes.isNotEmpty(),
+            conversationFlow = conversationFlow,
+            suggestionsEligible = suggestionsEligible,
+            inputFocused = inputFocused,
+            keyboardDismissRequested = keyboardDismissRequested,
+            startSuggestions = startSuggestions,
+            defaultReplySuggestion = defaultReplySuggestion,
+            defaultConceptSuggestion = defaultConceptSuggestion,
+            onFillSuggestion = onFillSuggestion,
+            onSendSuggestion = onSendSuggestion,
+        )
         if (visibleConfigurationIssue != null &&
             (visibleConfigurationIssue != ChatConfigurationIssue.MissingModel || onOpenModelPicker == null)
         ) {
@@ -472,7 +439,87 @@ internal fun ChatPageComposerHost(
                     )
                 )
             },
+            applyBottomNavigationInsets = false,
         )
+    }
+}
+
+/**
+ * Isolated suggestion strip so IME visibility updates only recompose this strip (never
+ * [ChatPageComposerHost] or [ChatInput]), and suggestions expand during keyboard dismissal
+ * rather than bouncing the timeline back up after the keyboard has already landed.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChatComposerSuggestionSlot(
+    conversationId: Uuid,
+    hasMessages: Boolean,
+    conversationFlow: Flow<Conversation>,
+    suggestionsEligible: Boolean,
+    inputFocused: Boolean,
+    keyboardDismissRequested: Boolean,
+    startSuggestions: List<String>,
+    defaultReplySuggestion: String,
+    defaultConceptSuggestion: String,
+    onFillSuggestion: (String) -> Unit,
+    onSendSuggestion: (String) -> Boolean,
+) {
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.isImeVisible
+    val imeTargetVisible = WindowInsets.imeAnimationTarget.getBottom(density) > 0
+    var sawImeTargetPositive by remember(conversationId) { mutableStateOf(false) }
+    LaunchedEffect(imeTargetVisible) {
+        if (imeTargetVisible) sawImeTargetPositive = true
+    }
+    val imeClosing = keyboardDismissRequested ||
+        (sawImeTargetPositive && imeVisible && !imeTargetVisible)
+    val hideForKeyboard = (inputFocused && !imeClosing) || (imeVisible && !imeClosing)
+    val duetSuggestions = if (suggestionsEligible && !hideForKeyboard) {
+        if (!hasMessages) {
+            startSuggestions.ifEmpty {
+                listOf(defaultReplySuggestion, defaultConceptSuggestion)
+            }
+        } else {
+            val suggestionsFlow = remember(conversationFlow) {
+                conversationFlow.map(Conversation::actionSuggestionTexts).distinctUntilChanged()
+            }
+            suggestionsFlow.collectAsStateWithLifecycle(initialValue = emptyList()).value
+        }
+    } else {
+        emptyList()
+    }
+    var lastNonEmptyDuetSuggestions by remember(conversationId) {
+        mutableStateOf(duetSuggestions)
+    }
+    if (duetSuggestions.isNotEmpty()) {
+        lastNonEmptyDuetSuggestions = duetSuggestions
+    }
+    val renderedDuetSuggestions = if (duetSuggestions.isNotEmpty()) {
+        duetSuggestions
+    } else {
+        lastNonEmptyDuetSuggestions
+    }
+    AnimatedVisibility(
+        visible = duetSuggestions.isNotEmpty(),
+        enter = fadeIn(tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
+            expandVertically(
+                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                expandFrom = Alignment.Bottom,
+            ),
+        exit = fadeOut(tween(durationMillis = 100, easing = FastOutSlowInEasing)) +
+            shrinkVertically(
+                animationSpec = tween(durationMillis = 115, easing = FastOutSlowInEasing),
+                shrinkTowards = Alignment.Bottom,
+            ),
+        label = "personal_agent_suggestion_strip",
+    ) {
+        if (renderedDuetSuggestions.isNotEmpty()) {
+            PersonalAgentSuggestionStrip(
+                suggestions = renderedDuetSuggestions,
+                onClickSuggestion = onFillSuggestion,
+                onLongClickSuggestion = { onSendSuggestion(it) },
+            )
+        }
     }
 }
 

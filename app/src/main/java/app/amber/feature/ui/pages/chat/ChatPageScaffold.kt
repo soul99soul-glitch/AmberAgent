@@ -16,13 +16,11 @@ import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -232,6 +230,7 @@ internal fun ChatPageScaffold(
     val canPreviewNext = currentSandboxIndex >= 0 && currentSandboxIndex < latestSandboxIndex
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
+    val imeTargetInsets = WindowInsets.imeAnimationTarget
     var keyboardDismissRequested by remember(conversation.id) { mutableStateOf(false) }
     fun requestDismissKeyboard() {
         if (imeInsets.getBottom(density) > 0) {
@@ -427,10 +426,14 @@ internal fun ChatPageScaffold(
     var modelSelectedDuringPicker by remember(conversation.id, dialogueRole, canChooseChatModel) { mutableStateOf(false) }
     var pendingRestoreKeyboard by remember(conversation.id, dialogueRole, canChooseChatModel) { mutableStateOf(false) }
     val windowInfo = LocalWindowInfo.current
-    val imeVisible = WindowInsets.isImeVisible
-    // Keep only the stable WindowInsets reference above; NEVER call imeInsets.getBottom(density)
-    // in composition or the entire ChatPageScaffold will recompose on every 120Hz IME frame.
+    // NEVER read WindowInsets.isImeVisible or imeInsets.getBottom(density) in composition here:
+    // ChatPageScaffold stays at 0 recompositions across IME show/hide transitions.
     val latestWindowFocused = rememberUpdatedState(windowInfo.isWindowFocused)
+    val latestComposerInputFocused = rememberUpdatedState(composerInputFocused)
+    val imeController = rememberChatImeInsetsController(
+        listState = chatListState,
+        sendStage = sendStage,
+    )
     // Header island: recap panel, shelf panel, and timeline jumps they trigger.
     var recapOpen by remember(conversation.id) { mutableStateOf(false) }
     var shelfOpen by remember(conversation.id) { mutableStateOf(false) }
@@ -514,8 +517,20 @@ internal fun ChatPageScaffold(
         }
     }
     LaunchedEffect(keyboardDismissRequested) {
+        if (!keyboardDismissRequested) return@LaunchedEffect
+        var sawTargetZero = false
+        snapshotFlow {
+            imeInsets.getBottom(density) to imeTargetInsets.getBottom(density)
+        }.first { (bottom, target) ->
+            if (target == 0) sawTargetZero = true
+            if (sawTargetZero && target > 0) {
+                // User tapped back into the already-focused composer mid-dismiss; abort focus clear.
+                keyboardDismissRequested = false
+                return@first true
+            }
+            bottom == 0
+        }
         if (keyboardDismissRequested) {
-            snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
             focusManager.clearFocus(force = true)
             keyboardDismissRequested = false
         }
@@ -561,7 +576,7 @@ internal fun ChatPageScaffold(
             }
         }
         closeHeaderPanels()
-        val wasKeyboardActive = composerInputFocused || imeVisible
+        val wasKeyboardActive = composerInputFocused || imeInsets.getBottom(density) > 0
         restoreKeyboardAfterModelPicker = wasKeyboardActive
         modelSelectedDuringPicker = false
         pendingRestoreKeyboard = false
@@ -673,233 +688,235 @@ internal fun ChatPageScaffold(
                 .fillMaxSize()
                 .amberCanvas(),
         ) {
-            Scaffold(
-                modifier = Modifier.imePadding().amberTraceMeasure("Amber ChatPage measure"),
-                contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                bottomBar = {
+            val innerPadding = imeController.liveInnerPadding
+            val panelOverlayPadding = remember(floatingTopInset, innerPadding) {
+                object : PaddingValues {
+                    override fun calculateLeftPadding(layoutDirection: LayoutDirection) =
+                        innerPadding.calculateStartPadding(layoutDirection)
+                    override fun calculateTopPadding() =
+                        floatingTopInset
+                    override fun calculateRightPadding(layoutDirection: LayoutDirection) =
+                        innerPadding.calculateEndPadding(layoutDirection)
+                    override fun calculateBottomPadding() = innerPadding.calculateBottomPadding()
+                }
+            }
+            val composerBackdropColor = app.amber.feature.ui.theme.LocalAmberTokens.current.bg
+            ChatImeStageLayout(
+                imeController = imeController,
+                backdropColor = composerBackdropColor,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .amberTraceMeasure("Amber ChatPage measure"),
+                composer = {
                     AmberTraceSection("Amber ChatComposer compose") {
-                    ChatPageComposerHost(
-                        inputState = inputState,
-                        inputSubmissionOwner = inputSubmissionOwner,
-                        conversationFlow = vm.conversation,
-                        suggestionsPaused = isCompacting || compactLifecycleState.isActive,
-                        inputActions = inputActions,
-                        loading = loadingJob != null,
-                        setting = setting,
-                        conversation = conversation,
-                        contextCompacts = contextCompacts,
-                        compactLifecycleState = compactLifecycleState,
-                        timelineScrolling = chatListState.isScrollInProgress,
-                        enableWebSearch = enableWebSearch,
-                        configurationIssue = configurationIssue,
-                        outcomeUnknown = outcomeUnknown,
-                        onReconcileOutcomeUnknown = onReconcileOutcomeUnknown,
-                        sandboxActivity = sandboxActivity,
-                        scopedLiveSandboxActivity = scopedLiveSandboxActivity,
-                        onOpenSandbox = { sandboxOverlayOpen = true },
-                        onPreviousSandbox = if (canPreviewPrevious) {
-                            { selectedSandboxIndex = currentSandboxIndex - 1 }
-                        } else null,
-                        onNextSandbox = if (canPreviewNext) {
-                            {
-                                val next = currentSandboxIndex + 1
-                                selectedSandboxIndex = if (next >= latestSandboxIndex) null else next
-                            }
-                        } else null,
-                        onCancelSandbox = if (canCancelSandbox) ::stopGeneration else null,
-                        suggestionFillPulseKey = suggestionFillPulseKey,
-                        startSuggestions = personalAgentStartSuggestions,
-                        onFillSuggestion = { suggestion ->
-                            inputState.setMessageText(suggestion)
-                            suggestionFillPulseKey += 1
-                        },
-                        onSendSuggestion = { suggestion ->
-                            inputActions.sendSuggestion(suggestion)
-                        },
-                        onConfigureModel = {
-                            val owner = currentChatModel?.findProvider(setting.providers, checkOverwrite = false)
-                            navController.navigate(owner?.let { Screen.SettingProviderDetail(it.id.toString()) } ?: Screen.SettingProvider)
-                        },
-                        onOpenConversation = { sourceId -> navController.navigate(Screen.Chat(id = sourceId.toString())) },
-                        onOpenWebMountSession = { sessionId, reopen ->
-                            navController.navigate(Screen.WebMountSession(sessionId = sessionId, reopen = reopen))
-                        },
-                        onStop = ::stopGeneration,
-                        currentChatModel = currentChatModel,
-                        onOpenModelPicker = if (canChooseChatModel) ::openModelPicker else null,
-                        modelLabelOverride = composerModelLabelOverride,
-                        showLocalFocusTools = showLocalFocusTools,
-                        modelPickerOpen = modelPickerOpen,
-                        modelPickerTransitioning = modelPickerOpening || pendingRestoreKeyboard,
-                        keyboardDismissRequested = keyboardDismissRequested,
-                        modeOverlayOpen = modeOverlayOpen,
-                        inputFocused = composerInputFocused,
-                        onInputFocusChanged = { focused ->
-                            composerInputFocused = focused
-                            if (focused) keyboardDismissRequested = false
-                        },
-                        composerFocusRequester = composerFocusRequester,
-                        onSelectReasoningLevel = vm::setChatReasoningLevel,
-                        onUpdateSettings = vm::updateSettings,
-                        onCompactContext = {
-                            vm.handleCompressContext(
-                                additionalPrompt = "",
-                                targetTokens = setting.agentRuntime.contextCompaction.maxSummaryTokens,
-                                keepRecentMessages = (setting.agentRuntime.contextCompaction.keepRecentTurns * 2)
-                                    .coerceAtLeast(16),
-                            )
-                        },
-                    )
+                        ChatPageComposerHost(
+                            inputState = inputState,
+                            inputSubmissionOwner = inputSubmissionOwner,
+                            conversationFlow = vm.conversation,
+                            suggestionsPaused = isCompacting || compactLifecycleState.isActive,
+                            inputActions = inputActions,
+                            loading = loadingJob != null,
+                            setting = setting,
+                            conversation = conversation,
+                            contextCompacts = contextCompacts,
+                            compactLifecycleState = compactLifecycleState,
+                            timelineScrolling = chatListState.isScrollInProgress,
+                            enableWebSearch = enableWebSearch,
+                            configurationIssue = configurationIssue,
+                            outcomeUnknown = outcomeUnknown,
+                            onReconcileOutcomeUnknown = onReconcileOutcomeUnknown,
+                            sandboxActivity = sandboxActivity,
+                            scopedLiveSandboxActivity = scopedLiveSandboxActivity,
+                            onOpenSandbox = { sandboxOverlayOpen = true },
+                            onPreviousSandbox = if (canPreviewPrevious) {
+                                { selectedSandboxIndex = currentSandboxIndex - 1 }
+                            } else null,
+                            onNextSandbox = if (canPreviewNext) {
+                                {
+                                    val next = currentSandboxIndex + 1
+                                    selectedSandboxIndex = if (next >= latestSandboxIndex) null else next
+                                }
+                            } else null,
+                            onCancelSandbox = if (canCancelSandbox) ::stopGeneration else null,
+                            suggestionFillPulseKey = suggestionFillPulseKey,
+                            startSuggestions = personalAgentStartSuggestions,
+                            onFillSuggestion = { suggestion ->
+                                inputState.setMessageText(suggestion)
+                                suggestionFillPulseKey += 1
+                            },
+                            onSendSuggestion = { suggestion ->
+                                inputActions.sendSuggestion(suggestion)
+                            },
+                            onConfigureModel = {
+                                val owner = currentChatModel?.findProvider(setting.providers, checkOverwrite = false)
+                                navController.navigate(owner?.let { Screen.SettingProviderDetail(it.id.toString()) } ?: Screen.SettingProvider)
+                            },
+                            onOpenConversation = { sourceId -> navController.navigate(Screen.Chat(id = sourceId.toString())) },
+                            onOpenWebMountSession = { sessionId, reopen ->
+                                navController.navigate(Screen.WebMountSession(sessionId = sessionId, reopen = reopen))
+                            },
+                            onStop = ::stopGeneration,
+                            currentChatModel = currentChatModel,
+                            onOpenModelPicker = if (canChooseChatModel) ::openModelPicker else null,
+                            modelLabelOverride = composerModelLabelOverride,
+                            showLocalFocusTools = showLocalFocusTools,
+                            modelPickerOpen = modelPickerOpen,
+                            modelPickerTransitioning = modelPickerOpening || pendingRestoreKeyboard,
+                            keyboardDismissRequested = keyboardDismissRequested,
+                            modeOverlayOpen = modeOverlayOpen,
+                            inputFocused = composerInputFocused,
+                            onInputFocusChanged = { focused ->
+                                composerInputFocused = focused
+                                if (focused) keyboardDismissRequested = false
+                            },
+                            composerFocusRequester = composerFocusRequester,
+                            onSelectReasoningLevel = vm::setChatReasoningLevel,
+                            onUpdateSettings = vm::updateSettings,
+                            onCompactContext = {
+                                vm.handleCompressContext(
+                                    additionalPrompt = "",
+                                    targetTokens = setting.agentRuntime.contextCompaction.maxSummaryTokens,
+                                    keepRecentMessages = (setting.agentRuntime.contextCompaction.keepRecentTurns * 2)
+                                        .coerceAtLeast(16),
+                                )
+                            },
+                        )
                     }
                 },
-                containerColor = Color.Transparent,
-            ) { innerPadding ->
-                // Defer innerPadding reads to layout phase so per-frame IME height updates in
-                // Scaffold's bottomBar never trigger composition of the whole timeline content.
-                val panelOverlayPadding = remember(floatingTopInset, innerPadding) {
-                    object : PaddingValues {
-                        override fun calculateLeftPadding(layoutDirection: LayoutDirection) =
-                            innerPadding.calculateStartPadding(layoutDirection)
-                        override fun calculateTopPadding() =
-                            floatingTopInset
-                        override fun calculateRightPadding(layoutDirection: LayoutDirection) =
-                            innerPadding.calculateEndPadding(layoutDirection)
-                        override fun calculateBottomPadding() = innerPadding.calculateBottomPadding()
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .then(
-                            if (composerInputFocused || imeVisible) {
-                                Modifier.pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(
-                                            requireUnconsumed = false,
-                                            pass = PointerEventPass.Final,
-                                        )
-                                        val up = waitForUpOrCancellation(pass = PointerEventPass.Final)
-                                        if (up != null && !down.isConsumed && !up.isConsumed &&
-                                            (up.position - down.position).getDistance() <= viewConfiguration.touchSlop
-                                        ) {
-                                            requestDismissKeyboard()
-                                        }
+                timeline = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(conversation.id) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(
+                                        requireUnconsumed = false,
+                                        pass = PointerEventPass.Final,
+                                    )
+                                    val up = waitForUpOrCancellation(pass = PointerEventPass.Final)
+                                    if (up != null && !down.isConsumed && !up.isConsumed &&
+                                        (up.position - down.position).getDistance() <= viewConfiguration.touchSlop &&
+                                        (latestComposerInputFocused.value || imeInsets.getBottom(density) > 0)
+                                    ) {
+                                        requestDismissKeyboard()
                                     }
                                 }
-                            } else {
-                                Modifier
                             },
-                        ),
-                ) {
-                    ChatPageTimelineHost(
-                        timelineReady = timelineReady,
-                        timelinePrepared = timelinePrepared,
-                        conversationId = conversation.id,
-                        hasMessages = conversation.messageNodes.isNotEmpty(),
-                        inputState = inputState,
-                        inputActions = inputActions,
-                        loading = loadingJob != null,
-                        processingStatus = effectiveProcessingStatus,
-                        setting = setting,
-                        timelineLoadState = timelineLoadState,
-                        contextCompacts = contextCompacts,
-                        activeCompactBoundary = activeCompactBoundary,
-                        compactLifecycleState = compactLifecycleState,
-                        isCompacting = isCompacting,
-                        streamingSummary = streamingSummary,
-                        navController = navController,
-                        vm = vm,
-                        chatListState = chatListState,
-                        resolvedNodeId = resolvedNodeId,
-                        configurationIssue = configurationIssue,
-                        errors = errors,
-                        globalErrors = globalErrors,
-                        onDismissError = onDismissError,
-                        onClearAllErrors = onClearAllErrors,
-                        onPreviewWorkspaceFile = onPreviewWorkspaceFile,
-                        onSaveToWorkspace = onSaveToWorkspace,
-                        innerPadding = innerPadding,
-                        floatingTopContentPadding = floatingTopInset,
-                        previewMode = previewMode,
-                        onExitPreview = { previewMode = false },
-                        jumpTarget = jumpTarget,
-                        onJumpTargetConsumed = { jumpTarget = null },
-                        timelineHighlight = timelineHighlight,
-                    )
-
-                    PersonalAgentTopChromeOverlay(
-                        stage = stage,
-                        conversationFlow = vm.conversation,
-                        generativeUiSetting = setting.agentRuntime.generativeUi,
-                        generating = loadingJob != null,
-                        soulDisplayName = soulState.displayName,
-                        shelfOpen = shelfOpen,
-                        onOpenWorkspace = {
-                            closeHeaderPanels()
-                            workspaceSheetOpen = true
-                        },
-                        onOpenAgentSoul = {
-                            closeHeaderPanels()
-                            agentSoulSheetOpen = true
-                        },
-                        onTopicClick = {
-                            when {
-                                loadingJob != null -> jumpToLive()
-                                recapEligible -> toggleRecap()
-                                else -> toaster.show(context.getString(R.string.chat_island_recap_hint))
-                            }
-                        },
-                        onStop = ::stopGeneration,
-                        onToggleShelf = ::toggleShelf,
-                        modifier = Modifier.align(Alignment.TopCenter),
-                    )
-
-                    ChatRecapPanelHost(
-                        conversationFlow = vm.conversation,
-                        recapStateFlow = vm.recapState,
-                        timelineLoadState = vm.timelineLoadState,
-                        onRefresh = { vm.requestRecap(force = true) },
-                        visible = recapOpen,
-                        onDismiss = { recapOpen = false },
-                        onRename = { renameOpen = true },
-                        onJump = { target ->
-                            recapOpen = false
-                            jumpTarget = target
-                        },
-                        onUseNextStep = { step ->
-                            recapOpen = false
-                            val current = inputState.textContent.text.toString()
-                            if (current.isBlank()) {
-                                inputState.setMessageText(step)
-                            } else {
-                                inputState.appendText("\n$step")
-                            }
-                            suggestionFillPulseKey += 1
-                        },
-                        modifier = Modifier.padding(panelOverlayPadding),
-                    )
-                    ChatShelfPanelHost(
-                        conversationFlow = vm.conversation,
-                        settingsFlow = vm.settings,
-                        loadFullConversation = vm::loadFullConversation,
-                        visible = shelfOpen,
-                        onDismiss = { shelfOpen = false },
-                        onOpen = { item ->
-                            shelfOpen = false
-                            if (item.kind == ShelfItemKind.IMAGE && item.target.isNotBlank()) {
-                                shelfImagePreview = item.target
-                            } else {
-                                jumpTarget = TimelineJumpTarget(item.nodeId, item.messageId)
-                            }
-                        },
-                        modifier = Modifier.padding(panelOverlayPadding),
-                    )
-
-                    shelfImagePreview?.let { url ->
-                        ImagePreviewDialog(images = listOf(url)) { shelfImagePreview = null }
+                    ) {
+                        ChatPageTimelineHost(
+                            timelineReady = timelineReady,
+                            timelinePrepared = timelinePrepared,
+                            conversationId = conversation.id,
+                            hasMessages = conversation.messageNodes.isNotEmpty(),
+                            inputState = inputState,
+                            inputActions = inputActions,
+                            loading = loadingJob != null,
+                            processingStatus = effectiveProcessingStatus,
+                            setting = setting,
+                            timelineLoadState = timelineLoadState,
+                            contextCompacts = contextCompacts,
+                            activeCompactBoundary = activeCompactBoundary,
+                            compactLifecycleState = compactLifecycleState,
+                            isCompacting = isCompacting,
+                            streamingSummary = streamingSummary,
+                            navController = navController,
+                            vm = vm,
+                            chatListState = chatListState,
+                            resolvedNodeId = resolvedNodeId,
+                            configurationIssue = configurationIssue,
+                            errors = errors,
+                            globalErrors = globalErrors,
+                            onDismissError = onDismissError,
+                            onClearAllErrors = onClearAllErrors,
+                            onPreviewWorkspaceFile = onPreviewWorkspaceFile,
+                            onSaveToWorkspace = onSaveToWorkspace,
+                            innerPadding = innerPadding,
+                            imeController = imeController,
+                            floatingTopContentPadding = floatingTopInset,
+                            previewMode = previewMode,
+                            onExitPreview = { previewMode = false },
+                            jumpTarget = jumpTarget,
+                            onJumpTargetConsumed = { jumpTarget = null },
+                            timelineHighlight = timelineHighlight,
+                        )
                     }
-                }  // end outer Box (fillMaxSize)
-            }
+                },
+                topOverlay = {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        PersonalAgentTopChromeOverlay(
+                            stage = stage,
+                            conversationFlow = vm.conversation,
+                            generativeUiSetting = setting.agentRuntime.generativeUi,
+                            generating = loadingJob != null,
+                            soulDisplayName = soulState.displayName,
+                            shelfOpen = shelfOpen,
+                            onOpenWorkspace = {
+                                closeHeaderPanels()
+                                workspaceSheetOpen = true
+                            },
+                            onOpenAgentSoul = {
+                                closeHeaderPanels()
+                                agentSoulSheetOpen = true
+                            },
+                            onTopicClick = {
+                                when {
+                                    loadingJob != null -> jumpToLive()
+                                    recapEligible -> toggleRecap()
+                                    else -> toaster.show(context.getString(R.string.chat_island_recap_hint))
+                                }
+                            },
+                            onStop = ::stopGeneration,
+                            onToggleShelf = ::toggleShelf,
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        )
+
+                        ChatRecapPanelHost(
+                            conversationFlow = vm.conversation,
+                            recapStateFlow = vm.recapState,
+                            timelineLoadState = vm.timelineLoadState,
+                            onRefresh = { vm.requestRecap(force = true) },
+                            visible = recapOpen,
+                            onDismiss = { recapOpen = false },
+                            onRename = { renameOpen = true },
+                            onJump = { target ->
+                                recapOpen = false
+                                jumpTarget = target
+                            },
+                            onUseNextStep = { step ->
+                                recapOpen = false
+                                val current = inputState.textContent.text.toString()
+                                if (current.isBlank()) {
+                                    inputState.setMessageText(step)
+                                } else {
+                                    inputState.appendText("\n$step")
+                                }
+                                suggestionFillPulseKey += 1
+                            },
+                            modifier = Modifier.padding(panelOverlayPadding),
+                        )
+                        ChatShelfPanelHost(
+                            conversationFlow = vm.conversation,
+                            settingsFlow = vm.settings,
+                            loadFullConversation = vm::loadFullConversation,
+                            visible = shelfOpen,
+                            onDismiss = { shelfOpen = false },
+                            onOpen = { item ->
+                                shelfOpen = false
+                                if (item.kind == ShelfItemKind.IMAGE && item.target.isNotBlank()) {
+                                    shelfImagePreview = item.target
+                                } else {
+                                    jumpTarget = TimelineJumpTarget(item.nodeId, item.messageId)
+                                }
+                            },
+                            modifier = Modifier.padding(panelOverlayPadding),
+                        )
+
+                        shelfImagePreview?.let { url ->
+                            ImagePreviewDialog(images = listOf(url)) { shelfImagePreview = null }
+                        }
+                    }
+                },
+            )
 
             if (modelPickerOpen && effectiveModelDialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.CLOUD) {
                 app.amber.feature.ui.components.ai.CloudModelPickerSheet(

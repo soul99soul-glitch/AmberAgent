@@ -58,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -183,6 +184,7 @@ internal fun ChatInput(
     onSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
     onLongSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
     onCompactContext: () -> Unit = {},
+    applyBottomNavigationInsets: Boolean = true,
 ) {
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -209,38 +211,54 @@ internal fun ChatInput(
     val focusManager = LocalFocusManager.current
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
-    val imeVisible = WindowInsets.isImeVisible
-    val imeTargetVisible = WindowInsets.imeAnimationTarget.getBottom(density) > 0
-    var sawImeTargetPositive by remember(conversation.id) { mutableStateOf(false) }
-    var wasImeVisible by remember(conversation.id) { mutableStateOf(false) }
+    val imeTargetInsets = WindowInsets.imeAnimationTarget
     var activeFocusPopover by remember(conversation.id) { mutableStateOf<ComposerFocusPopover?>(null) }
     var expand by remember { mutableStateOf(ExpandState.Collapsed) }
     var keepPlaceholderHiddenDuringAttachmentExit by remember { mutableStateOf(false) }
     var showUsageSheet by remember { mutableStateOf(false) }
-
-    LaunchedEffect(imeTargetVisible) {
-        if (imeTargetVisible) {
-            sawImeTargetPositive = true
-        }
+    val contextTokenCache = remember(conversation.id) {
+        app.amber.core.context.ContextFootprintEstimator.ConversationInputTokenCache()
     }
+
+    val latestInputFocused by rememberUpdatedState(inputFocused)
+    val latestActiveFocusPopover by rememberUpdatedState(activeFocusPopover)
+    val latestModelPickerOpen by rememberUpdatedState(modelPickerOpen)
+    val latestModelPickerTransitioning by rememberUpdatedState(modelPickerTransitioning)
+    val latestShowUsageSheet by rememberUpdatedState(showUsageSheet)
+
     LaunchedEffect(modeOverlayOpen, modelPickerOpen, modelPickerTransitioning) {
         if (modeOverlayOpen || modelPickerOpen || modelPickerTransitioning) {
             activeFocusPopover = null
             expand = ExpandState.Collapsed
         }
     }
-    LaunchedEffect(imeVisible) {
-        // NEVER call focusManager.clearFocus() while the IME hide animation is still in flight —
-        // tearing down InputConnection mid-animation aborts/stutters Android's native IME close.
-        // Instead, visually crossfade the bottom bar on frame 0 via `imeClosingForUi` below, and
-        // release TextField focus silently only after the keyboard has completely closed.
-        if (wasImeVisible && !imeVisible && inputFocused &&
-            activeFocusPopover == null && !modelPickerOpen && !modelPickerTransitioning && !showUsageSheet
-        ) {
-            snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
-            focusManager.clearFocus()
+    // Observe IME height strictly inside a snapshotFlow collector instead of reading
+    // WindowInsets.isImeVisible in composition so ChatInput (TextField + glass pill +
+    // attachments) never recomposes on keyboard show/hide frame 0.
+    LaunchedEffect(conversation.id, imeInsets, imeTargetInsets, density) {
+        var sawImeOpen = false
+        snapshotFlow {
+            imeInsets.getBottom(density) to imeTargetInsets.getBottom(density)
+        }.collect { (bottom, target) ->
+            if (bottom > 0) {
+                sawImeOpen = true
+                if (!latestShowUsageSheet && expand != ExpandState.Collapsed) {
+                    expand = ExpandState.Collapsed
+                }
+            } else if (sawImeOpen && target == 0) {
+                sawImeOpen = false
+                // Release TextField focus silently only after the native IME close animation
+                // has completely settled at 0px so InputConnection teardown never stutters it.
+                if (latestInputFocused &&
+                    latestActiveFocusPopover == null &&
+                    !latestModelPickerOpen &&
+                    !latestModelPickerTransitioning &&
+                    !latestShowUsageSheet
+                ) {
+                    focusManager.clearFocus()
+                }
+            }
         }
-        wasImeVisible = imeVisible
     }
 
     LaunchedEffect(expand) {
@@ -364,13 +382,6 @@ internal fun ChatInput(
         onImported = ::dismissExpand,
     )
 
-    // Collapse when ime is visible
-    LaunchedEffect(imeVisible, showUsageSheet) {
-        if (imeVisible && !showUsageSheet) {
-            dismissExpand()
-        }
-    }
-
     if (showUsageSheet) {
         // Constructing the OAuth/usage clients eagerly loaded and instantiated
         // network helper classes on every chat entry even when the sheet was
@@ -393,9 +404,13 @@ internal fun ChatInput(
     }
 
     val tokens = LocalAmberTokens.current
-    // The enclosing Scaffold consumes the IME inset; pad only the remaining navigation bar.
+    // When hosted inside ChatImeStageLayout, bottom nav+IME insets are applied in placement phase.
     Column(
-        modifier = modifier.windowInsetsPadding(WindowInsets.navigationBars),
+        modifier = if (applyBottomNavigationInsets) {
+            modifier.windowInsetsPadding(WindowInsets.navigationBars)
+        } else {
+            modifier
+        },
     ) {
         aboveComposerContent()
         Surface(
@@ -646,77 +661,143 @@ internal fun ChatInput(
                     }
                 }
 
-                val imeClosingForUi = keyboardDismissRequested ||
-                    (sawImeTargetPositive && imeVisible && !imeTargetVisible)
-                val showComposerTools = !modeOverlayOpen && onOpenModelPicker != null &&
-                    (
-                        (inputFocused && !imeClosingForUi) ||
-                            modelPickerOpen ||
-                            modelPickerTransitioning ||
-                            showUsageSheet ||
-                            activeFocusPopover != null
-                    )
-                AnimatedVisibility(visible = onOpenModelPicker != null || (!inputFocused && !imeVisible)) {
-                    AnimatedContent(
-                        targetState = showComposerTools,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-                        contentAlignment = Alignment.BottomStart,
-                        transitionSpec = {
-                            (
-                                fadeIn(tween(durationMillis = 160, easing = FastOutSlowInEasing)) togetherWith
-                                    fadeOut(tween(durationMillis = 115, easing = FastOutSlowInEasing))
-                            ).using(SizeTransform(clip = false) { _, _ -> snap() })
-                        },
-                        label = "Personal Agent bottom controls",
-                    ) { showTools ->
-                        if (showTools && onOpenModelPicker != null) {
-                            val resolvedReasoningLevel = remember(
-                                currentChatModel?.id,
-                                settings.reasoningLevel,
-                                settings.rememberedReasoningLevelsByModelId,
-                            ) {
-                                currentChatModel?.let { model ->
-                                    settings.rememberedReasoningLevelsByModelId[model.id.toString()]
-                                        ?: if (settings.reasoningLevel == ReasoningLevel.AUTO) {
-                                            settings.defaultReasoningLevelForModel(model)
-                                        } else {
-                                            settings.reasoningLevel
-                                        }
-                                } ?: ReasoningLevel.OFF
+                ChatComposerBottomControls(
+                    conversationId = conversation.id,
+                    conversation = conversation,
+                    contextCompacts = contextCompacts,
+                    compactLifecycleState = compactLifecycleState,
+                    settings = settings,
+                    currentChatModel = currentChatModel,
+                    modelLabelOverride = modelLabelOverride,
+                    showLocalFocusTools = showLocalFocusTools,
+                    onOpenModelPicker = onOpenModelPicker,
+                    onSelectReasoningLevel = onSelectReasoningLevel,
+                    onCompactContext = onCompactContext,
+                    modeOverlayOpen = modeOverlayOpen,
+                    inputFocused = inputFocused,
+                    keyboardDismissRequested = keyboardDismissRequested,
+                    modelPickerOpen = modelPickerOpen,
+                    modelPickerTransitioning = modelPickerTransitioning,
+                    showUsageSheet = showUsageSheet,
+                    activeFocusPopover = activeFocusPopover,
+                    onActiveFocusPopoverChange = { next ->
+                        dismissExpand()
+                        activeFocusPopover = next
+                    },
+                    onDismissExpand = ::dismissExpand,
+                    tokenCache = contextTokenCache,
+                    belowComposerContent = belowComposerContent,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Isolated bottom controls switcher so observing IME closing state (`isImeVisible` /
+ * `imeAnimationTarget`) only recomposes this 50dp row rather than the entire [ChatInput] tree.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChatComposerBottomControls(
+    conversationId: Uuid,
+    conversation: Conversation,
+    contextCompacts: List<app.amber.core.context.ConversationCompact>,
+    compactLifecycleState: CompactLifecycleState,
+    settings: Settings,
+    currentChatModel: Model?,
+    modelLabelOverride: String?,
+    showLocalFocusTools: Boolean,
+    onOpenModelPicker: (() -> Unit)?,
+    onSelectReasoningLevel: (Uuid, ReasoningLevel) -> Unit,
+    onCompactContext: () -> Unit,
+    modeOverlayOpen: Boolean,
+    inputFocused: Boolean,
+    keyboardDismissRequested: Boolean,
+    modelPickerOpen: Boolean,
+    modelPickerTransitioning: Boolean,
+    showUsageSheet: Boolean,
+    activeFocusPopover: ComposerFocusPopover?,
+    onActiveFocusPopoverChange: (ComposerFocusPopover?) -> Unit,
+    onDismissExpand: () -> Unit,
+    tokenCache: app.amber.core.context.ContextFootprintEstimator.ConversationInputTokenCache,
+    belowComposerContent: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.isImeVisible
+    val imeTargetVisible = WindowInsets.imeAnimationTarget.getBottom(density) > 0
+    var sawImeTargetPositive by remember(conversationId) { mutableStateOf(false) }
+    LaunchedEffect(imeTargetVisible) {
+        if (imeTargetVisible) {
+            sawImeTargetPositive = true
+        }
+    }
+    val imeClosingForUi = keyboardDismissRequested ||
+        (sawImeTargetPositive && imeVisible && !imeTargetVisible)
+    val showComposerTools = !modeOverlayOpen && onOpenModelPicker != null &&
+        (
+            (inputFocused && !imeClosingForUi) ||
+                modelPickerOpen ||
+                modelPickerTransitioning ||
+                showUsageSheet ||
+                activeFocusPopover != null
+        )
+    AnimatedVisibility(visible = onOpenModelPicker != null || (!inputFocused && !imeVisible)) {
+        AnimatedContent(
+            targetState = showComposerTools,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            contentAlignment = Alignment.BottomStart,
+            transitionSpec = {
+                (
+                    fadeIn(tween(durationMillis = 150, easing = FastOutSlowInEasing)) togetherWith
+                        fadeOut(tween(durationMillis = 105, easing = FastOutSlowInEasing))
+                ).using(SizeTransform(clip = false) { _, _ -> snap() })
+            },
+            label = "Personal Agent bottom controls",
+        ) { showTools ->
+            if (showTools && onOpenModelPicker != null) {
+                val resolvedReasoningLevel = remember(
+                    currentChatModel?.id,
+                    settings.reasoningLevel,
+                    settings.rememberedReasoningLevelsByModelId,
+                ) {
+                    currentChatModel?.let { model ->
+                        settings.rememberedReasoningLevelsByModelId[model.id.toString()]
+                            ?: if (settings.reasoningLevel == ReasoningLevel.AUTO) {
+                                settings.defaultReasoningLevelForModel(model)
+                            } else {
+                                settings.reasoningLevel
                             }
-                            val reasoningState = remember(currentChatModel, resolvedReasoningLevel) {
-                                resolveComposerReasoningState(currentChatModel, resolvedReasoningLevel)
-                            }
-                            val contextSnapshot = rememberComposerContextSnapshot(
-                                conversation = conversation,
-                                contextCompacts = contextCompacts,
-                                currentChatModel = currentChatModel,
-                            )
-                            ComposerFocusToolsRow(
-                                model = currentChatModel,
-                                onOpenModelPicker = {
-                                    dismissExpand()
-                                    activeFocusPopover = null
-                                    onOpenModelPicker()
-                                },
-                                reasoningState = reasoningState,
-                                onSelectReasoningLevel = onSelectReasoningLevel,
-                                contextSnapshot = contextSnapshot,
-                                compactLifecycleState = compactLifecycleState,
-                                onCompactContext = onCompactContext,
-                                activePopover = activeFocusPopover,
-                                onActivePopoverChange = { next ->
-                                    dismissExpand()
-                                    activeFocusPopover = next
-                                },
-                                modelLabelOverride = modelLabelOverride,
-                                showLocalFocusTools = showLocalFocusTools,
-                            )
-                        } else {
-                            belowComposerContent()
-                        }
-                    }
+                    } ?: ReasoningLevel.OFF
                 }
+                val reasoningState = remember(currentChatModel, resolvedReasoningLevel) {
+                    resolveComposerReasoningState(currentChatModel, resolvedReasoningLevel)
+                }
+                val contextSnapshot = rememberComposerContextSnapshot(
+                    conversation = conversation,
+                    contextCompacts = contextCompacts,
+                    currentChatModel = currentChatModel,
+                    tokenCache = tokenCache,
+                )
+                ComposerFocusToolsRow(
+                    model = currentChatModel,
+                    onOpenModelPicker = {
+                        onDismissExpand()
+                        onActiveFocusPopoverChange(null)
+                        onOpenModelPicker()
+                    },
+                    reasoningState = reasoningState,
+                    onSelectReasoningLevel = onSelectReasoningLevel,
+                    contextSnapshot = contextSnapshot,
+                    compactLifecycleState = compactLifecycleState,
+                    onCompactContext = onCompactContext,
+                    activePopover = activeFocusPopover,
+                    onActivePopoverChange = onActiveFocusPopoverChange,
+                    modelLabelOverride = modelLabelOverride,
+                    showLocalFocusTools = showLocalFocusTools,
+                )
+            } else {
+                belowComposerContent()
             }
         }
     }

@@ -288,6 +288,7 @@ internal class SendStageContentPaddingValues(
     private val baseBottom: Dp,
     private val density: Density,
     private val sendStage: ChatSendStageState?,
+    private val bottomClearancePx: () -> Int = { 0 },
 ) : PaddingValues {
     override fun calculateLeftPadding(layoutDirection: LayoutDirection): Dp =
         if (layoutDirection == LayoutDirection.Ltr) start else end
@@ -298,9 +299,11 @@ internal class SendStageContentPaddingValues(
         if (layoutDirection == LayoutDirection.Ltr) end else start
 
     override fun calculateBottomPadding(): Dp {
+        val clearancePx = bottomClearancePx().coerceAtLeast(0)
         val extraPx = sendStage?.spacerPx ?: 0
-        if (extraPx <= 0) return baseBottom
-        val extraDp = with(density) { extraPx.toDp() }
+        val totalExtraPx = clearancePx + extraPx.coerceAtLeast(0)
+        if (totalExtraPx <= 0) return baseBottom
+        val extraDp = with(density) { totalExtraPx.toDp() }
         return baseBottom + extraDp
     }
 
@@ -312,7 +315,8 @@ internal class SendStageContentPaddingValues(
             end == other.end &&
             baseBottom == other.baseBottom &&
             density == other.density &&
-            sendStage === other.sendStage
+            sendStage === other.sendStage &&
+            bottomClearancePx === other.bottomClearancePx
     }
 
     override fun hashCode(): Int {
@@ -322,6 +326,7 @@ internal class SendStageContentPaddingValues(
         result = 31 * result + baseBottom.hashCode()
         result = 31 * result + density.hashCode()
         result = 31 * result + System.identityHashCode(sendStage)
+        result = 31 * result + System.identityHashCode(bottomClearancePx)
         return result
     }
 }
@@ -332,6 +337,7 @@ internal fun Modifier.chatSendStageLayout(
     topPaddingPx: Int,
     baseBottomPaddingPx: Int,
     stagedLazyTopIndex: Int?,
+    bottomClearancePx: () -> Int = { 0 },
 ): Modifier = if (sendStage == null) {
     this
 } else {
@@ -341,6 +347,7 @@ internal fun Modifier.chatSendStageLayout(
         topPaddingPx = topPaddingPx,
         baseBottomPaddingPx = baseBottomPaddingPx,
         stagedLazyTopIndex = stagedLazyTopIndex,
+        bottomClearancePx = bottomClearancePx,
     )
 }
 
@@ -350,6 +357,7 @@ private data class ChatSendStageLayoutElement(
     val topPaddingPx: Int,
     val baseBottomPaddingPx: Int,
     val stagedLazyTopIndex: Int?,
+    val bottomClearancePx: () -> Int,
 ) : ModifierNodeElement<ChatSendStageLayoutNode>() {
     override fun create() = ChatSendStageLayoutNode(
         listState = listState,
@@ -357,6 +365,7 @@ private data class ChatSendStageLayoutElement(
         topPaddingPx = topPaddingPx,
         baseBottomPaddingPx = baseBottomPaddingPx,
         stagedLazyTopIndex = stagedLazyTopIndex,
+        bottomClearancePx = bottomClearancePx,
     )
 
     override fun update(node: ChatSendStageLayoutNode) {
@@ -365,6 +374,7 @@ private data class ChatSendStageLayoutElement(
         node.topPaddingPx = topPaddingPx
         node.baseBottomPaddingPx = baseBottomPaddingPx
         node.stagedLazyTopIndex = stagedLazyTopIndex
+        node.bottomClearancePx = bottomClearancePx
     }
 }
 
@@ -374,6 +384,7 @@ private class ChatSendStageLayoutNode(
     var topPaddingPx: Int,
     var baseBottomPaddingPx: Int,
     var stagedLazyTopIndex: Int?,
+    var bottomClearancePx: () -> Int,
 ) : Modifier.Node(), LayoutModifierNode {
     override fun onAttach() {
         coroutineScope.launch {
@@ -407,16 +418,17 @@ private class ChatSendStageLayoutNode(
         measurable: Measurable,
         constraints: Constraints,
     ): MeasureResult {
+        val clearancePx = bottomClearancePx().coerceAtLeast(0)
         // Pre-measure: update readable viewport height H so IME inset animation frames
         // resize the spacer synchronously in the exact same LazyColumn measure pass.
         if (constraints.hasBoundedHeight) {
-            val readableHeightPx = (constraints.maxHeight - topPaddingPx - baseBottomPaddingPx)
+            val readableHeightPx = (constraints.maxHeight - topPaddingPx - baseBottomPaddingPx - clearancePx)
                 .coerceAtLeast(0)
             sendStage.updateViewportHeight(readableHeightPx)
         }
         val placeable = measurable.measure(constraints)
         if (!constraints.hasBoundedHeight) {
-            val readableHeightPx = (placeable.height - topPaddingPx - baseBottomPaddingPx)
+            val readableHeightPx = (placeable.height - topPaddingPx - baseBottomPaddingPx - clearancePx)
                 .coerceAtLeast(0)
             sendStage.updateViewportHeight(readableHeightPx)
         }
