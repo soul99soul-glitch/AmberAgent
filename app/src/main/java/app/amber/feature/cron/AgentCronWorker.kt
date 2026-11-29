@@ -1,7 +1,7 @@
 package app.amber.feature.cron
 
-import android.app.PendingIntent
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -10,6 +10,16 @@ import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import app.amber.agent.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
+import app.amber.agent.R
+import app.amber.agent.RouteActivity
+import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.UIMessagePart
+import app.amber.core.agent.runtime.RunStatus
+import app.amber.core.repository.ConversationRepository
+import app.amber.core.service.ChatService
+import app.amber.core.utils.appLocale
+import app.amber.core.utils.sendNotification
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -17,14 +27,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import app.amber.ai.ui.UIMessagePart
-import app.amber.agent.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
-import app.amber.agent.R
-import app.amber.agent.RouteActivity
-import app.amber.core.service.ChatService
-import app.amber.core.agent.runtime.RunStatus
-import app.amber.core.utils.appLocale
-import app.amber.core.utils.sendNotification
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import kotlin.uuid.Uuid
@@ -50,9 +52,9 @@ class AgentCronWorker(
             setForeground(createForegroundInfo(task))
             val conversationId = Uuid.parse(task.conversationId)
             val prompt = buildString {
-                appendLine("This is an AmberAgent mobile Cron task trigger.")
+                appendLine("This is an AmberAgent on-device scheduled proactive task trigger.")
                 appendLine("Task name: ${task.title}")
-                appendLine("Cron: ${task.cronExpression} (${task.timezoneId})")
+                appendLine("Schedule: ${task.cronExpression} (${task.timezoneId})")
                 if (manualRun) appendLine("Trigger mode: Run immediately by user request")
                 appendLine("Respond in app locale ${applicationContext.appLocale().toLanguageTag().ifBlank { "en" }} and preserve stable protocol/schema field names.")
                 appendLine()
@@ -67,12 +69,13 @@ class AgentCronWorker(
             }
             if (result.status != RunStatus.COMPLETED) {
                 throw IllegalStateException(
-                    result.error?.message ?: "Cron generation ended ${result.status}",
+                    result.error?.message ?: "Scheduled task ended ${result.status}",
                     result.error,
                 )
             }
-            if (manager.markRunCompleted(taskId, id)) {
-                sendCronNotification(task, success = true)
+            val summary = extractLatestAssistantSummary(conversationId)
+            if (manager.markRunCompleted(taskId, id, resultSummary = summary)) {
+                sendCronNotification(task, success = true, summary = summary)
             }
             Result.success()
         } catch (error: TimeoutCancellationException) {
@@ -102,9 +105,27 @@ class AgentCronWorker(
         }
     }
 
+    private suspend fun extractLatestAssistantSummary(conversationId: Uuid): String? {
+        return runCatching {
+            val repo = get<ConversationRepository>()
+            val conversation = repo.getConversationById(conversationId) ?: return null
+            val lastAssistant = conversation.currentMessages
+                .lastOrNull { it.role == MessageRole.ASSISTANT }
+                ?: return null
+            lastAssistant.parts
+                .filterIsInstance<UIMessagePart.Text>()
+                .joinToString("\n") { it.text }
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(180)
+                .takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
     private fun sendCronNotification(
         task: AgentCronTask,
         success: Boolean,
+        summary: String? = null,
         error: Throwable? = null,
     ) {
         val title = if (success) {
@@ -113,7 +134,8 @@ class AgentCronWorker(
             applicationContext.getString(R.string.cron_notification_failed_title, task.title)
         }
         val content = if (success) {
-            applicationContext.getString(R.string.cron_notification_completed_content)
+            summary?.take(160)
+                ?: applicationContext.getString(R.string.cron_notification_completed_content)
         } else {
             when (error) {
                 is TimeoutCancellationException ->

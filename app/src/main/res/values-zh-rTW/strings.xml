@@ -519,8 +519,8 @@
   <string name="setting_page_agent_memory">核心記憶</string>
   <string name="setting_page_agent_skills">Skill</string>
   <string name="setting_page_agent_skills_desc">管理 Agent 可按需載入的 Skill 套件</string>
-  <string name="setting_page_cron_tasks">Cron 工作</string>
-  <string name="setting_page_cron_tasks_desc">檢視已排程的 Agent 工作與預定執行狀態</string>
+  <string name="setting_page_cron_tasks">主動任務</string>
+  <string name="setting_page_cron_tasks_desc">管理本機定時任務、自驅心跳與背景執行狀態</string>
   <string name="setting_page_agent_extensions">Skill 與擴充功能</string>
   <string name="setting_page_agent_sandbox">Agent 執行環境</string>
   <string name="setting_page_agent_execution">執行與顯示</string>
@@ -830,11 +830,11 @@
   <string name="setting_agent_memory_long_info_title">長期記憶如何形成</string>
   <string name="setting_agent_memory_long_info_body">長期記憶會保存穩定資訊。例如：你偏好簡潔的中文回覆、正在持續重建 AmberAgent、慣用的工作區是某個資料夾，或某項重要事實反覆出現。這些內容會跨對話保留，讓 AmberAgent 下次更快理解你的習慣和長期專案。</string>
   <string name="setting_agent_extensions_page_title">技能與擴充功能</string>
-  <string name="setting_cron_tasks_page_title">Cron 工作</string>
+  <string name="setting_cron_tasks_page_title">主動任務</string>
   <string name="setting_cron_tasks_empty_title">尚無排程工作</string>
-  <string name="setting_cron_tasks_empty_desc">請 Agent 建立 cron 工作，手機端的排程工作會顯示在這裡。</string>
-  <string name="setting_cron_tasks_scope_title">範圍說明</string>
-  <string name="setting_cron_tasks_scope_desc">這些工作透過 AmberAgent 在這台 Android 裝置上執行。不會顯示 Codex Desktop 自動化或外部伺服器 cron 工作。</string>
+  <string name="setting_cron_tasks_empty_desc">可手動新增，或在對話中請 Amber 依排程自動執行任務。</string>
+  <string name="setting_cron_tasks_scope_title">本機定時與自驅</string>
+  <string name="setting_cron_tasks_scope_desc">這些任務直接在這台 Android 裝置上依排程執行，無需依賴電腦或外部伺服器。</string>
   <string name="setting_cron_tasks_schedule_value">排程：%1$s · %2$s</string>
   <string name="setting_cron_tasks_next_run_value">下一次：%1$s</string>
   <string name="setting_cron_tasks_status_value">狀態：%1$s · 已執行 %2$d 次</string>

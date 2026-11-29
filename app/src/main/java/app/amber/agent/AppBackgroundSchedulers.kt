@@ -4,6 +4,7 @@ import android.util.Log
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.memory.dream.MemoryDreamScheduler
 import app.amber.feature.cron.AgentCronManager
+import app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduler
 import app.amber.feature.reminder.ReminderScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -17,6 +18,7 @@ internal class AppBackgroundSchedulers(
     private val cron: () -> AgentCronManager,
     private val reminders: () -> ReminderScheduler,
     private val memory: () -> MemoryDreamScheduler,
+    private val localHeartbeat: (() -> LocalHeartbeatScheduler)? = null,
 ) {
     fun rescheduleCronTasks() {
         scope.launch(Dispatchers.IO) {
@@ -24,6 +26,17 @@ internal class AppBackgroundSchedulers(
                 cron().rescheduleAll()
             }.onFailure {
                 Log.e("AmberAgentApp", "rescheduleCronTasks failed", it)
+            }
+        }
+    }
+
+    fun rescheduleLocalHeartbeat() {
+        val resolver = localHeartbeat ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                resolver().reschedule()
+            }.onFailure {
+                Log.e("AmberAgentApp", "rescheduleLocalHeartbeat failed", it)
             }
         }
     }

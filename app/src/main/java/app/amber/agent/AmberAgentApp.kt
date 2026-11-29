@@ -44,6 +44,7 @@ import app.amber.core.files.FilesManager
 import app.amber.core.files.SkillManager
 import app.amber.feature.cron.AgentCronManager
 import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduler
 import app.amber.feature.reminder.ReminderScheduler
 import app.amber.feature.chat.impl.ChatEventProjector
 import app.amber.feature.runtime.ColdStartRuntimeRecoveryGate
@@ -75,6 +76,7 @@ class AmberAgentApp : Application() {
             cron = { get<AgentCronManager>() },
             reminders = { get<ReminderScheduler>() },
             memory = { get<MemoryDreamScheduler>() },
+            localHeartbeat = { get<LocalHeartbeatScheduler>() },
         )
     }
 
@@ -160,8 +162,9 @@ class AmberAgentApp : Application() {
         // install bundled agent skills
         installBuiltinSkills()
 
-        // Reschedule persisted mobile cron tasks after app startup.
+        // Reschedule persisted mobile proactive tasks & L1 local heartbeat after app startup.
         backgroundSchedulers.rescheduleCronTasks()
+        backgroundSchedulers.rescheduleLocalHeartbeat()
         // Reminder owner is durable and must be reattached after every process start.
         backgroundSchedulers.rescheduleReminders()
 

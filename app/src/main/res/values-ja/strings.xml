@@ -519,8 +519,8 @@
   <string name="setting_page_agent_memory">コアメモリ</string>
   <string name="setting_page_agent_skills">スキル</string>
   <string name="setting_page_agent_skills_desc">Agent が必要に応じて読み込めるスキルパッケージを管理します</string>
-  <string name="setting_page_cron_tasks">Cron タスク</string>
-  <string name="setting_page_cron_tasks_desc">スケジュールされた Agent ジョブと予定実行の状態を確認します</string>
+  <string name="setting_page_cron_tasks">プロアクティブタスク</string>
+  <string name="setting_page_cron_tasks_desc">端末内の定時タスク、ローカルハートビート、バックグラウンド状態を確認します</string>
   <string name="setting_page_agent_extensions">スキルと拡張機能</string>
   <string name="setting_page_agent_sandbox">Agent ランタイム</string>
   <string name="setting_page_agent_execution">実行と表示</string>
@@ -830,11 +830,11 @@
   <string name="setting_agent_memory_long_info_title">長期メモリの形成について</string>
   <string name="setting_agent_memory_long_info_body">長期メモリは安定した情報を保持します。たとえば、簡潔な中国語の返信を好むこと、AmberAgent を継続的に再構築していること、普段のワークスペースが特定のフォルダーであること、重要な事実が繰り返し登場することなどです。会話をまたいで保持されるため、次回は AmberAgent があなたの習慣や長期プロジェクトをより早く理解できます。</string>
   <string name="setting_agent_extensions_page_title">スキルと拡張機能</string>
-  <string name="setting_cron_tasks_page_title">Cron タスク</string>
+  <string name="setting_cron_tasks_page_title">プロアクティブタスク</string>
   <string name="setting_cron_tasks_empty_title">スケジュールされたタスクはまだありません</string>
-  <string name="setting_cron_tasks_empty_desc">Agent に cron タスクの作成を依頼すると、モバイル側のスケジュール済みジョブがここに表示されます。</string>
-  <string name="setting_cron_tasks_scope_title">対象範囲</string>
-  <string name="setting_cron_tasks_scope_desc">これらのタスクは AmberAgent を通じてこの Android デバイス上で実行されます。Codex Desktop のオートメーションや外部サーバーの cron ジョブは表示されません。</string>
+  <string name="setting_cron_tasks_empty_desc">ここから手動で作成するか、チャットで Amber に定時実行を依頼してください。</string>
+  <string name="setting_cron_tasks_scope_title">端末内スケジュール</string>
+  <string name="setting_cron_tasks_scope_desc">これらのタスクはこの Android デバイス上で直接スケジュール実行されます。</string>
   <string name="setting_cron_tasks_schedule_value">スケジュール: %1$s · %2$s</string>
   <string name="setting_cron_tasks_next_run_value">次回: %1$s</string>
   <string name="setting_cron_tasks_status_value">ステータス: %1$s · %2$d 回実行</string>

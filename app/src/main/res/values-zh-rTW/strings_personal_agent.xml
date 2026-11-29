@@ -66,7 +66,7 @@
     <string name="composer_context_compact_action">壓縮上下文</string>
     <string name="personal_agent_panel_close_a11y">關閉面板</string>
     <string name="personal_agent_tasks_subtitle">背景與多終端執行任務</string>
-    <string name="personal_agent_center_subtitle">提醒、監控與主動觸發</string>
+    <string name="personal_agent_center_subtitle">本機定時、自驅心跳與雲端主動跟進</string>
     <string name="personal_agent_tasks_active_section">執行中</string>
     <string name="personal_agent_tasks_history_section">排程與執行任務</string>
 </resources>

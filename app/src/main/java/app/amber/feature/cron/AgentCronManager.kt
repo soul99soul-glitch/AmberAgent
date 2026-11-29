@@ -9,6 +9,11 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import app.amber.feature.reminder.ReminderScheduler
+import app.amber.feature.task.AgentTaskSnapshot
+import app.amber.feature.task.AgentTaskStatus
+import app.amber.feature.task.AgentTaskStore
+import app.amber.feature.task.toQueueState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -25,14 +30,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import app.amber.feature.task.AgentTaskSnapshot
-import app.amber.feature.task.AgentTaskStatus
-import app.amber.feature.task.AgentTaskStore
-import app.amber.feature.task.toQueueState
 import java.time.ZoneId
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
 
 private val Context.agentCronDataStore by preferencesDataStore(name = "agent_cron_tasks")
@@ -41,6 +42,9 @@ class AgentCronManager(
     private val context: Context,
     private val json: Json,
     private val agentTaskStore: AgentTaskStore,
+    private val alarmOperations: CronAlarmOperations = AndroidCronAlarmOperations(context),
+    private val exactAlarmAllowed: () -> Boolean = { ReminderScheduler.exactAlarmAllowed(context) },
+    private val nowProvider: () -> Long = { System.currentTimeMillis() },
 ) {
     private val workManager = WorkManager.getInstance(context)
     private val mutationMutex = Mutex()
@@ -67,6 +71,22 @@ class AgentCronManager(
         }
     }
 
+    /**
+     * Returns enabled local tasks whose next scheduled time is due at or before [nowMs]
+     * and which are not already actively executing.
+     */
+    suspend fun listDueEnabledTasks(nowMs: Long = nowProvider()): List<AgentCronTask> = withContext(Dispatchers.IO) {
+        mutationMutex.withLock {
+            listTasks().filter { task ->
+                task.enabled &&
+                    task.nextRunAtMs != null &&
+                    task.nextRunAtMs <= nowMs &&
+                    task.lastStatus != AgentCronTaskStatus.Running &&
+                    !hasRunningWork(task.id)
+            }
+        }
+    }
+
     suspend fun createTask(
         title: String,
         prompt: String,
@@ -76,14 +96,14 @@ class AgentCronManager(
     ): AgentCronTask = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             val safePrompt = prompt.trim()
-            require(safePrompt.isNotBlank()) { "Cron task prompt cannot be blank" }
+            require(safePrompt.isNotBlank()) { "Task prompt cannot be blank" }
             val safeTitle = title.trim().ifBlank { safePrompt.take(32) }
             val zone = resolveZone(timezoneId)
             val expression = CronExpression.parse(cronExpression)
-            val now = System.currentTimeMillis()
+            val now = nowProvider()
             val nextRunAt = if (enabled) expression.nextRunAfter(now, zone) else null
             if (enabled) {
-                requireNotNull(nextRunAt) { "Cron expression has no run time in the next 366 days" }
+                requireNotNull(nextRunAt) { "Schedule expression has no run time in the next 366 days" }
             }
             val task = AgentCronTask(
                 id = Uuid.random().toString(),
@@ -123,10 +143,10 @@ class AgentCronManager(
                     val nextZone = resolveZone(timezoneId ?: task.timezoneId)
                     val nextEnabled = enabled ?: task.enabled
                     val expression = CronExpression.parse(nextCron)
-                    val now = System.currentTimeMillis()
+                    val now = nowProvider()
                     val nextRunAt = if (nextEnabled) expression.nextRunAfter(now, nextZone) else null
                     if (nextEnabled) {
-                        requireNotNull(nextRunAt) { "Cron expression has no run time in the next 366 days" }
+                        requireNotNull(nextRunAt) { "Schedule expression has no run time in the next 366 days" }
                     }
                     task.copy(
                         title = nextTitle,
@@ -141,7 +161,7 @@ class AgentCronManager(
                     ).also { updated = it }
                 }
             }
-            val task = requireNotNull(updated) { "Cron task not found: $id" }
+            val task = requireNotNull(updated) { "Scheduled task not found: $id" }
             schedule(task)
             agentTaskStore.upsert(task.toAgentTaskSnapshot())
             task
@@ -155,6 +175,7 @@ class AgentCronManager(
                 removed = tasks.any { it.id == id }
                 tasks.filterNot { it.id == id }
             }
+            alarmOperations.cancel(id)
             workManager.cancelUniqueWork(workName(id)).result.get()
             if (removed) agentTaskStore.remove(id)
             removed
@@ -180,6 +201,41 @@ class AgentCronManager(
         }
     }
 
+    /**
+     * Triggers an enabled task immediately when woken by an exact alarm or by the
+     * local L1 heartbeat gate, deduplicating against already-running or manual runs.
+     */
+    suspend fun triggerDueTask(id: String): Boolean = withContext(Dispatchers.IO) {
+        mutationMutex.withLock {
+            val task = listTasks().firstOrNull { it.id == id } ?: return@withLock false
+            if (!task.enabled) return@withLock false
+            val now = nowProvider()
+            val nextRunAt = task.nextRunAtMs ?: return@withLock false
+            if (nextRunAt > now + DUE_TRIGGER_GRACE_MS) {
+                // Alarm arrived slightly early or task was already re-scheduled into the future.
+                schedule(task, ExistingWorkPolicy.KEEP)
+                return@withLock false
+            }
+            if (hasRunningWork(task.id) || hasActiveManualRun(task.id)) {
+                return@withLock false
+            }
+            val request = OneTimeWorkRequestBuilder<AgentCronWorker>()
+                .setInputData(
+                    workDataOf(
+                        AgentCronWorker.KEY_TASK_ID to task.id,
+                        AgentCronWorker.KEY_MANUAL_RUN to false,
+                    )
+                )
+                .addTag(WORK_TAG)
+                .addTag(DUE_DISPATCH_WORK_TAG)
+                .build()
+            // Replace any delayed scheduled placeholder so the task executes immediately.
+            workManager.enqueueUniqueWork(workName(task.id), ExistingWorkPolicy.REPLACE, request).result.get()
+            agentTaskStore.upsert(task.toAgentTaskSnapshot(status = AgentTaskStatus.QUEUED))
+            true
+        }
+    }
+
     suspend fun prepareTriggeredRun(
         id: String,
         workerId: UUID,
@@ -191,7 +247,7 @@ class AgentCronManager(
             replaceTasks { tasks ->
                 tasks.map { task ->
                     if (task.id != id || (!manual && !task.enabled)) return@map task
-                    val now = System.currentTimeMillis()
+                    val now = nowProvider()
                     val nextRunAt = if (task.enabled) {
                         runCatching {
                             CronExpression.parse(task.cronExpression).nextRunAfter(now, resolveZone(task.timezoneId))
@@ -220,7 +276,30 @@ class AgentCronManager(
     suspend fun scheduleNextRun(id: String, workerId: UUID) = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             if (!isCurrentWorker(id, workerId)) return@withLock
-            listTasks().firstOrNull { it.id == id }?.let { schedule(it) }
+            val now = nowProvider()
+            var refreshed: AgentCronTask? = null
+            replaceTasks { tasks ->
+                tasks.map { task ->
+                    if (task.id != id) return@map task
+                    if (!task.enabled) {
+                        refreshed = task.copy(nextRunAtMs = null)
+                        return@map refreshed!!
+                    }
+                    val existingNext = task.nextRunAtMs
+                    val guaranteedFutureNext = if (existingNext != null && existingNext > now) {
+                        existingNext
+                    } else {
+                        runCatching {
+                            CronExpression.parse(task.cronExpression).nextRunAfter(now, resolveZone(task.timezoneId))
+                        }.getOrNull()
+                    }
+                    task.copy(
+                        nextRunAtMs = guaranteedFutureNext,
+                        updatedAtMs = now,
+                    ).also { refreshed = it }
+                }
+            }
+            refreshed?.let { schedule(it) }
         }
     }
 
@@ -233,7 +312,7 @@ class AgentCronManager(
                         task.copy(
                             lastStatus = AgentCronTaskStatus.Running,
                             lastError = null,
-                            updatedAtMs = System.currentTimeMillis(),
+                            updatedAtMs = nowProvider(),
                         )
                     } else {
                         task
@@ -250,16 +329,22 @@ class AgentCronManager(
         }
     }
 
-    suspend fun markRunCompleted(id: String, workerId: UUID): Boolean = withContext(Dispatchers.IO) {
+    suspend fun markRunCompleted(
+        id: String,
+        workerId: UUID,
+        resultSummary: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             if (!isCurrentWorker(id, workerId)) return@withLock false
+            val cleanSummary = resultSummary?.trim()?.take(240)?.takeIf { it.isNotBlank() }
             replaceTasks { tasks ->
                 tasks.map { task ->
                     if (task.id == id) {
                         task.copy(
                             lastStatus = AgentCronTaskStatus.Succeeded,
                             lastError = null,
-                            updatedAtMs = System.currentTimeMillis(),
+                            lastResultSummary = cleanSummary ?: task.lastResultSummary,
+                            updatedAtMs = nowProvider(),
                         )
                     } else {
                         task
@@ -269,7 +354,7 @@ class AgentCronManager(
             agentTaskStore.update(
                 id,
                 status = AgentTaskStatus.COMPLETED,
-                summary = "Cron run completed.",
+                summary = cleanSummary ?: "Scheduled task completed.",
                 clearError = true,
                 clearLastErrorCode = true,
             )
@@ -280,13 +365,14 @@ class AgentCronManager(
     suspend fun markRunFailed(id: String, workerId: UUID, message: String): Boolean = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             if (!isCurrentWorker(id, workerId)) return@withLock false
+            val trimmed = message.take(500)
             replaceTasks { tasks ->
                 tasks.map { task ->
                     if (task.id == id) {
                         task.copy(
                             lastStatus = AgentCronTaskStatus.Failed,
-                            lastError = message.take(500),
-                            updatedAtMs = System.currentTimeMillis(),
+                            lastError = trimmed,
+                            updatedAtMs = nowProvider(),
                         )
                     } else {
                         task
@@ -296,7 +382,7 @@ class AgentCronManager(
             agentTaskStore.update(
                 id,
                 status = AgentTaskStatus.FAILED,
-                error = message.take(500),
+                error = trimmed,
                 clearError = true,
                 clearLastErrorCode = true,
             )
@@ -306,14 +392,43 @@ class AgentCronManager(
 
     suspend fun rescheduleAll() = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
-            val tasks = listTasks()
-            tasks.forEach { task ->
+            val now = nowProvider()
+            val refreshedTasks = mutableListOf<AgentCronTask>()
+            var mutated = false
+            replaceTasks { tasks ->
+                tasks.map { task ->
+                    if (!task.enabled) {
+                        refreshedTasks += task
+                        return@map task
+                    }
+                    val existingNext = task.nextRunAtMs
+                    val resolvedNext = if (existingNext != null && existingNext > now) {
+                        existingNext
+                    } else {
+                        mutated = true
+                        runCatching {
+                            CronExpression.parse(task.cronExpression).nextRunAfter(now, resolveZone(task.timezoneId))
+                        }.getOrNull()
+                    }
+                    val updated = if (resolvedNext != existingNext) {
+                        task.copy(nextRunAtMs = resolvedNext, updatedAtMs = now)
+                    } else {
+                        task
+                    }
+                    refreshedTasks += updated
+                    updated
+                }
+            }
+            refreshedTasks.forEach { task ->
                 if (task.enabled) {
-                    val next = task.nextRunAtMs ?: runCatching {
-                        CronExpression.parse(task.cronExpression).nextRunAfter(System.currentTimeMillis(), resolveZone(task.timezoneId))
-                    }.getOrNull()
-                    schedule(task.copy(nextRunAtMs = next), ExistingWorkPolicy.KEEP)
+                    val policy = if (mutated && !hasRunningWork(task.id) && !hasActiveManualRun(task.id)) {
+                        ExistingWorkPolicy.REPLACE
+                    } else {
+                        ExistingWorkPolicy.KEEP
+                    }
+                    schedule(task, policy)
                 } else {
+                    alarmOperations.cancel(task.id)
                     if (!hasActiveManualRun(task.id)) {
                         workManager.cancelUniqueWork(workName(task.id)).result.get()
                         agentTaskStore.upsert(task.toAgentTaskSnapshot())
@@ -336,16 +451,23 @@ class AgentCronManager(
         policy: ExistingWorkPolicy = ExistingWorkPolicy.REPLACE,
     ) {
         if (!task.enabled || task.nextRunAtMs == null) {
+            alarmOperations.cancel(task.id)
             workManager.cancelUniqueWork(workName(task.id)).result.get()
             return
         }
-        val delayMs = (task.nextRunAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        val delayMs = (task.nextRunAtMs - nowProvider()).coerceAtLeast(0L)
         val request = OneTimeWorkRequestBuilder<AgentCronWorker>()
             .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
             .setInputData(workDataOf(AgentCronWorker.KEY_TASK_ID to task.id))
             .addTag(WORK_TAG)
             .build()
         workManager.enqueueUniqueWork(workName(task.id), policy, request).result.get()
+
+        if (exactAlarmAllowed()) {
+            alarmOperations.scheduleExact(task.id, task.nextRunAtMs)
+        } else {
+            alarmOperations.cancel(task.id)
+        }
     }
 
     private suspend fun isCurrentWorker(taskId: String, workerId: UUID): Boolean {
@@ -353,6 +475,14 @@ class AgentCronManager(
             .first()
             .any { info ->
                 info.id == workerId && info.state == WorkInfo.State.RUNNING
+            }
+    }
+
+    private suspend fun hasRunningWork(taskId: String): Boolean {
+        return workManager.getWorkInfosForUniqueWorkFlow(workName(taskId))
+            .first()
+            .any { info ->
+                info.state == WorkInfo.State.RUNNING
             }
     }
 
@@ -395,6 +525,7 @@ class AgentCronManager(
                     AgentCronTaskStatus.entries.firstOrNull { it.name.equals(rawStatus, ignoreCase = true) }
                 } ?: AgentCronTaskStatus.Idle,
                 lastError = obj.string("lastError"),
+                lastResultSummary = obj.string("lastResultSummary"),
                 runCount = obj["runCount"]?.jsonPrimitive?.intOrNull ?: 0,
             )
         }
@@ -460,7 +591,8 @@ class AgentCronManager(
         updatedAtMs = updatedAtMs,
         sourceToolName = "cron_task_create",
         cancelCapability = false,
-        summary = "cron=$cronExpression; timezone=$timezoneId; next_run_at_ms=${nextRunAtMs ?: "none"}",
+        summary = lastResultSummary?.takeIf { it.isNotBlank() }
+            ?: "schedule=$cronExpression; timezone=$timezoneId; next_run_at_ms=${nextRunAtMs ?: "none"}",
         error = lastError,
     ).let { snapshot ->
         snapshot.copy(queueState = snapshot.status.toQueueState(snapshot.type))
@@ -470,6 +602,8 @@ class AgentCronManager(
         private val TASKS_KEY = stringPreferencesKey("tasks_json")
         private const val WORK_TAG = "amberagent_cron"
         private const val MANUAL_WORK_TAG = "amberagent_cron_manual"
+        private const val DUE_DISPATCH_WORK_TAG = "amberagent_cron_due_dispatch"
+        private const val DUE_TRIGGER_GRACE_MS = 30_000L
         private val ACTIVE_WORK_STATES = setOf(
             WorkInfo.State.ENQUEUED,
             WorkInfo.State.RUNNING,

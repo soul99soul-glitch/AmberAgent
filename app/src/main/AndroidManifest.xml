@@ -299,6 +299,23 @@
         <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
       </intent-filter>
     </receiver>
+    <receiver
+      android:name="app.amber.feature.cron.AgentCronAlarmReceiver"
+      android:exported="false" />
+    <receiver
+      android:name="app.amber.feature.proactive.heartbeat.LocalHeartbeatReceiver"
+      android:exported="false" />
+    <receiver
+      android:name="app.amber.feature.proactive.heartbeat.ProactiveSystemRescheduleReceiver"
+      android:exported="false">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+        <action android:name="android.intent.action.TIME_SET" />
+        <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+        <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+      </intent-filter>
+    </receiver>
 
     <service
       android:name="app.amber.core.service.AgentGenerationForegroundService"

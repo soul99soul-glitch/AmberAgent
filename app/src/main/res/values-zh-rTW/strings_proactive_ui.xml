@@ -26,9 +26,9 @@
     <string name="proactive_detail_close">關閉</string>
     <string name="proactive_detail_topic_label">話題：%1$s</string>
 
-    <string name="proactive_center_title">主動中心</string>
-    <string name="proactive_center_entry_desc">管理待提醒、每日晨報、監控、Webhook 與節制規則</string>
-    <string name="proactive_center_entry_unpaired_desc">配對雲端閘道後可管理主動提醒</string>
+    <string name="proactive_center_title">主動任務</string>
+    <string name="proactive_center_entry_desc">本機定時任務、自驅心跳與雲端主動跟進</string>
+    <string name="proactive_center_entry_unpaired_desc">管理本機定時任務與自驅心跳</string>
     <string name="proactive_center_chat_hint">建立監控、Webhook 或跟進提醒，可以直接在雲端對話裡告訴 Amber。</string>
     <string name="proactive_center_refresh">重新整理</string>
     <string name="proactive_center_unpaired_title">尚未配對雲端閘道</string>
