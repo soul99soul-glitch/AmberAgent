@@ -2,6 +2,7 @@ package app.amber.feature.ui.components.richtext
 
 import android.os.SystemClock
 import android.util.Log
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -56,6 +57,8 @@ internal fun MarkdownBlockLegacy(
     fillWidth: Boolean = true,
     streaming: Boolean = false,
     deferStreamingParse: Boolean = false,
+    segmentedBlockEntranceScope: SegmentedBlockEntranceScope? = null,
+    segmentedBlockKeyPrefix: String = "",
     onStreamingVisibleFrame: (() -> Unit)? = null,
     onStreamingVisualActiveChange: ((Boolean) -> Unit)? = null,
     onClickCitation: (String) -> Unit = {}
@@ -108,6 +111,8 @@ internal fun MarkdownBlockLegacy(
             streamingLiveSuffix = EMPTY_STREAMING_LIVE_SUFFIX,
             streamingTailActive = null,
             streamingMotionScope = null,
+            segmentedBlockEntranceScope = segmentedBlockEntranceScope,
+            segmentedBlockKeyPrefix = segmentedBlockKeyPrefix,
         )
         return
     }
@@ -303,6 +308,8 @@ internal fun MarkdownBlockLegacy(
         streamingLiveSuffix = streamingLiveSuffix,
         streamingTailActive = streamingTailActive,
         streamingMotionScope = streamingMotionScope,
+        segmentedBlockEntranceScope = segmentedBlockEntranceScope,
+        segmentedBlockKeyPrefix = segmentedBlockKeyPrefix,
     )
 }
 
@@ -317,6 +324,8 @@ private fun MarkdownBlockRender(
     streamingLiveSuffix: StreamingLiveSuffix,
     streamingTailActive: StreamingTailActive?,
     streamingMotionScope: StreamingMarkdownMotionScope?,
+    segmentedBlockEntranceScope: SegmentedBlockEntranceScope? = null,
+    segmentedBlockKeyPrefix: String = "",
 ) {
     TraceMarkdownComposable("Amber MarkdownBlock render") {
       CompositionLocalProvider(
@@ -338,9 +347,21 @@ private fun MarkdownBlockRender(
                 color = if (data.isPendingPlaceholder) Color.Transparent else Color.Unspecified,
             )
         } else if (data.hasHtmlBlocks) {
+            val htmlKey = "${segmentedBlockKeyPrefix}html-document"
+            val animateHtml = segmentedBlockEntranceScope != null &&
+                remember(segmentedBlockEntranceScope, htmlKey) {
+                    !segmentedBlockEntranceScope.shouldSkipEntrance(htmlKey)
+                }
+            if (segmentedBlockEntranceScope != null) {
+                SideEffect {
+                    segmentedBlockEntranceScope.commitRenderedKeys(listOf(htmlKey))
+                }
+            }
             MarkdownNew(
                 content = renderContent,
-                modifier = modifier.amberTraceMeasure("Amber MarkdownBlock html measure"),
+                modifier = modifier
+                    .segmentedBlockEntrance(animate = animateHtml)
+                    .amberTraceMeasure("Amber MarkdownBlock html measure"),
                 style = style,
                 onClickCitation = onClickCitation,
             )
@@ -353,6 +374,24 @@ private fun MarkdownBlockRender(
                 ) {
                     val nodeModifier = Modifier.fillWidthIf(LocalMarkdownFillWidth.current)
                     val children = data.tree.children
+                    val stableCount = data.stableTopLevelBlocks.size
+                    val renderedBlockKeys = if (segmentedBlockEntranceScope != null) {
+                        ArrayList<String>(stableCount + children.size).apply {
+                            data.stableTopLevelBlocks.fastForEach { block ->
+                                add("${segmentedBlockKeyPrefix}stable:${block.key}")
+                            }
+                            children.fastForEachIndexed { index, activeChild ->
+                                add("$segmentedBlockKeyPrefix${activeChild.type}:${stableCount + index}")
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    if (segmentedBlockEntranceScope != null && renderedBlockKeys != null) {
+                        SideEffect {
+                            segmentedBlockEntranceScope.commitRenderedKeys(renderedBlockKeys)
+                        }
+                    }
                     // Streamdown-style rendering: EVERY frame (streaming tick,
                     // final freeze, settled full parse) renders through the same
                     // stable + active structure with the same key schemes, so
@@ -360,25 +399,52 @@ private fun MarkdownBlockRender(
                     // streaming → settled) never re-key existing blocks. The
                     // stable list being empty simply means all children are
                     // active — identical code path, zero branch flip.
-                    data.stableTopLevelBlocks.fastForEach { block ->
+                    data.stableTopLevelBlocks.fastForEachIndexed { stableIdx, block ->
                         key(block.key) {
-                            CompositionLocalProvider(
-                                LocalStreamingTailActive provides null,
-                                LocalStreamingMarkdownMotionScope provides null,
-                            ) {
-                                val blockModifier = if (block.preserveParagraphBottomPadding) {
-                                    nodeModifier.padding(bottom = LocalTextStyle.current.fontSize.toDp())
-                                } else {
-                                    nodeModifier
+                            val blockEntranceKey = renderedBlockKeys?.getOrNull(stableIdx)
+                            val animateStableBlock = segmentedBlockEntranceScope != null &&
+                                blockEntranceKey != null &&
+                                remember(segmentedBlockEntranceScope, blockEntranceKey) {
+                                    !segmentedBlockEntranceScope.shouldSkipEntrance(blockEntranceKey)
                                 }
-                                block.parseResult.tree.children.fastForEach { child ->
-                                    MarkdownNode(
-                                        node = child,
-                                        content = block.parseResult.preprocessed,
-                                        modifier = blockModifier,
-                                        onClickCitation = onClickCitation,
+                            val stableStagger = if (animateStableBlock) {
+                                remember(segmentedBlockEntranceScope, blockEntranceKey) {
+                                    segmentedBlockEntranceScope.peekBatchStaggerIndex(blockEntranceKey, renderedBlockKeys)
+                                }
+                            } else {
+                                0
+                            }
+                            val renderStableBlock: @Composable () -> Unit = {
+                                CompositionLocalProvider(
+                                    LocalStreamingTailActive provides null,
+                                    LocalStreamingMarkdownMotionScope provides null,
+                                ) {
+                                    val blockModifier = if (block.preserveParagraphBottomPadding) {
+                                        nodeModifier.padding(bottom = LocalTextStyle.current.fontSize.toDp())
+                                    } else {
+                                        nodeModifier
+                                    }
+                                    block.parseResult.tree.children.fastForEach { child ->
+                                        MarkdownNode(
+                                            node = child,
+                                            content = block.parseResult.preprocessed,
+                                            modifier = blockModifier,
+                                            onClickCitation = onClickCitation,
+                                        )
+                                    }
+                                }
+                            }
+                            if (segmentedBlockEntranceScope != null) {
+                                Box(
+                                    modifier = Modifier.segmentedBlockEntrance(
+                                        animate = animateStableBlock,
+                                        staggerIndex = stableStagger,
                                     )
+                                ) {
+                                    renderStableBlock()
                                 }
+                            } else {
+                                renderStableBlock()
                             }
                         }
                     }
@@ -390,24 +456,51 @@ private fun MarkdownBlockRender(
                             } else {
                                 EMPTY_STREAMING_LIVE_SUFFIX
                             }
-                            CompositionLocalProvider(
-                                LocalStreamingTailActive provides streamingTailActive,
-                                LocalMarkdownSourceOffsetBase provides data.activeBaseOffset,
-                                LocalMarkdownSyntheticSuffixStart provides data.syntheticSuffixStart,
-                                LocalStreamingMarkdownMotionScope provides if (index == activeLastIndex) {
-                                    streamingMotionScope
-                                } else {
-                                    null
-                                },
-                            ) {
-                                MarkdownNode(
-                                    node = activeChild,
-                                    content = data.preprocessed,
-                                    modifier = nodeModifier,
-                                    onClickCitation = onClickCitation,
-                                    liveSuffix = childLiveSuffix.text,
-                                    liveSuffixSourceOffset = childLiveSuffix.sourceOffset,
-                                )
+                            val blockEntranceKey = renderedBlockKeys?.getOrNull(stableCount + index)
+                            val animateActiveBlock = segmentedBlockEntranceScope != null &&
+                                blockEntranceKey != null &&
+                                remember(segmentedBlockEntranceScope, blockEntranceKey) {
+                                    !segmentedBlockEntranceScope.shouldSkipEntrance(blockEntranceKey)
+                                }
+                            val activeStagger = if (animateActiveBlock) {
+                                remember(segmentedBlockEntranceScope, blockEntranceKey) {
+                                    segmentedBlockEntranceScope.peekBatchStaggerIndex(blockEntranceKey, renderedBlockKeys)
+                                }
+                            } else {
+                                0
+                            }
+                            val renderActiveBlock: @Composable () -> Unit = {
+                                CompositionLocalProvider(
+                                    LocalStreamingTailActive provides streamingTailActive,
+                                    LocalMarkdownSourceOffsetBase provides data.activeBaseOffset,
+                                    LocalMarkdownSyntheticSuffixStart provides data.syntheticSuffixStart,
+                                    LocalStreamingMarkdownMotionScope provides if (index == activeLastIndex) {
+                                        streamingMotionScope
+                                    } else {
+                                        null
+                                    },
+                                ) {
+                                    MarkdownNode(
+                                        node = activeChild,
+                                        content = data.preprocessed,
+                                        modifier = nodeModifier,
+                                        onClickCitation = onClickCitation,
+                                        liveSuffix = childLiveSuffix.text,
+                                        liveSuffixSourceOffset = childLiveSuffix.sourceOffset,
+                                    )
+                                }
+                            }
+                            if (segmentedBlockEntranceScope != null) {
+                                Box(
+                                    modifier = Modifier.segmentedBlockEntrance(
+                                        animate = animateActiveBlock,
+                                        staggerIndex = activeStagger,
+                                    )
+                                ) {
+                                    renderActiveBlock()
+                                }
+                            } else {
+                                renderActiveBlock()
                             }
                         }
                     }

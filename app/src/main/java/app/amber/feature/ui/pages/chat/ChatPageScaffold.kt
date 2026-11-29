@@ -208,6 +208,13 @@ internal fun ChatPageScaffold(
             ?: activeTaskProgressText
             ?: if (!isCloudDialogueActive) livingStatus?.trim()?.takeIf { it.isNotEmpty() } else null,
     )
+    val fallbackProcessingStatus = stringResource(R.string.chat_inline_status_preparing_reply)
+    val pacedProcessingStatus = rememberPacedInlineStatus(
+        active = loadingJob != null || effectiveProcessingStatus != null,
+        rawStatus = effectiveProcessingStatus,
+        fallbackStatus = fallbackProcessingStatus,
+        resetKey = conversation.id to composerGeneration,
+    )
     val liveSandboxActivity by activityStore.sandboxActivity.collectAsStateWithLifecycle()
     val sandboxProjection = rememberChatSandboxProjection(
         conversation = conversation,
@@ -827,7 +834,7 @@ internal fun ChatPageScaffold(
                             inputState = inputState,
                             inputActions = inputActions,
                             loading = loadingJob != null,
-                            processingStatus = effectiveProcessingStatus,
+                            processingStatus = pacedProcessingStatus,
                             setting = setting,
                             timelineLoadState = timelineLoadState,
                             contextCompacts = contextCompacts,

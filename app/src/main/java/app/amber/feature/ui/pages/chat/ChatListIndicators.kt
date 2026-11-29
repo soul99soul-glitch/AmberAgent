@@ -32,10 +32,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -372,6 +376,187 @@ internal val InlineStatusLineHeightStyle = LineHeightStyle(
     alignment = LineHeightStyle.Alignment.Center,
     trim = LineHeightStyle.Trim.Both,
 )
+
+/**
+ * Minimum dwell duration for each single-line inline status message before transitioning
+ * to a newly arrived status. Keeps rapid tool/phase/living-status bursts calm and readable
+ * (at least 1s visible, with ~240ms reserved for the fade-out/fade-in handoff).
+ */
+internal const val InlineStatusMinUpdateIntervalMs = 1_200L
+
+/**
+ * Pure leading+trailing throttle state machine for the single-line inline status label:
+ * - First status of an active turn displays immediately (0ms delay).
+ * - Rapid updates arriving within [minIntervalMs] coalesce to the latest incoming status
+ *   without resetting the deadline, then commit once the dwell window expires.
+ * - Oscillating back to the currently displayed status cancels any stale pending update.
+ * - Ending a turn (`active = false`) freezes the last displayed status for fade-out while
+ *   resetting the dwell clock so the next turn displays immediately.
+ */
+internal data class InlineStatusPacerState(
+    val isActive: Boolean = false,
+    val displayedText: String? = null,
+    val lastDisplayedAtMs: Long? = null,
+    val pendingText: String? = null,
+) {
+    fun reduceInput(
+        active: Boolean,
+        rawStatus: String?,
+        fallbackStatus: String,
+        nowMs: Long,
+        minIntervalMs: Long = InlineStatusMinUpdateIntervalMs,
+    ): InlineStatusPacerState {
+        val normalizedRaw = rawStatus?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedFallback = fallbackStatus.trim().ifEmpty { fallbackStatus }
+        val clampedMinIntervalMs = minIntervalMs.coerceAtLeast(0L)
+
+        if (!active) {
+            if (!isActive && lastDisplayedAtMs == null && pendingText == null) {
+                return this
+            }
+            return copy(
+                isActive = false,
+                lastDisplayedAtMs = null,
+                pendingText = null,
+            )
+        }
+
+        if (!isActive || displayedText == null) {
+            val initial = normalizedRaw ?: normalizedFallback
+            return InlineStatusPacerState(
+                isActive = true,
+                displayedText = initial,
+                lastDisplayedAtMs = nowMs,
+                pendingText = null,
+            )
+        }
+
+        // Mid-turn null/blank status (e.g. brief teardown or source handoff gap):
+        // hold the currently displayed status and cancel any stale pending transition
+        // instead of regressing back to the initial fallback placeholder.
+        val target = normalizedRaw
+            ?: return if (pendingText == null) this else copy(pendingText = null)
+
+        if (target == displayedText) {
+            return if (pendingText == null) this else copy(pendingText = null)
+        }
+
+        val lastAt = lastDisplayedAtMs
+        val elapsedMs = if (lastAt == null) clampedMinIntervalMs else (nowMs - lastAt).coerceAtLeast(0L)
+        return if (elapsedMs >= clampedMinIntervalMs) {
+            copy(
+                displayedText = target,
+                lastDisplayedAtMs = nowMs,
+                pendingText = null,
+            )
+        } else {
+            if (pendingText == target) this else copy(pendingText = target)
+        }
+    }
+
+    fun nextUpdateDelayMs(
+        nowMs: Long,
+        minIntervalMs: Long = InlineStatusMinUpdateIntervalMs,
+    ): Long? {
+        if (!isActive) return null
+        val pending = pendingText ?: return null
+        if (pending == displayedText) return null
+        val clampedMinIntervalMs = minIntervalMs.coerceAtLeast(0L)
+        val lastAt = lastDisplayedAtMs ?: return 0L
+        val elapsedMs = (nowMs - lastAt).coerceAtLeast(0L)
+        return (clampedMinIntervalMs - elapsedMs).coerceAtLeast(0L)
+    }
+
+    fun reduceTimerElapsed(
+        nowMs: Long,
+        minIntervalMs: Long = InlineStatusMinUpdateIntervalMs,
+    ): InlineStatusPacerState {
+        if (!isActive) {
+            return if (pendingText == null) this else copy(pendingText = null)
+        }
+        val pending = pendingText ?: return this
+        if (pending == displayedText) {
+            return copy(pendingText = null)
+        }
+        val remainingMs = nextUpdateDelayMs(
+            nowMs = nowMs,
+            minIntervalMs = minIntervalMs,
+        ) ?: return copy(pendingText = null)
+        if (remainingMs > 0L) {
+            return this
+        }
+        return copy(
+            displayedText = pending,
+            lastDisplayedAtMs = nowMs,
+            pendingText = null,
+        )
+    }
+}
+
+private class InlineStatusPacerHolder(
+    var state: InlineStatusPacerState = InlineStatusPacerState(),
+) {
+    fun readForRevision(@Suppress("UNUSED_PARAMETER") revision: Int): InlineStatusPacerState = state
+}
+
+@Composable
+internal fun rememberPacedInlineStatus(
+    active: Boolean,
+    rawStatus: String?,
+    fallbackStatus: String,
+    resetKey: Any? = Unit,
+    minIntervalMs: Long = InlineStatusMinUpdateIntervalMs,
+    clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+): String? {
+    val holder = remember(resetKey, minIntervalMs) { InlineStatusPacerHolder() }
+    val timerRevision = remember(resetKey, minIntervalMs) { mutableIntStateOf(0) }
+
+    val evaluatedState = holder.readForRevision(timerRevision.intValue).reduceInput(
+        active = active,
+        rawStatus = rawStatus,
+        fallbackStatus = fallbackStatus,
+        nowMs = clockMs(),
+        minIntervalMs = minIntervalMs,
+    )
+    SideEffect {
+        holder.state = evaluatedState
+    }
+    LaunchedEffect(
+        resetKey,
+        minIntervalMs,
+        evaluatedState.isActive,
+        evaluatedState.lastDisplayedAtMs,
+        evaluatedState.pendingText != null,
+    ) {
+        if (!evaluatedState.isActive || evaluatedState.pendingText == null) return@LaunchedEffect
+        while (true) {
+            val current = holder.state
+            val delayMs = current.nextUpdateDelayMs(
+                nowMs = clockMs(),
+                minIntervalMs = minIntervalMs,
+            ) ?: break
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
+            val nowMs = clockMs()
+            val latest = holder.state
+            val next = latest.reduceTimerElapsed(
+                nowMs = nowMs,
+                minIntervalMs = minIntervalMs,
+            )
+            if (next != latest) {
+                holder.state = next
+                timerRevision.intValue += 1
+                break
+            }
+            if (!next.isActive || next.pendingText == null) {
+                break
+            }
+            delay(1L)
+        }
+    }
+    return evaluatedState.displayedText
+}
 
 internal fun resolveAgentPersonaHeaderTextStyle(baseMetaStyle: TextStyle): TextStyle =
     baseMetaStyle.copy(

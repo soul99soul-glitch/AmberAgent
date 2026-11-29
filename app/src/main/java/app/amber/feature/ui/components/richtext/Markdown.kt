@@ -76,6 +76,8 @@ fun MarkdownBlock(
      */
     streaming: Boolean = false,
     deferStreamingParse: Boolean = false,
+    segmentedBlockEntranceScope: SegmentedBlockEntranceScope? = null,
+    segmentedBlockKeyPrefix: String = "",
     onStreamingVisibleFrame: (() -> Unit)? = null,
     onStreamingVisualActiveChange: ((Boolean) -> Unit)? = null,
     onClickCitation: (String) -> Unit = {}
@@ -87,6 +89,8 @@ fun MarkdownBlock(
         fillWidth = fillWidth,
         streaming = streaming,
         deferStreamingParse = deferStreamingParse,
+        segmentedBlockEntranceScope = segmentedBlockEntranceScope,
+        segmentedBlockKeyPrefix = segmentedBlockKeyPrefix,
         onStreamingVisibleFrame = onStreamingVisibleFrame,
         onStreamingVisualActiveChange = onStreamingVisualActiveChange,
         onClickCitation = onClickCitation,

@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -39,7 +40,9 @@ import app.amber.core.ai.generative.GenerativeWidgetParser
 import app.amber.core.ai.generative.GenerativeWidgetSegment
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.components.richtext.MarkdownTopLevelBlock
+import app.amber.feature.ui.components.richtext.SegmentedBlockEntranceScope
 import app.amber.feature.ui.components.richtext.StreamingSingleTextMarkdown
+import app.amber.feature.ui.components.richtext.segmentedBlockEntrance
 import app.amber.feature.ui.components.richtext.topLevelBlockCount
 import app.amber.feature.ui.context.LocalSettings
 import app.amber.feature.ui.theme.LocalAmberTokens
@@ -152,6 +155,7 @@ internal fun AssistantMarkdownBlockOrWidgets(
     modifier: Modifier = Modifier,
     streaming: Boolean,
     deferStreamingParse: Boolean = false,
+    segmentedBlockEntranceScope: SegmentedBlockEntranceScope? = null,
     /**
      * When non-null AND [streaming] AND this content is plain markdown (no
      * widget fence / no miniapp payload), the markdown branch renders through
@@ -179,11 +183,21 @@ internal fun AssistantMarkdownBlockOrWidgets(
     }
 
     if (!canRenderWidget && content.looksLikeMiniAppJsonPayload()) {
+        val miniAppKey = "miniapp-card"
+        val animateMiniApp = segmentedBlockEntranceScope != null &&
+            remember(segmentedBlockEntranceScope, miniAppKey) {
+                !segmentedBlockEntranceScope.shouldSkipEntrance(miniAppKey)
+            }
+        if (segmentedBlockEntranceScope != null) {
+            SideEffect {
+                segmentedBlockEntranceScope.commitRenderedKeys(listOf(miniAppKey))
+            }
+        }
         MiniAppStreamingCard(
             content = content,
             streaming = streaming,
             copy = generativeWidgetCopy,
-            modifier = modifier,
+            modifier = modifier.segmentedBlockEntrance(animate = animateMiniApp),
         )
         return
     }
@@ -203,6 +217,7 @@ internal fun AssistantMarkdownBlockOrWidgets(
             // smoothly on each 200ms flush instead of popping. See MarkdownBlock kdoc.
             streaming = streaming,
             deferStreamingParse = deferStreamingParse,
+            segmentedBlockEntranceScope = segmentedBlockEntranceScope,
             onStreamingVisibleFrame = onStreamingVisibleFrame,
             onStreamingVisualActiveChange = onStreamingVisualActiveChange,
             onClickCitation = onClickCitation,
@@ -244,6 +259,8 @@ internal fun AssistantMarkdownBlockOrWidgets(
                         content = segment.content,
                         streaming = segmentStreaming,
                         deferStreamingParse = deferStreamingParse && segmentStreaming,
+                        segmentedBlockEntranceScope = segmentedBlockEntranceScope,
+                        segmentedBlockKeyPrefix = "seg-$index:",
                         onStreamingVisibleFrame = if (segmentStreaming || onStreamingVisibleFrame != null) {
                             onStreamingVisibleFrame
                         } else {
@@ -253,19 +270,47 @@ internal fun AssistantMarkdownBlockOrWidgets(
                         onClickCitation = onClickCitation,
                     )
 
-                    is GenerativeWidgetSegment.Widget -> GenerativeWidgetCard(
-                        widget = segment,
-                        isStreaming = segmentStreaming || (slotSawStreaming && streaming),
-                        onAction = onGenerativeWidgetAction,
-                    )
+                    is GenerativeWidgetSegment.Widget -> {
+                        val cardKey = "seg-widget-$index"
+                        val animateCard = segmentedBlockEntranceScope != null &&
+                            remember(segmentedBlockEntranceScope, cardKey) {
+                                !segmentedBlockEntranceScope.shouldSkipEntrance(cardKey)
+                            }
+                        if (segmentedBlockEntranceScope != null) {
+                            SideEffect {
+                                segmentedBlockEntranceScope.commitRenderedKeys(listOf(cardKey))
+                            }
+                        }
+                        Box(modifier = Modifier.segmentedBlockEntrance(animate = animateCard)) {
+                            GenerativeWidgetCard(
+                                widget = segment,
+                                isStreaming = segmentStreaming || (slotSawStreaming && streaming),
+                                onAction = onGenerativeWidgetAction,
+                            )
+                        }
+                    }
 
-                    is GenerativeWidgetSegment.TaskUi -> IntelligentUiCard(
-                        document = segment.document,
-                        cardKey = "msg-task-ui-$index-${segment.document.id}",
-                        isStreaming = segmentStreaming,
-                        wasStreaming = slotSawStreaming,
-                        onActionPrompt = onGenerativeWidgetAction,
-                    )
+                    is GenerativeWidgetSegment.TaskUi -> {
+                        val cardKey = "seg-taskui-$index-${segment.document.id}"
+                        val animateCard = segmentedBlockEntranceScope != null &&
+                            remember(segmentedBlockEntranceScope, cardKey) {
+                                !segmentedBlockEntranceScope.shouldSkipEntrance(cardKey)
+                            }
+                        if (segmentedBlockEntranceScope != null) {
+                            SideEffect {
+                                segmentedBlockEntranceScope.commitRenderedKeys(listOf(cardKey))
+                            }
+                        }
+                        Box(modifier = Modifier.segmentedBlockEntrance(animate = animateCard)) {
+                            IntelligentUiCard(
+                                document = segment.document,
+                                cardKey = "msg-task-ui-$index-${segment.document.id}",
+                                isStreaming = segmentStreaming,
+                                wasStreaming = slotSawStreaming,
+                                onActionPrompt = onGenerativeWidgetAction,
+                            )
+                        }
+                    }
 
                     is GenerativeWidgetSegment.TaskUiStreaming -> IntelligentUiStreamingPreviewCard(
                         preview = segment.preview,

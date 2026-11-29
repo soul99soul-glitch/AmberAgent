@@ -1,9 +1,11 @@
 package app.amber.feature.ui.components.message
 
 import android.content.Intent
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -82,7 +84,9 @@ import app.amber.core.ai.generative.GenerativeWidgetCopy
 import app.amber.core.ai.generative.GenerativeWidgetParser
 import app.amber.feature.ui.components.media.VideoPlaybackDialog
 import app.amber.feature.ui.components.media.rememberVideoCover
+import app.amber.feature.ui.components.richtext.GlobalSegmentedBlockEntranceRegistry
 import app.amber.feature.ui.components.richtext.MarkdownBlock
+import app.amber.feature.ui.components.richtext.SegmentedBlockEntranceScope
 import app.amber.feature.ui.components.richtext.StreamingSingleTextMarkdown
 import app.amber.feature.ui.components.richtext.MarkPresented
 import app.amber.feature.ui.components.richtext.rememberStreamingPresentationLifetime
@@ -566,6 +570,47 @@ internal fun MessagePartsBlock(
                                         val effectiveStreaming = isStreamingText && !isSegmentedDelivery
                                         val isPersonalAgentStage =
                                             app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current != null
+                                        val reduceMotion = remember(context) {
+                                            UIGenerationMotion.isReduceMotionEnabled(context)
+                                        }
+                                        val segmentedEntranceEnabled = isSegmentedDelivery && appearedDuringLiveTurn
+                                        val blockContentKey = contentBlockKeys[blockIdx] ?: "block-$blockIdx"
+                                        val segmentedEntranceScope = if (segmentedEntranceEnabled) {
+                                            val skipInitialMount = settings.displaySetting.showAssistantBubble
+                                            remember(messageId, blockContentKey, skipInitialMount) {
+                                                if (messageId != null) {
+                                                    GlobalSegmentedBlockEntranceRegistry.obtain(
+                                                        scopeId = "$messageId:$blockContentKey:$skipInitialMount",
+                                                        skipInitialMountBatch = skipInitialMount,
+                                                    )
+                                                } else {
+                                                    SegmentedBlockEntranceScope(
+                                                        skipInitialMountBatch = skipInitialMount,
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        }
+                                        val segmentedBubbleSizeModifier =
+                                            if (segmentedEntranceEnabled && !reduceMotion) {
+                                                Modifier.animateContentSize(
+                                                    animationSpec = tween(
+                                                        durationMillis = SegmentedBubbleExpandDurationMs,
+                                                        easing = FastOutSlowInEasing,
+                                                    ),
+                                                )
+                                            } else {
+                                                Modifier
+                                            }
+                                        val visibleFrameCallback = if (
+                                            effectiveStreaming ||
+                                                (segmentedEntranceEnabled && onStreamingVisibleFrame != null)
+                                        ) {
+                                            onStreamingVisibleFrame
+                                        } else {
+                                            null
+                                        }
                                         if (settings.displaySetting.showAssistantBubble) {
                                             val amberTokens = LocalAmberTokens.current
                                             val themeRadius = themeBubbleRadius()
@@ -591,6 +636,7 @@ internal fun MessagePartsBlock(
                                                 SideEffect {
                                                     renderedSegmentCountRef[0] = bubbleSegments.size
                                                 }
+                                                val singleUnifiedBubble = bubbleSegments.size == 1
                                                 Column(
                                                     verticalArrangement = Arrangement.spacedBy(7.dp),
                                                     horizontalAlignment = Alignment.Start,
@@ -607,6 +653,13 @@ internal fun MessagePartsBlock(
                                                                     .assistantBubbleEntrance(
                                                                         animate = appearedDuringLiveTurn,
                                                                         staggerIndex = batchStaggerIndex,
+                                                                    )
+                                                                    .then(
+                                                                        if (singleUnifiedBubble) {
+                                                                            segmentedBubbleSizeModifier
+                                                                        } else {
+                                                                            Modifier
+                                                                        },
                                                                     ),
                                                                 shape = assistantBubbleShape,
                                                                 color = amberTokens.surface,
@@ -620,10 +673,19 @@ internal fun MessagePartsBlock(
                                                                         content = segmentText,
                                                                         streaming = false,
                                                                         deferStreamingParse = false,
+                                                                        segmentedBlockEntranceScope = if (singleUnifiedBubble) {
+                                                                            segmentedEntranceScope
+                                                                        } else {
+                                                                            null
+                                                                        },
                                                                         streamingMarkdownContent = null,
                                                                         onClickCitation = handleClickCitation,
                                                                         onGenerativeWidgetAction = onGenerativeWidgetAction,
-                                                                        onStreamingVisibleFrame = null,
+                                                                        onStreamingVisibleFrame = if (singleUnifiedBubble) {
+                                                                            visibleFrameCallback
+                                                                        } else {
+                                                                            null
+                                                                        },
                                                                         onStreamingVisualActiveChange = null,
                                                                     )
                                                                 }
@@ -635,7 +697,8 @@ internal fun MessagePartsBlock(
                                                 Surface(
                                                     modifier = Modifier
                                                         .chatBubbleWidth(assistantWidthFraction)
-                                                        .assistantBubbleEntrance(animate = appearedDuringLiveTurn),
+                                                        .assistantBubbleEntrance(animate = appearedDuringLiveTurn)
+                                                        .then(segmentedBubbleSizeModifier),
                                                     shape = assistantBubbleShape,
                                                     color = amberTokens.surface,
                                                     contentColor = amberTokens.ink,
@@ -648,14 +711,11 @@ internal fun MessagePartsBlock(
                                                             content = visibleAssistantText,
                                                             streaming = effectiveStreaming,
                                                             deferStreamingParse = deferStreamingParse && effectiveStreaming,
+                                                            segmentedBlockEntranceScope = segmentedEntranceScope,
                                                             streamingMarkdownContent = streamingMarkdownContent,
                                                             onClickCitation = handleClickCitation,
                                                             onGenerativeWidgetAction = onGenerativeWidgetAction,
-                                                            onStreamingVisibleFrame = if (effectiveStreaming) {
-                                                                onStreamingVisibleFrame
-                                                            } else {
-                                                                null
-                                                            },
+                                                            onStreamingVisibleFrame = visibleFrameCallback,
                                                             onStreamingVisualActiveChange = if (
                                                                 effectiveStreaming || onStreamingVisibleFrame != null
                                                             ) {
@@ -670,12 +730,10 @@ internal fun MessagePartsBlock(
                                         } else {
                                             AssistantMarkdownBlockOrWidgets(
                                                 content = visibleAssistantText,
-                                                modifier = Modifier.assistantBubbleEntrance(
-                                                    animate = appearedDuringLiveTurn && isSegmentedDelivery,
-                                                ),
                                                 onClickCitation = handleClickCitation,
                                                 streaming = effectiveStreaming,
                                                 deferStreamingParse = deferStreamingParse && effectiveStreaming,
+                                                segmentedBlockEntranceScope = segmentedEntranceScope,
                                                 streamingMarkdownContent = streamingMarkdownContent,
                                                 onGenerativeWidgetAction = onGenerativeWidgetAction,
                                                 onStreamingVisibleFrame = if (effectiveStreaming || onStreamingVisibleFrame != null) {
@@ -962,14 +1020,16 @@ internal fun UIMessagePart.Tool.stableStepKey(): String =
         streamToolIndex()?.let { "stream-tool-$it" } ?: hashCode().toString()
     }
 
-internal const val AssistantBubbleEntranceAlphaDurationMs = 240
-internal val AssistantBubbleEntranceSlideDistance = 10.dp
+internal const val AssistantBubbleEntranceAlphaDurationMs = 460
+internal const val AssistantBubbleEntranceReducedAlphaDurationMs = 150
+internal const val SegmentedBubbleExpandDurationMs = 280
+internal val AssistantBubbleEntranceSlideDistance = 12.dp
 internal const val AssistantBubbleEntranceSpringDampingRatio = Spring.DampingRatioNoBouncy
-internal const val AssistantBubbleEntranceSpringStiffness = 280f
+internal const val AssistantBubbleEntranceSpringStiffness = 220f
 internal const val AssistantBubbleEntranceSpringVisibilityThreshold = 0.005f
 internal const val AssistantBubbleEntranceStaggerStepMs = 65
 internal const val AssistantBubbleEntranceMaxStaggerMs = 195
-internal val AssistantBubbleEntranceAlphaEasing: Easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f)
+internal val AssistantBubbleEntranceAlphaEasing: Easing = CubicBezierEasing(0.22f, 0.61f, 0.36f, 1f)
 
 internal fun computeBatchBubbleStaggerIndex(
     bubbleIndex: Int,
@@ -981,50 +1041,68 @@ internal fun computeAssistantBubbleEntranceDelayMs(staggerIndex: Int): Int =
         .coerceAtMost(AssistantBubbleEntranceMaxStaggerMs)
 
 /**
- * Silky whole-bubble entrance pairing a shorter, soft-start alpha reveal (240ms) with a
- * critically damped spring glide (10dp -> 0dp, no scale jitter). Yields one frame before
+ * Silky whole-bubble entrance pairing an unhurried ease-out alpha reveal (460ms) with a
+ * critically damped spring glide (12dp -> 0dp, no scale jitter). Yields one frame before
  * ticking so initial Markdown layout finishes prior to frame 0 of the motion. Historical
- * messages skip animation (`animate == false`).
+ * messages skip animation (`animate == false`), and system reduce-motion falls back to a
+ * short opacity-only reveal.
  */
 internal fun Modifier.assistantBubbleEntrance(
     animate: Boolean,
     staggerIndex: Int = 0,
 ): Modifier = composed {
-    val alphaProgress = remember { Animatable(if (animate) 0f else 1f) }
-    val motionProgress = remember { Animatable(if (animate) 0f else 1f) }
+    if (!animate) return@composed this
+    val context = LocalContext.current
+    val reduceMotion = remember(context) { UIGenerationMotion.isReduceMotionEnabled(context) }
+    val alphaProgress = remember { Animatable(0f) }
+    val motionProgress = remember { Animatable(if (reduceMotion) 1f else 0f) }
     LaunchedEffect(Unit) {
-        if (animate && (alphaProgress.value < 1f || motionProgress.value < 1f)) {
+        if (alphaProgress.value < 1f || motionProgress.value < 1f) {
             withFrameNanos { }
-            val delayMs = computeAssistantBubbleEntranceDelayMs(staggerIndex)
+            val delayMs = if (reduceMotion) 0 else computeAssistantBubbleEntranceDelayMs(staggerIndex)
             if (delayMs > 0) {
                 delay(delayMs.toLong())
             }
-            coroutineScope {
-                launch {
-                    alphaProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(
-                            durationMillis = AssistantBubbleEntranceAlphaDurationMs,
-                            easing = AssistantBubbleEntranceAlphaEasing,
-                        ),
-                    )
-                }
-                launch {
-                    motionProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(
-                            dampingRatio = AssistantBubbleEntranceSpringDampingRatio,
-                            stiffness = AssistantBubbleEntranceSpringStiffness,
-                            visibilityThreshold = AssistantBubbleEntranceSpringVisibilityThreshold,
-                        ),
-                    )
+            if (reduceMotion) {
+                alphaProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = AssistantBubbleEntranceReducedAlphaDurationMs,
+                        easing = AssistantBubbleEntranceAlphaEasing,
+                    ),
+                )
+            } else {
+                coroutineScope {
+                    launch {
+                        alphaProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(
+                                durationMillis = AssistantBubbleEntranceAlphaDurationMs,
+                                easing = AssistantBubbleEntranceAlphaEasing,
+                            ),
+                        )
+                    }
+                    launch {
+                        motionProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = AssistantBubbleEntranceSpringDampingRatio,
+                                stiffness = AssistantBubbleEntranceSpringStiffness,
+                                visibilityThreshold = AssistantBubbleEntranceSpringVisibilityThreshold,
+                            ),
+                        )
+                    }
                 }
             }
         }
     }
     this.graphicsLayer {
         alpha = alphaProgress.value
-        translationY = AssistantBubbleEntranceSlideDistance.toPx() * (1f - motionProgress.value)
+        translationY = if (reduceMotion) {
+            0f
+        } else {
+            AssistantBubbleEntranceSlideDistance.toPx() * (1f - motionProgress.value)
+        }
     }
 }
 

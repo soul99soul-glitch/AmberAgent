@@ -481,17 +481,17 @@ class ChatListIndicatorsTest {
     }
 
     @Test
-    fun `assistant bubble entrance pairs shorter soft alpha with critically damped spring glide and batch stagger`() {
-        assertEquals(240, AssistantBubbleEntranceAlphaDurationMs)
-        assertEquals(10.dp, AssistantBubbleEntranceSlideDistance)
+    fun `assistant bubble entrance pairs unhurried ease-out alpha with critically damped spring glide and batch stagger`() {
+        assertEquals(460, AssistantBubbleEntranceAlphaDurationMs)
+        assertEquals(12.dp, AssistantBubbleEntranceSlideDistance)
         assertEquals(Spring.DampingRatioNoBouncy, AssistantBubbleEntranceSpringDampingRatio, 0.0001f)
-        assertTrue(AssistantBubbleEntranceSpringStiffness in 260f..320f)
+        assertTrue(AssistantBubbleEntranceSpringStiffness in 200f..250f)
         assertEquals(65, AssistantBubbleEntranceStaggerStepMs)
         assertEquals(195, AssistantBubbleEntranceMaxStaggerMs)
 
-        // Soft alpha curve avoids first-frame jump while settling cleanly before glide finishes.
-        assertTrue(AssistantBubbleEntranceAlphaEasing.transform(0.05f) < 0.10f)
-        assertTrue(AssistantBubbleEntranceAlphaEasing.transform(0.50f) in 0.70f..0.88f)
+        // Smooth ease-out curve accelerates gently out of opacity=0 and settles evenly across 460ms.
+        assertTrue(AssistantBubbleEntranceAlphaEasing.transform(0.05f) in 0.08f..0.22f)
+        assertTrue(AssistantBubbleEntranceAlphaEasing.transform(0.50f) in 0.72f..0.88f)
         assertEquals(1f, AssistantBubbleEntranceAlphaEasing.transform(1f), 0.0001f)
 
         // Same-batch multi-bubble stagger ripples at 65ms capped at 195ms.
@@ -508,5 +508,158 @@ class ChatListIndicatorsTest {
         assertEquals(0, computeBatchBubbleStaggerIndex(bubbleIndex = 1, previouslyRenderedCount = 1))
         assertEquals(0, computeBatchBubbleStaggerIndex(bubbleIndex = 2, previouslyRenderedCount = 2))
         assertEquals(1, computeBatchBubbleStaggerIndex(bubbleIndex = 3, previouslyRenderedCount = 2))
+    }
+
+    @Test
+    fun `inline status pacer enforces minimum dwell interval and coalesces rapid bursts to latest status`() {
+        assertTrue(
+            "Minimum inline status interval must be at least 1 second",
+            InlineStatusMinUpdateIntervalMs >= 1_000L,
+        )
+        assertEquals(1_200L, InlineStatusMinUpdateIntervalMs)
+
+        val fallback = "正在准备回复…"
+        var state = InlineStatusPacerState()
+
+        // 1. Cold start displays immediately (0ms delay), falling back when raw status is null.
+        state = state.reduceInput(active = true, rawStatus = null, fallbackStatus = fallback, nowMs = 10_000L)
+        assertEquals(fallback, state.displayedText)
+        assertEquals(10_000L, state.lastDisplayedAtMs)
+        assertNull(state.pendingText)
+        assertNull(state.nextUpdateDelayMs(nowMs = 10_000L))
+
+        // 2. Three rapid updates within 800ms must NOT switch immediately and must NOT reset the deadline.
+        state = state.reduceInput(active = true, rawStatus = "正在思考…", fallbackStatus = fallback, nowMs = 10_150L)
+        assertEquals(fallback, state.displayedText)
+        assertEquals("正在思考…", state.pendingText)
+        assertEquals(1_050L, state.nextUpdateDelayMs(nowMs = 10_150L))
+
+        state = state.reduceInput(active = true, rawStatus = "先帮你捋一捋", fallbackStatus = fallback, nowMs = 10_420L)
+        assertEquals(fallback, state.displayedText)
+        assertEquals("先帮你捋一捋", state.pendingText)
+        assertEquals(780L, state.nextUpdateDelayMs(nowMs = 10_420L))
+
+        state = state.reduceInput(active = true, rawStatus = "正在帮你查资料", fallbackStatus = fallback, nowMs = 10_800L)
+        assertEquals(fallback, state.displayedText)
+        assertEquals("正在帮你查资料", state.pendingText)
+        assertEquals(400L, state.nextUpdateDelayMs(nowMs = 10_800L))
+
+        // 3. Early wake before the full 1200ms dwell window stays held.
+        val earlyWake = state.reduceTimerElapsed(nowMs = 11_199L)
+        assertEquals(fallback, earlyWake.displayedText)
+        assertEquals("正在帮你查资料", earlyWake.pendingText)
+        assertEquals(1L, earlyWake.nextUpdateDelayMs(nowMs = 11_199L))
+
+        // 4. At t = 11_200L (exact 1200ms elapsed), commits directly to the latest coalesced status.
+        state = state.reduceTimerElapsed(nowMs = 11_200L)
+        assertEquals("正在帮你查资料", state.displayedText)
+        assertEquals(11_200L, state.lastDisplayedAtMs)
+        assertNull(state.pendingText)
+        assertNull(state.nextUpdateDelayMs(nowMs = 11_200L))
+
+        // 5. After another >= 1200ms of quiet time, the next update applies immediately without delay.
+        state = state.reduceInput(active = true, rawStatus = "正在整理回复", fallbackStatus = fallback, nowMs = 13_000L)
+        assertEquals("正在整理回复", state.displayedText)
+        assertEquals(13_000L, state.lastDisplayedAtMs)
+        assertNull(state.pendingText)
+        assertNull(state.nextUpdateDelayMs(nowMs = 13_000L))
+    }
+
+    @Test
+    fun `inline status pacer cancels stale pending update on oscillation and mid-turn blank status`() {
+        val fallback = "正在准备回复…"
+        var state = InlineStatusPacerState()
+
+        // Start with an explicit status.
+        state = state.reduceInput(active = true, rawStatus = "正在思考…", fallbackStatus = fallback, nowMs = 0L)
+        assertEquals("正在思考…", state.displayedText)
+
+        // Short tool call starts at 250ms, then returns to "正在思考…" at 450ms (A -> B -> A).
+        state = state.reduceInput(active = true, rawStatus = "正在翻找文件", fallbackStatus = fallback, nowMs = 250L)
+        assertEquals("正在翻找文件", state.pendingText)
+
+        state = state.reduceInput(active = true, rawStatus = "  正在思考…  ", fallbackStatus = fallback, nowMs = 450L)
+        assertEquals("正在思考…", state.displayedText)
+        assertNull(state.pendingText)
+        assertNull(state.nextUpdateDelayMs(nowMs = 450L))
+
+        // Timer firing later must NOT revive the stale tool status.
+        state = state.reduceTimerElapsed(nowMs = 1_500L)
+        assertEquals("正在思考…", state.displayedText)
+        assertNull(state.pendingText)
+
+        // Mid-turn null/blank status holds current text and clears any pending update instead of reverting to fallback.
+        state = state.reduceInput(active = true, rawStatus = "正在帮你查资料", fallbackStatus = fallback, nowMs = 1_600L)
+        assertEquals("正在帮你查资料", state.displayedText)
+        state = state.reduceInput(active = true, rawStatus = "正在整理回复", fallbackStatus = fallback, nowMs = 1_800L)
+        assertEquals("正在整理回复", state.pendingText)
+
+        state = state.reduceInput(active = true, rawStatus = "   ", fallbackStatus = fallback, nowMs = 1_900L)
+        assertEquals("正在帮你查资料", state.displayedText)
+        assertNull(state.pendingText)
+        assertNull(state.nextUpdateDelayMs(nowMs = 1_900L))
+    }
+
+    @Test
+    fun `inline status pacer freezes during turn fade-out and displays next turn immediately`() {
+        val fallback = "正在准备回复…"
+        var state = InlineStatusPacerState()
+
+        // Turn 1 starts and queues a pending update.
+        state = state.reduceInput(active = true, rawStatus = "正在整理回复", fallbackStatus = fallback, nowMs = 5_000L)
+        state = state.reduceInput(active = true, rawStatus = "正在补充细节", fallbackStatus = fallback, nowMs = 5_300L)
+        assertEquals("正在整理回复", state.displayedText)
+        assertEquals("正在补充细节", state.pendingText)
+
+        // Turn 1 ends: freeze displayed text for smooth indicator fade-out, cancel pending, reset clock.
+        state = state.reduceInput(active = false, rawStatus = null, fallbackStatus = fallback, nowMs = 5_500L)
+        assertFalse(state.isActive)
+        assertEquals("正在整理回复", state.displayedText)
+        assertNull(state.lastDisplayedAtMs)
+        assertNull(state.pendingText)
+        assertNull(state.nextUpdateDelayMs(nowMs = 5_500L))
+
+        // Calling reduceInput repeatedly while idle is a no-op (same object/state).
+        val idleAgain = state.reduceInput(active = false, rawStatus = null, fallbackStatus = fallback, nowMs = 5_600L)
+        assertEquals(state, idleAgain)
+
+        // Turn 2 starts only 200ms later: MUST display immediately with 0ms delay and zero stale Turn 1 text.
+        state = state.reduceInput(active = true, rawStatus = "先帮你看看", fallbackStatus = fallback, nowMs = 5_700L)
+        assertTrue(state.isActive)
+        assertEquals("先帮你看看", state.displayedText)
+        assertEquals(5_700L, state.lastDisplayedAtMs)
+        assertNull(state.pendingText)
+    }
+
+    @Test
+    fun `inline status pacer handles negative monotonic timestamps, clock rollback, and zero interval`() {
+        val fallback = "正在准备回复…"
+
+        // Negative monotonic timestamps (possible with System.nanoTime()).
+        var negState = InlineStatusPacerState()
+            .reduceInput(active = true, rawStatus = "状态A", fallbackStatus = fallback, nowMs = -5_000L)
+        assertEquals("状态A", negState.displayedText)
+        negState = negState.reduceInput(active = true, rawStatus = "状态B", fallbackStatus = fallback, nowMs = -4_400L)
+        assertEquals("状态A", negState.displayedText)
+        assertEquals("状态B", negState.pendingText)
+        assertEquals(600L, negState.nextUpdateDelayMs(nowMs = -4_400L))
+        negState = negState.reduceTimerElapsed(nowMs = -3_800L)
+        assertEquals("状态B", negState.displayedText)
+        assertNull(negState.pendingText)
+
+        // Clock rollback does not produce negative elapsed or crash; holds safely for full interval.
+        var rollbackState = InlineStatusPacerState()
+            .reduceInput(active = true, rawStatus = "状态A", fallbackStatus = fallback, nowMs = 10_000L)
+        rollbackState = rollbackState.reduceInput(active = true, rawStatus = "状态B", fallbackStatus = fallback, nowMs = 9_500L)
+        assertEquals("状态A", rollbackState.displayedText)
+        assertEquals("状态B", rollbackState.pendingText)
+        assertEquals(InlineStatusMinUpdateIntervalMs, rollbackState.nextUpdateDelayMs(nowMs = 9_500L))
+
+        // Zero or negative minIntervalMs applies every distinct status immediately.
+        var zeroInterval = InlineStatusPacerState()
+            .reduceInput(active = true, rawStatus = "状态A", fallbackStatus = fallback, nowMs = 100L, minIntervalMs = 0L)
+        zeroInterval = zeroInterval.reduceInput(active = true, rawStatus = "状态B", fallbackStatus = fallback, nowMs = 101L, minIntervalMs = 0L)
+        assertEquals("状态B", zeroInterval.displayedText)
+        assertNull(zeroInterval.pendingText)
     }
 }
