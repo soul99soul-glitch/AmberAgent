@@ -41,8 +41,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.datetime.toJavaLocalDateTime
 import app.amber.ai.provider.Model
+import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import com.composables.icons.lucide.CornerUpLeft
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Copy
 import com.composables.icons.lucide.Archive
@@ -72,6 +74,11 @@ fun ChatMessageActionsSheet(
     onCopy: (() -> Unit)? = null,
     /** 引用消息: 把消息文本以引用块形式写入输入框 (有文本内容时可用). */
     onQuote: ((String) -> Unit)? = null,
+    /** M3 结构化引用回复：写入可取消的引用草稿条，发送时按规范锚点提交。 */
+    onReplyToMessage: (() -> Unit)? = null,
+    /** M3 气泡表情反应：当前端/服务端支持反应时展示白名单表情条。 */
+    canReact: Boolean = false,
+    onSelectReaction: ((String) -> Unit)? = null,
     /** V3: 重新生成 / 重试 (user 消息时即从该位置重发, assistant 时即重新生成). */
     onRegenerate: (() -> Unit)? = null,
     /** P3-02: 保存消息正文 + 附件引用到 Workspace (flag-gated by caller). */
@@ -133,6 +140,12 @@ fun ChatMessageActionsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            if (canReact && onSelectReaction != null) {
+                ChatMessageReactionPickerBar(
+                    currentUserEmoji = message.reactions[MESSAGE_REACTION_ACTOR_USER]?.emoji,
+                    onSelectEmoji = { emoji -> dismissThen { onSelectReaction(emoji) } },
+                )
+            }
             // Single hairline-bordered card; rows separated by thin dividers, ripple-on-tap.
             // Replaces the previous "stack of fat tonal cards" look that fought the rest of the
             // Notion-like UI.
@@ -153,6 +166,15 @@ fun ChatMessageActionsSheet(
                             text = stringResource(R.string.copy),
                             workspace = workspace,
                             onClick = { dismissThen(onCopy) },
+                        )
+                        MessageActionDivider(workspace)
+                    }
+                    if (onReplyToMessage != null) {
+                        MessageActionRow(
+                            icon = Lucide.CornerUpLeft,
+                            text = stringResource(R.string.chat_reply_action),
+                            workspace = workspace,
+                            onClick = { dismissThen(onReplyToMessage) },
                         )
                         MessageActionDivider(workspace)
                     }

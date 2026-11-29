@@ -189,6 +189,15 @@ internal fun ChatPageScaffold(
             .distinctUntilChanged()
     }
     val activeTaskProgressText by activeTaskProgressFlow.collectAsStateWithLifecycle(initialValue = null)
+    val remoteDialogueUiFlow = remember(remoteGateway) {
+        remoteGateway?.cloudDialogueState ?: kotlinx.coroutines.flow.flowOf(null)
+    }
+    val remoteDialogueUiState by remoteDialogueUiFlow.collectAsStateWithLifecycle(
+        initialValue = remoteGateway?.cloudDialogueState?.value,
+    )
+    val remoteSupportsReplyRef = remoteDialogueUiState?.supportsReplyRef == true
+    val remoteSupportsReaction = remoteDialogueUiState?.supportsReaction == true
+    val animatedReactionKeys = remoteDialogueUiState?.recentlyAnimatedReactionKeys.orEmpty()
     val livingStatus by vm.livingStatus.collectAsStateWithLifecycle()
     val effectiveProcessingStatus = processingStatus?.trim()?.takeIf { it.isNotEmpty() }
         ?: activeTaskProgressText
@@ -256,6 +265,26 @@ internal fun ChatPageScaffold(
         },
         sendMessage = send@{ parts, answer, queueMode, messageId ->
             if (dialogueRole != macGatewayRepository.selectedDialogueRole.value) return@send null
+            val activeReplyDraft = inputState.replyDraft
+            val guardResult = evaluateReplySendGuard(
+                draft = activeReplyDraft,
+                conversationId = conversationIdString,
+                isCloudHost = remoteGateway != null,
+                cloudSupportsReplyRef = remoteSupportsReplyRef,
+            )
+            when (guardResult) {
+                ReplySendGuardResult.BLOCKED_LOCAL_QUOTE_ON_CLOUD -> {
+                    toaster.show(context.getString(app.amber.agent.R.string.chat_reply_cloud_local_blocked), type = ToastType.Error)
+                    return@send null
+                }
+                ReplySendGuardResult.BLOCKED_CLOUD_SERVER_UNSUPPORTED -> {
+                    toaster.show(context.getString(app.amber.agent.R.string.chat_reply_cloud_unsupported), type = ToastType.Error)
+                    return@send null
+                }
+                ReplySendGuardResult.BLOCKED_CONVERSATION_MISMATCH -> return@send null
+                ReplySendGuardResult.ALLOWED -> Unit
+            }
+            val replyToPayload = activeReplyDraft?.replyTo
             if (remoteGateway != null) {
                 val text = parts
                     .filterIsInstance<UIMessagePart.Text>()
@@ -278,6 +307,7 @@ internal fun ChatPageScaffold(
                                     workItemId = followupTarget.workItemId,
                                     text = text,
                                     requestId = messageId.toString(),
+                                    replyTo = replyToPayload,
                                     expectedConnectionGeneration = composerGeneration,
                                     onLocalEcho = { admitted.complete(true) },
                                 )
@@ -286,6 +316,7 @@ internal fun ChatPageScaffold(
                                     conversationId = conversationIdString,
                                     text = text,
                                     requestId = messageId.toString(),
+                                    replyTo = replyToPayload,
                                     expectedConnectionGeneration = composerGeneration,
                                     onLocalEcho = { admitted.complete(true) },
                                 )
@@ -298,7 +329,7 @@ internal fun ChatPageScaffold(
                     }.invokeOnCompletion { admitted.complete(false) }
                     admitted
                 }
-            } else if (vm.handleMessageSend(parts, answer, queueMode, messageId)) {
+            } else if (vm.handleMessageSend(parts, answer, queueMode, messageId, replyTo = replyToPayload)) {
                 CompletableDeferred(true)
             } else {
                 null
@@ -553,9 +584,75 @@ internal fun ChatPageScaffold(
         closeHeaderPanels()
         jumpToLiveKey += 1
     }
+    val messageInteraction = remember(
+        conversationIdString,
+        conversation.messageNodes,
+        remoteGateway,
+        composerGeneration,
+        remoteSupportsReplyRef,
+        remoteSupportsReaction,
+        animatedReactionKeys,
+    ) {
+        app.amber.feature.ui.components.message.ChatMessageInteractionCallbacks(
+            canReply = { msg ->
+                canOfferQuoteReply(
+                    message = msg,
+                    isCloudHost = remoteGateway != null,
+                    cloudSupportsReplyRef = remoteSupportsReplyRef,
+                )
+            },
+            canReact = { msg ->
+                canOfferBubbleReaction(
+                    message = msg,
+                    isCloudHost = remoteGateway != null,
+                    cloudSupportsReaction = remoteSupportsReaction,
+                )
+            },
+            onReplyToMessage = { msg, nodeId ->
+                inputState.replyDraft = ChatReplyDraft.fromMessage(
+                    conversationId = conversationIdString,
+                    message = msg,
+                    nodeId = nodeId,
+                )
+                runCatching { composerFocusRequester.requestFocus() }
+            },
+            onToggleReaction = { msg, emoji ->
+                val gateway = remoteGateway
+                val origin = msg.originRef
+                if (gateway != null && origin != null && origin.isValid() && !origin.isLocalLedger()) {
+                    val currentEmoji = msg.reactions[app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER]?.emoji
+                    val nextEmoji = if (currentEmoji == emoji) null else emoji
+                    cloudScope.launch {
+                        try {
+                            gateway.setCloudMessageReaction(
+                                target = origin,
+                                emoji = nextEmoji,
+                                expectedConnectionGeneration = composerGeneration,
+                            )
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            toaster.show(context.getString(app.amber.agent.R.string.chat_reaction_failed), type = ToastType.Error)
+                        }
+                    }
+                }
+            },
+            onTapReplyReference = { replyTo ->
+                val targetNode = findLoadedReplyTargetNode(conversation.messageNodes, replyTo)
+                if (targetNode != null) {
+                    jumpTarget = TimelineJumpTarget(targetNode.id, targetNode.currentMessage.id.toString())
+                    true
+                } else {
+                    false
+                }
+            },
+            animatedReactionKeys = animatedReactionKeys,
+        )
+    }
     CompositionLocalProvider(
         LocalTimelineHighlight provides timelineHighlight,
         LocalChatSendStage provides sendStage,
+        app.amber.feature.ui.components.message.LocalChatMessageInteraction provides messageInteraction,
     ) {
         Box(
             modifier = Modifier

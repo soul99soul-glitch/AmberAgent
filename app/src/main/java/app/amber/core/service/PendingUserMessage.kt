@@ -3,6 +3,7 @@ package app.amber.core.service
 import android.content.Context
 import kotlinx.serialization.Serializable
 import app.amber.agent.R
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.utils.appLocale
 import java.util.Locale
@@ -23,6 +24,7 @@ data class PendingUserMessage(
     val answer: Boolean = true,
     val mode: PendingUserMessageMode = PendingUserMessageMode.FOLLOWUP,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val replyTo: MessageReplyTo? = null,
 )
 
 val PendingUserMessage.isCollectable: Boolean

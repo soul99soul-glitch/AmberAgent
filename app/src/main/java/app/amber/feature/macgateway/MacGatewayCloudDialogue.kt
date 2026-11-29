@@ -1,6 +1,12 @@
 package app.amber.feature.macgateway
 
 import app.amber.agent.data.db.entity.ProactiveCardEntity
+import app.amber.ai.ui.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
+import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReactionState
+import app.amber.ai.ui.MessageReplyTo
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -31,10 +37,24 @@ import kotlinx.serialization.json.JsonObject
 object CloudDialogueContract {
     const val VERSION_HEADER = "X-Amber-Dialogue-Version"
     const val VERSION = "1"
+    const val FEATURES_HEADER = "X-Amber-Dialogue-Features"
+    const val FEATURE_REPLY_REF_V1 = "reply-ref-v1"
+    const val FEATURE_REACTION_V1 = "reaction-v1"
+    val CLIENT_SUPPORTED_FEATURES: Set<String> = setOf(FEATURE_REPLY_REF_V1, FEATURE_REACTION_V1)
+    const val CLIENT_SUPPORTED_FEATURES_HEADER = "$FEATURE_REPLY_REF_V1,$FEATURE_REACTION_V1"
     const val CONVERSATION_HEADER = "X-Amber-Conversation-Id"
     private val REQUEST_ID_REGEX = Regex("^[A-Za-z0-9._:-]{1,128}$")
     const val MAX_TEXT_LENGTH = 24_000
     const val MAX_CONVERSATION_ID_LENGTH = 128
+
+    fun parseSupportedFeaturesHeader(headerValue: String?): Set<String> {
+        if (headerValue.isNullOrBlank()) return emptySet()
+        return headerValue
+            .split(',')
+            .map { it.trim().lowercase() }
+            .filter { it in CLIENT_SUPPORTED_FEATURES }
+            .toSet()
+    }
 
     fun isValidRequestId(requestId: String): Boolean = REQUEST_ID_REGEX.matches(requestId)
 
@@ -80,11 +100,91 @@ data class CloudDialogueReceipt(
     val epoch: Long? = null,
     val observedSeq: Long? = null,
     val ledgerId: String? = null,
+    val originLedgerId: String? = null,
+    val replyTo: CloudDialogueReplyToDto? = null,
     val outcomeUnknown: Boolean = false,
     val schemaVersion: Int? = null,
 )
 
 const val PROACTIVE_MESSAGE_KIND = "proactive_message"
+const val MESSAGE_REACTION_KIND = "message_reaction"
+
+@Serializable
+data class CloudDialogueReplyToDto(
+    val conversationId: String = "",
+    val originLedgerId: String = "",
+    val eventId: String = "",
+    val role: String = "user",
+    val preview: String = "",
+    val unavailable: Boolean = false,
+) {
+    fun toMessageReplyToOrNull(): MessageReplyTo? {
+        val conv = conversationId.trim()
+        val ledger = originLedgerId.trim()
+        val evt = eventId.trim()
+        if (conv.isEmpty() || ledger.isEmpty() || evt.isEmpty()) return null
+        return MessageReplyTo(
+            conversationId = conv,
+            originLedgerId = ledger,
+            eventId = evt,
+            role = role.trim().ifEmpty { "user" },
+            preview = if (unavailable) "" else preview,
+            unavailable = unavailable,
+        )
+    }
+}
+
+@Serializable
+data class CloudDialogueReactionPayload(
+    val target: MessageOriginRef? = null,
+    val targetConversationId: String? = null,
+    val targetOriginLedgerId: String? = null,
+    val targetEventId: String? = null,
+    val actor: String = MESSAGE_REACTION_ACTOR_AGENT,
+    val emoji: String? = null,
+    val updatedAtMs: Long? = null,
+)
+
+@Serializable
+data class CloudDialogueReactionResult(
+    val target: MessageOriginRef? = null,
+    val conversationId: String? = null,
+    val originLedgerId: String? = null,
+    val eventId: String? = null,
+    val actor: String = MESSAGE_REACTION_ACTOR_USER,
+    val emoji: String? = null,
+    val seq: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val replayed: Boolean = false,
+    val unchanged: Boolean = false,
+    val reactionEventId: String? = null,
+)
+
+@Serializable
+data class FoldedReactionEntry(
+    val target: MessageOriginRef,
+    val actor: String,
+    val emoji: String? = null,
+    val seq: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val sourceLedgerId: String = "",
+)
+
+sealed interface CloudDialogueReactionOutcome {
+    data class Applied(
+        val target: MessageOriginRef,
+        val emoji: String?,
+        val seq: Long,
+        val replayed: Boolean = false,
+        val unchanged: Boolean = false,
+    ) : CloudDialogueReactionOutcome
+
+    data class ConflictConverged(
+        val target: MessageOriginRef,
+        val currentEmoji: String?,
+        val currentSeq: Long,
+    ) : CloudDialogueReactionOutcome
+}
 
 /**
  * Structured metadata attached to `proactive_message` dialogue events (frozen contract §3.5 / §4.2).
@@ -165,6 +265,7 @@ data class CloudDialogueEvent(
     val epoch: Long? = null,
     val observedSeq: Long? = null,
     val ledgerId: String? = null,
+    val originLedgerId: String? = null,
     val outcomeUnknown: Boolean = false,
     val schemaVersion: Int? = null,
     val riskLevel: String? = null,
@@ -176,6 +277,14 @@ data class CloudDialogueEvent(
     val sourcePaths: List<String>? = null,
     @Serializable(with = LenientProactiveEventMetaSerializer::class)
     val proactive: ProactiveEventMeta? = null,
+    val replyTo: CloudDialogueReplyToDto? = null,
+    val reaction: CloudDialogueReactionPayload? = null,
+    val targetConversationId: String? = null,
+    val targetOriginLedgerId: String? = null,
+    val targetEventId: String? = null,
+    val actor: String? = null,
+    val emoji: String? = null,
+    val updatedAtMs: Long? = null,
 )
 
 @Serializable
@@ -237,6 +346,9 @@ data class CloudDialogueSubmission(
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
     val error: String? = null,
+    val localMessageId: String? = null,
+    val originRef: MessageOriginRef? = null,
+    val replyTo: MessageReplyTo? = null,
 )
 
 /**
@@ -280,6 +392,9 @@ data class CloudDialoguePersistedState(
     val topicToConversation: Map<String, String> = emptyMap(),
     val tasks: List<CloudTaskSession> = emptyList(),
     val submissions: List<CloudDialogueSubmission> = emptyList(),
+    val displayAnchorByMessageId: Map<String, MessageOriginRef> = emptyMap(),
+    val foldedReactions: List<FoldedReactionEntry> = emptyList(),
+    val negotiatedFeatures: List<String>? = null,
     @kotlinx.serialization.Transient val connectionGeneration: Long? = null,
 )
 
@@ -291,7 +406,14 @@ data class CloudDialogueUiState(
     val tasks: List<CloudTaskSession> = emptyList(),
     val submissions: List<CloudDialogueSubmission> = emptyList(),
     val lastError: String? = null,
+    val negotiatedFeatures: Set<String>? = null,
+    val recentlyAnimatedReactionKeys: Set<String> = emptySet(),
 ) {
+    val supportsReplyRef: Boolean
+        get() = negotiatedFeatures?.contains(CloudDialogueContract.FEATURE_REPLY_REF_V1) == true
+
+    val supportsReaction: Boolean
+        get() = negotiatedFeatures?.contains(CloudDialogueContract.FEATURE_REACTION_V1) == true
     fun tasksForConversation(conversationId: String): List<CloudTaskSession> =
         tasks.filter { it.conversationId == conversationId }
 
@@ -321,9 +443,11 @@ class CloudDialogueCoordinator(
     private val persistState: suspend (CloudDialoguePersistedState) -> Unit,
     private val onUnauthorized: suspend (MacGatewayClient) -> Unit = {},
     private val onDialogueSupport: suspend (MacGatewayClient, Boolean) -> Unit = { _, _ -> },
+    private val onDialogueFeatures: suspend (MacGatewayClient, Set<String>) -> Unit = { _, _ -> },
     private val onStateChanged: (CloudDialogueUiState) -> Unit = {},
     private val onSoulRevision: suspend (Long, MacGatewayClient) -> Unit = { _, _ -> },
     private val onMemoryRev: suspend (Long, MacGatewayClient) -> Unit = { _, _ -> },
+    private val defaultOriginLedgerId: String = DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
     private val persistScope: CoroutineScope? = null,
     private val persistCoalesceWindowMs: Long = DEFAULT_PERSIST_COALESCE_WINDOW_MS,
     private val maxSettledTasks: Int = DEFAULT_MAX_SETTLED_TASKS,
@@ -365,6 +489,8 @@ class CloudDialogueCoordinator(
     )
 
     private val mutex = Mutex()
+    private val richTimelineSink: RichCloudDialogueTimelineSink?
+        get() = timelineSink as? RichCloudDialogueTimelineSink
     private val persistWriteMutex = Mutex()
     private val coalesceLock = Any()
     private val sessionEpoch = AtomicLong(0L)
@@ -390,6 +516,10 @@ class CloudDialogueCoordinator(
     private val topicToConversation = LinkedHashMap<String, String>()
     private val tasksById = LinkedHashMap<String, CloudTaskSession>()
     private val submissionsByRequestId = LinkedHashMap<String, CloudDialogueSubmission>()
+    private val displayAnchorByMessageId = LinkedHashMap<String, MessageOriginRef>()
+    private val foldedReactions = LinkedHashMap<String, FoldedReactionEntry>()
+    private var negotiatedFeatures: Set<String>? = null
+    private val recentlyAnimatedReactionKeys = LinkedHashSet<String>()
     private var lastError: String? = null
     private var lastMonotonicTimestampMs: Long = 0L
 
@@ -464,6 +594,14 @@ class CloudDialogueCoordinator(
             persisted.tasks.forEach { tasksById[it.workItemId] = it }
             submissionsByRequestId.clear()
             persisted.submissions.forEach { submissionsByRequestId[it.requestId] = it }
+            displayAnchorByMessageId.clear()
+            displayAnchorByMessageId.putAll(persisted.displayAnchorByMessageId)
+            foldedReactions.clear()
+            persisted.foldedReactions.forEach { entry ->
+                foldedReactions[foldedReactionKey(entry.target, entry.actor)] = entry
+            }
+            negotiatedFeatures = persisted.negotiatedFeatures?.toSet()
+            recentlyAnimatedReactionKeys.clear()
         } else {
             clearSessionLocked()
             this.gatewayId = connection.gatewayId
@@ -502,8 +640,15 @@ class CloudDialogueCoordinator(
         text: String,
         requestId: String,
         expectedConnectionGeneration: Long? = null,
+        replyTo: MessageReplyTo? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
+        if (replyTo != null) {
+            val ref = replyTo.toOriginRef()
+            require(ref.isValid() && !ref.isLocalLedger() && ref.conversationId == conversationId) {
+                "replyTo must reference a canonical cloud message in the same conversation"
+            }
+        }
         val generation = mutex.withLock { captureSendGenerationLocked(expectedConnectionGeneration) }
         val client = clientProvider() ?: throw MacGatewayException.Unreachable()
         val now = System.currentTimeMillis()
@@ -512,6 +657,7 @@ class CloudDialogueCoordinator(
             activeConversationId = conversationId
             val existing = submissionsByRequestId[requestId]
             val echoed = existing?.localEchoed == true
+            val effectiveReplyTo = replyTo ?: existing?.replyTo
             val sub = (existing ?: CloudDialogueSubmission(
                 requestId = requestId,
                 conversationId = conversationId,
@@ -519,16 +665,32 @@ class CloudDialogueCoordinator(
                 text = text,
                 state = CloudInputDisposition.RECEIVED,
                 createdAtMs = now,
+                replyTo = effectiveReplyTo,
             )).copy(
                 localEchoed = true,
                 updatedAtMs = now,
                 error = null,
+                replyTo = effectiveReplyTo,
             )
-            if (!echoed) timelineSink.appendLocalUserMessage(conversationId, text, sub.eventId, requestId)
-            submissionsByRequestId[requestId] = sub
+            val localMsgId = if (!echoed) {
+                richTimelineSink?.appendLocalUserMessageWithMeta(
+                    conversationId = conversationId,
+                    text = text,
+                    eventId = sub.eventId,
+                    requestId = requestId,
+                    replyTo = effectiveReplyTo,
+                ) ?: run {
+                    timelineSink.appendLocalUserMessage(conversationId, text, sub.eventId, requestId)
+                    requestId
+                }
+            } else {
+                sub.localMessageId ?: requestId
+            }
+            val subWithLocalId = sub.copy(localMessageId = localMsgId)
+            submissionsByRequestId[requestId] = subWithLocalId
             val pending = capturePersistLocked()
             publishLocked()
-            sub to pending
+            subWithLocalId to pending
         }
         onLocalEcho()
         commitPersist(initialPending, immediate = true)
@@ -539,13 +701,38 @@ class CloudDialogueCoordinator(
                 requestId = initialSubmission.requestId,
                 text = initialSubmission.text,
                 conversationId = conversationId,
+                replyTo = initialSubmission.replyTo?.toOriginRef(),
             )
+            client.negotiatedDialogueFeatures?.let { features ->
+                recordClientFeatures(client, features, generation)
+            }
             val (updated, receiptPending) = mutex.withLock {
                 requireCurrentSession(generation)
                 localEchoedEventIds.add(receipt.eventId)
                 val resolvedConversation = receipt.conversationId?.takeIf { it.isNotBlank() } ?: conversationId
                 topicToConversation[receipt.topicId] = resolvedConversation
-                val next = (submissionsByRequestId[requestId] ?: initialSubmission).withReceipt(receipt)
+                val originRef = MessageOriginRef(
+                    conversationId = resolvedConversation,
+                    originLedgerId = resolvedReceiptLedgerId(receipt),
+                    eventId = receipt.eventId,
+                )
+                val authoritativeReplyTo = receipt.replyTo?.toMessageReplyToOrNull() ?: initialSubmission.replyTo
+                val localMsgId = initialSubmission.localMessageId ?: requestId
+                displayAnchorByMessageId[localMsgId] = originRef
+                richTimelineSink?.bindMessageOrigin(
+                    conversationId = resolvedConversation,
+                    localMessageId = localMsgId,
+                    originRef = originRef,
+                    replyTo = authoritativeReplyTo,
+                    foldedReactions = foldedReactionMapForTargetLocked(originRef),
+                )
+                val next = (submissionsByRequestId[requestId] ?: initialSubmission)
+                    .withReceipt(receipt)
+                    .copy(
+                        localMessageId = localMsgId,
+                        originRef = originRef,
+                        replyTo = authoritativeReplyTo,
+                    )
                 submissionsByRequestId[requestId] = next
                 registerWorkItemsLocked(
                     workItemIds = next.workItemIds,
@@ -577,8 +764,15 @@ class CloudDialogueCoordinator(
         text: String,
         requestId: String,
         expectedConnectionGeneration: Long? = null,
+        replyTo: MessageReplyTo? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
+        if (replyTo != null) {
+            val ref = replyTo.toOriginRef()
+            require(ref.isValid() && !ref.isLocalLedger()) {
+                "replyTo must reference a canonical cloud message"
+            }
+        }
         val generation = mutex.withLock { captureSendGenerationLocked(expectedConnectionGeneration) }
         val client = clientProvider() ?: throw MacGatewayException.Unreachable()
         val now = System.currentTimeMillis()
@@ -590,6 +784,12 @@ class CloudDialogueCoordinator(
             val task = tasksById[workItemId]
             val targetConv = task?.conversationId ?: conversationId
             if (expectedConnectionGeneration != null && targetConv != conversationId) throw MacGatewayException.Conflict("task_conversation_changed")
+            val effectiveReplyTo = replyTo ?: existing?.replyTo
+            if (effectiveReplyTo != null) {
+                require(effectiveReplyTo.conversationId == targetConv) {
+                    "replyTo must belong to target conversation"
+                }
+            }
             val sub = (existing ?: CloudDialogueSubmission(
                 requestId = requestId,
                 topicId = task?.topicId,
@@ -600,19 +800,35 @@ class CloudDialogueCoordinator(
                 workItemIds = listOf(workItemId),
                 state = CloudInputDisposition.RECEIVED,
                 createdAtMs = now,
+                replyTo = effectiveReplyTo,
             )).copy(
                 localEchoed = true,
                 updatedAtMs = now,
                 error = null,
+                replyTo = effectiveReplyTo,
             )
-            if (!echoed) timelineSink.appendLocalUserMessage(targetConv, text, sub.eventId, requestId)
-            submissionsByRequestId[requestId] = sub
+            val localMsgId = if (!echoed) {
+                richTimelineSink?.appendLocalUserMessageWithMeta(
+                    conversationId = targetConv,
+                    text = text,
+                    eventId = sub.eventId,
+                    requestId = requestId,
+                    replyTo = effectiveReplyTo,
+                ) ?: run {
+                    timelineSink.appendLocalUserMessage(targetConv, text, sub.eventId, requestId)
+                    requestId
+                }
+            } else {
+                sub.localMessageId ?: requestId
+            }
+            val subWithLocalId = sub.copy(localMessageId = localMsgId)
+            submissionsByRequestId[requestId] = subWithLocalId
             if (selectedFollowupWorkItemId == workItemId) {
                 selectedFollowupWorkItemId = null
             }
             val pending = capturePersistLocked()
             publishLocked()
-            sub to pending
+            subWithLocalId to pending
         }
         onLocalEcho()
         commitPersist(initialPending, immediate = true)
@@ -624,14 +840,39 @@ class CloudDialogueCoordinator(
                 requestId = initialSubmission.requestId,
                 text = initialSubmission.text,
                 conversationId = initialSubmission.conversationId,
+                replyTo = initialSubmission.replyTo?.toOriginRef(),
             )
+            client.negotiatedDialogueFeatures?.let { features ->
+                recordClientFeatures(client, features, generation)
+            }
             val (updated, receiptPending) = mutex.withLock {
                 requireCurrentSession(generation)
                 localEchoedEventIds.add(receipt.eventId)
                 val resolvedConversation = receipt.conversationId?.takeIf { it.isNotBlank() }
                     ?: initialSubmission.conversationId
                 topicToConversation.putIfAbsent(receipt.topicId, resolvedConversation)
-                val next = (submissionsByRequestId[requestId] ?: initialSubmission).withReceipt(receipt)
+                val originRef = MessageOriginRef(
+                    conversationId = resolvedConversation,
+                    originLedgerId = resolvedReceiptLedgerId(receipt),
+                    eventId = receipt.eventId,
+                )
+                val authoritativeReplyTo = receipt.replyTo?.toMessageReplyToOrNull() ?: initialSubmission.replyTo
+                val localMsgId = initialSubmission.localMessageId ?: requestId
+                displayAnchorByMessageId[localMsgId] = originRef
+                richTimelineSink?.bindMessageOrigin(
+                    conversationId = resolvedConversation,
+                    localMessageId = localMsgId,
+                    originRef = originRef,
+                    replyTo = authoritativeReplyTo,
+                    foldedReactions = foldedReactionMapForTargetLocked(originRef),
+                )
+                val next = (submissionsByRequestId[requestId] ?: initialSubmission)
+                    .withReceipt(receipt)
+                    .copy(
+                        localMessageId = localMsgId,
+                        originRef = originRef,
+                        replyTo = authoritativeReplyTo,
+                    )
                 submissionsByRequestId[requestId] = next
                 registerWorkItemsLocked(
                     workItemIds = next.workItemIds,
@@ -654,6 +895,173 @@ class CloudDialogueCoordinator(
         } catch (error: Throwable) {
             handleRequestFailure(requestId, error, client, generation)
             throw error
+        }
+    }
+
+    /**
+     * Sets or withdraws the authenticated user's reaction on a canonical cloud target via
+     * `PUT /v2/dialogue/messages/{eventId}/reaction`. Handles replay, unchanged no-op, and 409
+     * Conflict convergence to the server's authoritative state.
+     */
+    suspend fun setReaction(
+        target: MessageOriginRef,
+        emoji: String?,
+        requestId: String,
+        expectedConnectionGeneration: Long? = null,
+    ): CloudDialogueReactionOutcome {
+        require(target.isValid() && !target.isLocalLedger()) { "invalid cloud reaction target" }
+        val (generation, baseSeq) = mutex.withLock {
+            val gen = captureSendGenerationLocked(expectedConnectionGeneration)
+            val existing = foldedReactions[foldedReactionKey(target, MESSAGE_REACTION_ACTOR_USER)]
+            gen to (existing?.seq ?: 0L)
+        }
+        val client = clientProvider() ?: throw MacGatewayException.Unreachable()
+        return try {
+            requireCurrentSession(generation)
+            val result = client.putReaction(
+                target = target,
+                requestId = requestId,
+                baseSeq = baseSeq,
+                emoji = emoji,
+            )
+            client.negotiatedDialogueFeatures?.let { features ->
+                recordClientFeatures(client, features, generation)
+            }
+            val resolvedEmoji = result.emoji?.trim()?.takeIf { it.isNotEmpty() }
+            val resolvedSeq = maxOf(result.seq, baseSeq)
+            val resolvedUpdatedAt = result.updatedAtMs.takeIf { it > 0L } ?: nowMs()
+            val pending = mutex.withLock {
+                requireCurrentSession(generation)
+                val actor = normalizeReactionActor(result.actor)
+                upsertFoldedReactionLocked(
+                    target = target,
+                    actor = actor,
+                    emoji = resolvedEmoji,
+                    seq = resolvedSeq,
+                    updatedAtMs = resolvedUpdatedAt,
+                    sourceLedgerId = target.originLedgerId,
+                    allowEqualSeq = true,
+                )
+                result.reactionEventId?.takeIf { it.isNotBlank() }?.let(seenEventIds::add)
+                richTimelineSink?.applyMessageReaction(
+                    target = target,
+                    actor = actor,
+                    emoji = resolvedEmoji,
+                    seq = resolvedSeq,
+                    updatedAtMs = resolvedUpdatedAt,
+                    sourceLedgerId = target.originLedgerId,
+                )
+                lastError = null
+                val snap = capturePersistLocked()
+                publishLocked()
+                snap
+            }
+            commitPersist(pending, immediate = true)
+            CloudDialogueReactionOutcome.Applied(
+                target = target,
+                emoji = resolvedEmoji,
+                seq = resolvedSeq,
+                replayed = result.replayed,
+                unchanged = result.unchanged,
+            )
+        } catch (conflict: MacGatewayException.Conflict) {
+            val current = client.decodeReactionConflictCurrent(conflict) ?: throw conflict
+            val currentEmoji = current.emoji?.trim()?.takeIf { it.isNotEmpty() }
+            val currentSeq = current.seq
+            val currentUpdatedAt = current.updatedAtMs.takeIf { it > 0L } ?: nowMs()
+            val actor = normalizeReactionActor(current.actor)
+            val pending = mutex.withLock {
+                if (!isGenerationCurrentLocked(generation)) return@withLock null
+                upsertFoldedReactionLocked(
+                    target = target,
+                    actor = actor,
+                    emoji = currentEmoji,
+                    seq = currentSeq,
+                    updatedAtMs = currentUpdatedAt,
+                    sourceLedgerId = target.originLedgerId,
+                    allowEqualSeq = true,
+                )
+                richTimelineSink?.applyMessageReaction(
+                    target = target,
+                    actor = actor,
+                    emoji = currentEmoji,
+                    seq = currentSeq,
+                    updatedAtMs = currentUpdatedAt,
+                    sourceLedgerId = target.originLedgerId,
+                )
+                val snap = capturePersistLocked()
+                publishLocked()
+                snap
+            }
+            commitPersist(pending, immediate = true)
+            CloudDialogueReactionOutcome.ConflictConverged(
+                target = target,
+                currentEmoji = currentEmoji,
+                currentSeq = currentSeq,
+            )
+        } catch (unauthorized: MacGatewayException.Unauthorized) {
+            onUnauthorized(client)
+            throw unauthorized
+        }
+    }
+
+    /**
+     * Reconciles any persisted folded reactions into a loaded conversation window (for example
+     * after opening a conversation or paginating older messages from Room).
+     */
+    suspend fun reconcileLoadedConversation(conversationId: String) {
+        val foldedMap = mutex.withLock {
+            val grouped = LinkedHashMap<String, MutableMap<String, MessageReactionState>>()
+            foldedReactions.values.forEach { entry ->
+                if (entry.target.conversationId != conversationId) return@forEach
+                val emoji = entry.emoji?.takeIf { it.isNotBlank() } ?: return@forEach
+                grouped.getOrPut(entry.target.canonicalKey()) { LinkedHashMap() }[entry.actor] =
+                    MessageReactionState(
+                        emoji = emoji,
+                        seq = entry.seq,
+                        updatedAtMs = entry.updatedAtMs,
+                        sourceLedgerId = entry.sourceLedgerId,
+                    )
+            }
+            grouped.mapValues { it.value.toMap() }
+        }
+        if (foldedMap.isNotEmpty()) {
+            richTimelineSink?.reconcileFoldedReactions(conversationId, foldedMap)
+        }
+    }
+
+    internal suspend fun persistedStateSnapshotForTest(): CloudDialoguePersistedState = mutex.withLock {
+        CloudDialoguePersistedState(
+            gatewayId = gatewayId,
+            deviceId = deviceId,
+            cursor = cursor,
+            seenEventIds = seenEventIds.toList(),
+            localEchoedEventIds = localEchoedEventIds.toList(),
+            topicToConversation = topicToConversation.toMap(),
+            tasks = tasksById.values.toList(),
+            submissions = submissionsByRequestId.values.toList(),
+            displayAnchorByMessageId = displayAnchorByMessageId.toMap(),
+            foldedReactions = foldedReactions.values.toList(),
+            negotiatedFeatures = negotiatedFeatures?.toList(),
+            connectionGeneration = restoredGeneration,
+        )
+    }
+
+    private suspend fun recordClientFeatures(
+        client: MacGatewayClient,
+        features: Set<String>,
+        generation: PollGeneration,
+    ) {
+        if (!isGenerationCurrentFast(generation)) return
+        val changed = mutex.withLock {
+            if (!isGenerationCurrentLocked(generation)) return@withLock false
+            if (negotiatedFeatures == features) return@withLock false
+            negotiatedFeatures = features
+            publishLocked()
+            true
+        }
+        if (changed) {
+            onDialogueFeatures(client, features)
         }
     }
 
@@ -758,7 +1166,12 @@ class CloudDialogueCoordinator(
             Triple(id, original.text, pending)
         }
         commitPersist(retryPending, immediate = true)
-        val submission = sendMessage(conversationId, prompt, retryId, expectedConnectionGeneration)
+        val submission = sendMessage(
+            conversationId = conversationId,
+            text = prompt,
+            requestId = retryId,
+            expectedConnectionGeneration = expectedConnectionGeneration,
+        )
         val abandonPending = mutex.withLock {
             captureSendGenerationLocked(expectedConnectionGeneration)
             val task = tasksById[workItemId]
@@ -809,16 +1222,19 @@ class CloudDialogueCoordinator(
             }
             if (!isGenerationCurrentFast(pollGen)) return
             onDialogueSupport(client, true)
-            val hasOnlyProactiveItems = page.items.isNotEmpty() &&
-                page.items.all { it.kind == PROACTIVE_MESSAGE_KIND }
-            if (!hasOnlyProactiveItems) {
+            client.negotiatedDialogueFeatures?.let { features ->
+                recordClientFeatures(client, features, pollGen)
+            }
+            val hasOnlyAuxiliaryItems = page.items.isNotEmpty() &&
+                page.items.all { it.kind == PROACTIVE_MESSAGE_KIND || it.kind == MESSAGE_REACTION_KIND }
+            if (!hasOnlyAuxiliaryItems) {
                 page.soulRevision?.let { rev ->
                     if (isGenerationCurrentFast(pollGen)) {
                         runCatching { onSoulRevision(rev, client) }
                     }
                 }
             }
-            if (page.memoryRev > 0L && isGenerationCurrentFast(pollGen)) {
+            if (page.memoryRev > 0L && !hasOnlyAuxiliaryItems && isGenerationCurrentFast(pollGen)) {
                 runCatching { onMemoryRev(page.memoryRev, client) }
             }
             val pageResult = mutex.withLock {
@@ -1037,19 +1453,59 @@ class CloudDialogueCoordinator(
         if (event.kind == PROACTIVE_MESSAGE_KIND) {
             return handleProactiveEventLocked(event, pollGen)
         }
+        // Intercept message_reaction before any causal submission, task update, or memory handling:
+        // reaction events never create chat bubbles, never trigger generation, and never enter memory.
+        if (event.kind == MESSAGE_REACTION_KIND) {
+            return handleReactionEventLocked(event)
+        }
 
         val submission = causalSubmissionLocked(event)
         val resolvedConvId = event.conversationId?.takeIf(String::isNotBlank)
             ?: submission?.conversationId ?: resolveConversationIdLocked(event.topicId, event.workItemId)
+        val resolvedLedger = resolvedEventLedgerId(event)
+        val resolvedReplyTo = event.replyTo?.toMessageReplyToOrNull()
         val now = nextMonotonicTimestampLocked()
 
         when (event.kind) {
             "user_message", "followup" -> {
                 if (submission != null) {
                     if (event.topicId.isNotBlank()) topicToConversation[event.topicId] = submission.conversationId
+                    val originRef = MessageOriginRef(
+                        conversationId = submission.conversationId,
+                        originLedgerId = resolvedLedger,
+                        eventId = event.id,
+                    )
+                    val localMsgId = submission.localMessageId ?: submission.requestId
+                    displayAnchorByMessageId[localMsgId] = originRef
+                    val mergedReplyTo = resolvedReplyTo ?: submission.replyTo
+                    submissionsByRequestId[submission.requestId] = submission.copy(
+                        eventId = submission.eventId ?: event.id,
+                        originRef = originRef,
+                        replyTo = mergedReplyTo,
+                        updatedAtMs = now,
+                    )
+                    richTimelineSink?.bindMessageOrigin(
+                        conversationId = submission.conversationId,
+                        localMessageId = localMsgId,
+                        originRef = originRef,
+                        replyTo = mergedReplyTo,
+                        foldedReactions = foldedReactionMapForTargetLocked(originRef),
+                    )
                 } else if (event.id !in localEchoedEventIds && resolvedConvId != null && event.text.isNotBlank()) {
                     localEchoedEventIds.add(event.id)
-                    timelineSink.appendUserMessage(resolvedConvId, event.text, event.id)
+                    val originRef = MessageOriginRef(
+                        conversationId = resolvedConvId,
+                        originLedgerId = resolvedLedger,
+                        eventId = event.id,
+                    )
+                    richTimelineSink?.appendUserMessageWithMeta(
+                        conversationId = resolvedConvId,
+                        text = event.text,
+                        eventId = event.id,
+                        originRef = originRef,
+                        replyTo = resolvedReplyTo,
+                        initialReactions = foldedReactionMapForTargetLocked(originRef),
+                    ) ?: timelineSink.appendUserMessage(resolvedConvId, event.text, event.id)
                 }
             }
 
@@ -1103,7 +1559,20 @@ class CloudDialogueCoordinator(
                     }
                 }
                 if (resolvedConvId != null && event.text.isNotBlank()) {
-                    timelineSink.appendAssistantReply(
+                    val originRef = MessageOriginRef(
+                        conversationId = resolvedConvId,
+                        originLedgerId = resolvedLedger,
+                        eventId = event.id,
+                    )
+                    richTimelineSink?.appendAssistantReplyWithMeta(
+                        conversationId = resolvedConvId,
+                        text = event.text,
+                        eventId = event.id,
+                        topicId = event.topicId,
+                        originRef = originRef,
+                        replyTo = resolvedReplyTo,
+                        initialReactions = foldedReactionMapForTargetLocked(originRef),
+                    ) ?: timelineSink.appendAssistantReply(
                         conversationId = resolvedConvId,
                         text = event.text,
                         eventId = event.id,
@@ -1223,7 +1692,26 @@ class CloudDialogueCoordinator(
                     }
                 }
                 if (convId != null) {
-                    timelineSink.appendTaskResult(
+                    val originRef = MessageOriginRef(
+                        conversationId = convId,
+                        originLedgerId = resolvedLedger,
+                        eventId = event.id,
+                    )
+                    richTimelineSink?.appendTaskResultWithMeta(
+                        conversationId = convId,
+                        workItemId = workId,
+                        taskTitle = title,
+                        outcome = outcome,
+                        text = event.text,
+                        eventId = event.id,
+                        topicId = event.topicId,
+                        sourceRefs = mergedRefs,
+                        sourcePaths = mergedPaths,
+                        outcomeUnknown = event.outcomeUnknown,
+                        originRef = originRef,
+                        replyTo = resolvedReplyTo,
+                        initialReactions = foldedReactionMapForTargetLocked(originRef),
+                    ) ?: timelineSink.appendTaskResult(
                         conversationId = convId,
                         workItemId = workId,
                         taskTitle = title,
@@ -1291,6 +1779,120 @@ class CloudDialogueCoordinator(
             return ApplyEventOutcome.ProactivePersistFailed(error)
         }
         return ApplyEventOutcome.AppliedProactive
+    }
+
+    private suspend fun handleReactionEventLocked(event: CloudDialogueEvent): ApplyEventOutcome {
+        val payload = event.reaction
+        val target = payload?.target ?: run {
+            val convId = (payload?.targetConversationId ?: event.targetConversationId ?: event.conversationId)
+                ?.trim().orEmpty()
+            val ledgerId = (payload?.targetOriginLedgerId ?: event.targetOriginLedgerId ?: event.originLedgerId ?: event.ledgerId)
+                ?.trim()?.ifEmpty { defaultOriginLedgerId }.orEmpty()
+            val evtId = (payload?.targetEventId ?: event.targetEventId)?.trim().orEmpty()
+            MessageOriginRef(convId, ledgerId, evtId)
+        }
+        if (!target.isValid()) {
+            onDiagnostic("Skipped malformed message_reaction event seq=${event.seq} id=${event.id}")
+            return ApplyEventOutcome.Applied
+        }
+        val actor = normalizeReactionActor(payload?.actor ?: event.actor ?: MESSAGE_REACTION_ACTOR_AGENT)
+        val emoji = (if (payload != null) payload.emoji else event.emoji)?.trim()?.takeIf { it.isNotEmpty() }
+        val updatedAtMs = (payload?.updatedAtMs ?: event.updatedAtMs)?.takeIf { it > 0L } ?: nextMonotonicTimestampLocked()
+        val sourceLedgerId = resolvedEventLedgerId(event)
+        val applied = upsertFoldedReactionLocked(
+            target = target,
+            actor = actor,
+            emoji = emoji,
+            seq = event.seq,
+            updatedAtMs = updatedAtMs,
+            sourceLedgerId = sourceLedgerId,
+            allowEqualSeq = false,
+        )
+        if (!applied) return ApplyEventOutcome.Applied
+
+        val attached = richTimelineSink?.applyMessageReaction(
+            target = target,
+            actor = actor,
+            emoji = emoji,
+            seq = event.seq,
+            updatedAtMs = updatedAtMs,
+            sourceLedgerId = sourceLedgerId,
+        ) == true
+        if (attached && emoji != null) {
+            recentlyAnimatedReactionKeys.add("${target.canonicalKey()}|$actor|${event.seq}")
+            while (recentlyAnimatedReactionKeys.size > MAX_ANIMATED_REACTION_KEYS) {
+                val first = recentlyAnimatedReactionKeys.firstOrNull() ?: break
+                recentlyAnimatedReactionKeys.remove(first)
+            }
+        }
+        return ApplyEventOutcome.Applied
+    }
+
+    private fun resolvedEventLedgerId(event: CloudDialogueEvent): String =
+        event.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: event.ledgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: defaultOriginLedgerId
+
+    private fun resolvedReceiptLedgerId(receipt: CloudDialogueReceipt): String =
+        receipt.originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: receipt.ledgerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: defaultOriginLedgerId
+
+    private fun normalizeReactionActor(raw: String): String = when (raw.trim().lowercase()) {
+        MESSAGE_REACTION_ACTOR_USER -> MESSAGE_REACTION_ACTOR_USER
+        else -> MESSAGE_REACTION_ACTOR_AGENT
+    }
+
+    private fun foldedReactionKey(target: MessageOriginRef, actor: String): String =
+        "${target.canonicalKey()}|$actor"
+
+    private fun foldedReactionMapForTargetLocked(target: MessageOriginRef): Map<String, MessageReactionState> {
+        val out = LinkedHashMap<String, MessageReactionState>()
+        listOf(MESSAGE_REACTION_ACTOR_USER, MESSAGE_REACTION_ACTOR_AGENT).forEach { actor ->
+            val entry = foldedReactions[foldedReactionKey(target, actor)] ?: return@forEach
+            val emoji = entry.emoji?.takeIf { it.isNotBlank() } ?: return@forEach
+            out[actor] = MessageReactionState(
+                emoji = emoji,
+                seq = entry.seq,
+                updatedAtMs = entry.updatedAtMs,
+                sourceLedgerId = entry.sourceLedgerId,
+            )
+        }
+        return out
+    }
+
+    private fun upsertFoldedReactionLocked(
+        target: MessageOriginRef,
+        actor: String,
+        emoji: String?,
+        seq: Long,
+        updatedAtMs: Long,
+        sourceLedgerId: String,
+        allowEqualSeq: Boolean,
+    ): Boolean {
+        val key = foldedReactionKey(target, actor)
+        val existing = foldedReactions[key]
+        if (existing != null) {
+            val sameStream = existing.sourceLedgerId == sourceLedgerId ||
+                existing.sourceLedgerId.isBlank() ||
+                sourceLedgerId.isBlank()
+            val shouldAccept = if (sameStream) {
+                if (allowEqualSeq) seq >= existing.seq else seq > existing.seq
+            } else {
+                // Mirror events across independent ledgers never compare seq numbers.
+                updatedAtMs >= existing.updatedAtMs
+            }
+            if (!shouldAccept) return false
+        }
+        foldedReactions[key] = FoldedReactionEntry(
+            target = target,
+            actor = actor,
+            emoji = emoji,
+            seq = seq,
+            updatedAtMs = updatedAtMs,
+            sourceLedgerId = sourceLedgerId,
+        )
+        return true
     }
 
     private fun resolveConversationIdLocked(
@@ -1428,6 +2030,7 @@ class CloudDialogueCoordinator(
         "input_cancelled",
         "task_result",
         PROACTIVE_MESSAGE_KIND,
+        MESSAGE_REACTION_KIND,
         -> true
         else -> false
     }
@@ -1440,6 +2043,14 @@ class CloudDialogueCoordinator(
         while (localEchoedEventIds.size > MAX_TRACKED_EVENT_IDS) {
             val first = localEchoedEventIds.firstOrNull() ?: break
             localEchoedEventIds.remove(first)
+        }
+        while (displayAnchorByMessageId.size > MAX_TRACKED_DISPLAY_ANCHORS) {
+            val first = displayAnchorByMessageId.keys.firstOrNull() ?: break
+            displayAnchorByMessageId.remove(first)
+        }
+        while (foldedReactions.size > MAX_FOLDED_REACTIONS) {
+            val first = foldedReactions.keys.firstOrNull() ?: break
+            foldedReactions.remove(first)
         }
         pruneSettledHistoryLocked()
     }
@@ -1528,6 +2139,10 @@ class CloudDialogueCoordinator(
         topicToConversation.clear()
         tasksById.clear()
         submissionsByRequestId.clear()
+        displayAnchorByMessageId.clear()
+        foldedReactions.clear()
+        negotiatedFeatures = null
+        recentlyAnimatedReactionKeys.clear()
         lastError = null
     }
 
@@ -1543,6 +2158,9 @@ class CloudDialogueCoordinator(
             topicToConversation = topicToConversation.toMap(),
             tasks = tasksById.values.toList(),
             submissions = submissionsByRequestId.values.toList(),
+            displayAnchorByMessageId = displayAnchorByMessageId.toMap(),
+            foldedReactions = foldedReactions.values.toList(),
+            negotiatedFeatures = negotiatedFeatures?.toList(),
             connectionGeneration = restoredGeneration,
         )
         val pending = PendingPersist(
@@ -1610,12 +2228,17 @@ class CloudDialogueCoordinator(
                 tasks = tasksById.values.sortedByDescending { it.updatedAtMs },
                 submissions = submissionsByRequestId.values.sortedByDescending { it.createdAtMs },
                 lastError = lastError,
+                negotiatedFeatures = negotiatedFeatures,
+                recentlyAnimatedReactionKeys = recentlyAnimatedReactionKeys.toSet(),
             ),
         )
     }
 
     companion object {
         private const val MAX_TRACKED_EVENT_IDS = 1_000
+        private const val MAX_TRACKED_DISPLAY_ANCHORS = 1_000
+        private const val MAX_FOLDED_REACTIONS = 1_000
+        private const val MAX_ANIMATED_REACTION_KEYS = 64
         private const val DEFAULT_PERSIST_COALESCE_WINDOW_MS = 300L
         private const val DEFAULT_MAX_SETTLED_TASKS = 100
         private const val DEFAULT_MAX_SETTLED_SUBMISSIONS = 200

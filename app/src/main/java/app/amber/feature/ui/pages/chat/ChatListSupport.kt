@@ -17,6 +17,10 @@ internal fun Conversation.latestRenderToken(): String {
         append(':')
         append(message.annotations.compactRenderToken())
         append(':')
+        append(message.replyTo?.let { "${it.conversationId}|${it.originLedgerId}|${it.eventId}|${it.unavailable}|${it.preview.hashCode()}" }.orEmpty())
+        append(':')
+        append(message.reactions.entries.sortedBy { it.key }.joinToString(",") { (k, v) -> "$k=${v.emoji}@${v.seq}" })
+        append(':')
         append(message.parts.joinToString(separator = "|") { it.compactRenderToken() })
     }
 }

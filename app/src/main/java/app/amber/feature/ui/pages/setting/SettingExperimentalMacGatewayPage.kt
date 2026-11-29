@@ -383,6 +383,7 @@ private fun GatewayEndpointSettings(
                     )
                 }
                 if (role == GatewayEndpointRole.CLOUD && active) {
+                    item { CloudGatewayHeartbeatSettingsHost(repository, state) }
                     item { CloudEndpointDetail(repository, state, MacGatewayClient::requestCloudDetail) }
                 }
                 if (state.reachable == true) {

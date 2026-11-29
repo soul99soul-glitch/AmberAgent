@@ -243,12 +243,13 @@ class ChatService(
         answer: Boolean = true,
         queueMode: PendingUserMessageMode = PendingUserMessageMode.FOLLOWUP,
         messageId: Uuid = Uuid.random(),
+        replyTo: app.amber.ai.ui.MessageReplyTo? = null,
     ): Boolean {
         val localAsync = localAsyncTaskCoordinator
         if (localAsync != null) {
-            return localAsync.submitMessage(conversationId, content, answer, messageId)
+            return localAsync.submitMessage(conversationId, content, answer, messageId, replyTo)
         }
-        return runCoordinator.sendMessage(conversationId, content, answer, queueMode, messageId)
+        return runCoordinator.sendMessage(conversationId, content, answer, queueMode, messageId, replyTo)
     }
 
     internal suspend fun startTaskMessage(conversationId: Uuid, content: List<UIMessagePart>): ChatTaskRun =
@@ -482,8 +483,10 @@ class ChatService(
     suspend fun deleteMessage(conversationId: Uuid, messageId: Uuid, failIfMissing: Boolean = true) =
         conversationEditor.deleteMessage(conversationId, messageId, failIfMissing)
 
-    suspend fun deleteMessage(conversationId: Uuid, message: UIMessage) =
+    suspend fun deleteMessage(conversationId: Uuid, message: UIMessage) {
         conversationEditor.deleteMessage(conversationId, message.id, failIfMissing = false)
+        conversationStore.markReplyReferencesUnavailable(conversationId, message)
+    }
 
     internal fun createDebugRunTools(settings: Settings): List<Tool> =
         toolCatalogFactory.createDebugRunTools(settings)

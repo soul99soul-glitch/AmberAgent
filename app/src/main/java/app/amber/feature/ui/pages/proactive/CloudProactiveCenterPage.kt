@@ -65,6 +65,7 @@ import app.amber.feature.ui.components.ui.Switch
 import app.amber.feature.ui.components.ui.WorkspaceTopBar
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalNavController
+import app.amber.feature.ui.pages.setting.CloudHeartbeatSettingsCard
 import app.amber.feature.ui.pages.setting.ExperimentNote
 import app.amber.feature.ui.pages.setting.ExperimentSectionCard
 import com.composables.icons.lucide.AlarmClock
@@ -244,6 +245,32 @@ internal fun CloudProactiveCenterBody(
                             onPulseTimeChanged = vm::onPulseTimeChanged,
                             onCommitmentToggle = vm::setCommitmentExtractionEnabled,
                             onSaveTimes = vm::saveScheduleTimes,
+                        )
+                    }
+
+                    // 2b. M3 Heartbeat & Auto-Reaction Settings
+                    item("heartbeat") {
+                        CloudHeartbeatSettingsCard(
+                            restraint = summary.restraint,
+                            customIntervalDraft = state.heartbeatCustomIntervalDraft,
+                            digsDraft = state.heartbeatDigsDraft,
+                            tokensDraft = state.heartbeatTokensDraft,
+                            deliveriesDraft = state.heartbeatDeliveriesDraft,
+                            intervalValidationError = state.heartbeatIntervalValidationError,
+                            limitsValidationError = state.heartbeatLimitsValidationError,
+                            busy = state.mutatingKeys.any {
+                                it == "restraint:heartbeatInterval" ||
+                                    it == "restraint:heartbeatLimits" ||
+                                    it == "restraint:autoReactionEnabled"
+                            },
+                            onSelectPresetInterval = vm::setHeartbeatIntervalMinutes,
+                            onCustomIntervalChanged = vm::onHeartbeatCustomIntervalChanged,
+                            onApplyCustomInterval = vm::applyCustomHeartbeatInterval,
+                            onDigsChanged = vm::onHeartbeatDigsChanged,
+                            onTokensChanged = vm::onHeartbeatTokensChanged,
+                            onDeliveriesChanged = vm::onHeartbeatDeliveriesChanged,
+                            onSaveLimits = vm::saveHeartbeatLimits,
+                            onAutoReactionToggle = vm::setAutoReactionEnabled,
                         )
                     }
 

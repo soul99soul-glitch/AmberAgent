@@ -11,6 +11,7 @@ import app.amber.feature.macgateway.MacGatewayClient
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.ProactiveContract
+import app.amber.feature.macgateway.ProactiveHeartbeatConfig
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +75,8 @@ enum class ProactiveFeature {
     SUMMARY,
     RESTRAINT,
     RESTRAINT_P2,
+    HEARTBEAT,
+    AUTO_REACTION,
     WAKEUPS,
     MONITORS,
     MONITOR_DELIVERY_MODE,
@@ -135,6 +138,12 @@ data class CloudProactiveCenterUiState(
     val quietEndDraft: String = "08:00",
     val pulseTimeDraft: String = "08:30",
     val scheduleValidationError: Boolean = false,
+    val heartbeatCustomIntervalDraft: String = "",
+    val heartbeatDigsDraft: String = ProactiveHeartbeatConfig.DEFAULT_MAX_DIGS_PER_DAY.toString(),
+    val heartbeatTokensDraft: String = ProactiveHeartbeatConfig.DEFAULT_MAX_TOKENS_PER_DAY.toString(),
+    val heartbeatDeliveriesDraft: String = ProactiveHeartbeatConfig.DEFAULT_MAX_DELIVERIES_PER_DAY.toString(),
+    val heartbeatIntervalValidationError: Boolean = false,
+    val heartbeatLimitsValidationError: Boolean = false,
     val githubRepoInput: String = "",
     val githubDeliveryMode: String = ProactiveContract.DELIVERY_MODE_IMMEDIATE,
     val githubValidationError: GithubRepoValidationError? = null,
@@ -231,6 +240,16 @@ internal class ProactiveCenterSession(
                         quietEndDraft = summary.restraint.quietHoursEnd,
                         pulseTimeDraft = summary.restraint.pulseTime,
                         scheduleValidationError = false,
+                        heartbeatCustomIntervalDraft = if (summary.restraint.heartbeatIntervalMinutes > 0) {
+                            summary.restraint.heartbeatIntervalMinutes.toString()
+                        } else {
+                            ""
+                        },
+                        heartbeatDigsDraft = summary.restraint.heartbeatMaxDigsPerDay.toString(),
+                        heartbeatTokensDraft = summary.restraint.heartbeatMaxTokensPerDay.toString(),
+                        heartbeatDeliveriesDraft = summary.restraint.heartbeatMaxDeliveriesPerDay.toString(),
+                        heartbeatIntervalValidationError = false,
+                        heartbeatLimitsValidationError = false,
                     )
                 }
             } catch (error: Throwable) {
@@ -335,6 +354,93 @@ internal class ProactiveCenterSession(
         )
     }
 
+    fun onHeartbeatCustomIntervalChanged(value: String) {
+        _uiState.update { it.copy(heartbeatCustomIntervalDraft = value, heartbeatIntervalValidationError = false) }
+    }
+
+    fun setHeartbeatIntervalMinutes(minutes: Int) {
+        if (!ProactiveHeartbeatConfig.isValidIntervalMinutes(minutes)) {
+            _uiState.update { it.copy(heartbeatIntervalValidationError = true) }
+            return
+        }
+        val current = _uiState.value.summary?.restraint
+        if (current != null && current.heartbeatIntervalMinutes == minutes) {
+            _uiState.update { it.copy(notice = ProactiveCenterNotice.Saved, heartbeatIntervalValidationError = false) }
+            return
+        }
+        patchRestraint(
+            mutationKey = "restraint:heartbeatInterval",
+            patch = CloudProactiveRestraintPatch(heartbeatIntervalMinutes = minutes),
+            feature = ProactiveFeature.HEARTBEAT,
+        )
+    }
+
+    fun applyCustomHeartbeatInterval() {
+        val parsed = _uiState.value.heartbeatCustomIntervalDraft.trim().toIntOrNull()
+        if (parsed == null || !ProactiveHeartbeatConfig.isValidIntervalMinutes(parsed)) {
+            _uiState.update { it.copy(heartbeatIntervalValidationError = true) }
+            return
+        }
+        setHeartbeatIntervalMinutes(parsed)
+    }
+
+    fun onHeartbeatDigsChanged(value: String) {
+        _uiState.update { it.copy(heartbeatDigsDraft = value, heartbeatLimitsValidationError = false) }
+    }
+
+    fun onHeartbeatTokensChanged(value: String) {
+        _uiState.update { it.copy(heartbeatTokensDraft = value, heartbeatLimitsValidationError = false) }
+    }
+
+    fun onHeartbeatDeliveriesChanged(value: String) {
+        _uiState.update { it.copy(heartbeatDeliveriesDraft = value, heartbeatLimitsValidationError = false) }
+    }
+
+    fun saveHeartbeatLimits() {
+        val state = _uiState.value
+        val digs = state.heartbeatDigsDraft.trim().toIntOrNull()
+        val tokens = state.heartbeatTokensDraft.trim().toIntOrNull()
+        val deliveries = state.heartbeatDeliveriesDraft.trim().toIntOrNull()
+        if (digs == null || !ProactiveHeartbeatConfig.isValidMaxDigsPerDay(digs) ||
+            tokens == null || !ProactiveHeartbeatConfig.isValidMaxTokensPerDay(tokens) ||
+            deliveries == null || !ProactiveHeartbeatConfig.isValidMaxDeliveriesPerDay(deliveries)
+        ) {
+            _uiState.update { it.copy(heartbeatLimitsValidationError = true) }
+            return
+        }
+        val current = state.summary?.restraint
+        val patch = CloudProactiveRestraintPatch(
+            heartbeatMaxDigsPerDay = digs.takeIf { current == null || it != current.heartbeatMaxDigsPerDay },
+            heartbeatMaxTokensPerDay = tokens.takeIf { current == null || it != current.heartbeatMaxTokensPerDay },
+            heartbeatMaxDeliveriesPerDay = deliveries.takeIf { current == null || it != current.heartbeatMaxDeliveriesPerDay },
+        )
+        if (patch.heartbeatMaxDigsPerDay == null &&
+            patch.heartbeatMaxTokensPerDay == null &&
+            patch.heartbeatMaxDeliveriesPerDay == null
+        ) {
+            _uiState.update { it.copy(notice = ProactiveCenterNotice.Saved, heartbeatLimitsValidationError = false) }
+            return
+        }
+        patchRestraint(
+            mutationKey = "restraint:heartbeatLimits",
+            patch = patch,
+            feature = ProactiveFeature.HEARTBEAT,
+        )
+    }
+
+    fun setAutoReactionEnabled(enabled: Boolean) {
+        val current = _uiState.value.summary?.restraint
+        if (current != null && current.autoReactionEnabled == enabled) {
+            _uiState.update { it.copy(notice = ProactiveCenterNotice.Saved) }
+            return
+        }
+        patchRestraint(
+            mutationKey = "restraint:autoReactionEnabled",
+            patch = CloudProactiveRestraintPatch(autoReactionEnabled = enabled),
+            feature = ProactiveFeature.AUTO_REACTION,
+        )
+    }
+
     private fun patchRestraint(
         mutationKey: String,
         patch: CloudProactiveRestraintPatch,
@@ -359,6 +465,16 @@ internal class ProactiveCenterSession(
                         quietEndDraft = updated.quietHoursEnd,
                         pulseTimeDraft = updated.pulseTime,
                         scheduleValidationError = false,
+                        heartbeatCustomIntervalDraft = if (updated.heartbeatIntervalMinutes > 0) {
+                            updated.heartbeatIntervalMinutes.toString()
+                        } else {
+                            ""
+                        },
+                        heartbeatDigsDraft = updated.heartbeatMaxDigsPerDay.toString(),
+                        heartbeatTokensDraft = updated.heartbeatMaxTokensPerDay.toString(),
+                        heartbeatDeliveriesDraft = updated.heartbeatMaxDeliveriesPerDay.toString(),
+                        heartbeatIntervalValidationError = false,
+                        heartbeatLimitsValidationError = false,
                         unsupportedFeatures = if (p2IgnoredByServer) {
                             current.unsupportedFeatures + ProactiveFeature.RESTRAINT_P2
                         } else {

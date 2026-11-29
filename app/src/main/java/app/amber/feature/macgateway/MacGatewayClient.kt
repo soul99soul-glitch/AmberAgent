@@ -15,11 +15,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import app.amber.ai.ui.MESSAGE_REACTION_WHITELIST
+import app.amber.ai.ui.MessageOriginRef
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -268,6 +273,18 @@ class MacGatewayClient(
     @Volatile
     private var preferredAddress: String? = null
 
+    /**
+     * Server-echoed intersection of `X-Amber-Dialogue-Features` observed on v2 dialogue
+     * responses. `null` until the first dialogue response arrives; `emptySet()` when an older
+     * server answers without echoing the feature header.
+     */
+    @Volatile
+    var negotiatedDialogueFeatures: Set<String>? = null
+        private set
+
+    fun supportsDialogueFeature(feature: String): Boolean =
+        negotiatedDialogueFeatures?.contains(feature) == true
+
     suspend fun pair(secret: String, deviceName: String): MacGatewayPairResponse =
         decode(send("POST", listOf("v1", "pair"), mapOf("secret" to secret, "platform" to "android", "deviceName" to deviceName)))
 
@@ -359,6 +376,7 @@ class MacGatewayClient(
         requestId: String,
         text: String,
         conversationId: String? = null,
+        replyTo: MessageOriginRef? = null,
     ): CloudDialogueReceipt {
         CloudDialogueContract.requireValidRequestId(requestId)
         CloudDialogueContract.requireValidText(text)
@@ -367,15 +385,19 @@ class MacGatewayClient(
             put("requestId", requestId)
             put("text", text)
             normalizedConversationId?.let { put("conversationId", it) }
+            replyTo?.let { ref ->
+                require(ref.isValid() && !ref.isLocalLedger()) { "invalid cloud replyTo reference" }
+                put("replyTo", ref.toReplyRefWireJson())
+            }
         }
-        return decode(
-            send(
-                method = "POST",
-                segments = listOf("v2", "dialogue", "messages"),
-                body = payload,
-                headers = dialogueHeaders(normalizedConversationId),
-            ),
+        val response = sendWithHeaders(
+            method = "POST",
+            segments = listOf("v2", "dialogue", "messages"),
+            body = payload,
+            headers = dialogueHeaders(normalizedConversationId),
         )
+        recordNegotiatedDialogueFeatures(response.headers)
+        return decode(response.body)
     }
 
     /** `POST /v2/work-items/{id}/inputs` — append a followup input to a specific non-terminal task. */
@@ -384,6 +406,7 @@ class MacGatewayClient(
         requestId: String,
         text: String,
         conversationId: String? = null,
+        replyTo: MessageOriginRef? = null,
     ): CloudDialogueReceipt {
         require(workItemId.isNotBlank()) { "workItemId must not be blank" }
         CloudDialogueContract.requireValidRequestId(requestId)
@@ -393,15 +416,19 @@ class MacGatewayClient(
             put("requestId", requestId)
             put("text", text)
             normalizedConversationId?.let { put("conversationId", it) }
+            replyTo?.let { ref ->
+                require(ref.isValid() && !ref.isLocalLedger()) { "invalid cloud replyTo reference" }
+                put("replyTo", ref.toReplyRefWireJson())
+            }
         }
-        return decode(
-            send(
-                method = "POST",
-                segments = listOf("v2", "work-items", workItemId, "inputs"),
-                body = payload,
-                headers = dialogueHeaders(normalizedConversationId),
-            ),
+        val response = sendWithHeaders(
+            method = "POST",
+            segments = listOf("v2", "work-items", workItemId, "inputs"),
+            body = payload,
+            headers = dialogueHeaders(normalizedConversationId),
         )
+        recordNegotiatedDialogueFeatures(response.headers)
+        return decode(response.body)
     }
 
     /** `POST /v2/work-items/{id}/stop` — physically stop and settle a running task. */
@@ -417,14 +444,14 @@ class MacGatewayClient(
             put("requestId", requestId)
             normalizedConversationId?.let { put("conversationId", it) }
         }
-        return decode(
-            send(
-                method = "POST",
-                segments = listOf("v2", "work-items", workItemId, "stop"),
-                body = payload,
-                headers = dialogueHeaders(normalizedConversationId),
-            ),
+        val response = sendWithHeaders(
+            method = "POST",
+            segments = listOf("v2", "work-items", workItemId, "stop"),
+            body = payload,
+            headers = dialogueHeaders(normalizedConversationId),
         )
+        recordNegotiatedDialogueFeatures(response.headers)
+        return decode(response.body)
     }
 
     /** `GET /v2/dialogue/receipts/{requestId}` — query receipt state (`received`/`consumed`/`cancelled`) and `workItemIds`. */
@@ -434,13 +461,13 @@ class MacGatewayClient(
     ): CloudDialogueReceipt {
         CloudDialogueContract.requireValidRequestId(requestId)
         val normalizedConversationId = CloudDialogueContract.normalizeConversationId(conversationId)
-        return decode(
-            send(
-                method = "GET",
-                segments = listOf("v2", "dialogue", "receipts", requestId),
-                headers = dialogueHeaders(normalizedConversationId),
-            ),
+        val response = sendWithHeaders(
+            method = "GET",
+            segments = listOf("v2", "dialogue", "receipts", requestId),
+            headers = dialogueHeaders(normalizedConversationId),
         )
+        recordNegotiatedDialogueFeatures(response.headers)
+        return decode(response.body)
     }
 
     /** `GET /v2/dialogue/events?after={after}&limit={limit}` — poll incremental dialogue timeline events. */
@@ -452,18 +479,79 @@ class MacGatewayClient(
         require(after >= 0L) { "after cursor must be non-negative" }
         val clampedLimit = limit.coerceIn(1, 100)
         val normalizedConversationId = CloudDialogueContract.normalizeConversationId(conversationId)
-        return decode(
-            send(
-                method = "GET",
-                segments = listOf("v2", "dialogue", "events"),
-                queryParameters = mapOf("after" to after.toString(), "limit" to clampedLimit.toString()),
-                headers = dialogueHeaders(normalizedConversationId),
-            ),
+        val response = sendWithHeaders(
+            method = "GET",
+            segments = listOf("v2", "dialogue", "events"),
+            queryParameters = mapOf("after" to after.toString(), "limit" to clampedLimit.toString()),
+            headers = dialogueHeaders(normalizedConversationId),
         )
+        recordNegotiatedDialogueFeatures(response.headers)
+        return decode(response.body)
+    }
+
+    /**
+     * `PUT /v2/dialogue/messages/{eventId}/reaction` — set or withdraw the authenticated user's
+     * reaction on a canonical message anchor. Pass `emoji = null` to withdraw.
+     */
+    suspend fun putReaction(
+        target: MessageOriginRef,
+        requestId: String,
+        baseSeq: Long,
+        emoji: String?,
+    ): CloudDialogueReactionResult {
+        require(target.isValid() && !target.isLocalLedger()) { "invalid cloud reaction target" }
+        val validEventId = ProactiveContract.requireValidResourceId(target.eventId, "eventId")
+        CloudDialogueContract.requireValidRequestId(requestId)
+        require(baseSeq >= 0L) { "baseSeq must be non-negative" }
+        val normalizedEmoji = emoji?.trim()?.takeIf { it.isNotEmpty() }
+        if (normalizedEmoji != null) {
+            require(normalizedEmoji in MESSAGE_REACTION_WHITELIST) {
+                "emoji must be in allowed reaction whitelist"
+            }
+        }
+        val normalizedConversationId = CloudDialogueContract.normalizeConversationId(target.conversationId)
+            ?: throw MacGatewayException.Server("invalid_request")
+        val payload = buildMap<String, Any> {
+            put("conversationId", normalizedConversationId)
+            put("originLedgerId", target.originLedgerId.trim())
+            put("requestId", requestId)
+            put("baseSeq", baseSeq)
+            put("emoji", normalizedEmoji?.let(::JsonPrimitive) ?: JsonNull)
+        }
+        val response = sendWithHeaders(
+            method = "PUT",
+            segments = listOf("v2", "dialogue", "messages", validEventId, "reaction"),
+            body = payload,
+            headers = dialogueHeaders(normalizedConversationId),
+        )
+        recordNegotiatedDialogueFeatures(response.headers)
+        return decode(response.body)
+    }
+
+    /** Decodes the authoritative current reaction state returned in a 409 Conflict body. */
+    fun decodeReactionConflictCurrent(conflict: MacGatewayException.Conflict): CloudDialogueReactionResult? {
+        val raw = conflict.rawBody?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching {
+            val obj = MacGatewayJson.parseToJsonElement(raw).jsonObject
+            val candidate = obj["current"] ?: obj
+            MacGatewayJson.decodeFromJsonElement(CloudDialogueReactionResult.serializer(), candidate)
+        }.getOrNull()
+    }
+
+    private fun MessageOriginRef.toReplyRefWireJson(): JsonObject = buildJsonObject {
+        put("conversationId", conversationId.trim())
+        put("originLedgerId", originLedgerId.trim())
+        put("eventId", eventId.trim())
+    }
+
+    private fun recordNegotiatedDialogueFeatures(headers: okhttp3.Headers) {
+        val raw = headers[CloudDialogueContract.FEATURES_HEADER]
+        negotiatedDialogueFeatures = CloudDialogueContract.parseSupportedFeaturesHeader(raw)
     }
 
     private fun dialogueHeaders(conversationId: String?): Map<String, String> = buildMap {
         put(CloudDialogueContract.VERSION_HEADER, CloudDialogueContract.VERSION)
+        put(CloudDialogueContract.FEATURES_HEADER, CloudDialogueContract.CLIENT_SUPPORTED_FEATURES_HEADER)
         conversationId?.let { put(CloudDialogueContract.CONVERSATION_HEADER, it) }
     }
 
@@ -588,17 +676,9 @@ class MacGatewayClient(
         ).restraint
     }
 
-    /** `PATCH /v2/proactive/restraint` — partially update quiet hours, daily cap, pulse, or commitment settings. */
+    /** `PATCH /v2/proactive/restraint` — partially update restraint, heartbeat, or auto-reaction settings (changed keys only). */
     suspend fun proactivePatchRestraint(patch: CloudProactiveRestraintPatch): CloudProactiveRestraintSnapshot {
-        val payload = buildMap<String, Any> {
-            patch.quietHoursEnabled?.let { put("quietHoursEnabled", it) }
-            patch.quietHoursStart?.let { put("quietHoursStart", it) }
-            patch.quietHoursEnd?.let { put("quietHoursEnd", it) }
-            patch.dailyMaxPushes?.let { put("dailyMaxPushes", it) }
-            patch.pulseEnabled?.let { put("pulseEnabled", it) }
-            patch.pulseTime?.let { put("pulseTime", it) }
-            patch.commitmentExtractionEnabled?.let { put("commitmentExtractionEnabled", it) }
-        }
+        val payload = ProactiveHeartbeatConfig.buildRestraintPatchPayload(patch)
         return decode<ProactiveRestraintEnvelopeDto>(
             send(
                 method = "PATCH",
@@ -733,6 +813,11 @@ class MacGatewayClient(
     private inline fun <reified T> decode(text: String): T =
         runCatching { MacGatewayJson.decodeFromString<T>(text) }.getOrElse { throw MacGatewayException.InvalidResponse() }
 
+    private data class HttpResponsePayload(
+        val body: String,
+        val headers: okhttp3.Headers,
+    )
+
     private suspend fun send(
         method: String,
         segments: List<String>,
@@ -742,7 +827,27 @@ class MacGatewayClient(
         headers: Map<String, String> = emptyMap(),
         singleAttempt: Boolean = false,
         requireFixedPeer: Boolean = false,
-    ): String =
+    ): String = sendWithHeaders(
+        method = method,
+        segments = segments,
+        body = body,
+        rawJsonBody = rawJsonBody,
+        queryParameters = queryParameters,
+        headers = headers,
+        singleAttempt = singleAttempt,
+        requireFixedPeer = requireFixedPeer,
+    ).body
+
+    private suspend fun sendWithHeaders(
+        method: String,
+        segments: List<String>,
+        body: Map<String, Any>? = null,
+        rawJsonBody: String? = null,
+        queryParameters: Map<String, String> = emptyMap(),
+        headers: Map<String, String> = emptyMap(),
+        singleAttempt: Boolean = false,
+        requireFixedPeer: Boolean = false,
+    ): HttpResponsePayload =
         withContext(Dispatchers.IO) {
             val requestBody = rawJsonBody?.toRequestBody("application/json".toMediaType())
                 ?: body?.let { map ->
@@ -784,8 +889,8 @@ class MacGatewayClient(
                         headers.forEach { (key, value) -> header(key, value) }
                     }
                     .build()
-                val (code, text) = try {
-                    transport.newCall(request).execute().use { it.code to it.body.string() }
+                val (code, text, responseHeaders) = try {
+                    transport.newCall(request).execute().use { Triple(it.code, it.body.string(), it.headers) }
                 } catch (error: IOException) {
                     if (generateSequence<Throwable>(error) { it.cause }.any { it is PinMismatchException }) sawPinMismatch = true
                     continue
@@ -796,7 +901,7 @@ class MacGatewayClient(
                 } else null
                 val errorMessage = errorJson?.get("error")?.jsonPrimitive?.content
                 when {
-                    code in 200..299 -> return@withContext text
+                    code in 200..299 -> return@withContext HttpResponsePayload(text, responseHeaders)
                     code == 401 -> throw MacGatewayException.Unauthorized()
                     code == 403 -> throw MacGatewayException.Forbidden(
                         code = errorMessage ?: "HTTP 403",

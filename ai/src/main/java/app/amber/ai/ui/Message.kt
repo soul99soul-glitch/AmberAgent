@@ -27,6 +27,69 @@ internal const val STREAM_TOOL_INDEX_METADATA_KEY = "stream_tool_index"
 internal const val STREAM_TOOL_ARGS_REPLACE_METADATA_KEY = "stream_tool_args_replace"
 internal const val STREAM_TOOL_FALLBACK_ID_METADATA_KEY = "stream_tool_fallback_id"
 
+const val LOCAL_ORIGIN_LEDGER_ID = "local"
+const val DEFAULT_CLOUD_ORIGIN_LEDGER_ID = "cloud-main"
+const val DEFAULT_MAC_ORIGIN_LEDGER_ID = "mac-main"
+const val MESSAGE_REACTION_ACTOR_USER = "user"
+const val MESSAGE_REACTION_ACTOR_AGENT = "agent"
+val MESSAGE_REACTION_WHITELIST: List<String> = listOf("👍", "🫶", "🎉", "❤️")
+
+/**
+ * Canonical cross-device message anchor `(conversationId, originLedgerId, eventId)` within
+ * an authenticated owner/gateway scope. Persisted directly on [UIMessage] so display UUID
+ * alignment survives Room reloads without guessing by text, time, or list index.
+ */
+@Immutable
+@Serializable
+data class MessageOriginRef(
+    val conversationId: String,
+    val originLedgerId: String,
+    val eventId: String,
+) {
+    fun canonicalKey(): String = "$conversationId|$originLedgerId|$eventId"
+
+    fun isLocalLedger(): Boolean = originLedgerId == LOCAL_ORIGIN_LEDGER_ID
+
+    fun isValid(): Boolean =
+        conversationId.isNotBlank() && originLedgerId.isNotBlank() && eventId.isNotBlank()
+}
+
+/**
+ * Structured quote-reply reference attached to a message. Stored as an independent optional
+ * field on [UIMessage] rather than a sealed [UIMessageAnnotation] subtype so older/newer JSON
+ * round-trips cleanly in-place without Room schema migration.
+ */
+@Immutable
+@Serializable
+data class MessageReplyTo(
+    val conversationId: String,
+    val originLedgerId: String,
+    val eventId: String,
+    val role: String = "user",
+    val preview: String = "",
+    val unavailable: Boolean = false,
+) {
+    fun toOriginRef(): MessageOriginRef = MessageOriginRef(
+        conversationId = conversationId,
+        originLedgerId = originLedgerId,
+        eventId = eventId,
+    )
+
+    fun asUnavailable(): MessageReplyTo = copy(preview = "", unavailable = true)
+}
+
+/**
+ * Current reaction state for one `(target, actor)` pair (`actor` is `"user"` or `"agent"`).
+ */
+@Immutable
+@Serializable
+data class MessageReactionState(
+    val emoji: String,
+    val seq: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val sourceLedgerId: String = "",
+)
+
 // 公共消息抽象, 具体的Provider实现会转换为API接口需要的DTO
 //
 // @Immutable: every constructor property is a val and either a primitive,
@@ -48,7 +111,10 @@ data class UIMessage(
     val finishedAt: LocalDateTime? = null,
     val modelId: Uuid? = null,
     val usage: TokenUsage? = null,
-    val translation: String? = null
+    val translation: String? = null,
+    val originRef: MessageOriginRef? = null,
+    val replyTo: MessageReplyTo? = null,
+    val reactions: Map<String, MessageReactionState> = emptyMap(),
 ) {
     private fun appendChunk(chunk: MessageChunk): UIMessage {
         val choice = chunk.choices.getOrNull(0)

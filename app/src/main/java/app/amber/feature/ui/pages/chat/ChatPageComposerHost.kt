@@ -253,6 +253,18 @@ internal fun ChatPageComposerHost(
         }
     }
     val hasRemoteFollowupTarget by remoteFollowupTargetFlow.collectAsStateWithLifecycle(initialValue = false)
+    val remoteSupportsReplyRefFlow = remember(macGatewayRepository, activeDialogueRole) {
+        if (activeDialogueRole != null) {
+            macGatewayRepository.slot(activeDialogueRole).cloudDialogueState
+                .map { it.supportsReplyRef }
+                .distinctUntilChanged()
+        } else {
+            kotlinx.coroutines.flow.flowOf(false)
+        }
+    }
+    val remoteSupportsReplyRef by remoteSupportsReplyRefFlow.collectAsStateWithLifecycle(
+        initialValue = activeDialogueRole?.let { macGatewayRepository.slot(it).cloudDialogueState.value.supportsReplyRef } == true,
+    )
     val composerPlaceholderOverride = remember(activeDialogueRole, hasRemoteFollowupTarget, localComposerPlaceholder) {
         resolveComposerPlaceholder(
             dialogueRole = activeDialogueRole,
@@ -358,6 +370,26 @@ internal fun ChatPageComposerHost(
             ChatConfigurationHint(
                 issue = visibleConfigurationIssue,
                 onConfigure = onConfigureModel,
+            )
+        }
+        inputState.replyDraft?.let { replyDraft ->
+            val guard = evaluateReplySendGuard(
+                draft = replyDraft,
+                conversationId = conversation.id.toString(),
+                isCloudHost = activeDialogueRole != null,
+                cloudSupportsReplyRef = remoteSupportsReplyRef,
+            )
+            val warningText = when (guard) {
+                ReplySendGuardResult.BLOCKED_LOCAL_QUOTE_ON_CLOUD ->
+                    stringResource(R.string.chat_reply_cloud_local_blocked)
+                ReplySendGuardResult.BLOCKED_CLOUD_SERVER_UNSUPPORTED ->
+                    stringResource(R.string.chat_reply_cloud_unsupported)
+                else -> null
+            }
+            app.amber.feature.ui.components.message.ChatReplyDraftBar(
+                draft = replyDraft,
+                warningText = warningText,
+                onCancel = { inputState.replyDraft = null },
             )
         }
         ChatInput(

@@ -35,9 +35,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.ProactiveCard
@@ -235,6 +238,22 @@ internal fun TimelineProactiveCardItem(
                 muteHours = DEFAULT_MUTE_HOURS,
             ) ?: false
         },
+        onPositiveReaction = { target ->
+            repository?.sendFeedback(
+                gatewayId = target.gatewayId,
+                deviceId = target.deviceId,
+                signalId = target.signalId,
+                action = ProactiveFeedbackAction.OPENED,
+            ) ?: false
+        },
+        onNegativeReaction = { target ->
+            repository?.sendFeedback(
+                gatewayId = target.gatewayId,
+                deviceId = target.deviceId,
+                signalId = target.signalId,
+                action = ProactiveFeedbackAction.DISMISS,
+            ) ?: false
+        },
     )
 
     val fallbackSignal = localDetailSignalId
@@ -258,6 +277,8 @@ fun ProactiveCardView(
     onAct: (suspend (ProactiveCard) -> Boolean)? = null,
     onSnooze: (suspend (ProactiveCard) -> Boolean)? = null,
     onMute: (suspend (ProactiveCard) -> Boolean)? = null,
+    onPositiveReaction: (suspend (ProactiveCard) -> Boolean)? = null,
+    onNegativeReaction: (suspend (ProactiveCard) -> Boolean)? = null,
 ) {
     val presentation = remember(card) { ProactiveCardPresentationMapper.map(card) }
     val chatTheme = LocalChatTheme.current
@@ -267,6 +288,9 @@ fun ProactiveCardView(
 
     var pendingAction by remember(card.eventId) { mutableStateOf<ProactiveCardActionKind?>(null) }
     var lastOutcome by remember(card.eventId) { mutableStateOf<ProactiveCardActionOutcome?>(null) }
+    var selectedReactionEmoji by remember(card.signalId) { mutableStateOf<String?>(null) }
+    var submittedFeedbackActions by remember(card.signalId) { mutableStateOf(emptySet<String>()) }
+    var reactionWithdrawnNoteVisible by remember(card.signalId) { mutableStateOf(false) }
 
     val sourceBadgeText = localizedSourceLabel(presentation)
     val borderColor = if (presentation.isUrgent) {
@@ -537,6 +561,96 @@ fun ProactiveCardView(
                             }
                         }
                     }
+                }
+            }
+
+            // Explicit 👍 / 👎 quick feedback reactions (idempotent once per signalId; withdrawing only updates display).
+            if (onPositiveReaction != null || onNegativeReaction != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val thumbsUpA11y = stringResource(R.string.proactive_reaction_positive_a11y)
+                    val thumbsDownA11y = stringResource(R.string.proactive_reaction_negative_a11y)
+                    if (onPositiveReaction != null) {
+                        val selected = selectedReactionEmoji == "👍"
+                        Surface(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 36.dp)
+                                .semantics { contentDescription = thumbsUpA11y }
+                                .testTag("proactive-card-react-up")
+                                .clickable(role = Role.Button) {
+                                    if (selected) {
+                                        selectedReactionEmoji = null
+                                        reactionWithdrawnNoteVisible = true
+                                    } else {
+                                        selectedReactionEmoji = "👍"
+                                        reactionWithdrawnNoteVisible = false
+                                        if ("positive" !in submittedFeedbackActions) {
+                                            submittedFeedbackActions = submittedFeedbackActions + "positive"
+                                            scope.launch { runCatching { onPositiveReaction(card) } }
+                                        }
+                                    }
+                                },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (selected) chatTheme.accentTint else chatTheme.surface,
+                            border = BorderStroke(
+                                width = 0.8.dp,
+                                color = if (selected) chatTheme.accent else chatTheme.surfaceEdge,
+                            ),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(text = "👍", fontSize = 14.sp)
+                            }
+                        }
+                    }
+                    if (onNegativeReaction != null) {
+                        val selected = selectedReactionEmoji == "👎"
+                        Surface(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 36.dp)
+                                .semantics { contentDescription = thumbsDownA11y }
+                                .testTag("proactive-card-react-down")
+                                .clickable(role = Role.Button) {
+                                    if (selected) {
+                                        selectedReactionEmoji = null
+                                        reactionWithdrawnNoteVisible = true
+                                    } else {
+                                        selectedReactionEmoji = "👎"
+                                        reactionWithdrawnNoteVisible = false
+                                        if ("negative" !in submittedFeedbackActions) {
+                                            submittedFeedbackActions = submittedFeedbackActions + "negative"
+                                            scope.launch { runCatching { onNegativeReaction(card) } }
+                                        }
+                                    }
+                                },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (selected) scheme.errorContainer else chatTheme.surface,
+                            border = BorderStroke(
+                                width = 0.8.dp,
+                                color = if (selected) scheme.error.copy(alpha = 0.5f) else chatTheme.surfaceEdge,
+                            ),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(text = "👎", fontSize = 14.sp)
+                            }
+                        }
+                    }
+                }
+                if (reactionWithdrawnNoteVisible) {
+                    Text(
+                        text = stringResource(R.string.proactive_reaction_withdrawn_note),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.ink3,
+                        modifier = Modifier.testTag("proactive-card-react-withdrawn-note"),
+                    )
                 }
             }
         }

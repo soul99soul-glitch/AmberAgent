@@ -191,11 +191,17 @@ class LocalAsyncTaskCoordinator(
         content: List<UIMessagePart>,
         answer: Boolean = true,
         messageId: Uuid = Uuid.random(),
+        replyTo: app.amber.ai.ui.MessageReplyTo? = null,
     ): Boolean {
         if (content.isEmptyInputMessage()) return false
 
         val processed = userInputPreprocessor.process(content)
-        val userMessage = UIMessage(id = messageId, role = MessageRole.USER, parts = processed)
+        val userMessage = UIMessage(
+            id = messageId,
+            role = MessageRole.USER,
+            parts = processed,
+            replyTo = replyTo,
+        )
         val userNode = userMessage.toMessageNode()
         val userText = userMessage.toText().trim()
         val hasNonTextParts = processed.any { it !is UIMessagePart.Text }

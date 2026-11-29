@@ -99,4 +99,46 @@
     <string name="proactive_center_confirm_delete_monitor">確定刪除監控「%1$s」嗎？</string>
     <string name="proactive_center_confirm_delete_webhook">確定刪除 Webhook「%1$s」嗎？</string>
     <string name="proactive_center_cancel">取消</string>
+
+    <!-- M3 日常引用回覆與氣泡表情 -->
+    <string name="chat_reply_action">引用回覆</string>
+    <string name="chat_reply_role_user">你</string>
+    <string name="chat_reply_role_assistant">Amber</string>
+    <string name="chat_reply_draft_title">回覆 %1$s</string>
+    <string name="chat_reply_cancel_a11y">取消引用</string>
+    <string name="chat_reply_unavailable">原訊息不可用</string>
+    <string name="chat_reply_unloaded_preview_hint">短預覽（原訊息不在目前載入視窗）</string>
+    <string name="chat_reply_card_a11y">引用 %1$s：%2$s</string>
+    <string name="chat_reply_cloud_local_blocked">此本機訊息尚未同步到雲端，請先取消引用後再傳送。</string>
+    <string name="chat_reply_cloud_unsupported">目前雲端版本暫不支援引用回覆，請先取消引用後再傳送。</string>
+    <string name="chat_reaction_add_a11y">回應 %1$s</string>
+    <string name="chat_reaction_withdraw_a11y">撤回 %1$s 回應</string>
+    <string name="chat_reaction_a11y_agent">Amber 對這則訊息回應了 %1$s</string>
+    <string name="chat_reaction_a11y_user">你對這則訊息回應了 %1$s</string>
+    <string name="chat_reaction_a11y_both">你和 Amber 對這則訊息回應了 %1$s</string>
+    <string name="chat_reaction_failed">更新表情回應失敗，請檢查網路連線後重試。</string>
+    <string name="proactive_reaction_positive_a11y">覺得這則主動提醒有幫助</string>
+    <string name="proactive_reaction_negative_a11y">減少這類主動提醒</string>
+    <string name="proactive_reaction_withdrawn_note">已撤回表情顯示，不會自動解除已執行的靜音規則。</string>
+
+    <!-- M3 心跳與自動表情設定 -->
+    <string name="proactive_heartbeat_section">心跳檢查與自動表情</string>
+    <string name="proactive_heartbeat_interval_title">心跳檢查間隔</string>
+    <string name="proactive_heartbeat_interval_desc">背景跟進的檢查資格間隔（設為關閉即停用心跳）</string>
+    <string name="proactive_heartbeat_off">關閉</string>
+    <string name="proactive_heartbeat_minutes">%1$d 分鐘</string>
+    <string name="proactive_heartbeat_recommended">%1$d 分鐘（推薦）</string>
+    <string name="proactive_heartbeat_custom_label">自訂間隔（15–1440 分鐘）</string>
+    <string name="proactive_heartbeat_custom_apply">套用</string>
+    <string name="proactive_heartbeat_custom_invalid">請輸入 0（關閉）或 15–1440 之間的整數</string>
+    <string name="proactive_heartbeat_digs_label">每日檢查上限（0–48）</string>
+    <string name="proactive_heartbeat_digs_usage">今日已檢查 %1$d / %2$d 次</string>
+    <string name="proactive_heartbeat_tokens_label">每日 Token 上限（0–500,000）</string>
+    <string name="proactive_heartbeat_tokens_usage">今日已用 %1$d / %2$d tokens</string>
+    <string name="proactive_heartbeat_deliveries_label">每日補充上限（0–5）</string>
+    <string name="proactive_heartbeat_deliveries_usage">今日已補充 %1$d / %2$d 則</string>
+    <string name="proactive_heartbeat_save_limits">儲存上限</string>
+    <string name="proactive_heartbeat_limits_invalid">上限範圍：檢查 0–48、Token 0–500,000、補充 0–5</string>
+    <string name="proactive_auto_reaction_title">Agent 自動氣泡表情</string>
+    <string name="proactive_auto_reaction_desc">克制檔：最近 5 則主人訊息至多回應 1 次，僅在明確社交輪次觸發，保留文字回覆</string>
 </resources>

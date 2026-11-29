@@ -1,6 +1,11 @@
 package app.amber.feature.macgateway
 
 import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.DEFAULT_MAC_ORIGIN_LEDGER_ID
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReactionState
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
@@ -16,11 +21,17 @@ internal val GatewayEndpointRole.dialogueSourceKey: String
         GatewayEndpointRole.MAC -> "mac"
     }
 
+internal val GatewayEndpointRole.defaultOriginLedgerId: String
+    get() = when (this) {
+        GatewayEndpointRole.CLOUD -> DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+        GatewayEndpointRole.MAC -> DEFAULT_MAC_ORIGIN_LEDGER_ID
+    }
+
 /**
  * Receiving sink for conversation timeline entries produced by Cloud Dialogue v1.
  *
  * Only `user_message` / `followup`, `assistant_reply`, and `task_result` enter the conversation
- * timeline; `process_event` never enters the timeline or creates per-tool cards.
+ * timeline; `process_event` and `message_reaction` never create new chat bubbles.
  */
 interface CloudDialogueTimelineSink {
     fun scopedToHost(hostRole: GatewayEndpointRole): CloudDialogueTimelineSink = this
@@ -72,22 +83,107 @@ interface CloudDialogueTimelineSink {
     }
 }
 
+/**
+ * Extended timeline sink supporting M3 canonical anchors (`originRef`), structured quote replies
+ * (`replyTo`), and incremental/folded bubble reactions (`reactions`). Kept as a sub-interface so
+ * legacy Kotlin interface delegates (`by CloudDialogueTimelineSink.NoOp`) never bypass overrides.
+ */
+interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
+    suspend fun appendUserMessageWithMeta(
+        conversationId: String,
+        text: String,
+        eventId: String? = null,
+        originRef: MessageOriginRef? = null,
+        replyTo: MessageReplyTo? = null,
+        initialReactions: Map<String, MessageReactionState> = emptyMap(),
+    )
+
+    suspend fun appendLocalUserMessageWithMeta(
+        conversationId: String,
+        text: String,
+        eventId: String?,
+        requestId: String,
+        originRef: MessageOriginRef? = null,
+        replyTo: MessageReplyTo? = null,
+    ): String
+
+    suspend fun appendAssistantReplyWithMeta(
+        conversationId: String,
+        text: String,
+        eventId: String,
+        topicId: String,
+        originRef: MessageOriginRef? = null,
+        replyTo: MessageReplyTo? = null,
+        initialReactions: Map<String, MessageReactionState> = emptyMap(),
+    )
+
+    suspend fun appendTaskResultWithMeta(
+        conversationId: String,
+        workItemId: String,
+        taskTitle: String?,
+        outcome: String?,
+        text: String,
+        eventId: String,
+        topicId: String,
+        sourceRefs: List<String> = emptyList(),
+        sourcePaths: List<String> = emptyList(),
+        outcomeUnknown: Boolean = false,
+        originRef: MessageOriginRef? = null,
+        replyTo: MessageReplyTo? = null,
+        initialReactions: Map<String, MessageReactionState> = emptyMap(),
+    )
+
+    suspend fun bindMessageOrigin(
+        conversationId: String,
+        localMessageId: String,
+        originRef: MessageOriginRef,
+        replyTo: MessageReplyTo? = null,
+        foldedReactions: Map<String, MessageReactionState> = emptyMap(),
+    ): Boolean
+
+    suspend fun applyMessageReaction(
+        target: MessageOriginRef,
+        actor: String,
+        emoji: String?,
+        seq: Long,
+        updatedAtMs: Long,
+        sourceLedgerId: String = "",
+    ): Boolean
+
+    suspend fun reconcileFoldedReactions(
+        conversationId: String,
+        foldedByCanonicalKey: Map<String, Map<String, MessageReactionState>>,
+    ): Boolean
+}
+
 class ConversationStoreCloudDialogueSink(
     private val conversationStore: ConversationStore,
     private val hostRole: GatewayEndpointRole = GatewayEndpointRole.CLOUD,
-) : CloudDialogueTimelineSink {
+) : RichCloudDialogueTimelineSink {
     override fun scopedToHost(hostRole: GatewayEndpointRole): CloudDialogueTimelineSink =
         if (this.hostRole == hostRole) this else ConversationStoreCloudDialogueSink(conversationStore, hostRole)
 
     private val hostSourceAnnotations: List<UIMessageAnnotation>
         get() = listOf(UIMessageAnnotation.DialogueHostSource(hostRole.dialogueSourceKey))
 
-    private fun deterministicEventMessageId(kind: String, key: String?): Uuid {
+    private fun deterministicEventMessageId(
+        kind: String,
+        key: String?,
+        originLedgerId: String? = null,
+    ): Uuid {
         val trimmed = key?.trim().orEmpty()
         if (trimmed.isEmpty()) return Uuid.random()
-        val parsed = runCatching { Uuid.parse(trimmed) }.getOrNull()
-        if (parsed != null) return parsed
-        val seed = "amber-remote-dialogue:${hostRole.dialogueSourceKey}:$kind:$trimmed"
+        val ledger = originLedgerId?.trim().orEmpty()
+        val isCustomLedger = ledger.isNotEmpty() && ledger != hostRole.defaultOriginLedgerId
+        if (!isCustomLedger) {
+            val parsed = runCatching { Uuid.parse(trimmed) }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        val seed = if (isCustomLedger) {
+            "amber-remote-dialogue:${hostRole.dialogueSourceKey}:$ledger:$kind:$trimmed"
+        } else {
+            "amber-remote-dialogue:${hostRole.dialogueSourceKey}:$kind:$trimmed"
+        }
         return Uuid.parse(UUID.nameUUIDFromBytes(seed.toByteArray(Charsets.UTF_8)).toString())
     }
 
@@ -95,27 +191,74 @@ class ConversationStoreCloudDialogueSink(
         conversationId: String,
         text: String,
         eventId: String?,
+    ) = appendUserMessageWithMeta(conversationId, text, eventId)
+
+    override suspend fun appendUserMessageWithMeta(
+        conversationId: String,
+        text: String,
+        eventId: String?,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+        initialReactions: Map<String, MessageReactionState>,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
-        appendUserNode(uuid, text, deterministicEventMessageId("user", eventId))
+        val messageId = deterministicEventMessageId("user", eventId, originRef?.originLedgerId)
+        appendUserNode(
+            conversationId = uuid,
+            text = text,
+            messageId = messageId,
+            originRef = originRef,
+            replyTo = replyTo,
+            initialReactions = initialReactions,
+        )
     }
 
     override suspend fun appendLocalUserMessage(conversationId: String, text: String, eventId: String?, requestId: String) {
-        val messageId = runCatching { Uuid.parse(requestId) }.getOrElse {
-            deterministicEventMessageId("local-user", requestId.ifBlank { eventId })
-        }
-        ChatSendTransitionTracker.markSentUserMessage(conversationId, messageId.toString())
-        check(appendUserNode(Uuid.parse(conversationId), text, messageId)) {
-            "The conversation changed before the message could be saved."
-        }
+        appendLocalUserMessageWithMeta(conversationId, text, eventId, requestId)
     }
 
-    private suspend fun appendUserNode(conversationId: Uuid, text: String, messageId: Uuid): Boolean {
+    override suspend fun appendLocalUserMessageWithMeta(
+        conversationId: String,
+        text: String,
+        eventId: String?,
+        requestId: String,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+    ): String {
+        val messageId = runCatching { Uuid.parse(requestId) }.getOrElse {
+            deterministicEventMessageId("local-user", requestId.ifBlank { eventId }, originRef?.originLedgerId)
+        }
+        ChatSendTransitionTracker.markSentUserMessage(conversationId, messageId.toString())
+        check(
+            appendUserNode(
+                conversationId = Uuid.parse(conversationId),
+                text = text,
+                messageId = messageId,
+                originRef = originRef,
+                replyTo = replyTo,
+            ),
+        ) {
+            "The conversation changed before the message could be saved."
+        }
+        return messageId.toString()
+    }
+
+    private suspend fun appendUserNode(
+        conversationId: Uuid,
+        text: String,
+        messageId: Uuid,
+        originRef: MessageOriginRef? = null,
+        replyTo: MessageReplyTo? = null,
+        initialReactions: Map<String, MessageReactionState> = emptyMap(),
+    ): Boolean {
         val node = UIMessage(
             id = messageId,
             role = MessageRole.USER,
             parts = listOf(UIMessagePart.Text(text)),
             annotations = hostSourceAnnotations,
+            originRef = originRef,
+            replyTo = replyTo,
+            reactions = initialReactions,
         ).toMessageNode()
         return conversationStore.appendCloudDialogueNode(
             conversationId = conversationId,
@@ -129,14 +272,27 @@ class ConversationStoreCloudDialogueSink(
         text: String,
         eventId: String,
         topicId: String,
+    ) = appendAssistantReplyWithMeta(conversationId, text, eventId, topicId)
+
+    override suspend fun appendAssistantReplyWithMeta(
+        conversationId: String,
+        text: String,
+        eventId: String,
+        topicId: String,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+        initialReactions: Map<String, MessageReactionState>,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
-        val messageId = deterministicEventMessageId("assistant", eventId)
+        val messageId = deterministicEventMessageId("assistant", eventId, originRef?.originLedgerId)
         val node = UIMessage(
             id = messageId,
             role = MessageRole.ASSISTANT,
             parts = listOf(UIMessagePart.Text(text)),
             annotations = hostSourceAnnotations,
+            originRef = originRef,
+            replyTo = replyTo,
+            reactions = initialReactions,
         ).toMessageNode()
         if (conversationStore.appendCloudDialogueNode(conversationId = uuid, node = node)) {
             ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
@@ -154,6 +310,33 @@ class ConversationStoreCloudDialogueSink(
         sourceRefs: List<String>,
         sourcePaths: List<String>,
         outcomeUnknown: Boolean,
+    ) = appendTaskResultWithMeta(
+        conversationId = conversationId,
+        workItemId = workItemId,
+        taskTitle = taskTitle,
+        outcome = outcome,
+        text = text,
+        eventId = eventId,
+        topicId = topicId,
+        sourceRefs = sourceRefs,
+        sourcePaths = sourcePaths,
+        outcomeUnknown = outcomeUnknown,
+    )
+
+    override suspend fun appendTaskResultWithMeta(
+        conversationId: String,
+        workItemId: String,
+        taskTitle: String?,
+        outcome: String?,
+        text: String,
+        eventId: String,
+        topicId: String,
+        sourceRefs: List<String>,
+        sourcePaths: List<String>,
+        outcomeUnknown: Boolean,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+        initialReactions: Map<String, MessageReactionState>,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
         val formatted = formatTaskResultMarkdown(
@@ -165,16 +348,65 @@ class ConversationStoreCloudDialogueSink(
             sourcePaths = sourcePaths,
             outcomeUnknown = outcomeUnknown,
         )
-        val messageId = deterministicEventMessageId("task-result", eventId.ifBlank { "$workItemId:$topicId" })
+        val messageId = deterministicEventMessageId(
+            kind = "task-result",
+            key = eventId.ifBlank { "$workItemId:$topicId" },
+            originLedgerId = originRef?.originLedgerId,
+        )
         val node = UIMessage(
             id = messageId,
             role = MessageRole.ASSISTANT,
             parts = listOf(UIMessagePart.Text(formatted)),
             annotations = hostSourceAnnotations,
+            originRef = originRef,
+            replyTo = replyTo,
+            reactions = initialReactions,
         ).toMessageNode()
         if (conversationStore.appendCloudDialogueNode(conversationId = uuid, node = node)) {
             ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
         }
+    }
+
+    override suspend fun bindMessageOrigin(
+        conversationId: String,
+        localMessageId: String,
+        originRef: MessageOriginRef,
+        replyTo: MessageReplyTo?,
+        foldedReactions: Map<String, MessageReactionState>,
+    ): Boolean {
+        val convUuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return false
+        val msgUuid = runCatching { Uuid.parse(localMessageId) }.getOrNull() ?: return false
+        return conversationStore.bindCloudMessageOrigin(
+            conversationId = convUuid,
+            localMessageId = msgUuid,
+            originRef = originRef,
+            replyTo = replyTo,
+            foldedReactions = foldedReactions,
+        )
+    }
+
+    override suspend fun applyMessageReaction(
+        target: MessageOriginRef,
+        actor: String,
+        emoji: String?,
+        seq: Long,
+        updatedAtMs: Long,
+        sourceLedgerId: String,
+    ): Boolean = conversationStore.applyMessageReaction(
+        target = target,
+        actor = actor,
+        emoji = emoji,
+        seq = seq,
+        updatedAtMs = updatedAtMs,
+        sourceLedgerId = sourceLedgerId,
+    )
+
+    override suspend fun reconcileFoldedReactions(
+        conversationId: String,
+        foldedByCanonicalKey: Map<String, Map<String, MessageReactionState>>,
+    ): Boolean {
+        val convUuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return false
+        return conversationStore.reconcileFoldedReactions(convUuid, foldedByCanonicalKey)
     }
 
     companion object {

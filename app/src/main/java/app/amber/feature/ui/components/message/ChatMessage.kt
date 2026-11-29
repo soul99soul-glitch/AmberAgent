@@ -154,6 +154,7 @@ fun ChatMessage(
     val navController = LocalNavController.current
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
+    val interaction = LocalChatMessageInteraction.current
     val searchPresentation = rememberSearchPresentation(message.parts)
     val searchSources = searchPresentation.sources.takeIf { it.isNotEmpty }
     val searchImageUrls = searchPresentation.imageUrls
@@ -204,6 +205,12 @@ fun ChatMessage(
             LocalSearchImageUrls provides searchImageUrls,
             LocalChatFontScale provides settings.fontSizeRatio,
         ) {
+            message.replyTo?.let { replyRef ->
+                ChatMessageReplyCard(
+                    replyTo = replyRef,
+                    onTapReference = interaction.onTapReplyReference,
+                )
+            }
             if (message.role == MessageRole.ASSISTANT) {
                 SearchImageGallery(
                     images = searchPresentation.images,
@@ -233,6 +240,16 @@ fun ChatMessage(
                     deferStreamingParse = deferStreamingParse,
                 )
             }
+        }
+
+        if (message.reactions.isNotEmpty()) {
+            ChatMessageReactionRow(
+                message = message,
+                canToggle = interaction.canReact(message),
+                onToggleEmoji = interaction.onToggleReaction?.let { handler -> { emoji -> handler(message, emoji) } },
+                animatedReactionKeys = interaction.animatedReactionKeys,
+                horizontalArrangement = if (message.role == MessageRole.USER) Arrangement.End else Arrangement.Start,
+            )
         }
 
         // P8-02: user bubble 也可切换 variant（原分支/编辑后分支）。单 variant 时
@@ -265,6 +282,8 @@ fun ChatMessage(
         )
     }
     if (showActionsSheet) {
+        val canReplyMessage = interaction.canReply(message) && interaction.onReplyToMessage != null
+        val canReactMessage = interaction.canReact(message) && interaction.onToggleReaction != null
         ChatMessageActionsSheet(
             message = message,
             onEdit = onEdit,
@@ -272,6 +291,13 @@ fun ChatMessage(
             onShare = onShare,
             onFork = onFork,
             onQuote = onQuote,
+            onReplyToMessage = if (canReplyMessage) {
+                { interaction.onReplyToMessage?.invoke(message, node.id) }
+            } else null,
+            canReact = canReactMessage,
+            onSelectReaction = if (canReactMessage) {
+                { emoji -> interaction.onToggleReaction?.invoke(message, emoji) }
+            } else null,
             model = model,
             onSelectAndCopy = {
                 showSelectCopySheet = true

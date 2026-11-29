@@ -86,6 +86,83 @@ object ProactiveContract {
     }
 }
 
+/**
+ * Consensus §4.2 & §7 validation and sparse-PATCH serializer for Cloud Proactive heartbeat,
+ * daily budgets, and restrained auto-reaction settings.
+ */
+object ProactiveHeartbeatConfig {
+    const val INTERVAL_OFF = 0
+    const val RECOMMENDED_INTERVAL_MINUTES = 30
+    const val MIN_CUSTOM_INTERVAL_MINUTES = 15
+    const val MAX_CUSTOM_INTERVAL_MINUTES = 1_440
+    val PRESET_INTERVAL_MINUTES: List<Int> = listOf(0, 15, 30, 60, 120, 240)
+
+    const val DEFAULT_MAX_DIGS_PER_DAY = 8
+    const val MIN_MAX_DIGS_PER_DAY = 0
+    const val MAX_MAX_DIGS_PER_DAY = 48
+
+    const val DEFAULT_MAX_TOKENS_PER_DAY = 60_000
+    const val MIN_MAX_TOKENS_PER_DAY = 0
+    const val MAX_MAX_TOKENS_PER_DAY = 500_000
+
+    const val DEFAULT_MAX_DELIVERIES_PER_DAY = 2
+    const val MIN_MAX_DELIVERIES_PER_DAY = 0
+    const val MAX_MAX_DELIVERIES_PER_DAY = 5
+
+    fun isValidIntervalMinutes(value: Int): Boolean =
+        value == INTERVAL_OFF || value in MIN_CUSTOM_INTERVAL_MINUTES..MAX_CUSTOM_INTERVAL_MINUTES
+
+    fun isValidMaxDigsPerDay(value: Int): Boolean =
+        value in MIN_MAX_DIGS_PER_DAY..MAX_MAX_DIGS_PER_DAY
+
+    fun isValidMaxTokensPerDay(value: Int): Boolean =
+        value in MIN_MAX_TOKENS_PER_DAY..MAX_MAX_TOKENS_PER_DAY
+
+    fun isValidMaxDeliveriesPerDay(value: Int): Boolean =
+        value in MIN_MAX_DELIVERIES_PER_DAY..MAX_MAX_DELIVERIES_PER_DAY
+
+    /**
+     * Validates non-null fields on [patch] and serializes ONLY changed (non-null) keys for
+     * `PATCH /v2/proactive/restraint`. Rejects out-of-range values before issuing a network call.
+     */
+    fun buildRestraintPatchPayload(patch: CloudProactiveRestraintPatch): Map<String, Any> {
+        patch.heartbeatIntervalMinutes?.let { interval ->
+            require(isValidIntervalMinutes(interval)) {
+                "heartbeatIntervalMinutes must be 0 or in $MIN_CUSTOM_INTERVAL_MINUTES..$MAX_CUSTOM_INTERVAL_MINUTES"
+            }
+        }
+        patch.heartbeatMaxDigsPerDay?.let { digs ->
+            require(isValidMaxDigsPerDay(digs)) {
+                "heartbeatMaxDigsPerDay must be in $MIN_MAX_DIGS_PER_DAY..$MAX_MAX_DIGS_PER_DAY"
+            }
+        }
+        patch.heartbeatMaxTokensPerDay?.let { tokens ->
+            require(isValidMaxTokensPerDay(tokens)) {
+                "heartbeatMaxTokensPerDay must be in $MIN_MAX_TOKENS_PER_DAY..$MAX_MAX_TOKENS_PER_DAY"
+            }
+        }
+        patch.heartbeatMaxDeliveriesPerDay?.let { deliveries ->
+            require(isValidMaxDeliveriesPerDay(deliveries)) {
+                "heartbeatMaxDeliveriesPerDay must be in $MIN_MAX_DELIVERIES_PER_DAY..$MAX_MAX_DELIVERIES_PER_DAY"
+            }
+        }
+        return buildMap {
+            patch.quietHoursEnabled?.let { put("quietHoursEnabled", it) }
+            patch.quietHoursStart?.let { put("quietHoursStart", it) }
+            patch.quietHoursEnd?.let { put("quietHoursEnd", it) }
+            patch.dailyMaxPushes?.let { put("dailyMaxPushes", it) }
+            patch.pulseEnabled?.let { put("pulseEnabled", it) }
+            patch.pulseTime?.let { put("pulseTime", it) }
+            patch.commitmentExtractionEnabled?.let { put("commitmentExtractionEnabled", it) }
+            patch.heartbeatIntervalMinutes?.let { put("heartbeatIntervalMinutes", it) }
+            patch.heartbeatMaxDigsPerDay?.let { put("heartbeatMaxDigsPerDay", it) }
+            patch.heartbeatMaxTokensPerDay?.let { put("heartbeatMaxTokensPerDay", it) }
+            patch.heartbeatMaxDeliveriesPerDay?.let { put("heartbeatMaxDeliveriesPerDay", it) }
+            patch.autoReactionEnabled?.let { put("autoReactionEnabled", it) }
+        }
+    }
+}
+
 enum class ProactiveFeedbackAction(val wire: String) {
     OPENED("opened"),
     REPLIED("replied"),
@@ -123,6 +200,18 @@ data class CloudProactiveRestraintSnapshot(
     val pulseTime: String = "08:30",
     val commitmentExtractionEnabled: Boolean = true,
     val mutedTopics: List<CloudProactiveMutedTopic> = emptyList(),
+    val heartbeatIntervalMinutes: Int = ProactiveHeartbeatConfig.INTERVAL_OFF,
+    val heartbeatMaxDigsPerDay: Int = ProactiveHeartbeatConfig.DEFAULT_MAX_DIGS_PER_DAY,
+    val heartbeatMaxTokensPerDay: Int = ProactiveHeartbeatConfig.DEFAULT_MAX_TOKENS_PER_DAY,
+    val heartbeatMaxDeliveriesPerDay: Int = ProactiveHeartbeatConfig.DEFAULT_MAX_DELIVERIES_PER_DAY,
+    val heartbeatDigsToday: Int = 0,
+    val heartbeatTokensUsedToday: Int = 0,
+    val heartbeatTokensReservedToday: Int = 0,
+    val heartbeatDeliveriesToday: Int = 0,
+    val heartbeatLastCheckAtMs: Long? = null,
+    val heartbeatNextEligibleAtMs: Long? = null,
+    val heartbeatConfigVersion: Long = 0L,
+    val autoReactionEnabled: Boolean = true,
 )
 
 @Serializable
@@ -200,6 +289,11 @@ data class CloudProactiveRestraintPatch(
     val pulseEnabled: Boolean? = null,
     val pulseTime: String? = null,
     val commitmentExtractionEnabled: Boolean? = null,
+    val heartbeatIntervalMinutes: Int? = null,
+    val heartbeatMaxDigsPerDay: Int? = null,
+    val heartbeatMaxTokensPerDay: Int? = null,
+    val heartbeatMaxDeliveriesPerDay: Int? = null,
+    val autoReactionEnabled: Boolean? = null,
 )
 
 @Serializable

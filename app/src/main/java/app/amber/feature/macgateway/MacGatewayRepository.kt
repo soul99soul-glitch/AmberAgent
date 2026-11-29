@@ -16,6 +16,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import app.amber.agent.data.db.entity.ProactiveCardEntity
+import app.amber.ai.ui.MessageOriginRef
+import app.amber.ai.ui.MessageReplyTo
 import app.amber.core.memory.store.MemoryRepository
 import app.amber.core.settings.secret.SecretStore
 import app.amber.core.settings.secret.createAndroidSecretStore
@@ -408,12 +410,18 @@ class MacGatewayRepository(
         val cloudDialogueEnabled: Boolean = false,
         /** Capability of this pairing's /v2/dialogue/events endpoint, unknown until it answers. */
         val cloudDialogueSupported: Boolean? = null,
+        /** Negotiated optional features from `X-Amber-Dialogue-Features` response header. */
+        val negotiatedDialogueFeatures: Set<String>? = null,
         /** Per-gateway toggle for `C-MEM-V1` cloud memory sync (enabled by default). */
         val cloudMemorySyncEnabled: Boolean = true,
         val macTasks: MacTaskSnapshot = MacTaskSnapshot(),
     ) {
         val canSelectCloud: Boolean get() = connection != null && cloudDialogueSupported != false
         val isCloudDialogueActive: Boolean get() = cloudDialogueEnabled && canSelectCloud
+        val supportsReplyRef: Boolean
+            get() = negotiatedDialogueFeatures?.contains(CloudDialogueContract.FEATURE_REPLY_REF_V1) == true
+        val supportsReaction: Boolean
+            get() = negotiatedDialogueFeatures?.contains(CloudDialogueContract.FEATURE_REACTION_V1) == true
     }
 
     private val tokenVault = GatewayTokenVault(secretStore)
@@ -531,6 +539,8 @@ class MacGatewayRepository(
         onUnauthorized = { rejectedClient -> forget(rejectedClient, MacGatewayException.Unauthorized()) },
         onProactiveCard = onProactiveCard,
         onDialogueSupport = ::recordDialogueSupport,
+        onDialogueFeatures = ::recordDialogueFeatures,
+        defaultOriginLedgerId = endpointRole.defaultOriginLedgerId,
         connectionGenerationProvider = { _connectionGeneration.value },
         onStateChanged = { uiState ->
             _cloudDialogueState.value = uiState
@@ -615,6 +625,10 @@ class MacGatewayRepository(
                 loaded = true,
                 connection = activeConnection,
                 cloudDialogueEnabled = cloudEnabled && activeConnection != null,
+                negotiatedDialogueFeatures = persistedDialogue
+                    ?.takeIf { activeConnection != null && it.gatewayId == activeConnection.gatewayId && it.deviceId == activeConnection.deviceId }
+                    ?.negotiatedFeatures
+                    ?.toSet(),
                 cloudMemorySyncEnabled = memorySyncEnabled,
             )
             ready.complete(Unit)
@@ -766,6 +780,14 @@ class MacGatewayRepository(
         reconcileCloudPolling()
     }
 
+    private suspend fun recordDialogueFeatures(source: MacGatewayClient, features: Set<String>) {
+        if (_state.value.negotiatedDialogueFeatures == features) return
+        pairingMutex.withLock {
+            if (source !== client || _state.value.negotiatedDialogueFeatures == features) return
+            _state.update { it.copy(negotiatedDialogueFeatures = features) }
+        }
+    }
+
     fun requestImmediatePoll(reason: String) {
         if (reason != REASON_FOREGROUND) {
             immediatePollForceWhenDisabled.set(true)
@@ -783,6 +805,7 @@ class MacGatewayRepository(
                 if (expectedConnectionGeneration != null && expectedConnectionGeneration != _connectionGeneration.value) return@withLock
                 cloudCoordinator.bindActiveConversation(conversationId)
             }
+            cloudCoordinator.reconcileLoadedConversation(conversationId)
             reconcileCloudPolling()
         }
     }
@@ -798,6 +821,7 @@ class MacGatewayRepository(
         conversationId: String,
         text: String,
         requestId: String = Uuid.random().toString(),
+        replyTo: MessageReplyTo? = null,
         expectedConnectionGeneration: Long? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
@@ -807,6 +831,7 @@ class MacGatewayRepository(
             conversationId = conversationId,
             text = text,
             requestId = requestId,
+            replyTo = replyTo,
             expectedConnectionGeneration = expectedConnectionGeneration,
             onLocalEcho = onLocalEcho,
         )
@@ -820,6 +845,7 @@ class MacGatewayRepository(
         workItemId: String,
         text: String,
         requestId: String = Uuid.random().toString(),
+        replyTo: MessageReplyTo? = null,
         expectedConnectionGeneration: Long? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
@@ -830,12 +856,33 @@ class MacGatewayRepository(
             workItemId = workItemId,
             text = text,
             requestId = requestId,
+            replyTo = replyTo,
             expectedConnectionGeneration = expectedConnectionGeneration,
             onLocalEcho = onLocalEcho,
         )
         reconcileCloudPolling()
         requestImmediatePoll("send_followup")
         return sub
+    }
+
+    suspend fun setCloudMessageReaction(
+        target: MessageOriginRef,
+        emoji: String?,
+        requestId: String = Uuid.random().toString(),
+        expectedConnectionGeneration: Long? = null,
+    ): CloudDialogueReactionOutcome {
+        ready.await()
+        return cloudCoordinator.setReaction(
+            target = target,
+            emoji = emoji,
+            requestId = requestId,
+            expectedConnectionGeneration = expectedConnectionGeneration,
+        )
+    }
+
+    suspend fun reconcileFoldedReactions(conversationId: String) {
+        ready.await()
+        cloudCoordinator.reconcileLoadedConversation(conversationId)
     }
 
     suspend fun stopCloudWorkItem(

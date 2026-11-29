@@ -417,10 +417,11 @@ class ChatVM(
         answer: Boolean = true,
         queueMode: PendingUserMessageMode = PendingUserMessageMode.FOLLOWUP,
         messageId: Uuid = Uuid.random(),
+        replyTo: app.amber.ai.ui.MessageReplyTo? = null,
     ): Boolean {
         if (content.isEmptyInputMessage()) return false
         analytics.logEvent("ai_send_message", null)
-        val accepted = chatService.sendMessage(_conversationId, content, answer, queueMode, messageId)
+        val accepted = chatService.sendMessage(_conversationId, content, answer, queueMode, messageId, replyTo)
         // P3-03: once anything is actually sent, a MiniApp-hosted composer
         // draft is consumed and must not come back on the next open.
         if (accepted) {

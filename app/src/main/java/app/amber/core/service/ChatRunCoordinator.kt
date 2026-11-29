@@ -214,6 +214,7 @@ class ChatRunCoordinator(
         answer: Boolean = true,
         queueMode: PendingUserMessageMode = PendingUserMessageMode.FOLLOWUP,
         messageId: Uuid = Uuid.random(),
+        replyTo: app.amber.ai.ui.MessageReplyTo? = null,
     ): Boolean {
         if (content.isEmptyInputMessage()) return false
 
@@ -226,6 +227,7 @@ class ChatRunCoordinator(
             parts = processedContent,
             answer = answer,
             mode = if (session.isGenerating) queueMode else PendingUserMessageMode.FOLLOWUP,
+            replyTo = replyTo,
         )
 
         // A matching Stop can still cancel the waiting successor drain. Keep
@@ -802,6 +804,7 @@ class ChatRunCoordinator(
             id = runCatching { Uuid.parse(message.id) }.getOrElse { Uuid.random() },
             role = MessageRole.USER,
             parts = message.parts,
+            replyTo = message.replyTo,
         ).toMessageNode()
         ChatSendTransitionTracker.markSentUserMessage(
             conversationId = conversationId.toString(),

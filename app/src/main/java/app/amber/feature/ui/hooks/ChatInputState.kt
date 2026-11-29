@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.amber.ai.ui.UIMessagePart
+import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import kotlin.uuid.Uuid
 
 enum class ChatInputAttachmentKind {
@@ -54,6 +55,7 @@ class ChatInputState {
     val textContent = TextFieldState()
     var messageContent by mutableStateOf(listOf<UIMessagePart>())
     var editingMessage by mutableStateOf<Uuid?>(null)
+    var replyDraft by mutableStateOf<ChatReplyDraft?>(null)
     var attachmentImports by mutableStateOf<List<ChatInputAttachmentImport>>(emptyList())
         private set
     private var editingParts: List<UIMessagePart>? = null
@@ -88,6 +90,7 @@ class ChatInputState {
             }
         }
         ownerConversationId = conversationId
+        replyDraft = null
         attachmentImports = emptyList()
         acceptedSourceUris = mutableSetOf()
         return staleFiles
@@ -153,12 +156,14 @@ class ChatInputState {
         if (textContent.text.toString() == snapshot.text) {
             textContent.setTextAndPlaceCursorAtEnd("")
         }
+        replyDraft = null
     }
 
     fun clearInput() {
         textContent.setTextAndPlaceCursorAtEnd("")
         messageContent = emptyList()
         editingMessage = null
+        replyDraft = null
         editingParts = null
         editingAttachmentUrls = emptySet()
         acceptedSourceUris = mutableSetOf()

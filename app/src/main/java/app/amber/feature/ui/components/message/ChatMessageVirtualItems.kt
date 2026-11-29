@@ -422,6 +422,7 @@ internal fun ChatMessageVirtualItemContent(
     var showSelectCopySheet by remember(message.id) { mutableStateOf(false) }
     val context = LocalContext.current
     val chatFontScale = LocalSettings.current.displaySetting.fontSizeRatio
+    val interaction = LocalChatMessageInteraction.current
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -452,6 +453,12 @@ internal fun ChatMessageVirtualItemContent(
                             message = message,
                             model = model,
                             modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    message.replyTo?.let { replyRef ->
+                        ChatMessageReplyCard(
+                            replyTo = replyRef,
+                            onTapReference = interaction.onTapReplyReference,
                         )
                     }
                     SearchImageGallery(
@@ -594,6 +601,15 @@ internal fun ChatMessageVirtualItemContent(
                         horizontalAlignment = Alignment.Start,
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        if (message.reactions.isNotEmpty()) {
+                            ChatMessageReactionRow(
+                                message = message,
+                                canToggle = interaction.canReact(message),
+                                onToggleEmoji = interaction.onToggleReaction?.let { handler -> { emoji -> handler(message, emoji) } },
+                                animatedReactionKeys = interaction.animatedReactionKeys,
+                                horizontalArrangement = Arrangement.Start,
+                            )
+                        }
                         ChatMessageMessageFooter(
                             annotations = message.annotations,
                             loading = loading,
@@ -617,6 +633,8 @@ internal fun ChatMessageVirtualItemContent(
     }
 
     if (showActionsSheet) {
+        val canReplyMessage = interaction.canReply(message) && interaction.onReplyToMessage != null
+        val canReactMessage = interaction.canReact(message) && interaction.onToggleReaction != null
         ChatMessageActionsSheet(
             message = message,
             onEdit = onEdit,
@@ -624,6 +642,13 @@ internal fun ChatMessageVirtualItemContent(
             onShare = onShare,
             onFork = onFork,
             onQuote = onQuote,
+            onReplyToMessage = if (canReplyMessage) {
+                { interaction.onReplyToMessage?.invoke(message, node.id) }
+            } else null,
+            canReact = canReactMessage,
+            onSelectReaction = if (canReactMessage) {
+                { emoji -> interaction.onToggleReaction?.invoke(message, emoji) }
+            } else null,
             model = model,
             onSelectAndCopy = {
                 showSelectCopySheet = true

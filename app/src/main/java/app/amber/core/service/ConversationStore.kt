@@ -399,6 +399,264 @@ class ConversationStore(
         }
     }
 
+    /**
+     * Binds a canonical [originRef] (and optional authoritative [replyTo] / folded [reactions])
+     * onto an already-appended local optimistic message bubble identified strictly by [localMessageId].
+     * Never guesses by text, timestamp, or list index.
+     */
+    suspend fun bindCloudMessageOrigin(
+        conversationId: Uuid,
+        localMessageId: Uuid,
+        originRef: app.amber.ai.ui.MessageOriginRef,
+        replyTo: app.amber.ai.ui.MessageReplyTo? = null,
+        foldedReactions: Map<String, app.amber.ai.ui.MessageReactionState> = emptyMap(),
+    ): Boolean {
+        val mainStart = reopenedMainStarts[conversationId]
+        if (conversationId in deletedConversationIds) return false
+        ensureInitialized(conversationId)
+        return withConversationWrite {
+            val window = session(conversationId)
+            if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
+                return@withConversationWrite false
+            }
+            val current = window.state.value
+            var changed = false
+            val updatedNodes = current.messageNodes.map { node ->
+                var nodeChanged = false
+                val updatedMessages = node.messages.map { msg ->
+                    if (msg.id != localMessageId) {
+                        msg
+                    } else {
+                        val mergedReactions = mergeReactionMaps(msg.reactions, foldedReactions)
+                        val resolvedReplyTo = replyTo ?: msg.replyTo
+                        if (msg.originRef == originRef && msg.replyTo == resolvedReplyTo && msg.reactions == mergedReactions) {
+                            msg
+                        } else {
+                            nodeChanged = true
+                            changed = true
+                            msg.copy(
+                                originRef = originRef,
+                                replyTo = resolvedReplyTo,
+                                reactions = mergedReactions,
+                            )
+                        }
+                    }
+                }
+                if (nodeChanged) node.copy(messages = updatedMessages) else node
+            }
+            if (!changed) return@withConversationWrite false
+            val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
+            val written = persistConversationWindowInternal(conversationId, updated, indexFts = false)
+            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withConversationWrite false
+            updateConversation(conversationId, updated)
+            true
+        }
+    }
+
+    /**
+     * Applies a reaction update/withdrawal to the message whose canonical [target] matches
+     * `originRef` (exact `(conversationId, originLedgerId, eventId)` match — never cross-ledger).
+     * Returns `true` when the target bubble was found in the loaded window and persisted.
+     */
+    suspend fun applyMessageReaction(
+        target: app.amber.ai.ui.MessageOriginRef,
+        actor: String,
+        emoji: String?,
+        seq: Long,
+        updatedAtMs: Long,
+        sourceLedgerId: String = "",
+    ): Boolean {
+        val conversationId = runCatching { Uuid.parse(target.conversationId) }.getOrNull() ?: return false
+        val mainStart = reopenedMainStarts[conversationId]
+        if (conversationId in deletedConversationIds) return false
+        ensureInitialized(conversationId)
+        return withConversationWrite {
+            val window = session(conversationId)
+            if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
+                return@withConversationWrite false
+            }
+            val current = window.state.value
+            var targetMatched = false
+            var changed = false
+            val updatedNodes = current.messageNodes.map { node ->
+                var nodeChanged = false
+                val updatedMessages = node.messages.map { msg ->
+                    val matchesCanonical = msg.originRef == target ||
+                        (target.isLocalLedger() && msg.originRef == null && msg.id.toString() == target.eventId)
+                    if (!matchesCanonical) {
+                        msg
+                    } else {
+                        targetMatched = true
+                        val existing = msg.reactions[actor]
+                        val shouldApply = shouldApplyReactionUpdate(
+                            existing = existing,
+                            incomingSeq = seq,
+                            incomingUpdatedAtMs = updatedAtMs,
+                            incomingSourceLedgerId = sourceLedgerId,
+                        )
+                        if (!shouldApply) {
+                            msg
+                        } else {
+                            val nextReactions = msg.reactions.toMutableMap()
+                            if (emoji.isNullOrBlank()) {
+                                nextReactions.remove(actor)
+                            } else {
+                                nextReactions[actor] = app.amber.ai.ui.MessageReactionState(
+                                    emoji = emoji,
+                                    seq = seq,
+                                    updatedAtMs = updatedAtMs,
+                                    sourceLedgerId = sourceLedgerId,
+                                )
+                            }
+                            if (nextReactions == msg.reactions) {
+                                msg
+                            } else {
+                                nodeChanged = true
+                                changed = true
+                                msg.copy(reactions = nextReactions.toMap())
+                            }
+                        }
+                    }
+                }
+                if (nodeChanged) node.copy(messages = updatedMessages) else node
+            }
+            if (!changed) return@withConversationWrite targetMatched
+            val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
+            val written = persistConversationWindowInternal(conversationId, updated, indexFts = false)
+            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withConversationWrite false
+            updateConversation(conversationId, updated)
+            true
+        }
+    }
+
+    /**
+     * Marks any loaded messages quoting [deletedMessage] as unavailable and clears cached preview.
+     */
+    suspend fun markReplyReferencesUnavailable(
+        conversationId: Uuid,
+        deletedMessage: app.amber.ai.ui.UIMessage,
+    ): Boolean {
+        if (conversationId in deletedConversationIds) return false
+        ensureInitialized(conversationId)
+        val deletedOrigin = deletedMessage.originRef
+        val deletedLocalRef = app.amber.ai.ui.MessageOriginRef(
+            conversationId = conversationId.toString(),
+            originLedgerId = app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID,
+            eventId = deletedMessage.id.toString(),
+        )
+        return withConversationWrite {
+            val window = session(conversationId)
+            if (!window.timelineLoadState.value.initialized) return@withConversationWrite false
+            val current = window.state.value
+            var changed = false
+            val updatedNodes = current.messageNodes.map { node ->
+                var nodeChanged = false
+                val updatedMessages = node.messages.map { msg ->
+                    val reply = msg.replyTo
+                    val matches = reply != null && !reply.unavailable && (
+                        (deletedOrigin != null && reply.toOriginRef() == deletedOrigin) ||
+                            reply.toOriginRef() == deletedLocalRef
+                        )
+                    if (matches) {
+                        nodeChanged = true
+                        changed = true
+                        msg.copy(replyTo = reply.asUnavailable())
+                    } else {
+                        msg
+                    }
+                }
+                if (nodeChanged) node.copy(messages = updatedMessages) else node
+            }
+            if (!changed) return@withConversationWrite false
+            val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
+            val written = persistConversationWindowInternal(conversationId, updated, indexFts = false)
+            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withConversationWrite false
+            updateConversation(conversationId, updated)
+            true
+        }
+    }
+
+    /**
+     * Applies any persisted folded reactions whose targets are present in the loaded conversation window.
+     */
+    suspend fun reconcileFoldedReactions(
+        conversationId: Uuid,
+        foldedByCanonicalKey: Map<String, Map<String, app.amber.ai.ui.MessageReactionState>>,
+    ): Boolean {
+        if (foldedByCanonicalKey.isEmpty() || conversationId in deletedConversationIds) return false
+        ensureInitialized(conversationId)
+        return withConversationWrite {
+            val window = session(conversationId)
+            if (!window.timelineLoadState.value.initialized) return@withConversationWrite false
+            val current = window.state.value
+            var changed = false
+            val updatedNodes = current.messageNodes.map { node ->
+                var nodeChanged = false
+                val updatedMessages = node.messages.map { msg ->
+                    val origin = msg.originRef ?: return@map msg
+                    val folded = foldedByCanonicalKey[origin.canonicalKey()] ?: return@map msg
+                    val merged = mergeReactionMaps(msg.reactions, folded)
+                    if (merged == msg.reactions) {
+                        msg
+                    } else {
+                        nodeChanged = true
+                        changed = true
+                        msg.copy(reactions = merged)
+                    }
+                }
+                if (nodeChanged) node.copy(messages = updatedMessages) else node
+            }
+            if (!changed) return@withConversationWrite false
+            val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
+            val written = persistConversationWindowInternal(conversationId, updated, indexFts = false)
+            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withConversationWrite false
+            updateConversation(conversationId, updated)
+            true
+        }
+    }
+
+    private fun shouldApplyReactionUpdate(
+        existing: app.amber.ai.ui.MessageReactionState?,
+        incomingSeq: Long,
+        incomingUpdatedAtMs: Long,
+        incomingSourceLedgerId: String,
+    ): Boolean {
+        if (existing == null) return true
+        val sameStream = existing.sourceLedgerId == incomingSourceLedgerId ||
+            existing.sourceLedgerId.isBlank() ||
+            incomingSourceLedgerId.isBlank()
+        return if (sameStream) {
+            incomingSeq >= existing.seq
+        } else {
+            // Never compare seq numbers across two independent ledgers.
+            incomingUpdatedAtMs >= existing.updatedAtMs
+        }
+    }
+
+    private fun mergeReactionMaps(
+        current: Map<String, app.amber.ai.ui.MessageReactionState>,
+        incoming: Map<String, app.amber.ai.ui.MessageReactionState>,
+    ): Map<String, app.amber.ai.ui.MessageReactionState> {
+        if (incoming.isEmpty()) return current
+        val result = current.toMutableMap()
+        incoming.forEach { (actor, state) ->
+            if (shouldApplyReactionUpdate(
+                    existing = result[actor],
+                    incomingSeq = state.seq,
+                    incomingUpdatedAtMs = state.updatedAtMs,
+                    incomingSourceLedgerId = state.sourceLedgerId,
+                )
+            ) {
+                if (state.emoji.isBlank()) {
+                    result.remove(actor)
+                } else {
+                    result[actor] = state
+                }
+            }
+        }
+        return result.toMap()
+    }
+
     internal suspend fun checkpointConversation(
         conversationId: Uuid,
         conversation: Conversation,
