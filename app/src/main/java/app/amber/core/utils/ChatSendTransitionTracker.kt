@@ -1,6 +1,8 @@
 package app.amber.core.utils
 
 import android.os.SystemClock
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 object ChatSendTransitionTracker {
     /**
@@ -63,6 +65,27 @@ object ChatSendTransitionTracker {
 
     fun sentUserMessageId(conversationId: String): String? =
         activeSentUserMessageId.takeIf { activeConversationId == conversationId }
+
+    private const val MAX_TRACKED_LIVE_ASSISTANT_ARRIVALS = 64
+
+    private val liveAssistantArrivalIds: MutableSet<String> =
+        Collections.newSetFromMap(ConcurrentHashMap())
+
+    fun markLiveAssistantArrival(messageId: String) {
+        if (messageId.isBlank()) return
+        if (liveAssistantArrivalIds.size >= MAX_TRACKED_LIVE_ASSISTANT_ARRIVALS) {
+            liveAssistantArrivalIds.clear()
+        }
+        liveAssistantArrivalIds.add(messageId)
+    }
+
+    /**
+     * One-shot claim of the live assistant bubble entrance animation for finalized
+     * remote (Cloud / Mac) messages arriving during an active session. Cold-loaded
+     * history messages are never marked and therefore never replay entrance animations.
+     */
+    fun consumeLiveAssistantArrival(messageId: String): Boolean =
+        liveAssistantArrivalIds.remove(messageId)
 
     fun clear(conversationId: String) {
         if (activeConversationId != conversationId) return

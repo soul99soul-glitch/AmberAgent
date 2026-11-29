@@ -165,6 +165,9 @@ internal fun ChatInput(
     modifier: Modifier = Modifier,
     currentChatModel: Model?,
     onOpenModelPicker: (() -> Unit)?,
+    modelLabelOverride: String? = null,
+    showLocalFocusTools: Boolean = true,
+    placeholderOverride: String? = null,
     modelPickerOpen: Boolean,
     modelPickerTransitioning: Boolean = false,
     keyboardDismissRequested: Boolean = false,
@@ -443,7 +446,7 @@ internal fun ChatInput(
                 val duetFill = lerp(tokens.bg, tokens.surface, 0.72f)
                 val composerRowHeight = 48.dp
                 val sendButtonSize = 48.dp
-                val duetPlaceholder = stringResource(R.string.personal_agent_composer_placeholder)
+                val duetPlaceholder = placeholderOverride ?: stringResource(R.string.personal_agent_composer_placeholder)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -705,6 +708,8 @@ internal fun ChatInput(
                                     dismissExpand()
                                     activeFocusPopover = next
                                 },
+                                modelLabelOverride = modelLabelOverride,
+                                showLocalFocusTools = showLocalFocusTools,
                             )
                         } else {
                             belowComposerContent()
@@ -717,10 +722,20 @@ internal fun ChatInput(
 }
 
 @Composable
-internal fun ChatComposerModelButton(model: Model?, onClick: () -> Unit) {
+internal fun ChatComposerModelButton(
+    model: Model?,
+    labelOverride: String? = null,
+    onClick: () -> Unit,
+) {
     val tokens = LocalAmberTokens.current
-    val modelLabel = model?.let { it.displayName.ifBlank { it.modelId } }?.takeIf { it.isNotBlank() }
-    val contentColor = if (modelLabel == null) tokens.accentLabel else tokens.ink2
+    val resolvedOverride = labelOverride?.trim()?.takeIf { it.isNotEmpty() }
+    val modelLabel = resolvedOverride
+        ?: model?.let { it.displayName.ifBlank { it.modelId } }?.takeIf { it.isNotBlank() }
+    val contentColor = if (modelLabel == null || resolvedOverride == CLOUD_MODEL_UNCONFIGURED_LABEL) {
+        tokens.accentLabel
+    } else {
+        tokens.ink2
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val indication = androidx.compose.foundation.LocalIndication.current
     // Separate 44dp touch target from the 34dp visual pill so it shares the exact baseline height

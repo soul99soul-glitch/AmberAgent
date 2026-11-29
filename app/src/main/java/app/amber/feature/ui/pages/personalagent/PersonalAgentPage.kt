@@ -78,9 +78,8 @@ fun PersonalAgentPage(
         GatewayEndpointRole.MAC -> macState.connection
         null -> null
     }
-    val mainId = remember(remoteConnection?.gatewayId) {
-        remoteConnection?.let { mainSessionStore.cloudMainConversationId(it.gatewayId) }
-            ?: mainSessionStore.localMainConversationId()
+    val mainId = remember(mainSessionStore) {
+        mainSessionStore.localMainConversationId()
     }
     val resolvedId = chat?.id ?: mainId
     val resolvedUuid = remember(resolvedId) { Uuid.parse(resolvedId) }
@@ -140,14 +139,8 @@ fun PersonalAgentPage(
         if (target != null) {
             val slot = macGatewayRepository.slot(target)
             val generation = if (target == GatewayEndpointRole.CLOUD) gatewayState.generation else macState.generation
-            val switchingHost = role != dialogueRole
             scope.launch {
-                if (slot.setCloudDialogueEnabled(role != null, generation) && switchingHost && chat != null) {
-                    navController.navigate(Screen.PersonalAgent) {
-                        popUpTo(Screen.PersonalAgent)
-                        launchSingleTop = true
-                    }
-                }
+                slot.setCloudDialogueEnabled(role != null, generation)
             }
         }
     }
@@ -282,7 +275,7 @@ fun PersonalAgentPage(
                 key(activeConnection?.gatewayId, activeConnection?.deviceId, request) {
                     ProactiveDetailSheet(
                         request = request.copy(gatewayId = activeConnection?.gatewayId, deviceId = activeConnection?.deviceId),
-                        conversationId = activeConnection?.let { mainSessionStore.cloudMainConversationId(it.gatewayId) },
+                        conversationId = resolvedId.takeIf { it == mainId },
                         repository = proactiveRepository,
                         onDismiss = { proactiveDeepLinkInbox.consume(request) },
                     )

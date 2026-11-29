@@ -385,6 +385,9 @@ class ConversationStore(
                 return@withConversationWrite false
             }
             val current = window.state.value
+            if (current.messageNodes.any { it.currentMessage.id == node.currentMessage.id }) {
+                return@withConversationWrite false
+            }
             val title = current.title.ifBlank {
                 titleHint?.lineSequence()?.map(String::trim)?.firstOrNull { it.isNotEmpty() }?.take(48).orEmpty()
             }

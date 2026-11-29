@@ -52,6 +52,7 @@ private fun List<UIMessageAnnotation>.compactRenderToken(): String {
             is UIMessageAnnotation.UrlCitation -> "url:${annotation.title}:${annotation.url}"
             is UIMessageAnnotation.GenerationInterrupted -> "interrupted:${annotation.reason}"
             is UIMessageAnnotation.LiveInterjection -> "interjection:${annotation.kind}:${annotation.targetTaskId}"
+            is UIMessageAnnotation.DialogueHostSource -> "host:${annotation.host}"
         }
     }.hashCode()
     return "$size:$annotationToken"

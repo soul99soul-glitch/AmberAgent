@@ -21,6 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.ai.core.MessageRole
 import app.amber.ai.provider.Model
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.dialogueHostSource
 import app.amber.ai.ui.isEmptyUIMessage
 import app.amber.agent.R
 import app.amber.core.model.Avatar
@@ -64,10 +65,18 @@ fun ChatMessageUserAvatar(
 internal fun resolveAgentPersonaDisplayName(
     isDefault: Boolean,
     displayName: String,
-): String = if (isDefault) {
-    "amber"
-} else {
-    displayName.trim().ifBlank { "amber" }
+    hostSource: String? = null,
+): String {
+    val base = if (isDefault) {
+        "amber"
+    } else {
+        displayName.trim().ifBlank { "amber" }
+    }
+    return when (hostSource?.trim()?.lowercase()) {
+        "cloud" -> "$base·云端"
+        "mac" -> "$base·Mac"
+        else -> base
+    }
 }
 
 @Composable
@@ -81,8 +90,9 @@ fun ChatMessageAssistantAvatar(
     val agentSoulStore: AgentSoulStore = koinInject()
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     var showSoulSheet by remember { mutableStateOf(false) }
-    if (message.role == MessageRole.ASSISTANT && model != null && showName) {
-        val displayLabel = resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName)
+    val hostSource = message.dialogueHostSource
+    if (message.role == MessageRole.ASSISTANT && (model != null || hostSource != null) && showName) {
+        val displayLabel = resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName, hostSource)
         Text(
             text = displayLabel,
             modifier = modifier.clickable { showSoulSheet = true },

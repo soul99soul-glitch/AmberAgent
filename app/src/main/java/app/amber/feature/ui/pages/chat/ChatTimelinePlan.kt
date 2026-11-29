@@ -164,11 +164,16 @@ private fun rememberScopedProactiveCards(conversationId: String): List<Proactive
     val pairedGatewayId = pairedConnection?.gatewayId
     val deviceId = pairedConnection?.deviceId
     val scopedGatewayId = remember(conversationId, pairedGatewayId, mainSessionStore) {
-        resolveCloudMainGatewayIdForProactiveCards(
-            conversationId = conversationId,
-            pairedGatewayId = pairedGatewayId,
-            peekCloudMainConversationId = mainSessionStore::peekCloudMainConversationId,
-        )
+        val gatewayId = pairedGatewayId?.trim()?.takeIf { it.isNotEmpty() }
+        if (gatewayId != null && conversationId == mainSessionStore.localMainConversationId()) {
+            gatewayId
+        } else {
+            resolveCloudMainGatewayIdForProactiveCards(
+                conversationId = conversationId,
+                pairedGatewayId = pairedGatewayId,
+                peekCloudMainConversationId = mainSessionStore::peekCloudMainConversationId,
+            )
+        }
     }
     val cardsFlow = remember(proactiveRepository, scopedGatewayId, deviceId) {
         if (scopedGatewayId != null && deviceId != null) {

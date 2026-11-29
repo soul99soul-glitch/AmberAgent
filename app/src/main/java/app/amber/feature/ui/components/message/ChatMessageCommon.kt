@@ -129,7 +129,8 @@ internal fun MessageAnnotations(
     val citationAnnotations = annotations
         .filterNot {
             it is UIMessageAnnotation.GenerationInterrupted ||
-                it is UIMessageAnnotation.LiveInterjection
+                it is UIMessageAnnotation.LiveInterjection ||
+                it is UIMessageAnnotation.DialogueHostSource
         }
     val visibleAnnotations = if (LocalSearchSources.current?.isNotEmpty == true) {
         citationAnnotations.filterNot { it is UIMessageAnnotation.UrlCitation }
@@ -186,6 +187,7 @@ internal fun MessageAnnotations(
 
                             is UIMessageAnnotation.GenerationInterrupted -> Unit
                             is UIMessageAnnotation.LiveInterjection -> Unit
+                            is UIMessageAnnotation.DialogueHostSource -> Unit
                         }
                     }
                 }

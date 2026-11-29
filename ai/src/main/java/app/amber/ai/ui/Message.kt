@@ -694,11 +694,31 @@ sealed class UIMessageAnnotation {
         val kind: String,
         val targetTaskId: String = "",
     ) : UIMessageAnnotation()
+
+    /**
+     * Marks messages produced by a remote execution host ("cloud" or "mac") inside
+     * the unified main conversation so timeline attribution survives cold restarts.
+     */
+    @Serializable
+    @SerialName("dialogue_host_source")
+    data class DialogueHostSource(
+        val host: String,
+    ) : UIMessageAnnotation()
 }
 
 /** True when this message is a timeline-only live-interjection auxiliary message. */
 val UIMessage.isEphemeralInterjectionMessage: Boolean
     get() = annotations.any { it is UIMessageAnnotation.LiveInterjection }
+
+/** Normalized remote dialogue host source ("cloud" or "mac") when present, else null for local. */
+val UIMessage.dialogueHostSource: String?
+    get() = annotations
+        .filterIsInstance<UIMessageAnnotation.DialogueHostSource>()
+        .lastOrNull()
+        ?.host
+        ?.trim()
+        ?.lowercase()
+        ?.takeIf { it == "cloud" || it == "mac" }
 
 @Serializable
 data class MessageChunk(

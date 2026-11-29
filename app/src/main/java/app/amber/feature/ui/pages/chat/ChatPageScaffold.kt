@@ -347,7 +347,41 @@ internal fun ChatPageScaffold(
         }
     }
 
-    val canChooseChatModel = !isCloudDialogueActive || inputState.isEditing()
+    val cloudSlot = remember(macGatewayRepository) {
+        macGatewayRepository.slot(app.amber.feature.macgateway.GatewayEndpointRole.CLOUD)
+    }
+    val cloudGatewayState by cloudSlot.state.collectAsStateWithLifecycle()
+    val cloudConfigState by cloudSlot.cloudConfigurationState.collectAsStateWithLifecycle()
+    val isCloudHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.CLOUD
+    val isMacHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.MAC
+    val effectiveModelDialogueRole = dialogueRole.takeUnless { inputState.isEditing() }
+    LaunchedEffect(
+        isCloudHostSelected,
+        cloudGatewayState.connection?.gatewayId,
+        cloudGatewayState.generation,
+    ) {
+        val conn = cloudGatewayState.connection
+        if (isCloudHostSelected && conn != null) {
+            val current = cloudSlot.cloudConfigurationState.value
+            if (!current.loading && (current.gatewayId != conn.gatewayId || current.configuration == null)) {
+                cloudSlot.refreshCloudConfiguration()
+            }
+        }
+    }
+    val canChooseChatModel = when {
+        inputState.isEditing() -> true
+        dialogueRole == null -> true
+        isCloudHostSelected -> cloudGatewayState.connection != null
+        isMacHostSelected -> true
+        else -> false
+    }
+    val composerModelLabelOverride = remember(effectiveModelDialogueRole, cloudConfigState) {
+        app.amber.feature.ui.components.ai.resolveComposerModelButtonLabel(
+            dialogueRole = effectiveModelDialogueRole,
+            cloudConfigState = cloudConfigState,
+        )
+    }
+    val showLocalFocusTools = effectiveModelDialogueRole == null
     val composerFocusRequester = remember(conversation.id) { FocusRequester() }
     var composerInputFocused by remember(conversation.id) { mutableStateOf(false) }
     var modelPickerOpen by remember(conversation.id, dialogueRole, canChooseChatModel) { mutableStateOf(false) }
@@ -477,7 +511,18 @@ internal fun ChatPageScaffold(
         }
     }
     fun openModelPicker() {
+        if (effectiveModelDialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.MAC) {
+            toaster.show("Mac 端模型由 Mac 端配置管理")
+            return
+        }
         if (modelPickerOpen || modelPickerOpening) return
+        if (effectiveModelDialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.CLOUD) {
+            val conn = cloudGatewayState.connection
+            val current = cloudSlot.cloudConfigurationState.value
+            if (conn != null && !current.loading && (current.configuration == null || current.error != null)) {
+                cloudScope.launch { cloudSlot.refreshCloudConfiguration(force = true) }
+            }
+        }
         closeHeaderPanels()
         val wasKeyboardActive = composerInputFocused || imeVisible
         restoreKeyboardAfterModelPicker = wasKeyboardActive
@@ -571,6 +616,8 @@ internal fun ChatPageScaffold(
                         onStop = ::stopGeneration,
                         currentChatModel = currentChatModel,
                         onOpenModelPicker = if (canChooseChatModel) ::openModelPicker else null,
+                        modelLabelOverride = composerModelLabelOverride,
+                        showLocalFocusTools = showLocalFocusTools,
                         modelPickerOpen = modelPickerOpen,
                         modelPickerTransitioning = modelPickerOpening || pendingRestoreKeyboard,
                         keyboardDismissRequested = keyboardDismissRequested,
@@ -743,7 +790,44 @@ internal fun ChatPageScaffold(
                 }  // end outer Box (fillMaxSize)
             }
 
-            if (modelPickerOpen) {
+            if (modelPickerOpen && effectiveModelDialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.CLOUD) {
+                app.amber.feature.ui.components.ai.CloudModelPickerSheet(
+                    cloudConfigState = cloudConfigState,
+                    providers = setting.providers,
+                    onRefresh = {
+                        cloudScope.launch { cloudSlot.refreshCloudConfiguration(force = true) }
+                    },
+                    onApply = { provider, modelId, baseUrl, apiKey ->
+                        cloudSlot.updateCloudModelConfiguration(
+                            provider = provider,
+                            modelId = modelId,
+                            baseUrl = baseUrl,
+                            apiKey = apiKey,
+                        )
+                    },
+                    onDismiss = {
+                        val shouldReopenKeyboard = restoreKeyboardAfterModelPicker && modelSelectedDuringPicker
+                        restoreKeyboardAfterModelPicker = false
+                        modelSelectedDuringPicker = false
+                        modelPickerOpen = false
+                        if (shouldReopenKeyboard) {
+                            pendingRestoreKeyboard = true
+                        }
+                    },
+                    onAppliedSuccess = { updated ->
+                        modelSelectedDuringPicker = true
+                        val label = app.amber.feature.ui.components.ai.formatCloudActiveModelLabel(updated.model)
+                        toaster.show(label?.let { "云端模型已切换为 $it" } ?: "云端模型已更新")
+                        val shouldReopenKeyboard = restoreKeyboardAfterModelPicker
+                        restoreKeyboardAfterModelPicker = false
+                        modelSelectedDuringPicker = false
+                        modelPickerOpen = false
+                        if (shouldReopenKeyboard) {
+                            pendingRestoreKeyboard = true
+                        }
+                    },
+                )
+            } else if (modelPickerOpen) {
                 val providers = setting.providers.filter { it.enabled }
                 val availableModels = remember(providers) {
                     providers.pickerModelsByProvider(ModelType.CHAT, preferredInputModality = null)

@@ -668,11 +668,15 @@ class MacGatewayClient(
         val resourceId = id != null && id.isNotBlank() && id !in setOf(".", "..") && '/' !in id && '\\' !in id
         val allowed = when (method) {
             "GET" -> body == null && (
-                segments == listOf("v2", "configuration") || segments == listOf("v2", "rules") ||
-                    segments == listOf("v2", "agents", "main", "activity") || segments == listOf("v1", "amber", "board") ||
+                segments == listOf("v2", "configuration") ||
+                    segments == listOf("v2", "configuration", "import-key") ||
+                    segments == listOf("v2", "rules") ||
+                    segments == listOf("v2", "agents", "main", "activity") ||
+                    segments == listOf("v1", "amber", "board") ||
                     (route == listOf("v2", "work-items") && resourceId && segments.size == 3)
                 )
             "POST" -> when {
+                segments == listOf("v2", "configuration") -> body?.keys == setOf("jwe")
                 segments == listOf("v2", "work-items") -> body?.keys == setOf("requestId", "text", "title")
                 !resourceId || body != null || segments.size != 4 -> false
                 route == listOf("v2", "work-items") -> segments[3] == "cancel"

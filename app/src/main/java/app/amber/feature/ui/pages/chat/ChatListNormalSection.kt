@@ -164,8 +164,14 @@ internal fun ChatListNormal(
     val themePackageManager = koinInject<ThemePackageManager>()
     val agentSoulStore = koinInject<AgentSoulStore>()
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
-    val waitingAgentDisplayName = remember(soulState.isDefault, soulState.displayName) {
-        resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName)
+    val activeHostSource = LocalPersonalAgentStage.current?.dialogueRole?.let {
+        when (it) {
+            app.amber.feature.macgateway.GatewayEndpointRole.CLOUD -> "cloud"
+            app.amber.feature.macgateway.GatewayEndpointRole.MAC -> "mac"
+        }
+    }
+    val waitingAgentDisplayName = remember(soulState.isDefault, soulState.displayName, activeHostSource) {
+        resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName, activeHostSource)
     }
     val activeThemeTryOn by themePackageManager.tryOn.collectAsState(initial = null)
     val themeTryOnCardTarget = remember(

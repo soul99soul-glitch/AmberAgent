@@ -207,6 +207,9 @@ class MacGatewayRepository(
     private val _cloudDialogueState = MutableStateFlow(CloudDialogueUiState())
     val cloudDialogueState: StateFlow<CloudDialogueUiState> = _cloudDialogueState.asStateFlow()
 
+    private val _cloudConfigurationState = MutableStateFlow(CloudConfigurationUiState())
+    val cloudConfigurationState: StateFlow<CloudConfigurationUiState> = _cloudConfigurationState.asStateFlow()
+
     private val _connectionGeneration = MutableStateFlow(0L)
     val connectionGeneration: StateFlow<Long> = _connectionGeneration.asStateFlow()
 
@@ -264,7 +267,7 @@ class MacGatewayRepository(
 
     private val cloudCoordinator: CloudDialogueCoordinator = CloudDialogueCoordinator(
         clientProvider = { activeClient() },
-        timelineSink = timelineSink,
+        timelineSink = timelineSink.scopedToHost(endpointRole),
         persistState = { persisted ->
             pairingMutex.withLock {
                 if (persisted.connectionGeneration == _connectionGeneration.value) {
@@ -1080,6 +1083,7 @@ class MacGatewayRepository(
                     immediatePollForceWhenDisabled.set(false)
                     soulSyncCoordinator?.resetConnectionSession()
                     _state.value = State(loaded = true, generation = next, error = reason)
+                    _cloudConfigurationState.value = CloudConfigurationUiState()
                     if (_selectedDialogueRole.value == endpointRole) _selectedDialogueRole.value = null
                 }
                 credential?.let { runCatching { tokenVault.delete(it) } }
@@ -1107,6 +1111,161 @@ class MacGatewayRepository(
 
     internal suspend fun awaitReady() {
         ready.await()
+    }
+
+    suspend fun refreshCloudConfiguration(
+        force: Boolean = false,
+        transport: CloudEndpointRequest = MacGatewayClient::requestCloudDetail,
+    ): Result<CloudDetailConfiguration> {
+        if (endpointRole != GatewayEndpointRole.CLOUD) {
+            return Result.failure(MacGatewayException.Forbidden("cloud_detail_requires_cloud_pairing"))
+        }
+        val currentState = _state.value
+        val connection = currentState.connection
+            ?: return Result.failure(MacGatewayException.Unreachable())
+        val existing = _cloudConfigurationState.value
+        if (!force && existing.gatewayId == connection.gatewayId && existing.configuration != null && !existing.loading) {
+            return Result.success(existing.configuration)
+        }
+        _cloudConfigurationState.value = CloudConfigurationUiState(
+            gatewayId = connection.gatewayId,
+            loading = true,
+            saving = existing.saving,
+            configuration = existing.configuration.takeIf { existing.gatewayId == connection.gatewayId },
+            error = null,
+        )
+        val api = CloudEndpointDetailApi(this, connection, currentState.generation, transport)
+        return runCatching { api.configuration() }
+            .onSuccess { config ->
+                if (_state.value.connection?.gatewayId == connection.gatewayId &&
+                    _state.value.generation == currentState.generation
+                ) {
+                    _cloudConfigurationState.value = CloudConfigurationUiState(
+                        gatewayId = connection.gatewayId,
+                        loading = false,
+                        saving = false,
+                        configuration = config,
+                        error = null,
+                    )
+                }
+            }
+            .onFailure { error ->
+                if (error is CancellationException) throw error
+                if (_state.value.connection?.gatewayId == connection.gatewayId &&
+                    _state.value.generation == currentState.generation
+                ) {
+                    _cloudConfigurationState.value = _cloudConfigurationState.value.copy(
+                        gatewayId = connection.gatewayId,
+                        loading = false,
+                        error = error.message ?: "读取云端模型配置失败",
+                    )
+                }
+            }
+    }
+
+    suspend fun updateCloudModelConfiguration(
+        provider: String,
+        modelId: String,
+        baseUrl: String,
+        apiKey: String? = null,
+        transport: CloudEndpointRequest = MacGatewayClient::requestCloudDetail,
+    ): Result<CloudDetailConfiguration> {
+        if (endpointRole != GatewayEndpointRole.CLOUD) {
+            return Result.failure(MacGatewayException.Forbidden("cloud_detail_requires_cloud_pairing"))
+        }
+        val currentState = _state.value
+        val connection = currentState.connection
+            ?: return Result.failure(MacGatewayException.Unreachable())
+        val normalizedProvider = provider.trim().lowercase()
+        val normalizedModelId = modelId.trim()
+        val normalizedBaseUrl = baseUrl.trim()
+        val normalizedApiKey = apiKey?.trim()?.takeIf { it.isNotEmpty() }
+        if (normalizedProvider.isEmpty() || normalizedModelId.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Provider 和 Model ID 不能为空"))
+        }
+
+        _cloudConfigurationState.value = _cloudConfigurationState.value.copy(
+            gatewayId = connection.gatewayId,
+            saving = true,
+            error = null,
+        )
+        val api = CloudEndpointDetailApi(this, connection, currentState.generation, transport)
+        return runCatching {
+            val latestConfig = _cloudConfigurationState.value
+                .takeIf { it.gatewayId == connection.gatewayId }
+                ?.configuration
+                ?: api.configuration()
+            val importKey = api.configurationImportKey()
+            val kidPrefKey = stringPreferencesKey("cloud_import_key_kid_${connection.gatewayId}")
+            val pinnedKid = dataStore.data.first()[kidPrefKey]
+            val publicKey = CloudConfigurationCrypto.validateAndExtractPublicKey(
+                importKey = importKey,
+                expectedGatewayId = connection.gatewayId,
+                expectedDeviceId = connection.deviceId,
+                pinnedKid = pinnedKid,
+            )
+            if (pinnedKid.isNullOrBlank()) {
+                dataStore.edit { it[kidPrefKey] = importKey.kid }
+            }
+            val (issuedAt, expiresAt) = CloudConfigurationCrypto.computeEnvelopeWindow(
+                serverTimeIso = importKey.serverTime,
+                maxEnvelopeLifetimeSeconds = importKey.maxEnvelopeLifetimeSeconds,
+            )
+            val payload = CloudConfigEnvelopePayload(
+                gatewayId = connection.gatewayId,
+                deviceId = connection.deviceId,
+                requestId = java.util.UUID.randomUUID().toString(),
+                expectedRevision = latestConfig.revision,
+                issuedAt = issuedAt,
+                expiresAt = expiresAt,
+                configuration = CloudConfigEnvelopePayload.ConfigurationPatch(
+                    model = CloudConfigEnvelopePayload.ModelPatch(
+                        provider = normalizedProvider,
+                        modelId = normalizedModelId,
+                        baseUrl = normalizedBaseUrl,
+                    ),
+                ),
+                credentials = normalizedApiKey?.let { key ->
+                    CloudConfigEnvelopePayload.CredentialsPatch(
+                        modelApiKey = CloudConfigEnvelopePayload.CredentialMutation(
+                            action = "replace",
+                            value = key,
+                        ),
+                    )
+                },
+            )
+            val compactJwe = CloudConfigurationCrypto.sealCompactJwe(
+                kid = importKey.kid,
+                publicKey = publicKey,
+                payload = payload,
+            )
+            val postedConfig = api.updateConfiguration(compactJwe)
+            runCatching { api.configuration() }.getOrDefault(postedConfig)
+        }.onSuccess { updated ->
+            if (_state.value.connection?.gatewayId == connection.gatewayId &&
+                _state.value.generation == currentState.generation
+            ) {
+                _cloudConfigurationState.value = CloudConfigurationUiState(
+                    gatewayId = connection.gatewayId,
+                    loading = false,
+                    saving = false,
+                    configuration = updated,
+                    error = null,
+                )
+            }
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            if (_state.value.connection?.gatewayId == connection.gatewayId &&
+                _state.value.generation == currentState.generation
+            ) {
+                _cloudConfigurationState.value = _cloudConfigurationState.value.copy(
+                    gatewayId = connection.gatewayId,
+                    loading = false,
+                    saving = false,
+                    error = error.message ?: "更新云端模型配置失败",
+                )
+            }
+        }
     }
 
     private companion object {

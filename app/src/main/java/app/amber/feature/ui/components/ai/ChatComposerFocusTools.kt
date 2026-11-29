@@ -283,6 +283,8 @@ internal fun ComposerFocusToolsRow(
     onCompactContext: () -> Unit,
     activePopover: ComposerFocusPopover?,
     onActivePopoverChange: (ComposerFocusPopover?) -> Unit,
+    modelLabelOverride: String? = null,
+    showLocalFocusTools: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     BackHandler(enabled = activePopover != null) {
@@ -303,6 +305,7 @@ internal fun ComposerFocusToolsRow(
         ) {
             ChatComposerModelButton(
                 model = model,
+                labelOverride = modelLabelOverride,
                 onClick = {
                     onActivePopoverChange(null)
                     onOpenModelPicker()
@@ -310,10 +313,11 @@ internal fun ComposerFocusToolsRow(
             )
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
+        if (showLocalFocusTools) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
             ComposerThinkingButton(
                 model = model,
                 reasoningState = reasoningState,
@@ -351,6 +355,7 @@ internal fun ComposerFocusToolsRow(
                     onCompactContext()
                 },
             )
+        }
         }
     }
 }

@@ -217,6 +217,7 @@ fun ChatMessage(
                     parts = message.parts,
                     loading = loading,
                     model = model,
+                    messageId = message.id.toString(),
                     onToolApproval = onToolApproval,
                     onToolAnswer = onToolAnswer,
                     onOpenWorkspaceFile = onOpenWorkspaceFile,

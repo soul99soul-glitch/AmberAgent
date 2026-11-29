@@ -53,6 +53,7 @@ import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.ConversationCompact
+import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.core.files.FilesManager
 import app.amber.core.model.Conversation
 import app.amber.core.repository.ConversationRepository
@@ -105,6 +106,16 @@ internal data class ChatComposerCloudStateSlice(
         submissions = recentInputs,
         lastError = null,
     )
+}
+
+internal fun resolveComposerPlaceholder(
+    dialogueRole: GatewayEndpointRole?,
+    hasFollowupTarget: Boolean,
+    localPlaceholder: String,
+): String = when (dialogueRole) {
+    GatewayEndpointRole.CLOUD -> if (hasFollowupTarget) "补充给 云端任务..." else "发消息给 云端..."
+    GatewayEndpointRole.MAC -> if (hasFollowupTarget) "补充给 Mac任务..." else "发消息给 Mac..."
+    null -> localPlaceholder
 }
 
 internal fun projectChatComposerCloudState(
@@ -185,6 +196,8 @@ internal fun ChatPageComposerHost(
     onStop: () -> Unit,
     currentChatModel: Model?,
     onOpenModelPicker: (() -> Unit)?,
+    modelLabelOverride: String? = null,
+    showLocalFocusTools: Boolean = true,
     modelPickerOpen: Boolean,
     modelPickerTransitioning: Boolean = false,
     keyboardDismissRequested: Boolean = false,
@@ -227,6 +240,26 @@ internal fun ChatPageComposerHost(
     }
 
     val stage = checkNotNull(LocalPersonalAgentStage.current)
+    val localComposerPlaceholder = stringResource(R.string.personal_agent_composer_placeholder)
+    val activeDialogueRole = stage.dialogueRole
+    val remoteFollowupTargetFlow = remember(macGatewayRepository, activeDialogueRole, conversation.id) {
+        val convId = conversation.id.toString()
+        if (activeDialogueRole != null) {
+            macGatewayRepository.slot(activeDialogueRole).cloudDialogueState
+                .map { it.resolvedFollowupTarget(convId) != null }
+                .distinctUntilChanged()
+        } else {
+            kotlinx.coroutines.flow.flowOf(false)
+        }
+    }
+    val hasRemoteFollowupTarget by remoteFollowupTargetFlow.collectAsStateWithLifecycle(initialValue = false)
+    val composerPlaceholderOverride = remember(activeDialogueRole, hasRemoteFollowupTarget, localComposerPlaceholder) {
+        resolveComposerPlaceholder(
+            dialogueRole = activeDialogueRole,
+            hasFollowupTarget = hasRemoteFollowupTarget,
+            localPlaceholder = localComposerPlaceholder,
+        )
+    }
     val imeVisible = WindowInsets.isImeVisible
     val inputHasContent = inputState.textContent.text.isNotEmpty() ||
         inputState.messageContent.isNotEmpty() || inputState.attachmentImports.isNotEmpty()
@@ -387,6 +420,9 @@ internal fun ChatPageComposerHost(
             onCompactContext = onCompactContext,
             currentChatModel = currentChatModel,
             onOpenModelPicker = onOpenModelPicker,
+            modelLabelOverride = modelLabelOverride,
+            showLocalFocusTools = showLocalFocusTools,
+            placeholderOverride = composerPlaceholderOverride,
             modelPickerOpen = modelPickerOpen,
             modelPickerTransitioning = modelPickerTransitioning,
             keyboardDismissRequested = keyboardDismissRequested,

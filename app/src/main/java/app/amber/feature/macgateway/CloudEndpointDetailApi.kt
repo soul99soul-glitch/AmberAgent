@@ -17,6 +17,11 @@ internal class CloudEndpointDetailApi(
 
     suspend fun configuration(): CloudDetailConfiguration = read("v2", "configuration")
 
+    suspend fun configurationImportKey(): CloudConfigImportKey = read("v2", "configuration", "import-key")
+
+    suspend fun updateConfiguration(jwe: String): CloudDetailConfiguration =
+        decode(request("POST", listOf("v2", "configuration"), mapOf("jwe" to jwe)))
+
     suspend fun rules(): CloudDetailRules = read("v2", "rules")
 
     suspend fun updateRule(id: String, action: CloudRuleAction) {
@@ -87,31 +92,38 @@ internal class CloudEndpointDetailApi(
 }
 
 @Serializable
-internal data class CloudDetailConfiguration(
+data class CloudDetailConfiguration(
+    val gatewayId: String = "",
+    val revision: Int = 0,
     val model: Model? = null,
-    val search: Search,
-    val credentials: Credentials,
+    val search: Search = Search(),
+    val credentials: Credentials = Credentials(),
+    val supportedModelProviders: List<String> = listOf("openai", "claude"),
 ) {
     @Serializable
     data class Model(
         val provider: String,
         val modelId: String,
+        val baseUrl: String = "",
         val authMode: String = "apiKey",
         val siwcConfigured: Boolean = false,
     )
 
     @Serializable
-    data class Search(val sources: List<String>, val mode: String)
-
-    @Serializable
-    data class Credentials(
-        val modelApiKey: Credential,
-        val exaApiKey: Credential,
-        val braveApiKey: Credential,
+    data class Search(
+        val sources: List<String> = emptyList(),
+        val mode: String = "",
     )
 
     @Serializable
-    data class Credential(val configured: Boolean)
+    data class Credentials(
+        val modelApiKey: Credential = Credential(false),
+        val exaApiKey: Credential = Credential(false),
+        val braveApiKey: Credential = Credential(false),
+    )
+
+    @Serializable
+    data class Credential(val configured: Boolean = false)
 }
 
 @Serializable

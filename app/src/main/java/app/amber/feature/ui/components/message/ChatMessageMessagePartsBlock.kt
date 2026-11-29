@@ -131,7 +131,11 @@ internal fun MessagePartsBlock(
     onStreamingVisibleFrame: (() -> Unit)? = null,
     onStreamingVisualActiveChange: ((Boolean) -> Unit)? = null,
     deferStreamingParse: Boolean = false,
+    messageId: String? = null,
 ) {
+    val appearedDuringLiveTurn = remember(messageId) {
+        loading || (messageId != null && app.amber.core.utils.ChatSendTransitionTracker.consumeLiveAssistantArrival(messageId))
+    }
     val context = LocalContext.current
     val navController = LocalNavController.current
     val workspace = workspaceColors()
@@ -425,7 +429,6 @@ internal fun MessagePartsBlock(
                                     val isStreamingText = loading && blockIdx == lastBlockIdx
                                     val isSegmentedDelivery =
                                         settings.displaySetting.replyDeliveryMode == ReplyDeliveryMode.SEGMENTED_BLOCKS
-                                    val appearedDuringLiveTurn = remember { loading }
                                     val assistantDisplayText = MessageRenderCache.displayMarkdownText(
                                         text = part.text,
                                         regexes = regexes,
