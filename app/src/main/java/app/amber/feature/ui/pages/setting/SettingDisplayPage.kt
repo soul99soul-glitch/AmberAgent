@@ -48,6 +48,7 @@ import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.pages.setting.components.ProviderGhostButton
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.RotateCcw
+import app.amber.core.settings.AgentBubbleWidthMode
 import app.amber.core.settings.ChatFontFamily
 import app.amber.core.settings.DisplaySetting
 import app.amber.core.settings.ReplyDeliveryMode
@@ -335,6 +336,28 @@ fun SettingDisplayPage(vm: SettingVM = koinViewModel()) {
                                         updateDisplaySetting { copy(showAssistantBubble = it) }
                                     }
                                 )
+                            },
+                        )
+                        item(
+                            headlineContent = { Text(stringResource(R.string.setting_appearance_agent_bubble_width_title)) },
+                            supportingContent = {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(stringResource(R.string.setting_appearance_agent_bubble_width_desc))
+                                    TypographySettingChoice(
+                                        options = AgentBubbleWidthMode.entries,
+                                        selected = displaySetting.agentBubbleWidthMode,
+                                        onSelected = { mode ->
+                                            updateDisplaySetting { copy(agentBubbleWidthMode = mode) }
+                                        },
+                                    ) { mode ->
+                                        stringResource(
+                                            when (mode) {
+                                                AgentBubbleWidthMode.STANDARD -> R.string.setting_appearance_agent_bubble_width_standard
+                                                AgentBubbleWidthMode.FULL_WIDTH -> R.string.setting_appearance_agent_bubble_width_full
+                                            },
+                                        )
+                                    }
+                                }
                             },
                         )
                         item(
