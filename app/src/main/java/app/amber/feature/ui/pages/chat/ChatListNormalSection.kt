@@ -21,7 +21,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imeNestedScroll
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -51,6 +52,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -313,6 +319,22 @@ internal fun ChatListNormal(
                             stagedMessageKey = sendStage?.stagedMessageKey,
                         )
                     }
+                    val keyboardController = LocalSoftwareKeyboardController.current
+                    val imeInsets = WindowInsets.ime
+                    // 只收不弹：用户向下拖看历史时收起键盘；绝不因滑动把键盘带起来
+                    // （原生 imeNestedScroll 在列表到底继续上滑时会主动弹出键盘）。
+                    val hideImeOnHistoryDrag = remember(keyboardController, imeInsets, density) {
+                        object : NestedScrollConnection {
+                            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                                if (source == NestedScrollSource.UserInput && available.y > 0f &&
+                                    imeInsets.getBottom(density) > 0
+                                ) {
+                                    keyboardController?.hide()
+                                }
+                                return Offset.Zero
+                            }
+                        }
+                    }
                     val effectiveTopPadding = TimelineTopPadding + floatingTopContentPadding
                     val timelineTopPaddingPx = with(density) { effectiveTopPadding.roundToPx() }
                     val timelineBaseBottomPaddingPx = with(density) { timelineBottomPadding.roundToPx() }
@@ -360,7 +382,7 @@ internal fun ChatListNormal(
                         modifier = Modifier
                             .testTag("chat-timeline-list")
                             .fillMaxSize()
-                            .imeNestedScroll()
+                            .nestedScroll(hideImeOnHistoryDrag)
                             .then(
                                 if (imeController != null) {
                                     Modifier.graphicsLayer {
