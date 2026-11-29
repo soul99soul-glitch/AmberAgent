@@ -66,7 +66,7 @@
     <string name="composer_context_compact_action">Compact context</string>
     <string name="personal_agent_panel_close_a11y">Close panel</string>
     <string name="personal_agent_tasks_subtitle">Background &amp; multi-device tasks</string>
-    <string name="personal_agent_center_subtitle">Wakeups, monitors &amp; proactive triggers</string>
+    <string name="personal_agent_center_subtitle">On-device schedules, local heartbeat &amp; cloud proactive</string>
     <string name="personal_agent_tasks_active_section">Running now</string>
     <string name="personal_agent_tasks_history_section">Scheduled &amp; runtime tasks</string>
 </resources>

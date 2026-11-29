@@ -3,57 +3,36 @@ package app.amber.feature.ui.pages.setting
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import app.amber.feature.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.AlarmClock
-import com.composables.icons.lucide.Trash2
 import com.composables.icons.lucide.ServerCog
-import com.composables.icons.lucide.EllipsisVertical
 import com.composables.icons.lucide.Package
 import com.composables.icons.lucide.FileCode2
 import com.composables.icons.lucide.Type
-import com.composables.icons.lucide.Play
 import app.amber.agent.R
 import app.amber.agent.Screen
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.ui.CardGroup
-import app.amber.feature.cron.AgentCronManager
-import app.amber.feature.cron.AgentCronTask
 import app.amber.feature.task.AgentTaskScheduler
 import app.amber.feature.task.AgentTaskSnapshot
 import app.amber.feature.ui.components.nav.BackButton
 import app.amber.feature.ui.components.ui.WorkspaceTopBar
-import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalNavController
-import app.amber.feature.ui.theme.CustomColors
+import app.amber.feature.ui.pages.proactive.localProactiveTasksItems
 import app.amber.core.utils.plus
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.koin.androidx.compose.koinViewModel
@@ -348,18 +327,9 @@ private fun AgentTaskSummary(task: AgentTaskSnapshot) {
 }
 
 @Composable
-fun SettingCronTasksPage(
-    cronManager: AgentCronManager = koinInject(),
-) {
+fun SettingCronTasksPage() {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val navController = LocalNavController.current
-    val tasks by produceState<List<AgentCronTask>>(initialValue = emptyList(), cronManager) {
-        value = cronManager.listTasksSnapshot()
-        cronManager.tasksFlow.collect { value = it.ifEmpty { cronManager.listTasksSnapshot() } }
-    }
-    val scope = rememberCoroutineScope()
-    var selectedTask by remember { mutableStateOf<AgentCronTask?>(null) }
-    var deleteTask by remember { mutableStateOf<AgentCronTask?>(null) }
 
     Scaffold(
         topBar = {
@@ -377,277 +347,24 @@ fun SettingCronTasksPage(
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = innerPadding + PaddingValues(horizontal = SettingPageHorizontalInset, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item {
-                SettingCardGroup(
-                    title = stringResource(R.string.setting_cron_tasks_page_title),
-                ) {
+            item(key = "proactive_center_shortcut") {
+                CardGroup {
                     item(
-                        headlineContent = { Text(stringResource(R.string.setting_cron_tasks_scope_title)) },
-                        supportingContent = { Text(stringResource(R.string.setting_cron_tasks_scope_desc)) },
+                        onClick = { navController.navigate(Screen.CloudProactiveCenter) },
+                        leadingContent = { SettingTileIcon(Lucide.AlarmClock) },
+                        headlineContent = { Text(stringResource(R.string.local_proactive_open_center)) },
+                        supportingContent = { Text(stringResource(R.string.proactive_center_entry_desc)) },
                     )
                 }
             }
-            if (tasks.isEmpty()) {
-                item {
-                    CardGroup {
-                        item(
-                            leadingContent = { SettingTileIcon(Lucide.AlarmClock) },
-                            headlineContent = { Text(stringResource(R.string.setting_cron_tasks_empty_title)) },
-                            supportingContent = { Text(stringResource(R.string.setting_cron_tasks_empty_desc)) },
-                        )
-                    }
-                }
-            } else {
-                items(tasks, key = { it.id }) { task ->
-                    CardGroup {
-                        item(
-                            onClick = { selectedTask = task },
-                            leadingContent = { SettingTileIcon(Lucide.AlarmClock) },
-                            headlineContent = { Text(task.title) },
-                            supportingContent = { CronTaskSummary(task) },
-                            trailingContent = {
-                                CronTaskActions(
-                                    task = task,
-                                    onShowDetails = { selectedTask = task },
-                                    onToggle = { checked ->
-                                        scope.launch {
-                                            cronManager.updateTask(task.id, enabled = checked)
-                                        }
-                                    },
-                                    onRunNow = {
-                                        scope.launch {
-                                            cronManager.runTaskNow(task.id)
-                                        }
-                                    },
-                                    onDelete = { deleteTask = task },
-                                )
-                            },
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    selectedTask?.let { task ->
-        CronTaskDetailDialog(
-            task = task,
-            onDismiss = { selectedTask = null },
-            onOpenConversation = {
-                selectedTask = null
-                navController.navigate(Screen.Chat(task.conversationId))
-            },
-            onRunNow = {
-                scope.launch {
-                    cronManager.runTaskNow(task.id)
-                }
-            },
-            onDelete = {
-                selectedTask = null
-                deleteTask = task
-            },
-        )
-    }
-
-    deleteTask?.let { task ->
-        AlertDialog(
-            onDismissRequest = { deleteTask = null },
-            title = { Text(stringResource(R.string.setting_cron_tasks_delete_title)) },
-            text = {
-                Text(stringResource(R.string.setting_cron_tasks_delete_message, task.title))
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        scope.launch {
-                            cronManager.deleteTask(task.id)
-                            deleteTask = null
-                        }
-                    },
-                ) {
-                    Text(stringResource(R.string.delete))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteTask = null }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-        )
-    }
-}
-
-@Composable
-private fun CronTaskSummary(task: AgentCronTask) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = task.prompt,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = stringResource(
-                R.string.setting_cron_tasks_schedule_value,
-                task.cronExpression,
-                task.timezoneId,
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = stringResource(
-                R.string.setting_cron_tasks_next_run_value,
-                formatEpochMillis(task.nextRunAtMs),
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = stringResource(
-                R.string.setting_cron_tasks_status_value,
-                task.lastStatus.name.lowercase(),
-                task.runCount,
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        task.lastError?.takeIf { it.isNotBlank() }?.let { error ->
-            Text(
-                text = stringResource(R.string.setting_cron_tasks_error_value, error),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CronTaskActions(
-    task: AgentCronTask,
-    onShowDetails: () -> Unit,
-    onToggle: (Boolean) -> Unit,
-    onRunNow: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    Row {
-        Switch(
-            checked = task.enabled,
-            onCheckedChange = onToggle,
-        )
-        IconButton(onClick = { expanded = true }) {
-            Icon(
-                Lucide.EllipsisVertical,
-                contentDescription = stringResource(R.string.setting_cron_tasks_more_actions),
-            )
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.setting_cron_tasks_view_details)) },
-                onClick = {
-                    expanded = false
-                    onShowDetails()
-                },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.setting_cron_tasks_run_now)) },
-                leadingIcon = { Icon(Lucide.Play, null) },
-                onClick = {
-                    expanded = false
-                    onRunNow()
-                },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.delete)) },
-                leadingIcon = { Icon(Lucide.Trash2, null) },
-                onClick = {
-                    expanded = false
-                    onDelete()
+            localProactiveTasksItems(
+                onOpenConversation = { conversationId ->
+                    navController.navigate(Screen.Chat(conversationId))
                 },
             )
         }
-    }
-}
-
-@Composable
-private fun CronTaskDetailDialog(
-    task: AgentCronTask,
-    onDismiss: () -> Unit,
-    onOpenConversation: () -> Unit,
-    onRunNow: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(task.title) },
-        text = {
-            Column(
-                modifier = Modifier.widthIn(max = 520.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                CronDetailLine(stringResource(R.string.setting_cron_tasks_detail_id), task.id)
-                CronDetailLine(
-                    stringResource(R.string.setting_cron_tasks_detail_schedule),
-                    "${task.cronExpression} · ${task.timezoneId}",
-                )
-                CronDetailLine(
-                    stringResource(R.string.setting_cron_tasks_detail_next_run),
-                    formatEpochMillis(task.nextRunAtMs),
-                )
-                CronDetailLine(
-                    stringResource(R.string.setting_cron_tasks_detail_last_run),
-                    formatEpochMillis(task.lastRunAtMs),
-                )
-                CronDetailLine(
-                    stringResource(R.string.setting_cron_tasks_detail_status),
-                    stringResource(
-                        R.string.setting_cron_tasks_detail_status_value,
-                        task.lastStatus.name.lowercase(),
-                        task.runCount,
-                    ),
-                )
-                CronDetailLine(stringResource(R.string.setting_cron_tasks_detail_conversation), task.conversationId)
-                task.lastError?.takeIf { it.isNotBlank() }?.let {
-                    CronDetailLine(stringResource(R.string.setting_cron_tasks_detail_error), it)
-                }
-                CronDetailLine(stringResource(R.string.setting_cron_tasks_detail_prompt), task.prompt)
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onOpenConversation) {
-                Text(stringResource(R.string.setting_cron_tasks_open_conversation))
-            }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = onRunNow) {
-                    Text(stringResource(R.string.setting_cron_tasks_run_now))
-                }
-                TextButton(onClick = onDelete) {
-                    Text(stringResource(R.string.delete))
-                }
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.update_card_close))
-                }
-            }
-        },
-    )
-}
-
-@Composable
-private fun CronDetailLine(label: String, value: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(label)
-        Text(
-            text = value,
-            maxLines = 6,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 

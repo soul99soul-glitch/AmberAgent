@@ -519,8 +519,8 @@
   <string name="setting_page_agent_memory">Основная память</string>
   <string name="setting_page_agent_skills">Навыки</string>
   <string name="setting_page_agent_skills_desc">Управлять пакетами навыков, которые Agent может загружать по запросу</string>
-  <string name="setting_page_cron_tasks">Задания Cron</string>
-  <string name="setting_page_cron_tasks_desc">Просматривать запланированные задания Agent и состояние запланированных запусков</string>
+  <string name="setting_page_cron_tasks">Проактивные задачи</string>
+  <string name="setting_page_cron_tasks_desc">Локальные расписания, автономный пульс и состояние фоновой работы</string>
   <string name="setting_page_agent_extensions">Навыки и расширения</string>
   <string name="setting_page_agent_sandbox">Среда выполнения Agent</string>
   <string name="setting_page_agent_execution">Запуск и отображение</string>
@@ -830,11 +830,11 @@
   <string name="setting_agent_memory_long_info_title">Как формируется долгосрочная память</string>
   <string name="setting_agent_memory_long_info_body">Долгосрочная память хранит стабильную информацию. Например: вы предпочитаете краткие ответы на китайском языке, постоянно перестраиваете AmberAgent, обычно работаете в определённой папке или часто упоминаете важный факт. Она сохраняется между разговорами, чтобы в следующий раз AmberAgent быстрее понял ваши привычки и долгосрочные проекты.</string>
   <string name="setting_agent_extensions_page_title">Навыки и расширения</string>
-  <string name="setting_cron_tasks_page_title">Задачи Cron</string>
+  <string name="setting_cron_tasks_page_title">Проактивные задачи</string>
   <string name="setting_cron_tasks_empty_title">Запланированных задач пока нет</string>
-  <string name="setting_cron_tasks_empty_desc">Попросите Agent создать задачу cron — запланированные задания на телефоне появятся здесь.</string>
-  <string name="setting_cron_tasks_scope_title">Область</string>
-  <string name="setting_cron_tasks_scope_desc">Эти задачи выполняются на этом устройстве Android через AmberAgent. Автоматизации Codex Desktop и задания cron на внешних серверах здесь не отображаются.</string>
+  <string name="setting_cron_tasks_empty_desc">Создайте задачу вручную или попросите Amber в чате запускать её по расписанию.</string>
+  <string name="setting_cron_tasks_scope_title">Локальное расписание</string>
+  <string name="setting_cron_tasks_scope_desc">Эти задачи выполняются по расписанию непосредственно на этом устройстве Android.</string>
   <string name="setting_cron_tasks_schedule_value">Расписание: %1$s · %2$s</string>
   <string name="setting_cron_tasks_next_run_value">Следующий запуск: %1$s</string>
   <string name="setting_cron_tasks_status_value">Статус: %1$s · запусков: %2$d</string>

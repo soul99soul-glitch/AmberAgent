@@ -123,6 +123,27 @@ val agentInfraModule = module {
 
     single { AgentCronManager(get(), get(), get()) }
 
+    single<app.amber.feature.proactive.heartbeat.LocalHeartbeatStorage> {
+        app.amber.feature.proactive.heartbeat.DataStoreLocalHeartbeatStorage(get(), get())
+    }
+    single { app.amber.feature.proactive.heartbeat.LocalHeartbeatStore(get()) }
+    single<app.amber.feature.proactive.heartbeat.LocalHeartbeatAlarmOperations> {
+        app.amber.feature.proactive.heartbeat.AndroidLocalHeartbeatAlarmOperations(get())
+    }
+    single<app.amber.feature.proactive.heartbeat.LocalHeartbeatWorkOperations> {
+        app.amber.feature.proactive.heartbeat.AndroidLocalHeartbeatWorkOperations(get())
+    }
+    single {
+        app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduler(
+            store = get(),
+            alarmOperations = get(),
+            workOperations = get(),
+            exactAlarmAllowed = {
+                app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduler.exactAlarmAllowed(get<android.content.Context>())
+            },
+        )
+    }
+
     single { ReminderStore(get<android.content.Context>()) }
     single<app.amber.feature.reminder.ReminderAlarmOperations> { AndroidReminderAlarmOperations(get()) }
     single {

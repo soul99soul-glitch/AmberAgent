@@ -519,8 +519,8 @@
   <string name="setting_page_agent_memory">핵심 메모리</string>
   <string name="setting_page_agent_skills">Skill</string>
   <string name="setting_page_agent_skills_desc">Agent가 필요할 때 로드할 수 있는 Skill 패키지를 관리합니다</string>
-  <string name="setting_page_cron_tasks">Cron 작업</string>
-  <string name="setting_page_cron_tasks_desc">예약된 Agent 작업 및 예정된 실행 상태를 확인합니다</string>
+  <string name="setting_page_cron_tasks">능동 작업</string>
+  <string name="setting_page_cron_tasks_desc">기기 내 예약 작업, 로컬 하트비트 및 백그라운드 실행 상태를 관리합니다</string>
   <string name="setting_page_agent_extensions">Skill 및 확장 프로그램</string>
   <string name="setting_page_agent_sandbox">Agent 런타임</string>
   <string name="setting_page_agent_execution">실행 및 표시</string>
@@ -830,11 +830,11 @@
   <string name="setting_agent_memory_long_info_title">장기 메모리는 어떻게 만들어지나요</string>
   <string name="setting_agent_memory_long_info_body">장기 메모리는 안정적인 정보를 보관합니다. 예를 들어 간결한 중국어 답변을 선호한다는 점, AmberAgent를 계속 재구축하고 있다는 점, 평소 작업 공간이 특정 폴더라는 점, 또는 중요한 사실이 반복해서 등장한다는 점입니다. 이 정보는 대화 간에 유지되어 다음번에 AmberAgent가 습관과 장기 프로젝트를 더 빠르게 이해할 수 있도록 합니다.</string>
   <string name="setting_agent_extensions_page_title">스킬 및 확장</string>
-  <string name="setting_cron_tasks_page_title">Cron 작업</string>
+  <string name="setting_cron_tasks_page_title">능동 작업</string>
   <string name="setting_cron_tasks_empty_title">아직 예약된 작업이 없습니다</string>
-  <string name="setting_cron_tasks_empty_desc">Agent에 cron 작업 생성을 요청하면 모바일 예약 작업이 여기에 표시됩니다.</string>
-  <string name="setting_cron_tasks_scope_title">범위</string>
-  <string name="setting_cron_tasks_scope_desc">이 작업은 AmberAgent를 통해 이 Android 기기에서 실행됩니다. Codex Desktop 자동화와 외부 서버 cron 작업은 표시되지 않습니다.</string>
+  <string name="setting_cron_tasks_empty_desc">직접 새 예약 작업을 만들거나 대화에서 Amber에게 자동 실행을 요청하세요.</string>
+  <string name="setting_cron_tasks_scope_title">기기 내 예약 실행</string>
+  <string name="setting_cron_tasks_scope_desc">이 작업은 이 Android 기기에서 직접 예약 실행됩니다.</string>
   <string name="setting_cron_tasks_schedule_value">일정: %1$s · %2$s</string>
   <string name="setting_cron_tasks_next_run_value">다음: %1$s</string>
   <string name="setting_cron_tasks_status_value">상태: %1$s · %2$d회 실행</string>

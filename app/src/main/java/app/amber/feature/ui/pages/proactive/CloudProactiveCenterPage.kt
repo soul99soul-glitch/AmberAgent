@@ -146,183 +146,217 @@ internal fun CloudProactiveCenterBody(
     var pendingDeleteWebhook by remember { mutableStateOf<CloudProactiveWebhookRecord?>(null) }
 
     Box(modifier = modifier) {
-        if (!state.isPaired) {
-            UnpairedProactiveCenterBody(
-                innerPadding = contentPadding,
-                onOpenGatewaySettings = {
-                    navController.navigate(Screen.SettingExperimentalMacGateway)
-                },
-            )
-        } else {
+        val listContent: @Composable () -> Unit = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("proactive-center-list"),
+                contentPadding = contentPadding + PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // Part 1: On-device Proactive Tasks & L1 Self-Driven Heartbeat (always available, paired or not)
+                item("local_group_header") {
+                    ProactiveGroupHeader(title = stringResource(R.string.proactive_section_local_group))
+                }
+                localProactiveTasksItems(
+                    onOpenConversation = { conversationId ->
+                        navController.navigate(Screen.Chat(conversationId))
+                    },
+                )
+
+                // Part 2: Cloud Proactive Heartbeat & Follow-Ups
+                item("cloud_group_header") {
+                    ProactiveGroupHeader(
+                        title = stringResource(R.string.proactive_section_cloud_group),
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+
+                if (!state.isPaired) {
+                    item("cloud_unpaired") {
+                        ExperimentSectionCard(title = stringResource(R.string.proactive_center_unpaired_title)) {
+                            ExperimentNote(text = stringResource(R.string.proactive_center_unpaired_body))
+                            Button(
+                                onClick = {
+                                    navController.navigate(Screen.SettingExperimentalMacGateway)
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.proactive_center_go_pair))
+                            }
+                        }
+                    }
+                    return@LazyColumn
+                }
+
+                // Top guidance banner for cloud proactive
+                item("chat_hint") {
+                    ChatCreationHintBanner()
+                }
+
+                // Inline notice / unsupported warning
+                state.notice?.let { notice ->
+                    item("notice") {
+                        NoticeBanner(notice = notice)
+                    }
+                }
+
+                // Initial loading or blocking load error
+                val summary = state.summary
+                if (state.loading && summary == null) {
+                    item("loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 36.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                    return@LazyColumn
+                }
+
+                val loadError = state.loadError
+                if (summary == null && loadError != null) {
+                    item("load_error") {
+                        ExperimentSectionCard(title = stringResource(R.string.proactive_center_title)) {
+                            ExperimentNote(
+                                text = describeProactiveError(loadError),
+                                error = true,
+                            )
+                            Button(
+                                onClick = { vm.loadSummary(isRefresh = false) },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.proactive_detail_retry))
+                            }
+                        }
+                    }
+                    return@LazyColumn
+                }
+
+                if (summary == null) return@LazyColumn
+
+                // 1. P2 Upcoming Reminders (Wakeups)
+                item("wakeups") {
+                    WakeupsSection(
+                        wakeups = summary.wakeups,
+                        unsupported = ProactiveFeature.WAKEUPS in state.unsupportedFeatures,
+                        mutatingKeys = state.mutatingKeys,
+                        onCancelWakeup = vm::cancelWakeup,
+                    )
+                }
+
+                // 2. P1+P2 Restraint & Daily Pulse
+                item("restraint") {
+                    RestraintAndPulseSection(
+                        restraint = summary.restraint,
+                        quietStartDraft = state.quietStartDraft,
+                        quietEndDraft = state.quietEndDraft,
+                        pulseTimeDraft = state.pulseTimeDraft,
+                        scheduleValidationError = state.scheduleValidationError,
+                        restraintUnsupported = ProactiveFeature.RESTRAINT in state.unsupportedFeatures,
+                        p2Unsupported = ProactiveFeature.RESTRAINT_P2 in state.unsupportedFeatures,
+                        mutatingKeys = state.mutatingKeys,
+                        onQuietHoursToggle = vm::setQuietHoursEnabled,
+                        onQuietStartChanged = vm::onQuietStartChanged,
+                        onQuietEndChanged = vm::onQuietEndChanged,
+                        onDailyMaxPushesChanged = vm::setDailyMaxPushes,
+                        onPulseToggle = vm::setPulseEnabled,
+                        onPulseTimeChanged = vm::onPulseTimeChanged,
+                        onCommitmentToggle = vm::setCommitmentExtractionEnabled,
+                        onSaveTimes = vm::saveScheduleTimes,
+                    )
+                }
+
+                // 2b. M3 Heartbeat & Auto-Reaction Settings
+                item("heartbeat") {
+                    CloudHeartbeatSettingsCard(
+                        restraint = summary.restraint,
+                        heartbeatAvailable = ProactiveFeature.HEARTBEAT !in state.unsupportedFeatures,
+                        autoReactionAvailable = ProactiveFeature.AUTO_REACTION !in state.unsupportedFeatures,
+                        customIntervalDraft = state.heartbeatCustomIntervalDraft,
+                        digsDraft = state.heartbeatDigsDraft,
+                        tokensDraft = state.heartbeatTokensDraft,
+                        deliveriesDraft = state.heartbeatDeliveriesDraft,
+                        intervalValidationError = state.heartbeatIntervalValidationError,
+                        limitsValidationError = state.heartbeatLimitsValidationError,
+                        busy = state.mutatingKeys.any {
+                            it == "restraint:heartbeatInterval" ||
+                                it == "restraint:heartbeatLimits" ||
+                                it == "restraint:autoReactionsEnabled"
+                        },
+                        onSelectPresetInterval = vm::setHeartbeatIntervalMinutes,
+                        onCustomIntervalChanged = vm::onHeartbeatCustomIntervalChanged,
+                        onApplyCustomInterval = vm::applyCustomHeartbeatInterval,
+                        onDigsChanged = vm::onHeartbeatDigsChanged,
+                        onTokensChanged = vm::onHeartbeatTokensChanged,
+                        onDeliveriesChanged = vm::onHeartbeatDeliveriesChanged,
+                        onSaveLimits = vm::saveHeartbeatLimits,
+                        onAutoReactionToggle = vm::setAutoReactionEnabled,
+                    )
+                }
+
+                // 3. P1+P3 Monitors + GitHub Release quick subscribe
+                item("monitors") {
+                    MonitorsSection(
+                        monitors = summary.monitors,
+                        deliveryModeUnsupported = ProactiveFeature.MONITOR_DELIVERY_MODE in state.unsupportedFeatures,
+                        githubCreateUnsupported = ProactiveFeature.CREATE_GITHUB_MONITOR in state.unsupportedFeatures,
+                        mutatingKeys = state.mutatingKeys,
+                        githubRepoInput = state.githubRepoInput,
+                        githubDeliveryMode = state.githubDeliveryMode,
+                        githubValidationError = state.githubValidationError,
+                        creatingGithubMonitor = state.creatingGithubMonitor,
+                        onGithubRepoInputChanged = vm::onGithubRepoInputChanged,
+                        onGithubDeliveryModeChanged = vm::onGithubDeliveryModeChanged,
+                        onSubmitGithubMonitor = vm::submitGithubReleaseMonitor,
+                        onToggleMonitor = vm::setMonitorEnabled,
+                        onChangeDeliveryMode = vm::setMonitorDeliveryMode,
+                        onRequestDeleteMonitor = { pendingDeleteMonitor = it },
+                    )
+                }
+
+                // 4. P1 Webhooks
+                item("webhooks") {
+                    WebhooksSection(
+                        webhooks = summary.webhooks,
+                        unsupported = ProactiveFeature.WEBHOOKS in state.unsupportedFeatures,
+                        mutatingKeys = state.mutatingKeys,
+                        onToggleWebhook = vm::setWebhookEnabled,
+                        onRequestDeleteWebhook = { pendingDeleteWebhook = it },
+                    )
+                }
+
+                // 5. P1 Muted Topics
+                item("muted_topics") {
+                    MutedTopicsSection(
+                        mutedTopics = summary.restraint.mutedTopics,
+                        unsupported = ProactiveFeature.UNMUTE in state.unsupportedFeatures,
+                        mutatingKeys = state.mutatingKeys,
+                        onUnmute = vm::unmuteTopic,
+                    )
+                }
+
+                // 6. P1-P3 Recent Runs
+                item("recent_runs") {
+                    RecentRunsSection(runs = summary.recentRuns)
+                }
+            }
+        }
+
+        if (state.isPaired) {
             PullToRefreshBox(
                 isRefreshing = state.refreshing,
                 onRefresh = { vm.refresh() },
                 state = pullState,
                 modifier = Modifier.fillMaxSize(),
             ) {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("proactive-center-list"),
-                    contentPadding = contentPadding + PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    // Top guidance banner
-                    item("chat_hint") {
-                        ChatCreationHintBanner()
-                    }
-
-                    // Inline notice / unsupported warning
-                    state.notice?.let { notice ->
-                        item("notice") {
-                            NoticeBanner(notice = notice)
-                        }
-                    }
-
-                    // Initial loading or blocking load error
-                    val summary = state.summary
-                    if (state.loading && summary == null) {
-                        item("loading") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 36.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CircularProgressIndicator()
-                            }
-                        }
-                        return@LazyColumn
-                    }
-
-                    val loadError = state.loadError
-                    if (summary == null && loadError != null) {
-                        item("load_error") {
-                            ExperimentSectionCard(title = stringResource(R.string.proactive_center_title)) {
-                                ExperimentNote(
-                                    text = describeProactiveError(loadError),
-                                    error = true,
-                                )
-                                Button(
-                                    onClick = { vm.loadSummary(isRefresh = false) },
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Text(stringResource(R.string.proactive_detail_retry))
-                                }
-                            }
-                        }
-                        return@LazyColumn
-                    }
-
-                    if (summary == null) return@LazyColumn
-
-                    // 1. P2 Upcoming Reminders (Wakeups)
-                    item("wakeups") {
-                        WakeupsSection(
-                            wakeups = summary.wakeups,
-                            unsupported = ProactiveFeature.WAKEUPS in state.unsupportedFeatures,
-                            mutatingKeys = state.mutatingKeys,
-                            onCancelWakeup = vm::cancelWakeup,
-                        )
-                    }
-
-                    // 2. P1+P2 Restraint & Daily Pulse
-                    item("restraint") {
-                        RestraintAndPulseSection(
-                            restraint = summary.restraint,
-                            quietStartDraft = state.quietStartDraft,
-                            quietEndDraft = state.quietEndDraft,
-                            pulseTimeDraft = state.pulseTimeDraft,
-                            scheduleValidationError = state.scheduleValidationError,
-                            restraintUnsupported = ProactiveFeature.RESTRAINT in state.unsupportedFeatures,
-                            p2Unsupported = ProactiveFeature.RESTRAINT_P2 in state.unsupportedFeatures,
-                            mutatingKeys = state.mutatingKeys,
-                            onQuietHoursToggle = vm::setQuietHoursEnabled,
-                            onQuietStartChanged = vm::onQuietStartChanged,
-                            onQuietEndChanged = vm::onQuietEndChanged,
-                            onDailyMaxPushesChanged = vm::setDailyMaxPushes,
-                            onPulseToggle = vm::setPulseEnabled,
-                            onPulseTimeChanged = vm::onPulseTimeChanged,
-                            onCommitmentToggle = vm::setCommitmentExtractionEnabled,
-                            onSaveTimes = vm::saveScheduleTimes,
-                        )
-                    }
-
-                    // 2b. M3 Heartbeat & Auto-Reaction Settings
-                    item("heartbeat") {
-                        CloudHeartbeatSettingsCard(
-                            restraint = summary.restraint,
-                            heartbeatAvailable = ProactiveFeature.HEARTBEAT !in state.unsupportedFeatures,
-                            autoReactionAvailable = ProactiveFeature.AUTO_REACTION !in state.unsupportedFeatures,
-                            customIntervalDraft = state.heartbeatCustomIntervalDraft,
-                            digsDraft = state.heartbeatDigsDraft,
-                            tokensDraft = state.heartbeatTokensDraft,
-                            deliveriesDraft = state.heartbeatDeliveriesDraft,
-                            intervalValidationError = state.heartbeatIntervalValidationError,
-                            limitsValidationError = state.heartbeatLimitsValidationError,
-                            busy = state.mutatingKeys.any {
-                                it == "restraint:heartbeatInterval" ||
-                                    it == "restraint:heartbeatLimits" ||
-                                    it == "restraint:autoReactionsEnabled"
-                            },
-                            onSelectPresetInterval = vm::setHeartbeatIntervalMinutes,
-                            onCustomIntervalChanged = vm::onHeartbeatCustomIntervalChanged,
-                            onApplyCustomInterval = vm::applyCustomHeartbeatInterval,
-                            onDigsChanged = vm::onHeartbeatDigsChanged,
-                            onTokensChanged = vm::onHeartbeatTokensChanged,
-                            onDeliveriesChanged = vm::onHeartbeatDeliveriesChanged,
-                            onSaveLimits = vm::saveHeartbeatLimits,
-                            onAutoReactionToggle = vm::setAutoReactionEnabled,
-                        )
-                    }
-
-                    // 3. P1+P3 Monitors + GitHub Release quick subscribe
-                    item("monitors") {
-                        MonitorsSection(
-                            monitors = summary.monitors,
-                            deliveryModeUnsupported = ProactiveFeature.MONITOR_DELIVERY_MODE in state.unsupportedFeatures,
-                            githubCreateUnsupported = ProactiveFeature.CREATE_GITHUB_MONITOR in state.unsupportedFeatures,
-                            mutatingKeys = state.mutatingKeys,
-                            githubRepoInput = state.githubRepoInput,
-                            githubDeliveryMode = state.githubDeliveryMode,
-                            githubValidationError = state.githubValidationError,
-                            creatingGithubMonitor = state.creatingGithubMonitor,
-                            onGithubRepoInputChanged = vm::onGithubRepoInputChanged,
-                            onGithubDeliveryModeChanged = vm::onGithubDeliveryModeChanged,
-                            onSubmitGithubMonitor = vm::submitGithubReleaseMonitor,
-                            onToggleMonitor = vm::setMonitorEnabled,
-                            onChangeDeliveryMode = vm::setMonitorDeliveryMode,
-                            onRequestDeleteMonitor = { pendingDeleteMonitor = it },
-                        )
-                    }
-
-                    // 4. P1 Webhooks
-                    item("webhooks") {
-                        WebhooksSection(
-                            webhooks = summary.webhooks,
-                            unsupported = ProactiveFeature.WEBHOOKS in state.unsupportedFeatures,
-                            mutatingKeys = state.mutatingKeys,
-                            onToggleWebhook = vm::setWebhookEnabled,
-                            onRequestDeleteWebhook = { pendingDeleteWebhook = it },
-                        )
-                    }
-
-                    // 5. P1 Muted Topics
-                    item("muted_topics") {
-                        MutedTopicsSection(
-                            mutedTopics = summary.restraint.mutedTopics,
-                            unsupported = ProactiveFeature.UNMUTE in state.unsupportedFeatures,
-                            mutatingKeys = state.mutatingKeys,
-                            onUnmute = vm::unmuteTopic,
-                        )
-                    }
-
-                    // 6. P1-P3 Recent Runs
-                    item("recent_runs") {
-                        RecentRunsSection(runs = summary.recentRuns)
-                    }
-                }
+                listContent()
             }
+        } else {
+            listContent()
         }
     }
 
@@ -398,30 +432,6 @@ internal fun CloudProactiveCenterBody(
                 }
             },
         )
-    }
-}
-
-@Composable
-private fun UnpairedProactiveCenterBody(
-    innerPadding: PaddingValues,
-    onOpenGatewaySettings: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(innerPadding)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        ExperimentSectionCard(title = stringResource(R.string.proactive_center_unpaired_title)) {
-            ExperimentNote(text = stringResource(R.string.proactive_center_unpaired_body))
-            Button(
-                onClick = onOpenGatewaySettings,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.proactive_center_go_pair))
-            }
-        }
     }
 }
 
