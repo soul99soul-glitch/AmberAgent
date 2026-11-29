@@ -1,5 +1,6 @@
 package app.amber.feature.ui.components.message
 
+import app.amber.core.settings.ReplyDeliveryMode
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -227,6 +228,7 @@ internal fun buildChatMessageVirtualItems(
     loading: Boolean,
     lastMessage: Boolean,
     forceSingleItem: Boolean = false,
+    replyDeliveryMode: ReplyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
     parseMarkdown: (String) -> app.amber.feature.ui.components.richtext.MarkdownParseResult? = MessageRenderCache::markdownParseResult,
 ): List<ChatMessageVirtualItem>? {
     val message = node.currentMessage
@@ -272,7 +274,9 @@ internal fun buildChatMessageVirtualItems(
         groupedParts.fastForEachIndexed { index, block ->
             when (block) {
                 is MessagePartBlock.ThinkingBlock -> {
-                    add(ChatMessageVirtualItem.Thinking(block, nextThinkingKey()))
+                    if (filterVisibleThinkingSteps(block.steps, message.role, replyDeliveryMode).isNotEmpty()) {
+                        add(ChatMessageVirtualItem.Thinking(block, nextThinkingKey()))
+                    }
                 }
                 is MessagePartBlock.ContentBlock -> {
                     val part = block.part
@@ -283,6 +287,9 @@ internal fun buildChatMessageVirtualItems(
                             regexes = assistant.orEmpty(),
                             scope = AssistantAffectScope.ASSISTANT,
                         )
+                        if (replyDeliveryMode == ReplyDeliveryMode.SEGMENTED_BLOCKS && content.isBlank()) {
+                            return@fastForEachIndexed
+                        }
                         if (GenerativeWidgetParser.containsWidgetFence(content) ||
                             GenerativeWidgetParser.containsFullHtmlDeckPayload(content) ||
                             content.looksLikeMiniAppJsonPayload()
@@ -358,7 +365,7 @@ internal fun buildChatMessageVirtualItems(
         }
     }
 
-    if (!hasVirtualMarkdown && !shouldSplitComplexMessage) return null
+    if (bodyItems.isEmpty() || (!hasVirtualMarkdown && !shouldSplitComplexMessage)) return null
     val galleryImages = imageAnchorResolver?.orphans() ?: searchPresentation.images
     // The footer only renders annotations or the multi-variant branch selector.
     // Emitting an item that draws nothing still costs a lazy subcomposition on

@@ -432,7 +432,8 @@ internal class AndroidDisplayServiceBackend(
             }
         } else {
             ctx.packageManager.getLaunchIntentForPackage(target)?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                // Reusing a background task can move it off the main display and destroy it on release.
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
             } ?: run {
                 Log.w(TAG, "launchPackageOnDisplay aborted: no launch intent for target=$target display=$displayId")
                 return false
@@ -510,7 +511,7 @@ internal class AndroidDisplayServiceBackend(
             Class.forName("android.app.ActivityManager")
                 .getMethod("getCurrentUser")
                 .invoke(null) as Int
-        }.getOrDefault(0)
+        }.onFailure { Log.w(TAG, "Cannot resolve current Android user", it) }.getOrNull() ?: return false
         val resolvedType = runCatching { intent.resolveTypeIfNeeded(ctx.contentResolver) }.getOrNull()
 
         return runCatching {

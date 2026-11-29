@@ -1,5 +1,6 @@
 package app.amber.feature.ui.pages.chat
 
+import app.amber.core.settings.ReplyDeliveryMode
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import app.amber.ai.core.MessageRole
@@ -45,16 +46,17 @@ internal fun rememberChatTimelinePlan(
     hasHistoryLoadingItem: Boolean,
     pendingMessageCount: Int,
     listState: LazyListState? = null,
+    replyDeliveryMode: ReplyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
 ): ChatTimelinePlan {
-    val virtualItemCache = remember(conversation.id) {
-        ChatVirtualItemCache(parseMissingMarkdownSynchronously = false)
+    val virtualItemCache = remember(conversation.id, replyDeliveryMode) {
+        ChatVirtualItemCache(parseMissingMarkdownSynchronously = false, replyDeliveryMode = replyDeliveryMode)
     }
     LaunchedEffect(virtualItemCache) {
         snapshotFlow { virtualItemCache.preparationRequests }.collect {
             virtualItemCache.preparePendingMarkdown()
         }
     }
-    val planReuseCache = remember(conversation.id) { ChatTimelinePlanReuseCache() }
+    val planReuseCache = remember(virtualItemCache) { ChatTimelinePlanReuseCache() }
     val postSendState = remember(conversation.id, conversation.messageNodes, activeGeneration) {
         buildPostSendTimelineState(conversation, activeGeneration)
     }

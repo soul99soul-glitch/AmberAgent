@@ -285,6 +285,7 @@ fun ChatPage(
             conversation = initialTimelineConversation,
             regexes = setting.regexes,
             showAssistantBubble = setting.displaySetting.showAssistantBubble,
+            replyDeliveryMode = setting.displaySetting.replyDeliveryMode,
             loading = loadingJob != null,
             activeGeneration = activeGeneration,
             hasHistoryLoadingItem = !timelineLoadState.isFullyLoaded,

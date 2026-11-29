@@ -19,7 +19,6 @@ import app.amber.core.automation.display.PhoneDisplayMode
 import app.amber.core.automation.display.PhoneDisplaySession
 import app.amber.core.automation.display.PhoneDisplaySessionFactory
 import app.amber.core.automation.display.VirtualDisplayCompatibility
-import app.amber.core.automation.display.VirtualDisplayFrameSource
 import app.amber.core.automation.display.VirtualDisplayProbeStore
 import app.amber.core.automation.display.VirtualDisplayRunNotifier
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
@@ -363,14 +362,9 @@ internal class ScreenAppScopeTools(
         try {
             if (session !is VirtualDisplaySession || !session.launchTarget())
                 return displayUnavailableJson(pkg, mode, virtualSessionFault(session)?.second ?: "launch_failed")
-            var observed = false
-            for (attempt in 0 until virtualLaunchObserveRetries.coerceAtLeast(1)) {
-                virtualSessionFault(session)?.let { return virtualFaultJson(it.first, pkg, session, it.second) }
-                observed = withContext(Dispatchers.Main.immediate) { session.controller.observedTargetPackage() == pkg }
-                if (observed) break
-                delay(virtualLaunchObserveDelayMs)
+            awaitVirtualTarget(session, pkg)?.let { (status, reason) ->
+                return virtualFaultJson(status, pkg, session, reason)
             }
-            if (!observed) return displayUnavailableJson(pkg, mode, "virtual_display_target_not_observed")
             lateinit var live: ActiveVirtualDisplayRun
             suspend fun stop(expected: ActiveVirtualDisplayRun) {
                 if (SharedScreenDisplays.get(id)?.live !== expected) return
@@ -660,42 +654,9 @@ internal class ScreenAppScopeTools(
                     )
                 }
 
-                // R3 L3: Confirm target package window actually landed on this virtual display before
-                // dispatching or handing control to Jev.
-                var targetObserved = false
-                val attempts = virtualLaunchObserveRetries.coerceAtLeast(1)
-                for (attempt in 0 until attempts) {
-                    virtualSessionFault(session)?.let { (faultStatus, faultReason) ->
-                        closeReason = faultReason
-                        return virtualFaultJson(
-                            status = faultStatus,
-                            packageName = packageName,
-                            session = session,
-                            reason = faultReason,
-                        )
-                    }
-                    val observedPkg = withContext(Dispatchers.Main.immediate) {
-                        session.controller.captureScreenSnapshot()?.packageName
-                    }
-                    if (observedPkg == packageName) {
-                        targetObserved = true
-                        break
-                    }
-                    if (attempt + 1 < attempts && virtualLaunchObserveDelayMs > 0L) {
-                        delay(virtualLaunchObserveDelayMs)
-                    }
-                }
-                if (!targetObserved) {
-                    val fault = virtualSessionFault(session)
-                    val faultStatus = fault?.first ?: "SAFE_PAUSED"
-                    val faultReason = fault?.second ?: "virtual_display_target_not_observed"
-                    closeReason = faultReason
-                    return virtualFaultJson(
-                        status = faultStatus,
-                        packageName = packageName,
-                        session = session,
-                        reason = faultReason,
-                    )
+                awaitVirtualTarget(session, packageName)?.let { (status, reason) ->
+                    closeReason = reason
+                    return virtualFaultJson(status, packageName, session, reason)
                 }
             }
 
@@ -772,6 +733,27 @@ internal class ScreenAppScopeTools(
         }
     }
 
+    private suspend fun awaitVirtualTarget(session: PhoneDisplaySession, pkg: String): Pair<String, String>? {
+        val virtual = session as? VirtualDisplaySession
+        val attempts = virtualLaunchObserveRetries.coerceAtLeast(1)
+        repeat(attempts) { attempt ->
+            if (virtual != null && !virtual.isGenerationValid) {
+                return virtualSessionFault(session) ?: ("SAFE_PAUSED" to "virtual_display_paused")
+            }
+            // Before the first app frame, the new display and the splash can both be solid black.
+            // Keep all input and capture out of the startup wait.
+            if (virtual == null || virtual.frameSource.latestStats.value?.unobservable == false) {
+                val observed = withContext(Dispatchers.Main.immediate) {
+                    if (virtual != null) virtual.controller.observedTargetPackage()
+                    else session.controller.captureScreenSnapshot()?.packageName
+                }
+                if (observed == pkg) return null
+            }
+            if (attempt + 1 < attempts) delay(virtualLaunchObserveDelayMs)
+        }
+        return virtualSessionFault(session) ?: ("SAFE_PAUSED" to "virtual_display_target_not_observed")
+    }
+
     private fun virtualSessionFault(session: PhoneDisplaySession): Pair<String, String>? {
         val vd = session as? VirtualDisplaySession ?: return null
         val frameStats = vd.frameSource.latestStats.value
@@ -819,14 +801,18 @@ internal class ScreenAppScopeTools(
     internal fun buildVirtualScreenshotProvider(
         session: PhoneDisplaySession,
     ): (suspend (reference: String) -> ScreenshotAttempt) {
-        val frameSource: VirtualDisplayFrameSource? = (session as? VirtualDisplaySession)?.frameSource
+        val virtual = session as? VirtualDisplaySession
+        val frameSource = virtual?.frameSource
         return provider@{ reference ->
             if (frameSource == null) {
                 return@provider ScreenshotAttempt.Skipped("virtual_frame_source_unavailable")
             }
             if (frameSource.latestStats.value?.unobservable == true) {
-                (session as? VirtualDisplaySession)?.markUnobservable("virtual_display_frame_unobservable")
+                virtual.markUnobservable("virtual_display_frame_unobservable")
                 return@provider ScreenshotAttempt.Skipped("virtual_display_unobservable")
+            }
+            if (virtual.controller.observedTargetPackage() == null) {
+                return@provider ScreenshotAttempt.Skipped("virtual_display_target_not_observed")
             }
             withContext(Dispatchers.Default) {
                 val bitmap = frameSource.copyLatestBitmap() ?: return@withContext ScreenshotAttempt.Skipped("virtual_frame_not_ready")
@@ -873,11 +859,12 @@ internal class ScreenAppScopeTools(
         val vd = session as? VirtualDisplaySession ?: return null
         return DefaultScreenOcrEngine(
             displaySizeProvider = { vd.width to vd.height },
-            screenshotProvider = { _, _ ->
+            screenshotProvider = screenshot@{ _, _ ->
                 if (vd.frameSource.latestStats.value?.unobservable == true) {
                     vd.markUnobservable("virtual_display_frame_unobservable")
                     null
                 } else {
+                    if (vd.controller.observedTargetPackage() == null) return@screenshot null
                     val bitmap = withContext(Dispatchers.Default) { vd.frameSource.copyLatestBitmap() }
                     bitmap?.let {
                         CapturedScreenBitmap(

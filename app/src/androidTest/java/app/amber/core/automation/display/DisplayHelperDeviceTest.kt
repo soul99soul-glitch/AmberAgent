@@ -1,8 +1,8 @@
 package app.amber.core.automation.display
 
-import android.graphics.PixelFormat
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.UiAutomation
 import android.hardware.display.DisplayManager
-import android.media.ImageReader
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -28,7 +28,11 @@ class DisplayHelperDeviceTest {
         val registration = DisplayHelperBinderProvider.expect()
         val command = "/system/bin/env CLASSPATH=${context.applicationInfo.sourceDir} /system/bin/app_process " +
             "/system/bin --nice-name=amber_display_smoke app.amber.core.automation.display.AmberDisplayHelperMain"
-        val pipes = instrumentation.uiAutomation.executeShellCommandRw(command)
+        val automation = instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+        automation.serviceInfo = automation.serviceInfo.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+        val pipes = automation.executeShellCommandRw(command)
         val stdin = ParcelFileDescriptor.AutoCloseOutputStream(pipes[1])
         try {
             stdin.write((registration.token + "\n").toByteArray(Charsets.US_ASCII))
@@ -44,13 +48,23 @@ class DisplayHelperDeviceTest {
                 assertTrue(caps.getBoolean(AmberDisplayUserService.CAP_OWN_FOCUS))
                 assertTrue(caps.getBoolean(AmberDisplayUserService.CAP_DESTROY_CONTENT_ON_REMOVAL))
                 assertTrue(caps.getBoolean(AmberDisplayUserService.CAP_SECONDARY_ACTIVITIES))
-                ImageReader.newInstance(720, 1600, PixelFormat.RGBA_8888, 2).use { reader ->
-                    val id = service.createDisplay("device-smoke", context.packageName, 1L, 720, 1600, 320, reader.surface)
+                val fixturePackage = instrumentation.context.packageName
+                VirtualDisplayFrameSource(720, 1600).use { frames ->
+                    val id = service.createDisplay("device-smoke", fixturePackage, 1L, 720, 1600, 320, frames.surface)
                     assertTrue("createDisplay returned $id", id > 0)
-                    assertNotNull(displays.getDisplay(id))
-                    service.release(1L, "device-smoke-complete")
+                    try {
+                        assertNotNull(displays.getDisplay(id))
+                        assertEquals(0, service.launchOnDisplay(1L, id, fixturePackage))
+                        withTimeout(8_000) {
+                            while (frames.latestStats.value?.unobservable != false ||
+                                automation.windowsOnAllDisplays[id].orEmpty().none { it.root?.packageName == fixturePackage }
+                            ) delay(100)
+                        }
+                    } finally {
+                        service.release(1L, "device-smoke-complete")
+                    }
                     withTimeout(5_000) { while (displays.getDisplay(id) != null) delay(50) }
-                    Log.i("DisplayHelperDeviceTest", "uid=2000 capabilities=$caps displayId=$id released=true")
+                    Log.i("DisplayHelperDeviceTest", "uid=2000 displayId=$id fixtureObserved=true frameObserved=true released=true")
                 }
             } finally {
                 stdin.close()

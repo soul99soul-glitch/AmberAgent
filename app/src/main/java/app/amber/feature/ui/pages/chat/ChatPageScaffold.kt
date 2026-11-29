@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
@@ -232,6 +233,10 @@ internal fun ChatPageScaffold(
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
         }
+    }
+    fun stopGeneration() {
+        requestDismissKeyboard()
+        vm.stopGeneration()
     }
     val inputActions = ChatPageInputActions(
         input = inputState,
@@ -456,17 +461,12 @@ internal fun ChatPageScaffold(
             modelSelectedDuringPicker = false
             pendingRestoreKeyboard = false
             modelPickerOpen = false
-            keyboardController?.hide()
-            if (!imeVisible) {
-                focusManager.clearFocus(force = true)
-            }
+            requestDismissKeyboard()
         }
     }
-    LaunchedEffect(keyboardDismissRequested, imeVisible) {
-        if (!keyboardDismissRequested) return@LaunchedEffect
-        if (!imeVisible) {
-            // Native IME hide finished (or IME was already hidden): now silently clear focus
-            // without interrupting any in-flight WindowInsetsAnimation.
+    LaunchedEffect(keyboardDismissRequested) {
+        if (keyboardDismissRequested) {
+            snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
             focusManager.clearFocus(force = true)
             keyboardDismissRequested = false
         }
@@ -475,11 +475,8 @@ internal fun ChatPageScaffold(
         if (!modelPickerOpening) return@LaunchedEffect
         // Let the native soft keyboard close uninterrupted before clearing focus and raising the
         // bottom sheet so the two windows never fight or stutter.
-        withTimeoutOrNull(280L) {
-            snapshotFlow { imeInsets.getBottom(density) == 0 }.first { it }
-        }
+        snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
         focusManager.clearFocus(force = true)
-        delay(16L)
         if (modelPickerOpening) {
             modelPickerOpening = false
             modelPickerOpen = true
@@ -543,7 +540,7 @@ internal fun ChatPageScaffold(
                 .amberCanvas(),
         ) {
             Scaffold(
-                modifier = Modifier.amberTraceMeasure("Amber ChatPage measure"),
+                modifier = Modifier.imePadding().amberTraceMeasure("Amber ChatPage measure"),
                 contentWindowInsets = if (isPersonalAgentStage) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
                 topBar = {
                     if (!isPersonalAgentStage) {
@@ -569,7 +566,7 @@ internal fun ChatPageScaffold(
                         },
                         onIslandOpenRecap = ::toggleRecap,
                         onIslandJumpToLive = ::jumpToLive,
-                        onIslandStop = { vm.stopGeneration() },
+                        onIslandStop = ::stopGeneration,
                         onToggleShelf = ::toggleShelf,
                         onToggleActivity = {
                             if (activityOpen) {
@@ -614,7 +611,7 @@ internal fun ChatPageScaffold(
                                 selectedSandboxIndex = if (next >= latestSandboxIndex) null else next
                             }
                         } else null,
-                        onCancelSandbox = if (canCancelSandbox) { { vm.stopGeneration() } } else null,
+                        onCancelSandbox = if (canCancelSandbox) ::stopGeneration else null,
                         suggestionFillPulseKey = suggestionFillPulseKey,
                         startSuggestions = personalAgentStartSuggestions,
                         onFillSuggestion = { suggestion ->
@@ -632,13 +629,12 @@ internal fun ChatPageScaffold(
                         onOpenWebMountSession = { sessionId, reopen ->
                             navController.navigate(Screen.WebMountSession(sessionId = sessionId, reopen = reopen))
                         },
-                        onStop = vm::stopGeneration,
+                        onStop = ::stopGeneration,
                         currentChatModel = currentChatModel,
                         onOpenModelPicker = if (canChooseChatModel) ::openModelPicker else null,
                         modelPickerOpen = modelPickerOpen,
                         modelPickerTransitioning = modelPickerOpening || pendingRestoreKeyboard,
                         keyboardDismissRequested = keyboardDismissRequested,
-                        onRequestDismissKeyboard = ::requestDismissKeyboard,
                         modeOverlayOpen = modeOverlayOpen,
                         inputFocused = composerInputFocused,
                         onInputFocusChanged = { focused ->
@@ -761,7 +757,7 @@ internal fun ChatPageScaffold(
                                     else -> toaster.show(context.getString(R.string.chat_island_recap_hint))
                                 }
                             },
-                            onStop = vm::stopGeneration,
+                            onStop = ::stopGeneration,
                             onToggleShelf = ::toggleShelf,
                             modifier = Modifier.align(Alignment.TopCenter),
                         )

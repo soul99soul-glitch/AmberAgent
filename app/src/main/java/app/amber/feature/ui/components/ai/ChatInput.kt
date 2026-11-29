@@ -43,7 +43,6 @@ import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -55,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,7 +71,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
@@ -80,6 +79,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dokar.sonner.ToastType
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -173,7 +173,6 @@ internal fun ChatInput(
     modelPickerOpen: Boolean,
     modelPickerTransitioning: Boolean = false,
     keyboardDismissRequested: Boolean = false,
-    onRequestDismissKeyboard: () -> Unit = {},
     modeOverlayOpen: Boolean = false,
     inputFocused: Boolean,
     onInputFocusChanged: (Boolean) -> Unit,
@@ -208,9 +207,9 @@ internal fun ChatInput(
         }
     }
 
-    val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
     val imeVisible = WindowInsets.isImeVisible
     val imeTargetVisible = WindowInsets.imeAnimationTarget.getBottom(density) > 0
     var sawImeTargetPositive by remember(conversation.id) { mutableStateOf(false) }
@@ -239,6 +238,7 @@ internal fun ChatInput(
         if (duetStyle && wasImeVisible && !imeVisible && inputFocused &&
             activeFocusPopover == null && !modelPickerOpen && !modelPickerTransitioning && !showUsageSheet
         ) {
+            snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
             focusManager.clearFocus()
         }
         wasImeVisible = imeVisible
@@ -295,7 +295,6 @@ internal fun ChatInput(
 
     fun sendMessage() {
         if (loading && state.isEmpty()) {
-            onRequestDismissKeyboard()
             onCancelClick()
         } else if (showUnresolvedAttachmentImport()) {
             return
@@ -308,7 +307,6 @@ internal fun ChatInput(
 
     fun sendMessageWithoutAnswer() {
         if (loading && state.isEmpty()) {
-            onRequestDismissKeyboard()
             onCancelClick()
         } else if (showUnresolvedAttachmentImport()) {
             return
@@ -396,8 +394,7 @@ internal fun ChatInput(
     }
 
     val tokens = LocalAmberTokens.current
-    // Keep resting layout padded by navigationBars only; IME translation is applied on the GPU
-    // layer in ChatPageComposerHost so Scaffold.bottomBar never re-measures per 120Hz IME frame.
+    // The enclosing Scaffold consumes the IME inset; pad only the remaining navigation bar.
     Column(
         modifier = modifier.windowInsetsPadding(WindowInsets.navigationBars),
     ) {

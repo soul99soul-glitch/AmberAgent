@@ -3,6 +3,7 @@ package app.amber.feature.ui.components.message
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.core.settings.ReplyDeliveryMode
 import app.amber.core.model.MessageNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatMessageVirtualItemsTest {
+    @Test
+    fun segmentedHistoryOmitsReasoningOnlySlicesAndEmptyPersonaHeaders() {
+        val reasoning = UIMessagePart.Reasoning("thinking")
+        fun items(parts: List<UIMessagePart>, mode: ReplyDeliveryMode) = buildChatMessageVirtualItems(
+            node = MessageNode.of(UIMessage(role = MessageRole.ASSISTANT, parts = parts)),
+            assistant = null, showAssistantBubble = true, loading = false, lastMessage = false,
+            replyDeliveryMode = mode,
+        )
+
+        val pure = listOf(reasoning, reasoning, UIMessagePart.Text(" "), reasoning, reasoning)
+        assertEquals(null, items(pure, ReplyDeliveryMode.SEGMENTED_BLOCKS))
+        val mixed = pure + UIMessagePart.Text(longMarkdown())
+        val segmented = items(mixed, ReplyDeliveryMode.SEGMENTED_BLOCKS).orEmpty()
+        assertTrue(segmented.first() is ChatMessageVirtualItem.Header)
+        assertTrue(segmented.any { it is ChatMessageVirtualItem.MarkdownChild })
+        assertFalse(segmented.any { it is ChatMessageVirtualItem.Thinking })
+        assertTrue(items(mixed, ReplyDeliveryMode.LIVE_STREAMING).orEmpty().any { it is ChatMessageVirtualItem.Thinking })
+    }
+
     @Test
     fun virtualContentKeysDoNotUseOriginalPartIndex() {
         val items = buildChatMessageVirtualItems(

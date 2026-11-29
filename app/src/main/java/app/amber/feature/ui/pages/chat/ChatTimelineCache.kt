@@ -1,5 +1,6 @@
 package app.amber.feature.ui.pages.chat
 
+import app.amber.core.settings.ReplyDeliveryMode
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import app.amber.core.model.AssistantRegex
@@ -149,6 +150,7 @@ internal class ChatVirtualItemCache(
     private val parseMissingMarkdownSynchronously: Boolean = true,
     private val markdownPreparation: MarkdownPreparationGateway = MarkdownPreparationGateway.Default,
     private val maxPreparationPerPass: Int = CHAT_MARKDOWN_MAX_PREPARATION_PER_PASS,
+    private val replyDeliveryMode: ReplyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
 ) {
     private val entries = object : LinkedHashMap<ChatVirtualItemCacheKey, VirtualCacheEntry>(
         maxEntries.coerceAtLeast(1),
@@ -343,6 +345,7 @@ internal class ChatVirtualItemCache(
             loading = loading,
             lastMessage = lastMessage,
             forceSingleItem = forceSingleItem,
+            replyDeliveryMode = replyDeliveryMode,
             parseMarkdown = { content ->
                 if (parseMissingMarkdownSynchronously) parseMarkdownContent(content) else {
                     val cached = markdownPreparation.cached(content)

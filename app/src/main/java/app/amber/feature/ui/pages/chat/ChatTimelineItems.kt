@@ -1,5 +1,6 @@
 package app.amber.feature.ui.pages.chat
 
+import app.amber.core.settings.ReplyDeliveryMode
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -200,12 +201,13 @@ internal fun LazyListScope.chatTimelineItems(
                 val isPendingEmptyAssistantShell = isLastMessage &&
                     node.currentMessage.role == MessageRole.ASSISTANT &&
                     postSendState.waitingForAssistantContent
-                val hasVisibleMessageContent = if ((isLoadingMessage || isPendingEmptyAssistantShell) &&
-                    node.currentMessage.role == MessageRole.ASSISTANT
+                val hasVisibleMessageContent = if (node.currentMessage.role == MessageRole.ASSISTANT &&
+                    (isLoadingMessage || isPendingEmptyAssistantShell ||
+                        settings.displaySetting.replyDeliveryMode == ReplyDeliveryMode.SEGMENTED_BLOCKS)
                 ) {
                     node.currentMessage.parts.hasVisibleChatMessageContent(
                         role = node.currentMessage.role,
-                        loading = true,
+                        loading = isLoadingMessage || isPendingEmptyAssistantShell,
                         replyDeliveryMode = settings.displaySetting.replyDeliveryMode,
                         regexes = chatRegexes,
                     )

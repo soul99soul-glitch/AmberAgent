@@ -58,6 +58,8 @@ import app.amber.core.jev.ScreenshotAttempt
 import app.amber.core.settings.AgentRuntimeSetting
 import app.amber.core.settings.Settings
 import app.amber.feature.runtime.AgentToolActivityStore
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -156,6 +158,7 @@ class ScreenRunGoalDisplayModeTest {
             SinglePlaneFrameReaderPort(width, height, 0xFF000000.toInt(), 0xFFFFFFFF.toInt()),
             ownWorkerThread = false,
         )
+        var topPackage = "com.example.target"
         val session = VirtualDisplaySession(
             runId = "run-vd-screenshot",
             packageName = "com.example.target",
@@ -166,7 +169,7 @@ class ScreenRunGoalDisplayModeTest {
             dpi = 320,
             bridge = FakeConnectedBridge(),
             frameSource = source,
-            windowsProvider = { emptyList() },
+            windowsProvider = { listOf(app.amber.core.automation.display.appWindow(it, topPackage)) },
         )
         try {
             source.onImageAvailable()
@@ -180,6 +183,11 @@ class ScreenRunGoalDisplayModeTest {
             BitmapFactory.decodeByteArray(asset.data, 0, asset.data.size, bounds)
             assertEquals(asset.widthPx, bounds.outWidth)
             assertEquals(asset.heightPx, bounds.outHeight)
+            topPackage = "com.example.overlay"
+            assertEquals(
+                ScreenshotAttempt.Skipped("virtual_display_target_not_observed"),
+                tools.buildVirtualScreenshotProvider(session)("<<IMAGE:2>>"),
+            )
         } finally {
             session.close("test_complete")
         }
@@ -193,8 +201,8 @@ class ScreenRunGoalDisplayModeTest {
         val height = 1600
         val ctx = RecordingLaunchContext(baseContext, pkg)
         val owner = ScreenOperationOwner(AgentToolActivityStore())
-        val frame = VirtualDisplayFrameSource(width, height,
-            SinglePlaneFrameReaderPort(width, height, 0xff000000.toInt(), 0xffffffff.toInt()), ownWorkerThread = false)
+        val reader = SinglePlaneFrameReaderPort(width, height, 0xff000000.toInt())
+        val frame = VirtualDisplayFrameSource(width, height, reader, ownWorkerThread = false)
         val bridge = FakeConnectedBridge()
         val virtual = VirtualDisplaySession(id, pkg, 7, 1L, width, height, 320, bridge, frame,
             windowsProvider = { display -> listOf(app.amber.core.automation.display.appWindow(display, if (display == 0) "amber" else pkg)) })
@@ -209,7 +217,14 @@ class ScreenRunGoalDisplayModeTest {
             invoke(tool, args).filterIsInstance<UIMessagePart.Text>().first().text).jsonObject
         try {
             frame.onImageAvailable()
+            assertTrue(frame.latestStats.value!!.unobservable)
+            launch {
+                delay(100)
+                reader.bottomHalfPixel = 0xffffffff.toInt()
+                frame.onImageAvailable()
+            }
             val opened = result(scope.screenOpenAppTool(id), """{"package_name":"$pkg"}""")
+            assertEquals(opened.toString(), "opened", opened["status"]?.jsonPrimitive?.content)
             assertEquals("virtual", opened["display_mode"]?.jsonPrimitive?.content)
             assertEquals("7", opened["display_id"]?.jsonPrimitive?.content)
             val live = checkNotNull(VirtualDisplayRunRegistry.get(id))
@@ -940,7 +955,7 @@ class ScreenRunGoalDisplayModeTest {
         private val width: Int,
         private val height: Int,
         private val argbPixel: Int,
-        private val bottomHalfPixel: Int = argbPixel,
+        var bottomHalfPixel: Int = argbPixel,
     ) : FrameReaderPort {
         override val maxImages: Int = VirtualDisplayFrameSource.MAX_IMAGES
         private val texture = SurfaceTexture(0)

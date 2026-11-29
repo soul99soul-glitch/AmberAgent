@@ -81,6 +81,7 @@ internal fun ChatPageTimelineContent(
         conversation = timelineConversation,
         regexes = settings.regexes,
         showAssistantBubble = settings.displaySetting.showAssistantBubble,
+        replyDeliveryMode = settings.displaySetting.replyDeliveryMode,
         loading = loading,
         activeGeneration = activeGeneration,
         hasHistoryLoadingItem = !timelineLoadState.isFullyLoaded,
