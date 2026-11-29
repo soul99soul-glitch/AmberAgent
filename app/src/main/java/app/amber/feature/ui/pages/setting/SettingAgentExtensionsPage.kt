@@ -4,8 +4,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import app.amber.feature.ui.components.ui.Switch
 import androidx.compose.material3.Text
@@ -19,6 +21,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.AlarmClock
+import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.Cloud
 import com.composables.icons.lucide.ServerCog
 import com.composables.icons.lucide.Package
 import com.composables.icons.lucide.FileCode2
@@ -347,23 +351,33 @@ fun SettingCronTasksPage() {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = innerPadding + PaddingValues(horizontal = SettingPageHorizontalInset, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item(key = "proactive_center_shortcut") {
-                CardGroup {
-                    item(
-                        onClick = { navController.navigate(Screen.CloudProactiveCenter) },
-                        leadingContent = { SettingTileIcon(Lucide.AlarmClock) },
-                        headlineContent = { Text(stringResource(R.string.local_proactive_open_center)) },
-                        supportingContent = { Text(stringResource(R.string.proactive_center_entry_desc)) },
-                    )
-                }
-            }
             localProactiveTasksItems(
                 onOpenConversation = { conversationId ->
                     navController.navigate(Screen.Chat(conversationId))
                 },
             )
+            item(key = "proactive_center_shortcut") {
+                SettingCardGroup(
+                    title = stringResource(R.string.proactive_section_cloud_group),
+                ) {
+                    item(
+                        onClick = { navController.navigate(Screen.CloudProactiveCenter) },
+                        modifier = Modifier.settingTwoLine(),
+                        leadingContent = { SettingTileIcon(Lucide.Cloud) },
+                        headlineContent = { Text(stringResource(R.string.local_proactive_open_center)) },
+                        supportingContent = { Text(stringResource(R.string.proactive_center_unpaired_body)) },
+                        trailingContent = {
+                            Icon(
+                                imageVector = Lucide.ChevronRight,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                    )
+                }
+            }
         }
     }
 }
