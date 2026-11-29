@@ -1,6 +1,11 @@
 package app.amber.feature.ui.pages.chat
 
 import androidx.compose.runtime.Immutable
+import app.amber.core.automation.localImageFile
+import app.amber.core.automation.processCaptureFile
+import app.amber.core.automation.screenReceipt
+import app.amber.core.automation.stringField
+import java.io.File
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
@@ -33,6 +38,7 @@ data class ShelfItem(
  */
 fun Conversation.collectShelfItems(
     generativeUiSetting: GenerativeUiSetting = GenerativeUiSetting(),
+    savedCaptures: Map<File, File> = emptyMap(),
 ): List<ShelfItem> {
     val seen = HashSet<String>()
     val items = ArrayList<ShelfItem>()
@@ -117,7 +123,18 @@ fun Conversation.collectShelfItems(
                         }
                     }
                 }
-                is UIMessagePart.Tool -> part.output.forEach { visit(it, fromToolOutput = true) }
+                is UIMessagePart.Tool -> {
+                    val capture = processCaptureFile(part.toolName, part.output)
+                    part.output.forEach { child ->
+                        if (capture != null && child is UIMessagePart.Image && child.url.localImageFile() == capture) {
+                            savedCaptures[capture]?.let { saved ->
+                                found += ShelfItem(ShelfItemKind.IMAGE, capture.name, saved.toPath().toUri().toString(), node.id, messageId)
+                            }
+                        } else {
+                            visit(child, fromToolOutput = true)
+                        }
+                    }
+                }
                 else -> Unit
             }
         }
@@ -131,6 +148,37 @@ fun Conversation.collectShelfItems(
         found.forEach { if (seen.add(it.target)) items += it }
     }
     return items
+}
+
+internal data class ScreenCaptureRun(val id: String, val label: String, val files: List<File>)
+
+/** Old screenshot receipts lack a run id. Use the open receipt from the same turn when available. */
+internal fun Conversation.screenCaptureRuns(): List<ScreenCaptureRun> {
+    val files = linkedMapOf<String, MutableList<File>>()
+    val labels = mutableMapOf<String, String>()
+    var openRun: String? = null
+    var turn = id.toString()
+    for (node in messageNodes) {
+        val message = node.messages.getOrNull(node.selectIndex) ?: continue
+        if (message.role == MessageRole.USER) {
+            openRun = null
+            turn = message.id.toString()
+        }
+        if (message.role != MessageRole.ASSISTANT) continue
+        for (tool in message.getTools()) {
+            when (tool.toolName) {
+                "screen_open_app" -> openRun = tool.output.screenReceipt()?.stringField("run_id")
+                "screen_stop" -> openRun = null
+                "screen_screenshot" -> {
+                    val file = processCaptureFile(tool.toolName, tool.output) ?: continue
+                    val run = tool.output.screenReceipt()?.stringField("run_id") ?: openRun ?: "legacy-turn:$turn"
+                    files.getOrPut(run) { mutableListOf() }.add(file)
+                    labels.getOrPut(run) { "${message.createdAt.date} ${message.createdAt.time.toString().take(5)}" }
+                }
+            }
+        }
+    }
+    return files.map { (run, shots) -> ScreenCaptureRun(run, labels.getValue(run), shots) }.asReversed()
 }
 
 /** markdown 图片；alt 可能为空。 */

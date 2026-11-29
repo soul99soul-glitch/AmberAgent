@@ -1,6 +1,7 @@
 package app.amber.feature.tools
 
 import app.amber.feature.runtime.ApprovedScreenGoal
+import app.amber.core.automation.ScreenProcessCaptures
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -76,6 +77,7 @@ internal class ScreenAppScopeTools(
     },
     private val virtualLaunchObserveRetries: Int = 25,
     private val virtualLaunchObserveDelayMs: Long = 200L,
+    private val processCaptures: ScreenProcessCaptures = ScreenProcessCaptures(context),
 ) {
     private val directGuidance = "Use screen_open_app with display_mode=virtual, then screen_read_ui or screen_screenshot, screen_tap_text, screen_input_text and screen_swipe. Finish with screen_stop. Jev is optional."
 
@@ -382,10 +384,12 @@ internal class ScreenAppScopeTools(
                     when (val shot = capture("virtual_screen")) {
                         is ScreenshotAttempt.Skipped -> screenFault("unavailable", shot.reason)
                         is ScreenshotAttempt.Attached -> {
-                            val file = java.io.File.createTempFile("virtual-screen-", ".jpg", context.cacheDir)
-                            file.writeBytes(shot.asset.data)
+                            val file = withContext(Dispatchers.IO) {
+                                processCaptures.capture(id, shot.asset.data)
+                            }
                             textJson {
                                 put("status", "captured")
+                                put("run_id", id)
                                 put("display_mode", "virtual")
                                 put("path", file.absolutePath)
                                 put("width", shot.asset.widthPx)

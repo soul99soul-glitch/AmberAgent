@@ -28,6 +28,7 @@ import app.amber.feature.prompts.AgentSoulStore
 import org.koin.dsl.module
 
 val appModule = module {
+    single { app.amber.core.automation.ScreenProcessCaptures(get<Context>()) }
     single<Json> { JsonInstant }
 
     single {

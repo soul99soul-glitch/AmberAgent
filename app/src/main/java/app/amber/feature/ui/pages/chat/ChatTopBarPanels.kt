@@ -550,6 +550,7 @@ fun ColumnScope.ChatShelfPanelContent(
     items: List<ShelfItem>?,
     onOpen: (ShelfItem) -> Unit,
     onClose: (() -> Unit)? = null,
+    migrationAction: @Composable () -> Unit = {},
 ) {
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
@@ -603,6 +604,7 @@ fun ColumnScope.ChatShelfPanelContent(
             }
         }
     }
+    migrationAction()
     if (items == null) {
         RecapLoadingRow(showLabel = false)
         return

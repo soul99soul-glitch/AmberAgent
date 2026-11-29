@@ -5,6 +5,7 @@ import app.amber.ai.core.Tool
 import app.amber.core.automation.DefaultScreenOcrEngine
 import app.amber.core.automation.PhoneAutomationTakeoverController
 import app.amber.core.automation.ScreenCaptureManager
+import app.amber.core.automation.ScreenProcessCaptures
 import app.amber.core.automation.ScreenOcrEngine
 import app.amber.core.automation.display.PhoneDisplaySessionFactory
 import app.amber.core.automation.display.VirtualDisplayProbeStore
@@ -24,6 +25,7 @@ class ScreenAutomationTools(
     displaySessionFactory: PhoneDisplaySessionFactory? = null,
     probeStore: VirtualDisplayProbeStore? = null,
     virtualDisplayRunNotifier: VirtualDisplayRunNotifier? = null,
+    processCaptures: ScreenProcessCaptures = ScreenProcessCaptures(context),
 ) {
     constructor(
         context: Context,
@@ -48,6 +50,7 @@ class ScreenAutomationTools(
         settingsStore = settingsStore,
         jevScreenGoalRunner = jevScreenGoalRunner,
         operations = operations,
+        processCaptures = processCaptures,
         displaySessionFactory = displaySessionFactory,
         probeStore = probeStore,
         virtualDisplayRunNotifier = virtualDisplayRunNotifier,

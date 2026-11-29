@@ -3310,6 +3310,15 @@ My task:</string>
   <string name="chat_shelf">Shelf</string>
   <string name="chat_shelf_empty">Images, files and web pages from this chat will show up here.</string>
   <string name="chat_shelf_kind_video">Video</string>
+  <string name="screen_process_view_runs">View process materials</string>
+  <string name="screen_process_run_title">Virtual display run</string>
+  <string name="screen_process_materials">Process screenshots · %1$d · Kept for 7 days</string>
+  <string name="screen_process_frame">Screenshot %1$d</string>
+  <string name="screen_process_save">Save to shelf</string>
+  <string name="screen_process_saved">Saved to shelf</string>
+  <string name="screen_process_migrate">Move old screenshots to process materials (%1$d)</string>
+  <string name="screen_process_migrate_failed">Could not organize screenshots</string>
+  <string name="screen_process_save_failed">Could not save screenshot</string>
   <string name="chat_shelf_kind_image">Image</string>
   <string name="chat_shelf_kind_file">File</string>
   <string name="chat_shelf_kind_app">Mini app</string>

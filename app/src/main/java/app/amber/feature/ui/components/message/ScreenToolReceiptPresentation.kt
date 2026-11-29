@@ -45,6 +45,8 @@ import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.ai.ui.UIMessagePart
 import app.amber.common.http.jsonObjectOrNull
+import app.amber.core.automation.localImageFile
+import app.amber.core.automation.processCaptureFile
 import app.amber.core.automation.SensitiveScreenTextClassifier
 import app.amber.core.utils.JsonInstant
 import app.amber.core.utils.JsonInstantPretty
@@ -1199,8 +1201,13 @@ internal fun ScreenToolReceiptDetailSheetContent(
                 }
             }
 
-            // Attached screenshots if any
+            val capture = remember(toolName, output) { processCaptureFile(toolName, output) }
+            val runId = (content as? JsonObject)?.get("run_id")?.jsonPrimitiveOrNull?.contentOrNull
+            if (capture != null || (toolName == "screen_open_app" && runId != null)) {
+                ScreenProcessMaterials(runId, capture)
+            }
             val images = output.filterIsInstance<UIMessagePart.Image>()
+                .filterNot { capture != null && it.url.localImageFile() == capture }
             if (images.isNotEmpty()) {
                 images.forEach { part ->
                     ZoomableAsyncImage(

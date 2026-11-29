@@ -124,6 +124,7 @@ val jevModule = module {
             displaySessionFactory = get(),
             probeStore = get(),
             virtualDisplayRunNotifier = get(),
+            processCaptures = get(),
         )
     }
     single {

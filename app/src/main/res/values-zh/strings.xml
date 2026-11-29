@@ -3306,6 +3306,15 @@
   <string name="chat_shelf">产物架</string>
   <string name="chat_shelf_empty">这条对话里的图片、文件和网页会出现在这里。</string>
   <string name="chat_shelf_kind_video">视频</string>
+  <string name="screen_process_view_runs">查看运行资料</string>
+  <string name="screen_process_run_title">虚拟屏运行详情</string>
+  <string name="screen_process_materials">过程资料 · %1$d 张 · 保留 7 天</string>
+  <string name="screen_process_frame">第 %1$d 张截图</string>
+  <string name="screen_process_save">保存到产物架</string>
+  <string name="screen_process_saved">已存到产物架</string>
+  <string name="screen_process_migrate">归档旧截图（%1$d 张）</string>
+  <string name="screen_process_migrate_failed">截图归档失败</string>
+  <string name="screen_process_save_failed">截图保存失败</string>
   <string name="chat_shelf_kind_image">图片</string>
   <string name="chat_shelf_kind_file">文件</string>
   <string name="chat_shelf_kind_app">小应用</string>

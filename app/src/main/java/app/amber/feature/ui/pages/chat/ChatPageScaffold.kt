@@ -923,6 +923,10 @@ internal fun ChatPageScaffold(
                             loadFullConversation = vm::loadFullConversation,
                             visible = shelfOpen,
                             onDismiss = { shelfOpen = false },
+                            onOpenRun = { run ->
+                                shelfOpen = false
+                                navController.navigate(Screen.PhoneUseLive(run)) { launchSingleTop = true }
+                            },
                             onOpen = { item ->
                                 shelfOpen = false
                                 if (item.kind == ShelfItemKind.IMAGE && item.target.isNotBlank()) {
@@ -1128,9 +1132,12 @@ private fun PersonalAgentTopChromeOverlay(
     val nodeCountKey by nodeCountFlow.collectAsStateWithLifecycle(
         initialValue = conversationFlow.value.let { it.id to it.messageNodes.size },
     )
+    val captures = koinInject<app.amber.core.automation.ScreenProcessCaptures>()
+    val revision by captures.savedRevision.collectAsStateWithLifecycle()
     val shelfItemCount by produceState(
         initialValue = 0,
         nodeCountKey,
+        revision,
         generating,
         generativeUiSetting,
     ) {
@@ -1138,8 +1145,8 @@ private fun PersonalAgentTopChromeOverlay(
         value = if (snapshot.messageNodes.isEmpty()) {
             0
         } else {
-            kotlinx.coroutines.withContext(Dispatchers.Default) {
-                snapshot.collectShelfItems(generativeUiSetting).size
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                snapshot.collectShelfItems(generativeUiSetting, captures.savedImages()).size
             }
         }
     }
