@@ -4,6 +4,15 @@ import android.app.Application
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.swipe
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -134,16 +143,41 @@ class VirtualDisplayMiniWindowOverlayTest {
         assertEquals(1, resumeCount)
 
         // 4) Expand navigates to PhoneUseLive(runId).
-        compose.onNodeWithTag("vd-mini-window-expand").performClick()
+        compose.onNodeWithTag("vd-mini-window-expand").assertDoesNotExist()
+        val previewCenter = compose.onNodeWithTag("vd-mini-window-preview").fetchSemanticsNode().boundsInRoot.center
+        compose.onRoot().performTouchInput { click(previewCenter) }
         assertEquals("vd-run-xhs", openedLiveRunId)
 
         // 5) Minimize collapses into floating pill; tapping pill restores mini window.
-        compose.onNodeWithTag("vd-mini-window-minimize").performClick()
+        val expanded = compose.onNodeWithTag("vd-mini-window").getUnclippedBoundsInRoot()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag("vd-mini-window-minimize").performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(80)
+        compose.waitForIdle()
+        val midway = compose.onNodeWithTag("vd-mini-window-pill").getUnclippedBoundsInRoot()
+        assertEquals(expanded.right.value, midway.right.value, 1f)
+        assertTrue(midway.height < expanded.height && midway.height.value > 34f)
+        compose.onNodeWithTag("vd-mini-window-preview", useUnmergedTree = true).assertExists()
+        compose.mainClock.autoAdvance = true
         compose.waitForIdle()
         compose.onNodeWithTag("vd-mini-window").assertDoesNotExist()
         compose.onNodeWithTag("vd-mini-window-pill").assertIsDisplayed().performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("vd-mini-window").assertIsDisplayed()
+
+        val title = compose.onNodeWithTag("vd-mini-window-title").fetchSemanticsNode().boundsInRoot.center
+        compose.onRoot().performTouchInput { swipe(title, Offset(40f, title.y), 250) }
+        compose.waitForIdle()
+        val left = compose.onNodeWithTag("vd-mini-window").getUnclippedBoundsInRoot().left
+        assertEquals(12f, left.value, 1f)
+        compose.onNodeWithTag("vd-mini-window-minimize").performClick()
+        compose.waitForIdle()
+        assertEquals(left.value, compose.onNodeWithTag("vd-mini-window-pill").getUnclippedBoundsInRoot().left.value, 1f)
+        compose.onNodeWithTag("vd-mini-window-pill").performClick()
+        compose.waitForIdle()
 
         // 6) Emergency stop invokes stop callback and sets STOPPED state.
         compose.onNodeWithTag("vd-mini-window-stop").performClick()

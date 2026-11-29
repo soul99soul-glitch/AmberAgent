@@ -6,6 +6,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -13,14 +14,11 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -36,7 +34,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -51,6 +48,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -69,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -100,9 +99,8 @@ import kotlin.math.roundToInt
 private const val MINI_WINDOW_FRAME_INTERVAL_MS = 200L
 private val MiniWindowWidth = 136.dp
 private val MiniWindowEdgeMargin = 12.dp
-private val MiniWindowCornerRadius = 18.dp
-private val MiniWindowHeaderHeight = 30.dp
-private val MiniWindowControlsHeight = 36.dp
+private val MiniWindowCornerRadius = 12.dp
+private val MiniWindowHeaderHeight = 28.dp
 
 internal fun resolveVirtualDisplayAppLabel(
     context: Context,
@@ -171,19 +169,21 @@ fun VirtualDisplayMiniWindowOverlay(
 
         AnimatedVisibility(
             visible = activeRun != null,
-            enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.92f, animationSpec = tween(220)),
-            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.92f, animationSpec = tween(160)),
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(160)),
         ) {
             val run = activeRun ?: return@AnimatedVisibility
-            VirtualDisplayMiniWindowFloatingHost(
-                activeRun = run,
-                onOpenLive = onOpenLive,
-                containerWidthPx = containerWidthPx,
-                containerHeightPx = containerHeightPx,
-                edgeMarginPx = edgeMarginPx,
-                topSafePx = topSafePx,
-                bottomSafePx = bottomSafePx,
-            )
+            Box(Modifier.fillMaxSize()) {
+                VirtualDisplayMiniWindowFloatingHost(
+                    activeRun = run,
+                    onOpenLive = onOpenLive,
+                    containerWidthPx = containerWidthPx,
+                    containerHeightPx = containerHeightPx,
+                    edgeMarginPx = edgeMarginPx,
+                    topSafePx = topSafePx,
+                    bottomSafePx = bottomSafePx,
+                )
+            }
         }
     }
 }
@@ -199,7 +199,6 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     bottomSafePx: Float,
 ) {
     val context = LocalContext.current
-    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val tokens = LocalAmberTokens.current
@@ -212,29 +211,15 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     var previewImage by remember(activeRun.runId) { mutableStateOf<ImageBitmap?>(null) }
     var windowSize by remember { mutableStateOf(IntSize.Zero) }
 
-    val initialWidthPx = with(density) { MiniWindowWidth.toPx() }
-    val initialX = (containerWidthPx - initialWidthPx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
-    val offsetX = remember(activeRun.runId) { Animatable(initialX) }
+    val collapse by animateFloatAsState(
+        targetValue = if (minimized) 1f else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 400f),
+        label = "Mini window collapse",
+    )
+    // The horizontal position is a fraction of the available travel, so either snapped edge
+    // stays fixed as the window changes width.
+    val horizontal = remember(activeRun.runId) { Animatable(1f) }
     val offsetY = remember(activeRun.runId) { Animatable(topSafePx) }
-
-    // Keep window inside safe bounds whenever container dimensions or minimized size change.
-    LaunchedEffect(windowSize, containerWidthPx, containerHeightPx, topSafePx, bottomSafePx) {
-        val w = if (windowSize.width > 0) windowSize.width.toFloat() else initialWidthPx
-        val h = if (windowSize.height > 0) windowSize.height.toFloat() else with(density) { 264.dp.toPx() }
-        val (clampedX, clampedY) = clampMiniWindowOffset(
-            x = offsetX.value,
-            y = offsetY.value,
-            windowWidthPx = w,
-            windowHeightPx = h,
-            containerWidthPx = containerWidthPx,
-            containerHeightPx = containerHeightPx,
-            edgeMarginPx = edgeMarginPx,
-            topSafePx = topSafePx,
-            bottomSafePx = bottomSafePx,
-        )
-        if (clampedX != offsetX.value) offsetX.snapTo(clampedX)
-        if (clampedY != offsetY.value) offsetY.snapTo(clampedY)
-    }
 
     val controlState by activeRun.controlState.collectAsStateWithLifecycle()
     val sessionState = activeRun.sessionState?.collectAsStateWithLifecycle()?.value
@@ -246,8 +231,9 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     val isUnobservable = sessionState == VirtualDisplaySessionState.UNOBSERVABLE ||
         blankFrames?.collectAsStateWithLifecycle(initialValue = false)?.value == true
 
-    LaunchedEffect(lifecycle, frameSource, isUnobservable, minimized) {
-        if (frameSource == null || isUnobservable || minimized) {
+    val previewVisible = !minimized || collapse < 1f
+    LaunchedEffect(lifecycle, frameSource, isUnobservable, previewVisible) {
+        if (frameSource == null || isUnobservable || !previewVisible) {
             previewImage = null
             return@LaunchedEffect
         }
@@ -283,165 +269,143 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     }
     val stopAccentColor = if (tokens.isDark) Color(0xFFEF5350) else Color(0xFFC62828)
 
+    val image = previewImage
+    val aspect = image?.let { (it.width.toFloat() / it.height).coerceIn(0.45f, 0.85f) } ?: (9f / 16f)
+    val previewHeight = ((MiniWindowWidth - 6.dp) / aspect).coerceIn(176.dp, 212.dp)
+    val width = lerp(MiniWindowWidth, 100.dp, collapse)
+    val height = lerp(MiniWindowHeaderHeight + previewHeight + 3.dp, 34.dp, collapse)
     val dragModifier = Modifier
-        .offset { IntOffset(offsetX.value.roundToInt(), offsetY.value.roundToInt()) }
+        .offset {
+            val travel = (containerWidthPx - width.roundToPx() - 2f * edgeMarginPx).coerceAtLeast(0f)
+            val maxY = (containerHeightPx - height.roundToPx() - bottomSafePx).coerceAtLeast(topSafePx)
+            IntOffset(
+                (edgeMarginPx + horizontal.value * travel).roundToInt(),
+                offsetY.value.coerceIn(topSafePx, maxY).roundToInt(),
+            )
+        }
         .onSizeChanged { windowSize = it }
         .pointerInput(activeRun.runId, containerWidthPx, containerHeightPx, edgeMarginPx, topSafePx, bottomSafePx) {
+            var dragX = 0f
+            var dragY = 0f
             detectDragGestures(
-                onDrag = { change, dragAmount ->
-                    change.consume()
-                    val w = if (windowSize.width > 0) windowSize.width.toFloat() else initialWidthPx
-                    val h = if (windowSize.height > 0) windowSize.height.toFloat() else with(density) { 264.dp.toPx() }
-                    val (nx, ny) = clampMiniWindowOffset(
-                        x = offsetX.value + dragAmount.x,
-                        y = offsetY.value + dragAmount.y,
-                        windowWidthPx = w,
-                        windowHeightPx = h,
-                        containerWidthPx = containerWidthPx,
-                        containerHeightPx = containerHeightPx,
-                        edgeMarginPx = edgeMarginPx,
-                        topSafePx = topSafePx,
-                        bottomSafePx = bottomSafePx,
+                onDragStart = {
+                    dragX = edgeMarginPx + horizontal.value *
+                        (containerWidthPx - windowSize.width - 2f * edgeMarginPx).coerceAtLeast(0f)
+                    dragY = offsetY.value.coerceIn(
+                        topSafePx, (containerHeightPx - windowSize.height - bottomSafePx).coerceAtLeast(topSafePx),
                     )
+                },
+                onDrag = { change, delta ->
+                    change.consume()
+                    val (x, y) = clampMiniWindowOffset(
+                        dragX + delta.x, dragY + delta.y, windowSize.width.toFloat(), windowSize.height.toFloat(),
+                        containerWidthPx, containerHeightPx, edgeMarginPx, topSafePx, bottomSafePx,
+                    )
+                    dragX = x
+                    dragY = y
+                    val travel = (containerWidthPx - windowSize.width - 2f * edgeMarginPx).coerceAtLeast(1f)
                     scope.launch {
-                        offsetX.snapTo(nx)
-                        offsetY.snapTo(ny)
+                        horizontal.snapTo((x - edgeMarginPx) / travel)
+                        offsetY.snapTo(y)
                     }
                 },
                 onDragEnd = {
-                    val w = if (windowSize.width > 0) windowSize.width.toFloat() else initialWidthPx
-                    val targetX = snapMiniWindowHorizontalEdge(
-                        currentX = offsetX.value,
-                        windowWidthPx = w,
-                        containerWidthPx = containerWidthPx,
-                        edgeMarginPx = edgeMarginPx,
-                    )
+                    val edge = snapMiniWindowHorizontalEdge(dragX, windowSize.width.toFloat(), containerWidthPx, edgeMarginPx)
                     scope.launch {
-                        offsetX.animateTo(
-                            targetValue = targetX,
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = 340f,
-                            ),
+                        horizontal.animateTo(
+                            if (edge == edgeMarginPx) 0f else 1f,
+                            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 340f),
                         )
                     }
                 },
             )
         }
 
-    if (minimized) {
-        Surface(
-            modifier = dragModifier
-                .height(34.dp)
-                .widthIn(max = 168.dp)
-                .clip(CircleShape)
-                .clickable(role = Role.Button) { minimized = false }
-                .testTag("vd-mini-window-pill"),
-            shape = CircleShape,
-            color = tokens.surface.copy(alpha = 0.96f),
-            contentColor = tokens.ink,
-            shadowElevation = 8.dp,
-            tonalElevation = 0.dp,
-            border = BorderStroke(0.75.dp, tokens.line),
-        ) {
+    val shape = RoundedCornerShape(lerp(MiniWindowCornerRadius, 17.dp, collapse))
+    Surface(
+        modifier = dragModifier
+            .size(width, height)
+            .testTag(if (minimized) "vd-mini-window-pill" else "vd-mini-window")
+            .then(if (minimized) Modifier.clip(shape).clickable(role = Role.Button) { minimized = false } else Modifier),
+        shape = shape,
+        color = tokens.surface.copy(alpha = 0.96f),
+        contentColor = tokens.ink,
+        shadowElevation = lerp(10.dp, 8.dp, collapse),
+        border = BorderStroke(0.75.dp, tokens.line),
+    ) {
+        Column {
             Row(
-                modifier = Modifier.padding(horizontal = 11.dp),
+                modifier = Modifier.fillMaxWidth()
+                    .height(lerp(MiniWindowHeaderHeight, 34.dp, collapse))
+                    .padding(start = 6.dp, end = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 MiniWindowStatusDot(color = statusDotColor, pulsing = isRunning)
                 Text(
                     text = appLabel,
-                    style = amberType.secondary.copy(
-                        fontSize = 12.sp,
-                        lineHeight = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
+                    style = amberType.secondary.copy(fontSize = 11.5.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold),
                     color = tokens.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f).padding(start = 4.dp).testTag("vd-mini-window-title"),
                 )
-                Icon(
-                    imageVector = Lucide.Maximize,
-                    contentDescription = "展开小窗",
-                    tint = tokens.ink3,
-                    modifier = Modifier.size(12.dp),
-                )
-            }
-        }
-    } else {
-        val image = previewImage
-        val frameAspect = if (image != null && image.height > 0) {
-            (image.width.toFloat() / image.height.toFloat()).coerceIn(0.45f, 0.85f)
-        } else {
-            9f / 16f
-        }
-        val previewHeight = (MiniWindowWidth / frameAspect).coerceIn(176.dp, 212.dp)
-
-        Surface(
-            modifier = dragModifier
-                .width(MiniWindowWidth)
-                .testTag("vd-mini-window"),
-            shape = RoundedCornerShape(MiniWindowCornerRadius),
-            color = tokens.surface.copy(alpha = 0.96f),
-            contentColor = tokens.ink,
-            shadowElevation = 10.dp,
-            tonalElevation = 0.dp,
-            border = BorderStroke(0.75.dp, tokens.line),
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                // Compact top header: breathing status dot + resolved app name + minimize
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(MiniWindowHeaderHeight)
-                        .padding(start = 9.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                Box(
+                    modifier = Modifier.width(lerp(78.dp, 18.dp, collapse)).clipToBounds(),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    MiniWindowStatusDot(color = statusDotColor, pulsing = isRunning)
-                    Text(
-                        text = appLabel,
-                        style = amberType.secondary.copy(
-                            fontSize = 11.5.sp,
-                            lineHeight = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        color = tokens.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("vd-mini-window-title"),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .clickable(role = Role.Button) { minimized = true }
-                            .semantics { contentDescription = "最小化虚拟屏小窗" }
-                            .testTag("vd-mini-window-minimize"),
-                        contentAlignment = Alignment.Center,
-                    ) {
+                    if (collapse < 1f) {
+                        Row(Modifier.graphicsLayer { alpha = 1f - collapse }) {
+                            MiniWindowAction(
+                                tag = "vd-mini-window-pause-resume",
+                                label = if (isPaused) "继续虚拟屏任务" else "暂停虚拟屏任务",
+                                enabled = actionsEnabled && !minimized,
+                                onClick = { if (isPaused) activeRun.resume() else activeRun.pause() },
+                            ) {
+                                Icon(
+                                    if (isPaused) Lucide.Play else Lucide.Pause, null,
+                                    Modifier.size(13.dp), tint = if (actionsEnabled) tokens.ink2 else tokens.ink4,
+                                )
+                            }
+                            MiniWindowAction(
+                                tag = "vd-mini-window-stop",
+                                label = "紧急停止虚拟屏任务",
+                                enabled = actionsEnabled && !minimized,
+                                onClick = { scope.launch { activeRun.emergencyStop() } },
+                            ) {
+                                Box(
+                                    Modifier.size(9.dp).background(
+                                        if (actionsEnabled) stopAccentColor else tokens.ink4,
+                                        RoundedCornerShape(2.dp),
+                                    ),
+                                )
+                            }
+                            MiniWindowAction(
+                                tag = "vd-mini-window-minimize",
+                                label = "最小化虚拟屏小窗",
+                                enabled = !minimized,
+                                onClick = { minimized = true },
+                            ) {
+                                Icon(Lucide.ChevronDown, null, Modifier.size(14.dp), tint = tokens.ink3)
+                            }
+                        }
+                    }
+                    if (collapse > 0f) {
                         Icon(
-                            imageVector = Lucide.ChevronDown,
-                            contentDescription = null,
-                            tint = tokens.ink3,
-                            modifier = Modifier.size(14.dp),
+                            Lucide.Maximize, "展开小窗",
+                            Modifier.size(12.dp).graphicsLayer { alpha = collapse }, tint = tokens.ink3,
                         )
                     }
                 }
+            }
 
-                // Live bounded <=5fps preview area; tap opens fullscreen live page.
+            if (previewVisible) {
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(previewHeight)
-                        .padding(horizontal = 4.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                    modifier = Modifier.fillMaxSize()
+                        .padding(start = 3.dp, end = 3.dp, bottom = 3.dp)
+                        .graphicsLayer { alpha = 1f - collapse }
+                        .clip(RoundedCornerShape(9.dp))
                         .background(Color(0xFF141416))
-                        .clickable(role = Role.Button) { onOpenLive(activeRun.runId) }
+                        .clickable(enabled = !minimized, role = Role.Button) { onOpenLive(activeRun.runId) }
                         .testTag("vd-mini-window-preview"),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -470,76 +434,26 @@ private fun VirtualDisplayMiniWindowFloatingHost(
                         }
                     }
                 }
-
-                // Bottom compact action icons: Pause/Resume, Fullscreen, Emergency Stop
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(MiniWindowControlsHeight)
-                        .padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = actionsEnabled, role = Role.Button) {
-                                if (isPaused) activeRun.resume() else activeRun.pause()
-                            }
-                            .semantics { contentDescription = if (isPaused) "继续虚拟屏任务" else "暂停虚拟屏任务" }
-                            .testTag("vd-mini-window-pause-resume"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (isPaused) Lucide.Play else Lucide.Pause,
-                            contentDescription = null,
-                            tint = if (actionsEnabled) tokens.ink2 else tokens.ink4,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable(role = Role.Button) { onOpenLive(activeRun.runId) }
-                            .semantics { contentDescription = "放大查看实时画面" }
-                            .testTag("vd-mini-window-expand"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Lucide.Maximize,
-                            contentDescription = null,
-                            tint = tokens.ink2,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = actionsEnabled, role = Role.Button) {
-                                scope.launch { activeRun.emergencyStop() }
-                            }
-                            .semantics { contentDescription = "紧急停止虚拟屏任务" }
-                            .testTag("vd-mini-window-stop"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(
-                                    if (actionsEnabled) stopAccentColor else tokens.ink4,
-                                ),
-                        )
-                    }
-                }
             }
         }
     }
+}
+
+@Composable
+private fun MiniWindowAction(
+    tag: String,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier.size(26.dp, MiniWindowHeaderHeight).clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label }
+            .testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) { content() }
 }
 
 @Composable
