@@ -468,7 +468,10 @@ export struct ChatComposerPane {
         })
       }
       .width('100%')
-      .padding({ top: 14, bottom: this.keyboardVisible ? 8 : this.navBarHeight + 10 })
+      .padding({
+        top: 14,
+        bottom: this.keyboardVisible ? 8 : (this.navBarHeight > 0 ? this.navBarHeight + 6 : 14),
+      })
       .linearGradient({
         direction: GradientDirection.Bottom,
         colors: [[BG_FADE_START, 0], [BG_FADE_END, 0.14], [BG_FADE_END, 1]],

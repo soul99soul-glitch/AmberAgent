@@ -146,6 +146,8 @@ export default class EntryAbility extends UIAbility {
   private avoidAreaWindow: window.Window | null = null;
   private soulNetConnection: connection.NetConnection | null = null;
   private displayDensity: number = 3;
+  private systemBottomPx: number = 0;
+  private navIndicatorBottomPx: number = 0;
   private systemDarkMode: boolean = false;
 
   private startSoulNetworkMonitor(): void {
@@ -178,15 +180,26 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private syncBottomNavBarHeight(): void {
+    const bottomPx: number = Math.max(this.systemBottomPx, this.navIndicatorBottomPx);
+    const density: number = this.displayDensity > 0 ? this.displayDensity : 3;
+    AppStorage.setOrCreate<number>('navBarHeight',
+      bottomPx > 0 ? Math.round(bottomPx / density) : 0);
+  }
+
   private updateSystemAvoidArea(area: window.AvoidArea, preserveTopFallback: boolean = false): void {
     const topPx: number = area.topRect.height;
-    const bottomPx: number = area.bottomRect.height;
+    this.systemBottomPx = area.bottomRect.height;
     if (topPx > 0 || !preserveTopFallback) {
       const topVp: number = topPx > 0 ? Math.round(topPx / this.displayDensity) : 44;
       AppStorage.setOrCreate<number>('statusBarHeight', topVp);
     }
-    AppStorage.setOrCreate<number>('navBarHeight',
-      bottomPx > 0 ? Math.round(bottomPx / this.displayDensity) : 0);
+    this.syncBottomNavBarHeight();
+  }
+
+  private updateNavIndicatorAvoidArea(area: window.AvoidArea): void {
+    this.navIndicatorBottomPx = area.bottomRect.height;
+    this.syncBottomNavBarHeight();
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
@@ -251,8 +264,10 @@ export default class EntryAbility extends UIAbility {
       themeWindow = win;
       // 先读 avoid area(全屏前), 再全屏; 全屏后 TYPE_SYSTEM 可能返回 0
       const avoidBefore: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const navIndicatorBefore: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
       win.setWindowLayoutFullScreen(true);
       const avoidAfter: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const navIndicatorAfter: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
       // 背景和系统栏颜色在 KV 主题解析后设置，避免深色启动闪帧。
       win.setWindowSystemBarEnable(['status', 'navigation']);
       // 取非零值; px2vp 在 Ability 上下文不可用 → 用窗口 density 手动换算; 仍为0兜底44vp
@@ -262,13 +277,17 @@ export default class EntryAbility extends UIAbility {
       let topPx: number = avoidBefore.topRect.height > 0 ? avoidBefore.topRect.height : avoidAfter.topRect.height;
       let topVp: number = topPx > 0 ? Math.round(topPx / density) : 44;
       AppStorage.setOrCreate<number>('statusBarHeight', topVp);
-      // P4:底部安全区(导航条)高度 — 全屏布局下导航条避让区即 bottomRect;
-      //   取非零值,0 = 手势导航全隐藏或设备无导航条(ChatPage 列表/输入栏以此为底 padding)
-      let bottomPx: number = avoidBefore.bottomRect.height > 0 ? avoidBefore.bottomRect.height : avoidAfter.bottomRect.height;
-      let bottomVp: number = bottomPx > 0 ? Math.round(bottomPx / density) : 0;
-      AppStorage.setOrCreate<number>('navBarHeight', bottomVp);
+      // P4:底部安全区(三键导航栏或手势导航条)高度 — 手势导航在 TYPE_NAVIGATION_INDICATOR 下回报，
+      //   取 TYPE_SYSTEM 与 TYPE_NAVIGATION_INDICATOR 两者最大值，0 = 系统完全隐藏导航条
+      this.systemBottomPx = avoidBefore.bottomRect.height > 0 ? avoidBefore.bottomRect.height : avoidAfter.bottomRect.height;
+      this.navIndicatorBottomPx = navIndicatorAfter.bottomRect.height > 0
+        ? navIndicatorAfter.bottomRect.height
+        : navIndicatorBefore.bottomRect.height;
+      this.syncBottomNavBarHeight();
+      const bottomVp: number = AppStorage.get<number>('navBarHeight') ?? 0;
       hilog.info(DOMAIN, TAG, 'statusBar px=%{public}d density=%{public}f vp=%{public}d', topPx, density, topVp);
-      hilog.info(DOMAIN, TAG, 'navBar px=%{public}d vp=%{public}d', bottomPx, bottomVp);
+      hilog.info(DOMAIN, TAG, 'navBar systemPx=%{public}d indicatorPx=%{public}d vp=%{public}d',
+        this.systemBottomPx, this.navIndicatorBottomPx, bottomVp);
       this.avoidAreaWindow = win;
       // 两栏布局判定(design/adaptive.ets):折叠/展开会换屏幕与密度,每次重读
       const rect: window.Rect = win.getWindowProperties().windowRect;
@@ -283,6 +302,11 @@ export default class EntryAbility extends UIAbility {
       }
       win.on('windowSizeChange', (size: window.Size): void => {
         try { this.displayDensity = display.getDefaultDisplaySync().densityPixels; } catch (_e) {}
+        try {
+          this.systemBottomPx = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).bottomRect.height;
+          this.navIndicatorBottomPx = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR).bottomRect.height;
+        } catch (_e) {}
+        this.syncBottomNavBarHeight();
         publishWindowSize(size.width, size.height, this.displayDensity);
       });
       // 字体走 UIContext 注册(全局 font.registerFont 本机实测不生效,见 design/fonts.ets);
@@ -295,6 +319,8 @@ export default class EntryAbility extends UIAbility {
       win.on('avoidAreaChange', (info: window.AvoidAreaOptions): void => {
         if (info.type === window.AvoidAreaType.TYPE_SYSTEM) {
           this.updateSystemAvoidArea(info.area, true);
+        } else if (info.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
+          this.updateNavIndicatorAvoidArea(info.area);
         }
       });
     } catch (e) {
