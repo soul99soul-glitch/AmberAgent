@@ -207,6 +207,7 @@ val agentRuntimeModule = module {
             specialistBotStore = get(),
             agentSoulStore = get(),
             botCollaborationCoordinator = get(),
+            personalTodoStore = get(),
         )
     }
 

@@ -100,6 +100,7 @@ class ChatService(
     private val restoreWriteGate: SyncRestoreWriteGate? = null,
     val localAsyncTaskCoordinator: LocalAsyncTaskCoordinator? = null,
     private val botCollaborationCoordinator: app.amber.feature.bot.BotCollaborationCoordinator? = null,
+    private val personalTodoStore: app.amber.feature.todo.PersonalTodoStore? = null,
 ) : ConversationAccess {
     val errors: StateFlow<List<ChatError>> = errorStore.errors
 
@@ -628,7 +629,13 @@ class ChatService(
                 currentHop = app.amber.feature.bot.extractRelayHopFromMessages(
                     getConversationFlow(conversationId).value.currentMessages,
                 ),
-            ).orEmpty()
+            ).orEmpty() +
+            personalTodoStore?.let { store ->
+                app.amber.feature.todo.createPersonalTodoTools(
+                    todoStore = store,
+                    conversationId = conversationId,
+                )
+            }.orEmpty()
 
 }
 

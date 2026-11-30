@@ -65,8 +65,20 @@
     <string name="composer_context_compacting">正在壓縮上下文</string>
     <string name="composer_context_compact_action">壓縮上下文</string>
     <string name="personal_agent_panel_close_a11y">關閉面板</string>
-    <string name="personal_agent_tasks_subtitle">背景與多終端執行任務</string>
+    <string name="personal_agent_tasks_subtitle">待辦、建議與回顧</string>
     <string name="personal_agent_center_subtitle">本機定時、自驅心跳與雲端主動跟進</string>
-    <string name="personal_agent_tasks_active_section">執行中</string>
+    <string name="personal_agent_tasks_active_section">進行中與待辦</string>
+    <string name="personal_agent_tasks_suggested_section">為你發現</string>
+    <string name="personal_agent_tasks_recap_section">最近做過</string>
+    <string name="personal_agent_tasks_clear_completed">清空已完成</string>
+    <string name="personal_agent_tasks_delegate_action">交給 Amber</string>
+    <string name="personal_agent_tasks_expand_more">展開其餘 %1$d 條</string>
+    <string name="personal_agent_tasks_collapse_more">收起</string>
+    <string name="personal_agent_tasks_empty_title">還沒有待辦與回顧</string>
+    <string name="personal_agent_tasks_empty_desc">直接在對話裡交代給 Amber，進行中的事項、為你發現的遺漏和最近做過的事都會沉澱在這裡。</string>
+    <string name="personal_agent_tasks_gesture_hint">右滑置頂 · 左滑清理</string>
+    <string name="personal_agent_tasks_swipe_pin">置頂</string>
+    <string name="personal_agent_tasks_swipe_unpin">取消置頂</string>
+    <string name="personal_agent_tasks_swipe_delete">刪除</string>
     <string name="personal_agent_tasks_history_section">排程與執行任務</string>
 </resources>

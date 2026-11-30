@@ -386,6 +386,14 @@ class ToolSearchIndex(
                 "bot_send_message" -> addAll(listOf("给助手发消息", "转告助手", "派活", "bot发消息"))
             }
         }
+        if (name.startsWith("todo_")) {
+            addAll(listOf("待办", "任务清单", "事项", "备忘", "建议", "回顾", "todo", "task", "inbox"))
+            when (name) {
+                "todo_add" -> addAll(listOf("添加待办", "记待办", "记录任务", "新增建议", "记录回顾"))
+                "todo_complete" -> addAll(listOf("完成待办", "勾选待办", "办结任务", "标记完成"))
+                "todo_list" -> addAll(listOf("查看待办", "待办列表", "列出待办", "回顾任务"))
+            }
+        }
         if (name.startsWith("cron_task_")) {
             addAll(
                 listOf(
@@ -596,6 +604,9 @@ class ToolExposureState private constructor(
             "bot_create",
             "bot_list",
             "bot_send_message",
+            "todo_add",
+            "todo_complete",
+            "todo_list",
             "file_list",
             "file_read",
             "file_write",

@@ -74,17 +74,16 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
 import app.amber.core.service.LocalAsyncTaskCoordinator
-import app.amber.feature.task.AgentTaskScheduler
-import app.amber.feature.macgateway.CloudTaskSession
+import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.todo.PersonalTodoItem
+import app.amber.feature.todo.PersonalTodoStore
 import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.feature.ui.pages.proactive.CloudProactiveCenterBody
 import app.amber.feature.ui.pages.proactive.CloudProactiveCenterVM
-import app.amber.feature.ui.pages.setting.AgentRuntimeTasksListBody
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
-import com.composables.icons.lucide.Activity
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.RefreshCw
 import com.composables.icons.lucide.SlidersHorizontal
@@ -125,6 +124,9 @@ internal fun PersonalAgentModeSheetOverlay(
     onOpenTaskSettings: () -> Unit,
     bottomBar: @Composable () -> Unit,
     modifier: Modifier = Modifier,
+    mainConversationId: String = "",
+    onOpenConversation: (String) -> Unit = {},
+    onDelegateSuggestion: (PersonalTodoItem) -> Unit = {},
     panelBodyContent: (@Composable (PersonalAgentModeTab) -> Unit)? = null,
 ) {
     val visible = activeTab != PersonalAgentModeTab.CHAT
@@ -297,6 +299,15 @@ internal fun PersonalAgentModeSheetOverlay(
                                     when (tab) {
                                         PersonalAgentModeTab.TASKS -> {
                                             PersonalAgentTasksPanelBody(
+                                                mainConversationId = mainConversationId,
+                                                onOpenConversation = { convId ->
+                                                    onSelectTab(PersonalAgentModeTab.CHAT)
+                                                    onOpenConversation(convId)
+                                                },
+                                                onDelegateSuggestion = { item ->
+                                                    onSelectTab(PersonalAgentModeTab.CHAT)
+                                                    onDelegateSuggestion(item)
+                                                },
                                                 modifier = Modifier
                                                     .fillMaxSize()
                                                     .testTag("personal-agent-tasks-panel"),
@@ -472,159 +483,76 @@ private fun ModeSheetHeaderRow(
 
 @Composable
 private fun PersonalAgentTasksPanelBody(
+    mainConversationId: String,
+    onOpenConversation: (String) -> Unit,
+    onDelegateSuggestion: (PersonalTodoItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val taskScheduler: AgentTaskScheduler = koinInject()
+    val todoStore: PersonalTodoStore = koinInject()
+    val specialistBotStore: SpecialistBotStore = koinInject()
     val macGatewayRepository: MacGatewayRepository = koinInject()
     val localAsyncTaskCoordinator: LocalAsyncTaskCoordinator = koinInject()
     val subAgentDockState: SubAgentDockState = koinInject()
     val macSlot = remember(macGatewayRepository) { macGatewayRepository.slot(GatewayEndpointRole.MAC) }
 
-    val scheduledTasks by taskScheduler.tasksFlow.collectAsStateWithLifecycle()
+    val todoState by todoStore.state.collectAsStateWithLifecycle()
+    val specialistBots by specialistBotStore.bots.collectAsStateWithLifecycle()
     val cloudDialogue by macGatewayRepository.cloudDialogueState.collectAsStateWithLifecycle()
     val macDialogue by macSlot.cloudDialogueState.collectAsStateWithLifecycle()
     val localAsync by localAsyncTaskCoordinator.uiState.collectAsStateWithLifecycle()
     val subAgentUi by subAgentDockState.uiState.collectAsStateWithLifecycle()
 
-    val activeCloudTasks = remember(cloudDialogue.tasks) { cloudDialogue.tasks.filter { it.active } }
-    val activeMacTasks = remember(macDialogue.tasks) { macDialogue.tasks.filter { it.active } }
-    val activeLocalTasks = remember(localAsync.tasks) { localAsync.tasks.filter { it.active } }
-    val activeSubAgents = remember(subAgentUi) {
-        if (subAgentUi.enabled) subAgentUi.tasks.filter { it.status.keepsDockVisible } else emptyList()
+    val visibleSubAgents = remember(subAgentUi) {
+        if (subAgentUi.enabled) subAgentUi.tasks else emptyList()
     }
-    val hasActiveRuntimeWork = activeCloudTasks.isNotEmpty() ||
-        activeMacTasks.isNotEmpty() ||
-        activeLocalTasks.isNotEmpty() ||
-        activeSubAgents.isNotEmpty()
-
-    AgentRuntimeTasksListBody(
-        tasks = scheduledTasks,
-        showHarnessSettings = false,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        modifier = modifier,
-        showEmptyStateWhenNoTasks = !hasActiveRuntimeWork,
-        leadingItems = if (hasActiveRuntimeWork) {
-            {
-                item(key = "active-runtime-header") {
-                    Text(
-                        text = stringResource(R.string.personal_agent_tasks_active_section),
-                        style = LocalAmberType.current.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                        color = LocalAmberTokens.current.ink3,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                    )
-                }
-                activeCloudTasks.forEach { task ->
-                    item(key = "cloud-${task.workItemId}") {
-                        ActiveSessionTaskCard(sourceLabel = "Cloud", task = task)
-                    }
-                }
-                activeMacTasks.forEach { task ->
-                    item(key = "mac-${task.workItemId}") {
-                        ActiveSessionTaskCard(sourceLabel = "Mac", task = task)
-                    }
-                }
-                activeLocalTasks.forEach { task ->
-                    item(key = "local-${task.workItemId}") {
-                        ActiveSessionTaskCard(sourceLabel = "本机", task = task)
-                    }
-                }
-                activeSubAgents.forEach { task ->
-                    item(key = "subagent-${task.key.taskId}-${task.key.createdAtMs}") {
-                        ActiveSimpleTaskCard(
-                            title = task.title.ifBlank { task.key.taskId },
-                            meta = "子代理 · ${task.status.name.lowercase()}",
-                        )
-                    }
-                }
-                if (scheduledTasks.isNotEmpty()) {
-                    item(key = "scheduled-runtime-header") {
-                        Text(
-                            text = stringResource(R.string.personal_agent_tasks_history_section),
-                            style = LocalAmberType.current.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                            color = LocalAmberTokens.current.ink3,
-                            modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 2.dp),
-                        )
-                    }
-                }
-            }
-        } else {
-            null
-        },
-    )
-}
-
-@Composable
-private fun ActiveSessionTaskCard(
-    sourceLabel: String,
-    task: CloudTaskSession,
-) {
-    ActiveSimpleTaskCard(
-        title = task.title.ifBlank { task.workItemId },
-        meta = buildString {
-            append(sourceLabel)
-            append(" · ")
-            append(if (task.active) "running" else (task.outcome ?: "finished"))
-            task.progressText?.takeIf { it.isNotBlank() }?.let {
-                append(" · ")
-                append(it)
-            }
-        },
-    )
-}
-
-@Composable
-private fun ActiveSimpleTaskCard(
-    title: String,
-    meta: String,
-) {
-    val tokens = LocalAmberTokens.current
-    val type = LocalAmberType.current
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = tokens.surface,
-        contentColor = tokens.ink,
-        border = BorderStroke(0.5.dp, tokens.floatingOutline),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
+    val projection = remember(
+        todoState,
+        cloudDialogue.tasks,
+        macDialogue.tasks,
+        localAsync.tasks,
+        visibleSubAgents,
+        mainConversationId,
+        specialistBots,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(tokens.accent.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.Activity,
-                    contentDescription = null,
-                    tint = tokens.accent,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = title,
-                    style = type.body.copy(fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium),
-                    color = tokens.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = meta,
-                    style = type.meta.copy(fontSize = 12.sp, lineHeight = 16.sp),
-                    color = tokens.ink3,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+        buildTaskInboxProjection(
+            todoState = todoState,
+            cloudTasks = cloudDialogue.tasks,
+            macTasks = macDialogue.tasks,
+            localTasks = localAsync.tasks,
+            subAgentTasks = visibleSubAgents,
+            mainConversationId = mainConversationId,
+            specialistBots = specialistBots,
+        )
     }
+
+    PersonalTasksInboxContent(
+        projection = projection,
+        onToggleComplete = { entry ->
+            if (entry.isExternal) {
+                todoStore.toggleExternalCompleted(entry.rawId)
+            } else {
+                todoStore.toggleCompleted(entry.rawId)
+            }
+        },
+        onTogglePin = { entry ->
+            if (entry.isExternal) {
+                todoStore.toggleExternalPinned(entry.rawId)
+            } else {
+                todoStore.togglePinned(entry.rawId)
+            }
+        },
+        onDelete = { entry ->
+            if (entry.isExternal) {
+                todoStore.dismissExternal(entry.rawId)
+            } else {
+                todoStore.delete(entry.rawId)
+            }
+        },
+        onOpenConversation = onOpenConversation,
+        onDelegateSuggestion = onDelegateSuggestion,
+        onClearCompleted = {
+            todoStore.clearCompleted(projection.completedExternalIdsInView)
+        },
+        modifier = modifier,
+    )
 }

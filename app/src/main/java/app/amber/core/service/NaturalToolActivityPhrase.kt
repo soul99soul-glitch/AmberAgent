@@ -167,6 +167,9 @@ internal fun describeToolActivityNaturally(
         "clipboard_tool" -> "正在查看剪贴板"
         "get_time_info" -> "正在核对时间"
         "react_to_message" -> "正在回应消息"
+        "todo_add" -> "正在记入待办"
+        "todo_complete" -> "正在更新待办状态"
+        "todo_list" -> "正在查看待办清单"
         "bot_create" -> "正在创建专职助手"
         "bot_list" -> "正在查看专职助手"
         "bot_send_message" -> {

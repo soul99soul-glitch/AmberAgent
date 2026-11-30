@@ -20,10 +20,13 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.agent.Screen
+import app.amber.ai.ui.UIMessagePart
 import app.amber.core.service.ChatService
 import app.amber.core.service.LocalAsyncTaskCoordinator
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.todo.PersonalTodoItem
+import app.amber.feature.todo.PersonalTodoStore
 import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayRepository
@@ -62,6 +65,7 @@ fun PersonalAgentPage(
     val navController = LocalNavController.current
     val mainSessionStore: PersonalAgentMainSessionStore = koinInject()
     val specialistBotStore: SpecialistBotStore = koinInject()
+    val personalTodoStore: PersonalTodoStore = koinInject()
     val chatService: ChatService = koinInject()
     val macGatewayRepository: MacGatewayRepository = koinInject()
     val proactiveRepository: CloudProactiveRepository = koinInject()
@@ -144,22 +148,26 @@ fun PersonalAgentPage(
     }
     val proactiveBadgeCount by proactiveBadgeCountFlow.collectAsStateWithLifecycle(initialValue = 0)
 
-    val activeTaskCountFlow = remember(macGatewayRepository, localAsyncTaskCoordinator, subAgentDockState) {
+    val activeTaskCountFlow = remember(
+        personalTodoStore,
+        macGatewayRepository,
+        localAsyncTaskCoordinator,
+        subAgentDockState,
+    ) {
         combine(
-            macGatewayRepository.cloudDialogueState
-                .map { state -> state.tasks.count { it.active } }
-                .distinctUntilChanged(),
-            macSlot.cloudDialogueState
-                .map { state -> state.tasks.count { it.active } }
-                .distinctUntilChanged(),
-            localAsyncTaskCoordinator.uiState
-                .map { state -> state.tasks.count { it.active } }
-                .distinctUntilChanged(),
-            subAgentDockState.uiState
-                .map { state -> if (state.enabled) state.tasks.count { it.status.keepsDockVisible } else 0 }
-                .distinctUntilChanged(),
-        ) { cloudActiveCount, macActiveCount, localActiveCount, subAgentCount ->
-            cloudActiveCount + macActiveCount + localActiveCount + subAgentCount
+            personalTodoStore.state,
+            macGatewayRepository.cloudDialogueState,
+            macSlot.cloudDialogueState,
+            localAsyncTaskCoordinator.uiState,
+            subAgentDockState.uiState,
+        ) { todoState, cloudState, macStateSnapshot, localState, subAgentState ->
+            computeTaskInboxBadgeCount(
+                todoState = todoState,
+                cloudTasks = cloudState.tasks,
+                macTasks = macStateSnapshot.tasks,
+                localTasks = localState.tasks,
+                subAgentTasks = if (subAgentState.enabled) subAgentState.tasks else emptyList(),
+            )
         }.distinctUntilChanged()
     }
     val activeTaskCount by activeTaskCountFlow.collectAsStateWithLifecycle(initialValue = 0)
@@ -322,6 +330,46 @@ fun PersonalAgentPage(
                 onOpenTaskSettings = {
                     navController.navigate(Screen.SettingAgentRuntimeTasks) {
                         launchSingleTop = true
+                    }
+                },
+                mainConversationId = mainId,
+                onOpenConversation = { targetConvId ->
+                    if (runCatching { Uuid.parse(targetConvId) }.isSuccess) {
+                        stageConversationId = targetConvId
+                    }
+                },
+                onDelegateSuggestion = { item: PersonalTodoItem ->
+                    stageConversationId = mainId
+                    personalTodoStore.adoptAndAttachConversation(
+                        id = item.id,
+                        conversationId = mainId,
+                        sourceLabel = "主对话",
+                    )
+                    val prompt = buildString {
+                        append("帮我处理一下：")
+                        append(item.title)
+                        if (item.note.isNotBlank()) {
+                            append("\n补充背景：")
+                            append(item.note)
+                        }
+                    }
+                    val targetSlot = dialogueRole?.let { macGatewayRepository.slot(it) }
+                    if (targetSlot != null && targetSlot.state.value.isCloudDialogueActive) {
+                        val generation = targetSlot.connectionGeneration.value
+                        scope.launch {
+                            runCatching {
+                                targetSlot.sendCloudMessage(
+                                    conversationId = mainId,
+                                    text = prompt,
+                                    expectedConnectionGeneration = generation,
+                                )
+                            }
+                        }
+                    } else {
+                        chatService.sendMessage(
+                            conversationId = mainUuid,
+                            content = listOf(UIMessagePart.Text(prompt)),
+                        )
                     }
                 },
                 bottomBar = renderBottomBar,

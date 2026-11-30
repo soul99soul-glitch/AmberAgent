@@ -81,6 +81,9 @@ object ToolProfileFilter {
         "bot_create",
         "bot_list",
         "bot_send_message",
+        "todo_add",
+        "todo_complete",
+        "todo_list",
     )
 
     private val WEB_READ_TOOLS = setOf(

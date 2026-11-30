@@ -307,6 +307,7 @@ val chatModule = module {
             restoreWriteGate = get(),
             localAsyncTaskCoordinator = get(),
             botCollaborationCoordinator = get(),
+            personalTodoStore = get(),
         )
     }
     single<ConversationAccess> { get<ConversationStore>() }

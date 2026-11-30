@@ -44,6 +44,8 @@ import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.bot.buildSpecialistBotSystemPrompt
 import app.amber.feature.bot.extractRelayHopFromMessages
 import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.todo.PersonalTodoStore
+import app.amber.feature.todo.createPersonalTodoTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -64,6 +66,7 @@ class ChatSessionResolverImpl(
     private val specialistBotStore: SpecialistBotStore? = null,
     private val agentSoulStore: AgentSoulStore? = null,
     private val botCollaborationCoordinator: BotCollaborationCoordinator? = null,
+    private val personalTodoStore: PersonalTodoStore? = null,
 ) : ChatSessionResolver {
 
     override suspend fun resolve(
@@ -173,6 +176,13 @@ class ChatSessionResolverImpl(
             conversationId = specialistBot?.let { Uuid.parse(it.conversationId) } ?: conversationId,
             currentHop = currentRelayHop,
         ).orEmpty()
+        val todoTools = personalTodoStore?.let { store ->
+            createPersonalTodoTools(
+                todoStore = store,
+                conversationId = conversationId,
+                sourceLabelProvider = { specialistBot?.name ?: "主对话" },
+            )
+        }.orEmpty()
 
         // Per-run tool surface: identical gates to the legacy loop (capability
         // audit, recipe runtime, thread graph, JS cell), keyed by this runId.
@@ -200,7 +210,7 @@ class ChatSessionResolverImpl(
                     targetMessageId = targetMessageId,
                     emoji = emoji,
                 )
-            } + botTools,
+            } + botTools + todoTools,
             autoApprovedToolNames = hooks.autoApprovedToolNames,
             events = events,
             executionPolicy = executionPolicy,
