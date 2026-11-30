@@ -153,7 +153,16 @@ class ChatSessionResolverImpl(
             screenRunId = managedTask?.taskId ?: runId,
             durablePath = hooks.durable,
             conversationProvider = { conversationStore.getConversationFlow(conversationId).value },
-            conversationQueueTools = pendingMessageQueue.createTools(conversationId, PendingUserMessageDisplayCopy.from(context)),
+            conversationQueueTools = pendingMessageQueue.createTools(
+                conversationId,
+                PendingUserMessageDisplayCopy.from(context),
+            ) + app.amber.core.ai.tools.createMessageReactionTool { targetMessageId, emoji ->
+                conversationStore.applyLocalAgentReaction(
+                    conversationId = conversationId,
+                    targetMessageId = targetMessageId,
+                    emoji = emoji,
+                )
+            },
             autoApprovedToolNames = hooks.autoApprovedToolNames,
             events = events,
             executionPolicy = executionPolicy,

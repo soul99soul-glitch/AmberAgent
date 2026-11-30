@@ -24,7 +24,7 @@ fun createMessageReactionTool(
 ): Tool = Tool(
     name = REACT_TO_MESSAGE_TOOL_NAME,
     description = """
-        Attach or remove a compact emoji reaction on a user message bubble in this conversation.
+        Attach or remove a compact emoji reaction (tapback / 贴表情 / 给消息点心) on a user message bubble in this conversation.
         Allowed emojis: 👍, 🫶, 🎉, ❤️. Pass an empty string or omit `emoji` to remove your reaction.
         Omit `message_id` to react directly to the user's latest message.
         Use sparingly and naturally—only for genuine warmth, praise, celebration, or when the user asks; do not spam reactions on ordinary turns.
