@@ -13,6 +13,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
@@ -34,6 +35,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -59,6 +61,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import app.amber.ai.ui.UIMessage
@@ -193,10 +196,11 @@ internal fun ChatListNormal(
     }
     val scope = rememberCoroutineScope()
     val pendingUserMessagesState = rememberUpdatedState(pendingUserMessages)
+    val latestConversation by rememberUpdatedState(conversation)
     val compactInTimelineActive = isCompacting || compactLifecycleState.isActive
     val activeGeneration = loading || pendingUserMessages.isNotEmpty() || compactInTimelineActive
-    val activeGenerationState by rememberUpdatedState(activeGeneration)
-    var isRecentScroll by remember { mutableStateOf(false) }
+    val activeGenerationState = rememberUpdatedState(activeGeneration)
+    val isRecentScrollState = remember { mutableStateOf(false) }
     val density = LocalDensity.current
     val captureProgress = LocalScrollCaptureInProgress.current
     // "At the bottom" under reverseLayout means firstVisibleItemIndex == 0 with
@@ -229,12 +233,15 @@ internal fun ChatListNormal(
         innerPadding = innerPadding,
         settings = settings,
         onLoadOlderTimeline = onLoadOlderTimeline,
-        onRecentScrollChanged = { isRecentScroll = it },
+        onRecentScrollChanged = { isRecentScrollState.value = it },
         sendStage = sendStage,
     )
 
     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.beginSection("Amber chatlist compaction+selection")
     val selection = rememberTimelineSelectionState(conversation.id)
+    val onShareThrough: (Int) -> Unit = remember(selection) {
+        { index -> selection.shareThrough(latestConversation, index) }
+    }
     val compaction = rememberTimelineCompactionPresentation(
         conversation, contextCompacts, compactLifecycleState, isCompacting, streamingSummary, state,
     )
@@ -299,6 +306,7 @@ internal fun ChatListNormal(
                         listState = state,
                         plan = chatTimelinePlan,
                         messageNodes = conversation.messageNodes,
+                        sessionId = conversation.id,
                     )
                     TimelineMarkdownPrefetch(
                         listState = state,
@@ -445,6 +453,7 @@ internal fun ChatListNormal(
                             onMiniAppModify = onMiniAppModify,
                             onCancelPendingMessage = onCancelPendingMessage,
                             onOpenQueue = onOpenQueue,
+                            onShareThrough = onShareThrough,
                         )
                     }
                     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.endSection()
@@ -503,7 +512,7 @@ internal fun ChatListNormal(
                                         state.animateScrollToItem(0)
                                         // 程序触发的滚动不应点亮 MessageJumper 的
                                         // "刚滚动过" 信号。
-                                        isRecentScroll = false
+                                        isRecentScrollState.value = false
                                     }
                                 },
                             )
@@ -513,16 +522,15 @@ internal fun ChatListNormal(
                             selection, conversation, timelineLoadState, scope, onEnsureTimelineLoaded,
                         )
 
-                        // 消息快速跳转
-                        MessageJumper(
-                            show = isRecentScroll &&
-                                !state.isScrollInProgress &&
-                                !activeGenerationState &&
-                                settings.displaySetting.showMessageJumper &&
-                                !captureProgress,
+                        // 消息快速跳转（隔离 isScrollInProgress 订阅，避免滚动起停重组整棵 ChatListNormal）
+                        ChatMessageJumperHost(
+                            isRecentScrollState = isRecentScrollState,
+                            activeGenerationState = activeGenerationState,
+                            showMessageJumperSetting = settings.displaySetting.showMessageJumper,
+                            captureProgress = captureProgress,
                             onLeft = settings.displaySetting.messageJumperOnLeft,
                             scope = scope,
-                            state = state
+                            state = state,
                         )
 
                     }
@@ -532,6 +540,39 @@ internal fun ChatListNormal(
         }
     }
     if ((BuildConfig.DEBUG || BuildConfig.CHAT_PERF_TRACE)) Trace.endSection()
+}
+
+@Composable
+private fun BoxScope.ChatMessageJumperHost(
+    isRecentScrollState: State<Boolean>,
+    activeGenerationState: State<Boolean>,
+    showMessageJumperSetting: Boolean,
+    captureProgress: Boolean,
+    onLeft: Boolean,
+    scope: CoroutineScope,
+    state: LazyListState,
+) {
+    val show by remember(
+        isRecentScrollState,
+        activeGenerationState,
+        showMessageJumperSetting,
+        captureProgress,
+        state,
+    ) {
+        derivedStateOf {
+            isRecentScrollState.value &&
+                !state.isScrollInProgress &&
+                !activeGenerationState.value &&
+                showMessageJumperSetting &&
+                !captureProgress
+        }
+    }
+    MessageJumper(
+        show = show,
+        onLeft = onLeft,
+        scope = scope,
+        state = state,
+    )
 }
 
 @Composable

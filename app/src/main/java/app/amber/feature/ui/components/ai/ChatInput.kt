@@ -151,7 +151,6 @@ internal fun ChatInput(
     contextCompacts: List<app.amber.core.context.ConversationCompact> = emptyList(),
     compactLifecycleState: CompactLifecycleState = CompactLifecycleState.idle(),
     settings: Settings,
-    timelineScrolling: Boolean = false,
     enableSearch: Boolean,
     onToggleSearch: (Boolean) -> Unit,
     sandboxActivity: SandboxActivityUiState? = null,
@@ -482,11 +481,6 @@ internal fun ChatInput(
                 val chatTheme = app.amber.feature.ui.pages.chat.LocalChatTheme.current
                 val attachmentsExpanded = expand == ExpandState.Files
                 val hideComposerPlaceholder = attachmentsExpanded || keepPlaceholderHiddenDuringAttachmentExit
-                val addRotation by animateFloatAsState(
-                    targetValue = if (attachmentsExpanded) 45f else 0f,
-                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                    label = "composerAttachmentToggleRotation",
-                )
                 val pillBorder = lerp(
                     start = tokens.floatingOutline,
                     stop = chatTheme.accent.copy(alpha = 0.42f),
@@ -528,24 +522,12 @@ internal fun ChatInput(
                             ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable { expandToggle(ExpandState.Files) }
-                                    .size(40.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Lucide.Plus,
-                                    contentDescription = stringResource(R.string.more_options),
-                                    tint = if (attachmentsExpanded) chatTheme.accent else tokens.ink2,
-                                    modifier = Modifier
-                                        .size(19.dp)
-                                        .graphicsLayer {
-                                            rotationZ = addRotation
-                                        },
-                                )
-                            }
+                            ComposerAttachToggleButton(
+                                expanded = attachmentsExpanded,
+                                accentColor = chatTheme.accent,
+                                inactiveTint = tokens.ink2,
+                                onClick = { expandToggle(ExpandState.Files) },
+                            )
 
                             AnimatedVisibility(
                                 visible = attachmentsExpanded,
@@ -601,77 +583,20 @@ internal fun ChatInput(
                         }
                     }
 
-                    if (loading && state.isEmpty()) {
-                        KeepScreenOn()
-                    }
-                    val sendEmpty = state.isEmpty()
-                    val sendStopState = loading && sendEmpty
-                    val hasUnresolvedAttachments = state.hasUnresolvedAttachmentImports()
-                    val sendEnabled = sendStopState ||
-                        (!hasUnresolvedAttachments && composerSendEnabled(sendEmpty, loading))
-                    val sendIsActiveFill = sendEnabled && (!sendEmpty || loading)
-                    val sendFill by animateColorAsState(
-                        targetValue = if (!sendIsActiveFill) {
-                            duetFill
-                        } else {
-                            tokens.accent
+                    ComposerSendButton(
+                        state = state,
+                        loading = loading,
+                        duetFill = duetFill,
+                        sendButtonSize = sendButtonSize,
+                        onClick = {
+                            dismissExpand()
+                            sendMessage()
                         },
-                        label = "sendButtonFill",
+                        onLongClick = {
+                            dismissExpand()
+                            sendMessageWithoutAnswer()
+                        },
                     )
-                    val sendIconTint by animateColorAsState(
-                        targetValue = if (!sendIsActiveFill) tokens.ink3 else tokens.accentInk,
-                        label = "sendButtonIconTint",
-                    )
-                    val sendInteraction = remember { MutableInteractionSource() }
-                    val sendPressed by sendInteraction.collectIsPressedAsState()
-                    val sendScale by animateFloatAsState(
-                        targetValue = if (sendPressed) 0.975f else 1f,
-                        label = "sendButtonPress",
-                    )
-                    Box(
-                        modifier = Modifier
-                            .testTag("chat-composer-send")
-                            .combinedClickable(
-                                interactionSource = sendInteraction,
-                                indication = null,
-                                enabled = sendEnabled,
-                                onClick = {
-                                    dismissExpand()
-                                    sendMessage()
-                                },
-                                onLongClick = {
-                                    dismissExpand()
-                                    sendMessageWithoutAnswer()
-                                },
-                            )
-                            .minimumInteractiveComponentSize()
-                            .size(sendButtonSize),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .graphicsLayer {
-                                    scaleX = sendScale
-                                    scaleY = sendScale
-                                }
-                                .size(sendButtonSize)
-                                .amberGlass(
-                                    CircleShape,
-                                    AmberGlassRole.Control,
-                                    fill = if (sendIsActiveFill) sendFill else null,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = if (sendStopState) Lucide.X else Lucide.ArrowUp,
-                                contentDescription = stringResource(
-                                    if (sendStopState) R.string.stop else R.string.send,
-                                ),
-                                tint = sendIconTint,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                    }
                 }
 
                 if (state.messageContent.isNotEmpty() || state.attachmentImports.isNotEmpty()) {
@@ -722,6 +647,115 @@ internal fun ChatInput(
                     belowComposerContent = belowComposerContent,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ComposerAttachToggleButton(
+    expanded: Boolean,
+    accentColor: Color,
+    inactiveTint: Color,
+    onClick: () -> Unit,
+) {
+    val addRotation = animateFloatAsState(
+        targetValue = if (expanded) 45f else 0f,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "composerAttachmentToggleRotation",
+    )
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+            .size(40.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Lucide.Plus,
+            contentDescription = stringResource(R.string.more_options),
+            tint = if (expanded) accentColor else inactiveTint,
+            modifier = Modifier
+                .size(19.dp)
+                .graphicsLayer {
+                    rotationZ = addRotation.value
+                },
+        )
+    }
+}
+
+@Composable
+private fun ComposerSendButton(
+    state: ChatInputState,
+    loading: Boolean,
+    duetFill: Color,
+    sendButtonSize: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    val sendEmpty = state.isEmptyState
+    if (loading && sendEmpty) {
+        KeepScreenOn()
+    }
+    val sendStopState = loading && sendEmpty
+    val hasUnresolvedAttachments = state.hasUnresolvedAttachmentImportsState
+    val sendEnabled = sendStopState ||
+        (!hasUnresolvedAttachments && composerSendEnabled(sendEmpty, loading))
+    val sendIsActiveFill = sendEnabled && (!sendEmpty || loading)
+    val sendFill by animateColorAsState(
+        targetValue = if (!sendIsActiveFill) {
+            duetFill
+        } else {
+            tokens.accent
+        },
+        label = "sendButtonFill",
+    )
+    val sendIconTint by animateColorAsState(
+        targetValue = if (!sendIsActiveFill) tokens.ink3 else tokens.accentInk,
+        label = "sendButtonIconTint",
+    )
+    val sendInteraction = remember { MutableInteractionSource() }
+    val sendPressed by sendInteraction.collectIsPressedAsState()
+    val sendScale = animateFloatAsState(
+        targetValue = if (sendPressed) 0.975f else 1f,
+        label = "sendButtonPress",
+    )
+    Box(
+        modifier = Modifier
+            .testTag("chat-composer-send")
+            .combinedClickable(
+                interactionSource = sendInteraction,
+                indication = null,
+                enabled = sendEnabled,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
+            .minimumInteractiveComponentSize()
+            .size(sendButtonSize),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .graphicsLayer {
+                    scaleX = sendScale.value
+                    scaleY = sendScale.value
+                }
+                .size(sendButtonSize)
+                .amberGlass(
+                    CircleShape,
+                    AmberGlassRole.Control,
+                    fill = if (sendIsActiveFill) sendFill else null,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (sendStopState) Lucide.X else Lucide.ArrowUp,
+                contentDescription = stringResource(
+                    if (sendStopState) R.string.stop else R.string.send,
+                ),
+                tint = sendIconTint,
+                modifier = Modifier.size(22.dp),
+            )
         }
     }
 }

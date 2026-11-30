@@ -9,7 +9,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -207,22 +207,39 @@ fun StreamingSingleTextMarkdown(
     // frame.
     val baseColorForReveal = LocalContentColor.current
     val releaseRate = remember { ReleaseRateTracker() }
-    var lastAppendMs by remember { mutableLongStateOf(0L) }
-    var settleNowMs by remember { mutableLongStateOf(0L) }
+    var windowChars by remember {
+        mutableIntStateOf(
+            if (visible.isEmpty()) 0 else revealWindowChars(ratePerSecond = 0f, idleMs = 0L),
+        )
+    }
     LaunchedEffect(visible.length) {
-        val nowMs = SystemClock.uptimeMillis()
-        releaseRate.record(nowMs, visible.length)
-        lastAppendMs = nowMs
-        while (SystemClock.uptimeMillis() - lastAppendMs < STREAMING_WINDOW_SETTLE_DRIVE_MS) {
+        val appendMs = SystemClock.uptimeMillis()
+        releaseRate.record(appendMs, visible.length)
+        val initialWindow = revealWindowChars(
+            ratePerSecond = releaseRate.ratePerSecond(appendMs),
+            idleMs = 0L,
+        )
+        if (windowChars != initialWindow) {
+            windowChars = initialWindow
+        }
+        delay(STREAMING_WINDOW_DRY_DELAY_MS.toLong())
+        while (true) {
             withFrameNanos { }
-            settleNowMs = SystemClock.uptimeMillis()
+            val nowMs = SystemClock.uptimeMillis()
+            val idleMs = (nowMs - appendMs).coerceAtLeast(0L)
+            val nextWindow = revealWindowChars(
+                ratePerSecond = releaseRate.ratePerSecond(nowMs),
+                idleMs = idleMs,
+            )
+            if (windowChars != nextWindow) {
+                windowChars = nextWindow
+            }
+            if (nextWindow == 0 || idleMs >= STREAMING_WINDOW_SETTLE_DRIVE_MS) {
+                if (windowChars != 0) windowChars = 0
+                break
+            }
         }
     }
-    val idleMs = (settleNowMs - lastAppendMs).coerceAtLeast(0L)
-    val windowChars = revealWindowChars(
-        ratePerSecond = releaseRate.ratePerSecond(SystemClock.uptimeMillis()),
-        idleMs = idleMs,
-    )
     val revealActive = streaming || visible != renderSource || windowChars > 0
 
     if (onSettled != null) {

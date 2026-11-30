@@ -168,7 +168,19 @@ internal fun BoxScope.ChatTimelineSelectionControls(
         }
     }
 
-    // 导出对话框
+    // 导出对话框：仅在打开导出面板时才按选中集筛选消息，避免流式期间每帧全量遍历。
+    val exportConversation = selection.exportConversation ?: conversation
+    val selectedMessages = if (selection.showExportSheet) {
+        remember(exportConversation.messageNodes, selection.selectedItemSet) {
+            exportConversation.messageNodes
+                .asSequence()
+                .filter { it.id in selection.selectedItemSet }
+                .map { it.currentMessage }
+                .toList()
+        }
+    } else {
+        emptyList()
+    }
     ChatExportSheet(
         visible = selection.showExportSheet,
         onDismissRequest = {
@@ -176,9 +188,8 @@ internal fun BoxScope.ChatTimelineSelectionControls(
             selection.exportConversation = null
             selection.selectedItems.clear()
         },
-        conversation = selection.exportConversation ?: conversation,
-        selectedMessages = (selection.exportConversation ?: conversation).messageNodes.filter { it.id in selection.selectedItemSet }
-            .map { it.currentMessage }
+        conversation = exportConversation,
+        selectedMessages = selectedMessages,
     )
 
 }

@@ -7,6 +7,7 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessagePart
 import android.util.Log
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
@@ -100,32 +101,18 @@ internal fun rememberChatTimelinePlan(
             messageCount = conversation.messageNodes.size,
             cache = virtualItemCache,
         ) {
-            val plan = if (proactiveCards.isEmpty()) {
-                planReuseCache.build(
-                    conversation = conversation,
-                    assistant = regexes,
-                    showAssistantBubble = showAssistantBubble,
-                    timelineLoading = timelineLoading,
-                    hasHistoryLoadingItem = hasHistoryLoadingItem,
-                    pendingMessageCount = pendingMessageCount,
-                    postSendState = postSendState,
-                    virtualItemCache = virtualItemCache,
-                    protectedStreamingNodeIds = protectedStreamingNodeIds,
-                )
-            } else {
-                buildChatTimelinePlan(
-                    conversation = conversation,
-                    assistant = regexes,
-                    showAssistantBubble = showAssistantBubble,
-                    timelineLoading = timelineLoading,
-                    hasHistoryLoadingItem = hasHistoryLoadingItem,
-                    pendingMessageCount = pendingMessageCount,
-                    postSendState = postSendState,
-                    virtualItemCache = virtualItemCache,
-                    protectedStreamingNodeIds = protectedStreamingNodeIds,
-                    proactiveCards = proactiveCards,
-                )
-            }
+            val plan = planReuseCache.build(
+                conversation = conversation,
+                assistant = regexes,
+                showAssistantBubble = showAssistantBubble,
+                timelineLoading = timelineLoading,
+                hasHistoryLoadingItem = hasHistoryLoadingItem,
+                pendingMessageCount = pendingMessageCount,
+                postSendState = postSendState,
+                virtualItemCache = virtualItemCache,
+                protectedStreamingNodeIds = protectedStreamingNodeIds,
+                proactiveCards = proactiveCards,
+            )
             plan.copy(visualActivityCache = virtualItemCache)
         }
     }
@@ -188,6 +175,7 @@ private fun rememberScopedProactiveCards(conversationId: String): List<Proactive
     }
 }
 
+@Immutable
 internal data class PostSendTimelineState(
     val sentUserMessageId: String?,
     val sentUserMessageIndex: Int?,
@@ -251,6 +239,7 @@ internal fun buildPostSendTimelineState(
     )
 }
 
+@Immutable
 internal data class ChatTimelinePlan(
     val entries: List<ChatTimelineEntry>,
     val lazyItemMessageIndexes: List<Int?>,
@@ -265,18 +254,22 @@ internal data class ChatTimelinePlan(
     fun lazyIndexForMessage(messageIndex: Int): Int? = lazyIndexByMessageIndex[messageIndex]
 }
 
+@Immutable
 internal sealed interface ChatTimelineEntry {
     val messageIndex: Int?
 
+    @Immutable
     data object HistoryLoading : ChatTimelineEntry {
         override val messageIndex: Int? = null
     }
 
+    @Immutable
     data class Message(
         override val messageIndex: Int,
         val node: MessageNode,
     ) : ChatTimelineEntry
 
+    @Immutable
     data class VirtualMessage(
         override val messageIndex: Int,
         val node: MessageNode,
@@ -285,15 +278,18 @@ internal sealed interface ChatTimelineEntry {
         val virtualCount: Int,
     ) : ChatTimelineEntry
 
+    @Immutable
     data class PostSendHiddenAssistant(
         override val messageIndex: Int,
         val node: MessageNode,
     ) : ChatTimelineEntry
 
+    @Immutable
     data object PostSendWaitingAssistant : ChatTimelineEntry {
         override val messageIndex: Int? = null
     }
 
+    @Immutable
     data class Pending(val pendingIndex: Int) : ChatTimelineEntry {
         override val messageIndex: Int? = null
     }
@@ -305,19 +301,31 @@ internal sealed interface ChatTimelineEntry {
      * order places it directly below the newest message (between it and the
      * post-send waiting / pending entries).
      */
+    @Immutable
     data object TailCompactMarkers : ChatTimelineEntry {
         override val messageIndex: Int? = null
     }
 
+    @Immutable
     data class ProactiveCard(
         val card: app.amber.feature.macgateway.ProactiveCard,
     ) : ChatTimelineEntry {
         override val messageIndex: Int? = null
     }
 
+    @Immutable
     data object TimelineTail : ChatTimelineEntry {
         override val messageIndex: Int? = null
     }
+}
+
+internal fun sortProactiveCardsForTimeline(proactiveCards: List<ProactiveCard>): List<ProactiveCard> {
+    if (proactiveCards.isEmpty()) return emptyList()
+    return proactiveCards.sortedWith(
+        compareBy<ProactiveCard> { it.receivedAt }
+            .thenBy { it.seq }
+            .thenBy { it.eventId },
+    )
 }
 
 internal fun buildChatTimelinePlan(
@@ -341,15 +349,7 @@ internal fun buildChatTimelinePlan(
     // flips both the inter-message order and the intra-message virtual slice
     // order in one step.
     val tailEntries = if (reusedPrefix == null) {
-        val sortedCards = if (proactiveCards.isEmpty()) {
-            emptyList()
-        } else {
-            proactiveCards.sortedWith(
-                compareBy<ProactiveCard> { it.receivedAt }
-                    .thenBy { it.seq }
-                    .thenBy { it.eventId },
-            )
-        }
+        val sortedCards = sortProactiveCardsForTimeline(proactiveCards)
         buildList {
             if (hasHistoryLoadingItem) add(ChatTimelineEntry.HistoryLoading)
             var nextCardIndex = 0
@@ -374,12 +374,26 @@ internal fun buildChatTimelinePlan(
             addTimelineTrailingEntries(postSendState, pendingMessageCount)
         }.reversed()
     } else {
+        val tailCards = reusedPrefix.tailProactiveCards
+        val tailNode = conversation.messageNodes.last()
         buildList {
+            var nextCardIndex = 0
+            if (tailCards.isNotEmpty()) {
+                val nodeTimestampMs = tailNode.currentMessage.createdAt.toInstant(timeZone).toEpochMilliseconds()
+                while (nextCardIndex < tailCards.size && tailCards[nextCardIndex].receivedAt < nodeTimestampMs) {
+                    add(ChatTimelineEntry.ProactiveCard(tailCards[nextCardIndex]))
+                    nextCardIndex++
+                }
+            }
             addTimelineMessageEntries(
-                conversation.messageNodes.lastIndex, conversation.messageNodes.last(),
+                conversation.messageNodes.lastIndex, tailNode,
                 conversation.messageNodes.lastIndex, regexes, showAssistantBubble,
                 timelineLoading, postSendState, virtualItemCache, protectedStreamingNodeIds,
             )
+            while (nextCardIndex < tailCards.size) {
+                add(ChatTimelineEntry.ProactiveCard(tailCards[nextCardIndex]))
+                nextCardIndex++
+            }
             addTimelineTrailingEntries(postSendState, pendingMessageCount)
         }.reversed()
     }
@@ -410,20 +424,36 @@ internal fun buildChatTimelinePlan(
 }
 
 /** Immutable history storage shared by all pure tail updates, without copy chains. */
+@Immutable
 internal data class ChatTimelinePrefix(
     val entries: List<ChatTimelineEntry>,
     val messageIndexes: List<Int?>,
     val lazyIndexes: Map<Int, Int>,
+    val tailProactiveCards: List<ProactiveCard> = emptyList(),
 )
 
-internal fun ChatTimelinePlan.historyPrefix(start: Int): ChatTimelinePrefix {
+internal fun ChatTimelinePlan.historyPrefix(
+    start: Int,
+    sortedProactiveCards: List<ProactiveCard> = emptyList(),
+): ChatTimelinePrefix {
+    val prefixEntries = entries.subList(start, entries.size)
     val indexes = lazyItemMessageIndexes.subList(start, entries.size)
     val lookup = buildMap {
         indexes.forEachIndexed { index, message ->
             if (message != null && !containsKey(message)) put(message, index)
         }
     }
-    return ChatTimelinePrefix(entries.subList(start, entries.size), indexes, lookup)
+    val tailProactiveCards = if (sortedProactiveCards.isEmpty()) {
+        emptyList()
+    } else {
+        val prefixCardCount = prefixEntries.count { it is ChatTimelineEntry.ProactiveCard }
+        if (prefixCardCount >= sortedProactiveCards.size) {
+            emptyList()
+        } else {
+            sortedProactiveCards.subList(prefixCardCount, sortedProactiveCards.size)
+        }
+    }
+    return ChatTimelinePrefix(prefixEntries, indexes, lookup, tailProactiveCards)
 }
 
 internal class JoinedTimelineList<T>(

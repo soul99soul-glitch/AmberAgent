@@ -45,9 +45,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
@@ -220,6 +225,8 @@ private fun AgentWaitingDot(
     }
 }
 
+private val WaveDotAlphaTiers = floatArrayOf(1.0f, 0.72f, 0.46f)
+
 /**
  * Exact Android counterpart of iOS `ChatTaskProgressDot`:
  * 3 staggered varying-shade accent dots doing a smooth vertical sine wave loop.
@@ -230,7 +237,7 @@ internal fun ChatTaskWaveDots(
     modifier: Modifier = Modifier,
 ) {
     val transition = rememberInfiniteTransition(label = "chat_task_wave_dots")
-    val phase by transition.animateFloat(
+    val phaseState = transition.animateFloat(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
@@ -241,7 +248,6 @@ internal fun ChatTaskWaveDots(
     )
     val density = LocalDensity.current
     val maxLiftPx = with(density) { 2.3.dp.toPx() }
-    val tiers = floatArrayOf(1.0f, 0.72f, 0.46f)
     Row(
         modifier = modifier
             .width(23.dp)
@@ -250,14 +256,16 @@ internal fun ChatTaskWaveDots(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (dotIndex in 0 until 3) {
-            val wave = sin((phase - dotIndex * 0.92f).toDouble()).toFloat()
-            val normalized = (wave + 1f) * 0.5f
-            val dotAlpha = ((0.38f + 0.62f * normalized) * tiers[dotIndex]).coerceIn(0.28f, 1f)
-            val dotScale = 0.90f + 0.16f * normalized
+            val tier = WaveDotAlphaTiers[dotIndex]
+            val phaseOffset = dotIndex * 0.92f
             Box(
                 modifier = Modifier
                     .size(5.2.dp)
                     .graphicsLayer {
+                        val wave = sin((phaseState.value - phaseOffset).toDouble()).toFloat()
+                        val normalized = (wave + 1f) * 0.5f
+                        val dotAlpha = ((0.38f + 0.62f * normalized) * tier).coerceIn(0.28f, 1f)
+                        val dotScale = 0.90f + 0.16f * normalized
                         translationY = -maxLiftPx * wave
                         scaleX = dotScale
                         scaleY = dotScale
@@ -593,7 +601,7 @@ internal fun AgentWorkingIndicator(
         resolveInlineStatusShimmerColors(tokens, chatTheme.accent)
     }
     val shimmerTransition = rememberInfiniteTransition(label = "inline_status_shimmer")
-    val shimmerProgress by shimmerTransition.animateFloat(
+    val shimmerProgressState = shimmerTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -605,7 +613,10 @@ internal fun AgentWorkingIndicator(
     val density = LocalDensity.current
     val fallbackTextWidthPx = with(density) { 112.dp.toPx() }
     val minBandWidthPx = with(density) { 36.dp.toPx() }
-    var lastMeasuredTextWidthPx by remember { mutableFloatStateOf(fallbackTextWidthPx) }
+    val lastMeasuredTextWidthPx = remember { mutableFloatStateOf(fallbackTextWidthPx) }
+    val staticStatusTextStyle = remember(amberType.secondary) {
+        resolveInlineStatusTextStyle(baseSecondaryStyle = amberType.secondary)
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -654,28 +665,9 @@ internal fun AgentWorkingIndicator(
                 },
                 label = "inline_working_status",
             ) { line ->
-                var measuredTextWidthPx by remember(line) {
-                    mutableFloatStateOf(lastMeasuredTextWidthPx)
+                val measuredTextWidthPx = remember(line) {
+                    mutableFloatStateOf(lastMeasuredTextWidthPx.floatValue)
                 }
-                val effectiveWidthPx = measuredTextWidthPx.coerceAtLeast(1f)
-                val shimmerRange = computeInlineStatusShimmerRange(
-                    textWidthPx = effectiveWidthPx,
-                    minBandWidthPx = minBandWidthPx,
-                    progress = shimmerProgress,
-                )
-                val textBrush = Brush.linearGradient(
-                    colorStops = arrayOf(
-                        0.00f to shimmerColors.baseInk,
-                        0.18f to shimmerColors.baseInk,
-                        0.35f to shimmerColors.edgeInk,
-                        0.50f to shimmerColors.peakInk,
-                        0.65f to shimmerColors.edgeInk,
-                        0.82f to shimmerColors.baseInk,
-                        1.00f to shimmerColors.baseInk,
-                    ),
-                    start = Offset(shimmerRange.startX, 0f),
-                    end = Offset(shimmerRange.endX, 0f),
-                )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -684,22 +676,56 @@ internal fun AgentWorkingIndicator(
                 ) {
                     Text(
                         text = line,
-                        style = resolveInlineStatusTextStyle(
-                            baseSecondaryStyle = amberType.secondary,
-                            brush = textBrush,
-                        ),
+                        style = staticStatusTextStyle,
+                        color = Color.Black,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         onTextLayout = { layoutResult ->
                             if (layoutResult.lineCount > 0) {
                                 val width = (layoutResult.getLineRight(0) - layoutResult.getLineLeft(0))
                                     .coerceAtLeast(1f)
-                                if (width != measuredTextWidthPx) {
-                                    measuredTextWidthPx = width
+                                if (width != measuredTextWidthPx.floatValue) {
+                                    measuredTextWidthPx.floatValue = width
                                 }
-                                lastMeasuredTextWidthPx = width
+                                lastMeasuredTextWidthPx.floatValue = width
                             }
                         },
+                        modifier = Modifier
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithCache {
+                                val effectiveWidthPx = measuredTextWidthPx.floatValue.coerceAtLeast(1f)
+                                val bandWidthPx = max(effectiveWidthPx * 0.48f, minBandWidthPx.coerceAtLeast(1f))
+                                val shimmerBrush = Brush.linearGradient(
+                                    colorStops = arrayOf(
+                                        0.00f to shimmerColors.baseInk,
+                                        0.18f to shimmerColors.baseInk,
+                                        0.35f to shimmerColors.edgeInk,
+                                        0.50f to shimmerColors.peakInk,
+                                        0.65f to shimmerColors.edgeInk,
+                                        0.82f to shimmerColors.baseInk,
+                                        1.00f to shimmerColors.baseInk,
+                                    ),
+                                    start = Offset.Zero,
+                                    end = Offset(bandWidthPx, 0f),
+                                    tileMode = TileMode.Clamp,
+                                )
+                                onDrawWithContent {
+                                    drawContent()
+                                    val shimmerRange = computeInlineStatusShimmerRange(
+                                        textWidthPx = effectiveWidthPx,
+                                        minBandWidthPx = minBandWidthPx,
+                                        progress = shimmerProgressState.value,
+                                    )
+                                    translate(left = shimmerRange.startX) {
+                                        drawRect(
+                                            brush = shimmerBrush,
+                                            topLeft = Offset(-shimmerRange.startX, 0f),
+                                            size = size,
+                                            blendMode = BlendMode.SrcIn,
+                                        )
+                                    }
+                                }
+                            },
                     )
                 }
             }

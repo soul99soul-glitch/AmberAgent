@@ -3,7 +3,9 @@ package app.amber.feature.ui.pages.chat
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.AssistantRegex
@@ -46,8 +48,10 @@ internal fun TimelineMarkdownPrefetch(
     leadItems: Int = 8,
 ) {
     val requested = remember(sessionId) { HashSet<MarkdownPrefetchKey>() }
-    LaunchedEffect(listState, plan, messageNodes, regexes, sessionId) {
-        val excludedNodeId = generatingPrefetchExclusion(plan, messageNodes)
+    val latestPlan by rememberUpdatedState(plan)
+    val latestMessageNodes by rememberUpdatedState(messageNodes)
+    val latestRegexes by rememberUpdatedState(regexes)
+    LaunchedEffect(listState, sessionId, messageNodes.size, plan.timelineLoading) {
         snapshotFlow {
             val info = listState.layoutInfo
             val first = info.visibleItemsInfo.firstOrNull()?.index
@@ -56,22 +60,27 @@ internal fun TimelineMarkdownPrefetch(
         }
             .distinctUntilChanged()
             .collect { (firstVisible, lastVisible) ->
-                if (messageNodes.isEmpty() || firstVisible < 0) return@collect
-                val lastIndex = plan.entries.lastIndex
+                val currentPlan = latestPlan
+                val currentNodes = latestMessageNodes
+                val currentRegexes = latestRegexes
+                if (currentNodes.isEmpty() || firstVisible < 0) return@collect
+                val lastIndex = currentPlan.entries.lastIndex
                 val from = (firstVisible - leadItems).coerceAtLeast(0)
                 val to = (lastVisible + leadItems).coerceAtMost(lastIndex)
                 if (to < from) return@collect
-                val bodies = collectMarkdownPrefetchBodies(
-                    plan = plan,
-                    messageNodes = messageNodes,
-                    regexes = regexes,
-                    lazyFrom = from,
-                    lazyTo = to,
-                    requested = requested,
-                    excludedNodeId = excludedNodeId,
-                )
-                if (bodies.isEmpty()) return@collect
                 withContext(Dispatchers.Default) {
+                    val excludedNodeId = generatingPrefetchExclusion(currentPlan, currentNodes)
+                    val bodies = synchronized(requested) {
+                        collectMarkdownPrefetchBodies(
+                            plan = currentPlan,
+                            messageNodes = currentNodes,
+                            regexes = currentRegexes,
+                            lazyFrom = from,
+                            lazyTo = to,
+                            requested = requested,
+                            excludedNodeId = excludedNodeId,
+                        )
+                    }
                     bodies.forEach { body ->
                         if (cachedMarkdownParseResult(body) == null) {
                             prepareMarkdownContent(body)

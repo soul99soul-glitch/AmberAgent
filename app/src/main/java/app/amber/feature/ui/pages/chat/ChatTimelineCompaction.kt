@@ -2,6 +2,7 @@ package app.amber.feature.ui.pages.chat
 
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -38,6 +39,7 @@ private fun String.compactSummaryPreview(maxLength: Int = 1_000): String {
 // on mid-tier devices.
 internal val COMPACT_SUMMARY_WHITESPACE_RE = Regex("\\s+")
 
+@Immutable
 internal data class TimelineCompactionPresentation(
     val completedMarkersByTimelineEndIndex: Map<Int, List<ConversationCompact>>,
     val activeCompactTimelineEndIndex: Int?,
@@ -67,22 +69,33 @@ internal fun rememberTimelineCompactionPresentation(
         return anchor.coerceIn(-1, conversation.messageNodes.lastIndex)
     }
 
+    val nodes = conversation.messageNodes
+    val nodeCount = nodes.size
+    val firstNodeId = nodes.firstOrNull()?.id
+    val prevNodeAnchor = nodes.getOrNull(nodeCount - 2)?.let { it.id to it.currentMessage.createdAt }
+    val lastNodeAnchor = nodes.lastOrNull()?.let { it.id to it.currentMessage.createdAt }
+
     val completedCompacts = remember(contextCompacts) {
         contextCompacts.filter { compact -> compact.status == "completed" }
     }
     val completedMarkersByTimelineEndIndex = remember(
-        contextCompacts,
-        conversation.messageNodes,
+        conversation.id,
+        completedCompacts,
+        nodeCount,
+        firstNodeId,
+        prevNodeAnchor,
+        lastNodeAnchor,
     ) {
-        completedCompacts
-            .map { compact -> timelineAnchorForCompactEvent(compact.createdAt) to compact }
-            .groupBy(keySelector = { it.first }, valueTransform = { it.second })
+        if (completedCompacts.isEmpty()) {
+            emptyMap()
+        } else {
+            completedCompacts
+                .map { compact -> timelineAnchorForCompactEvent(compact.createdAt) to compact }
+                .groupBy(keySelector = { it.first }, valueTransform = { it.second })
+        }
     }
-    val completedCompactIds = remember(contextCompacts) {
-        contextCompacts
-            .filter { it.status == "completed" }
-            .map { it.id }
-            .toSet()
+    val completedCompactIds = remember(completedCompacts) {
+        completedCompacts.mapTo(HashSet(completedCompacts.size)) { it.id }
     }
     val activeCompactTimelineEndIndex = remember(
         compactLifecycleState,

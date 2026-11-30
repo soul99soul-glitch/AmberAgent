@@ -139,6 +139,17 @@ internal fun displayCodeBlockContent(
     return code.lines().take(COLLAPSE_LINES).joinToString("\n")
 }
 
+internal fun buildCodeBlockLineNumbers(lineCount: Int): String {
+    if (lineCount <= 0) return ""
+    val width = lineCount.toString().length
+    return buildString(lineCount * (width + 1)) {
+        for (index in 1..lineCount) {
+            if (index > 1) append('\n')
+            append(index.toString().padStart(width, ' '))
+        }
+    }
+}
+
 @Composable
 fun HighlightCodeBlock(
     code: String,
@@ -254,6 +265,7 @@ fun HighlightCodeBlock(
                                 showLineNumbers = showLineNumbers,
                                 scrollState = scrollState,
                                 completeCodeBlock = completeCodeBlock,
+                                activeStreamingBlock = activeStreamingBlock,
                             )
                         }
                     }
@@ -375,36 +387,24 @@ private fun CodeBlockWithLineNumbersWrapped(
                         softWrap = false,
                         modifier = Modifier.padding(end = 8.dp)
                     )
-                    Crossfade(
-                        targetState = completeCodeBlock,
-                        animationSpec = tween(CODE_HIGHLIGHT_CROSSFADE_MS),
-                        label = "code-highlight",
-                        modifier = Modifier.weight(1f),
-                    ) { showHighlight ->
-                        if (showHighlight) {
-                            Text(
-                                text = highlightedLines.getOrNull(index)
-                                    ?.takeIf { it.text == line }
-                                    ?: AnnotatedString(line),
-                                fontSize = textStyle.fontSize,
-                                lineHeight = textStyle.lineHeight,
-                                overflow = TextOverflow.Visible,
-                                softWrap = true,
-                                fontFamily = JetbrainsMono,
-                                fontStyle = FontStyle.Normal,
-                                fontWeight = FontWeight.Normal,
-                            )
-                        } else {
-                            Text(
-                                text = line,
-                                fontSize = textStyle.fontSize,
-                                lineHeight = textStyle.lineHeight,
-                                overflow = TextOverflow.Visible,
-                                softWrap = true,
-                                fontFamily = JetbrainsMono,
-                            )
-                        }
+                    val displayLineText = if (completeCodeBlock) {
+                        highlightedLines.getOrNull(index)
+                            ?.takeIf { it.text == line }
+                            ?: AnnotatedString(line)
+                    } else {
+                        AnnotatedString(line)
                     }
+                    Text(
+                        text = displayLineText,
+                        fontSize = textStyle.fontSize,
+                        lineHeight = textStyle.lineHeight,
+                        overflow = TextOverflow.Visible,
+                        softWrap = true,
+                        fontFamily = JetbrainsMono,
+                        fontStyle = FontStyle.Normal,
+                        fontWeight = FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
@@ -422,7 +422,11 @@ private fun CodeBlockDefault(
     showLineNumbers: Boolean,
     scrollState: ScrollState,
     completeCodeBlock: Boolean = true,
+    activeStreamingBlock: Boolean = false,
 ) {
+    // Settled historical blocks enter composition already complete: skip Crossfade
+    // and animateContentSize() to avoid extra sub-compositions and layout animations on scroll.
+    val animateTransition = remember { activeStreamingBlock || !completeCodeBlock }
     Row(
         modifier = if (autoWrap) {
             Modifier.fillMaxWidth()
@@ -430,25 +434,20 @@ private fun CodeBlockDefault(
             Modifier.horizontalScroll(scrollState)
         }
     ) {
-        // 行号列
+        // 行号列：合并为单个 \n 拼接 Text，避免长代码块创建上百个独立行号节点。
         if (showLineNumbers) {
-            val lineNumberWidth = remember(displayLines.size) {
-                displayLines.size.toString().length
+            val lineNumbersText = remember(displayLines.size) {
+                buildCodeBlockLineNumbers(displayLines.size)
             }
-            Column(
-                modifier = Modifier.padding(end = 8.dp)
-            ) {
-                displayLines.forEachIndexed { index, _ ->
-                    Text(
-                        text = (index + 1).toString().padStart(lineNumberWidth, ' '),
-                        fontSize = textStyle.fontSize,
-                        lineHeight = textStyle.lineHeight,
-                        fontFamily = JetbrainsMono,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                        softWrap = false,
-                    )
-                }
-            }
+            Text(
+                text = lineNumbersText,
+                fontSize = textStyle.fontSize,
+                lineHeight = textStyle.lineHeight,
+                fontFamily = JetbrainsMono,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                softWrap = false,
+                modifier = Modifier.padding(end = 8.dp),
+            )
         }
 
         // 代码列：autoWrap 时占满剩余宽度，softWrap 才能在最大宽度处折行；
@@ -458,13 +457,14 @@ private fun CodeBlockDefault(
         ) {
             SmoothHighlightText(
                 highlighted = completeCodeBlock,
+                animateTransition = animateTransition,
                 code = displayCode,
                 language = language,
                 textStyle = textStyle,
                 colorPalette = colorPalette,
                 overflow = TextOverflow.Visible,
                 softWrap = autoWrap,
-                modifier = Modifier.animateContentSize(),
+                modifier = if (animateTransition) Modifier.animateContentSize() else Modifier,
             )
         }
     }
@@ -473,6 +473,7 @@ private fun CodeBlockDefault(
 @Composable
 private fun SmoothHighlightText(
     highlighted: Boolean,
+    animateTransition: Boolean,
     code: String,
     language: String,
     textStyle: TextStyle,
@@ -481,6 +482,21 @@ private fun SmoothHighlightText(
     softWrap: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    if (!animateTransition && highlighted) {
+        CachedHighlightText(
+            code = code,
+            language = language,
+            completeCodeBlock = true,
+            fontSize = textStyle.fontSize,
+            lineHeight = textStyle.lineHeight,
+            colors = colorPalette,
+            overflow = overflow,
+            softWrap = softWrap,
+            fontFamily = JetbrainsMono,
+            modifier = modifier,
+        )
+        return
+    }
     Crossfade(
         targetState = highlighted,
         animationSpec = tween(CODE_HIGHLIGHT_CROSSFADE_MS),
@@ -523,6 +539,7 @@ private fun CachedHighlightText(
     overflow: TextOverflow,
     softWrap: Boolean,
     fontFamily: FontFamily,
+    modifier: Modifier = Modifier,
 ) {
     val highlighter = LocalHighlighter.current
     val key = CodeHighlightKey(
@@ -561,6 +578,7 @@ private fun CachedHighlightText(
         fontFamily = fontFamily,
         fontStyle = FontStyle.Normal,
         fontWeight = FontWeight.Normal,
+        modifier = modifier,
     )
 }
 

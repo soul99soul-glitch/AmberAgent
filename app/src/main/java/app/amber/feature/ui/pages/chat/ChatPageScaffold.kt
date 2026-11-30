@@ -742,7 +742,6 @@ internal fun ChatPageScaffold(
                             conversation = conversation,
                             contextCompacts = contextCompacts,
                             compactLifecycleState = compactLifecycleState,
-                            timelineScrolling = chatListState.isScrollInProgress,
                             enableWebSearch = enableWebSearch,
                             configurationIssue = configurationIssue,
                             outcomeUnknown = outcomeUnknown,

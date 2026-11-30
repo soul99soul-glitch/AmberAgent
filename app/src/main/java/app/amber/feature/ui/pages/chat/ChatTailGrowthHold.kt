@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshots.Snapshot
 
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -341,64 +342,64 @@ private class HoldReadingOnTailGrowthNode(
     ): MeasureResult {
         val placeable = measurable.measure(constraints)
         val height = placeable.height
-        if (sendStage?.isActive == true) {
-            // Single scroll owner: while send-stage owns the viewport, keep the height baseline
-            // fresh so drag handoff starts cleanly, but never write scroll state.
-            lastHeight = height
-            pendingDelta = 0
-            pendingIdleDelta = 0
-            requestedIndex = -1
-            requestedOffset = -1
-            programmaticScroll = false
-            stableIdleFrames = 0
-            return layout(placeable.width, placeable.height) {
-                placeable.place(0, 0)
-            }
-        }
-        if (!state.isScrollInProgress) programmaticScroll = false
-        val publishedIndex = state.firstVisibleItemIndex
-        val publishedOffset = state.firstVisibleItemScrollOffset
-        if (idleHoldShouldAdoptExternalScroll(
-                requestedIndex = requestedIndex,
-                requestedOffset = requestedOffset,
-                firstVisibleIndex = publishedIndex,
-                firstVisibleOffset = publishedOffset,
-                lastSeenOffset = lastPublishedOffset,
-                applyingHold = applyingHold,
-            )
-        ) {
-            requestedOffset = publishedOffset
-        }
-        // Idle / our own requestScrollToItem: compensate in measure.
-        // A real user drag/fling owns isScrollInProgress without
-        // programmaticScroll; requestScrollToItem would cancel it.
-        // Height-stable frames skip layoutInfo (short P95).
-        if (userGestureOwnsScroll()) {
-            requestedIndex = -1
-            stableIdleFrames = 0
-        } else if (idleHoldShouldReadLayout(lastHeight, height, pendingIdleDelta)) {
-            stableIdleFrames = 0
-            applyIdleHold(height)
-        } else if (lastHeight < 0) {
-            lastHeight = height
-        } else {
-            stableIdleFrames += 1
-            if (idleHoldShouldDropSettledTarget(
-                    lastHeight,
-                    height,
-                    pendingIdleDelta,
-                    stableIdleFrames,
-                    state.firstVisibleItemIndex,
-                    state.firstVisibleItemScrollOffset,
-                    requestedIndex,
-                    requestedOffset,
-                )
-            ) {
+        Snapshot.withoutReadObservation {
+            if (sendStage?.isActive == true) {
+                // Single scroll owner: while send-stage owns the viewport, keep the height baseline
+                // fresh so drag handoff starts cleanly, but never write scroll state.
+                lastHeight = height
+                pendingDelta = 0
+                pendingIdleDelta = 0
                 requestedIndex = -1
                 requestedOffset = -1
+                programmaticScroll = false
+                stableIdleFrames = 0
+                return@withoutReadObservation
             }
+            if (!state.isScrollInProgress) programmaticScroll = false
+            val publishedIndex = state.firstVisibleItemIndex
+            val publishedOffset = state.firstVisibleItemScrollOffset
+            if (idleHoldShouldAdoptExternalScroll(
+                    requestedIndex = requestedIndex,
+                    requestedOffset = requestedOffset,
+                    firstVisibleIndex = publishedIndex,
+                    firstVisibleOffset = publishedOffset,
+                    lastSeenOffset = lastPublishedOffset,
+                    applyingHold = applyingHold,
+                )
+            ) {
+                requestedOffset = publishedOffset
+            }
+            // Idle / our own requestScrollToItem: compensate in measure.
+            // A real user drag/fling owns isScrollInProgress without
+            // programmaticScroll; requestScrollToItem would cancel it.
+            // Height-stable frames skip layoutInfo (short P95).
+            if (userGestureOwnsScroll()) {
+                requestedIndex = -1
+                stableIdleFrames = 0
+            } else if (idleHoldShouldReadLayout(lastHeight, height, pendingIdleDelta)) {
+                stableIdleFrames = 0
+                applyIdleHold(height)
+            } else if (lastHeight < 0) {
+                lastHeight = height
+            } else {
+                stableIdleFrames += 1
+                if (idleHoldShouldDropSettledTarget(
+                        lastHeight,
+                        height,
+                        pendingIdleDelta,
+                        stableIdleFrames,
+                        publishedIndex,
+                        publishedOffset,
+                        requestedIndex,
+                        requestedOffset,
+                    )
+                ) {
+                    requestedIndex = -1
+                    requestedOffset = -1
+                }
+            }
+            lastPublishedOffset = publishedOffset
         }
-        lastPublishedOffset = publishedOffset
         return layout(placeable.width, placeable.height) {
             placeable.place(0, 0)
         }

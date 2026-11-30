@@ -23,6 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
@@ -483,9 +484,13 @@ internal fun AnnotatedString.Builder.appendMarkdownNodeContent(
                 // formula as id
                 val formula = node.textIn(content)
                 appendInlineContent(formula, "[Latex]")
+                val resolvedColor = if (baseColor != Color.Unspecified) baseColor else style.color
                 val (width, height) = with(density) {
                     assumeLatexSize(
-                        latex = formula, fontSize = style.fontSize.toPx()
+                        latex = formula,
+                        fontSize = style.fontSize.toPx(),
+                        color = resolvedColor.toArgb(),
+                        background = style.background.toArgb(),
                     ).let {
                         it.width().toSp() to it.height().toSp()
                     }

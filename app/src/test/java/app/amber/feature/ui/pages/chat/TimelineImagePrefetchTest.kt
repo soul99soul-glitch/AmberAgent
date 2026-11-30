@@ -104,4 +104,28 @@ class TimelineImagePrefetchTest {
 
         assertEquals(emptyList<String>(), urls)
     }
+
+    @Test
+    fun collectImagePrefetchUrlsExcludesGeneratingTailNode() {
+        val older = node(UIMessagePart.Image("https://example.com/older.png"))
+        val generatingTail = node(UIMessagePart.Image("https://example.com/tail.png"))
+        val plan = ChatTimelinePlan(
+            entries = emptyList(),
+            lazyItemMessageIndexes = listOf(1, 0),
+            lazyIndexByMessageIndex = mapOf(1 to 0, 0 to 1),
+            postSendState = PostSendTimelineState(null, null, null, null, false),
+            timelineLoading = true,
+        )
+        val excluded = generatingPrefetchExclusion(plan, listOf(older, generatingTail))
+        assertEquals(generatingTail.id, excluded)
+
+        val urls = collectImagePrefetchUrls(
+            plan = plan,
+            messageNodes = listOf(older, generatingTail),
+            lazyFrom = 0,
+            lazyTo = 1,
+            excludedNodeId = excluded,
+        )
+        assertEquals(listOf("https://example.com/older.png"), urls)
+    }
 }

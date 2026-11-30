@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -932,6 +933,49 @@ class ChatTailGrowthHoldTest {
             "older item moved ${maxDev}px after loading ended then image growth " +
                 "(loading=$loading baseline=$baseline tops=$frames)",
             maxDev <= 2f,
+        )
+    }
+
+    @Test
+    fun scrollingListDoesNotRemeasureStableTailHoldItem() {
+        var childMeasureCount = 0
+        lateinit var state: LazyListState
+        compose.setContent {
+            state = rememberLazyListState()
+            LazyColumn(Modifier.height(400.dp), state = state, reverseLayout = true) {
+                item(key = 0) {
+                    Box(
+                        Modifier
+                            .holdReadingOnTailGrowth(state, 0, 24, itemKey = 0)
+                            .layout { measurable, constraints ->
+                                childMeasureCount += 1
+                                val placeable = measurable.measure(constraints)
+                                layout(placeable.width, placeable.height) {
+                                    placeable.place(0, 0)
+                                }
+                            }
+                            .fillMaxWidth()
+                            .height(240.dp),
+                    )
+                }
+                items(20, key = { it + 1 }) {
+                    Box(Modifier.fillMaxWidth().height(80.dp))
+                }
+            }
+        }
+        compose.waitForIdle()
+        val baselineMeasures = childMeasureCount
+
+        // Scroll in small steps while item 0 remains visible: HoldReadingOnTailGrowthNode.measure
+        // must not register snapshot read dependencies on scroll state that force child remeasure.
+        for (offset in listOf(10, 25, 40, 60, 80)) {
+            compose.runOnIdle { runBlocking { state.scrollToItem(0, offset) } }
+            compose.waitForIdle()
+        }
+        assertEquals(
+            "scrolling must not remeasure stable holdReadingOnTailGrowth child",
+            baselineMeasures,
+            childMeasureCount,
         )
     }
 }

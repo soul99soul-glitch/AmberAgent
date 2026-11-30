@@ -8,16 +8,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.res.stringResource
 import app.amber.ai.core.MessageRole
 import app.amber.agent.R
 import app.amber.core.model.Conversation
+import app.amber.core.model.MessageNode
 
 // 消息节点数量警告阈值
 const val MESSAGE_NODE_WARNING_THRESHOLD = 768
 const val LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD = 300_000
 
+@Immutable
 data class ConversationSizeInfo(
     val nodeCount: Int,
     val lastAssistantInputTokens: Int,
@@ -26,26 +29,32 @@ data class ConversationSizeInfo(
     val showWarning: Boolean
 )
 
+internal fun computeConversationSizeInfo(messageNodes: List<MessageNode>): ConversationSizeInfo {
+    val nodeCount = messageNodes.size
+    val lastAssistantInputTokens = messageNodes.asReversed()
+        .asSequence()
+        .map { it.currentMessage }
+        .firstOrNull { it.role == MessageRole.ASSISTANT }
+        ?.usage
+        ?.promptTokens
+        ?: 0
+    val exceedNodeCountThreshold = nodeCount > MESSAGE_NODE_WARNING_THRESHOLD
+    val exceedInputTokenThreshold = lastAssistantInputTokens > LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD
+    return ConversationSizeInfo(
+        nodeCount = nodeCount,
+        lastAssistantInputTokens = lastAssistantInputTokens,
+        exceedNodeCountThreshold = exceedNodeCountThreshold,
+        exceedInputTokenThreshold = exceedInputTokenThreshold,
+        showWarning = exceedNodeCountThreshold && exceedInputTokenThreshold
+    )
+}
 
 @Composable
 fun rememberConversationSizeInfo(conversation: Conversation): ConversationSizeInfo {
-    return remember(conversation.messageNodes) {
-        val nodeCount = conversation.messageNodes.size
-        val lastAssistantInputTokens = conversation.messageNodes.asReversed()
-            .map { it.currentMessage }
-            .firstOrNull { it.role == MessageRole.ASSISTANT }
-            ?.usage
-            ?.promptTokens
-            ?: 0
-        val exceedNodeCountThreshold = nodeCount > MESSAGE_NODE_WARNING_THRESHOLD
-        val exceedInputTokenThreshold = lastAssistantInputTokens > LAST_ASSISTANT_INPUT_TOKEN_WARNING_THRESHOLD
-        ConversationSizeInfo(
-            nodeCount = nodeCount,
-            lastAssistantInputTokens = lastAssistantInputTokens,
-            exceedNodeCountThreshold = exceedNodeCountThreshold,
-            exceedInputTokenThreshold = exceedInputTokenThreshold,
-            showWarning = exceedNodeCountThreshold && exceedInputTokenThreshold
-        )
+    val nodeCount = conversation.messageNodes.size
+    val tailPromptTokens = conversation.messageNodes.lastOrNull()?.currentMessage?.usage?.promptTokens
+    return remember(conversation.id, nodeCount, tailPromptTokens) {
+        computeConversationSizeInfo(conversation.messageNodes)
     }
 }
 

@@ -145,9 +145,12 @@ internal fun LazyListScope.chatTimelineItems(
     onMiniAppModify: (String) -> Boolean,
     onCancelPendingMessage: (String) -> Unit,
     onOpenQueue: () -> Unit,
+    onShareThrough: (Int) -> Unit,
 ) {
     val currentPendingUserMessages by pendingUserMessagesState
-    val conversationId = conversation.id.toString()
+    val conversationUuid = conversation.id
+    val conversationId = conversationUuid.toString()
+    val lastMessageIndex = conversation.messageNodes.lastIndex
     val postSendState = chatTimelinePlan.postSendState
     val timelineLoading = chatTimelinePlan.timelineLoading
     val chatRegexes = settings.regexes
@@ -162,7 +165,7 @@ internal fun LazyListScope.chatTimelineItems(
         count = timelineEntries.size,
         key = { planIndex ->
             timelineEntries[planIndex].lazyItemKey(
-                conversation.id, postSendState, currentPendingUserMessages, compaction.tailCompactItemKey,
+                conversationUuid, postSendState, currentPendingUserMessages, compaction.tailCompactItemKey,
             )
         },
         contentType = { planIndex -> timelineEntries[planIndex].lazyContentType() },
@@ -192,7 +195,7 @@ internal fun LazyListScope.chatTimelineItems(
             is ChatTimelineEntry.Message -> {
                 val index = entry.messageIndex
                 val node = entry.node
-                val isLastMessage = index == conversation.messageNodes.lastIndex
+                val isLastMessage = index == lastMessageIndex
                 val isLoadingMessage = timelineLoading && isLastMessage
                 val nextMessageRole = conversation.messageNodes.getOrNull(index + 1)?.currentMessage?.role
                 val isPendingEmptyAssistantShell = isLastMessage &&
@@ -224,7 +227,7 @@ internal fun LazyListScope.chatTimelineItems(
                 // scroll-backs re-composing old user items never
                 // re-animate.
                 val playSendEntrance = node.currentMessage.role == MessageRole.USER &&
-                    index >= conversation.messageNodes.lastIndex - 1 &&
+                    index >= lastMessageIndex - 1 &&
                     remember(node.id) {
                         ChatSendTransitionTracker.consumeSendEntrance(conversationId)
                     }
@@ -325,7 +328,7 @@ internal fun LazyListScope.chatTimelineItems(
                             onDelete = {
                                 onDelete(node.currentMessage)
                             },
-                            onShare = { selection.shareThrough(conversation, index) },
+                            onShare = { onShareThrough(index) },
                             onUpdate = {
                                 onUpdateMessage(it)
                             },
@@ -353,7 +356,7 @@ internal fun LazyListScope.chatTimelineItems(
                 val index = entry.messageIndex
                 val node = entry.node
                 val virtualItem = entry.item
-                val isLastMessage = index == conversation.messageNodes.lastIndex
+                val isLastMessage = index == lastMessageIndex
                 val isLoadingMessage = timelineLoading && isLastMessage
                 // In reversed emission the entry at planIndex - 1 is the
                 // slice visually BELOW this one — a slice's bottom
@@ -434,7 +437,7 @@ internal fun LazyListScope.chatTimelineItems(
                             onDelete = {
                                 onDelete(node.currentMessage)
                             },
-                            onShare = { selection.shareThrough(conversation, index) },
+                            onShare = { onShareThrough(index) },
                             onUpdate = {
                                 onUpdateMessage(it)
                             },

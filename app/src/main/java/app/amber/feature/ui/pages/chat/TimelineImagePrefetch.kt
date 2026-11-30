@@ -1,19 +1,27 @@
 package app.amber.feature.ui.pages.chat
 
+import android.content.Context
 import android.util.LruCache
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.foundation.lazy.LazyListState
 import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
+import coil3.size.Dimension
+import coil3.size.Precision
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.MessageNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
+import kotlin.uuid.Uuid
+
+internal const val TIMELINE_IMAGE_PREFETCH_MAX_WIDTH_PX = 1440
 
 /**
  * 一屏之外的图片提前加载。
@@ -32,11 +40,17 @@ internal fun TimelineImagePrefetch(
     plan: ChatTimelinePlan,
     messageNodes: List<MessageNode>,
     leadItems: Int = 8,
+    sessionId: Uuid? = null,
 ) {
     val context = LocalContext.current
+    val maxWidthPx = remember(context) {
+        context.resources.displayMetrics.widthPixels.coerceIn(1, TIMELINE_IMAGE_PREFETCH_MAX_WIDTH_PX)
+    }
+    val latestPlan by rememberUpdatedState(plan)
+    val latestMessageNodes by rememberUpdatedState(messageNodes)
     // 已入队过的 URL：滚动抖动会反复触发可见范围变化，重复 enqueue 没有意义。
     val requested = remember { LruCache<String, Boolean>(512) }
-    LaunchedEffect(listState, plan, messageNodes) {
+    LaunchedEffect(listState, sessionId, messageNodes.size, plan.timelineLoading) {
         // reverseLayout：index 0 是最新一条，可见范围两端直接可用于窗口计算。
         snapshotFlow {
             val info = listState.layoutInfo
@@ -46,32 +60,64 @@ internal fun TimelineImagePrefetch(
         }
             .distinctUntilChanged()
             .collect { (firstVisible, lastVisible) ->
-                if (messageNodes.isEmpty()) return@collect
-                val lastIndex = plan.entries.lastIndex
+                val currentPlan = latestPlan
+                val currentNodes = latestMessageNodes
+                if (currentNodes.isEmpty() || firstVisible < 0) return@collect
+                val lastIndex = currentPlan.entries.lastIndex
                 val from = (firstVisible - leadItems).coerceAtLeast(0)
                 val to = (lastVisible + leadItems).coerceAtMost(lastIndex)
                 if (to < from) return@collect
-                val urls = buildList {
-                    for (lazyIndex in from..to) {
-                        val messageIndex = plan.messageIndexAt(lazyIndex) ?: continue
-                        val node = messageNodes.getOrNull(messageIndex) ?: continue
-                        addAll(node.prefetchImageUrls())
-                    }
+                val urls = withContext(Dispatchers.Default) {
+                    val excludedNodeId = generatingPrefetchExclusion(currentPlan, currentNodes)
+                    collectImagePrefetchUrls(
+                        plan = currentPlan,
+                        messageNodes = currentNodes,
+                        lazyFrom = from,
+                        lazyTo = to,
+                        excludedNodeId = excludedNodeId,
+                    )
                 }
                 if (urls.isEmpty()) return@collect
                 val loader = SingletonImageLoader.get(context)
                 withContext(Dispatchers.IO) {
                     urls.forEach { url ->
                         if (requested.put(url, true) == null) {
-                            loader.enqueue(
-                                ImageRequest.Builder(context)
-                                    .data(url)
-                                    .build(),
-                            )
+                            loader.enqueue(buildTimelinePrefetchImageRequest(context, url, maxWidthPx))
                         }
                     }
                 }
             }
+    }
+}
+
+internal fun buildTimelinePrefetchImageRequest(
+    context: Context,
+    url: String,
+    maxWidthPx: Int,
+): ImageRequest {
+    val clampedWidth = maxWidthPx.coerceIn(1, TIMELINE_IMAGE_PREFETCH_MAX_WIDTH_PX)
+    return ImageRequest.Builder(context)
+        .data(url)
+        .size(Dimension.Pixels(clampedWidth), Dimension.Undefined)
+        .precision(Precision.INEXACT)
+        .build()
+}
+
+internal fun collectImagePrefetchUrls(
+    plan: ChatTimelinePlan,
+    messageNodes: List<MessageNode>,
+    lazyFrom: Int,
+    lazyTo: Int,
+    excludedNodeId: Uuid? = null,
+): List<String> {
+    if (lazyTo < lazyFrom) return emptyList()
+    return buildList {
+        for (lazyIndex in lazyFrom..lazyTo) {
+            val messageIndex = plan.messageIndexAt(lazyIndex) ?: continue
+            val node = messageNodes.getOrNull(messageIndex) ?: continue
+            if (node.id == excludedNodeId) continue
+            addAll(node.prefetchImageUrls())
+        }
     }
 }
 

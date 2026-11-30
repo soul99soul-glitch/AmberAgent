@@ -4,9 +4,11 @@ import app.amber.core.settings.ReplyDeliveryMode
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import app.amber.core.model.AssistantRegex
+import app.amber.feature.macgateway.ProactiveCard
 import app.amber.feature.ui.components.message.ChatMessageVirtualItem
 import app.amber.feature.ui.components.message.buildChatMessageVirtualItems
 import kotlin.uuid.Uuid
+import kotlinx.datetime.TimeZone
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -32,6 +34,8 @@ private data class ChatTimelinePlanInputs(
     val postSendState: PostSendTimelineState,
     val protectedStreamingNodeIds: Set<Uuid>,
     val preparedRevision: Int,
+    val proactiveCards: List<ProactiveCard>,
+    val timeZone: TimeZone,
 )
 
 /** entry 若新增依赖相邻节点或其它 composition 状态，必须同步加入 [ChatTimelinePlanInputs]。 */
@@ -40,6 +44,7 @@ internal class ChatTimelinePlanReuseCache {
     private var previousInputs: ChatTimelinePlanInputs? = null
     private var previousPlan: ChatTimelinePlan? = null
     private var reusablePrefix: ChatTimelinePrefix? = null
+    private var sortedProactiveCards: List<ProactiveCard> = emptyList()
 
     fun build(
         conversation: Conversation,
@@ -51,6 +56,8 @@ internal class ChatTimelinePlanReuseCache {
         postSendState: PostSendTimelineState,
         virtualItemCache: ChatVirtualItemCache,
         protectedStreamingNodeIds: Set<Uuid> = emptySet(),
+        proactiveCards: List<ProactiveCard> = emptyList(),
+        timeZone: TimeZone = TimeZone.currentSystemDefault(),
     ): ChatTimelinePlan {
         val nodes = conversation.messageNodes
         val inputs = ChatTimelinePlanInputs(
@@ -62,7 +69,14 @@ internal class ChatTimelinePlanReuseCache {
             postSendState = postSendState,
             protectedStreamingNodeIds = protectedStreamingNodeIds.toSet(),
             preparedRevision = virtualItemCache.preparedRevision,
+            proactiveCards = proactiveCards,
+            timeZone = timeZone,
         )
+        val sortedCards = if (previousInputs?.proactiveCards == inputs.proactiveCards) {
+            sortedProactiveCards
+        } else {
+            sortProactiveCardsForTimeline(proactiveCards)
+        }
         val priorNodes = previousNodes
         val priorPlan = previousPlan
         val prefixStart = if (
@@ -79,7 +93,7 @@ internal class ChatTimelinePlanReuseCache {
             null
         }
         val prefix = if (prefixStart != null && priorPlan != null) {
-            reusablePrefix ?: priorPlan.historyPrefix(prefixStart)
+            reusablePrefix ?: priorPlan.historyPrefix(prefixStart, sortedCards)
         } else null
         val plan = buildChatTimelinePlan(
             conversation = conversation,
@@ -92,8 +106,11 @@ internal class ChatTimelinePlanReuseCache {
             virtualItemCache = virtualItemCache,
             protectedStreamingNodeIds = protectedStreamingNodeIds,
             reusedPrefix = prefix,
+            proactiveCards = sortedCards,
+            timeZone = timeZone,
         )
         reusablePrefix = prefix
+        sortedProactiveCards = sortedCards
         previousNodes = nodes
         previousInputs = inputs
         previousPlan = plan

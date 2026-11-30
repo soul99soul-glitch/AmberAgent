@@ -178,7 +178,6 @@ internal fun ChatPageComposerHost(
     conversation: Conversation,
     contextCompacts: List<ConversationCompact>,
     compactLifecycleState: CompactLifecycleState,
-    timelineScrolling: Boolean,
     enableWebSearch: Boolean,
     configurationIssue: ChatConfigurationIssue?,
     outcomeUnknown: List<OutcomeUnknownPrompt>,
@@ -222,14 +221,19 @@ internal fun ChatPageComposerHost(
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
     val webMountSessionOwner: WebMountSessionOwner = koinInject()
     val webMountSessions by webMountSessionOwner.sessions.collectAsStateWithLifecycle()
-    val conversationWebMountSessions = webMountSessions.filter {
-        it.conversationId == conversation.id.toString()
+    val conversationIdString = conversation.id.toString()
+    val conversationWebMountSessions = remember(webMountSessions, conversationIdString) {
+        webMountSessions.filter {
+            it.conversationId == conversationIdString
+        }
     }
     var dismissedWebMountSessionIds by rememberSaveable(conversation.id) {
         mutableStateOf(emptyList<String>())
     }
-    val visibleWebMountSessions = conversationWebMountSessions.filterNot {
-        it.sessionId in dismissedWebMountSessionIds
+    val visibleWebMountSessions = remember(conversationWebMountSessions, dismissedWebMountSessionIds) {
+        conversationWebMountSessions.filterNot {
+            it.sessionId in dismissedWebMountSessionIds
+        }
     }
 
     // Most history entries have no subagent dock. Keep the (class-heavy) dock
@@ -276,8 +280,7 @@ internal fun ChatPageComposerHost(
             localPlaceholder = localComposerPlaceholder,
         )
     }
-    val inputHasContent = inputState.textContent.text.isNotEmpty() ||
-        inputState.messageContent.isNotEmpty() || inputState.attachmentImports.isNotEmpty()
+    val inputHasContent = inputState.hasContent
     val defaultReplySuggestion = stringResource(R.string.amber_redesign_suggestion_reply)
     val defaultConceptSuggestion = stringResource(R.string.amber_redesign_suggestion_concept)
     val visibleConfigurationIssue = configurationIssue?.takeIf {
@@ -398,7 +401,6 @@ internal fun ChatPageComposerHost(
             conversation = conversation,
             contextCompacts = contextCompacts,
             compactLifecycleState = compactLifecycleState,
-            timelineScrolling = timelineScrolling,
             onCancelClick = onStop,
             enableSearch = enableWebSearch,
             onToggleSearch = {

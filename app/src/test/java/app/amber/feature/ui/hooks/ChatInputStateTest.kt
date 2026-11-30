@@ -243,4 +243,41 @@ class ChatInputStateTest {
         ))
         assertEquals(listOf(UIMessagePart.Text("historical message")), state.getContents())
     }
+
+    @Test
+    fun derivedBooleanStatesTrackEmptyHasContentAndUnresolvedImports() {
+        val state = ChatInputState().apply { bindToConversation("conversation-a") }
+        assertTrue(state.isEmptyState)
+        assertFalse(state.hasContent)
+        assertFalse(state.hasUnresolvedAttachmentImportsState)
+
+        state.setMessageText("a")
+        assertFalse(state.isEmptyState)
+        assertTrue(state.hasContent)
+
+        state.setMessageText("abcdef")
+        assertFalse(state.isEmptyState)
+        assertTrue(state.hasContent)
+
+        state.clearInput()
+        assertTrue(state.isEmptyState)
+        assertFalse(state.hasContent)
+
+        val import = state.beginAttachmentImport(
+            conversationId = "conversation-a",
+            sourceUri = Uri.parse("content://picker/doc.pdf"),
+            displayName = "doc.pdf",
+            mimeType = "application/pdf",
+            kind = ChatInputAttachmentKind.DOCUMENT,
+        )!!
+        assertTrue(state.isEmptyState)
+        assertTrue(state.hasContent)
+        assertTrue(state.hasUnresolvedAttachmentImportsState)
+
+        val part = UIMessagePart.Document("file:///tmp/doc.pdf", "doc.pdf", "application/pdf")
+        assertTrue(state.completeAttachmentImport("conversation-a", import.id, part, 12L))
+        assertFalse(state.isEmptyState)
+        assertTrue(state.hasContent)
+        assertFalse(state.hasUnresolvedAttachmentImportsState)
+    }
 }

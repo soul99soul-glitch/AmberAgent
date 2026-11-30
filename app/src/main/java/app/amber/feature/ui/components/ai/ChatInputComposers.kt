@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.CompositionLocalProvider
@@ -126,33 +127,21 @@ internal fun TextInputRow(
         skillFallbackDescription = stringResource(R.string.chat_input_skill_description_fallback),
     )
     val councilMentionDescription = stringResource(R.string.chat_input_mention_council_description)
-    // Slash/mention menus are inactive on entry. Building every command and
-    // listing enabled skills eagerly loaded optional classes and did disk/IO
-    // work before the user ever typed "/".
-    val slashQuery = state.textContent.text.toString().slashCommandQuery()
-    val slashActive = slashQuery != null
-    val quickMessages = if (!slashActive) {
+    // Slash/mention menus are isolated in child composables driven by derivedStateOf so
+    // normal prose keystrokes never recompose TextInputRow or the TextField wrapper.
+    val quickMessages = if (minimalChrome) {
         emptyList()
     } else {
-        remember(settings.quickMessages, webMountEnabled) {
-            settings.getAmberQuickMessages().filterNot { quickMessage ->
-                !webMountEnabled && quickMessage.title.equals("webmount", ignoreCase = true)
-            }
+        val leadingSlashActive by remember(state) {
+            derivedStateOf { state.textContent.text.toString().slashCommandQuery() != null }
         }
-    }
-    val enabledSkills by produceState(
-        initialValue = emptyList<SkillMetadata>(),
-        key1 = settings.enabledSkills,
-        key2 = skillManager,
-        key3 = localeTag to slashActive,
-    ) {
-        value = if (!slashActive || settings.enabledSkills.isEmpty()) {
+        if (!leadingSlashActive) {
             emptyList()
         } else {
-            withContext(Dispatchers.IO) {
-                skillManager.listSkills()
-                    .filter { skill -> skill.name in settings.enabledSkills }
-                    .sortedBy { skill -> skill.name.lowercase(appLocale) }
+            remember(settings.quickMessages, webMountEnabled) {
+                settings.getAmberQuickMessages().filterNot { quickMessage ->
+                    !webMountEnabled && quickMessage.title.equals("webmount", ignoreCase = true)
+                }
             }
         }
     }
@@ -170,31 +159,6 @@ internal fun TextInputRow(
             if (files.isNotEmpty()) {
                 filesManager.deleteChatFiles(files)
             }
-        }
-        val allSlashCommands = if (!slashActive) {
-            emptyList()
-        } else {
-            remember(
-                quickMessages,
-                enabledSkills,
-                slashCommandLabels,
-                settings.agentRuntime.subAgent.enabled,
-                settings.agentRuntime.subAgent.mode,
-                settings.agentRuntime.modelCouncil.enabled,
-            ) {
-                buildSlashCommandItems(
-                    quickMessages = quickMessages,
-                    enabledSkills = enabledSkills,
-                    subAgentEnabled = settings.agentRuntime.subAgent.enabled,
-                    subAgentMode = settings.agentRuntime.subAgent.mode,
-                    labels = slashCommandLabels,
-                )
-            }
-        }
-        val slashCommands = remember(allSlashCommands, slashQuery) {
-            slashQuery?.let { query ->
-                filterSlashCommandItems(allSlashCommands, query)
-            }.orEmpty()
         }
         val receiveContentListener = remember(
             settings.displaySetting.pasteLongTextAsFile,
@@ -244,192 +208,26 @@ internal fun TextInputRow(
                 }
             }
         }
-        // V3: 修两处:
-        //   1) 用 Popup 让 panel 浮在 TextField 上方, 不占布局空间 → 不再顶起 composer.
-        //   2) 去掉 isFocused 条件 — 点 "/" 按钮 append 了斜杠但 TextField 没获焦, 之前 panel 不弹.
-        //      只要 text 开头是 "/" 就显示 panel.
-        val slashVisible = slashQuery != null
-        var slashPanelMounted by remember { mutableStateOf(false) }
-        var retainedSlashCommands by remember { mutableStateOf<List<SlashCommandItem>>(emptyList()) }
-        var retainedHasAnySlashCommand by remember { mutableStateOf(false) }
-        LaunchedEffect(slashVisible) {
-            if (slashVisible) {
-                slashPanelMounted = true
-            } else if (slashPanelMounted) {
-                delay(SLASH_COMMAND_PANEL_EXIT_MS.toLong())
-                slashPanelMounted = false
-            }
-        }
-        LaunchedEffect(slashVisible, slashCommands, allSlashCommands) {
-            if (slashVisible) {
-                retainedSlashCommands = slashCommands
-                retainedHasAnySlashCommand = allSlashCommands.isNotEmpty()
-            }
-        }
-        if (slashPanelMounted) {
-            androidx.compose.ui.window.Popup(
-                properties = androidx.compose.ui.window.PopupProperties(focusable = false),
-                popupPositionProvider = rememberInputPanelPopupPositionProvider(),
-            ) {
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = slashVisible,
-                    enter = androidx.compose.animation.fadeIn(
-                        animationSpec = androidx.compose.animation.core.tween(120)
-                    ) + androidx.compose.animation.slideInVertically(
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = 180,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                        ),
-                        initialOffsetY = { it / 12 },
-                    ) + androidx.compose.animation.scaleIn(
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = 180,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                        ),
-                        initialScale = 0.98f,
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.85f, 1f),
-                    ),
-                    exit = androidx.compose.animation.fadeOut(
-                        animationSpec = androidx.compose.animation.core.tween(SLASH_COMMAND_PANEL_EXIT_MS)
-                    ) + androidx.compose.animation.slideOutVertically(
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = SLASH_COMMAND_PANEL_EXIT_MS,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                        ),
-                        targetOffsetY = { it / 16 },
-                    ) + androidx.compose.animation.scaleOut(
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = SLASH_COMMAND_PANEL_EXIT_MS,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                        ),
-                        targetScale = 0.985f,
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.85f, 1f),
-                    ),
-                ) {
-                    SlashCommandPanel(
-                        commands = retainedSlashCommands,
-                        hasAnyCommand = retainedHasAnySlashCommand,
-                        onSelect = { command ->
-                            when (val action = command.action) {
-                                SlashCommandAction.ClearInput -> discardInput()
-                                SlashCommandAction.CompactContext -> {
-                                    discardInput()
-                                    onCompactContext()
-                                }
-                                is SlashCommandAction.InsertText -> state.setMessageText(action.text)
-                                SlashCommandAction.OpenUsage -> {
-                                    discardInput()
-                                    onUsageClick()
-                                }
-                            }
-                        },
-                    )
-                }
-            }
-        }
-        // @role mention: subagents and Model Council share the same lightweight picker.
-        // Detection result is
-        // memoized on (text, selection) so we don't walk the string on every recomposition.
-        // Slash command takes precedence — a leading `/` shouldn't double-pop a mention panel.
-        val mentionEnabled = settings.agentRuntime.subAgent.enabled || settings.agentRuntime.modelCouncil.enabled
-        val mentionTextSnapshot = state.textContent.text.toString()
-        val mentionSelection = state.textContent.selection
-        val mentionState = remember(mentionEnabled, slashQuery, mentionTextSnapshot, mentionSelection) {
-            if (!mentionEnabled || slashQuery != null) null
-            else detectMentionContextFor(mentionTextSnapshot, mentionSelection.start)
-        }
-        val mentionVisible = isFocused && mentionState != null
-        val mentionMatches = mentionState?.takeIf { mentionVisible }?.let { activeMention ->
-            remember(
-                settings.agentRuntime.subAgent.enabled,
-                settings.agentRuntime.subAgent.mode,
-                settings.agentRuntime.subAgent.customDefinitions,
-                settings.agentRuntime.modelCouncil.enabled,
-                councilMentionDescription,
-                localeTag,
-                activeMention.query,
-            ) {
-                filterMentionRoleItems(
-                    items = buildMentionRoleItems(
-                        subAgentEnabled = settings.agentRuntime.subAgent.enabled,
-                        modelCouncilEnabled = settings.agentRuntime.modelCouncil.enabled,
-                        subAgentMode = settings.agentRuntime.subAgent.mode,
-                        customSubAgents = settings.agentRuntime.subAgent.customDefinitions,
-                        councilDescription = councilMentionDescription,
-                        displayLocalizer = displayLocalizer,
-                    ),
-                    query = activeMention.query,
-                )
-            }
-        } ?: emptyList()
-        var mentionPanelMounted by remember { mutableStateOf(false) }
-        var retainedMentionMatches by remember { mutableStateOf<List<MentionRoleItem>>(emptyList()) }
-        var retainedMentionState by remember { mutableStateOf<MentionContext?>(null) }
-        LaunchedEffect(mentionVisible) {
-            if (mentionVisible) {
-                mentionPanelMounted = true
-            } else if (mentionPanelMounted) {
-                delay(MENTION_PANEL_EXIT_MS.toLong())
-                mentionPanelMounted = false
-            }
-        }
-        LaunchedEffect(mentionVisible, mentionMatches, mentionState) {
-            if (mentionVisible) {
-                retainedMentionMatches = mentionMatches
-                retainedMentionState = mentionState
-            }
-        }
-        if (mentionPanelMounted) {
-            androidx.compose.ui.window.Popup(
-                properties = androidx.compose.ui.window.PopupProperties(focusable = false),
-                popupPositionProvider = rememberInputPanelPopupPositionProvider(),
-            ) {
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = mentionVisible,
-                    enter = androidx.compose.animation.fadeIn(
-                        animationSpec = androidx.compose.animation.core.tween(120)
-                    ) + androidx.compose.animation.slideInVertically(
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = 180,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                        ),
-                        initialOffsetY = { it / 12 },
-                    ) + androidx.compose.animation.scaleIn(
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = 180,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                        ),
-                        initialScale = 0.98f,
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.85f, 1f),
-                    ),
-                    exit = androidx.compose.animation.fadeOut(
-                        animationSpec = androidx.compose.animation.core.tween(MENTION_PANEL_EXIT_MS)
-                    ) + androidx.compose.animation.slideOutVertically(
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = MENTION_PANEL_EXIT_MS,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                        ),
-                        targetOffsetY = { it / 16 },
-                    ) + androidx.compose.animation.scaleOut(
-                        animationSpec = androidx.compose.animation.core.tween(
-                            durationMillis = MENTION_PANEL_EXIT_MS,
-                            easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                        ),
-                        targetScale = 0.985f,
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.85f, 1f),
-                    ),
-                ) {
-                    MentionPanel(
-                        roles = retainedMentionMatches,
-                        onSelect = { role ->
-                            retainedMentionState?.let { activeMention ->
-                                state.replaceMention(activeMention, role.id)
-                            }
-                        },
-                    )
-                }
-            }
-        }
+        SlashCommandPopupHost(
+            state = state,
+            settings = settings,
+            webMountEnabled = webMountEnabled,
+            localeTag = localeTag,
+            appLocale = appLocale,
+            skillManager = skillManager,
+            slashCommandLabels = slashCommandLabels,
+            onDiscardInput = ::discardInput,
+            onCompactContext = onCompactContext,
+            onUsageClick = onUsageClick,
+        )
+        MentionPopupHost(
+            state = state,
+            isFocused = isFocused,
+            settings = settings,
+            councilMentionDescription = councilMentionDescription,
+            localeTag = localeTag,
+            displayLocalizer = displayLocalizer,
+        )
         // In the graphite composer (minimalChrome) the field lives inside a 26dp `surface-2`
         // pill that already supplies the visual chrome + horizontal inset, so we drop M3's
         // 48dp interactive floor and trim the content padding to keep the single-line pill
@@ -529,6 +327,266 @@ internal fun TextInputRow(
         if (isFullScreen) {
             FullScreenEditor(state = state) {
                 isFullScreen = false
+            }
+        }
+    }
+}
+
+@Composable
+private fun SlashCommandPopupHost(
+    state: ChatInputState,
+    settings: app.amber.core.settings.Settings,
+    webMountEnabled: Boolean,
+    localeTag: String,
+    appLocale: java.util.Locale,
+    skillManager: SkillManager,
+    slashCommandLabels: SlashCommandLabels,
+    onDiscardInput: () -> Unit,
+    onCompactContext: () -> Unit,
+    onUsageClick: () -> Unit,
+) {
+    val slashQuery by remember(state) {
+        derivedStateOf { state.textContent.text.toString().slashCommandQuery() }
+    }
+    val slashActive = slashQuery != null
+    val quickMessages = if (!slashActive) {
+        emptyList()
+    } else {
+        remember(settings.quickMessages, webMountEnabled) {
+            settings.getAmberQuickMessages().filterNot { quickMessage ->
+                !webMountEnabled && quickMessage.title.equals("webmount", ignoreCase = true)
+            }
+        }
+    }
+    val enabledSkills by produceState(
+        initialValue = emptyList<SkillMetadata>(),
+        key1 = settings.enabledSkills,
+        key2 = skillManager,
+        key3 = localeTag to slashActive,
+    ) {
+        value = if (!slashActive || settings.enabledSkills.isEmpty()) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.IO) {
+                skillManager.listSkills()
+                    .filter { skill -> skill.name in settings.enabledSkills }
+                    .sortedBy { skill -> skill.name.lowercase(appLocale) }
+            }
+        }
+    }
+    val allSlashCommands = if (!slashActive) {
+        emptyList()
+    } else {
+        remember(
+            quickMessages,
+            enabledSkills,
+            slashCommandLabels,
+            settings.agentRuntime.subAgent.enabled,
+            settings.agentRuntime.subAgent.mode,
+            settings.agentRuntime.modelCouncil.enabled,
+        ) {
+            buildSlashCommandItems(
+                quickMessages = quickMessages,
+                enabledSkills = enabledSkills,
+                subAgentEnabled = settings.agentRuntime.subAgent.enabled,
+                subAgentMode = settings.agentRuntime.subAgent.mode,
+                labels = slashCommandLabels,
+            )
+        }
+    }
+    val slashCommands = remember(allSlashCommands, slashQuery) {
+        slashQuery?.let { query ->
+            filterSlashCommandItems(allSlashCommands, query)
+        }.orEmpty()
+    }
+    val slashVisible = slashQuery != null
+    var slashPanelMounted by remember { mutableStateOf(false) }
+    var retainedSlashCommands by remember { mutableStateOf<List<SlashCommandItem>>(emptyList()) }
+    var retainedHasAnySlashCommand by remember { mutableStateOf(false) }
+    LaunchedEffect(slashVisible) {
+        if (slashVisible) {
+            slashPanelMounted = true
+        } else if (slashPanelMounted) {
+            delay(SLASH_COMMAND_PANEL_EXIT_MS.toLong())
+            slashPanelMounted = false
+        }
+    }
+    LaunchedEffect(slashVisible, slashCommands, allSlashCommands) {
+        if (slashVisible) {
+            retainedSlashCommands = slashCommands
+            retainedHasAnySlashCommand = allSlashCommands.isNotEmpty()
+        }
+    }
+    if (slashPanelMounted) {
+        androidx.compose.ui.window.Popup(
+            properties = androidx.compose.ui.window.PopupProperties(focusable = false),
+            popupPositionProvider = rememberInputPanelPopupPositionProvider(),
+        ) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = slashVisible,
+                enter = androidx.compose.animation.fadeIn(
+                    animationSpec = androidx.compose.animation.core.tween(120)
+                ) + androidx.compose.animation.slideInVertically(
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = 180,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                    initialOffsetY = { it / 12 },
+                ) + androidx.compose.animation.scaleIn(
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = 180,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                    initialScale = 0.98f,
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.85f, 1f),
+                ),
+                exit = androidx.compose.animation.fadeOut(
+                    animationSpec = androidx.compose.animation.core.tween(SLASH_COMMAND_PANEL_EXIT_MS)
+                ) + androidx.compose.animation.slideOutVertically(
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = SLASH_COMMAND_PANEL_EXIT_MS,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                    targetOffsetY = { it / 16 },
+                ) + androidx.compose.animation.scaleOut(
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = SLASH_COMMAND_PANEL_EXIT_MS,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                    targetScale = 0.985f,
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.85f, 1f),
+                ),
+            ) {
+                SlashCommandPanel(
+                    commands = retainedSlashCommands,
+                    hasAnyCommand = retainedHasAnySlashCommand,
+                    onSelect = { command ->
+                        when (val action = command.action) {
+                            SlashCommandAction.ClearInput -> onDiscardInput()
+                            SlashCommandAction.CompactContext -> {
+                                onDiscardInput()
+                                onCompactContext()
+                            }
+                            is SlashCommandAction.InsertText -> state.setMessageText(action.text)
+                            SlashCommandAction.OpenUsage -> {
+                                onDiscardInput()
+                                onUsageClick()
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MentionPopupHost(
+    state: ChatInputState,
+    isFocused: Boolean,
+    settings: app.amber.core.settings.Settings,
+    councilMentionDescription: String,
+    localeTag: String,
+    displayLocalizer: AppSubAgentDisplayLocalizer,
+) {
+    val mentionEnabled = settings.agentRuntime.subAgent.enabled || settings.agentRuntime.modelCouncil.enabled
+    val mentionState by remember(state, mentionEnabled) {
+        derivedStateOf {
+            if (!mentionEnabled) return@derivedStateOf null
+            val text = state.textContent.text.toString()
+            if (text.slashCommandQuery() != null) null
+            else detectMentionContextFor(text, state.textContent.selection.start)
+        }
+    }
+    val mentionVisible = isFocused && mentionState != null
+    val mentionMatches = mentionState?.takeIf { mentionVisible }?.let { activeMention ->
+        remember(
+            settings.agentRuntime.subAgent.enabled,
+            settings.agentRuntime.subAgent.mode,
+            settings.agentRuntime.subAgent.customDefinitions,
+            settings.agentRuntime.modelCouncil.enabled,
+            councilMentionDescription,
+            localeTag,
+            activeMention.query,
+        ) {
+            filterMentionRoleItems(
+                items = buildMentionRoleItems(
+                    subAgentEnabled = settings.agentRuntime.subAgent.enabled,
+                    modelCouncilEnabled = settings.agentRuntime.modelCouncil.enabled,
+                    subAgentMode = settings.agentRuntime.subAgent.mode,
+                    customSubAgents = settings.agentRuntime.subAgent.customDefinitions,
+                    councilDescription = councilMentionDescription,
+                    displayLocalizer = displayLocalizer,
+                ),
+                query = activeMention.query,
+            )
+        }
+    } ?: emptyList()
+    var mentionPanelMounted by remember { mutableStateOf(false) }
+    var retainedMentionMatches by remember { mutableStateOf<List<MentionRoleItem>>(emptyList()) }
+    var retainedMentionState by remember { mutableStateOf<MentionContext?>(null) }
+    LaunchedEffect(mentionVisible) {
+        if (mentionVisible) {
+            mentionPanelMounted = true
+        } else if (mentionPanelMounted) {
+            delay(MENTION_PANEL_EXIT_MS.toLong())
+            mentionPanelMounted = false
+        }
+    }
+    LaunchedEffect(mentionVisible, mentionMatches, mentionState) {
+        if (mentionVisible) {
+            retainedMentionMatches = mentionMatches
+            retainedMentionState = mentionState
+        }
+    }
+    if (mentionPanelMounted) {
+        androidx.compose.ui.window.Popup(
+            properties = androidx.compose.ui.window.PopupProperties(focusable = false),
+            popupPositionProvider = rememberInputPanelPopupPositionProvider(),
+        ) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = mentionVisible,
+                enter = androidx.compose.animation.fadeIn(
+                    animationSpec = androidx.compose.animation.core.tween(120)
+                ) + androidx.compose.animation.slideInVertically(
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = 180,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                    initialOffsetY = { it / 12 },
+                ) + androidx.compose.animation.scaleIn(
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = 180,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                    initialScale = 0.98f,
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.85f, 1f),
+                ),
+                exit = androidx.compose.animation.fadeOut(
+                    animationSpec = androidx.compose.animation.core.tween(MENTION_PANEL_EXIT_MS)
+                ) + androidx.compose.animation.slideOutVertically(
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = MENTION_PANEL_EXIT_MS,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                    targetOffsetY = { it / 16 },
+                ) + androidx.compose.animation.scaleOut(
+                    animationSpec = androidx.compose.animation.core.tween(
+                        durationMillis = MENTION_PANEL_EXIT_MS,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                    targetScale = 0.985f,
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.85f, 1f),
+                ),
+            ) {
+                MentionPanel(
+                    roles = retainedMentionMatches,
+                    onSelect = { role ->
+                        retainedMentionState?.let { activeMention ->
+                            state.replaceMention(activeMention, role.id)
+                        }
+                    },
+                )
             }
         }
     }

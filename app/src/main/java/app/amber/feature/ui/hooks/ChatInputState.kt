@@ -3,6 +3,7 @@ package app.amber.feature.ui.hooks
 import android.net.Uri
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -60,6 +61,18 @@ class ChatInputState {
     var replyDraft by mutableStateOf<ChatReplyDraft?>(null)
     var attachmentImports by mutableStateOf<List<ChatInputAttachmentImport>>(emptyList())
         private set
+
+    val isEmptyState: Boolean by derivedStateOf {
+        textContent.text.isEmpty() && messageContent.isEmpty()
+    }
+
+    val hasContent: Boolean by derivedStateOf {
+        textContent.text.isNotEmpty() || messageContent.isNotEmpty() || attachmentImports.isNotEmpty()
+    }
+
+    val hasUnresolvedAttachmentImportsState: Boolean by derivedStateOf {
+        attachmentImports.any { it.status != ChatInputAttachmentImportStatus.READY }
+    }
     private var editingParts: List<UIMessagePart>? = null
     private var editingAttachmentUrls: Set<String> = emptySet()
     /** Source URIs already accepted this session (dedupe before UUID copy). */
@@ -101,8 +114,7 @@ class ChatInputState {
     fun isCurrentConversation(conversationId: String): Boolean =
         ownerConversationId == conversationId
 
-    fun hasUnresolvedAttachmentImports(): Boolean =
-        attachmentImports.any { it.status != ChatInputAttachmentImportStatus.READY }
+    fun hasUnresolvedAttachmentImports(): Boolean = hasUnresolvedAttachmentImportsState
 
     internal fun captureSubmission(): ChatInputSubmissionSnapshot? {
         val conversationId = ownerConversationId ?: return null
@@ -259,9 +271,7 @@ class ChatInputState {
         return listOf(UIMessagePart.Text(text)) + messageContent
     }
 
-    fun isEmpty(): Boolean {
-        return textContent.text.isEmpty() && messageContent.isEmpty()
-    }
+    fun isEmpty(): Boolean = isEmptyState
 
     /**
      * Filter [sourceUris] against already-accepted sources before the caller copies
