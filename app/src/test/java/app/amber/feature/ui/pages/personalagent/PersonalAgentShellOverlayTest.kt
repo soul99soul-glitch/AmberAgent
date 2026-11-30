@@ -127,6 +127,26 @@ class PersonalAgentShellOverlayTest {
     }
 
     @Test
+    fun decodeCachedPersonaAvatar_synchronouslyDecodesAndReusesBitmapAcrossRemounts() {
+        val bitmap = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+        val bytes = java.io.ByteArrayOutputStream().use { out ->
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+            out.toByteArray()
+        }
+        bitmap.recycle()
+
+        val first = decodeCachedPersonaAvatar(bytes)
+        val second = decodeCachedPersonaAvatar(bytes)
+        val copy = decodeCachedPersonaAvatar(bytes.copyOf())
+
+        assertTrue(first != null)
+        assertEquals(16, first?.width)
+        assertTrue(first === second)
+        assertTrue(first === copy)
+        assertNull(decodeCachedPersonaAvatar(null))
+    }
+
+    @Test
     fun shelfPanel_rendersEmptyStateAndCloseAction_andRealItems() {
         var closed = 0
         var opened: ShelfItem? = null

@@ -3,6 +3,7 @@ package app.amber.feature.ui.pages.personalagent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -11,6 +12,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -27,8 +32,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -175,10 +182,23 @@ fun PersonalAgentTopChrome(
                 .then(centerSwipeModifier),
             contentAlignment = Alignment.TopCenter,
         ) {
+            val medallionInteraction = remember { MutableInteractionSource() }
+            val medallionPressed by medallionInteraction.collectIsPressedAsState()
+            val medallionScale by animateFloatAsState(
+                targetValue = if (medallionPressed) 0.94f else 1f,
+                animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
+                label = "medallionPressScale",
+            )
             Box(
                 modifier = Modifier
                     .testTag("chat-header-agent-soul")
+                    .graphicsLayer {
+                        scaleX = medallionScale
+                        scaleY = medallionScale
+                    }
                     .combinedClickable(
+                        interactionSource = medallionInteraction,
+                        indication = null,
                         role = Role.Button,
                         onClick = onOpenAgentSoul,
                     )
@@ -190,11 +210,13 @@ fun PersonalAgentTopChrome(
                         emoji = activeSpecialistBot.avatarEmoji,
                         diameter = 70.dp,
                         generating = generating,
+                        interactionSource = medallionInteraction,
                     )
                 } else {
                     AmberPersonaMedallion(
                         diameter = 70.dp,
                         generating = generating,
+                        interactionSource = medallionInteraction,
                     )
                 }
             }
@@ -284,6 +306,7 @@ private fun SpecialistBotTopMedallion(
     emoji: String,
     diameter: Dp,
     generating: Boolean,
+    interactionSource: InteractionSource? = null,
 ) {
     val tokens = LocalAmberTokens.current
     val pulseAlpha = if (generating) {
@@ -319,6 +342,14 @@ private fun SpecialistBotTopMedallion(
             fontSize = 30.sp,
             maxLines = 1,
         )
+        if (interactionSource != null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clip(CircleShape)
+                    .indication(interactionSource, ripple(bounded = true)),
+            )
+        }
     }
 }
 

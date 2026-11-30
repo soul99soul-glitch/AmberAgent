@@ -1,5 +1,6 @@
 package app.amber.feature.ui.pages.personalagent
 
+import android.graphics.BitmapFactory
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -7,13 +8,17 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,7 +36,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -42,6 +49,27 @@ import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.ui.theme.LocalAmberTokens
 import coil3.compose.AsyncImage
 import org.koin.compose.koinInject
+
+private class DecodedPersonaAvatarCache(
+    val bytes: ByteArray,
+    val bitmap: ImageBitmap?,
+)
+
+@Volatile
+private var decodedPersonaAvatarCache: DecodedPersonaAvatarCache? = null
+
+internal fun decodeCachedPersonaAvatar(bytes: ByteArray?): ImageBitmap? {
+    if (bytes == null || bytes.isEmpty()) return null
+    val cached = decodedPersonaAvatarCache
+    if (cached != null && (cached.bytes === bytes || cached.bytes.contentEquals(bytes))) {
+        return cached.bitmap
+    }
+    val decoded = runCatching {
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+    }.getOrNull()
+    decodedPersonaAvatarCache = DecodedPersonaAvatarCache(bytes, decoded)
+    return decoded
+}
 
 @Composable
 private fun savedPersonaAvatar(): ByteArray? {
@@ -62,11 +90,13 @@ fun AmberPersonaMedallion(
     generating: Boolean = false,
     avatar: ByteArray? = savedPersonaAvatar(),
     modifier: Modifier = Modifier,
+    interactionSource: InteractionSource? = null,
 ) {
     val tokens = LocalAmberTokens.current
     val accent = tokens.accent
     val ringColor = if (tokens.isDark) tokens.floatingOutline else Color.White.copy(alpha = 0.9f)
-    var loaded by remember(avatar) { mutableStateOf(false) }
+    val decodedAvatar = remember(avatar) { decodeCachedPersonaAvatar(avatar) }
+    var loaded by remember(avatar, decodedAvatar) { mutableStateOf(decodedAvatar != null) }
 
     val infiniteTransition = rememberInfiniteTransition(label = "personaMedallion")
     val haloPulse by infiniteTransition.animateFloat(
@@ -149,25 +179,41 @@ fun AmberPersonaMedallion(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            if (!loaded) {
-                AmberFoxCanvas(
-                    accent = accent,
-                    cream = if (tokens.isDark) Color(0xFFF5F0E8) else Color(0xFFFBF9F5),
-                    ink = if (tokens.isDark) Color(0xFF14110E) else tokens.ink,
-                    tintGlow = accent.copy(alpha = if (generating) 0.18f else 0.10f),
-                    headTiltDegrees = idleTilt,
-                    headBobFraction = if (generating) (haloPulse - 0.5f) * 0.028f else (haloPulse - 0.5f) * 0.01f,
-                    modifier = Modifier.fillMaxSize().padding(diameter * 0.035f),
-                )
-            }
-            if (avatar != null) {
-                AsyncImage(
-                    model = avatar,
+            if (decodedAvatar != null) {
+                Image(
+                    bitmap = decodedAvatar,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    onSuccess = { loaded = true },
-                    onError = { loaded = false },
                     modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                if (!loaded) {
+                    AmberFoxCanvas(
+                        accent = accent,
+                        cream = if (tokens.isDark) Color(0xFFF5F0E8) else Color(0xFFFBF9F5),
+                        ink = if (tokens.isDark) Color(0xFF14110E) else tokens.ink,
+                        tintGlow = accent.copy(alpha = if (generating) 0.18f else 0.10f),
+                        headTiltDegrees = idleTilt,
+                        headBobFraction = if (generating) (haloPulse - 0.5f) * 0.028f else (haloPulse - 0.5f) * 0.01f,
+                        modifier = Modifier.fillMaxSize().padding(diameter * 0.035f),
+                    )
+                }
+                if (avatar != null) {
+                    AsyncImage(
+                        model = avatar,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        onSuccess = { loaded = true },
+                        onError = { loaded = false },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+            if (interactionSource != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .indication(interactionSource, ripple(bounded = true)),
                 )
             }
         }
