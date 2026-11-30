@@ -184,7 +184,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         R.string.setting_home_multi_device_title,
                         Lucide.MonitorSmartphone,
                         Screen.SettingExperimentalMacGateway,
-                        subtitle = R.string.setting_home_multi_device_subtitle,
                         summary = when {
                             cloudPaired && macPaired -> stringResource(R.string.setting_home_multi_device_subtitle)
                             cloudPaired -> stringResource(R.string.personal_agent_host_cloud)
@@ -203,7 +202,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         R.string.setting_page_proactive_and_cron,
                         Lucide.Clock,
                         Screen.CloudProactiveCenter,
-                        subtitle = R.string.setting_page_proactive_and_cron_desc,
                     ),
                     SettingHomeEntry(R.string.setting_page_agent_memory, Lucide.Database, Screen.SettingAgentMemory),
                     SettingHomeEntry(R.string.setting_page_agent_execution, Lucide.Terminal, Screen.SettingAgentExecution),
@@ -251,7 +249,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         R.string.setting_page_history_archive,
                         Lucide.History,
                         Screen.History,
-                        subtitle = R.string.setting_page_history_archive_desc,
                     ),
                     SettingHomeEntry(R.string.setting_page_backup, Lucide.DatabaseZap, Screen.Backup),
                     SettingHomeEntry(R.string.setting_icloud_title, Lucide.Cloud, Screen.SettingExperimentalICloud),
