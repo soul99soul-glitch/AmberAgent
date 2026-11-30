@@ -297,7 +297,10 @@ internal fun buildChatMessageVirtualItems(
                             add(ChatMessageVirtualItem.Content(block, keyBase))
                             return@fastForEachIndexed
                         }
-                        val shouldVirtualize = shouldVirtualizeMarkdownContent(content)
+                        val isConversationalMultiBubble = showAssistantBubble &&
+                            splitConversationalAssistantBubbles(content).size > 1
+                        val shouldVirtualize = !isConversationalMultiBubble &&
+                            shouldVirtualizeMarkdownContent(content)
                         val parseResult = if (shouldVirtualize) {
                             parseMarkdown(content)
                         } else {
@@ -608,6 +611,7 @@ internal fun ChatMessageVirtualItemContent(
                                 onToggleEmoji = interaction.onToggleReaction?.let { handler -> { emoji -> handler(message, emoji) } },
                                 animatedReactionKeys = interaction.animatedReactionKeys,
                                 horizontalArrangement = Arrangement.Start,
+                                overlappingBubble = true,
                             )
                         }
                         ChatMessageMessageFooter(

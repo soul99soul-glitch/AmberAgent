@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,7 +35,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -41,21 +46,29 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
+import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
 import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
 import app.amber.ai.ui.MessageReactionState
 import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessage
+import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import app.amber.feature.ui.pages.chat.LocalChatTheme
 import app.amber.feature.ui.pages.chat.bubbleReactionChoices
+import app.amber.feature.ui.theme.LocalAmberTokens
+import coil3.compose.AsyncImage
 import com.composables.icons.lucide.CornerUpLeft
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.X
+import org.koin.core.context.GlobalContext
 import kotlin.uuid.Uuid
 
 /**
@@ -237,16 +250,44 @@ internal fun ChatMessageReactionRow(
     animatedReactionKeys: Set<String>,
     horizontalArrangement: Arrangement.Horizontal,
     modifier: Modifier = Modifier,
+    overlappingBubble: Boolean = false,
 ) {
     val groups = remember(message.reactions, message.originRef) {
         groupMessageReactions(message.reactions, message.originRef?.canonicalKey())
     }
     if (groups.isEmpty()) return
     val chatTheme = LocalChatTheme.current
+    val amberTokens = LocalAmberTokens.current
+    val isUserBubble = message.role == MessageRole.USER
+    val overlapDp = if (overlappingBubble) {
+        if (isUserBubble) 12.dp else 14.dp
+    } else {
+        0.dp
+    }
+    val cornerInsetModifier = if (overlappingBubble) {
+        if (isUserBubble) Modifier.padding(end = 10.dp) else Modifier.padding(start = 10.dp)
+    } else {
+        Modifier
+    }
+    val overlapModifier = if (overlapDp > 0.dp) {
+        Modifier
+            .zIndex(2f)
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val overlapPx = overlapDp.roundToPx().coerceAtMost(placeable.height)
+                layout(placeable.width, (placeable.height - overlapPx).coerceAtLeast(0)) {
+                    placeable.placeRelative(0, -overlapPx)
+                }
+            }
+    } else {
+        Modifier
+    }
 
     FlowRow(
         modifier = modifier
+            .then(overlapModifier)
             .fillMaxWidth()
+            .then(cornerInsetModifier)
             .testTag("chat-reaction-row-${message.id}"),
         horizontalArrangement = horizontalArrangement,
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -275,19 +316,26 @@ internal fun ChatMessageReactionRow(
                 chatTheme.surfaceEdge
             }
             val containerColor = if (group.hasUser) {
-                chatTheme.accentTint.copy(alpha = 0.85f)
+                chatTheme.accentTint.copy(alpha = 0.92f)
             } else {
                 chatTheme.surface
             }
 
             Surface(
                 modifier = Modifier
-                    .padding(end = 6.dp)
+                    .padding(end = if (isUserBubble) 0.dp else 6.dp, start = if (isUserBubble) 6.dp else 0.dp)
                     .graphicsLayer {
                         this.alpha = alpha.value
                         scaleX = scale.value
                         scaleY = scale.value
                     }
+                    .then(
+                        if (overlappingBubble) {
+                            Modifier.border(1.5.dp, amberTokens.bg, CircleShape)
+                        } else {
+                            Modifier
+                        },
+                    )
                     .semantics { contentDescription = a11yDescription }
                     .testTag("chat-reaction-badge-${group.emoji}")
                     .then(
@@ -300,10 +348,19 @@ internal fun ChatMessageReactionRow(
                 shape = RoundedCornerShape(999.dp),
                 color = containerColor,
                 contentColor = chatTheme.ink,
-                border = BorderStroke(0.8.dp, borderColor),
+                shadowElevation = if (overlappingBubble && !amberTokens.isDark) 2.dp else 0.dp,
+                border = BorderStroke(
+                    width = if (overlappingBubble) 0.75.dp else 0.8.dp,
+                    color = borderColor,
+                ),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    modifier = Modifier.padding(
+                        start = 7.dp,
+                        end = if (group.hasAgent && group.count <= 1) 5.dp else 7.dp,
+                        top = 2.5.dp,
+                        bottom = 2.5.dp,
+                    ),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -311,6 +368,9 @@ internal fun ChatMessageReactionRow(
                         text = group.emoji,
                         fontSize = 13.sp,
                     )
+                    if (group.hasAgent) {
+                        AgentReactionMiniAvatar(size = 16.dp)
+                    }
                     if (group.count > 1) {
                         Text(
                             text = group.count.toString(),
@@ -320,6 +380,44 @@ internal fun ChatMessageReactionRow(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AgentReactionMiniAvatar(
+    size: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val avatarStore = remember { GlobalContext.getOrNull()?.getOrNull<AgentPersonaAvatarStore>() }
+    val avatarBytes = if (avatarStore != null) {
+        avatarStore.avatar.collectAsStateWithLifecycle().value
+    } else {
+        null
+    }
+    val chatTheme = LocalChatTheme.current
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(chatTheme.accentTint)
+            .border(0.5.dp, chatTheme.surfaceEdge.copy(alpha = 0.7f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (avatarBytes != null) {
+            AsyncImage(
+                model = avatarBytes,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(size),
+            )
+        } else {
+            Text(
+                text = "A",
+                fontSize = 9.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = chatTheme.accent,
+            )
         }
     }
 }

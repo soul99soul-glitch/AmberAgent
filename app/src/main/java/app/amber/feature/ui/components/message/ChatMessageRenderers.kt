@@ -95,30 +95,46 @@ internal fun VirtualizedAssistantText(
                 val assistantWidthFraction = resolveAssistantBubbleMaxWidthFraction(
                     LocalSettings.current.displaySetting.agentBubbleWidthMode,
                 )
-                Surface(
-                    modifier = Modifier.chatBubbleWidth(assistantWidthFraction),
-                    shape = assistantBubbleShape,
-                    color = amberTokens.surface,
-                    contentColor = amberTokens.ink,
-                    tonalElevation = 0.dp,
-                    shadowElevation = 0.dp,
-                    border = if (themeBorderWidth == null) {
-                        BorderStroke(0.5.dp, amberTokens.line)
-                    } else {
-                        themeBorderWidth.takeIf { it > 0.dp }?.let { BorderStroke(it, amberTokens.line) }
-                    },
+                val bubbleBorder = if (themeBorderWidth == null) {
+                    BorderStroke(0.5.dp, amberTokens.line)
+                } else {
+                    themeBorderWidth.takeIf { it > 0.dp }?.let { BorderStroke(it, amberTokens.line) }
+                }
+                val visualText = MessageRenderCache.visualRegexText(
+                    text = part.text,
+                    regexes = regexes,
+                    scope = AssistantAffectScope.ASSISTANT,
+                )
+                val isPersonalAgentStage =
+                    app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current != null
+                val bubbleSegments = if (isPersonalAgentStage) {
+                    remember(visualText) { splitConversationalAssistantBubbles(visualText) }
+                } else {
+                    listOf(visualText)
+                }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    horizontalAlignment = androidx.compose.ui.Alignment.Start,
                 ) {
-                    Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)) {
-                        AssistantMarkdownBlockOrWidgets(
-                            content = MessageRenderCache.visualRegexText(
-                                text = part.text,
-                                regexes = regexes,
-                                scope = AssistantAffectScope.ASSISTANT,
-                            ),
-                            streaming = false,
-                            onClickCitation = handleClickCitation,
-                            onGenerativeWidgetAction = onGenerativeWidgetAction,
-                        )
+                    bubbleSegments.forEach { segmentText ->
+                        Surface(
+                            modifier = Modifier.chatBubbleWidth(assistantWidthFraction),
+                            shape = assistantBubbleShape,
+                            color = amberTokens.surface,
+                            contentColor = amberTokens.ink,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                            border = bubbleBorder,
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)) {
+                                AssistantMarkdownBlockOrWidgets(
+                                    content = segmentText,
+                                    streaming = false,
+                                    onClickCitation = handleClickCitation,
+                                    onGenerativeWidgetAction = onGenerativeWidgetAction,
+                                )
+                            }
+                        }
                     }
                 }
             } else {

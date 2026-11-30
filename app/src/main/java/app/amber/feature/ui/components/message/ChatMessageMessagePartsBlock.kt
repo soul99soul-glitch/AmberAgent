@@ -629,11 +629,23 @@ internal fun MessagePartsBlock(
                                             val liveStreamingSurfaceMounted = remember(messageId, blockContentKey) {
                                                 booleanArrayOf(false)
                                             }
+                                            val hasSplitIntoMultipleBubbles = remember(messageId, blockContentKey) {
+                                                booleanArrayOf(false)
+                                            }
                                             if (isPersonalAgentStage && !effectiveStreaming) {
                                                 val animateSettledBubbleEntrance =
                                                     appearedDuringLiveTurn && !liveStreamingSurfaceMounted[0]
-                                                val bubbleSegments = remember(visibleAssistantText) {
-                                                    splitConversationalAssistantBubbles(visibleAssistantText)
+                                                val bubbleSegments = remember(
+                                                    visibleAssistantText,
+                                                    hasSplitIntoMultipleBubbles[0],
+                                                ) {
+                                                    splitConversationalAssistantBubbles(
+                                                        text = visibleAssistantText,
+                                                        preserveExistingSplit = hasSplitIntoMultipleBubbles[0],
+                                                    )
+                                                }
+                                                if (bubbleSegments.size > 1) {
+                                                    hasSplitIntoMultipleBubbles[0] = true
                                                 }
                                                 val renderedSegmentCountRef = remember {
                                                     intArrayOf(if (animateSettledBubbleEntrance) 0 else bubbleSegments.size)
@@ -1052,10 +1064,17 @@ private val HtmlOrWidgetTagRegex = Regex("""</?[a-zA-Z][\w-]*[\s>]""")
  * tables, horizontal rules, math blocks, multi-line paragraphs, HTML/widget tags) or long-form
  * prose stays in a single unified bubble.
  */
-internal fun splitConversationalAssistantBubbles(text: String): List<String> {
+internal fun splitConversationalAssistantBubbles(
+    text: String,
+    preserveExistingSplit: Boolean = false,
+): List<String> {
     val trimmed = text.trim()
     if (trimmed.isEmpty()) return emptyList()
-    if (trimmed.length > 520) return listOf(trimmed)
+    if (preserveExistingSplit) {
+        val blocks = splitMarkdownBlocksOutsideFences(trimmed)
+        return if (blocks.size > 1) blocks else listOf(trimmed)
+    }
+    if (trimmed.length > 880) return listOf(trimmed)
     if (MarkdownCodeFenceRegex.containsMatchIn(trimmed) || trimmed.contains("$$")) {
         return listOf(trimmed)
     }
@@ -1065,7 +1084,7 @@ internal fun splitConversationalAssistantBubbles(text: String): List<String> {
         .filter { it.isNotEmpty() }
     if (paragraphs.size !in 2..4) return listOf(trimmed)
     val isNaturalConversational = paragraphs.all { paragraph ->
-        paragraph.length <= 220 &&
+        paragraph.length <= 300 &&
             !paragraph.contains('\n') &&
             !paragraph.contains('\r') &&
             !MarkdownHeadingLineRegex.containsMatchIn(paragraph) &&
@@ -1076,6 +1095,57 @@ internal fun splitConversationalAssistantBubbles(text: String): List<String> {
             !HtmlOrWidgetTagRegex.containsMatchIn(paragraph)
     }
     return if (isNaturalConversational) paragraphs else listOf(trimmed)
+}
+
+/**
+ * Splits text on blank lines while keeping fenced code blocks (` ``` ` / `~~~`) and `$$` math
+ * blocks intact. Used to keep already-rendered multi-bubble replies monotonically split instead
+ * of snapping back into one merged bubble when a later paragraph arrives.
+ */
+private fun splitMarkdownBlocksOutsideFences(text: String): List<String> {
+    val blocks = ArrayList<String>()
+    val current = StringBuilder()
+    var fenceChar: Char? = null
+    var fenceLen = 0
+    var insideMath = false
+
+    fun flush() {
+        val block = current.toString().trim()
+        if (block.isNotEmpty()) blocks.add(block)
+        current.setLength(0)
+    }
+
+    text.lineSequence().forEach { rawLine ->
+        val lineTrimmed = rawLine.trim()
+        if (!insideMath && fenceChar == null) {
+            if (lineTrimmed.isEmpty()) {
+                flush()
+                return@forEach
+            }
+            val fc = lineTrimmed.firstOrNull()
+            if ((fc == '`' || fc == '~')) {
+                val run = lineTrimmed.takeWhile { it == fc }.length
+                if (run >= 3) {
+                    fenceChar = fc
+                    fenceLen = run
+                }
+            } else if (lineTrimmed == "$$" || (lineTrimmed.startsWith("$$") && !lineTrimmed.removePrefix("$$").contains("$$"))) {
+                insideMath = true
+            }
+        } else if (fenceChar != null) {
+            val fc = fenceChar!!
+            if (lineTrimmed.length >= fenceLen && lineTrimmed.all { it == fc }) {
+                fenceChar = null
+                fenceLen = 0
+            }
+        } else if (insideMath && lineTrimmed.contains("$$")) {
+            insideMath = false
+        }
+        if (current.isNotEmpty()) current.append('\n')
+        current.append(rawLine)
+    }
+    flush()
+    return blocks
 }
 
 /**

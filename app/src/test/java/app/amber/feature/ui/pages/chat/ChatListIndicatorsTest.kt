@@ -434,6 +434,15 @@ class ChatListIndicatorsTest {
 
         val tooManyParagraphs = (1..5).joinToString("\n\n") { "第${it}段自然口语。" }
         assertEquals(listOf(tooManyParagraphs), splitConversationalAssistantBubbles(tooManyParagraphs))
+
+        // Once a live segmented reply has already split into multiple bubbles, appending a 5th
+        // paragraph or trailing block must never snap the already-rendered bubbles back into one.
+        assertEquals(
+            (1..5).map { "第${it}段自然口语。" },
+            splitConversationalAssistantBubbles(tooManyParagraphs, preserveExistingSplit = true),
+        )
+        val mediumFourParagraphs = (1..4).joinToString("\n\n") { "第${it}段：" + "你好呀".repeat(55) }
+        assertEquals(4, splitConversationalAssistantBubbles(mediumFourParagraphs).size)
     }
 
     @Test
