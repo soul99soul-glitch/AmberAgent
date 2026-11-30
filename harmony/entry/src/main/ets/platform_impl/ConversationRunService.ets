@@ -13,7 +13,7 @@ import {
   newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage,
   patchConversation, applyStopGeneration, streamContentLength, shouldCheckpoint,
   checkpointConversationTail, checkpointRegenerateConversation,
-  preserveExistingReactionsOnConversation,
+  extractRelayHopFromParts, preserveExistingReactionsOnConversation, preserveLocalProactiveResults,
   runChatTurnWithTools, runRegenerateAtWithTools, runToolLoopContinuation,
   runAppendUserMessage, runAssistantReply, editMessage, applyToolApprovalToConversation,
   conversationHasPendingTools, isToolExecuted, isToolPending,
@@ -124,6 +124,7 @@ export class DetachedConversationContext {
   recalledMemoryIds: number[] = [];
   baseTools: AgentTool[] = [];
   subAgentTools: AgentTool[] = [];
+  openingRelayHop: number | null = null;
   sealSubAgentBatch: (() => void) | null = null;
   readonly allowAsyncDispatch: boolean;
   readonly isWakeupSynthesis: boolean;
@@ -698,7 +699,8 @@ export class ConversationRunService {
       // Message/state changes belong to the engine; field mutations and mid-turn reactions share the same session tail.
       const latest: Conversation | null = session.latest;
       const mergedReactions: Conversation = preserveExistingReactionsOnConversation(conversation, latest);
-      const effective: Conversation = latest === null ? mergedReactions : patchConversation(mergedReactions, {
+      const merged: Conversation = preserveLocalProactiveResults(mergedReactions, latest);
+      const effective: Conversation = latest === null ? merged : patchConversation(merged, {
         title: latest.title, chatSuggestions: latest.chatSuggestions, isPinned: latest.isPinned,
       });
       await this.storage.repository.save(effective);
@@ -931,6 +933,8 @@ export class ConversationRunService {
           const prefix: Conversation = patchConversation(context.conversation, {
             messageNodes: context.conversation.messageNodes.slice(0, targetIndex + 1),
           });
+          const userNode = prefix.messageNodes[targetIndex];
+          context.openingRelayHop = extractRelayHopFromParts(userNode.messages[userNode.selectIndex].parts);
           session.state.visualConversation = prefix;
           record.branchBase = prefix;
           session.state.historyNodeCount = prefix.messageNodes.length;
@@ -973,6 +977,7 @@ export class ConversationRunService {
       if (record.controller.signal.aborted) throw new Error('会话运行已取消');
       if (finalized === null) {
         if (command.kind === 'send' && !record.resumeMode) {
+          context.openingRelayHop = extractRelayHopFromParts(userParts);
           record.personaStatus = this.execution.createPersonaStatus?.(seed, (): void => { this.emit(session); }) ?? null;
           const pending: PendingUserMessage | undefined = session.queue.filter(
             (message: PendingUserMessage): boolean => message.mode === 'STEER').pop();

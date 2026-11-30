@@ -1658,7 +1658,7 @@ export {
   BOT_COLLABORATION_TOOL_NAMES, CRON_SPECIALIST_BOT_ID_METADATA_KEY,
   MAX_BOT_RELAY_HOPS, BOT_RELAY_HOP_METADATA_KEY, BOT_RELAY_FROM_ID_METADATA_KEY,
   BOT_RELAY_FROM_NAME_METADATA_KEY,
-  PerTargetBotMessageDispatcher, extractRelayHopFromMessages,
+  PerTargetBotMessageDispatcher, extractRelayHopFromMessages, extractRelayHopFromParts,
   BotCollaborationCoordinator,
 } from './chat/bot_collaboration_tools.ts';
 export type {
@@ -1677,7 +1677,7 @@ export {
   formatRecentConversationContext, resolveCronRoutingTarget,
   extractProactiveRunReplyText, isSilentProactiveReply,
   formatProjectedProactiveMessage, deterministicLocalProactiveMessageId,
-  projectLocalProactiveResultToConversation,
+  projectLocalProactiveResultToConversation, preserveLocalProactiveResults, isLocalProactiveResult,
 } from './chat/local_proactive_bridge.ts';
 export type {
   CronRoutingTarget, ProjectLocalProactiveParams, ProjectLocalProactiveResult,

@@ -246,3 +246,24 @@ export const projectLocalProactiveResultToConversation = (
   });
   return { conversation: nextConv, status: 'inserted', messageId };
 };
+
+export const isLocalProactiveResult = (message: UIMessage): boolean =>
+  message.originRef?.originLedgerId === LOCAL_ORIGIN_LEDGER_ID
+    && message.originRef.eventId.startsWith('local-proactive:');
+
+// A foreground checkpoint can predate a cron result inserted on the same
+// conversation write tail. Keep those independently committed messages.
+export const preserveLocalProactiveResults = (
+  target: Conversation,
+  latest: Conversation | null,
+): Conversation => {
+  if (latest === null) return target;
+  const projected: MessageNode[] = latest.messageNodes.filter(
+    (node: MessageNode): boolean => node.messages.some(isLocalProactiveResult));
+  if (projected.length === 0) return target;
+  const existing: Set<string> = new Set<string>(target.messageNodes.map((node: MessageNode): string => node.id));
+  const missing: MessageNode[] = projected.filter((node: MessageNode): boolean => !existing.has(node.id));
+  return missing.length === 0 ? target : patchConversation(target, {
+    messageNodes: target.messageNodes.concat(missing),
+  });
+};

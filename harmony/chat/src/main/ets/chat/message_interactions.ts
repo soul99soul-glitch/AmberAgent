@@ -665,12 +665,12 @@ export const preserveExistingReactionsOnConversation = (
   reference: Conversation | null,
 ): Conversation => {
   if (reference === null || reference.messageNodes.length === 0) return target;
-  const refById: Map<string, MessageReactions> = new Map<string, MessageReactions>();
+  // Reaction writes are serialized in the stored conversation. For a message
+  // already present there, an absent reaction can be an intentional removal.
+  const refById: Map<string, MessageReactions | undefined> = new Map<string, MessageReactions | undefined>();
   for (const node of reference.messageNodes) {
     for (const msg of node.messages) {
-      if (msg.reactions !== undefined) {
-        refById.set(msg.id, msg.reactions);
-      }
+      refById.set(msg.id, msg.reactions);
     }
   }
   if (refById.size === 0) return target;
@@ -679,16 +679,17 @@ export const preserveExistingReactionsOnConversation = (
   const nextNodes: MessageNode[] = target.messageNodes.map((node: MessageNode): MessageNode => {
     let nodeChanged: boolean = false;
     const nextMsgs: UIMessage[] = node.messages.map((msg: UIMessage): UIMessage => {
-      const refReactions: MessageReactions | undefined = refById.get(msg.id);
-      if (refReactions === undefined) return msg;
-      const merged: MessageReactions | undefined = mergeReactionsWithFolded(msg.reactions, refReactions);
+      if (!refById.has(msg.id)) return msg;
+      const merged: MessageReactions | undefined = refById.get(msg.id);
       if (merged === msg.reactions) return msg;
       if (msg.reactions !== undefined
         && merged !== undefined
         && msg.reactions.user?.emoji === merged.user?.emoji
         && msg.reactions.user?.seq === merged.user?.seq
+        && msg.reactions.user?.updatedAtMs === merged.user?.updatedAtMs
         && msg.reactions.agent?.emoji === merged.agent?.emoji
-        && msg.reactions.agent?.seq === merged.agent?.seq) {
+        && msg.reactions.agent?.seq === merged.agent?.seq
+        && msg.reactions.agent?.updatedAtMs === merged.agent?.updatedAtMs) {
         return msg;
       }
       nodeChanged = true;

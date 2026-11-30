@@ -225,8 +225,9 @@ export struct AmberPersonaMedallion {
   }
 
   private syncStaticAvatarCacheAsync(): void {
-    const sprite: boolean = this.previewPreset.length > 0 ? this.previewSpriteSheet : this.avatarSpriteStore;
-    const uri: string = sprite ? '' : this.activeAvatarUri();
+    const gen: number = ++this.staticLoadGeneration;
+    const isPreview: boolean = this.previewPreset.length > 0 || this.customAvatarUri.trim().length > 0;
+    const uri: string = this.avatarSpriteStore || isPreview ? '' : this.avatarUriStore.trim();
     if (uri.length === 0) {
       this.staticAvatarReady = false;
       return;
@@ -235,12 +236,12 @@ export struct AmberPersonaMedallion {
       this.staticAvatarReady = true;
       return;
     }
-    const gen: number = ++this.staticLoadGeneration;
+    this.staticAvatarReady = false;
     this.decodeImageSource(uri).then(async (source: image.ImageSource | null): Promise<void> => {
       if (source === null) return;
       try {
         const pm: image.PixelMap = await source.createPixelMap();
-        if (!this.mounted || gen !== this.staticLoadGeneration || this.activeAvatarUri() !== uri) {
+        if (!this.mounted || gen !== this.staticLoadGeneration || this.avatarUriStore.trim() !== uri) {
           try { await pm.release(); } catch (_e) {}
           return;
         }

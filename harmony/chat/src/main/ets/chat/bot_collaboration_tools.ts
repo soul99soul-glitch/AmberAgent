@@ -129,22 +129,20 @@ export const extractRelayHopFromMessages = (messages: UIMessage[]): number => {
   for (let i: number = messages.length - 1; i >= 0; i--) {
     const msg: UIMessage = messages[i];
     if (msg.role !== 'user') continue;
-    let maxHop: number = 0;
-    for (const part of msg.parts) {
-      if (part.type !== 'text' || part.metadata === null) continue;
-      const raw: JsonValue | undefined = part.metadata[BOT_RELAY_HOP_METADATA_KEY];
-      if (typeof raw === 'number' && Number.isFinite(raw) && raw > maxHop) {
-        maxHop = Math.floor(raw);
-      } else if (typeof raw === 'string') {
-        const parsed: number = Number(raw);
-        if (Number.isFinite(parsed) && parsed > maxHop) {
-          maxHop = Math.floor(parsed);
-        }
-      }
-    }
-    return Math.max(0, maxHop);
+    return extractRelayHopFromParts(msg.parts);
   }
   return 0;
+};
+
+export const extractRelayHopFromParts = (parts: UIMessagePart[]): number => {
+  let maxHop: number = 0;
+  for (const part of parts) {
+    if (part.type !== 'text' || part.metadata === null) continue;
+    const raw: JsonValue | undefined = part.metadata[BOT_RELAY_HOP_METADATA_KEY];
+    const hop: number = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : 0;
+    if (Number.isFinite(hop) && hop > maxHop) maxHop = Math.floor(hop);
+  }
+  return maxHop;
 };
 
 export interface BotCollaborationCoordinatorDeps {
@@ -499,6 +497,13 @@ export class BotCollaborationCoordinator {
         }
 
         const mainConvId: string = this.deps.getMainConversationId();
+        if (conversationId !== mainConvId && this.deps.specialistBotStore.findByConversationId(conversationId) === null) {
+          return textJsonResult({
+            ok: false,
+            error: 'sender_not_found',
+            message: '只有主对话和当前专职 Bot 可以发送协作消息。',
+          });
+        }
         const mainName: string = this.mainPersonaDisplayName();
         const targetBot: SpecialistBot | null = this.deps.specialistBotStore.findByIdOrName(targetRaw);
         const targetIsMain: boolean = targetBot === null

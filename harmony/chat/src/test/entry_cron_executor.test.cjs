@@ -37,11 +37,15 @@ const text = value => chunk([{ type: 'text', text: value, metadata: null }]);
 const toolCall = name => chunk([{ type: 'tool', toolCallId: `cron-${name}`, toolName: name,
   input: '{}', output: [], approvalState: { type: 'auto' }, metadata: null }]);
 
-const harness = async ({ script = [text('completed')], existing = false, onStream } = {}) => {
+const harness = async ({
+  script = [text('completed')], existing = false, onStream, targetBot = false, projectFailure = false,
+} = {}) => {
   const domain = await import('../main/ets/index.ts');
   const events = [], requests = [], saved = [], toolSignals = [];
-  const task = { id: 'task', title: 'Cron fixture', prompt: '检查任务',
-    conversationId: existing ? 'existing' : '' };
+  const botStore = new domain.SpecialistBotStore();
+  const bot = targetBot ? await botStore.create({ name: 'Finance Bot', instructions: 'bot-only-instruction' }) : null;
+  const task = { id: 'task', title: 'Cron fixture', prompt: '检查任务', runCount: 1,
+    conversationId: existing ? 'existing' : '', targetBotId: bot?.id };
   const repository = domain.createMemoryConversationRepository();
   if (existing) await repository.save(domain.makeConversation('existing', [], {
     assistantId: 'assistant', autoApproveToolCalls: true,
@@ -86,17 +90,62 @@ const harness = async ({ script = [text('completed')], existing = false, onStrea
     notifyCronFailed: (...args) => events.push(['failed', ...args]),
     getChatRepository: () => store,
     resolveChatRuntime: async id => { events.push(['runtime', id]); return runtime; },
-    getChatKvStore: () => ({}), loadSearchPrefs: async () => ({ enableWebSearch: false }),
-    loadAgentRuntimeSnapshot: async () => ({ maxToolLoopSteps: 128 }),
+    getChatKvStore: () => domain.createMemoryKeyValueStore(),
+    loadSearchPrefs: async () => ({ enableWebSearch: false }),
+    loadAgentRuntimeSnapshot: async () => ({ maxToolLoopSteps: 128, agentSoulMarkdown: 'Execution rules' }),
+    getSpecialistBotStore: () => botStore,
+    hydrateMainConversationId: async () => targetBot ? 'main' : '',
+    ensureBotTargetConversation: async id => {
+      if (!(await store.getById(id))) await store.save(domain.makeConversation(id));
+    },
+    mutateStoredConversation: async (id, update) => {
+      if (projectFailure) throw new Error('projection write failure');
+      const next = update(await store.getById(id));
+      if (next) await store.save(next);
+      return next;
+    },
     ensureSearchSdk() {}, initMcpManager: async () => {},
     getWorkspaceManager: () => ({}), getToolActivityStore: () => ({}),
     createWorkspaceTools: () => [readTool, writeTool], getMcpManager: () => ({}),
     createMcpServerTools: () => [],
     createTimeTool: () => domain.createTimeTool(() => new Date('2026-10-18T00:00:00Z')),
   };
-  return { domain, task, events, requests, saved, toolSignals, repository, params,
+  return { domain, task, events, requests, saved, toolSignals, repository, params, botStore, bot,
     execute: loadExecutor(host) };
 };
+
+test('Entry Cron initializes a never-opened Bot, projects once and increments unread once', async () => {
+  const h = await harness({ targetBot: true, script: [text('First result'), text('Repeated result')] });
+  assert.equal(await h.repository.getById(h.bot.conversationId), null);
+  await h.execute('task');
+  await h.execute('task');
+  assert.ok(h.requests[0].messages.some(message => h.domain.toText(message).includes('bot-only-instruction')));
+  const projected = h.domain.currentMessages(await h.repository.getById(h.bot.conversationId));
+  assert.equal(projected.length, 1);
+  assert.match(h.domain.toText(projected[0]), /First result/);
+  assert.equal(h.botStore.findById(h.bot.id).unreadCount, 1);
+});
+
+test('Entry Cron falls back to main and excludes the deleted Bot’s previous run history', async () => {
+  const h = await harness({ existing: true, targetBot: true });
+  const d = h.domain;
+  await h.repository.save(d.makeConversation('existing', [d.toMessageNode(d.makeUserMessage('old-bot-history'))]));
+  await h.repository.save(d.makeConversation('main', [d.toMessageNode(d.makeUserMessage('main-history'))]));
+  await h.botStore.delete(h.bot.id);
+  await h.execute('task');
+  const input = h.requests[0].messages.map(d.toText).join('\n');
+  assert.match(input, /main-history/);
+  assert.doesNotMatch(input, /old-bot-history|bot-only-instruction/);
+  assert.equal(d.currentMessages(await h.repository.getById('main')).filter(d.isLocalProactiveResult).length, 1);
+  assert.equal(d.toText(d.currentMessages(await h.repository.getById('existing'))[0]), 'old-bot-history');
+});
+
+test('Entry Cron does not report completion when the target write fails', async () => {
+  const h = await harness({ targetBot: true, projectFailure: true });
+  await assert.rejects(h.execute('task'), /projection write failure/);
+  assert.equal(h.events.some(event => event[0] === 'completed'), false);
+  assert.equal(h.botStore.findById(h.bot.id).unreadCount, 0);
+});
 
 test('Entry Cron runs the real tool loop, forwards its signal and persists the completed conversation', async () => {
   const h = await harness({ script: [toolCall('get_time_info'), toolCall('file_read'), text('time checked')] });
@@ -105,7 +154,8 @@ test('Entry Cron runs the real tool loop, forwards its signal and persists the c
   assert.equal(h.requests.length, 3, 'Both tool results must reach a following model turn');
   assert.deepEqual(h.toolSignals, [signal], 'The executing workspace tool receives the owning run signal');
   for (const request of h.requests) {
-    assert.equal(request.signal, signal);
+    assert.ok(request.signal);
+    assert.equal(request.signal.aborted, false);
     assert.ok(request.params.tools.some(tool => tool.name === 'get_time_info'));
     for (const key of ['model', 'temperature', 'topP', 'maxTokens', 'reasoningLevel', 'customBody']) {
       assert.deepEqual(request.params[key], h.params[key], `Step provider retains ${key}`);
@@ -160,7 +210,7 @@ test('Entry Cron cancellation after a model tool call prevents execution and com
   const controller = new AbortController();
   const h = await harness({ script: [toolCall('file_read')], onStream: () => controller.abort() });
   await assert.rejects(h.execute('task', controller.signal), /Cron run cancelled/);
-  assert.equal(h.requests[0].signal, controller.signal);
+  assert.equal(h.requests[0].signal.aborted, true);
   assert.equal(h.toolSignals.length, 0);
   assert.equal(h.requests.length, 1);
   assert.deepEqual(h.events.map(event => event[0]), ['begin', 'running', 'runtime', 'release']);

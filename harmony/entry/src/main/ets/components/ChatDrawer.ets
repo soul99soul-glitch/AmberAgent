@@ -278,28 +278,7 @@ export struct ChatDrawer {
               .padding({ left: 4, right: 2 })
               .alignItems(VerticalAlign.Center)
 
-              if (this.specialistBots.length === 0) {
-                Row({ space: 10 }) {
-                  Text('可按需创建专职小 Bot，独立对话并行处理')
-                    .fontSize(12.5)
-                    .fontColor(INK3)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
-                  Icon({ name: 'plus', iconSize: 13, color: this.accentColorStore })
-                }
-                .width('100%')
-                .height(44)
-                .padding({ left: 14, right: 14 })
-                .borderRadius(16)
-                .backgroundColor(SURFACE)
-                .border({ width: 0.75, color: LINE })
-                .alignItems(VerticalAlign.Center)
-                .onClick((): void => {
-                  this.onDismiss();
-                  this.onCreateBot();
-                })
-              } else {
+              if (this.specialistBots.length > 0) {
                 Column() {
                   ForEach(this.specialistBots, (bot: SpecialistBot, idx: number): void => {
                     Column() {
@@ -526,6 +505,7 @@ export struct ChatDrawer {
           .width('100%')
           .padding({ left: 20, right: 20, top: 10, bottom: this.navBarHeight + 28 })
         }
+        .align(Alignment.TopStart)
         .layoutWeight(1)
         .scrollBar(BarState.Off)
       }

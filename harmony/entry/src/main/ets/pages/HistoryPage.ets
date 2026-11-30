@@ -295,7 +295,8 @@ struct HistoryPage {
               }
               .width('100%')
             }
-          }, (g: HistoryGroup): string => g.date)
+          }, (g: HistoryGroup): string => `${g.date}:${g.items.map((item: ConversationSummary): string =>
+            `${item.id}:${item.updateAt}:${item.title}`).join('|')}`)
           if (this.messageHits.length > 0) {
             ListItem() {
               Column() {
@@ -328,7 +329,8 @@ struct HistoryPage {
                     if (idx < this.messageHits.length - 1) {
                       Divider().color(LINE).strokeWidth(0.5).margin({ left: 16 })
                     }
-                  }, (hit: MessageSearchHit, idx: number): string => `${hit.conversationId}-${idx}`)
+                  }, (hit: MessageSearchHit): string =>
+                    `${hit.conversationId}:${hit.conversationTitle}:${hit.snippet}`)
                 }
                 .width('calc(100% - 32vp)')
                 .margin({ left: 16, right: 16 })

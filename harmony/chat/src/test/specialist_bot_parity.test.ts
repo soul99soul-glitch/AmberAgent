@@ -61,6 +61,48 @@ const parseToolPayload = (parts: UIMessagePart[]): JsonObject => {
 
 // ===== 1. SpecialistBotStore =====
 
+test('SpecialistBotStore preserves the backing file on a failed read and retries hydration', async () => {
+  let raw: string | null = null;
+  let failRead = false;
+  const persistence: SpecialistBotPersistencePort = {
+    read: async () => {
+      if (failRead) throw new Error('read failed');
+      return raw;
+    },
+    writeAtomic: async value => { raw = value; },
+  };
+  const seed = await new SpecialistBotStore({ persistence }).create({ name: 'Existing', instructions: 'Keep me' });
+  const saved = raw;
+  const store = new SpecialistBotStore({ persistence });
+  failRead = true;
+  await assert.rejects(store.create({ name: 'New', instructions: 'New' }), /read failed/);
+  assert.equal(raw, saved);
+  failRead = false;
+  raw = '{"bots":';
+  await assert.rejects(store.create({ name: 'New', instructions: 'New' }), /保留原文件/);
+  assert.equal(raw, '{"bots":');
+  raw = saved;
+  await store.ensureLoaded();
+  assert.equal(store.findById(seed.id)?.name, 'Existing');
+});
+
+test('SpecialistBotStore does not mark a hidden conversation read after hydration', async () => {
+  let raw: string | null = null;
+  const persistence: SpecialistBotPersistencePort = {
+    read: async () => raw,
+    writeAtomic: async value => { raw = value; },
+  };
+  const first = new SpecialistBotStore({ persistence });
+  const bot = await first.create({ name: 'Bot', instructions: 'Role' });
+  await first.recordIncomingReply({ conversationId: bot.conversationId, preview: 'Unread' });
+  const reopened = new SpecialistBotStore({ persistence });
+  const pending = reopened.setActiveViewedConversation(bot.conversationId);
+  reopened.clearActiveViewedConversation(bot.conversationId);
+  await pending;
+  assert.equal(reopened.activeViewedConversationId(), null);
+  assert.equal(reopened.findById(bot.id)?.unreadCount, 1);
+});
+
 test('SpecialistBotStore: atomic write before state mutation, validation, unread & out-of-order protection', async () => {
   let persistedRaw: string | null = null;
   let failNextWrite: boolean = false;

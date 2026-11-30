@@ -334,7 +334,8 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             ...ports.createSoulTools().filter((t: AgentTool): boolean =>
                 seed.specialistBot === null || seed.specialistBot === undefined || t.name !== 'agent_soul_update'),
             ...(ports.createBotTools !== undefined
-                ? ports.createBotTools(ctx.conversationId, extractRelayHopFromMessages(currentMessages(conversation)))
+                ? ports.createBotTools(ctx.conversationId,
+                    ctx.openingRelayHop ?? extractRelayHopFromMessages(currentMessages(conversation)))
                 : []),
             createMessageReactionTool(async (targetMessageId: string | null, emoji: string | null): Promise<LocalMessageReactionResult> => {
                 let outcome: LocalMessageReactionResult = {

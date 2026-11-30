@@ -195,7 +195,7 @@ import {
 } from '../components/chat/SpecialistBotEditorSheet.ets';
 import {
   APP_STORAGE_MAIN_CONVERSATION_ID, APP_STORAGE_SPECIALIST_BOTS_EPOCH,
-  ensureSpecialistBotConversation, getMainConversationIdSync, getSpecialistBotStore,
+  ensureBotTargetConversation, getMainConversationIdSync, getSpecialistBotStore,
   hydrateMainConversationId, hydrateSpecialistBotStore, setMainConversationId, syncCachedMainSoulState,
 } from '../platform_impl/SpecialistBotRuntime.ets';
 import {
@@ -329,6 +329,8 @@ struct ChatPage {
   @State embodimentSheetOpen: boolean = false;
   @State botEditorOpen: boolean = false;
   @State editingSpecialistBot: SpecialistBot | null = null;
+  private suspendedMainFollowupId: string = '';
+  private viewedBotConversationId: string | null = null;
   @State turnStepsSheetOpen: boolean = false;
   @State turnStepsTitle: string = '';
   @State turnStepsTools: UIMessagePartTool[] = [];
@@ -359,8 +361,26 @@ struct ChatPage {
 
   private syncStreamingFrameRate(): void {
     this.presentation.setAppBackgrounded(this.appBackgrounded);
+    const conversationId: string | null = this.presentation.conversation?.id ?? null;
+    if (this.appBackgrounded) {
+      this.clearBotConversationViewed();
+    } else if (conversationId !== null) {
+      this.markBotConversationViewed(conversationId);
+    }
     if (this.appBackgrounded) this.resetTopBarMood();
     else this.syncTopBarMood();
+  }
+
+  private markBotConversationViewed(conversationId: string): void {
+    if (this.pageVisible && !this.appBackgrounded) {
+      this.viewedBotConversationId = conversationId;
+      getSpecialistBotStore().setActiveViewedConversation(conversationId).catch((): void => {});
+    }
+  }
+
+  private clearBotConversationViewed(): void {
+    getSpecialistBotStore().clearActiveViewedConversation(this.viewedBotConversationId);
+    this.viewedBotConversationId = null;
   }
   // D-072:agent_runtime 快照(transform 调用时读 = Android settingsFlow.value 语义)
   private agentRuntime: AgentRuntimeSnapshot = defaultAgentRuntimeSnapshot();
@@ -374,7 +394,7 @@ struct ChatPage {
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageAlive = false;
     this.pageVisible = false;
-    getSpecialistBotStore().clearActiveViewedConversation(this.presentation.conversation?.id ?? null);
+    this.clearBotConversationViewed();
     this.resetTopBarMood();
     this.presentation.dispose();
     this.composer.dispose();
@@ -431,7 +451,6 @@ struct ChatPage {
     this.syncStreamingFrameRate();
     if (this.presentation.conversation !== null) {
       this.presentation.attachConversationRun(this.presentation.conversation.id, true);
-      getSpecialistBotStore().setActiveViewedConversation(this.presentation.conversation.id).catch((): void => {});
     }
     this.startGreetTimer();
     this.presentation.refreshRestoredConversation().catch((e: Error): void => {
@@ -483,7 +502,7 @@ struct ChatPage {
     this.clearComposerSuggestions();
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageVisible = false;
-    getSpecialistBotStore().clearActiveViewedConversation(this.presentation.conversation?.id ?? null);
+    this.clearBotConversationViewed();
     this.resetTopBarMood();
     this.homePaneVisible = false;
     this.presentation.hide();
@@ -635,6 +654,7 @@ struct ChatPage {
       },
       isSpecialistBotConversation: (conversationId: string): boolean =>
         getSpecialistBotStore().findByConversationId(conversationId) !== null,
+      mainConversationId: getMainConversationIdSync,
     });
     this.modelContext.start({
       currentConversation: (): Conversation | null => this.presentation.conversation,
@@ -818,12 +838,7 @@ struct ChatPage {
     // 1:1 原型空态 hero:问候句 3.2s 淡入淡出轮换
     this.startGreetTimer();
     // 水合专职 Bot 列表与主会话 ID（用于协作工具权限与删除回退）
-    hydrateSpecialistBotStore().then((): void => {
-      const curId: string = this.presentation.conversation?.id ?? '';
-      if (this.pageAlive && curId.length > 0) {
-        getSpecialistBotStore().setActiveViewedConversation(curId).catch((): void => {});
-      }
-    }).catch((): void => {});
+    hydrateSpecialistBotStore().catch((): void => {});
     hydrateMainConversationId(getChatKvStore()).catch((): void => {});
     syncCachedMainSoulState(getChatKvStore()).catch((): void => {});
     // 每次进入(含从选择器返回)刷新模型标签
@@ -905,6 +920,11 @@ struct ChatPage {
     this.composer.refreshMentionRoles();
     const params = router.getParams() as Record<string, string>;
     const convId: string = params ? (params['conversationId'] ?? '') : '';
+    this.suspendedMainFollowupId = params ? (params['mainFollowupId'] ?? '') : '';
+    if (convId.length > 0 && convId === getMainConversationIdSync() && this.suspendedMainFollowupId.length > 0) {
+      this.cloudDialogue.toggleFollowupTarget(this.suspendedMainFollowupId);
+      this.suspendedMainFollowupId = '';
+    }
     const recipeManualId: string = params ? (params['recipeManualToolCallId'] ?? '') : '';
     const pluginManualId: string = params ? (params['pluginManualToolCallId'] ?? '') : '';
     const manualId: string = recipeManualId.length > 0 ? recipeManualId : pluginManualId;
@@ -913,12 +933,8 @@ struct ChatPage {
     const initialIndexParam: string = params ? (params['initialMessageIndex'] ?? '') : '';
     const initialNodeIdParam: string = params ? (params['nodeId'] ?? '') : '';
     if (convId.length > 0) {
-      getSpecialistBotStore().setActiveViewedConversation(convId).catch((): void => {});
-      hydrateSpecialistBotStore().then((): void => {
-        if (getSpecialistBotStore().findByConversationId(convId) === null && getMainConversationIdSync().length === 0) {
-          setMainConversationId(getChatKvStore(), convId).catch((): void => {});
-        }
-      }).catch((): void => {});
+      this.markBotConversationViewed(convId);
+      setMainConversationId(getChatKvStore(), convId).catch((): void => {});
       this.composer.useExistingConversationDraft();
       const existingRun: ConversationRunSnapshot | null = getConversationRunService().snapshot(convId);
       this.presentation.attachConversationRun(convId);
@@ -1035,10 +1051,8 @@ struct ChatPage {
           }
         }
         const fresh = makeConversation(newId(), [], { assistantId: picked.id });
-        if (getMainConversationIdSync().length === 0) {
-          setMainConversationId(getChatKvStore(), fresh.id).catch((): void => {});
-        }
-        getSpecialistBotStore().setActiveViewedConversation(fresh.id).catch((): void => {});
+        setMainConversationId(getChatKvStore(), fresh.id).catch((): void => {});
+        this.markBotConversationViewed(fresh.id);
         this.presentation.conversation = seedConversationWithPresets(fresh, picked);
         this.presentation.unsavedConversationSeed = this.presentation.conversation;
         getConversationRunService().seedNewConversation(this.presentation.conversation);
@@ -1670,7 +1684,7 @@ struct ChatPage {
     const curId: string = this.presentation.conversation?.id ?? '';
     if (mainId.length > 0 && mainId === curId) return;
     if (mainId.length > 0) {
-      router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: mainId } });
+      this.openBotTargetConversation(mainId);
     } else {
       router.replaceUrl({ url: 'pages/ChatPage' });
     }
@@ -1679,10 +1693,21 @@ struct ChatPage {
   private openSpecialistBotConversation(bot: SpecialistBot): void {
     const curId: string = this.presentation.conversation?.id ?? '';
     if (curId === bot.conversationId) return;
-    ensureSpecialistBotConversation(bot, getChatRepository(), getChatAssistants)
+    this.openBotTargetConversation(bot.conversationId);
+  }
+
+  private openBotTargetConversation(conversationId: string): void {
+    const mainId: string = getMainConversationIdSync();
+    if (conversationId !== mainId && this.presentation.conversation?.id === mainId) {
+      this.suspendedMainFollowupId = this.cloudDialogue.isActiveMode()
+        ? (this.cloudDialogue.followupTargetTask()?.workItemId ?? '') : '';
+    }
+    ensureBotTargetConversation(conversationId, getChatRepository(), getChatAssistants)
       .then((): void => {
         if (!this.pageAlive) return;
-        router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: bot.conversationId } });
+        router.replaceUrl({
+          url: 'pages/ChatPage', params: { conversationId, mainFollowupId: this.suspendedMainFollowupId },
+        });
       })
       .catch((err: Error): void => {
         if (this.pageAlive) this.presentation.errorMsg = err.message;
@@ -1729,16 +1754,14 @@ struct ChatPage {
       tagline: draft.tagline,
       instructions: draft.instructions,
     });
-    await ensureSpecialistBotConversation(created, getChatRepository(), getChatAssistants);
     if (this.pageAlive) {
-      router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: created.conversationId } });
+      this.openSpecialistBotConversation(created);
     }
   }
 
   private async deleteSpecialistBot(bot: SpecialistBot): Promise<void> {
-    const viewingDeleted: boolean = (this.presentation.conversation?.id ?? '') === bot.conversationId;
     await getSpecialistBotStore().delete(bot.id);
-    if (viewingDeleted && this.pageAlive) {
+    if (this.pageAlive && this.presentation.conversation?.id === bot.conversationId) {
       this.openPrimaryMainConversation();
     }
     promptAction.showToast({ message: `已删除「${bot.name}」`, duration: 1500 });
@@ -2099,7 +2122,7 @@ struct ChatPage {
     ChatConversationDrawerView({
       session: this.drawer,
       currentConversationId: this.presentation.conversation?.id ?? '',
-      isViewingMainConversation: this.activeSpecialistBot() === null,
+      isViewingMainConversation: this.presentation.conversation?.id === this.mainConversationIdStore,
       gatewaySummaryText: this.gatewaySummaryLabel(),
       specialistBots: this.specialistBotsSnapshot(),
       runningIds: this.presentation.runningConversationIds,

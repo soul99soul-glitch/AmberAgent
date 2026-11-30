@@ -152,6 +152,7 @@ export interface ChatCloudDialoguePorts {
   onCloudSuggestionEligible?: (events: CloudDialogueEvent[], replyId: string, conversationId: string) => void;
   onRequestRevision?: (prompt: string, card: CloudDialogueCardModel) => void;
   isSpecialistBotConversation?: (conversationId: string) => boolean;
+  mainConversationId?: () => string;
 }
 
 export const formatCloudInputStateBadge = (
@@ -485,6 +486,9 @@ export class ChatCloudDialogueSession {
   private resolveStableConversationId(preferred: string = ''): string {
     const cleanPreferred: string = preferred.trim();
     if (cleanPreferred.length > 0) return cleanPreferred;
+    if (this.isCurrentConversationSpecialistBot()) {
+      return this.ports?.mainConversationId?.() || this.boundConversationId.trim();
+    }
     const currentId: string = this.ports?.currentConversation()?.id?.trim() ?? '';
     if (currentId.length > 0) return currentId;
     return this.boundConversationId.trim();
@@ -1497,6 +1501,7 @@ export class ChatCloudDialogueSession {
     try {
       await this.refreshPendingReceipts();
       const convId: string = this.resolveStableConversationId();
+      if (convId.length === 0 && this.isCurrentConversationSpecialistBot()) return;
       const scope: string = this.scopeKey(this.connection);
       const saved = this.conversationCursors.find((c: DialogueCursor): boolean => c.conversationId === convId);
       const after: number = saved?.cursor ?? 0;

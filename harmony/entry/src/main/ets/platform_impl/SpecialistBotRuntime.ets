@@ -13,6 +13,7 @@ import type {
   KeyValueStore,
   SpecialistBot,
   SpecialistBotPersistencePort,
+  UIMessage,
   UIMessagePart,
 } from '@amber/chat-domain';
 import {
@@ -21,12 +22,15 @@ import {
   PerTargetBotMessageDispatcher,
   SpecialistBotStore,
   defaultAgentSoulState,
+  currentMessages,
   extractProactiveRunReplyText,
+  isLocalProactiveResult,
   makeConversation,
   parseAgentSoulState,
   seedConversationWithPresets,
+  toText,
 } from '@amber/chat-domain';
-import { writeTextFileAtomic } from './AtomicJsonFile.ets';
+import { KeyedAsyncMutex, writeTextFileAtomic } from './AtomicJsonFile.ets';
 import type { ConversationRunService } from './ConversationRunService.ets';
 import type { ConversationTaskRunner, LocalTaskRecord } from './ConversationTaskRunner.ets';
 
@@ -48,13 +52,13 @@ const specialistBotsFilePath = (): string => {
 const createEntrySpecialistBotPersistence = (): SpecialistBotPersistencePort => ({
   read: async (): Promise<string | null> => {
     const path: string = specialistBotsFilePath();
-    if (path.length === 0) return null;
+    if (path.length === 0) throw new Error('设备存储目录尚未就绪，无法读取专职 Bot');
     try {
       const exists: boolean = await fileIo.access(path);
       if (!exists) return null;
       return await fileIo.readText(path);
     } catch {
-      return null;
+      throw new Error('无法读取专职 Bot 数据，已保留原文件');
     }
   },
   writeAtomic: async (raw: string): Promise<void> => {
@@ -103,6 +107,8 @@ export const hydrateMainConversationId = async (kv: KeyValueStore): Promise<stri
   if (existing.length > 0) return existing;
   try {
     const raw: string | null = await kv.get(MAIN_CONVERSATION_KV_KEY);
+    const current: string = getMainConversationIdSync();
+    if (current.length > 0) return current;
     if (raw !== null && raw.trim().length > 0) {
       cachedMainConversationId = raw.trim();
       AppStorage.setOrCreate<string>(APP_STORAGE_MAIN_CONVERSATION_ID, cachedMainConversationId);
@@ -117,7 +123,10 @@ export const hydrateMainConversationId = async (kv: KeyValueStore): Promise<stri
 export const setMainConversationId = async (kv: KeyValueStore, conversationId: string): Promise<void> => {
   const clean: string = conversationId.trim();
   if (clean.length === 0) return;
+  await getSpecialistBotStore().ensureLoaded();
   if (getSpecialistBotStore().findByConversationId(clean) !== null) return;
+  await hydrateMainConversationId(kv);
+  if (getMainConversationIdSync().length > 0) return;
   cachedMainConversationId = clean;
   AppStorage.setOrCreate<string>(APP_STORAGE_MAIN_CONVERSATION_ID, clean);
   await kv.put(MAIN_CONVERSATION_KV_KEY, clean).catch((): void => {});
@@ -155,15 +164,25 @@ export interface EntryBotCollaborationPorts {
 }
 
 let cachedCoordinator: BotCollaborationCoordinator | null = null;
+const targetConversationWrites: KeyedAsyncMutex = new KeyedAsyncMutex();
 
-const ensureTargetConversationExists = async (
+export const ensureBotTargetConversation = async (
   conversationId: string,
-  ports: EntryBotCollaborationPorts,
-): Promise<Conversation> => {
-  const existing: Conversation | null = await ports.repository.getById(conversationId);
+  repository: ConversationRepository,
+  getAssistants: () => Promise<Assistant[]>,
+): Promise<Conversation> => targetConversationWrites.withLock(conversationId, async (): Promise<Conversation> => {
+  const store: SpecialistBotStore = getSpecialistBotStore();
+  await store.ensureLoaded();
+  if (conversationId !== getMainConversationIdSync() && store.findByConversationId(conversationId) === null) {
+    throw new Error('目标专职 Bot 已不存在');
+  }
+  const existing: Conversation | null = await repository.getById(conversationId);
   if (existing !== null) return existing;
-  const assistants: Assistant[] = await ports.getAssistants();
-  const bot: SpecialistBot | null = getSpecialistBotStore().findByConversationId(conversationId);
+  const assistants: Assistant[] = await getAssistants();
+  const bot: SpecialistBot | null = store.findByConversationId(conversationId);
+  if (conversationId !== getMainConversationIdSync() && bot === null) {
+    throw new Error('目标专职 Bot 已不存在');
+  }
   const title: string = bot !== null ? bot.name : '主对话';
   const picked: Assistant | undefined = assistants.length > 0 ? assistants[0] : undefined;
   const fresh: Conversation = makeConversation(conversationId, [], {
@@ -171,8 +190,29 @@ const ensureTargetConversationExists = async (
     title,
   });
   const seeded: Conversation = picked !== undefined ? seedConversationWithPresets(fresh, picked) : fresh;
-  await ports.repository.save(seeded);
+  await repository.save(seeded);
   return seeded;
+});
+
+export const recordSpecialistBotReply = (
+  conversation: Conversation, assistantMessageId?: string,
+): void => {
+  const store: SpecialistBotStore = getSpecialistBotStore();
+  if (store.findByConversationId(conversation.id) === null) return;
+  const messages: UIMessage[] = currentMessages(conversation);
+  const reply: UIMessage | undefined = assistantMessageId === undefined
+    ? messages.filter((message: UIMessage): boolean => !isLocalProactiveResult(message)).pop()
+    : messages.find((message: UIMessage): boolean => message.id === assistantMessageId);
+  if (reply === undefined || reply.role !== 'assistant') return;
+  const preview: string = toText(reply).trim();
+  if (preview.length === 0) return;
+  const createdAt: number = Date.parse(reply.createdAt);
+  store.recordIncomingReply({
+    conversationId: conversation.id,
+    messageId: reply.id,
+    preview,
+    timestampMs: Number.isFinite(createdAt) ? createdAt : Date.now(),
+  }).catch((): void => {});
 };
 
 export const getEntryBotCollaborationCoordinator = (
@@ -182,7 +222,8 @@ export const getEntryBotCollaborationCoordinator = (
   const store: SpecialistBotStore = getSpecialistBotStore();
   const dispatcher: PerTargetBotMessageDispatcher = new PerTargetBotMessageDispatcher(
     async (targetConversationId: string, content: UIMessagePart[]): Promise<BotRelayCompletion> => {
-      const targetConv: Conversation = await ensureTargetConversationExists(targetConversationId, ports);
+      const targetConv: Conversation = await ensureBotTargetConversation(
+        targetConversationId, ports.repository, ports.getAssistants);
       let rawText: string = '';
       for (const p of content) {
         if (p.type === 'text' && p.text.trim().length > 0) {
@@ -198,6 +239,7 @@ export const getEntryBotCollaborationCoordinator = (
         targetConv,
       );
       await runner.waitForTask(task.taskId);
+      if (task.status !== 'completed') return { replyText: null, assistantMessageId: null };
       const updatedConv: Conversation | null = await ports.repository.getById(targetConversationId);
       const replyText: string | null = extractProactiveRunReplyText(updatedConv, task.assistantMessageId);
       return {
@@ -219,22 +261,4 @@ export const getEntryBotCollaborationCoordinator = (
   };
   cachedCoordinator = new BotCollaborationCoordinator(deps);
   return cachedCoordinator;
-};
-
-export const ensureSpecialistBotConversation = async (
-  bot: SpecialistBot,
-  repository: ConversationRepository,
-  getAssistants: () => Promise<Assistant[]>,
-): Promise<Conversation> => {
-  const existing: Conversation | null = await repository.getById(bot.conversationId);
-  if (existing !== null) return existing;
-  const assistants: Assistant[] = await getAssistants();
-  const picked: Assistant | undefined = assistants.length > 0 ? assistants[0] : undefined;
-  const fresh: Conversation = makeConversation(bot.conversationId, [], {
-    assistantId: picked !== undefined ? picked.id : '',
-    title: bot.name,
-  });
-  const seeded: Conversation = picked !== undefined ? seedConversationWithPresets(fresh, picked) : fresh;
-  await repository.save(seeded);
-  return seeded;
 };

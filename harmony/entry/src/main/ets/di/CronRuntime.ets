@@ -3,23 +3,24 @@ import type { AbortSignalLike } from '@amber/deepread-domain';
 import { notifyCronRunning, notifyCronCompleted, notifyCronFailed } from '../platform_impl/NotificationNotifier.ets';
 import { createEntryAbortController } from '../platform_impl/EntryAbortController.ets';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { Conversation, ConversationRepository, KeyValueStore, TextGenerationParams, AgentTool, ChatStreamProvider, ChatToolDefinition, ChatTurnDeps, SpecialistBot } from '@amber/chat-domain';
+import type { Assistant, Conversation, ConversationRepository, KeyValueStore, TextGenerationParams, AgentTool, ChatStreamProvider, ChatToolDefinition, ChatTurnDeps, MessageNode, SpecialistBot, UIMessage } from '@amber/chat-domain';
 import {
     AGENT_SOUL_STORAGE_KEY, parseAgentSoulState, buildAgentSoulPrompt,
     makeTextGenerationParams, McpManager, AgentToolActivityStore, PosixWorkspaceManager, AgentTaskStore, AgentCronManager, asChatStreamProvider, AgentCronTools, runChatTurnWithTools, conversationHasPendingOrUnexecutedTools, createTimeTool, createWorkspaceTools, createSearchTools, loadSearchPrefs, createToolRegistry, filterToolProfile, createMcpServerTools, thinkTagTransformer, regexOutputTransformer,
     formatRecentConversationContext, resolveCronRoutingTarget, extractProactiveRunReplyText,
-    projectLocalProactiveResultToConversation,
+    projectLocalProactiveResultToConversation, currentMessages, isSilentProactiveReply, patchConversation,
 } from '@amber/chat-domain';
 import { createEntryCronPersistencePort, createEntryCronSchedulerPort, AGENT_CRON_EXECUTION_AVAILABLE } from '../platform_impl/AgentCronStore.ets';
 import { loadAgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
 import { beginConversationRun } from '../platform_impl/ConversationRunGuard.ets';
-import { getSpecialistBotStore, hydrateMainConversationId } from '../platform_impl/SpecialistBotRuntime.ets';
+import { ensureBotTargetConversation, getSpecialistBotStore, hydrateMainConversationId } from '../platform_impl/SpecialistBotRuntime.ets';
 import type { ChatRuntime } from './ChatRuntimeContracts.ets';
 const DOMAIN: number = 0x0001;
 const TAG: string = 'DeepRead.Container';
 export interface CronRuntimePorts {
     getChatKvStore: () => KeyValueStore;
     getChatRepository: () => ConversationRepository;
+    getChatAssistants: () => Promise<Assistant[]>;
     resolveChatRuntime: (assistantId?: string, exactModelId?: string, exactProviderId?: string) => Promise<ChatRuntime | null>;
     getWorkspaceManager: () => PosixWorkspaceManager;
     getToolActivityStore: () => AgentToolActivityStore;
@@ -27,7 +28,7 @@ export interface CronRuntimePorts {
     initMcpManager: () => Promise<void>;
     getMcpManager: () => McpManager;
     getAgentTaskStore: () => Promise<AgentTaskStore>;
-    mutateStoredConversation?: (
+    mutateStoredConversation: (
         conversationId: string,
         update: (latest: Conversation) => Conversation | null,
     ) => Promise<Conversation | null>;
@@ -95,7 +96,7 @@ export const createCronRuntime = (ports: CronRuntimePorts): CronRuntime => {
                 ];
                 const tools: AgentTool[] = createToolRegistry(filterToolProfile(availableTools, runtime.assistant.toolProfile).tools).tools();
                 const botStore = getSpecialistBotStore();
-                await botStore.ensureLoaded().catch((): SpecialistBot[] => []);
+                await botStore.ensureLoaded();
                 const mainConvId: string = await hydrateMainConversationId(ports.getChatKvStore());
                 const routingTarget = resolveCronRoutingTarget(
                     task.targetBotId ?? null,
@@ -116,21 +117,32 @@ export const createCronRuntime = (ports: CronRuntimePorts): CronRuntime => {
                     false,
                     routingTarget !== null ? routingTarget.specialistBot : null,
                 );
+                // Preserve the old run archive without feeding a deleted Bot's
+                // messages to the main persona. Isolate before role normalization.
+                const archivedNodes: MessageNode[] = routingTarget?.fellBackToMain === true ? conversation.messageNodes : [];
+                const runConversation: Conversation = archivedNodes.length === 0
+                    ? conversation : patchConversation(conversation, { messageNodes: [] });
                 const deps: ChatTurnDeps = {
                     assistant: runtime.assistant,
                     agentSoul: agentSoulPrompt,
                     inputTransformers: [],
                     outputTransformers: [thinkTagTransformer, regexOutputTransformer],
                     provider: asChatStreamProvider(runtime.api, (): TextGenerationParams => runtime.params),
-                    store: ports.getChatRepository(),
+                    store: {
+                        save: (snapshot: Conversation): Promise<void> => ports.getChatRepository().save(
+                            archivedNodes.length === 0 ? snapshot : patchConversation(snapshot, {
+                                messageNodes: archivedNodes.concat(snapshot.messageNodes),
+                            }),
+                        ),
+                    },
                     contextMessageSize: runtime.contextMessageSize,
                     abortSignal: signal,
                 };
                 const basePrompt: string = `这是定时任务。只能使用当前提供的工具；需要人工审批时停止，不得宣称操作已完成。\n${task.prompt}`;
                 const promptWithContext: string = recentContextSlice !== null && recentContextSlice.length > 0
-                    ? `${basePrompt}\n\n<recent_conversation_context>\n${recentContextSlice}\n</recent_conversation_context>\n（以上为目标会话最近 8 轮只读上下文，仅供参考；如本次检查无实质更新请只回复 NO_REPLY。）`
+                    ? `${basePrompt}\n\n<recent_conversation_context>\n${recentContextSlice}\n</recent_conversation_context>\n（以上为目标会话最近 8 条消息，仅供参考；如本次检查无实质更新请只回复 NO_REPLY。）`
                     : basePrompt;
-                const out = await runChatTurnWithTools(conversation, promptWithContext, deps, {
+                const out = await runChatTurnWithTools(runConversation, promptWithContext, deps, {
                     tools,
                     invocationContext: 'cron',
                     autoApproveTools: false,
@@ -149,7 +161,7 @@ export const createCronRuntime = (ports: CronRuntimePorts): CronRuntime => {
                 });
                 if (signal?.aborted)
                     throw new Error('Cron run cancelled');
-                await ports.getChatRepository().save(out);
+                await deps.store.save(out);
                 if (conversationHasPendingOrUnexecutedTools(out)) {
                     throw new Error('定时任务需要人工审批或未完成工具执行，请打开任务会话处理');
                 }
@@ -157,10 +169,16 @@ export const createCronRuntime = (ports: CronRuntimePorts): CronRuntime => {
                 const finalTarget = resolveCronRoutingTarget(
                     task.targetBotId ?? null,
                     (id: string): SpecialistBot | null => botStore.findById(id),
-                    mainConvId,
+                    await hydrateMainConversationId(ports.getChatKvStore()),
                 );
-                const replyText: string | null = extractProactiveRunReplyText(out);
-                if (finalTarget !== null && replyText !== null && finalTarget.conversationId !== out.id) {
+                const finalMessages: UIMessage[] = currentMessages(out);
+                const lastMessage: UIMessage | undefined = finalMessages[finalMessages.length - 1];
+                const replyText: string | null = out.messageNodes.length > runConversation.messageNodes.length
+                    && lastMessage?.role === 'assistant'
+                    ? extractProactiveRunReplyText(out, lastMessage.id) : null;
+                if (finalTarget !== null && replyText !== null && !isSilentProactiveReply(replyText)
+                    && finalTarget.conversationId !== out.id) {
+                    await ensureBotTargetConversation(finalTarget.conversationId, ports.getChatRepository(), ports.getChatAssistants);
                     const projectionKey: string = `cron:${task.id}:run:${task.runCount}`;
                     let projectedStatus: string = 'rejected';
                     let projectedMessageId: string = '';
@@ -176,19 +194,12 @@ export const createCronRuntime = (ports: CronRuntimePorts): CronRuntime => {
                         projectedMessageId = res.messageId;
                         return res.status === 'inserted' ? res.conversation : null;
                     };
-                    if (ports.mutateStoredConversation !== undefined) {
-                        await ports.mutateStoredConversation(finalTarget.conversationId, applyProjection)
-                            .catch((): null => null);
-                    } else {
-                        const targetConv: Conversation | null = await ports.getChatRepository()
-                            .getById(finalTarget.conversationId)
-                            .catch((): null => null);
-                        if (targetConv !== null) {
-                            const updated: Conversation | null = applyProjection(targetConv);
-                            if (updated !== null) await ports.getChatRepository().save(updated);
-                        }
+                    const saved: Conversation | null = await ports.mutateStoredConversation(
+                        finalTarget.conversationId, applyProjection);
+                    if (saved === null && projectedStatus !== 'already_present') {
+                        throw new Error('无法将定时任务结果写入目标对话');
                     }
-                    if (projectedStatus === 'inserted' && finalTarget.specialistBot !== null) {
+                    if (saved !== null && finalTarget.specialistBot !== null) {
                         await botStore.recordIncomingReply({
                             conversationId: finalTarget.specialistBot.conversationId,
                             preview: replyText,

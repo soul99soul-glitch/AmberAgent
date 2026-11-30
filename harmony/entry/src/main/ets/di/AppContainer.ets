@@ -122,6 +122,7 @@ const capabilities: ToolCapabilityRuntime = createToolCapabilityRuntime({
 const cron: CronRuntime = createCronRuntime({
     getChatKvStore: resources.getChatKvStore,
     getChatRepository: resources.getChatRepository,
+    getChatAssistants: resources.getChatAssistants,
     resolveChatRuntime: (assistantId?: string): Promise<ChatRuntime | null> => resolveChatRuntime(assistantId),
     getWorkspaceManager: capabilities.getWorkspaceManager,
     getToolActivityStore: resources.getToolActivityStore,

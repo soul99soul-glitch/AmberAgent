@@ -140,13 +140,13 @@ export const serializeSpecialistBotsEnvelope = (bots: SpecialistBot[]): string =
 };
 
 export const parseSpecialistBotsEnvelope = (raw: string | null): SpecialistBot[] => {
-  if (raw === null || raw.trim().length === 0) return [];
+  if (raw === null) return [];
   try {
     const parsed: JsonValue = JSON.parse(raw) as JsonValue;
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return [];
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error();
     const root: JsonObject = parsed as JsonObject;
     const rawList: JsonValue | undefined = root['bots'];
-    if (!Array.isArray(rawList)) return [];
+    if (!Array.isArray(rawList)) throw new Error();
     const seenIds: Set<string> = new Set<string>();
     const result: SpecialistBot[] = [];
     for (const item of rawList) {
@@ -174,7 +174,7 @@ export const parseSpecialistBotsEnvelope = (raw: string | null): SpecialistBot[]
     }
     return result;
   } catch {
-    return [];
+    throw new Error('无法读取专职 Bot 数据，已保留原文件');
   }
 };
 
@@ -224,12 +224,8 @@ export class SpecialistBotStore {
     this.loadPromise = this.mutex.withLock(async (): Promise<SpecialistBot[]> => {
       if (this.loaded) return this.list();
       if (this.persistence !== null) {
-        try {
-          const raw: string | null = await this.persistence.read();
-          this.botsState = parseSpecialistBotsEnvelope(raw);
-        } catch {
-          this.botsState = [];
-        }
+        const raw: string | null = await this.persistence.read();
+        this.botsState = parseSpecialistBotsEnvelope(raw);
       }
       this.loaded = true;
       this.emit();
@@ -404,18 +400,18 @@ export class SpecialistBotStore {
   }
 
   async setActiveViewedConversation(conversationId: string | null): Promise<void> {
-    await this.ensureLoaded();
     const clean: string | null = conversationId !== null && conversationId.trim().length > 0
       ? conversationId.trim()
       : null;
+    this.activeViewedConversationIdState = clean;
+    if (clean === null) return;
+    await this.ensureLoaded();
     await this.mutex.withLock(async (): Promise<void> => {
-      this.activeViewedConversationIdState = clean;
-      if (clean !== null) {
-        const idx: number = this.botsState.findIndex(
-          (b: SpecialistBot): boolean => b.conversationId === clean,
-        );
-        await this.markReadAtIndexLocked(idx);
-      }
+      if (this.activeViewedConversationIdState !== clean) return;
+      const idx: number = this.botsState.findIndex(
+        (b: SpecialistBot): boolean => b.conversationId === clean,
+      );
+      await this.markReadAtIndexLocked(idx);
     });
   }
 

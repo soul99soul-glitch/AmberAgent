@@ -15,6 +15,36 @@ const deferred = () => {
 };
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
+test('a new human turn resets relay hops and preserves mid-stream cron results and reaction withdrawals', { timeout: 5000 }, async () => {
+  const f = await serviceFixture(['A']);
+  const d = f.domain;
+  const relay = d.makeUIMessage('user', [{
+    type: 'text', text: 'previous relay', metadata: { [d.BOT_RELAY_HOP_METADATA_KEY]: 2 },
+  }]);
+  const seed = d.makeConversation('A', [d.toMessageNode(relay), d.toMessageNode(d.makeAssistantMessage('Earlier reply'))]);
+  await f.memory.save(d.applyLocalAgentReactionToConversation(seed, relay.id, '👍').conversation);
+  const off = f.service.subscribe('A', () => {});
+  const handle = f.service.send('A', d.makeUserMessage('New human question').parts);
+  const response = await f.providerFor('A').next(0);
+  assert.equal(f.contexts.get('A').at(-1).openingRelayHop, 0);
+  response.emit('Starting');
+  await f.service.mutateStoredConversation('A', latest =>
+    d.applyLocalAgentReactionToConversation(latest, relay.id, null).conversation);
+  await f.service.mutateStoredConversation('A', latest =>
+    d.projectLocalProactiveResultToConversation(latest, {
+      targetConversationId: 'A', sourceConversationId: 'cron', projectionKey: 'cron:test:run:1',
+      taskTitle: 'Morning update', replyText: 'New cron result',
+    }).conversation);
+  response.emit(' and finishing');
+  response.finish();
+  await handle.done;
+  const messages = d.currentMessages(await f.memory.getById('A'));
+  assert.equal(messages.find(message => message.id === relay.id).reactions, undefined);
+  assert.equal(messages.filter(d.isLocalProactiveResult).length, 1);
+  assert.ok(messages.some(message => d.toText(message) === 'Starting and finishing'));
+  off();
+});
+
 test('failed generation commits the latest tail below checkpoint growth threshold', { timeout: 5000 }, async () => {
   const { domain, memory, service, providerFor } = await serviceFixture(['A']);
   const off = service.subscribe('A', () => {});
@@ -297,6 +327,7 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
       makeProviderForStep: () => providerFor(context.conversationId) }) },
     '@kit.PerformanceAnalysisKit': { hilog: {} },
     './AgentRuntimePrefs.ets': {},
+    './SpecialistBotRuntime.ets': { recordSpecialistBotReply() {} },
   };
   const entryCache = new Map();
   const { ConversationRunService } = loadEntry('ConversationRunService.ets', imports, storage, entryCache);

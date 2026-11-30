@@ -712,6 +712,7 @@ test('proactive_message prefers server createdAtMs and Specialist Bot sessions s
   }];
   const h = dialogueHarness(events);
   h.session.ports.isSpecialistBotConversation = (id) => id === 'c2';
+  h.session.ports.mainConversationId = () => 'c1';
   await h.session.refreshConfigAndStart();
 
   // Historical proactive message uses server createdAtMs
@@ -726,6 +727,10 @@ test('proactive_message prefers server createdAtMs and Specialist Bot sessions s
   assert.equal(h.session.isActiveMode(), false);
   assert.equal(h.session.activeExecutionTarget(), 'local');
   assert.equal(h.session.enabled, true);
+  events.push({ ...events[0], seq: 2, id: 'proactive:morning-2', text: 'Another main update' });
+  await h.session.pollOnce();
+  assert.equal(h.messages('c1').length, 2);
+  assert.equal(h.messages('c2').length, 0);
 
   // Switching back to main conversation restores Cloud host
   h.owner = 'c1';

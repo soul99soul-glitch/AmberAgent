@@ -20,6 +20,7 @@ import { EntryAbortController } from './EntryAbortController.ets';
 import { beginConversationRun } from './ConversationRunGuard.ets';
 import { reportGenerationProgress } from './BackgroundGenerationKeepAlive.ets';
 import { GenerationProgressTracker } from './GenerationProgressTracker.ets';
+import { recordSpecialistBotReply } from './SpecialistBotRuntime.ets';
 import {
   ConversationRunService, DetachedConversationContext,
   type DetachedTaskHooks, type PreparedConversationSeed, type ConversationRunSnapshot,
@@ -1374,6 +1375,7 @@ export class ConversationTaskRunner {
         latePayloads.map((payload: PendingFollowupPayload): string => payload.requestId));
 
       task.status = 'completed';
+      if (finalStored !== null) recordSpecialistBotReply(finalStored, task.assistantMessageId);
       const unconsumed: LocalTaskInputRecord[] = this.inputs.filter(
         (input: LocalTaskInputRecord): boolean => input.taskId === task.taskId &&
           input.kind === 'followup' && input.state === 'received' && !lateRequestIds.has(input.requestId));
