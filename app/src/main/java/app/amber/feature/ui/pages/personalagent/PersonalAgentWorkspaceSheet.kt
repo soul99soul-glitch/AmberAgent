@@ -512,20 +512,19 @@ private fun SpecialistBotsSection(
                         val isRunning = runCatching { Uuid.parse(bot.conversationId) }
                             .getOrNull()
                             ?.let { it in runningConversationIds } == true
-                        val subtitle = bot.lastMessagePreview.ifBlank { bot.tagline }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 56.dp)
+                                .heightIn(min = 44.dp)
                                 .clickable { onSelectBot(bot) }
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(11.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Box(contentAlignment = Alignment.BottomEnd) {
                                 Box(
                                     modifier = Modifier
-                                        .size(38.dp)
+                                        .size(32.dp)
                                         .clip(CircleShape)
                                         .background(tokens.bg)
                                         .border(
@@ -535,12 +534,12 @@ private fun SpecialistBotsSection(
                                         ),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(text = bot.avatarEmoji, fontSize = 18.sp)
+                                    Text(text = bot.avatarEmoji, fontSize = 16.sp)
                                 }
                                 if (isRunning) {
                                     Box(
                                         modifier = Modifier
-                                            .size(10.dp)
+                                            .size(9.dp)
                                             .clip(CircleShape)
                                             .background(BotRunningGreen)
                                             .border(1.5.dp, tokens.surface, CircleShape),
@@ -548,47 +547,34 @@ private fun SpecialistBotsSection(
                                 }
                             }
 
-                            Column(
+                            Row(
                                 modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = bot.name,
-                                        color = tokens.ink,
-                                        fontSize = 14.5.sp,
-                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    if (isCurrent) {
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(tokens.accent.copy(alpha = 0.12f))
-                                                .padding(horizontal = 6.dp, vertical = 1.dp),
-                                        ) {
-                                            Text(
-                                                text = stringResource(R.string.personal_agent_drawer_current_badge),
-                                                color = tokens.accentLabel,
-                                                fontSize = 10.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        }
+                                Text(
+                                    text = bot.name,
+                                    color = tokens.ink,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (isCurrent) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(tokens.accent.copy(alpha = 0.12f))
+                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.personal_agent_drawer_current_badge),
+                                            color = tokens.accentLabel,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
-                                }
-                                if (subtitle.isNotBlank()) {
-                                    Text(
-                                        text = subtitle,
-                                        color = tokens.ink3,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
                                 }
                             }
 
@@ -632,7 +618,7 @@ private fun SpecialistBotsSection(
                         }
                         if (index < specialistBots.lastIndex) {
                             HorizontalDivider(
-                                modifier = Modifier.padding(start = 62.dp),
+                                modifier = Modifier.padding(start = 56.dp),
                                 thickness = 0.6.dp,
                                 color = tokens.line,
                             )

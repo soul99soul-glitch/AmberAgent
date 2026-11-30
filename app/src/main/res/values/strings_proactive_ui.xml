@@ -94,6 +94,17 @@
 
     <string name="proactive_center_section_runs">Recent Runs</string>
     <string name="proactive_center_runs_empty">No recent proactive runs.</string>
+    <string name="proactive_center_cloud_settings_title">Cloud follow-up settings</string>
+    <string name="proactive_center_summary_quiet">Quiet %1$s–%2$s</string>
+    <string name="proactive_center_summary_cap">Up to %1$d/day</string>
+    <string name="proactive_center_summary_monitors">%1$d monitors</string>
+    <string name="proactive_center_summary_webhooks">%1$d webhooks</string>
+    <string name="proactive_center_runs_collapsed_title">Diagnostic logs (%1$d)</string>
+    <string name="proactive_run_outcome_delivered">Delivered</string>
+    <string name="proactive_run_outcome_buffered">Digested</string>
+    <string name="proactive_run_outcome_quiet">No alert needed</string>
+    <string name="proactive_run_outcome_failed">Failed</string>
+    <string name="proactive_run_outcome_done">Done</string>
 
     <string name="proactive_center_confirm_delete_title">Confirm deletion</string>
     <string name="proactive_center_confirm_delete_monitor">Delete monitor \"%1$s\"?</string>

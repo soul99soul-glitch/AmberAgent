@@ -94,6 +94,17 @@
 
     <string name="proactive_center_section_runs">最近运行记录</string>
     <string name="proactive_center_runs_empty">暂无最近运行记录。</string>
+    <string name="proactive_center_cloud_settings_title">云端跟进设置</string>
+    <string name="proactive_center_summary_quiet">%1$s–%2$s 免打扰</string>
+    <string name="proactive_center_summary_cap">每日最多 %1$d 次</string>
+    <string name="proactive_center_summary_monitors">%1$d 项监控</string>
+    <string name="proactive_center_summary_webhooks">%1$d 个 Webhook</string>
+    <string name="proactive_center_runs_collapsed_title">排查记录（最近 %1$d 条）</string>
+    <string name="proactive_run_outcome_delivered">已推送</string>
+    <string name="proactive_run_outcome_buffered">并入晨报</string>
+    <string name="proactive_run_outcome_quiet">无需打扰</string>
+    <string name="proactive_run_outcome_failed">执行异常</string>
+    <string name="proactive_run_outcome_done">已完成</string>
 
     <string name="proactive_center_confirm_delete_title">确认删除</string>
     <string name="proactive_center_confirm_delete_monitor">确定删除监控「%1$s」吗？</string>

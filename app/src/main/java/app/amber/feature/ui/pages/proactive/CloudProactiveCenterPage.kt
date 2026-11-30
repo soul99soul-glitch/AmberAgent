@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,6 +25,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -33,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -74,12 +77,16 @@ import app.amber.feature.ui.pages.setting.settingSingleLine
 import app.amber.feature.ui.pages.setting.settingTwoLine
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
+import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.Cloud
 import com.composables.icons.lucide.Github
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.RefreshCw
+import com.composables.icons.lucide.SlidersHorizontal
 import com.composables.icons.lucide.Trash2
+import com.composables.icons.lucide.X
 import org.koin.androidx.compose.koinViewModel
 import java.text.DateFormat
 import java.util.Date
@@ -150,6 +157,7 @@ internal fun CloudProactiveCenterBody(
 
     var pendingDeleteMonitor by remember { mutableStateOf<CloudProactiveMonitorRecord?>(null) }
     var pendingDeleteWebhook by remember { mutableStateOf<CloudProactiveWebhookRecord?>(null) }
+    var showCloudSettingsSheet by remember { mutableStateOf(false) }
 
     Box(modifier = modifier) {
         val listContent: @Composable () -> Unit = {
@@ -233,103 +241,22 @@ internal fun CloudProactiveCenterBody(
 
                 if (summary == null) return@LazyColumn
 
-                item("wakeups") {
-                    WakeupsSection(
-                        wakeups = summary.wakeups,
-                        unsupported = ProactiveFeature.WAKEUPS in state.unsupportedFeatures,
-                        mutatingKeys = state.mutatingKeys,
-                        onCancelWakeup = vm::cancelWakeup,
-                    )
+                if (summary.wakeups.isNotEmpty()) {
+                    item("wakeups") {
+                        WakeupsSection(
+                            wakeups = summary.wakeups,
+                            unsupported = ProactiveFeature.WAKEUPS in state.unsupportedFeatures,
+                            mutatingKeys = state.mutatingKeys,
+                            onCancelWakeup = vm::cancelWakeup,
+                        )
+                    }
                 }
 
-                item("restraint") {
-                    RestraintAndPulseSection(
-                        restraint = summary.restraint,
-                        quietStartDraft = state.quietStartDraft,
-                        quietEndDraft = state.quietEndDraft,
-                        pulseTimeDraft = state.pulseTimeDraft,
-                        scheduleValidationError = state.scheduleValidationError,
-                        restraintUnsupported = ProactiveFeature.RESTRAINT in state.unsupportedFeatures,
-                        p2Unsupported = ProactiveFeature.RESTRAINT_P2 in state.unsupportedFeatures,
-                        mutatingKeys = state.mutatingKeys,
-                        onQuietHoursToggle = vm::setQuietHoursEnabled,
-                        onQuietStartChanged = vm::onQuietStartChanged,
-                        onQuietEndChanged = vm::onQuietEndChanged,
-                        onDailyMaxPushesChanged = vm::setDailyMaxPushes,
-                        onPulseToggle = vm::setPulseEnabled,
-                        onPulseTimeChanged = vm::onPulseTimeChanged,
-                        onCommitmentToggle = vm::setCommitmentExtractionEnabled,
-                        onSaveTimes = vm::saveScheduleTimes,
+                item("cloud_settings_entry") {
+                    CloudProactiveSettingsEntryCard(
+                        summary = summary,
+                        onOpen = { showCloudSettingsSheet = true },
                     )
-                }
-
-                item("heartbeat") {
-                    CloudHeartbeatSettingsCard(
-                        restraint = summary.restraint,
-                        heartbeatAvailable = ProactiveFeature.HEARTBEAT !in state.unsupportedFeatures,
-                        autoReactionAvailable = ProactiveFeature.AUTO_REACTION !in state.unsupportedFeatures,
-                        customIntervalDraft = state.heartbeatCustomIntervalDraft,
-                        digsDraft = state.heartbeatDigsDraft,
-                        tokensDraft = state.heartbeatTokensDraft,
-                        deliveriesDraft = state.heartbeatDeliveriesDraft,
-                        intervalValidationError = state.heartbeatIntervalValidationError,
-                        limitsValidationError = state.heartbeatLimitsValidationError,
-                        busy = state.mutatingKeys.any {
-                            it == "restraint:heartbeatInterval" ||
-                                it == "restraint:heartbeatLimits" ||
-                                it == "restraint:autoReactionsEnabled"
-                        },
-                        onSelectPresetInterval = vm::setHeartbeatIntervalMinutes,
-                        onCustomIntervalChanged = vm::onHeartbeatCustomIntervalChanged,
-                        onApplyCustomInterval = vm::applyCustomHeartbeatInterval,
-                        onDigsChanged = vm::onHeartbeatDigsChanged,
-                        onTokensChanged = vm::onHeartbeatTokensChanged,
-                        onDeliveriesChanged = vm::onHeartbeatDeliveriesChanged,
-                        onSaveLimits = vm::saveHeartbeatLimits,
-                        onAutoReactionToggle = vm::setAutoReactionEnabled,
-                    )
-                }
-
-                item("monitors") {
-                    MonitorsSection(
-                        monitors = summary.monitors,
-                        deliveryModeUnsupported = ProactiveFeature.MONITOR_DELIVERY_MODE in state.unsupportedFeatures,
-                        githubCreateUnsupported = ProactiveFeature.CREATE_GITHUB_MONITOR in state.unsupportedFeatures,
-                        mutatingKeys = state.mutatingKeys,
-                        githubRepoInput = state.githubRepoInput,
-                        githubDeliveryMode = state.githubDeliveryMode,
-                        githubValidationError = state.githubValidationError,
-                        creatingGithubMonitor = state.creatingGithubMonitor,
-                        onGithubRepoInputChanged = vm::onGithubRepoInputChanged,
-                        onGithubDeliveryModeChanged = vm::onGithubDeliveryModeChanged,
-                        onSubmitGithubMonitor = vm::submitGithubReleaseMonitor,
-                        onToggleMonitor = vm::setMonitorEnabled,
-                        onChangeDeliveryMode = vm::setMonitorDeliveryMode,
-                        onRequestDeleteMonitor = { pendingDeleteMonitor = it },
-                    )
-                }
-
-                item("webhooks") {
-                    WebhooksSection(
-                        webhooks = summary.webhooks,
-                        unsupported = ProactiveFeature.WEBHOOKS in state.unsupportedFeatures,
-                        mutatingKeys = state.mutatingKeys,
-                        onToggleWebhook = vm::setWebhookEnabled,
-                        onRequestDeleteWebhook = { pendingDeleteWebhook = it },
-                    )
-                }
-
-                item("muted_topics") {
-                    MutedTopicsSection(
-                        mutedTopics = summary.restraint.mutedTopics,
-                        unsupported = ProactiveFeature.UNMUTE in state.unsupportedFeatures,
-                        mutatingKeys = state.mutatingKeys,
-                        onUnmute = vm::unmuteTopic,
-                    )
-                }
-
-                item("recent_runs") {
-                    RecentRunsSection(runs = summary.recentRuns)
                 }
 
                 item("chat_hint") {
@@ -359,6 +286,18 @@ internal fun CloudProactiveCenterBody(
         } else {
             listContent()
         }
+    }
+
+    val activeSummary = state.summary
+    if (showCloudSettingsSheet && activeSummary != null) {
+        CloudProactiveSettingsSheet(
+            state = state,
+            summary = activeSummary,
+            vm = vm,
+            onRequestDeleteMonitor = { pendingDeleteMonitor = it },
+            onRequestDeleteWebhook = { pendingDeleteWebhook = it },
+            onDismiss = { showCloudSettingsSheet = false },
+        )
     }
 
     pendingDeleteMonitor?.let { monitor ->
@@ -1172,61 +1111,292 @@ private fun MutedTopicsSection(
 }
 
 @Composable
+private fun CloudProactiveSettingsEntryCard(
+    summary: app.amber.feature.macgateway.CloudProactiveSummary,
+    onOpen: () -> Unit,
+) {
+    val workspace = workspaceColors()
+    val parts = buildList {
+        if (summary.restraint.quietHoursEnabled) {
+            add(
+                stringResource(
+                    R.string.proactive_center_summary_quiet,
+                    summary.restraint.quietHoursStart,
+                    summary.restraint.quietHoursEnd,
+                ),
+            )
+        }
+        add(stringResource(R.string.proactive_center_summary_cap, summary.restraint.dailyMaxPushes))
+        if (summary.monitors.isNotEmpty()) {
+            add(stringResource(R.string.proactive_center_summary_monitors, summary.monitors.size))
+        }
+        if (summary.webhooks.isNotEmpty()) {
+            add(stringResource(R.string.proactive_center_summary_webhooks, summary.webhooks.size))
+        }
+    }
+    SettingCardGroup(title = stringResource(R.string.proactive_section_cloud_group)) {
+        item(
+            onClick = onOpen,
+            modifier = Modifier
+                .settingTwoLine()
+                .testTag("proactive-cloud-settings-entry"),
+            leadingContent = { SettingTileIcon(Lucide.SlidersHorizontal) },
+            headlineContent = { Text(stringResource(R.string.proactive_center_cloud_settings_title)) },
+            supportingContent = {
+                Text(
+                    text = parts.joinToString(" · "),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            trailingContent = {
+                Icon(
+                    imageVector = Lucide.ChevronRight,
+                    contentDescription = null,
+                    tint = workspace.faint,
+                    modifier = Modifier.size(16.dp),
+                )
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CloudProactiveSettingsSheet(
+    state: CloudProactiveCenterUiState,
+    summary: app.amber.feature.macgateway.CloudProactiveSummary,
+    vm: ProactiveCenterSession,
+    onRequestDeleteMonitor: (CloudProactiveMonitorRecord) -> Unit,
+    onRequestDeleteWebhook: (CloudProactiveWebhookRecord) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val tokens = LocalAmberTokens.current
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = tokens.bg,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = SettingPageHorizontalInset, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.proactive_center_cloud_settings_title),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = tokens.ink,
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.X,
+                        contentDescription = stringResource(R.string.proactive_detail_close),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(
+                    horizontal = SettingPageHorizontalInset,
+                    vertical = 8.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                state.notice?.let { notice ->
+                    item("sheet_notice") {
+                        NoticeBanner(notice = notice)
+                    }
+                }
+
+                item("sheet_restraint") {
+                    RestraintAndPulseSection(
+                        restraint = summary.restraint,
+                        quietStartDraft = state.quietStartDraft,
+                        quietEndDraft = state.quietEndDraft,
+                        pulseTimeDraft = state.pulseTimeDraft,
+                        scheduleValidationError = state.scheduleValidationError,
+                        restraintUnsupported = ProactiveFeature.RESTRAINT in state.unsupportedFeatures,
+                        p2Unsupported = ProactiveFeature.RESTRAINT_P2 in state.unsupportedFeatures,
+                        mutatingKeys = state.mutatingKeys,
+                        onQuietHoursToggle = vm::setQuietHoursEnabled,
+                        onQuietStartChanged = vm::onQuietStartChanged,
+                        onQuietEndChanged = vm::onQuietEndChanged,
+                        onDailyMaxPushesChanged = vm::setDailyMaxPushes,
+                        onPulseToggle = vm::setPulseEnabled,
+                        onPulseTimeChanged = vm::onPulseTimeChanged,
+                        onCommitmentToggle = vm::setCommitmentExtractionEnabled,
+                        onSaveTimes = vm::saveScheduleTimes,
+                    )
+                }
+
+                item("sheet_heartbeat") {
+                    CloudHeartbeatSettingsCard(
+                        restraint = summary.restraint,
+                        heartbeatAvailable = ProactiveFeature.HEARTBEAT !in state.unsupportedFeatures,
+                        autoReactionAvailable = ProactiveFeature.AUTO_REACTION !in state.unsupportedFeatures,
+                        customIntervalDraft = state.heartbeatCustomIntervalDraft,
+                        digsDraft = state.heartbeatDigsDraft,
+                        tokensDraft = state.heartbeatTokensDraft,
+                        deliveriesDraft = state.heartbeatDeliveriesDraft,
+                        intervalValidationError = state.heartbeatIntervalValidationError,
+                        limitsValidationError = state.heartbeatLimitsValidationError,
+                        busy = state.mutatingKeys.any {
+                            it == "restraint:heartbeatInterval" ||
+                                it == "restraint:heartbeatLimits" ||
+                                it == "restraint:autoReactionsEnabled"
+                        },
+                        onSelectPresetInterval = vm::setHeartbeatIntervalMinutes,
+                        onCustomIntervalChanged = vm::onHeartbeatCustomIntervalChanged,
+                        onApplyCustomInterval = vm::applyCustomHeartbeatInterval,
+                        onDigsChanged = vm::onHeartbeatDigsChanged,
+                        onTokensChanged = vm::onHeartbeatTokensChanged,
+                        onDeliveriesChanged = vm::onHeartbeatDeliveriesChanged,
+                        onSaveLimits = vm::saveHeartbeatLimits,
+                        onAutoReactionToggle = vm::setAutoReactionEnabled,
+                    )
+                }
+
+                item("sheet_monitors") {
+                    MonitorsSection(
+                        monitors = summary.monitors,
+                        deliveryModeUnsupported = ProactiveFeature.MONITOR_DELIVERY_MODE in state.unsupportedFeatures,
+                        githubCreateUnsupported = ProactiveFeature.CREATE_GITHUB_MONITOR in state.unsupportedFeatures,
+                        mutatingKeys = state.mutatingKeys,
+                        githubRepoInput = state.githubRepoInput,
+                        githubDeliveryMode = state.githubDeliveryMode,
+                        githubValidationError = state.githubValidationError,
+                        creatingGithubMonitor = state.creatingGithubMonitor,
+                        onGithubRepoInputChanged = vm::onGithubRepoInputChanged,
+                        onGithubDeliveryModeChanged = vm::onGithubDeliveryModeChanged,
+                        onSubmitGithubMonitor = vm::submitGithubReleaseMonitor,
+                        onToggleMonitor = vm::setMonitorEnabled,
+                        onChangeDeliveryMode = vm::setMonitorDeliveryMode,
+                        onRequestDeleteMonitor = onRequestDeleteMonitor,
+                    )
+                }
+
+                item("sheet_webhooks") {
+                    WebhooksSection(
+                        webhooks = summary.webhooks,
+                        unsupported = ProactiveFeature.WEBHOOKS in state.unsupportedFeatures,
+                        mutatingKeys = state.mutatingKeys,
+                        onToggleWebhook = vm::setWebhookEnabled,
+                        onRequestDeleteWebhook = onRequestDeleteWebhook,
+                    )
+                }
+
+                if (summary.restraint.mutedTopics.isNotEmpty()) {
+                    item("sheet_muted_topics") {
+                        MutedTopicsSection(
+                            mutedTopics = summary.restraint.mutedTopics,
+                            unsupported = ProactiveFeature.UNMUTE in state.unsupportedFeatures,
+                            mutatingKeys = state.mutatingKeys,
+                            onUnmute = vm::unmuteTopic,
+                        )
+                    }
+                }
+
+                if (summary.recentRuns.isNotEmpty()) {
+                    item("sheet_recent_runs") {
+                        RecentRunsSection(runs = summary.recentRuns)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RecentRunsSection(
     runs: List<CloudProactiveRunHistoryEntry>,
 ) {
     val workspace = workspaceColors()
     val type = LocalAmberType.current
-    SettingCardGroup(title = stringResource(R.string.proactive_center_section_runs)) {
-        if (runs.isEmpty()) {
-            rawItem {
-                Text(
-                    text = stringResource(R.string.proactive_center_runs_empty),
-                    style = type.secondary,
-                    color = workspace.muted,
-                    modifier = Modifier.padding(vertical = 8.dp),
+    var expanded by remember { mutableStateOf(false) }
+    val previewRuns = remember(runs) { runs.take(8) }
+
+    SettingCardGroup(title = "") {
+        item(
+            onClick = { expanded = !expanded },
+            modifier = Modifier.settingSingleLine(),
+            headlineContent = {
+                Text(stringResource(R.string.proactive_center_runs_collapsed_title, runs.size))
+            },
+            trailingContent = {
+                Icon(
+                    imageVector = if (expanded) Lucide.ChevronUp else Lucide.ChevronDown,
+                    contentDescription = null,
+                    tint = workspace.faint,
+                    modifier = Modifier.size(16.dp),
                 )
-            }
-            return@SettingCardGroup
-        }
-        runs.forEach { run ->
-            item(
-                modifier = Modifier.settingTwoLine(),
-                headlineContent = {
-                    Text(
-                        text = run.title.ifBlank { run.topicKey.ifBlank { run.id } },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                supportingContent = {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        if (run.summary.isNotBlank()) {
-                            Text(
-                                text = run.summary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        val meta = buildString {
-                            if (run.timestampEpochMs > 0L) append(formatDateTime(run.timestampEpochMs))
-                            if (run.outcome.isNotBlank()) {
-                                if (isNotEmpty()) append(" · ")
-                                append(run.outcome)
+            },
+        )
+        if (expanded) {
+            previewRuns.forEach { run ->
+                item(
+                    modifier = Modifier.settingTwoLine(),
+                    headlineContent = {
+                        Text(
+                            text = run.title.ifBlank { stringResource(R.string.proactive_card_source_agent) },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    supportingContent = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (run.summary.isNotBlank()) {
+                                Text(
+                                    text = run.summary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            val outcomeLabel = humanizeRunOutcome(run.outcome)
+                            val meta = buildString {
+                                if (run.timestampEpochMs > 0L) append(formatDateTime(run.timestampEpochMs))
+                                if (outcomeLabel.isNotBlank()) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append(outcomeLabel)
+                                }
+                            }
+                            if (meta.isNotBlank()) {
+                                Text(
+                                    text = meta,
+                                    style = type.meta,
+                                    color = workspace.faint,
+                                )
                             }
                         }
-                        if (meta.isNotBlank()) {
-                            Text(
-                                text = meta,
-                                style = type.meta,
-                                color = workspace.faint,
-                            )
-                        }
-                    }
-                },
-            )
+                    },
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun humanizeRunOutcome(outcome: String): String = when (outcome.trim().lowercase()) {
+    "" -> ""
+    "delivered", "sent", "notified", "pushed" -> stringResource(R.string.proactive_run_outcome_delivered)
+    "buffered", "digest", "digested" -> stringResource(R.string.proactive_run_outcome_buffered)
+    "suppressed", "skipped", "silent", "noop", "no_change", "unchanged", "ok" ->
+        stringResource(R.string.proactive_run_outcome_quiet)
+    "failed", "error" -> stringResource(R.string.proactive_run_outcome_failed)
+    else -> stringResource(R.string.proactive_run_outcome_done)
 }
 
 @Composable
