@@ -42,6 +42,12 @@ android {
     }
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(
+        rootProject.layout.projectDirectory.file("app/compose_compiler_config.conf")
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Rust JNI build — hand-rolled cargo-ndk invocation.
 // Mirrors the cargoBuildOfficeParsers / cargoBuildRegexTransformer pattern.

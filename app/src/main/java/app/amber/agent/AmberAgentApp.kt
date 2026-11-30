@@ -55,6 +55,7 @@ import app.amber.core.nativepath.NativePathBootstrap
 import app.amber.core.memory.dream.MemoryDreamScheduler
 import app.amber.core.sync.core.SyncArchiveManager
 import app.amber.core.service.ChatService
+import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.core.utils.CrashHandler
 import app.amber.core.utils.DatabaseUtil
 import org.koin.android.ext.android.get
@@ -65,6 +66,16 @@ import org.koin.core.context.startKoin
 
 private const val TAG = "AmberAgentApp"
 private const val DEFERRED_STARTUP_FALLBACK_DELAY_MS = 1_500L
+private const val RETIRED_WORK_CLEANUP_DONE_PREF = "retired_work_cleanup_v1_done"
+private val RETIRED_WORK_TAGS = listOf(
+    "today_board_anchor",
+    "today_board_incremental",
+    "today_board_manual",
+    "today_board_hot_list_periodic",
+    "today_board_hot_list_manual",
+    "deep_read_generate",
+    "novel_workspace_ghostwrite",
+)
 
 class AmberAgentApp : Application() {
     private val postFirstFrameInitStarted = AtomicBoolean(false)
@@ -84,7 +95,9 @@ class AmberAgentApp : Application() {
         super.onCreate()
         ensureFirebaseInitialized()
         startKoin {
-            androidLogger()
+            if (BuildConfig.DEBUG) {
+                androidLogger()
+            }
             androidContext(this@AmberAgentApp)
             modules(appModule, chatModule, memoryModule, iCloudModule, webMountModule, agentRuntimeModule, agentInfraModule, workspaceModule, viewModelModule, dataSourceModule, generationModule, toolExecutionModule, repositoryModule, jevModule)
             if (SyncArchiveManager.hasInterruptedFileRestore(this@AmberAgentApp)) {
@@ -110,7 +123,6 @@ class AmberAgentApp : Application() {
         // Keep the cold-start runtime recovery barrier eager so agent run admission
         // never waits for UI first-frame callbacks.
         recoverInterruptedAgentRuns()
-        cancelRetiredWork()
 
         // Move Remote Config + NativePath switch installation off the main thread;
         // every native switch falls back safely to JVM until installed.
@@ -159,6 +171,13 @@ class AmberAgentApp : Application() {
         // Resolve the heavy ChatService/bubble dependency graph off the main thread,
         // then start the bubble controller loop on Main.immediate.
         startTaskBubbleControllerDeferred()
+
+        // Activate SubAgentDockState after first frame so startKoin stays free of
+        // synchronous Room/SubAgentManager construction on the main thread.
+        activateSubAgentDockDeferred()
+
+        // Cancel retired WorkManager tags once off the main thread.
+        cancelRetiredWorkOnceDeferred()
 
         // install bundled agent skills
         installBuiltinSkills()
@@ -228,18 +247,26 @@ class AmberAgentApp : Application() {
         }
     }
 
-    private fun cancelRetiredWork() {
-        // These tags were persisted by older app versions.
-        val workManager = WorkManager.getInstance(this)
-        listOf(
-            "today_board_anchor",
-            "today_board_incremental",
-            "today_board_manual",
-            "today_board_hot_list_periodic",
-            "today_board_hot_list_manual",
-            "deep_read_generate",
-            "novel_workspace_ghostwrite",
-        ).forEach { workManager.cancelAllWorkByTag(it) }
+    private fun activateSubAgentDockDeferred() {
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching { get<SubAgentDockState>() }
+                .onFailure { Log.w(TAG, "activate SubAgentDockState failed", it) }
+        }
+    }
+
+    private fun cancelRetiredWorkOnceDeferred() {
+        get<AppScope>().launch(Dispatchers.IO) {
+            val prefs = getSharedPreferences(STARTUP_THEME_PREFS_NAME, MODE_PRIVATE)
+            if (prefs.getBoolean(RETIRED_WORK_CLEANUP_DONE_PREF, false)) return@launch
+            runCatching {
+                // These tags were persisted by older app versions.
+                val workManager = WorkManager.getInstance(this@AmberAgentApp)
+                RETIRED_WORK_TAGS.forEach { tag ->
+                    workManager.cancelAllWorkByTag(tag).result.get()
+                }
+                prefs.edit { putBoolean(RETIRED_WORK_CLEANUP_DONE_PREF, true) }
+            }.onFailure { Log.w(TAG, "cancelRetiredWork failed; will retry on next launch", it) }
+        }
     }
 
     private fun registerChatServiceCleanup() {

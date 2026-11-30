@@ -15,7 +15,9 @@ import app.amber.agent.AppScope
 import app.amber.core.settings.prefs.NativePathPrefs
 import app.amber.core.sync.core.SyncCryptoNative
 import app.amber.agent.data.model.nativebridge.RegexNativeSwitch
+import app.amber.agent.data.model.nativebridge.RegexTransformerNative
 import app.amber.feature.ui.components.richtext.nativebridge.MarkdownNativeSwitch
+import app.amber.feature.ui.components.richtext.nativebridge.MarkdownPreprocessNative
 
 /**
  * Wires native-path adapters to user prefs + Remote Config + Crashlytics.
@@ -99,7 +101,33 @@ class NativePathBootstrap(
         RegexNativeSwitch.config = RegexConfigImpl()
         SyncCryptoNative.config = SyncCryptoConfigImpl()
 
+        preloadEnabledNativeLibsAsync()
+
         Log.i(TAG, "NativePath adapters installed (kill_switch=$killSwitchCached)")
+    }
+
+    /**
+     * Preload enabled hot-path Rust JNI `.so` libraries on [Dispatchers.IO] so
+     * short-message main-thread cache misses never pay synchronous `dlopen`.
+     */
+    internal fun preloadEnabledNativeLibsAsync() {
+        if (!scope.isActive) return
+        scope.launch(Dispatchers.IO) {
+            preloadEnabledNativeLibs()
+        }
+    }
+
+    internal fun preloadEnabledNativeLibs() {
+        if (killSwitchCached) return
+        val currentPrefs = prefs.flow.value
+        if (currentPrefs.markdownHtml) {
+            runCatching { MarkdownPreprocessNative.available }
+                .onFailure { Log.w(TAG, "MarkdownPreprocessNative preload failed", it) }
+        }
+        if (currentPrefs.regex) {
+            runCatching { RegexTransformerNative.available }
+                .onFailure { Log.w(TAG, "RegexTransformerNative preload failed", it) }
+        }
     }
 
     /**

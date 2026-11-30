@@ -1,7 +1,10 @@
 package app.amber.feature.ui.components.message
 
 import android.annotation.SuppressLint
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -36,7 +39,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import kotlinx.coroutines.delay
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.ArrowLeft
 import com.composables.icons.lucide.ArrowRight
@@ -44,6 +46,7 @@ import com.composables.icons.lucide.Pause
 import com.composables.icons.lucide.Play
 import app.amber.agent.R
 import app.amber.core.ai.generative.GuizangHtmlDeckValidator
+import app.amber.feature.ui.components.webview.WebViewWarmUp
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -68,6 +71,10 @@ internal fun GuizangHtmlDeckWebView(
     var slideCount by remember { mutableStateOf(0) }
     var lowPower by remember { mutableStateOf(false) }
     val lowPowerState by rememberUpdatedState(lowPower)
+
+    LaunchedEffect(Unit) {
+        WebViewWarmUp.request(context)
+    }
 
     LaunchedEffect(activeWebView, pageReady, generationRevealRequested) {
         val target = activeWebView ?: return@LaunchedEffect
@@ -104,22 +111,6 @@ internal fun GuizangHtmlDeckWebView(
 
     fun runDeckAction(js: String) {
         activeWebView?.evaluateJavascript(js, null)
-    }
-
-    LaunchedEffect(activeWebView, pageReady, isSlideDeck) {
-        if (!pageReady || !isSlideDeck) return@LaunchedEffect
-        while (true) {
-            val target = activeWebView ?: break
-            val nextCount = evaluateJsAwait(target, "window.__getSlideCount && window.__getSlideCount()")
-                ?.toIntOrNull()
-                ?: 0
-            val nextCurrent = evaluateJsAwait(target, "window.__getCurrentSlide && window.__getCurrentSlide()")
-                ?.toIntOrNull()
-                ?: 0
-            slideCount = nextCount
-            currentSlide = nextCurrent.coerceIn(0, (nextCount - 1).coerceAtLeast(0))
-            delay(650)
-        }
     }
 
     DisposableEffect(lifecycleOwner, activeWebView) {
@@ -177,6 +168,16 @@ internal fun GuizangHtmlDeckWebView(
                     settings.blockNetworkLoads = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.setSupportMultipleWindows(false)
+                    if (isSlideDeck) {
+                        addJavascriptInterface(
+                            GuizangDeckSlideBridge { nextCurrent, nextCount ->
+                                val clampedCount = nextCount.coerceAtLeast(0)
+                                slideCount = clampedCount
+                                currentSlide = nextCurrent.coerceIn(0, (clampedCount - 1).coerceAtLeast(0))
+                            },
+                            GUIZANG_DECK_BRIDGE_NAME,
+                        )
+                    }
                     webChromeClient = object : WebChromeClient() {
                         override fun onCreateWindow(
                             view: WebView?,
@@ -297,6 +298,7 @@ internal fun GuizangHtmlDeckWebView(
             activeWebView?.apply {
                 UIGenerationMotion.cancel(this)
                 evaluateJavascript(guizangSetLowPowerModeJs(true), null)
+                if (isSlideDeck) removeJavascriptInterface(GUIZANG_DECK_BRIDGE_NAME)
                 onPause()
                 stopLoading()
                 loadUrl("about:blank")
@@ -305,6 +307,19 @@ internal fun GuizangHtmlDeckWebView(
             activeWebView = null
             onWebViewReady(null)
         }
+    }
+}
+
+private const val GUIZANG_DECK_BRIDGE_NAME = "AmberGuizangDeck"
+
+private class GuizangDeckSlideBridge(
+    private val onSlideStateChanged: (current: Int, count: Int) -> Unit,
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @JavascriptInterface
+    fun onSlideState(current: Int, count: Int) {
+        mainHandler.post { onSlideStateChanged(current, count) }
     }
 }
 
@@ -375,6 +390,26 @@ private fun buildGuizangDeckBootstrapJs(): String = """
     } catch(e) {}
     return window.__currentSlideIndex || window.__amberGuizangCurrent || 0;
   }
+  var lastReportedCurrent = -1;
+  var lastReportedCount = -1;
+  var pendingNotifyTimer = null;
+  function notifyHost(){
+    var total = count();
+    var cur = total ? Math.max(0, Math.min(total - 1, getIndex())) : 0;
+    if (cur === lastReportedCurrent && total === lastReportedCount) return;
+    lastReportedCurrent = cur;
+    lastReportedCount = total;
+    if (window.AmberGuizangDeck && typeof window.AmberGuizangDeck.onSlideState === 'function') {
+      try { window.AmberGuizangDeck.onSlideState(cur, total); } catch(e) {}
+    }
+  }
+  function scheduleNotifyHost(delayMs){
+    if (pendingNotifyTimer) clearTimeout(pendingNotifyTimer);
+    pendingNotifyTimer = setTimeout(function(){
+      pendingNotifyTimer = null;
+      notifyHost();
+    }, delayMs || 80);
+  }
   function applyTheme(slide){
     if (!slide) return;
     var th = slide.dataset && slide.dataset.theme;
@@ -409,6 +444,7 @@ private fun buildGuizangDeckBootstrapJs(): String = """
       });
     }
     applyTheme(slides[n]);
+    notifyHost();
     if (window.__playSlide) setTimeout(function(){ window.__playSlide(n); }, animate ? 450 : 30);
     return true;
   }
@@ -426,17 +462,22 @@ private fun buildGuizangDeckBootstrapJs(): String = """
       try { if (typeof lock !== 'undefined') lock = false; } catch(e) {}
       go(next);
       window.__amberGuizangCurrent = window.__getCurrentSlide();
+      notifyHost();
       return true;
     }
     return setIndex(next, true);
   };
   window.__amberDeckNext = function(){
-    if (window.__pipeAdvance && window.__pipeAdvance()) return 'step';
+    if (window.__pipeAdvance && window.__pipeAdvance()) {
+      scheduleNotifyHost(80);
+      return 'step';
+    }
     var next = window.__getCurrentSlide() + 1;
     if (typeof go === 'function') {
       try { if (typeof lock !== 'undefined') lock = false; } catch(e) {}
       go(next);
       window.__amberGuizangCurrent = window.__getCurrentSlide();
+      notifyHost();
       return true;
     }
     return setIndex(next, true);
@@ -456,7 +497,15 @@ private fun buildGuizangDeckBootstrapJs(): String = """
     var style = document.getElementById('amber-capture-style');
     if (style) style.remove();
   };
+  var initialDeck = deckEl();
+  if (initialDeck) {
+    initialDeck.addEventListener('scroll', function(){ scheduleNotifyHost(80); }, {passive: true});
+  }
+  document.addEventListener('touchend', function(){ scheduleNotifyHost(120); }, {passive: true});
+  document.addEventListener('click', function(){ scheduleNotifyHost(120); }, {passive: true});
+  document.addEventListener('keydown', function(){ scheduleNotifyHost(120); }, {passive: true});
   setIndex(getIndex(), false);
+  notifyHost();
   if (window.lucide && window.lucide.createIcons) window.lucide.createIcons();
   return true;
 })();

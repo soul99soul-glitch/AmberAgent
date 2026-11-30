@@ -66,6 +66,7 @@ import coil3.ImageLoader
 import coil3.compose.setSingletonImageLoaderFactory
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
+import coil3.memory.MemoryCache
 import coil3.network.cachecontrol.CacheControlCacheStrategy
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
@@ -278,6 +279,11 @@ class RouteActivity : FragmentActivity() {
             AmberAgentTheme {
                 setSingletonImageLoaderFactory { context ->
                     ImageLoader.Builder(context)
+                        .memoryCache {
+                            MemoryCache.Builder()
+                                .maxSizePercent(context, 0.20)
+                                .build()
+                        }
                         .crossfade(true)
                         .components {
                             add(OkHttpNetworkFetcherFactory(

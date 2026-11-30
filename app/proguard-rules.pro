@@ -45,3 +45,17 @@
 -keepattributes Signature, InnerClasses, EnclosingMethod
 -keep class com.fasterxml.jackson.** { *; }
 -keep class com.auth0.jwt.** { *; }
+
+# Keep WebView @JavascriptInterface callbacks from R8 shrinking.
+-keepattributes *Annotation*
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+# Keep Rust JNI bridges and native entrypoints across all app/module crates.
+-keepclasseswithmembers,includedescriptorclasses class app.amber.** {
+    native <methods>;
+}
+
+# QuickJS invokes Java callbacks over JNI by class/method name.
+-keep class com.whl.quickjs.** { *; }

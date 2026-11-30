@@ -80,6 +80,50 @@ class SessionHandle internal constructor(
     var destroyed: Boolean = false
         private set
 
+    @Volatile
+    var paused: Boolean = false
+        private set
+
+    internal fun pauseIfActive() {
+        if (destroyed || paused) return
+        paused = true
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { applyPauseOnMain() }
+        } else {
+            applyPauseOnMain()
+        }
+    }
+
+    internal fun resumeIfPaused() {
+        if (destroyed || !paused) return
+        paused = false
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { applyResumeOnMain() }
+        } else {
+            applyResumeOnMain()
+        }
+    }
+
+    private fun applyPauseOnMain() {
+        if (destroyed || !paused) return
+        runCatching { webView.onPause() }
+            .onFailure { Log.w(TAG, "[$sessionId] webView.onPause failed", it) }
+        val popupsSnapshot = synchronized(popupLock) { popupViews.values.toList() }
+        popupsSnapshot.forEach { popup ->
+            runCatching { popup.onPause() }
+        }
+    }
+
+    private fun applyResumeOnMain() {
+        if (destroyed || paused) return
+        runCatching { webView.onResume() }
+            .onFailure { Log.w(TAG, "[$sessionId] webView.onResume failed", it) }
+        val popupsSnapshot = synchronized(popupLock) { popupViews.values.toList() }
+        popupsSnapshot.forEach { popup ->
+            runCatching { popup.onResume() }
+        }
+    }
+
     /**
      * Load [url] and suspend until `onPageFinished` matches the new load id,
      * or [timeoutMs] elapses. Returns the latest [LoadState] either way.
@@ -162,6 +206,7 @@ class SessionHandle internal constructor(
         )
         try {
             dispatchOnMain(dispatchWithLease, "loadUrl") {
+                resumeIfPaused()
                 installDocumentStartBridge(url)
                 webView.loadUrl(url)
             }
@@ -217,6 +262,7 @@ class SessionHandle internal constructor(
         val deferred = CompletableDeferred<String?>()
         withContext(Dispatchers.Main) {
             dispatchOnMain(dispatchWithLease, "evalRaw") {
+                resumeIfPaused()
                 webView.evaluateJavascript(script) { value -> deferred.complete(value) }
             }
         }
@@ -249,6 +295,7 @@ class SessionHandle internal constructor(
             // expect() and entering Dispatchers.Main must not leak the entry.
             withContext(Dispatchers.Main) {
                 dispatchOnMain(dispatchWithLease, "callBridge") {
+                    resumeIfPaused()
                     webView.evaluateJavascript(script, null)
                 }
             }
@@ -647,6 +694,7 @@ class SessionHandle internal constructor(
         val result = try {
             withContext(Dispatchers.Main) {
                 dispatchOnMain(dispatchWithLease, "callPageFn") {
+                    resumeIfPaused()
                     webView.evaluateJavascript(script, null)
                 }
             }

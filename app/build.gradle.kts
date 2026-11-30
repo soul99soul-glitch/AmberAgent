@@ -271,8 +271,16 @@ android {
             }
         }
         create("graphite") {
-            initWith(getByName("debug"))
-            matchingFallbacks.add("debug")
+            initWith(getByName("release"))
+            matchingFallbacks.add("release")
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            isProfileable = true
+            isMinifyEnabled = true
+            isShrinkResources = true
+            (this as ExtensionAware).extensions.configure<CrashlyticsExtension>("firebaseCrashlytics") {
+                mappingFileUploadEnabled = false
+            }
             applyAmberUiBuildConfig("")
         }
         if (chatPerfFixtureEnabled) {

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.webkit.ConsoleMessage
@@ -15,6 +16,10 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
+import app.amber.feature.ui.components.webview.WebViewWarmUp
 import app.amber.feature.webmount.core.WebMountWebViewCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +65,11 @@ class WebViewPool(
     private val bridgeBootstrapJs: String by lazy { loadBridgeBootstrap() }
     @Volatile
     private var bridgeBootstrapError: Throwable? = null
+    private val processLifecycleObserver = LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_STOP) {
+            pauseIdleSessions()
+        }
+    }
 
     init {
         if (webContentsDebugging) {
@@ -69,6 +79,33 @@ class WebViewPool(
                 Log.w(TAG, "setWebContentsDebuggingEnabled failed", e)
             }
         }
+        registerProcessLifecycleObserver()
+    }
+
+    private fun registerProcessLifecycleObserver() {
+        val register = {
+            runCatching {
+                ProcessLifecycleOwner.get().lifecycle.addObserver(processLifecycleObserver)
+            }.onFailure { error ->
+                Log.d(TAG, "ProcessLifecycleOwner unavailable; skipping background pause observer", error)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            register()
+        } else {
+            runCatching { Handler(Looper.getMainLooper()).post { register() } }
+        }
+    }
+
+    /** Pause all idle (unpinned, unreserved) live sessions so background WebViews stop burning CPU. */
+    internal fun pauseIdleSessions() {
+        val idleHandles = synchronized(lruLock) {
+            sessions.entries.mapNotNull { (id, handle) ->
+                val activeReservation = reservationTokens[id]?.cancelled == false
+                if (!handle.destroyed && id !in pinnedSessions && !activeReservation) handle else null
+            }
+        }
+        idleHandles.forEach { it.pauseIfActive() }
     }
 
     /**
@@ -84,6 +121,7 @@ class WebViewPool(
         reservationToken: String? = null,
     ): SessionHandle {
         assertBridgeReady()
+        WebViewWarmUp.request(appContext)
         try {
             reservationToken?.let { reserve(sessionId, it) }
             val existing = synchronized(lruLock) {
@@ -95,7 +133,12 @@ class WebViewPool(
                     markReservationReusedLocked(sessionId, reservationToken)
                 }
             }
-            if (existing != null) return existing
+            if (existing != null) {
+                if (existing.paused) {
+                    withContext(Dispatchers.Main) { existing.resumeIfPaused() }
+                }
+                return existing
+            }
 
             val stale = removeStaleSession(sessionId)
             if (stale != null) {
@@ -108,7 +151,12 @@ class WebViewPool(
                         markReservationReusedLocked(sessionId, reservationToken)
                     }
                 }
-                if (racedExisting != null) return@withLock racedExisting
+                if (racedExisting != null) {
+                    if (racedExisting.paused) {
+                        withContext(Dispatchers.Main) { racedExisting.resumeIfPaused() }
+                    }
+                    return@withLock racedExisting
+                }
                 val racedStale = removeStaleSession(sessionId)
                 if (racedStale != null) {
                     onSessionDestroyed(sessionId)
@@ -128,6 +176,7 @@ class WebViewPool(
     /** Acquire with a freshly generated id. */
     suspend fun acquireNew(): SessionHandle {
         assertBridgeReady()
+        WebViewWarmUp.request(appContext)
         val id = "wm_" + UUID.randomUUID().toString().substring(0, 12)
         return createLock.withLock {
             createSessionLocked(id)
@@ -136,7 +185,7 @@ class WebViewPool(
 
     /** Keep an owned session out of LRU eviction until its lease is released. */
     fun pin(sessionId: String, leaseId: String? = null) {
-        synchronized(lruLock) {
+        val handleToResume = synchronized(lruLock) {
             val reservation = reservationTokens[sessionId]
             if (leaseId != null && reservation != null) {
                 if (reservation.token != leaseId || reservation.cancelled) return
@@ -148,11 +197,13 @@ class WebViewPool(
             }
             pinnedSessions += sessionId
             leaseId?.let { pinTokens[sessionId] = it }
+            sessions[sessionId]?.takeIf { !it.destroyed && it.paused }
         }
+        handleToResume?.resumeIfPaused()
     }
 
     fun unpin(sessionId: String, leaseId: String? = null) {
-        synchronized(lruLock) {
+        val handleToPause = synchronized(lruLock) {
             if (leaseId != null) {
                 when {
                     pinTokens[sessionId] == leaseId -> {
@@ -172,7 +223,14 @@ class WebViewPool(
                 pinTokens.remove(sessionId)
                 reservationTokens[sessionId]?.cancelled = true
             }
+            val activeReservation = reservationTokens[sessionId]?.cancelled == false
+            if (sessionId !in pinnedSessions && !activeReservation) {
+                sessions[sessionId]?.takeIf { !it.destroyed }
+            } else {
+                null
+            }
         }
+        handleToPause?.pauseIfActive()
     }
 
     /** Look up an existing live session without creating one. */

@@ -36,7 +36,7 @@ import org.koin.dsl.module
 
 val viewModelModule = module {
     single { SubAgentDockLocalizer(settingsStore = get(), providerCatalog = get(), json = get()) }
-    single(createdAtStart = true) {
+    single {
         SubAgentDockState(get(), get(), get<AppScope>(), get<SettingsAggregator>())
     }
     viewModel<ChatVM> { params ->

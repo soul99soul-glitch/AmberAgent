@@ -34,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -89,6 +90,7 @@ import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.message.ChatLiveEntranceRegistry
 import app.amber.feature.ui.components.message.UIGenerationMotion
 import app.amber.feature.ui.components.ui.WorkspaceTopBar
+import app.amber.feature.ui.components.webview.WebViewWarmUp
 import app.amber.feature.ui.theme.LocalDarkMode
 import app.amber.core.utils.writeClipboardText
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -101,12 +103,14 @@ fun MiniAppRunnerPage(
     appId: String,
     repository: MiniAppRepository = koinInject(),
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val loadFailedFallback = stringResource(R.string.miniapp_runner_load_failed)
     var state by remember(appId) { mutableStateOf<MiniAppRunnerState>(MiniAppRunnerState.Loading) }
     var reloadKey by remember(appId) { mutableStateOf(0) }
 
     LaunchedEffect(appId) {
+        WebViewWarmUp.request(context)
         state = MiniAppRunnerState.Loading
         when (val loaded = loadMiniAppRunnerState(loadFailedFallback) { repository.getById(appId) }) {
             MiniAppRunnerLoadState.Missing -> state = MiniAppRunnerState.Missing
@@ -344,11 +348,22 @@ private fun MiniAppWebView(
     val permissions = remember(app.id, app.permissionsJson) {
         runCatching { json.decodeFromString<List<String>>(app.permissionsJson) }.getOrDefault(emptyList()).toSet()
     }
-    val bridgeScript = remember {
-        context.assets.open("miniapp/miniapp_bridge.js").bufferedReader().use { it.readText() }
+    LaunchedEffect(Unit) {
+        WebViewWarmUp.request(context)
     }
-    val shellHtml = remember(context, app.id, app.htmlContent, bridgeScript, sessionToken) {
-        MiniAppShell.inject(context, app.htmlContent, bridgeScript, sessionToken)
+    LaunchedEffect(miniAppSetting.webViewDebugEnabled) {
+        WebView.setWebContentsDebuggingEnabled(miniAppSetting.webViewDebugEnabled)
+    }
+    val shellHtml by produceState<String?>(
+        initialValue = null,
+        key1 = app.id,
+        key2 = app.htmlContent,
+        key3 = sessionToken,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            val bridgeScript = loadMiniAppBridgeScript(context.applicationContext)
+            MiniAppShell.inject(context, app.htmlContent, bridgeScript, sessionToken)
+        }
     }
     val sendGate = remember(context, settingsStore, capabilityFlags, capabilityPermissionStore) {
         createRunnerSendGate(context, settingsStore, capabilityFlags, capabilityPermissionStore)
@@ -429,7 +444,6 @@ private fun MiniAppWebView(
         factory = { ctx ->
             WebView(ctx).apply {
                 webViewRef = this
-                WebView.setWebContentsDebuggingEnabled(miniAppSetting.webViewDebugEnabled)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = false
                 settings.allowFileAccess = false
@@ -540,15 +554,14 @@ private fun MiniAppWebView(
                 )
             }
         },
-        update = {
-            WebView.setWebContentsDebuggingEnabled(miniAppSetting.webViewDebugEnabled)
-        },
     )
 
     LaunchedEffect(webViewRef, shellHtml, reloadKey) {
+        val html = shellHtml ?: return@LaunchedEffect
+        val target = webViewRef ?: return@LaunchedEffect
         pageReady = false
-        UIGenerationMotion.cancel(webViewRef)
-        webViewRef?.loadDataWithBaseURL(MiniAppShell.BASE_URL, shellHtml, "text/html", "utf-8", null)
+        UIGenerationMotion.cancel(target)
+        target.loadDataWithBaseURL(MiniAppShell.BASE_URL, html, "text/html", "utf-8", null)
     }
 
     DisposableEffect(app.id) {
@@ -609,3 +622,13 @@ private suspend fun markRunnerVisit(repository: MiniAppRepository, appId: String
 
 private fun blockedResponse(): WebResourceResponse =
     WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+
+@Volatile
+private var cachedMiniAppBridgeScript: String? = null
+
+private fun loadMiniAppBridgeScript(context: Context): String {
+    cachedMiniAppBridgeScript?.let { return it }
+    val loaded = context.assets.open("miniapp/miniapp_bridge.js").bufferedReader().use { it.readText() }
+    cachedMiniAppBridgeScript = loaded
+    return loaded
+}

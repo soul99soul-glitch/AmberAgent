@@ -50,6 +50,12 @@ android {
     }
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(
+        rootProject.layout.projectDirectory.file("app/compose_compiler_config.conf")
+    )
+}
+
 dependencies {
     implementation(project(":ai"))
     implementation(libs.okhttp)

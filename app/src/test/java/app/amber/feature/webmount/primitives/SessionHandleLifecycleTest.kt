@@ -12,6 +12,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
@@ -84,6 +86,49 @@ class SessionHandleLifecycleTest {
         handle.onPageFinished("https://second.example", null)
 
         assertEquals("page_finished", handle.bridgeInjectionCoverage)
+    }
+
+    @Test
+    fun `pauseIfActive and resumeIfPaused toggle handle pause state and load resumes`() = runTest {
+        val handle = newHandle()
+        assertFalse(handle.paused)
+
+        handle.pauseIfActive()
+        assertTrue(handle.paused)
+
+        val job = launch {
+            handle.loadUrlNoWait("https://example.com")
+        }
+        runCurrent()
+        mainDispatcher.runAll()
+        runCurrent()
+        job.join()
+
+        assertFalse("loadUrlNoWait must resume a paused session before navigating", handle.paused)
+    }
+
+    @Test
+    fun `WebViewPool pauses unpinned sessions and resumes before reuse`() = runTest {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val pool = WebViewPool(appContext = RuntimeEnvironment.getApplication())
+        val handle = pool.acquire("sess-pause-test")
+        assertFalse(handle.paused)
+
+        pool.pin("sess-pause-test", "lease-1")
+        pool.pauseIdleSessions()
+        assertFalse("pinned session must stay active during background sweep", handle.paused)
+
+        pool.unpin("sess-pause-test", "lease-1")
+        assertTrue("unpinned idle session must pause", handle.paused)
+
+        val reused = pool.acquire("sess-pause-test")
+        assertEquals(handle, reused)
+        assertFalse("re-acquiring a paused session must resume it", reused.paused)
+
+        pool.pauseIdleSessions()
+        assertTrue("unpinned session must pause on background sweep", reused.paused)
+
+        pool.destroyAll("test cleanup")
     }
 
     private fun newHandle(): SessionHandle {

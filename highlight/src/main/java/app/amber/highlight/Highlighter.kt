@@ -30,31 +30,31 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 class Highlighter(ctx: Context) {
-    private val executor = Executors.newSingleThreadExecutor()
-
-    init {
-        executor.submit {
-            QuickJSLoader.init()
-
-            context // init context
-        }
-    }
+    private val appContext = ctx.applicationContext ?: ctx
+    private val executorDelegate = lazy { Executors.newSingleThreadExecutor() }
+    private val executor get() = executorDelegate.value
 
     private val script: String by lazy {
-        ctx.resources.openRawResource(R.raw.prism).use {
+        appContext.resources.openRawResource(R.raw.prism).use {
             it.bufferedReader().readText()
         }
     }
 
-    private val context: QuickJSContext by lazy {
+    private val contextDelegate = lazy {
+        QuickJSLoader.init()
         QuickJSContext.create().also {
             it.evaluate(script)
         }
     }
+    private val context: QuickJSContext get() = contextDelegate.value
 
     private val highlightFn by lazy {
         context.globalObject.getJSFunction("highlight")
     }
+
+    /** Visible for verification: true only once the QuickJS fallback executor or context is created. */
+    val isJvmFallbackInitialized: Boolean
+        get() = executorDelegate.isInitialized() || contextDelegate.isInitialized()
 
     /**
      * Phase 2 Step 2: route through [HighlightNativeSwitch] which gates on
@@ -116,7 +116,12 @@ class Highlighter(ctx: Context) {
         }
 
     fun destroy() {
-        executor.submit { context.destroy() }.get()
+        if (!executorDelegate.isInitialized()) return
+        executor.submit {
+            if (contextDelegate.isInitialized()) {
+                context.destroy()
+            }
+        }.get()
         executor.shutdown()
     }
 }
