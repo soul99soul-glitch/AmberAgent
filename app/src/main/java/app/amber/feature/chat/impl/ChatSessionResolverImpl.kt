@@ -37,6 +37,11 @@ import app.amber.core.service.LocalAsyncTaskCoordinator
 import app.amber.core.service.PendingMessageQueue
 import app.amber.core.service.PendingUserMessageDisplayCopy
 import app.amber.core.service.tools.RunToolCatalogFactory
+import app.amber.feature.bot.BotCollaborationCoordinator
+import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.bot.buildSpecialistBotSystemPrompt
+import app.amber.feature.bot.extractRelayHopFromMessages
+import app.amber.feature.prompts.AgentSoulStore
 import kotlinx.coroutines.CancellationException
 import kotlin.uuid.Uuid
 
@@ -52,6 +57,9 @@ class ChatSessionResolverImpl(
     private val errorStore: ChatErrorStore,
     private val toolCatalogFactory: RunToolCatalogFactory,
     private val localAsyncTaskCoordinator: LocalAsyncTaskCoordinator? = null,
+    private val specialistBotStore: SpecialistBotStore? = null,
+    private val agentSoulStore: AgentSoulStore? = null,
+    private val botCollaborationCoordinator: BotCollaborationCoordinator? = null,
 ) : ChatSessionResolver {
 
     override suspend fun resolve(
@@ -136,41 +144,6 @@ class ChatSessionResolverImpl(
             emptyList()
         }
 
-        // Per-run tool surface: identical gates to the legacy loop (capability
-        // audit, recipe runtime, thread graph, JS cell), keyed by this runId.
-        // Step 6: the run's sandbox policy is created here and shared by the
-        // session (kernel -> dispatcher) and the recipe context (nested steps)
-        // so both enforce exactly the same boundary.
-        // v1: default codifies no new restriction; narrowing arrives via
-        // sub-agent payloads.
-        val executionPolicy = app.amber.feature.runtime.ExecutionPolicy.permissive()
-        val toolsStartedAt = if (perfEnabled) System.nanoTime() else 0L
-        val tools = toolCatalogFactory.createKernelRunTools(
-            settings = settings,
-            conversationId = conversationId,
-            runId = runId,
-            conversation = conversation,
-            screenRunId = managedTask?.taskId ?: runId,
-            durablePath = hooks.durable,
-            conversationProvider = { conversationStore.getConversationFlow(conversationId).value },
-            conversationQueueTools = pendingMessageQueue.createTools(
-                conversationId,
-                PendingUserMessageDisplayCopy.from(context),
-            ) + app.amber.core.ai.tools.createMessageReactionTool { targetMessageId, emoji ->
-                conversationStore.applyLocalAgentReaction(
-                    conversationId = conversationId,
-                    targetMessageId = targetMessageId,
-                    emoji = emoji,
-                )
-            },
-            autoApprovedToolNames = hooks.autoApprovedToolNames,
-            events = events,
-            executionPolicy = executionPolicy,
-        )
-        if (perfEnabled) {
-            Log.d("AmberChatPerf", "resolve.tools count=${tools.size} elapsedMs=${(System.nanoTime() - toolsStartedAt) / 1_000_000.0}")
-        }
-
         // Legacy messageRange parity (variant regenerate): generate from a
         // window of the conversation instead of the whole message list.
         val messages = conversation.currentMessages.let { all ->
@@ -187,8 +160,67 @@ class ChatSessionResolverImpl(
             }
         }
 
+        val specialistBot = specialistBotStore?.findByConversationId(conversationId.toString())
+        val effectiveSettings = if (specialistBot != null) {
+            val mainPersonaName = agentSoulStore?.state?.value?.displayName
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: AgentSoulStore.DEFAULT_DISPLAY_NAME
+            val specialistPrompt = buildSpecialistBotSystemPrompt(
+                bot = specialistBot,
+                mainPersonaName = mainPersonaName,
+            )
+            settings.copy(
+                systemPrompt = listOf(settings.systemPrompt, specialistPrompt)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n"),
+            )
+        } else {
+            settings
+        }
+        val currentRelayHop = extractRelayHopFromMessages(messages)
+        val botTools = botCollaborationCoordinator?.createToolsForConversation(
+            conversationId = conversationId,
+            currentHop = currentRelayHop,
+        ).orEmpty()
+
+        // Per-run tool surface: identical gates to the legacy loop (capability
+        // audit, recipe runtime, thread graph, JS cell), keyed by this runId.
+        // Step 6: the run's sandbox policy is created here and shared by the
+        // session (kernel -> dispatcher) and the recipe context (nested steps)
+        // so both enforce exactly the same boundary.
+        // v1: default codifies no new restriction; narrowing arrives via
+        // sub-agent payloads.
+        val executionPolicy = app.amber.feature.runtime.ExecutionPolicy.permissive()
+        val toolsStartedAt = if (perfEnabled) System.nanoTime() else 0L
+        val tools = toolCatalogFactory.createKernelRunTools(
+            settings = effectiveSettings,
+            conversationId = conversationId,
+            runId = runId,
+            conversation = conversation,
+            screenRunId = managedTask?.taskId ?: runId,
+            durablePath = hooks.durable,
+            conversationProvider = { conversationStore.getConversationFlow(conversationId).value },
+            conversationQueueTools = pendingMessageQueue.createTools(
+                conversationId,
+                PendingUserMessageDisplayCopy.from(context),
+            ) + app.amber.core.ai.tools.createMessageReactionTool { targetMessageId, emoji ->
+                conversationStore.applyLocalAgentReaction(
+                    conversationId = conversationId,
+                    targetMessageId = targetMessageId,
+                    emoji = emoji,
+                )
+            } + botTools,
+            autoApprovedToolNames = hooks.autoApprovedToolNames,
+            events = events,
+            executionPolicy = executionPolicy,
+        )
+        if (perfEnabled) {
+            Log.d("AmberChatPerf", "resolve.tools count=${tools.size} elapsedMs=${(System.nanoTime() - toolsStartedAt) / 1_000_000.0}")
+        }
+
         return ChatSession(
-            settings = settings,
+            settings = effectiveSettings,
             model = model,
             messages = messages,
             inputTransformers = buildList {

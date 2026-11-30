@@ -167,6 +167,16 @@ internal fun describeToolActivityNaturally(
         "clipboard_tool" -> "正在查看剪贴板"
         "get_time_info" -> "正在核对时间"
         "react_to_message" -> "正在回应消息"
+        "bot_create" -> "正在创建专职助手"
+        "bot_list" -> "正在查看专职助手"
+        "bot_send_message" -> {
+            val target = arguments.stringField("target")?.trim()
+            if (target.equals("main", ignoreCase = true) || target == "主对话" || target == "主化身") {
+                "正在向主对话汇报"
+            } else {
+                "正在联系专职助手"
+            }
+        }
         "use_skill" -> "正在按流程处理"
         // Terminal / SSH
         "run_shell",

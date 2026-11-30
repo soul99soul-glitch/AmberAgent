@@ -91,11 +91,13 @@ fun ChatMessageAssistantAvatar(
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     var showSoulSheet by remember { mutableStateOf(false) }
     val hostSource = message.dialogueHostSource
+    val activeBotName = app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current?.activeBotDisplayName
     if (message.role == MessageRole.ASSISTANT && (model != null || hostSource != null) && showName) {
-        val displayLabel = resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName, hostSource)
+        val displayLabel = activeBotName?.takeIf { it.isNotBlank() }
+            ?: resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName, hostSource)
         Text(
             text = displayLabel,
-            modifier = modifier.clickable { showSoulSheet = true },
+            modifier = if (activeBotName.isNullOrBlank()) modifier.clickable { showSoulSheet = true } else modifier,
             style = app.amber.feature.ui.pages.chat.resolveAgentPersonaHeaderTextStyle(
                 LocalAmberType.current.meta,
             ),

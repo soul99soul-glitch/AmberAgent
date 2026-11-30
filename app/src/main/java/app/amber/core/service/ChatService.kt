@@ -99,6 +99,7 @@ class ChatService(
     // nullable keeps legacy construction sites and isolated tests unchanged.
     private val restoreWriteGate: SyncRestoreWriteGate? = null,
     val localAsyncTaskCoordinator: LocalAsyncTaskCoordinator? = null,
+    private val botCollaborationCoordinator: app.amber.feature.bot.BotCollaborationCoordinator? = null,
 ) : ConversationAccess {
     val errors: StateFlow<List<ChatError>> = errorStore.errors
 
@@ -621,7 +622,13 @@ class ChatService(
                     targetMessageId = targetMessageId,
                     emoji = emoji,
                 )
-            }
+            } +
+            botCollaborationCoordinator?.createToolsForConversation(
+                conversationId = conversationId,
+                currentHop = app.amber.feature.bot.extractRelayHopFromMessages(
+                    getConversationFlow(conversationId).value.currentMessages,
+                ),
+            ).orEmpty()
 
 }
 

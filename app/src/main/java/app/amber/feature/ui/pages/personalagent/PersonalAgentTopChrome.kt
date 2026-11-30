@@ -6,12 +6,11 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import app.amber.feature.ui.components.ds.AmberGlassRole
-import app.amber.feature.ui.components.ds.amberGlass
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -27,18 +26,19 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -46,21 +46,29 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
+import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.ui.components.ds.AmberGlassRole
+import app.amber.feature.ui.components.ds.amberGlass
 import app.amber.feature.ui.theme.LocalAmberTokens
 import com.composables.icons.lucide.Inbox
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Menu
+import kotlin.math.abs
 
 internal val PersonalAgentTopChromeHeight = 104.dp
+private val UnreadDotRed = Color(0xFFE5484D)
 
 /**
  * Floating 3-piece Personal Agent top bar aligned with iOS & HarmonyOS Amber Duet:
  * - Soft vertical gradient fade from `bg` to transparent (zero hard divider line)
- * - Top-left 44dp circular raised Menu (`≡`) button opening the Workspace bottom sheet
- * - Centered 70dp Persona Medallion + overlapping bottom topic pill
+ * - Top-left 44dp circular raised Menu (`≡`) button opening the Workspace bottom sheet,
+ *   with a restrained red dot when any non-current Specialist Bot has unread replies
+ * - Centered 70dp Persona / Specialist Bot Medallion + overlapping bottom pill
+ *   (supports horizontal swipe to cycle Main ⇄ Specialist Bots + subtle pagination dots when >=1 bot exists)
  * - Top-right 44dp circular raised Artifact Shelf button with optional artifact count badge
  */
 @Composable
@@ -75,18 +83,29 @@ fun PersonalAgentTopChrome(
     onStop: () -> Unit,
     onToggleShelf: () -> Unit,
     modifier: Modifier = Modifier,
+    hasUnreadOtherBots: Boolean = false,
+    activeSpecialistBot: SpecialistBot? = null,
+    botSlotCount: Int = 1,
+    activeBotSlotIndex: Int = 0,
+    onSwipeBot: ((delta: Int) -> Unit)? = null,
 ) {
     val tokens = LocalAmberTokens.current
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val menuA11y = stringResource(R.string.personal_agent_top_menu_a11y)
     val shelfA11y = stringResource(R.string.personal_agent_top_shelf_a11y)
-    val personaA11y = stringResource(R.string.personal_agent_top_persona_a11y)
+    val personaA11y = if (activeSpecialistBot != null) {
+        stringResource(R.string.specialist_bot_top_a11y)
+    } else {
+        stringResource(R.string.personal_agent_top_persona_a11y)
+    }
+    val showBotPagination = botSlotCount > 1
+    val swipeThresholdPx = with(density) { 32.dp.toPx() }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .background(
-                // Slightly translucent at the crest so a scrolling message ghosts under the
-                // chrome instead of being cut by an opaque slab; fully clear by the bottom lip.
                 Brush.verticalGradient(
                     0.0f to tokens.bg.copy(alpha = 0.97f),
                     0.52f to tokens.bg.copy(alpha = 0.92f),
@@ -96,28 +115,66 @@ fun PersonalAgentTopChrome(
             )
             .windowInsetsPadding(WindowInsets.statusBars)
             .padding(horizontal = 16.dp, vertical = 6.dp)
-            .height(PersonalAgentTopChromeHeight - 12.dp),
+            .height(if (showBotPagination) PersonalAgentTopChromeHeight - 4.dp else PersonalAgentTopChromeHeight - 12.dp),
     ) {
-        // Left: 44dp raised circular Menu button
-        FloatingTopCircleButton(
-            onClick = onOpenWorkspace,
-            contentDescription = menuA11y,
+        // Left: 44dp raised circular Menu button + subtle unread red dot for background specialist bots
+        Box(
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(top = 6.dp)
-                .testTag("personal-agent-more"),
+                .padding(top = 6.dp),
         ) {
-            Icon(
-                imageVector = Lucide.Menu,
-                contentDescription = null,
-                tint = tokens.ink,
-                modifier = Modifier.size(19.dp),
-            )
+            FloatingTopCircleButton(
+                onClick = onOpenWorkspace,
+                contentDescription = menuA11y,
+                modifier = Modifier.testTag("personal-agent-more"),
+            ) {
+                Icon(
+                    imageVector = Lucide.Menu,
+                    contentDescription = null,
+                    tint = tokens.ink,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            if (hasUnreadOtherBots) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = (-1).dp, y = 1.dp)
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(UnreadDotRed)
+                        .border(1.5.dp, tokens.bg, CircleShape)
+                        .testTag("personal-agent-unread-dot"),
+                )
+            }
         }
 
-        // Center: 70dp Persona Medallion + overlapping topic pill (-10dp overlap)
+        // Center: 70dp Persona or Specialist Bot Medallion + overlapping pill + optional swipe & pagination dots
+        val centerSwipeModifier = if (showBotPagination && onSwipeBot != null) {
+            Modifier.pointerInput(botSlotCount, activeBotSlotIndex, onSwipeBot) {
+                var cumulativeDrag = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { cumulativeDrag = 0f },
+                    onHorizontalDrag = { _, dragAmount -> cumulativeDrag += dragAmount },
+                    onDragEnd = {
+                        if (abs(cumulativeDrag) >= swipeThresholdPx) {
+                            val delta = if (cumulativeDrag < 0f) 1 else -1
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSwipeBot(delta)
+                        }
+                        cumulativeDrag = 0f
+                    },
+                    onDragCancel = { cumulativeDrag = 0f },
+                )
+            }
+        } else {
+            Modifier
+        }
+
         Box(
-            modifier = Modifier.align(Alignment.TopCenter),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .then(centerSwipeModifier),
             contentAlignment = Alignment.TopCenter,
         ) {
             Box(
@@ -130,10 +187,18 @@ fun PersonalAgentTopChrome(
                     .semantics { contentDescription = personaA11y },
                 contentAlignment = Alignment.Center,
             ) {
-                AmberPersonaMedallion(
-                    diameter = 70.dp,
-                    generating = generating,
-                )
+                if (activeSpecialistBot != null) {
+                    SpecialistBotTopMedallion(
+                        emoji = activeSpecialistBot.avatarEmoji,
+                        diameter = 70.dp,
+                        generating = generating,
+                    )
+                } else {
+                    AmberPersonaMedallion(
+                        diameter = 70.dp,
+                        generating = generating,
+                    )
+                }
             }
 
             TopicCapsulePill(
@@ -145,6 +210,28 @@ fun PersonalAgentTopChrome(
                     .padding(top = 60.dp)
                     .testTag("chat-header-topic"),
             )
+
+            if (showBotPagination) {
+                Row(
+                    modifier = Modifier
+                        .padding(top = 91.dp)
+                        .testTag("personal-agent-bot-dots"),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    repeat(botSlotCount) { index ->
+                        val active = index == activeBotSlotIndex
+                        Box(
+                            modifier = Modifier
+                                .size(if (active) 5.dp else 4.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    tokens.ink.copy(alpha = if (active) 0.52f else 0.18f),
+                                ),
+                        )
+                    }
+                }
+            }
         }
 
         // Right: 44dp raised circular Artifact Shelf button with optional artifact count badge
@@ -191,6 +278,49 @@ fun PersonalAgentTopChrome(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SpecialistBotTopMedallion(
+    emoji: String,
+    diameter: Dp,
+    generating: Boolean,
+) {
+    val tokens = LocalAmberTokens.current
+    val pulseAlpha = if (generating) {
+        val transition = rememberInfiniteTransition(label = "botMedallionPulse")
+        transition.animateFloat(
+            initialValue = 0.28f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "botMedallionRingAlpha",
+        ).value
+    } else {
+        0f
+    }
+
+    Box(
+        modifier = Modifier
+            .size(diameter)
+            .amberGlass(CircleShape, AmberGlassRole.Control, highlighted = generating)
+            .then(
+                if (generating) {
+                    Modifier.border(2.dp, tokens.accent.copy(alpha = pulseAlpha), CircleShape)
+                } else {
+                    Modifier
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = emoji.ifBlank { app.amber.feature.bot.SpecialistBotStore.DEFAULT_AVATAR_EMOJI },
+            fontSize = 30.sp,
+            maxLines = 1,
+        )
     }
 }
 

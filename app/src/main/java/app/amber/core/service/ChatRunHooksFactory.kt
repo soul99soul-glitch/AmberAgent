@@ -79,6 +79,7 @@ class ChatRunHooksFactory(
     private val recapGenerator: ConversationRecapGenerator? = null,
     private val recapStore: ConversationRecapStore? = null,
     private var localAsyncTaskCoordinator: LocalAsyncTaskCoordinator? = null,
+    private val specialistBotStore: app.amber.feature.bot.SpecialistBotStore? = null,
 ) {
     internal fun bindLocalAsyncTaskCoordinator(coordinator: LocalAsyncTaskCoordinator) {
         localAsyncTaskCoordinator = coordinator
@@ -405,6 +406,24 @@ class ChatRunHooksFactory(
                             checkpointConversation = updatedConversation,
                             checkpointLoadState = checkpointLoadState,
                         )
+                        if (specialistBotStore != null &&
+                            specialistBotStore.findByConversationId(conversationId.toString()) != null
+                        ) {
+                            val latestAssistant = finalConversation.currentMessages
+                                .lastOrNull { it.role == MessageRole.ASSISTANT }
+                            val preview = latestAssistant?.parts
+                                ?.filterIsInstance<UIMessagePart.Text>()
+                                ?.joinToString(" ") { it.text.trim() }
+                                ?.trim()
+                                .orEmpty()
+                            if (preview.isNotEmpty()) {
+                                specialistBotStore.recordIncomingReply(
+                                    conversationId = conversationId.toString(),
+                                    preview = preview,
+                                    messageId = latestAssistant?.id?.toString(),
+                                )
+                            }
+                        }
                         cleanupRunResourcesIfDone(conversationId, finalConversation, runId)
                         launchWithConversationReference(conversationId, generationRestoreEpoch) {
                             aiAuxiliaryGenerator.generateTitle(conversationId, finalConversation)

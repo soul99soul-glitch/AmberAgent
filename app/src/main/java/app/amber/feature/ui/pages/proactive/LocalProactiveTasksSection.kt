@@ -87,12 +87,15 @@ import app.amber.core.settings.getCurrentChatModel
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.utils.NotificationUtil
 import app.amber.core.utils.appLocale
+import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.cron.AgentCronManager
 import app.amber.feature.cron.AgentCronTask
 import app.amber.feature.cron.AgentCronTaskStatus
 import app.amber.feature.cron.CronExpression
 import app.amber.feature.cron.CronSchedulePreset
 import app.amber.feature.cron.formatCronScheduleHumanReadable
+import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatConfig
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatDecisionCode
 import app.amber.feature.proactive.heartbeat.LocalHeartbeatScheduler
@@ -150,8 +153,14 @@ internal fun LocalScheduledTasksSection(
     onOpenConversation: (String) -> Unit,
     cronManager: AgentCronManager = koinInject(),
     settingsStore: SettingsAggregator = koinInject(),
+    specialistBotStore: SpecialistBotStore = koinInject(),
+    agentSoulStore: AgentSoulStore = koinInject(),
 ) {
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    val specialistBots by specialistBotStore.bots.collectAsStateWithLifecycle()
+    val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
+    val mainPersonaName = soulState.displayName.trim().ifEmpty { AgentSoulStore.DEFAULT_DISPLAY_NAME }
+    val botsById = remember(specialistBots) { specialistBots.associateBy { it.id } }
     val workspace = workspaceColors()
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
@@ -239,12 +248,18 @@ internal fun LocalScheduledTasksSection(
                             )
                         },
                         supportingContent = {
+                            val boundBot = task.targetBotId?.let { botsById[it] }
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = if (statusSuffix != null) {
-                                        "$humanSchedule · $statusSuffix"
-                                    } else {
-                                        humanSchedule
+                                    text = buildString {
+                                        if (boundBot != null) {
+                                            append("${boundBot.avatarEmoji} ${boundBot.name} · ")
+                                        }
+                                        append(humanSchedule)
+                                        if (statusSuffix != null) {
+                                            append(" · ")
+                                            append(statusSuffix)
+                                        }
                                     },
                                     color = if (task.lastStatus == AgentCronTaskStatus.Failed) {
                                         workspace.red
@@ -291,8 +306,10 @@ internal fun LocalScheduledTasksSection(
     if (showCreateSheet) {
         LocalTaskEditorSheet(
             initialTask = null,
+            specialistBots = specialistBots,
+            mainPersonaName = mainPersonaName,
             onDismiss = { showCreateSheet = false },
-            onSubmit = { title, prompt, expression ->
+            onSubmit = { title, prompt, expression, targetBotId ->
                 scope.launch {
                     cronManager.createTask(
                         title = title,
@@ -300,6 +317,7 @@ internal fun LocalScheduledTasksSection(
                         cronExpression = expression,
                         timezoneId = ZoneId.systemDefault().id,
                         enabled = true,
+                        targetBotId = targetBotId,
                     )
                     showCreateSheet = false
                 }
@@ -310,8 +328,10 @@ internal fun LocalScheduledTasksSection(
     editingTask?.let { task ->
         LocalTaskEditorSheet(
             initialTask = task,
+            specialistBots = specialistBots,
+            mainPersonaName = mainPersonaName,
             onDismiss = { editingTask = null },
-            onSubmit = { title, prompt, expression ->
+            onSubmit = { title, prompt, expression, targetBotId ->
                 scope.launch {
                     cronManager.updateTask(
                         id = task.id,
@@ -319,6 +339,8 @@ internal fun LocalScheduledTasksSection(
                         prompt = prompt,
                         cronExpression = expression,
                         timezoneId = task.timezoneId,
+                        targetBotId = targetBotId,
+                        clearTargetBot = targetBotId == null,
                     )
                     editingTask = null
                 }
@@ -327,8 +349,10 @@ internal fun LocalScheduledTasksSection(
     }
 
     tasks.firstOrNull { it.id == detailTaskId }?.let { task ->
+        val boundBot = task.targetBotId?.let { botsById[it] }
         LocalTaskDetailSheet(
             task = task,
+            boundBot = boundBot,
             isChinese = isChinese,
             onDismiss = { detailTaskId = null },
             onEdit = {
@@ -337,7 +361,7 @@ internal fun LocalScheduledTasksSection(
             },
             onOpenConversation = {
                 detailTaskId = null
-                onOpenConversation(task.conversationId)
+                onOpenConversation(boundBot?.conversationId ?: task.conversationId)
             },
             onRunNow = {
                 scope.launch { cronManager.runTaskNow(task.id) }
@@ -449,8 +473,10 @@ internal fun LocalProactiveModelSetup(settings: AgentSettings) {
 @Composable
 private fun LocalTaskEditorSheet(
     initialTask: AgentCronTask?,
+    specialistBots: List<SpecialistBot>,
+    mainPersonaName: String,
     onDismiss: () -> Unit,
-    onSubmit: (title: String, prompt: String, cronExpression: String) -> Unit,
+    onSubmit: (title: String, prompt: String, cronExpression: String, targetBotId: String?) -> Unit,
 ) {
     val workspace = workspaceColors()
     val type = LocalAmberType.current
@@ -468,6 +494,10 @@ private fun LocalTaskEditorSheet(
         mutableStateOf(
             initialTask?.cronExpression ?: CronSchedulePreset.DAILY_MORNING.cronExpression,
         )
+    }
+    var selectedTargetBotId by remember(initialTask, specialistBots) {
+        val existingId = initialTask?.targetBotId?.takeIf { id -> specialistBots.any { it.id == id } }
+        mutableStateOf(existingId)
     }
     var validationError by remember { mutableStateOf<String?>(null) }
 
@@ -592,6 +622,42 @@ private fun LocalTaskEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
+            if (specialistBots.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.local_proactive_target_bot_label),
+                        style = type.secondary.copy(fontWeight = FontWeight.Medium),
+                        color = workspace.ink,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FilterChip(
+                            selected = selectedTargetBotId == null,
+                            onClick = { selectedTargetBotId = null },
+                            label = {
+                                Text(
+                                    stringResource(
+                                        R.string.local_proactive_target_bot_main,
+                                        mainPersonaName,
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.heightIn(min = 38.dp),
+                        )
+                        specialistBots.forEach { bot ->
+                            FilterChip(
+                                selected = selectedTargetBotId == bot.id,
+                                onClick = { selectedTargetBotId = bot.id },
+                                label = { Text("${bot.avatarEmoji} ${bot.name}") },
+                                modifier = Modifier.heightIn(min = 38.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
             validationError?.let { err ->
                 Text(
                     text = err,
@@ -626,7 +692,7 @@ private fun LocalTaskEditorSheet(
                             validationError = invalidExprMsg
                             return@Button
                         }
-                        onSubmit(titleDraft.trim(), cleanPrompt, effectiveExpression)
+                        onSubmit(titleDraft.trim(), cleanPrompt, effectiveExpression, selectedTargetBotId)
                     },
                     modifier = Modifier.heightIn(min = 44.dp),
                 ) {
@@ -646,6 +712,7 @@ private fun LocalTaskEditorSheet(
 @Composable
 private fun LocalTaskDetailSheet(
     task: AgentCronTask,
+    boundBot: SpecialistBot?,
     isChinese: Boolean,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
@@ -678,6 +745,9 @@ private fun LocalTaskDetailSheet(
                     color = workspace.ink,
                 )
                 val metaLine = buildString {
+                    if (boundBot != null) {
+                        append("${boundBot.avatarEmoji} ${boundBot.name} · ")
+                    }
                     append(humanSchedule)
                     task.nextRunAtMs?.takeIf { task.enabled && it > 0L }?.let { next ->
                         append(" · ")

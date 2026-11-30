@@ -378,6 +378,14 @@ class ToolSearchIndex(
         if (name.startsWith("agent_soul_")) {
             addAll(listOf("形象人设", "人设", "角色", "性格", "称呼", "口吻", "soul", "persona"))
         }
+        if (name.startsWith("bot_")) {
+            addAll(listOf("专职助手", "专职bot", "小助手", "机器人", "bot", "多助手", "协作", "分身"))
+            when (name) {
+                "bot_create" -> addAll(listOf("创建助手", "新建助手", "创建bot", "新建bot"))
+                "bot_list" -> addAll(listOf("助手列表", "查看助手", "bot列表"))
+                "bot_send_message" -> addAll(listOf("给助手发消息", "转告助手", "派活", "bot发消息"))
+            }
+        }
         if (name.startsWith("cron_task_")) {
             addAll(
                 listOf(
@@ -585,6 +593,9 @@ class ToolExposureState private constructor(
             "agent_soul_get",
             "agent_soul_update",
             "react_to_message",
+            "bot_create",
+            "bot_list",
+            "bot_send_message",
             "file_list",
             "file_read",
             "file_write",

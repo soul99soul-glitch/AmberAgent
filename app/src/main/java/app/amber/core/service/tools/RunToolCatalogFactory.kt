@@ -21,6 +21,7 @@ import app.amber.core.ai.tools.createSearchTools
 import app.amber.core.ai.tools.createSkillTools
 import app.amber.core.ai.tools.AGENT_SOUL_UPDATE_TOOL_NAME
 import app.amber.core.ai.tools.REACT_TO_MESSAGE_TOOL_NAME
+import app.amber.feature.bot.BOT_COLLABORATION_TOOL_NAMES
 import app.amber.core.ai.tools.createAgentSoulTools
 import app.amber.core.ai.tools.createSoulTools
 import app.amber.core.ai.tools.createThemePackTools
@@ -342,7 +343,8 @@ class RunToolCatalogFactory(
         // available to subagents.
         val subAgentExcludedTools = SSH_PROFILE_WRITE_TOOL_NAMES +
             AGENT_SOUL_UPDATE_TOOL_NAME +
-            REACT_TO_MESSAGE_TOOL_NAME
+            REACT_TO_MESSAGE_TOOL_NAME +
+            BOT_COLLABORATION_TOOL_NAMES
         val subAgentCatalogTools = profiledRawTools.filterNot { it.name in subAgentExcludedTools }
         val subAgentParentTools = baseTools.filterNot { it.name in subAgentExcludedTools }
         val subAgentRawTools = if (conversationId != null && settings.agentRuntime.subAgent.enabled) {

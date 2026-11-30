@@ -28,12 +28,12 @@
     <string name="personal_agent_tab_tasks">任務</string>
     <string name="personal_agent_tab_center">中心</string>
     <string name="personal_agent_top_inbox_a11y">主動提醒中心</string>
-    <string name="personal_agent_top_menu_a11y">導覽與歷史</string>
+    <string name="personal_agent_top_menu_a11y">工作台</string>
     <string name="personal_agent_top_persona_a11y">自訂形象與人設</string>
-    <string name="personal_agent_drawer_title">導覽與歷史</string>
+    <string name="personal_agent_drawer_title">工作台</string>
     <string name="personal_agent_drawer_search">搜尋</string>
-    <string name="personal_agent_drawer_primary_title">%1$s 主對話</string>
-    <string name="personal_agent_drawer_customize_persona">自訂形象</string>
+    <string name="personal_agent_drawer_primary_title">%1$s · 主對話</string>
+    <string name="personal_agent_drawer_customize_persona">形象人設</string>
     <string name="personal_agent_drawer_new_topic">新話題</string>
     <string name="personal_agent_drawer_connected_subtitle">已連線 %1$s · 支援多終端背景任務</string>
     <string name="personal_agent_drawer_default_subtitle">點按頭像可自訂形象與人設</string>

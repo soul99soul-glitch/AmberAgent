@@ -16,7 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,14 +30,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -52,59 +51,59 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
-import app.amber.core.model.Conversation
-import app.amber.core.repository.ConversationRepository
+import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.ui.theme.LocalAmberTokens
 import com.composables.icons.lucide.ChevronRight
-import com.composables.icons.lucide.Clock
 import com.composables.icons.lucide.Inbox
 import com.composables.icons.lucide.Layers
 import com.composables.icons.lucide.LayoutDashboard
 import com.composables.icons.lucide.Link2
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.MessageSquare
-import com.composables.icons.lucide.MessagesSquare
-import com.composables.icons.lucide.Pin
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.Search
 import com.composables.icons.lucide.Settings
 import com.composables.icons.lucide.Smartphone
 import com.composables.icons.lucide.Sparkles
 import kotlinx.coroutines.launch
-import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
+private val BotUnreadRed = Color(0xFFE5484D)
+private val BotRunningGreen = Color(0xFF22A06B)
+
 /**
- * Large bottom workspace & history drawer sheet opened by the top-left `≡` button,
- * aligned with iOS `AmberDuetWorkspaceDrawerSheet`.
+ * Large bottom Workspace drawer sheet opened by the top-left `≡` button:
+ * - Main persona card (single-line title, tap to return to main chat, quick entry to Persona settings)
+ * - Specialist Bots group (optional focused assistants with running dot, unread badge, preview & + New Bot)
+ * - Common Features & Settings (history archive now lives under Settings -> Data Settings)
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun PersonalAgentWorkspaceSheet(
     currentConversationId: Uuid,
+    mainConversationId: Uuid,
     soulDisplayName: String,
     pairedGatewayName: String?,
     hasMessages: Boolean,
     proactiveBadgeCount: Int,
+    specialistBots: List<SpecialistBot>,
+    runningConversationIds: Set<Uuid>,
     onDismiss: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAgentSoul: () -> Unit,
-    onNewTopic: () -> Unit,
+    onSelectMainConversation: () -> Unit,
+    onSelectSpecialistBot: (SpecialistBot) -> Unit,
+    onCreateSpecialistBot: () -> Unit,
     onOpenPhoneAutomation: () -> Unit,
     onOpenTasks: () -> Unit,
     onOpenProactiveCenter: () -> Unit,
     onOpenPairedGateway: () -> Unit,
-    onOpenAllSessions: () -> Unit,
     onToggleShelf: () -> Unit,
-    onSelectConversation: (Uuid) -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
-    val conversationRepository: ConversationRepository = koinInject()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var closing by remember { mutableStateOf(false) }
-    var recentConversations by remember { mutableStateOf<List<Conversation>>(emptyList()) }
 
     fun closeThen(action: () -> Unit) {
         if (closing) return
@@ -120,11 +119,7 @@ fun PersonalAgentWorkspaceSheet(
         }
     }
 
-    LaunchedEffect(Unit) {
-        recentConversations = runCatching {
-            conversationRepository.getRecentConversationSummaries(limit = 5)
-        }.getOrDefault(emptyList())
-    }
+    val isMainCurrent = currentConversationId == mainConversationId
 
     ModalBottomSheet(
         onDismissRequest = { if (!closing) onDismiss() },
@@ -142,11 +137,11 @@ fun PersonalAgentWorkspaceSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.86f)
+                .fillMaxHeight(0.84f)
                 .semantics { testTagsAsResourceId = true }
                 .navigationBarsPadding(),
         ) {
-            // Sheet Top Bar: Search | 导航与历史 | Settings (terracotta)
+            // Sheet Top Bar: Search | 工作台 | Settings
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -220,17 +215,32 @@ fun PersonalAgentWorkspaceSheet(
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                // 1. Agent Primary Card
+                // 1. Main Persona Primary Card (single-line title, no "+ 新话题")
                 AgentPrimaryCard(
                     soulDisplayName = soulDisplayName,
                     pairedGatewayName = pairedGatewayName,
+                    isCurrent = isMainCurrent,
+                    isRunning = mainConversationId in runningConversationIds,
+                    onSelectMain = {
+                        closeThen {
+                            if (!isMainCurrent) onSelectMainConversation()
+                        }
+                    },
                     onOpenAgentSoul = { closeThen(onOpenAgentSoul) },
-                    onNewTopic = { closeThen(onNewTopic) },
                 )
 
-                // 2. Common Features & Settings
+                // 2. Specialist Bots Group
+                SpecialistBotsSection(
+                    specialistBots = specialistBots,
+                    currentConversationId = currentConversationId.toString(),
+                    runningConversationIds = runningConversationIds,
+                    onSelectBot = { bot -> closeThen { onSelectSpecialistBot(bot) } },
+                    onCreateBot = { closeThen(onCreateSpecialistBot) },
+                )
+
+                // 3. Common Features & Settings (History archive moved to Settings -> Data Settings)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = stringResource(R.string.personal_agent_drawer_section_features),
@@ -287,14 +297,6 @@ fun PersonalAgentWorkspaceSheet(
                                 },
                                 onClick = { closeThen(onOpenPairedGateway) },
                             )
-                            DrawerHairline()
-                            DrawerFeatureRow(
-                                icon = Lucide.MessagesSquare,
-                                title = stringResource(R.string.personal_agent_drawer_all_sessions),
-                                subtitle = stringResource(R.string.personal_agent_drawer_all_sessions_desc),
-                                modifier = Modifier.testTag("personal-agent-sessions"),
-                                onClick = { closeThen(onOpenAllSessions) },
-                            )
                             if (hasMessages) {
                                 DrawerHairline()
                                 DrawerFeatureRow(
@@ -303,125 +305,6 @@ fun PersonalAgentWorkspaceSheet(
                                     subtitle = stringResource(R.string.personal_agent_drawer_shelf_desc),
                                     onClick = { closeThen(onToggleShelf) },
                                 )
-                            }
-                        }
-                    }
-                }
-
-                // 3. Recent Topics (5 real sessions)
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.personal_agent_drawer_recent_topics),
-                            color = tokens.ink3,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.weight(1f))
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable { closeThen(onOpenAllSessions) }
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.personal_agent_drawer_manage_all),
-                                color = tokens.accentLabel,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Icon(
-                                imageVector = Lucide.ChevronRight,
-                                contentDescription = null,
-                                tint = tokens.accent,
-                                modifier = Modifier.size(13.dp),
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = tokens.surface,
-                        border = BorderStroke(0.5.dp, tokens.floatingOutline),
-                        tonalElevation = 0.dp,
-                    ) {
-                        if (recentConversations.isEmpty()) {
-                            Text(
-                                text = stringResource(R.string.personal_agent_drawer_recent_empty),
-                                color = tokens.ink3,
-                                fontSize = 13.sp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                            )
-                        } else {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                recentConversations.forEachIndexed { index, summary ->
-                                    val isCurrent = summary.id == currentConversationId
-                                    val fallbackTitle = stringResource(R.string.personal_agent_drawer_untitled_topic)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 48.dp)
-                                            .clickable {
-                                                closeThen {
-                                                    if (!isCurrent) onSelectConversation(summary.id)
-                                                }
-                                            }
-                                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = when {
-                                                summary.isPinned -> Lucide.Pin
-                                                isCurrent -> Lucide.MessageSquare
-                                                else -> Lucide.Clock
-                                            },
-                                            contentDescription = null,
-                                            tint = if (isCurrent) tokens.accent else tokens.ink3,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                        Text(
-                                            text = summary.title.ifBlank { fallbackTitle },
-                                            color = tokens.ink,
-                                            fontSize = 14.sp,
-                                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        if (isCurrent) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(CircleShape)
-                                                    .background(tokens.accent.copy(alpha = 0.12f))
-                                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.personal_agent_drawer_current_badge),
-                                                    color = tokens.accentLabel,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (index < recentConversations.lastIndex) {
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(start = 40.dp),
-                                            thickness = 0.6.dp,
-                                            color = tokens.line,
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
@@ -437,33 +320,39 @@ fun PersonalAgentWorkspaceSheet(
 private fun AgentPrimaryCard(
     soulDisplayName: String,
     pairedGatewayName: String?,
+    isCurrent: Boolean,
+    isRunning: Boolean,
+    onSelectMain: () -> Unit,
     onOpenAgentSoul: () -> Unit,
-    onNewTopic: () -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = tokens.surface,
-        border = BorderStroke(0.5.dp, tokens.floatingOutline),
+        border = BorderStroke(
+            width = if (isCurrent) 1.dp else 0.5.dp,
+            color = if (isCurrent) tokens.accent.copy(alpha = 0.45f) else tokens.floatingOutline,
+        ),
         tonalElevation = 0.dp,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 14.dp),
+                .clickable(onClick = onSelectMain)
+                .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
                 modifier = Modifier.clickable(onClick = onOpenAgentSoul),
                 contentAlignment = Alignment.BottomEnd,
             ) {
-                AmberPersonaMedallion(diameter = 46.dp)
+                AmberPersonaMedallion(diameter = 46.dp, generating = isRunning)
                 Box(
                     modifier = Modifier
-                        .size(17.dp)
+                        .size(16.dp)
                         .clip(CircleShape)
-                        .background(tokens.accent)
+                        .background(if (isRunning) BotRunningGreen else tokens.accent)
                         .border(1.5.dp, tokens.surface, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -478,40 +367,19 @@ private fun AgentPrimaryCard(
 
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Text(
-                        text = stringResource(
-                            R.string.personal_agent_drawer_primary_title,
-                            soulDisplayName.ifBlank { "Amber" },
-                        ),
-                        color = tokens.ink,
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(tokens.accent.copy(alpha = 0.12f))
-                            .clickable(onClick = onOpenAgentSoul)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.personal_agent_drawer_customize_persona),
-                            color = tokens.accentLabel,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
-                }
+                Text(
+                    text = stringResource(
+                        R.string.personal_agent_drawer_primary_title,
+                        soulDisplayName.ifBlank { "Amber" },
+                    ),
+                    color = tokens.ink,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(
                     text = if (!pairedGatewayName.isNullOrBlank()) {
                         stringResource(R.string.personal_agent_drawer_connected_subtitle, pairedGatewayName)
@@ -520,36 +388,256 @@ private fun AgentPrimaryCard(
                     },
                     color = tokens.ink3,
                     fontSize = 12.sp,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
             Surface(
-                onClick = onNewTopic,
+                onClick = onOpenAgentSoul,
                 shape = CircleShape,
-                color = tokens.accent,
-                contentColor = tokens.accentInk,
+                color = tokens.accent.copy(alpha = 0.12f),
+                contentColor = tokens.accentLabel,
+                tonalElevation = 0.dp,
+            ) {
+                Text(
+                    text = stringResource(R.string.personal_agent_drawer_customize_persona),
+                    color = tokens.accentLabel,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpecialistBotsSection(
+    specialistBots: List<SpecialistBot>,
+    currentConversationId: String,
+    runningConversationIds: Set<Uuid>,
+    onSelectBot: (SpecialistBot) -> Unit,
+    onCreateBot: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.specialist_bot_section_title),
+                color = tokens.ink3,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.weight(1f))
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onCreateBot)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .testTag("workspace-create-bot"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Icon(
+                    imageVector = Lucide.Plus,
+                    contentDescription = null,
+                    tint = tokens.accent,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = stringResource(R.string.specialist_bot_new_action),
+                    color = tokens.accentLabel,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        if (specialistBots.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = tokens.surface,
+                border = BorderStroke(0.5.dp, tokens.floatingOutline),
                 tonalElevation = 0.dp,
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onCreateBot)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(
-                        imageVector = Lucide.Plus,
-                        contentDescription = null,
-                        tint = tokens.accentInk,
-                        modifier = Modifier.size(13.dp),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(tokens.accent.copy(alpha = 0.10f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Lucide.Plus,
+                            contentDescription = null,
+                            tint = tokens.accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                     Text(
-                        text = stringResource(R.string.personal_agent_drawer_new_topic),
-                        color = tokens.accentInk,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        text = stringResource(R.string.specialist_bot_empty_hint),
+                        color = tokens.ink3,
+                        fontSize = 13.sp,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                }
+            }
+        } else {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = tokens.surface,
+                border = BorderStroke(0.5.dp, tokens.floatingOutline),
+                tonalElevation = 0.dp,
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    specialistBots.forEachIndexed { index, bot ->
+                        val isCurrent = bot.conversationId == currentConversationId
+                        val isRunning = runCatching { Uuid.parse(bot.conversationId) }
+                            .getOrNull()
+                            ?.let { it in runningConversationIds } == true
+                        val subtitle = bot.lastMessagePreview.ifBlank { bot.tagline }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clickable { onSelectBot(bot) }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(11.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.BottomEnd) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(tokens.bg)
+                                        .border(
+                                            width = if (isCurrent) 1.5.dp else 0.75.dp,
+                                            color = if (isCurrent) tokens.accent else tokens.line,
+                                            shape = CircleShape,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(text = bot.avatarEmoji, fontSize = 18.sp)
+                                }
+                                if (isRunning) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(BotRunningGreen)
+                                            .border(1.5.dp, tokens.surface, CircleShape),
+                                    )
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = bot.name,
+                                        color = tokens.ink,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (isCurrent) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(tokens.accent.copy(alpha = 0.12f))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.personal_agent_drawer_current_badge),
+                                                color = tokens.accentLabel,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (subtitle.isNotBlank()) {
+                                    Text(
+                                        text = subtitle,
+                                        color = tokens.ink3,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            when {
+                                bot.unreadCount > 0 -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .heightIn(min = 18.dp)
+                                            .widthIn(min = 18.dp)
+                                            .clip(CircleShape)
+                                            .background(BotUnreadRed)
+                                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = if (bot.unreadCount > 99) "99+" else bot.unreadCount.toString(),
+                                            color = Color.White,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                isRunning -> {
+                                    Text(
+                                        text = stringResource(R.string.specialist_bot_running_badge),
+                                        color = BotRunningGreen,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                else -> {
+                                    Icon(
+                                        imageVector = Lucide.ChevronRight,
+                                        contentDescription = null,
+                                        tint = tokens.ink3,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (index < specialistBots.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 62.dp),
+                                thickness = 0.6.dp,
+                                color = tokens.line,
+                            )
+                        }
+                    }
                 }
             }
         }

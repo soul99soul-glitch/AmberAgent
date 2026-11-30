@@ -23,6 +23,7 @@ import app.amber.feature.macgateway.ProactiveDeliveryReceipts
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
 import app.amber.feature.macgateway.ProactiveFeedbackExecutor
 import app.amber.feature.macgateway.ProactiveNotificationPresenter
+import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.prompts.AgentSoulStore
 import org.koin.dsl.module
@@ -50,6 +51,10 @@ val appModule = module {
 
     single {
         AgentSoulStore(context = get<Context>())
+    }
+
+    single {
+        SpecialistBotStore(context = get<Context>())
     }
 
     single { AgentPersonaAvatarStore(get()) }

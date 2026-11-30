@@ -76,6 +76,7 @@ data class PersonalAgentStage(
     val dialogueRole: GatewayEndpointRole? = null,
     val dialogueGeneration: Long? = null,
     val isModeOverlayOpen: Boolean = false,
+    val activeBotDisplayName: String? = null,
 )
 
 internal val LocalPersonalAgentStage = compositionLocalOf<PersonalAgentStage?> { null }

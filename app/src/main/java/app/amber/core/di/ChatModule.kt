@@ -149,6 +149,7 @@ val chatModule = module {
             restoreWriteGate = get(),
             recapGenerator = get(),
             recapStore = get(),
+            specialistBotStore = get(),
         )
     }
 
@@ -268,6 +269,24 @@ val chatModule = module {
         }
     }
 
+    single<app.amber.feature.bot.BotMessageDispatcher> {
+        app.amber.feature.bot.ChatServiceBotMessageDispatcher(
+            chatServiceProvider = { get<ChatService>() },
+            conversationRepository = get(),
+            conversationStore = get(),
+            appScope = get<AppScope>(),
+        )
+    }
+
+    single {
+        app.amber.feature.bot.BotCollaborationCoordinator(
+            specialistBotStore = get(),
+            mainSessionStore = get(),
+            agentSoulStore = get(),
+            dispatcher = get(),
+        )
+    }
+
     single {
         ChatService(
             context = get(),
@@ -286,6 +305,7 @@ val chatModule = module {
             errorStore = get(),
             restoreWriteGate = get(),
             localAsyncTaskCoordinator = get(),
+            botCollaborationCoordinator = get(),
         )
     }
     single<ConversationAccess> { get<ConversationStore>() }

@@ -22,6 +22,7 @@ import app.amber.core.service.ChatService
 import app.amber.core.service.ConversationStore
 import app.amber.core.utils.appLocale
 import app.amber.core.utils.sendNotification
+import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.proactive.heartbeat.tryProactiveForeground
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -59,9 +60,16 @@ class AgentCronWorker(
             val conversationId = Uuid.parse(task.conversationId)
             val repository = get<ConversationRepository>()
             val mainSessionStore = get<PersonalAgentMainSessionStore>()
-            val mainRecentContext = readMainConversationRecentContext(
-                repository = repository,
+            val specialistBotStore = getKoin().getOrNull<SpecialistBotStore>()
+            val routingTarget = resolveCronRoutingTarget(
+                targetBotId = task.targetBotId,
+                specialistBotStore = specialistBotStore,
                 mainSessionStore = mainSessionStore,
+            )
+            val boundBot = routingTarget?.specialistBot
+            val recentContext = readConversationRecentContext(
+                repository = repository,
+                targetConversationId = routingTarget?.conversationId,
                 excludeConversationId = conversationId,
             )
             val prompt = buildString {
@@ -70,12 +78,23 @@ class AgentCronWorker(
                 appendLine("Schedule: ${task.cronExpression} (${task.timezoneId})")
                 if (manualRun) appendLine("Trigger mode: Run immediately by user request")
                 appendLine("Respond in app locale ${applicationContext.appLocale().toLanguageTag().ifBlank { "en" }} and preserve stable protocol/schema field names.")
-                if (!mainRecentContext.isNullOrBlank()) {
+                if (boundBot != null) {
                     appendLine()
-                    appendLine("<recent_main_conversation_context readonly=\"true\">")
-                    appendLine(mainRecentContext)
-                    appendLine("</recent_main_conversation_context>")
-                    appendLine("Use the recent main conversation context above only as background awareness if relevant to this scheduled task.")
+                    appendLine("<assigned_specialist_bot>")
+                    appendLine("Bot name: ${boundBot.name} (${boundBot.avatarEmoji})")
+                    if (boundBot.tagline.isNotBlank()) appendLine("Tagline: ${boundBot.tagline}")
+                    appendLine("Instructions:")
+                    appendLine(boundBot.instructions.trim())
+                    appendLine("</assigned_specialist_bot>")
+                    appendLine("Complete this scheduled task in the voice, perspective, and scope of the assigned specialist bot above.")
+                }
+                if (!recentContext.isNullOrBlank()) {
+                    appendLine()
+                    val tag = if (boundBot != null) "recent_bot_conversation_context" else "recent_main_conversation_context"
+                    appendLine("<$tag readonly=\"true\">")
+                    appendLine(recentContext)
+                    appendLine("</$tag>")
+                    appendLine("Use the recent conversation context above only as background awareness if relevant to this scheduled task.")
                 }
                 appendLine()
                 append(task.prompt)
@@ -95,20 +114,28 @@ class AgentCronWorker(
             }
             val replyText = readProactiveRunReplyText(repository, conversationId, result)
             val summary = readProactiveRunSummary(repository, conversationId, result)
-            val projectedMainConversationId = projectLocalProactiveResultToMain(
+            val projectionKey = "cron:${task.id}:$id"
+            val projectedConversationId = projectLocalProactiveResultToConversation(
                 conversationStore = get<ConversationStore>(),
-                mainSessionStore = mainSessionStore,
+                targetConversationId = routingTarget?.conversationId,
                 sourceConversationId = conversationId,
-                projectionKey = "cron:${task.id}:$id",
+                projectionKey = projectionKey,
                 taskTitle = task.title,
                 replyText = replyText ?: summary,
             )
+            if (boundBot != null && projectedConversationId != null) {
+                specialistBotStore?.recordIncomingReply(
+                    conversationId = boundBot.conversationId,
+                    preview = summary ?: replyText.orEmpty(),
+                    messageId = deterministicLocalProactiveMessageId(projectionKey).toString(),
+                )
+            }
             if (manager.markRunCompleted(taskId, id, resultSummary = summary)) {
                 sendCronNotification(
                     task = task,
                     success = true,
                     summary = summary,
-                    targetConversationId = projectedMainConversationId ?: task.conversationId,
+                    targetConversationId = projectedConversationId ?: routingTarget?.conversationId ?: task.conversationId,
                 )
             }
         } catch (error: TimeoutCancellationException) {

@@ -178,8 +178,10 @@ internal fun ChatListNormal(
             app.amber.feature.macgateway.GatewayEndpointRole.MAC -> "mac"
         }
     }
-    val waitingAgentDisplayName = remember(soulState.isDefault, soulState.displayName, activeHostSource) {
-        resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName, activeHostSource)
+    val activeBotDisplayName = LocalPersonalAgentStage.current?.activeBotDisplayName
+    val waitingAgentDisplayName = remember(activeBotDisplayName, soulState.isDefault, soulState.displayName, activeHostSource) {
+        activeBotDisplayName?.takeIf { it.isNotBlank() }
+            ?: resolveAgentPersonaDisplayName(soulState.isDefault, soulState.displayName, activeHostSource)
     }
     val activeThemeTryOn by themePackageManager.tryOn.collectAsState(initial = null)
     val themeTryOnCardTarget = remember(

@@ -156,6 +156,6 @@ val agentInfraModule = module {
     }
     single { ReminderTools(get(), get()) }
 
-    single { AgentCronTools(get()) }
+    single { AgentCronTools(get(), get()) }
     single { LocalHeartbeatTools(get(), get()) }
 }

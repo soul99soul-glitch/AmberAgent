@@ -78,6 +78,9 @@ object ToolProfileFilter {
         "agent_soul_get",
         "agent_soul_update",
         "react_to_message",
+        "bot_create",
+        "bot_list",
+        "bot_send_message",
     )
 
     private val WEB_READ_TOOLS = setOf(

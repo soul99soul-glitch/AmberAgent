@@ -204,6 +204,9 @@ val agentRuntimeModule = module {
             errorStore = get(),
             toolCatalogFactory = get(),
             localAsyncTaskCoordinator = get(),
+            specialistBotStore = get(),
+            agentSoulStore = get(),
+            botCollaborationCoordinator = get(),
         )
     }
 

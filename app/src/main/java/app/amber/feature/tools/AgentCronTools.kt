@@ -6,6 +6,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
+import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.cron.AgentCronManager
 import app.amber.feature.cron.AgentCronTask
 import java.time.Instant
@@ -14,6 +15,7 @@ import java.time.format.DateTimeFormatter
 
 class AgentCronTools(
     private val manager: AgentCronManager,
+    private val specialistBotStore: SpecialistBotStore? = null,
 ) {
     fun getTools(): List<Tool> = listOf(
         listTool,
@@ -52,17 +54,30 @@ class AgentCronTools(
                     put("cron_expression", stringProp("Five-field cron expression: minute hour day-of-month month day-of-week."))
                     put("timezone", stringProp("IANA timezone id. Defaults to this device timezone."))
                     put("enabled", booleanProp("Whether to schedule immediately. Defaults to true."))
+                    put("target_bot_id", stringProp("Optional specialist bot id to bind this task to (omit for main persona)."))
+                    put("target_bot_name", stringProp("Optional specialist bot name to bind this task to (omit or pass 'main' for main persona)."))
                 },
                 required = listOf("prompt", "cron_expression")
             )
         },
         execute = { input ->
+            val resolvedBot = resolveRequestedBot(
+                botId = input.string("target_bot_id"),
+                botName = input.string("target_bot_name"),
+            )
+            if (resolvedBot.error != null) {
+                return@Tool textJson {
+                    put("status", "error")
+                    put("error", resolvedBot.error)
+                }
+            }
             val task = manager.createTask(
                 title = input.string("title").orEmpty(),
                 prompt = input.requiredString("prompt"),
                 cronExpression = input.requiredString("cron_expression"),
                 timezoneId = input.string("timezone"),
                 enabled = input.boolean("enabled") ?: true,
+                targetBotId = resolvedBot.botId,
             )
             textJson {
                 put("status", "created")
@@ -73,7 +88,7 @@ class AgentCronTools(
 
     private val updateTool = Tool(
         name = "cron_task_update",
-        description = "Update an existing fixed-schedule proactive cron task (title, prompt, cron_expression, timezone, or enabled). Omitted fields are preserved. Use proactive_checkin_configure instead to change interval-based automatic check-in settings.",
+        description = "Update an existing fixed-schedule proactive cron task (title, prompt, cron_expression, timezone, enabled, or target_bot_id/target_bot_name). Omitted fields are preserved. Use proactive_checkin_configure instead to change interval-based automatic check-in settings.",
         needsApproval = false,
         allowsAutoApproval = true,
         parameters = {
@@ -85,11 +100,22 @@ class AgentCronTools(
                     put("cron_expression", stringProp("New five-field cron expression."))
                     put("timezone", stringProp("New IANA timezone id."))
                     put("enabled", booleanProp("Enable or pause the task."))
+                    put("target_bot_id", stringProp("Optional specialist bot id, or 'main' to bind back to the main persona."))
+                    put("target_bot_name", stringProp("Optional specialist bot name, or 'main' to bind back to the main persona."))
                 },
                 required = listOf("task_id")
             )
         },
         execute = { input ->
+            val rawBotId = input.string("target_bot_id")
+            val rawBotName = input.string("target_bot_name")
+            val resolvedBot = resolveRequestedBot(botId = rawBotId, botName = rawBotName)
+            if (resolvedBot.error != null) {
+                return@Tool textJson {
+                    put("status", "error")
+                    put("error", resolvedBot.error)
+                }
+            }
             val task = manager.updateTask(
                 id = input.requiredString("task_id"),
                 title = input.string("title"),
@@ -97,6 +123,8 @@ class AgentCronTools(
                 cronExpression = input.string("cron_expression"),
                 timezoneId = input.string("timezone"),
                 enabled = input.boolean("enabled"),
+                targetBotId = resolvedBot.botId,
+                clearTargetBot = resolvedBot.clearBinding,
             )
             textJson {
                 put("status", "updated")
@@ -184,6 +212,30 @@ class AgentCronTools(
         put("run_count", runCount)
         put("created_at_ms", createdAtMs)
         put("updated_at_ms", updatedAtMs)
+        targetBotId?.takeIf { it.isNotBlank() }?.let { botId ->
+            put("target_bot_id", botId)
+            specialistBotStore?.findById(botId)?.name?.let { put("target_bot_name", it) }
+        }
+    }
+
+    private data class ResolvedBotBinding(
+        val botId: String? = null,
+        val clearBinding: Boolean = false,
+        val error: String? = null,
+    )
+
+    private fun resolveRequestedBot(botId: String?, botName: String?): ResolvedBotBinding {
+        val raw = botId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: botName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return ResolvedBotBinding()
+        if (raw.equals("main", ignoreCase = true) || SpecialistBotStore.isReservedMainName(raw)) {
+            return ResolvedBotBinding(botId = null, clearBinding = true)
+        }
+        val store = specialistBotStore
+            ?: return ResolvedBotBinding(error = "Specialist bot store is unavailable")
+        val bot = store.findByIdOrName(raw)
+            ?: return ResolvedBotBinding(error = "Specialist bot not found: $raw")
+        return ResolvedBotBinding(botId = bot.id)
     }
 
     private fun resolveTaskZone(timezoneId: String): ZoneId =

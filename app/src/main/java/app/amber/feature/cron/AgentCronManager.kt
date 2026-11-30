@@ -92,6 +92,7 @@ class AgentCronManager(
         cronExpression: String,
         timezoneId: String?,
         enabled: Boolean,
+        targetBotId: String? = null,
     ): AgentCronTask = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             val safePrompt = prompt.trim()
@@ -104,6 +105,7 @@ class AgentCronManager(
             if (enabled) {
                 requireNotNull(nextRunAt) { "Schedule expression has no run time in the next 366 days" }
             }
+            val cleanTargetBotId = targetBotId?.trim()?.takeIf { it.isNotEmpty() }
             val task = AgentCronTask(
                 id = Uuid.random().toString(),
                 title = safeTitle.take(80),
@@ -115,6 +117,7 @@ class AgentCronManager(
                 createdAtMs = now,
                 updatedAtMs = now,
                 nextRunAtMs = nextRunAt,
+                targetBotId = cleanTargetBotId,
             )
             replaceTasks { tasks -> tasks + task }
             schedule(task)
@@ -130,6 +133,8 @@ class AgentCronManager(
         cronExpression: String? = null,
         timezoneId: String? = null,
         enabled: Boolean? = null,
+        targetBotId: String? = null,
+        clearTargetBot: Boolean = false,
     ): AgentCronTask = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             var updated: AgentCronTask? = null
@@ -141,6 +146,11 @@ class AgentCronManager(
                     val nextCron = cronExpression?.trim()?.takeIf { it.isNotBlank() } ?: task.cronExpression
                     val nextZone = resolveZone(timezoneId ?: task.timezoneId)
                     val nextEnabled = enabled ?: task.enabled
+                    val nextTargetBotId = when {
+                        clearTargetBot -> null
+                        targetBotId != null -> targetBotId.trim().takeIf { it.isNotEmpty() }
+                        else -> task.targetBotId
+                    }
                     val expression = CronExpression.parse(nextCron)
                     val now = nowProvider()
                     val nextRunAt = if (nextEnabled) expression.nextRunAfter(now, nextZone) else null
@@ -157,6 +167,7 @@ class AgentCronManager(
                         nextRunAtMs = nextRunAt,
                         lastError = null,
                         lastStatus = AgentCronTaskStatus.Idle,
+                        targetBotId = nextTargetBotId,
                     ).also { updated = it }
                 }
             }
@@ -501,6 +512,7 @@ class AgentCronManager(
                 lastError = obj.string("lastError"),
                 lastResultSummary = obj.string("lastResultSummary"),
                 runCount = obj["runCount"]?.jsonPrimitive?.intOrNull ?: 0,
+                targetBotId = obj.string("targetBotId")?.takeIf { it.isNotBlank() },
             )
         }
     }

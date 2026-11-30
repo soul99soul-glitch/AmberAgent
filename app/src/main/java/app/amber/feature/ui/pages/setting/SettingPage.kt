@@ -88,6 +88,7 @@ import com.composables.icons.lucide.Database
 import com.composables.icons.lucide.DatabaseZap
 import com.composables.icons.lucide.Globe
 import com.composables.icons.lucide.Grid2x2
+import com.composables.icons.lucide.History
 import com.composables.icons.lucide.ImageUp
 import com.composables.icons.lucide.Info
 import com.composables.icons.lucide.Lucide
@@ -239,6 +240,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 SettingHomeGroup(
                     R.string.setting_page_data_settings,
                     navController,
+                    SettingHomeEntry(
+                        R.string.setting_page_history_archive,
+                        Lucide.History,
+                        Screen.History,
+                        subtitle = R.string.setting_page_history_archive_desc,
+                    ),
                     SettingHomeEntry(R.string.setting_page_backup, Lucide.DatabaseZap, Screen.Backup),
                     SettingHomeEntry(R.string.setting_icloud_title, Lucide.Cloud, Screen.SettingExperimentalICloud),
                     SettingHomeEntry(

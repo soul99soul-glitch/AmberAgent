@@ -405,7 +405,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             }
         }
 
-        "cron_task_list", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get" -> {
+        "cron_task_list", "proactive_checkin_status", "agent_task_list", "agent_task_read", "agent_runtime_status", "tool_policy_explain", "tool_search", "tools_list", "provider_config_status", "jev_status", "agent_soul_get", "bot_list" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true
@@ -414,7 +414,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             concurrencySafe = true
         }
 
-        "agent_soul_update", "react_to_message" -> {
+        "agent_soul_update", "react_to_message", "bot_create", "bot_send_message" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true
@@ -660,6 +660,7 @@ internal fun Tool.category(): String = when {
     name.startsWith("agent_task_") || name == "agent_runtime_status" -> "task"
     name in setOf("tool_policy_explain", "tool_search", "tools_list", "jev_status") -> "utility"
     name.startsWith("subagent_") -> "subagent"
+    name.startsWith("bot_") -> "bot"
     name.startsWith("model_council_") -> "model_council"
     name.startsWith("skill") || name == "use_skill" -> "skill"
     name.startsWith("mcp_") || name.startsWith("mcp__") -> "mcp"
@@ -692,7 +693,7 @@ private fun Tool.mutatesState(): Boolean {
     if (name in EXTERNAL_ACTION_TOOLS || name in SSH_PROFILE_WRITE_TOOL_NAMES) return true
     if (name.startsWith("mcp__")) return true
     if (name == "memory_tool") return true
-    if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get" || name == "react_to_message") return false
+    if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get" || name == "react_to_message" || name in setOf("bot_create", "bot_list", "bot_send_message")) return false
     // screen_stop 只结束本次自控会话，不改用户数据；把它当写入会让"停手"也需要审批。
     if (name == "screen_stop") return false
     // screen_add_app 落盘一个可被 screen_run_goal 进入的应用（扩权），
@@ -772,6 +773,7 @@ private fun Tool.riskProfile(): RiskProfile = when {
     name == "pdf_render_page" -> RiskProfile(ToolRisk.High, explicit = true)
     name in setOf("agent_task_cancel", "agent_task_retry", "agent_task_cleanup") -> RiskProfile(ToolRisk.Sensitive, explicit = true)
     name == "subagent_start" -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name in setOf("bot_create", "bot_list", "bot_send_message") -> RiskProfile(ToolRisk.Normal, explicit = true)
     name.startsWith("cron_task_") || name.startsWith("proactive_checkin_") -> RiskProfile(ToolRisk.Normal, explicit = true)
     name.startsWith("external_file_") && (name.contains("_write") || name.contains("_delete")) -> RiskProfile(ToolRisk.High, explicit = true)
     name.startsWith("sms_") || name.startsWith("call_") || name.startsWith("contacts_write") -> RiskProfile(ToolRisk.High, explicit = true)

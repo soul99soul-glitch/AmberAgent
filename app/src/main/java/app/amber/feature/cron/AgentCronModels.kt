@@ -19,6 +19,7 @@ data class AgentCronTask(
     val lastError: String? = null,
     val lastResultSummary: String? = null,
     val runCount: Int = 0,
+    val targetBotId: String? = null,
 )
 
 @Serializable
