@@ -1,22 +1,14 @@
 package app.amber.feature.ui.pages.personalagent
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
@@ -27,7 +19,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -35,7 +26,6 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -50,8 +40,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,20 +53,23 @@ import app.amber.feature.ui.components.ds.AmberGlassRole
 import app.amber.feature.ui.components.ds.amberGlass
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
 import app.amber.core.service.LocalAsyncTaskCoordinator
@@ -108,11 +101,10 @@ internal const val ModeSheetEnterFadeDurationMs = 180
 internal const val ModeSheetExitSlideDurationMs = 220
 internal const val ModeSheetExitFadeDurationMs = 200
 internal const val ModeSheetSlideFraction = 0.35f
-internal const val ModeSheetTabEnterSlideDurationMs = 250
-internal const val ModeSheetTabEnterFadeDurationMs = 180
-internal const val ModeSheetTabExitSlideDurationMs = 210
-internal const val ModeSheetTabExitFadeDurationMs = 160
-internal const val ModeSheetTabSlideFraction = 0.40f
+internal const val ModeSheetTabSlideDurationMs = 210
+internal const val ModeSheetTabSlideWidthFraction = 0.26f
+internal val ModeSheetTabMaxSlideDistance = 108.dp
+internal val ModeSheetHeaderSlideDistance = 20.dp
 
 internal fun resolveModeSheetRenderedTab(
     activeTab: PersonalAgentModeTab,
@@ -209,9 +201,41 @@ internal fun PersonalAgentModeSheetOverlay(
             // Scoped inside AnimatedVisibility so dragOffsetY is preserved across the entire
             // exit animation (no upward snap-back on release) and starts cleanly at 0f on reopen.
             val dragOffsetY = remember { Animatable(0f) }
+            // Single scalar driving both header titles and body pages in lockstep on the GPU:
+            // 0f = TASKS, 1f = CENTER.
+            val slideProgress = remember {
+                Animatable(if (renderedTab == PersonalAgentModeTab.CENTER) 1f else 0f)
+            }
+            var hasOpenedSheet by remember { mutableStateOf(false) }
+            val isTasksVisible by remember {
+                derivedStateOf { slideProgress.value < 0.999f }
+            }
+            val isCenterVisible by remember {
+                derivedStateOf { slideProgress.value > 0.001f }
+            }
+
             LaunchedEffect(visible) {
                 if (visible && dragOffsetY.value > 0f) {
                     dragOffsetY.animateTo(0f, tween(durationMillis = 200, easing = ModeSheetEnterEasing))
+                }
+            }
+            LaunchedEffect(visible, renderedTab) {
+                if (!visible) {
+                    hasOpenedSheet = false
+                    return@LaunchedEffect
+                }
+                val target = if (renderedTab == PersonalAgentModeTab.CENTER) 1f else 0f
+                if (!hasOpenedSheet) {
+                    hasOpenedSheet = true
+                    slideProgress.snapTo(target)
+                } else {
+                    slideProgress.animateTo(
+                        targetValue = target,
+                        animationSpec = tween(
+                            durationMillis = ModeSheetTabSlideDurationMs,
+                            easing = ModeSheetEnterEasing,
+                        ),
+                    )
                 }
             }
 
@@ -282,6 +306,9 @@ internal fun PersonalAgentModeSheetOverlay(
                             Spacer(Modifier.height(10.dp))
                             ModeSheetHeaderRow(
                                 activeTab = renderedTab,
+                                slideProgressProvider = { slideProgress.value },
+                                isTasksVisible = isTasksVisible,
+                                isCenterVisible = isCenterVisible,
                                 onOpenProactiveSettings = {
                                     onSelectTab(PersonalAgentModeTab.CHAT)
                                     onOpenProactiveSettings()
@@ -292,83 +319,83 @@ internal fun PersonalAgentModeSheetOverlay(
 
                         HorizontalDivider(thickness = 0.5.dp, color = tokens.line)
 
-                        // Panel content switched smoothly without nesting a second Scaffold or route;
-                        // targetState tracks latched renderedTab so dismissing never flashes blank.
+                        // Keep both TASKS and CENTER pages resident while the sheet is visible and
+                        // animate purely on GPU graphicsLayer transforms (zero teardown/remeasure).
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f)
                                 .clipToBounds(),
                         ) {
-                            AnimatedContent(
-                                targetState = renderedTab,
-                                modifier = Modifier.fillMaxSize(),
-                                transitionSpec = {
-                                    val direction = modeSheetTabSlideDirection(initialState, targetState)
-                                    val transform = if (direction != 0) {
-                                        (
-                                            slideInHorizontally(
-                                                animationSpec = tween(
-                                                    durationMillis = ModeSheetTabEnterSlideDurationMs,
-                                                    easing = ModeSheetEnterEasing,
-                                                ),
-                                                initialOffsetX = { (it * ModeSheetTabSlideFraction * direction).roundToInt() },
-                                            ) + fadeIn(tween(durationMillis = ModeSheetTabEnterFadeDurationMs))
-                                            ) togetherWith (
-                                            slideOutHorizontally(
-                                                animationSpec = tween(
-                                                    durationMillis = ModeSheetTabExitSlideDurationMs,
-                                                    easing = ModeSheetExitEasing,
-                                                ),
-                                                targetOffsetX = { (-it * ModeSheetTabSlideFraction * direction).roundToInt() },
-                                            ) + fadeOut(tween(durationMillis = ModeSheetTabExitFadeDurationMs))
-                                            )
-                                    } else {
-                                        fadeIn(tween(durationMillis = ModeSheetTabEnterFadeDurationMs)) togetherWith
-                                            fadeOut(tween(durationMillis = ModeSheetTabExitFadeDurationMs))
-                                    }
-                                    transform.using(SizeTransform(clip = true))
-                                },
-                                label = "personalAgentModeSheetBody",
-                            ) { tab ->
+                            ModeSheetTabLayer(
+                                isActive = renderedTab == PersonalAgentModeTab.TASKS,
+                                isVisibleInSemantics = isTasksVisible,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (renderedTab == PersonalAgentModeTab.TASKS) 1f else 0f)
+                                    .graphicsLayer {
+                                        val p = slideProgress.value.coerceIn(0f, 1f)
+                                        val bodyTravelPx = minOf(
+                                            size.width * ModeSheetTabSlideWidthFraction,
+                                            ModeSheetTabMaxSlideDistance.toPx(),
+                                        )
+                                        translationX = -p * bodyTravelPx
+                                        alpha = (1f - p).coerceIn(0f, 1f)
+                                    },
+                            ) {
                                 if (panelBodyContent != null) {
-                                    panelBodyContent(tab)
+                                    panelBodyContent(PersonalAgentModeTab.TASKS)
                                 } else {
-                                    when (tab) {
-                                        PersonalAgentModeTab.TASKS -> {
-                                            PersonalAgentTasksPanelBody(
-                                                mainConversationId = mainConversationId,
-                                                onOpenConversation = { convId ->
-                                                    onSelectTab(PersonalAgentModeTab.CHAT)
-                                                    onOpenConversation(convId)
-                                                },
-                                                onDelegateSuggestion = { item ->
-                                                    onSelectTab(PersonalAgentModeTab.CHAT)
-                                                    onDelegateSuggestion(item)
-                                                },
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .testTag("personal-agent-tasks-panel"),
-                                            )
-                                        }
-                                        PersonalAgentModeTab.CENTER -> {
-                                            PersonalAgentNotesWallPanelBody(
-                                                mainConversationId = mainConversationId,
-                                                onContinueInChat = { entry ->
-                                                    onSelectTab(PersonalAgentModeTab.CHAT)
-                                                    onContinueNoteInChat(entry)
-                                                },
-                                                onOpenProactiveSettings = {
-                                                    onSelectTab(PersonalAgentModeTab.CHAT)
-                                                    onOpenProactiveSettings()
-                                                },
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .testTag("personal-agent-center-panel"),
-                                            )
-                                        }
-                                        PersonalAgentModeTab.CHAT -> Unit
-                                    }
+                                    PersonalAgentTasksPanelBody(
+                                        mainConversationId = mainConversationId,
+                                        onOpenConversation = { convId ->
+                                            onSelectTab(PersonalAgentModeTab.CHAT)
+                                            onOpenConversation(convId)
+                                        },
+                                        onDelegateSuggestion = { item ->
+                                            onSelectTab(PersonalAgentModeTab.CHAT)
+                                            onDelegateSuggestion(item)
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .testTag("personal-agent-tasks-panel"),
+                                    )
+                                }
+                            }
+
+                            ModeSheetTabLayer(
+                                isActive = renderedTab == PersonalAgentModeTab.CENTER,
+                                isVisibleInSemantics = isCenterVisible,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (renderedTab == PersonalAgentModeTab.CENTER) 1f else 0f)
+                                    .graphicsLayer {
+                                        val p = slideProgress.value.coerceIn(0f, 1f)
+                                        val bodyTravelPx = minOf(
+                                            size.width * ModeSheetTabSlideWidthFraction,
+                                            ModeSheetTabMaxSlideDistance.toPx(),
+                                        )
+                                        translationX = (1f - p) * bodyTravelPx
+                                        alpha = p.coerceIn(0f, 1f)
+                                    },
+                            ) {
+                                if (panelBodyContent != null) {
+                                    panelBodyContent(PersonalAgentModeTab.CENTER)
+                                } else {
+                                    PersonalAgentNotesWallPanelBody(
+                                        mainConversationId = mainConversationId,
+                                        onContinueInChat = { entry ->
+                                            onSelectTab(PersonalAgentModeTab.CHAT)
+                                            onContinueNoteInChat(entry)
+                                        },
+                                        onOpenProactiveSettings = {
+                                            onSelectTab(PersonalAgentModeTab.CHAT)
+                                            onOpenProactiveSettings()
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .testTag("personal-agent-center-panel"),
+                                    )
                                 }
                             }
                         }
@@ -420,16 +447,52 @@ internal fun PersonalAgentModeSheetOverlay(
 }
 
 @Composable
+private fun ModeSheetTabLayer(
+    isActive: Boolean,
+    isVisibleInSemantics: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val layerModifier = modifier
+        .then(
+            if (isVisibleInSemantics) {
+                Modifier
+            } else {
+                Modifier.clearAndSetSemantics {}
+            },
+        )
+        .then(
+            if (isActive) {
+                Modifier
+            } else {
+                Modifier.pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+            },
+        )
+    Box(modifier = layerModifier) {
+        content()
+    }
+}
+
+@Composable
 private fun ModeSheetHeaderRow(
     activeTab: PersonalAgentModeTab,
+    slideProgressProvider: () -> Float,
+    isTasksVisible: Boolean,
+    isCenterVisible: Boolean,
     onOpenProactiveSettings: () -> Unit,
     onClose: () -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
-    val type = LocalAmberType.current
-    val headerSlideOffsetPx = with(LocalDensity.current) { 12.dp.roundToPx() }
     val closeA11y = stringResource(R.string.personal_agent_panel_close_a11y)
     val notesSettingsA11y = stringResource(R.string.personal_agent_notes_settings_a11y)
+    val settingsEnabled = activeTab == PersonalAgentModeTab.CENTER
 
     Row(
         modifier = Modifier
@@ -438,87 +501,77 @@ private fun ModeSheetHeaderRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        AnimatedContent(
-            targetState = activeTab,
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .clipToBounds(),
-            transitionSpec = {
-                val direction = modeSheetTabSlideDirection(initialState, targetState)
-                val transform = if (direction != 0) {
-                    (
-                        slideInHorizontally(
-                            animationSpec = tween(durationMillis = 200, easing = ModeSheetEnterEasing),
-                            initialOffsetX = { headerSlideOffsetPx * direction },
-                        ) + fadeIn(tween(durationMillis = 160))
-                        ) togetherWith (
-                        slideOutHorizontally(
-                            animationSpec = tween(durationMillis = 160, easing = ModeSheetExitEasing),
-                            targetOffsetX = { -headerSlideOffsetPx * direction },
-                        ) + fadeOut(tween(durationMillis = 120))
-                        )
-                } else {
-                    fadeIn(tween(durationMillis = 140)) togetherWith fadeOut(tween(durationMillis = 120))
-                }
-                transform.using(SizeTransform(clip = false))
-            },
-            label = "personalAgentModeSheetHeaderTitle",
-        ) { tab ->
-            val titleRes = if (tab == PersonalAgentModeTab.CENTER) {
-                R.string.personal_agent_tab_center
-            } else {
-                R.string.personal_agent_tab_tasks
-            }
-            val subtitleRes = if (tab == PersonalAgentModeTab.CENTER) {
-                R.string.personal_agent_center_subtitle
-            } else {
-                R.string.personal_agent_tasks_subtitle
-            }
-            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = stringResource(titleRes),
-                    style = type.screenTitle.copy(fontSize = 18.sp, lineHeight = 24.sp),
-                    color = tokens.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = stringResource(subtitleRes),
-                    style = type.meta.copy(fontSize = 12.sp, lineHeight = 16.sp),
-                    color = tokens.ink3,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+                .clipToBounds()
+                .testTag("personal-agent-mode-sheet-header-title-slot"),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            ModeSheetHeaderTitleLayer(
+                title = stringResource(R.string.personal_agent_tab_tasks),
+                subtitle = stringResource(R.string.personal_agent_tasks_subtitle),
+                isVisibleInSemantics = isTasksVisible,
+                testTagName = "personal-agent-mode-sheet-header-TASKS",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        val p = slideProgressProvider().coerceIn(0f, 1f)
+                        val travelPx = ModeSheetHeaderSlideDistance.toPx()
+                        translationX = -p * travelPx
+                        alpha = (1f - p).coerceIn(0f, 1f)
+                    },
+            )
+            ModeSheetHeaderTitleLayer(
+                title = stringResource(R.string.personal_agent_tab_center),
+                subtitle = stringResource(R.string.personal_agent_center_subtitle),
+                isVisibleInSemantics = isCenterVisible,
+                testTagName = "personal-agent-mode-sheet-header-CENTER",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        val p = slideProgressProvider().coerceIn(0f, 1f)
+                        val travelPx = ModeSheetHeaderSlideDistance.toPx()
+                        translationX = (1f - p) * travelPx
+                        alpha = p.coerceIn(0f, 1f)
+                    },
+            )
         }
 
-        AnimatedVisibility(
-            visible = activeTab == PersonalAgentModeTab.CENTER,
-            enter = fadeIn(tween(durationMillis = 180)) + scaleIn(
-                initialScale = 0.88f,
-                animationSpec = tween(durationMillis = 180, easing = ModeSheetEnterEasing),
-            ),
-            exit = fadeOut(tween(durationMillis = 130)) + scaleOut(
-                targetScale = 0.88f,
-                animationSpec = tween(durationMillis = 130, easing = ModeSheetExitEasing),
-            ),
+        // Fixed-width 40.dp slot prevents the header title from ever shifting width during tab switches.
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .graphicsLayer {
+                    val p = slideProgressProvider().coerceIn(0f, 1f)
+                    alpha = p
+                    val scale = 0.9f + 0.1f * p
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .clip(CircleShape)
+                .then(
+                    if (settingsEnabled) {
+                        Modifier
+                            .testTag("personal-agent-notes-settings")
+                            .clickable(
+                                enabled = true,
+                                role = Role.Button,
+                                onClick = onOpenProactiveSettings,
+                            )
+                            .semantics { contentDescription = notesSettingsA11y }
+                    } else {
+                        Modifier.clearAndSetSemantics {}
+                    },
+                ),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .testTag("personal-agent-notes-settings")
-                    .clickable(role = Role.Button, onClick = onOpenProactiveSettings)
-                    .semantics { contentDescription = notesSettingsA11y },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.Settings,
-                    contentDescription = null,
-                    tint = tokens.ink2,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
+            Icon(
+                imageVector = Lucide.Settings,
+                contentDescription = null,
+                tint = tokens.ink2,
+                modifier = Modifier.size(17.dp),
+            )
         }
 
         Box(
@@ -537,6 +590,43 @@ private fun ModeSheetHeaderRow(
                 modifier = Modifier.size(18.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun ModeSheetHeaderTitleLayer(
+    title: String,
+    subtitle: String,
+    isVisibleInSemantics: Boolean,
+    testTagName: String,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
+    Column(
+        modifier = modifier.then(
+            if (isVisibleInSemantics) {
+                Modifier.testTag(testTagName)
+            } else {
+                Modifier.clearAndSetSemantics {}
+            },
+        ),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = title,
+            style = type.screenTitle.copy(fontSize = 18.sp, lineHeight = 24.sp),
+            color = tokens.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = subtitle,
+            style = type.meta.copy(fontSize = 12.sp, lineHeight = 16.sp),
+            color = tokens.ink3,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

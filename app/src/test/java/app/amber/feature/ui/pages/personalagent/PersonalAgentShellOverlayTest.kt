@@ -3,6 +3,7 @@ package app.amber.feature.ui.pages.personalagent
 import android.app.Application
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -591,6 +592,7 @@ class PersonalAgentShellOverlayTest {
         assertEquals(0, modeSheetTabSlideDirection(PersonalAgentModeTab.CENTER, PersonalAgentModeTab.CHAT))
 
         var activeTab by mutableStateOf(PersonalAgentModeTab.TASKS)
+        val mountCounts = mutableMapOf<PersonalAgentModeTab, Int>()
         compose.setContent {
             PersonalAgentModeSheetOverlay(
                 activeTab = activeTab,
@@ -610,6 +612,10 @@ class PersonalAgentShellOverlayTest {
                     )
                 },
                 panelBodyContent = { tab ->
+                    DisposableEffect(tab) {
+                        mountCounts[tab] = (mountCounts[tab] ?: 0) + 1
+                        onDispose {}
+                    }
                     androidx.compose.material3.Text(
                         text = "panel-${tab.name}",
                         modifier = Modifier.testTag("mode-sheet-test-body-${tab.name}"),
@@ -620,63 +626,131 @@ class PersonalAgentShellOverlayTest {
 
         compose.waitForIdle()
         val sheetBoundsInitial = compose.onNodeWithTag("personal-agent-mode-sheet").getUnclippedBoundsInRoot()
-        val tasksRestingBounds = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
+        val headerSlotInitial = compose.onNodeWithTag("personal-agent-mode-sheet-header-title-slot").getUnclippedBoundsInRoot()
+        val tasksHeaderResting = compose.onNodeWithTag("personal-agent-mode-sheet-header-TASKS").getUnclippedBoundsInRoot()
+        val tasksBodyResting = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
+        compose.onNodeWithTag("personal-agent-mode-sheet-header-CENTER").assertDoesNotExist()
+        compose.onNodeWithTag("mode-sheet-test-body-CENTER").assertDoesNotExist()
 
-        // TASKS -> CENTER: incoming slides in from right (+X), outgoing slides out left (-X)
+        // TASKS -> CENTER: both header and body slide in identical direction
+        // (outgoing TASKS -> left / -X, incoming CENTER -> from right / +X).
         compose.mainClock.autoAdvance = false
         compose.onNodeWithTag("personal-agent-tab-center").performClick()
         compose.waitForIdle()
-        compose.mainClock.advanceTimeBy(96L)
+        compose.mainClock.advanceTimeBy(80L)
         compose.waitForIdle()
 
         assertEquals(PersonalAgentModeTab.CENTER, activeTab)
         val midForwardSheet = compose.onNodeWithTag("personal-agent-mode-sheet").getUnclippedBoundsInRoot()
-        val midForwardOutgoing = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
-        val midForwardIncoming = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+        val midForwardHeaderSlot = compose.onNodeWithTag("personal-agent-mode-sheet-header-title-slot").getUnclippedBoundsInRoot()
+        val midForwardHeaderOutgoing = compose.onNodeWithTag("personal-agent-mode-sheet-header-TASKS").getUnclippedBoundsInRoot()
+        val midForwardHeaderIncoming = compose.onNodeWithTag("personal-agent-mode-sheet-header-CENTER").getUnclippedBoundsInRoot()
+        val midForwardBodyOutgoing = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
+        val midForwardBodyIncoming = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+
         assertTrue(
             "expected outer sheet to remain stationary during TASKS->CENTER (init=${sheetBoundsInitial.top}, mid=${midForwardSheet.top})",
             abs(midForwardSheet.top.value - sheetBoundsInitial.top.value) <= 0.5f,
         )
         assertTrue(
-            "expected outgoing TASKS to slide left (rest=${tasksRestingBounds.left}, mid=${midForwardOutgoing.left})",
-            midForwardOutgoing.left < tasksRestingBounds.left,
+            "expected header title slot width to remain constant (init=${headerSlotInitial.width}, mid=${midForwardHeaderSlot.width})",
+            abs(midForwardHeaderSlot.width.value - headerSlotInitial.width.value) <= 0.5f,
         )
         assertTrue(
-            "expected incoming CENTER to slide in from right (rest=${tasksRestingBounds.left}, mid=${midForwardIncoming.left})",
-            midForwardIncoming.left > tasksRestingBounds.left,
+            "expected outgoing TASKS body to slide left (rest=${tasksBodyResting.left}, mid=${midForwardBodyOutgoing.left})",
+            midForwardBodyOutgoing.left < tasksBodyResting.left,
+        )
+        assertTrue(
+            "expected outgoing TASKS header to slide left in lockstep with body (rest=${tasksHeaderResting.left}, mid=${midForwardHeaderOutgoing.left})",
+            midForwardHeaderOutgoing.left < tasksHeaderResting.left,
+        )
+        assertTrue(
+            "expected incoming CENTER body to slide in from right (rest=${tasksBodyResting.left}, mid=${midForwardBodyIncoming.left})",
+            midForwardBodyIncoming.left > tasksBodyResting.left,
+        )
+        assertTrue(
+            "expected incoming CENTER header to slide in from right in lockstep with body (rest=${tasksHeaderResting.left}, mid=${midForwardHeaderIncoming.left})",
+            midForwardHeaderIncoming.left > tasksHeaderResting.left,
         )
 
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        val centerRestingBounds = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+        val centerHeaderResting = compose.onNodeWithTag("personal-agent-mode-sheet-header-CENTER").getUnclippedBoundsInRoot()
+        val centerBodyResting = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+        compose.onNodeWithTag("personal-agent-mode-sheet-header-TASKS").assertDoesNotExist()
         compose.onNodeWithTag("mode-sheet-test-body-TASKS").assertDoesNotExist()
 
-        // CENTER -> TASKS: incoming slides in from left (-X), outgoing slides out right (+X)
+        // CENTER -> TASKS: both header and body slide in identical direction
+        // (outgoing CENTER -> right / +X, incoming TASKS -> from left / -X).
         compose.mainClock.autoAdvance = false
         compose.onNodeWithTag("personal-agent-tab-tasks").performClick()
         compose.waitForIdle()
-        compose.mainClock.advanceTimeBy(96L)
+        compose.mainClock.advanceTimeBy(80L)
         compose.waitForIdle()
 
         val midBackwardSheet = compose.onNodeWithTag("personal-agent-mode-sheet").getUnclippedBoundsInRoot()
-        val midBackwardOutgoing = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
-        val midBackwardIncoming = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
+        val midBackwardHeaderSlot = compose.onNodeWithTag("personal-agent-mode-sheet-header-title-slot").getUnclippedBoundsInRoot()
+        val midBackwardHeaderOutgoing = compose.onNodeWithTag("personal-agent-mode-sheet-header-CENTER").getUnclippedBoundsInRoot()
+        val midBackwardHeaderIncoming = compose.onNodeWithTag("personal-agent-mode-sheet-header-TASKS").getUnclippedBoundsInRoot()
+        val midBackwardBodyOutgoing = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+        val midBackwardBodyIncoming = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
+
         assertTrue(
             "expected outer sheet to remain stationary during CENTER->TASKS (init=${sheetBoundsInitial.top}, mid=${midBackwardSheet.top})",
             abs(midBackwardSheet.top.value - sheetBoundsInitial.top.value) <= 0.5f,
         )
         assertTrue(
-            "expected outgoing CENTER to slide right (rest=${centerRestingBounds.left}, mid=${midBackwardOutgoing.left})",
-            midBackwardOutgoing.left > centerRestingBounds.left,
+            "expected header title slot width to remain constant (init=${headerSlotInitial.width}, mid=${midBackwardHeaderSlot.width})",
+            abs(midBackwardHeaderSlot.width.value - headerSlotInitial.width.value) <= 0.5f,
         )
         assertTrue(
-            "expected incoming TASKS to slide in from left (rest=${centerRestingBounds.left}, mid=${midBackwardIncoming.left})",
-            midBackwardIncoming.left < centerRestingBounds.left,
+            "expected outgoing CENTER body to slide right (rest=${centerBodyResting.left}, mid=${midBackwardBodyOutgoing.left})",
+            midBackwardBodyOutgoing.left > centerBodyResting.left,
+        )
+        assertTrue(
+            "expected outgoing CENTER header to slide right in lockstep with body (rest=${centerHeaderResting.left}, mid=${midBackwardHeaderOutgoing.left})",
+            midBackwardHeaderOutgoing.left > centerHeaderResting.left,
+        )
+        assertTrue(
+            "expected incoming TASKS body to slide in from left (rest=${centerBodyResting.left}, mid=${midBackwardBodyIncoming.left})",
+            midBackwardBodyIncoming.left < centerBodyResting.left,
+        )
+        assertTrue(
+            "expected incoming TASKS header to slide in from left in lockstep with body (rest=${centerHeaderResting.left}, mid=${midBackwardHeaderIncoming.left})",
+            midBackwardHeaderIncoming.left < centerHeaderResting.left,
         )
 
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
+        compose.onNodeWithTag("personal-agent-mode-sheet-header-TASKS").assertIsDisplayed()
         compose.onNodeWithTag("mode-sheet-test-body-TASKS").assertIsDisplayed()
+        compose.onNodeWithTag("personal-agent-mode-sheet-header-CENTER").assertDoesNotExist()
         compose.onNodeWithTag("mode-sheet-test-body-CENTER").assertDoesNotExist()
+
+        // Verify both pages stayed resident in composition across switches (zero teardown/rebuild).
+        assertEquals(1, mountCounts[PersonalAgentModeTab.TASKS])
+        assertEquals(1, mountCounts[PersonalAgentModeTab.CENTER])
+
+        // Verify opening directly from CHAT -> CENTER snaps without horizontal fly-in.
+        compose.runOnIdle { activeTab = PersonalAgentModeTab.CHAT }
+        compose.waitForIdle()
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { activeTab = PersonalAgentModeTab.CENTER }
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(80L)
+        compose.waitForIdle()
+        val reopenedHeaderCenter = compose.onNodeWithTag("personal-agent-mode-sheet-header-CENTER").getUnclippedBoundsInRoot()
+        val reopenedBodyCenter = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+        assertTrue(
+            "expected direct CHAT->CENTER open to snap header without horizontal shift (rest=${centerHeaderResting.left}, open=${reopenedHeaderCenter.left})",
+            abs(reopenedHeaderCenter.left.value - centerHeaderResting.left.value) <= 0.5f,
+        )
+        assertTrue(
+            "expected direct CHAT->CENTER open to snap body without horizontal shift (rest=${centerBodyResting.left}, open=${reopenedBodyCenter.left})",
+            abs(reopenedBodyCenter.left.value - centerBodyResting.left.value) <= 0.5f,
+        )
+        compose.onNodeWithTag("mode-sheet-test-body-TASKS").assertDoesNotExist()
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
     }
 }
