@@ -227,4 +227,37 @@ class PersonalNotesWallUiTest {
         compose.onNodeWithTag("note-detail-markdown-body").assertIsDisplayed()
         compose.onNodeWithText("**", substring = true).assertDoesNotExist()
     }
+
+    @Test
+    fun buildNotesWallProjectionPrecomputesPreviewBodyAndBodyDiffersFromTitle() {
+        val store = AgentNotesStore(storageFile = null, clock = { 100_000L })
+        store.add(
+            title = "今日要点",
+            body = "**今日要点**",
+            authorName = "Amber",
+            isMainPersona = true,
+        )
+        store.add(
+            title = "评审结论",
+            body = "**关键项**: 补齐 `previewBody` 预计算",
+            authorName = "Amber",
+            isMainPersona = true,
+        )
+
+        val projection = buildNotesWallProjection(
+            notesState = store.state.value,
+            cloudCards = emptyList(),
+            mainPersonaName = "Amber",
+        )
+        val all = listOfNotNull(projection.focusNote) + projection.gridNotes
+        val sameAsTitle = all.first { it.title == "今日要点" }
+        val distinctBody = all.first { it.title == "评审结论" }
+
+        assertFalse(sameAsTitle.bodyDiffersFromTitle)
+        assertTrue(distinctBody.bodyDiffersFromTitle)
+        assertFalse(distinctBody.previewBody.text.contains("**"))
+        assertTrue(distinctBody.previewBody.text.contains("关键项: 补齐 previewBody 预计算"))
+        assertTrue(distinctBody.previewBody.spanStyles.any { it.item.fontWeight == FontWeight.SemiBold })
+        assertTrue(distinctBody.previewBody.spanStyles.any { it.item.fontFamily == FontFamily.Monospace })
+    }
 }

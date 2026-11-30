@@ -6,8 +6,9 @@ import androidx.compose.animation.core.tween
 import app.amber.feature.ui.components.ds.AmberGlassRole
 import app.amber.feature.ui.components.ds.amberGlass
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -28,9 +30,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -204,59 +204,91 @@ private fun ModeSegmentButton(
 ) {
     val tokens = LocalAmberTokens.current
     // The selected tab is a raised glass lens resting in the well (iOS `DuetActiveModeLensModifier`):
-    // the surface step and the ink/ink3 label contrast carry the selection, not an accent ring.
-    val lensPresence by animateFloatAsState(
+    // keep the Lens amberGlass static (Outline/Brush/dropShadow never rebuilt per frame) and drive
+    // its fade purely on the GPU graphicsLayer alpha.
+    val lensPresenceState = animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
         animationSpec = tween(durationMillis = 180),
         label = "modeTabLens",
     )
+    val interactionSource = remember { MutableInteractionSource() }
+
+    Box(
+        modifier = modifier
+            .height(28.dp)
+            .semantics { this.selected = selected }
+            .selectable(
+                selected = selected,
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer { alpha = lensPresenceState.value }
+                .amberGlass(CircleShape, AmberGlassRole.Lens),
+        )
+        Row(
+            modifier = Modifier
+                .height(28.dp)
+                .clip(CircleShape)
+                .indication(interactionSource, ripple(bounded = true))
+                .padding(horizontal = if (badgeCount > 0) 11.dp else 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            ModeSegmentLabel(
+                label = label,
+                selected = selected,
+            )
+            if (badgeCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 15.dp)
+                        .widthIn(min = 15.dp)
+                        .clip(CircleShape)
+                        .background(tokens.accent)
+                        .padding(horizontal = 4.5.dp, vertical = 1.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        color = tokens.accentInk,
+                        fontSize = 9.5.sp,
+                        lineHeight = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeSegmentLabel(
+    label: String,
+    selected: Boolean,
+) {
+    val tokens = LocalAmberTokens.current
     // Use `tokens.ink3` (muted) for unselected tabs rather than `tokens.ink2` because portable
     // theme palettes map `ink2 == ink`, which previously flattened selected vs unselected copy.
     val targetTextColor = if (selected) tokens.ink else tokens.ink3
-
     val animatedTextColor by animateColorAsState(
         targetValue = targetTextColor,
         animationSpec = tween(durationMillis = 160),
         label = "modeTabText",
     )
-
-    Row(
-        modifier = modifier
-            .height(28.dp)
-            .amberGlass(CircleShape, AmberGlassRole.Lens, presence = lensPresence)
-            .semantics { this.selected = selected }
-            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = if (badgeCount > 0) 11.dp else 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        Text(
-            text = label,
-            color = animatedTextColor,
-            fontSize = 12.5.sp,
-            lineHeight = 15.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-        )
-        if (badgeCount > 0) {
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 15.dp)
-                    .widthIn(min = 15.dp)
-                    .clip(CircleShape)
-                    .background(tokens.accent)
-                    .padding(horizontal = 4.5.dp, vertical = 1.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (badgeCount > 99) "99+" else badgeCount.toString(),
-                    color = tokens.accentInk,
-                    fontSize = 9.5.sp,
-                    lineHeight = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-            }
-        }
-    }
+    Text(
+        text = label,
+        color = animatedTextColor,
+        fontSize = 12.5.sp,
+        lineHeight = 15.sp,
+        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+        maxLines = 1,
+    )
 }

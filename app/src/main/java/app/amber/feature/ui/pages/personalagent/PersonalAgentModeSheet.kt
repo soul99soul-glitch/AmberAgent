@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -66,7 +65,6 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -89,6 +87,7 @@ import app.amber.feature.ui.theme.LocalAmberType
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Settings
 import com.composables.icons.lucide.X
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
@@ -207,6 +206,16 @@ internal fun PersonalAgentModeSheetOverlay(
                 Animatable(if (renderedTab == PersonalAgentModeTab.CENTER) 1f else 0f)
             }
             var hasOpenedSheet by remember { mutableStateOf(false) }
+            // Mount only the initial active tab on the first frame so the 280ms open slide avoids
+            // double composition/measurement; lazily pre-mount the sibling tab once the open slide
+            // settles (or immediately on first tab switch) and keep both resident thereafter.
+            var mountedTasks by remember { mutableStateOf(renderedTab == PersonalAgentModeTab.TASKS) }
+            var mountedCenter by remember { mutableStateOf(renderedTab == PersonalAgentModeTab.CENTER) }
+            if (renderedTab == PersonalAgentModeTab.TASKS && !mountedTasks) {
+                mountedTasks = true
+            } else if (renderedTab == PersonalAgentModeTab.CENTER && !mountedCenter) {
+                mountedCenter = true
+            }
             val isTasksVisible by remember {
                 derivedStateOf { slideProgress.value < 0.999f }
             }
@@ -217,6 +226,13 @@ internal fun PersonalAgentModeSheetOverlay(
             LaunchedEffect(visible) {
                 if (visible && dragOffsetY.value > 0f) {
                     dragOffsetY.animateTo(0f, tween(durationMillis = 200, easing = ModeSheetEnterEasing))
+                }
+            }
+            LaunchedEffect(visible) {
+                if (visible && (!mountedTasks || !mountedCenter)) {
+                    delay(ModeSheetEnterSlideDurationMs.toLong())
+                    mountedTasks = true
+                    mountedCenter = true
                 }
             }
             LaunchedEffect(visible, renderedTab) {
@@ -263,7 +279,7 @@ internal fun PersonalAgentModeSheetOverlay(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(maxPanelHeight)
-                        .offset { IntOffset(0, dragOffsetY.value.roundToInt()) }
+                        .graphicsLayer { translationY = dragOffsetY.value }
                         .amberGlass(sheetShape, AmberGlassRole.Panel, fill = tokens.bg)
                         .testTag("personal-agent-mode-sheet"),
                     shape = sheetShape,
@@ -319,7 +335,7 @@ internal fun PersonalAgentModeSheetOverlay(
 
                         HorizontalDivider(thickness = 0.5.dp, color = tokens.line)
 
-                        // Keep both TASKS and CENTER pages resident while the sheet is visible and
+                        // Keep mounted TASKS and CENTER pages resident while the sheet is visible and
                         // animate purely on GPU graphicsLayer transforms (zero teardown/remeasure).
                         Box(
                             modifier = Modifier
@@ -327,75 +343,79 @@ internal fun PersonalAgentModeSheetOverlay(
                                 .weight(1f)
                                 .clipToBounds(),
                         ) {
-                            ModeSheetTabLayer(
-                                isActive = renderedTab == PersonalAgentModeTab.TASKS,
-                                isVisibleInSemantics = isTasksVisible,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .zIndex(if (renderedTab == PersonalAgentModeTab.TASKS) 1f else 0f)
-                                    .graphicsLayer {
-                                        val p = slideProgress.value.coerceIn(0f, 1f)
-                                        val bodyTravelPx = minOf(
-                                            size.width * ModeSheetTabSlideWidthFraction,
-                                            ModeSheetTabMaxSlideDistance.toPx(),
+                            if (mountedTasks) {
+                                ModeSheetTabLayer(
+                                    isActive = renderedTab == PersonalAgentModeTab.TASKS,
+                                    isVisibleInSemantics = isTasksVisible,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .zIndex(if (renderedTab == PersonalAgentModeTab.TASKS) 1f else 0f)
+                                        .graphicsLayer {
+                                            val p = slideProgress.value.coerceIn(0f, 1f)
+                                            val bodyTravelPx = minOf(
+                                                size.width * ModeSheetTabSlideWidthFraction,
+                                                ModeSheetTabMaxSlideDistance.toPx(),
+                                            )
+                                            translationX = -p * bodyTravelPx
+                                            alpha = (1f - p).coerceIn(0f, 1f)
+                                        },
+                                ) {
+                                    if (panelBodyContent != null) {
+                                        panelBodyContent(PersonalAgentModeTab.TASKS)
+                                    } else {
+                                        PersonalAgentTasksPanelBody(
+                                            mainConversationId = mainConversationId,
+                                            onOpenConversation = { convId ->
+                                                onSelectTab(PersonalAgentModeTab.CHAT)
+                                                onOpenConversation(convId)
+                                            },
+                                            onDelegateSuggestion = { item ->
+                                                onSelectTab(PersonalAgentModeTab.CHAT)
+                                                onDelegateSuggestion(item)
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .testTag("personal-agent-tasks-panel"),
                                         )
-                                        translationX = -p * bodyTravelPx
-                                        alpha = (1f - p).coerceIn(0f, 1f)
-                                    },
-                            ) {
-                                if (panelBodyContent != null) {
-                                    panelBodyContent(PersonalAgentModeTab.TASKS)
-                                } else {
-                                    PersonalAgentTasksPanelBody(
-                                        mainConversationId = mainConversationId,
-                                        onOpenConversation = { convId ->
-                                            onSelectTab(PersonalAgentModeTab.CHAT)
-                                            onOpenConversation(convId)
-                                        },
-                                        onDelegateSuggestion = { item ->
-                                            onSelectTab(PersonalAgentModeTab.CHAT)
-                                            onDelegateSuggestion(item)
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .testTag("personal-agent-tasks-panel"),
-                                    )
+                                    }
                                 }
                             }
 
-                            ModeSheetTabLayer(
-                                isActive = renderedTab == PersonalAgentModeTab.CENTER,
-                                isVisibleInSemantics = isCenterVisible,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .zIndex(if (renderedTab == PersonalAgentModeTab.CENTER) 1f else 0f)
-                                    .graphicsLayer {
-                                        val p = slideProgress.value.coerceIn(0f, 1f)
-                                        val bodyTravelPx = minOf(
-                                            size.width * ModeSheetTabSlideWidthFraction,
-                                            ModeSheetTabMaxSlideDistance.toPx(),
+                            if (mountedCenter) {
+                                ModeSheetTabLayer(
+                                    isActive = renderedTab == PersonalAgentModeTab.CENTER,
+                                    isVisibleInSemantics = isCenterVisible,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .zIndex(if (renderedTab == PersonalAgentModeTab.CENTER) 1f else 0f)
+                                        .graphicsLayer {
+                                            val p = slideProgress.value.coerceIn(0f, 1f)
+                                            val bodyTravelPx = minOf(
+                                                size.width * ModeSheetTabSlideWidthFraction,
+                                                ModeSheetTabMaxSlideDistance.toPx(),
+                                            )
+                                            translationX = (1f - p) * bodyTravelPx
+                                            alpha = p.coerceIn(0f, 1f)
+                                        },
+                                ) {
+                                    if (panelBodyContent != null) {
+                                        panelBodyContent(PersonalAgentModeTab.CENTER)
+                                    } else {
+                                        PersonalAgentNotesWallPanelBody(
+                                            mainConversationId = mainConversationId,
+                                            onContinueInChat = { entry ->
+                                                onSelectTab(PersonalAgentModeTab.CHAT)
+                                                onContinueNoteInChat(entry)
+                                            },
+                                            onOpenProactiveSettings = {
+                                                onSelectTab(PersonalAgentModeTab.CHAT)
+                                                onOpenProactiveSettings()
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .testTag("personal-agent-center-panel"),
                                         )
-                                        translationX = (1f - p) * bodyTravelPx
-                                        alpha = p.coerceIn(0f, 1f)
-                                    },
-                            ) {
-                                if (panelBodyContent != null) {
-                                    panelBodyContent(PersonalAgentModeTab.CENTER)
-                                } else {
-                                    PersonalAgentNotesWallPanelBody(
-                                        mainConversationId = mainConversationId,
-                                        onContinueInChat = { entry ->
-                                            onSelectTab(PersonalAgentModeTab.CHAT)
-                                            onContinueNoteInChat(entry)
-                                        },
-                                        onOpenProactiveSettings = {
-                                            onSelectTab(PersonalAgentModeTab.CHAT)
-                                            onOpenProactiveSettings()
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .testTag("personal-agent-center-panel"),
-                                    )
+                                    }
                                 }
                             }
                         }

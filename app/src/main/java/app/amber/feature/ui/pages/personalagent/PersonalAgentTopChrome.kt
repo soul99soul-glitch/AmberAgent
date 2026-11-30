@@ -34,14 +34,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -184,7 +187,7 @@ fun PersonalAgentTopChrome(
         ) {
             val medallionInteraction = remember { MutableInteractionSource() }
             val medallionPressed by medallionInteraction.collectIsPressedAsState()
-            val medallionScale by animateFloatAsState(
+            val medallionScaleState = animateFloatAsState(
                 targetValue = if (medallionPressed) 0.94f else 1f,
                 animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
                 label = "medallionPressScale",
@@ -193,8 +196,9 @@ fun PersonalAgentTopChrome(
                 modifier = Modifier
                     .testTag("chat-header-agent-soul")
                     .graphicsLayer {
-                        scaleX = medallionScale
-                        scaleY = medallionScale
+                        val scale = medallionScaleState.value
+                        scaleX = scale
+                        scaleY = scale
                     }
                     .combinedClickable(
                         interactionSource = medallionInteraction,
@@ -309,7 +313,7 @@ private fun SpecialistBotTopMedallion(
     interactionSource: InteractionSource? = null,
 ) {
     val tokens = LocalAmberTokens.current
-    val pulseAlpha = if (generating) {
+    val pulseAlphaState: State<Float>? = if (generating) {
         val transition = rememberInfiniteTransition(label = "botMedallionPulse")
         transition.animateFloat(
             initialValue = 0.28f,
@@ -319,9 +323,9 @@ private fun SpecialistBotTopMedallion(
                 repeatMode = RepeatMode.Reverse,
             ),
             label = "botMedallionRingAlpha",
-        ).value
+        )
     } else {
-        0f
+        null
     }
 
     Box(
@@ -329,8 +333,17 @@ private fun SpecialistBotTopMedallion(
             .size(diameter)
             .amberGlass(CircleShape, AmberGlassRole.Control, highlighted = generating)
             .then(
-                if (generating) {
-                    Modifier.border(2.dp, tokens.accent.copy(alpha = pulseAlpha), CircleShape)
+                if (pulseAlphaState != null) {
+                    val ringAccent = tokens.accent
+                    Modifier.drawWithContent {
+                        drawContent()
+                        val strokePx = 2.dp.toPx()
+                        drawCircle(
+                            color = ringAccent.copy(alpha = pulseAlphaState.value),
+                            radius = (size.minDimension - strokePx) * 0.5f,
+                            style = Stroke(width = strokePx),
+                        )
+                    }
                 } else {
                     Modifier
                 },
@@ -382,7 +395,7 @@ private fun TopicCapsulePill(
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalAmberTokens.current
-    val pulse = if (generating) {
+    val pulseState: State<Float>? = if (generating) {
         val transition = rememberInfiniteTransition(label = "topicPillPulse")
         transition.animateFloat(
             initialValue = 0.35f,
@@ -392,9 +405,9 @@ private fun TopicCapsulePill(
                 repeatMode = RepeatMode.Reverse,
             ),
             label = "topicPillDotAlpha",
-        ).value
+        )
     } else {
-        1f
+        null
     }
 
     Box(
@@ -417,7 +430,7 @@ private fun TopicCapsulePill(
                 Box(
                     modifier = Modifier
                         .size(6.dp)
-                        .graphicsLayer { alpha = pulse }
+                        .graphicsLayer { alpha = pulseState?.value ?: 1f }
                         .clip(CircleShape)
                         .background(tokens.accent),
                 )

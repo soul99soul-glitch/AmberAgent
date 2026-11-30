@@ -75,6 +75,7 @@ import kotlinx.coroutines.yield
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatVM"
+private const val UI_STATE_STOP_TIMEOUT_MS = 5_000L
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatVM(
@@ -122,13 +123,13 @@ class ChatVM(
     }
     val contextCompacts: StateFlow<List<ConversationCompact>> =
         contextRepository.getCompactsFlow(_conversationId)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), emptyList())
     val activeCompactBoundary: StateFlow<ActiveCompactBoundary?> =
         chatService.getActiveCompactBoundaryFlow(_conversationId)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), null)
     val compactLifecycleState: StateFlow<CompactLifecycleState> =
         chatService.getCompactLifecycleStateFlow(_conversationId)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, CompactLifecycleState.idle())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), CompactLifecycleState.idle())
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
@@ -161,7 +162,7 @@ class ChatVM(
     val isCompacting: StateFlow<Boolean> =
         chatService
             .getIsCompactingFlow(_conversationId)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), false)
 
     /**
      * Live-streaming summary text for the in-flight compaction. Empty string
@@ -171,11 +172,11 @@ class ChatVM(
     val streamingSummary: StateFlow<String> =
         chatService
             .getStreamingSummaryFlow(_conversationId)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), "")
 
     val conversationJobs = chatService
         .getConversationJobs()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), emptyMap())
 
     /**
      * Kernel-path run id for this conversation, or null when running on the
@@ -199,12 +200,17 @@ class ChatVM(
                         ?: kotlinx.coroutines.flow.flowOf(null)
                 }
             }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), null)
+
+    fun acquireConversationReference() {
+        chatService.addConversationReference(_conversationId)
+    }
+
+    fun releaseConversationReference() {
+        chatService.removeConversationReference(_conversationId)
+    }
 
     init {
-        // 添加对话引用
-        chatService.addConversationReference(_conversationId)
-
         viewModelScope.launch {
             var hasInitialized = timelineLoadState.value.initialized
             timelineLoadState.map { it.initialized }.distinctUntilChanged().collectLatest { initialized ->
@@ -295,18 +301,12 @@ class ChatVM(
     val outcomeUnknown: StateFlow<List<OutcomeUnknownPrompt>> =
         chatService.outcomeUnknownFlow
             .map { it[_conversationId.toString()].orEmpty() }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), emptyList())
 
     fun reconcileOutcomeUnknown(effectId: String, retry: Boolean) {
         viewModelScope.launch {
             chatService.reconcileOutcomeUnknown(_conversationId, effectId, retry)
         }
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        // 移除对话引用
-        chatService.removeConversationReference(_conversationId)
     }
 
     // 用户设置
@@ -315,12 +315,12 @@ class ChatVM(
     // 网络搜索
     val enableWebSearch = settings.map {
         it.enableWebSearch
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), settings.value.enableWebSearch)
 
     // 当前模型
     val currentChatModel = settings.map { settings ->
         settings.getCurrentChatModel()
-    }.stateIn(viewModelScope, SharingStarted.Lazily, settings.value.getCurrentChatModel())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), settings.value.getCurrentChatModel())
 
     // 错误状态
     // P8-07: 错误按会话过滤——只暴露属于当前 conversationId 的生成错误；
@@ -328,11 +328,11 @@ class ChatVM(
     // 由全局 banner 展示，不冒充当前会话消息错误。
     val errors: StateFlow<List<ChatError>> = chatService.errors
         .map { it.errorsForConversation(_conversationId) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), emptyList())
 
     val globalErrors: StateFlow<List<ChatError>> = chatService.errors
         .map { it.globalErrors() }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), emptyList())
 
     fun dismissError(id: Uuid) = chatService.dismissError(id)
 

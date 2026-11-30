@@ -753,4 +753,125 @@ class PersonalAgentShellOverlayTest {
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
     }
+
+    @Test
+    fun modeSheetOverlay_lazilyMountsInactiveTabAfterEnterAnimationOrImmediateTabSwitch() {
+        var activeTab by mutableStateOf(PersonalAgentModeTab.CHAT)
+        val mountCounts = mutableMapOf<PersonalAgentModeTab, Int>()
+
+        compose.setContent {
+            PersonalAgentModeSheetOverlay(
+                activeTab = activeTab,
+                onSelectTab = { activeTab = it },
+                bottomBar = {
+                    PersonalAgentBottomBar(
+                        selectedTab = activeTab,
+                        activeTaskCount = 0,
+                        selectedRole = null,
+                        cloud = MacGatewayRepository.State(loaded = true),
+                        mac = MacGatewayRepository.State(loaded = true),
+                        onSelectChat = { activeTab = PersonalAgentModeTab.CHAT },
+                        onOpenTasks = { activeTab = nextModeTabOnTap(activeTab, PersonalAgentModeTab.TASKS) },
+                        onOpenCenter = { activeTab = nextModeTabOnTap(activeTab, PersonalAgentModeTab.CENTER) },
+                        onSelectHost = {},
+                        onOpenGatewayPairing = {},
+                    )
+                },
+                panelBodyContent = { tab ->
+                    DisposableEffect(tab) {
+                        mountCounts[tab] = (mountCounts[tab] ?: 0) + 1
+                        onDispose {}
+                    }
+                    androidx.compose.material3.Text(
+                        text = "lazy-${tab.name}",
+                        modifier = Modifier.testTag("mode-sheet-lazy-${tab.name}"),
+                    )
+                },
+            )
+        }
+
+        // 1) First open on TASKS: only TASKS mounts during the 280ms enter slide.
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { activeTab = PersonalAgentModeTab.TASKS }
+        compose.mainClock.advanceTimeBy(100L)
+        compose.waitForIdle()
+        assertEquals(1, mountCounts[PersonalAgentModeTab.TASKS])
+        assertNull(mountCounts[PersonalAgentModeTab.CENTER])
+
+        // 2) Once the 280ms enter animation completes, CENTER lazily pre-mounts in the background.
+        compose.mainClock.advanceTimeBy(220L)
+        compose.waitForIdle()
+        assertEquals(1, mountCounts[PersonalAgentModeTab.TASKS])
+        assertEquals(1, mountCounts[PersonalAgentModeTab.CENTER])
+
+        // 3) Dismiss and reopen on TASKS, then switch to CENTER before 280ms: CENTER mounts immediately.
+        compose.mainClock.autoAdvance = true
+        compose.runOnIdle { activeTab = PersonalAgentModeTab.CHAT }
+        compose.waitForIdle()
+
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { activeTab = PersonalAgentModeTab.TASKS }
+        compose.mainClock.advanceTimeBy(32L)
+        compose.waitForIdle()
+        assertEquals(2, mountCounts[PersonalAgentModeTab.TASKS])
+        assertEquals(1, mountCounts[PersonalAgentModeTab.CENTER])
+
+        compose.runOnIdle { activeTab = PersonalAgentModeTab.CENTER }
+        compose.mainClock.advanceTimeBy(32L)
+        compose.waitForIdle()
+        assertEquals(2, mountCounts[PersonalAgentModeTab.CENTER])
+
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun topChromeAndMedallion_zeroCompositionChurnDuringGeneratingPulse() {
+        stopKoin()
+        startKoin {
+            modules(module { single { AgentPersonaAvatarStore(ApplicationProvider.getApplicationContext()) } })
+        }
+        try {
+            var chromeCompositions = 0
+            var staticMedallionCompositions = 0
+            compose.mainClock.autoAdvance = false
+            compose.setContent {
+                Column {
+                    androidx.compose.runtime.SideEffect { chromeCompositions++ }
+                    PersonalAgentTopChrome(
+                        topicLabel = "Amber",
+                        generating = true,
+                        shelfOpen = false,
+                        shelfItemCount = 0,
+                        onOpenWorkspace = {},
+                        onOpenAgentSoul = {},
+                        onTopicClick = {},
+                        onStop = {},
+                        onToggleShelf = {},
+                    )
+                    androidx.compose.foundation.layout.Box {
+                        androidx.compose.runtime.SideEffect { staticMedallionCompositions++ }
+                        AmberPersonaMedallion(
+                            diameter = 32.dp,
+                            generating = false,
+                            avatar = null,
+                            animated = false,
+                        )
+                    }
+                }
+            }
+
+            compose.waitForIdle()
+            val initialChromeCount = chromeCompositions
+            val initialMedallionCount = staticMedallionCompositions
+            repeat(30) { compose.mainClock.advanceTimeByFrame() }
+            compose.waitForIdle()
+
+            assertEquals(initialChromeCount, chromeCompositions)
+            assertEquals(initialMedallionCount, staticMedallionCompositions)
+        } finally {
+            compose.mainClock.autoAdvance = true
+            stopKoin()
+        }
+    }
 }

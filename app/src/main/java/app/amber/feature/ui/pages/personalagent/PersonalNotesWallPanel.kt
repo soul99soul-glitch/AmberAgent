@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +77,7 @@ import com.composables.icons.lucide.Pin
 import kotlin.math.abs
 import kotlin.uuid.Uuid
 
+@Immutable
 internal data class NotesWallEntry(
     val id: String,
     val rawId: String,
@@ -92,8 +94,11 @@ internal data class NotesWallEntry(
     val read: Boolean = false,
     val sourceKind: AgentNoteSourceKind = AgentNoteSourceKind.BOT_NOTE,
     val cloudCard: ProactiveCard? = null,
+    val previewBody: AnnotatedString = formatNotePreviewMarkdown(body),
+    val bodyDiffersFromTitle: Boolean = body.isNotBlank() && stripNoteMarkdownSyntax(body) != title,
 )
 
+@Immutable
 internal data class NotesWallProjection(
     val focusNote: NotesWallEntry? = null,
     val gridNotes: List<NotesWallEntry> = emptyList(),
@@ -112,6 +117,8 @@ internal data class NotesWallProjection(
 private val NOTE_UUID_INLINE = Regex(
     "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
 )
+private val NOTE_HORIZONTAL_SPACES = Regex("[ \\t]{2,}")
+private val NOTE_MULTI_WHITESPACE = Regex("\\s{2,}")
 private val NOTE_FENCE_LINE = Regex("^\\s*(```|~~~).*$")
 private val NOTE_HORIZONTAL_RULE = Regex("^\\s*([-*_])\\s*(?:\\1\\s*){2,}$")
 private val NOTE_HEADING_PREFIX = Regex("^\\s*#{1,6}\\s+")
@@ -123,17 +130,51 @@ private const val NOTE_MARKDOWN_ESCAPABLE_CHARS = "\\*`_[]()~#>"
 
 private fun sanitizeNoteBody(raw: String): String = raw
     .replace(NOTE_UUID_INLINE, "")
-    .replace(Regex("[ \\t]{2,}"), " ")
+    .replace(NOTE_HORIZONTAL_SPACES, " ")
     .trim()
 
 /**
  * Strips raw Markdown syntax into a clean single-line string for titles and equality checks.
  */
-internal fun stripNoteMarkdownSyntax(raw: String): String = formatNotePreviewMarkdown(raw)
-    .text
+internal fun stripNoteMarkdownSyntax(raw: String): String = stripFormattedPreviewToSingleLine(
+    formatNotePreviewMarkdown(raw).text,
+)
+
+private fun stripFormattedPreviewToSingleLine(formattedText: String): String = formattedText
     .replace('\n', ' ')
-    .replace(Regex("\\s{2,}"), " ")
+    .replace(NOTE_MULTI_WHITESPACE, " ")
     .trim()
+
+private fun applyNotePreviewTheme(
+    base: AnnotatedString,
+    boldColor: Color,
+    codeBackground: Color,
+): AnnotatedString {
+    if (base.spanStyles.isEmpty()) return base
+    val themedSpans = base.spanStyles.map { range ->
+        val item = range.item
+        val nextColor = if (item.fontWeight == FontWeight.SemiBold && item.color == Color.Unspecified) {
+            boldColor
+        } else {
+            item.color
+        }
+        val nextBg = if (item.fontFamily == FontFamily.Monospace && item.background == Color.Unspecified) {
+            codeBackground
+        } else {
+            item.background
+        }
+        if (nextColor == item.color && nextBg == item.background) {
+            range
+        } else {
+            range.copy(item = item.copy(color = nextColor, background = nextBg))
+        }
+    }
+    return AnnotatedString(
+        text = base.text,
+        spanStyles = themedSpans,
+        paragraphStyles = base.paragraphStyles,
+    )
+}
 
 /**
  * Converts Markdown note content into a clean, compact [AnnotatedString] preview suitable for
@@ -495,6 +536,10 @@ internal fun buildNotesWallProjection(
             else -> null
         }
 
+        val previewBody = if (cleanBody.isNotBlank()) formatNotePreviewMarkdown(cleanBody) else AnnotatedString("")
+        val bodyDiffersFromTitle = cleanBody.isNotBlank() &&
+            stripFormattedPreviewToSingleLine(previewBody.text) != cleanTitle
+
         allEntries += NotesWallEntry(
             id = "note:${note.id}",
             rawId = note.id,
@@ -510,6 +555,8 @@ internal fun buildNotesWallProjection(
             pinned = note.pinned,
             read = note.read,
             sourceKind = note.sourceKind,
+            previewBody = previewBody,
+            bodyDiffersFromTitle = bodyDiffersFromTitle,
         )
     }
 
@@ -525,6 +572,9 @@ internal fun buildNotesWallProjection(
 
         val isRead = feedback != null || card.signalId in notesState.readCloudSignalIds
         val isPinned = card.signalId in notesState.pinnedCloudSignalIds
+        val previewBody = if (cleanBody.isNotBlank()) formatNotePreviewMarkdown(cleanBody) else AnnotatedString("")
+        val bodyDiffersFromTitle = cleanBody.isNotBlank() &&
+            stripFormattedPreviewToSingleLine(previewBody.text) != cleanTitle
 
         allEntries += NotesWallEntry(
             id = "cloud:${card.signalId}",
@@ -540,6 +590,8 @@ internal fun buildNotesWallProjection(
             read = isRead,
             sourceKind = AgentNoteSourceKind.CLOUD_PROACTIVE,
             cloudCard = card,
+            previewBody = previewBody,
+            bodyDiffersFromTitle = bodyDiffersFromTitle,
         )
     }
 
@@ -579,7 +631,7 @@ internal fun PersonalNotesWallContent(
     onContinueInChat: (NotesWallEntry) -> Unit,
     onOpenProactiveSettings: () -> Unit,
     modifier: Modifier = Modifier,
-    nowMs: Long = System.currentTimeMillis(),
+    nowMs: Long = rememberMinuteAlignedNowMs(),
 ) {
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
@@ -812,23 +864,21 @@ private fun FocusPostcardNote(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (entry.body.isNotBlank() && stripNoteMarkdownSyntax(entry.body) != entry.title) {
-                val previewBody = remember(entry.body, tokens) {
-                    formatNotePreviewMarkdown(
-                        raw = entry.body,
+            if (entry.bodyDiffersFromTitle && entry.previewBody.text.isNotBlank()) {
+                val previewBody = remember(entry.previewBody, tokens.ink, tokens.isDark) {
+                    applyNotePreviewTheme(
+                        base = entry.previewBody,
                         boldColor = tokens.ink,
                         codeBackground = tokens.ink.copy(alpha = if (tokens.isDark) 0.14f else 0.08f),
                     )
                 }
-                if (previewBody.text.isNotBlank()) {
-                    Text(
-                        text = previewBody,
-                        style = type.body.copy(fontSize = 13.sp, lineHeight = 19.sp),
-                        color = tokens.ink2,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = previewBody,
+                    style = type.body.copy(fontSize = 13.sp, lineHeight = 19.sp),
+                    color = tokens.ink2,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -919,23 +969,21 @@ private fun StickyGridNoteCard(
                 )
             }
 
-            if (entry.body.isNotBlank() && stripNoteMarkdownSyntax(entry.body) != entry.title) {
-                val previewBody = remember(entry.body, tokens) {
-                    formatNotePreviewMarkdown(
-                        raw = entry.body,
+            if (entry.bodyDiffersFromTitle && entry.previewBody.text.isNotBlank()) {
+                val previewBody = remember(entry.previewBody, tokens.ink, tokens.isDark) {
+                    applyNotePreviewTheme(
+                        base = entry.previewBody,
                         boldColor = tokens.ink,
                         codeBackground = tokens.ink.copy(alpha = if (tokens.isDark) 0.14f else 0.08f),
                     )
                 }
-                if (previewBody.text.isNotBlank()) {
-                    Text(
-                        text = previewBody,
-                        style = type.meta.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
-                        color = tokens.ink2,
-                        maxLines = 4,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = previewBody,
+                    style = type.meta.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+                    color = tokens.ink2,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
             if (relTime.isNotEmpty()) {
@@ -1025,7 +1073,7 @@ private fun NoteDetailSheetBody(
                     color = tokens.ink,
                 )
             }
-            if (entry.body.isNotBlank() && stripNoteMarkdownSyntax(entry.body) != entry.title) {
+            if (entry.bodyDiffersFromTitle) {
                 CompositionLocalProvider(LocalContentColor provides tokens.ink2) {
                     MarkdownBlock(
                         content = entry.body,
@@ -1145,6 +1193,7 @@ private fun NoteAuthorAvatar(
             diameter = size,
             generating = false,
             avatar = personaAvatar,
+            animated = false,
         )
     } else {
         Box(

@@ -15,6 +15,9 @@ import app.amber.feature.macgateway.CloudTaskSession
 import app.amber.feature.todo.PersonalTodoItem
 import app.amber.feature.todo.PersonalTodoKind
 import app.amber.feature.todo.PersonalTodoStore
+import app.amber.feature.ui.components.ai.SubAgentDockKey
+import app.amber.feature.ui.components.ai.SubAgentDockStatus
+import app.amber.feature.ui.components.ai.SubAgentDockTask
 import kotlin.uuid.Uuid
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -178,5 +181,94 @@ class PersonalTasksInboxUiTest {
         compose.onNodeWithTag("tasks-clear-completed").performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("personal-tasks-empty").assertIsDisplayed()
+    }
+
+    @Test
+    fun computeTaskInboxBadgeCountFastPathMatchesProjectionAcrossAllStatesAndSuppressesProgressChurn() {
+        val store = PersonalTodoStore(storageFile = null, clock = { 100_000L })
+        val convId = Uuid.random().toString()
+        store.add(title = "普通待办不影响角标", kind = PersonalTodoKind.TODO, conversationId = convId)
+        store.add(title = "建议也不影响角标", kind = PersonalTodoKind.SUGGESTED, conversationId = convId)
+        store.add(title = "已完成也不影响角标", kind = PersonalTodoKind.DONE, conversationId = convId)
+        store.dismissExternal(PersonalTodoStore.cloudExternalId("c-dismissed"))
+        store.toggleExternalCompleted(PersonalTodoStore.macExternalId("m-user-done"))
+        store.dismissExternal(PersonalTodoStore.subAgentExternalId("sa-dismissed", 10L))
+        store.toggleExternalCompleted(PersonalTodoStore.subAgentExternalId("sa-user-done", 11L))
+
+        val cloudTasks = listOf(
+            CloudTaskSession(workItemId = "c-run", topicId = "t", conversationId = convId, title = "云端运行中", active = true, progressText = "step 1", updatedAtMs = 1L),
+            CloudTaskSession(workItemId = "c-queued", topicId = "t", conversationId = convId, title = "云端排队中", active = false, outcome = "queued", updatedAtMs = 2L),
+            CloudTaskSession(workItemId = "c-paused", topicId = "t", conversationId = convId, title = "云端已暂停", active = false, outcome = "PAUSED", updatedAtMs = 3L),
+            CloudTaskSession(workItemId = "c-blocked", topicId = "t", conversationId = convId, title = "云端待确认", active = false, outcome = "blocked", updatedAtMs = 4L),
+            CloudTaskSession(workItemId = "c-failed", topicId = "t", conversationId = convId, title = "云端失败", active = false, outcome = "failed", updatedAtMs = 5L),
+            CloudTaskSession(workItemId = "c-interrupted", topicId = "t", conversationId = convId, title = "云端中断", active = false, outcome = "interrupted", updatedAtMs = 6L),
+            CloudTaskSession(workItemId = "c-unknown", topicId = "t", conversationId = convId, title = "结果未知", active = false, outcome = "completed", outcomeUnknown = true, outcomeUnknownAbandoned = false, updatedAtMs = 7L),
+            CloudTaskSession(workItemId = "c-unknown-abandoned", topicId = "t", conversationId = convId, title = "结果未知已放弃", active = false, outcome = "completed", outcomeUnknown = true, outcomeUnknownAbandoned = true, updatedAtMs = 8L),
+            CloudTaskSession(workItemId = "c-done", topicId = "t", conversationId = convId, title = "云端已完成", active = false, outcome = "completed", updatedAtMs = 9L),
+            CloudTaskSession(workItemId = "c-cancelled", topicId = "t", conversationId = convId, title = "云端已取消", active = false, outcome = "cancelled", updatedAtMs = 10L),
+            CloudTaskSession(workItemId = "c-dismissed", topicId = "t", conversationId = convId, title = "已忽略失败任务", active = false, outcome = "failed", updatedAtMs = 11L),
+            CloudTaskSession(workItemId = "c-placeholder", topicId = "t", conversationId = convId, title = "生成回复", active = true, updatedAtMs = 12L),
+            CloudTaskSession(workItemId = "c-uuid-title", topicId = "t", conversationId = convId, title = convId, active = true, updatedAtMs = 13L),
+        )
+        val macTasks = listOf(
+            CloudTaskSession(workItemId = "m-active", topicId = "t", conversationId = convId, title = "Mac 编译", active = true, updatedAtMs = 20L),
+            CloudTaskSession(workItemId = "m-user-done", topicId = "t", conversationId = convId, title = "Mac 手动勾选完成", active = false, outcome = "failed", updatedAtMs = 21L),
+        )
+        val localTasks = listOf(
+            CloudTaskSession(workItemId = "l-running", topicId = "t", conversationId = convId, title = "本地异步任务", active = true, progressText = "正在抓取网页 1/3", updatedAtMs = 30L),
+            CloudTaskSession(workItemId = "l-done", topicId = "t", conversationId = convId, title = "本地已完成", active = false, outcome = "completed", updatedAtMs = 31L),
+        )
+        val subAgentTasks = listOf(
+            SubAgentDockTask(key = SubAgentDockKey("sa-run", 1L), title = "子代理检索", status = SubAgentDockStatus.RUNNING, startedAtMs = 1L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-wait", 2L), title = "子代理等审批", status = SubAgentDockStatus.APPROVAL_REQUIRED, startedAtMs = 2L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-fail", 3L), title = "子代理失败", status = SubAgentDockStatus.FAILED, startedAtMs = 3L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-timeout", 4L), title = "子代理超时", status = SubAgentDockStatus.TIMED_OUT, startedAtMs = 4L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-int", 5L), title = "子代理中断", status = SubAgentDockStatus.INTERRUPTED, startedAtMs = 5L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-done", 6L), title = "子代理完成", status = SubAgentDockStatus.COMPLETED, startedAtMs = 6L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-cancel", 7L), title = "子代理取消", status = SubAgentDockStatus.CANCELLED, startedAtMs = 7L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-dismissed", 10L), title = "子代理已忽略", status = SubAgentDockStatus.FAILED, startedAtMs = 10L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-user-done", 11L), title = "子代理手动完成", status = SubAgentDockStatus.FAILED, startedAtMs = 11L),
+            SubAgentDockTask(key = SubAgentDockKey("sa-placeholder", 12L), title = "work_abc12345", status = SubAgentDockStatus.RUNNING, startedAtMs = 12L),
+        )
+
+        val todoState = store.state.value
+        val projection = buildTaskInboxProjection(
+            todoState = todoState,
+            cloudTasks = cloudTasks,
+            macTasks = macTasks,
+            localTasks = localTasks,
+            subAgentTasks = subAgentTasks,
+            mainConversationId = convId,
+        )
+        val fastCount = computeTaskInboxBadgeCount(
+            todoState = todoState,
+            cloudTasks = cloudTasks,
+            macTasks = macTasks,
+            localTasks = localTasks,
+            subAgentTasks = subAgentTasks,
+        )
+        val keyCount = computeTaskInboxBadgeCountFromKeys(
+            todoMask = TaskBadgeTodoMask(todoState.dismissedExternalIds, todoState.completedExternalIds),
+            cloudTasks = cloudTasks.map { it.toTaskBadgeKey() },
+            macTasks = macTasks.map { it.toTaskBadgeKey() },
+            localTasks = localTasks.map { it.toTaskBadgeKey() },
+            subAgentTasks = subAgentTasks.map { it.toTaskBadgeKey() },
+        )
+
+        // Expected: cloud (7: run/queued/paused/blocked/failed/interrupted/unknown) + mac (1) + local (1) + subAgent (5) = 14
+        assertEquals(14, projection.badgeCount)
+        assertEquals(projection.badgeCount, fastCount)
+        assertEquals(projection.badgeCount, keyCount)
+
+        // Progress text / timestamp churn does not alter TaskBadgeSessionKey so distinctUntilChanged drops it.
+        val beforeChurn = localTasks.first().toTaskBadgeKey()
+        val afterChurn = localTasks.first().copy(
+            progressText = "正在抓取网页 2/3",
+            resultText = "partial output",
+            updatedAtMs = 999_999L,
+        ).toTaskBadgeKey()
+        assertEquals(beforeChurn, afterChurn)
+        assertEquals(120_000L, alignToMinuteMs(120_000L))
+        assertEquals(120_000L, alignToMinuteMs(179_999L))
     }
 }

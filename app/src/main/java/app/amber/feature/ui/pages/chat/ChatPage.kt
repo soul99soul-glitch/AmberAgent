@@ -6,6 +6,8 @@ import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.Transition
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -50,6 +52,7 @@ import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 import kotlin.uuid.Uuid
 
+@Immutable
 data class PersonalAgentTopBarState(
     val title: String,
     val generating: Boolean,
@@ -63,6 +66,7 @@ data class PersonalAgentTopBarState(
     val onToggleShelf: () -> Unit,
 )
 
+@Immutable
 data class PersonalAgentStage(
     val topChrome: @Composable (PersonalAgentTopBarState) -> Unit,
     val bottomChrome: @Composable () -> Unit,
@@ -106,6 +110,12 @@ fun ChatPage(
             parametersOf(id.toString())
         }
     )
+    DisposableEffect(id) {
+        vm.acquireConversationReference()
+        onDispose {
+            vm.releaseConversationReference()
+        }
+    }
     LaunchedEffect(vm) {
         app.amber.feature.ui.utils.ChatPerfHomeEntry.chatObserved(id.toString())
         ChatPerfTrace.entryRequested()

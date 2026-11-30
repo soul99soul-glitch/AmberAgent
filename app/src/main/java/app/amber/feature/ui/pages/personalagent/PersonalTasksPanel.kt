@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,7 +30,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -41,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -52,7 +56,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
@@ -78,12 +81,15 @@ import com.composables.icons.lucide.Trash2
 import java.time.Instant
 import java.time.ZoneId
 import kotlin.math.abs
-import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal const val RECENT_DONE_COMPACT_LIMIT = 5
 
+private val COLLAPSE_WHITESPACE_PATTERN = Regex("\\s+")
+private val RUNNING_TASK_OUTCOMES = setOf("queued", "running", "paused")
+private val FAILED_TASK_OUTCOMES = setOf("failed", "interrupted")
 private val UUID_PATTERN = Regex(
     "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
 )
@@ -137,6 +143,7 @@ internal enum class TaskInboxStatusTone {
     DONE,
 }
 
+@Immutable
 internal data class TaskInboxEntry(
     val id: String,
     val rawId: String,
@@ -160,6 +167,7 @@ internal data class TaskInboxEntry(
             kind == TaskInboxEntryKind.SUB_AGENT_TASK
 }
 
+@Immutable
 internal data class TaskInboxProjection(
     val activeItems: List<TaskInboxEntry> = emptyList(),
     val suggestedItems: List<TaskInboxEntry> = emptyList(),
@@ -181,7 +189,7 @@ internal fun isPlaceholderTaskTitle(raw: String?): Boolean {
 }
 
 internal fun sanitizeExternalDisplayText(raw: String?, maxLength: Int = 96): String? {
-    val collapsed = raw?.trim()?.replace(Regex("\\s+"), " ")?.takeIf { it.isNotEmpty() } ?: return null
+    val collapsed = raw?.trim()?.replace(COLLAPSE_WHITESPACE_PATTERN, " ")?.takeIf { it.isNotEmpty() } ?: return null
     val lower = collapsed.lowercase()
     if (RAW_DEBUG_NOISE_TOKENS.any { lower.contains(it) }) return null
     if (UUID_INLINE_PATTERN.containsMatchIn(collapsed)) return null
@@ -315,10 +323,10 @@ internal fun buildTaskInboxProjection(
             val outcomeLower = task.outcome?.trim()?.lowercase()
             if (!task.active && outcomeLower == "cancelled") return@forEach
 
-            val isRunning = task.active || outcomeLower in setOf("queued", "running", "paused")
+            val isRunning = task.active || outcomeLower in RUNNING_TASK_OUTCOMES
             val isBlocked = !isRunning && outcomeLower == "blocked"
             val isFailed = !isRunning && (
-                outcomeLower in setOf("failed", "interrupted") ||
+                outcomeLower in FAILED_TASK_OUTCOMES ||
                     (task.outcomeUnknown && !task.outcomeUnknownAbandoned)
                 )
             val isNaturallyCompleted = !isRunning && !isBlocked && !isFailed
@@ -493,19 +501,244 @@ internal fun buildTaskInboxProjection(
     )
 }
 
+internal data class TaskBadgeTodoMask(
+    val dismissedExternalIds: Set<String>,
+    val completedExternalIds: Set<String>,
+)
+
+internal data class TaskBadgeSessionKey(
+    val workItemId: String,
+    val title: String,
+    val active: Boolean,
+    val outcome: String?,
+    val outcomeUnknown: Boolean,
+    val outcomeUnknownAbandoned: Boolean,
+)
+
+internal data class TaskBadgeSubAgentKey(
+    val taskId: String,
+    val createdAtMs: Long,
+    val title: String,
+    val status: SubAgentDockStatus,
+)
+
+internal fun CloudTaskSession.toTaskBadgeKey(): TaskBadgeSessionKey = TaskBadgeSessionKey(
+    workItemId = workItemId,
+    title = title,
+    active = active,
+    outcome = outcome,
+    outcomeUnknown = outcomeUnknown,
+    outcomeUnknownAbandoned = outcomeUnknownAbandoned,
+)
+
+internal fun SubAgentDockTask.toTaskBadgeKey(): TaskBadgeSubAgentKey = TaskBadgeSubAgentKey(
+    taskId = key.taskId,
+    createdAtMs = key.createdAtMs,
+    title = title,
+    status = status,
+)
+
+private fun isExternalSessionTaskCountedInBadge(
+    extId: String,
+    title: String,
+    active: Boolean,
+    outcome: String?,
+    outcomeUnknown: Boolean,
+    outcomeUnknownAbandoned: Boolean,
+    dismissedExternalIds: Set<String>,
+    completedExternalIds: Set<String>,
+): Boolean {
+    if (extId in dismissedExternalIds) return false
+    if (extId in completedExternalIds) return false
+    if (isPlaceholderTaskTitle(title)) return false
+    val outcomeLower = outcome?.trim()?.lowercase()
+    if (!active && outcomeLower == "cancelled") return false
+    val isRunning = active || outcomeLower in RUNNING_TASK_OUTCOMES
+    val isBlocked = !isRunning && outcomeLower == "blocked"
+    val isFailed = !isRunning && (
+        outcomeLower in FAILED_TASK_OUTCOMES ||
+            (outcomeUnknown && !outcomeUnknownAbandoned)
+        )
+    return isRunning || isBlocked || isFailed
+}
+
+private fun isSubAgentTaskCountedInBadge(
+    extId: String,
+    title: String,
+    status: SubAgentDockStatus,
+    dismissedExternalIds: Set<String>,
+    completedExternalIds: Set<String>,
+): Boolean {
+    if (status == SubAgentDockStatus.CANCELLED || status == SubAgentDockStatus.COMPLETED) return false
+    if (extId in dismissedExternalIds) return false
+    if (extId in completedExternalIds) return false
+    if (isPlaceholderTaskTitle(title)) return false
+    return true
+}
+
+internal fun computeTaskInboxBadgeCountFromKeys(
+    todoMask: TaskBadgeTodoMask,
+    cloudTasks: List<TaskBadgeSessionKey>,
+    macTasks: List<TaskBadgeSessionKey>,
+    localTasks: List<TaskBadgeSessionKey>,
+    subAgentTasks: List<TaskBadgeSubAgentKey>,
+): Int {
+    val dismissed = todoMask.dismissedExternalIds
+    val completed = todoMask.completedExternalIds
+    var badgeCount = 0
+    for (task in cloudTasks) {
+        if (isExternalSessionTaskCountedInBadge(
+                extId = PersonalTodoStore.cloudExternalId(task.workItemId),
+                title = task.title,
+                active = task.active,
+                outcome = task.outcome,
+                outcomeUnknown = task.outcomeUnknown,
+                outcomeUnknownAbandoned = task.outcomeUnknownAbandoned,
+                dismissedExternalIds = dismissed,
+                completedExternalIds = completed,
+            )
+        ) {
+            badgeCount++
+        }
+    }
+    for (task in macTasks) {
+        if (isExternalSessionTaskCountedInBadge(
+                extId = PersonalTodoStore.macExternalId(task.workItemId),
+                title = task.title,
+                active = task.active,
+                outcome = task.outcome,
+                outcomeUnknown = task.outcomeUnknown,
+                outcomeUnknownAbandoned = task.outcomeUnknownAbandoned,
+                dismissedExternalIds = dismissed,
+                completedExternalIds = completed,
+            )
+        ) {
+            badgeCount++
+        }
+    }
+    for (task in localTasks) {
+        if (isExternalSessionTaskCountedInBadge(
+                extId = PersonalTodoStore.localExternalId(task.workItemId),
+                title = task.title,
+                active = task.active,
+                outcome = task.outcome,
+                outcomeUnknown = task.outcomeUnknown,
+                outcomeUnknownAbandoned = task.outcomeUnknownAbandoned,
+                dismissedExternalIds = dismissed,
+                completedExternalIds = completed,
+            )
+        ) {
+            badgeCount++
+        }
+    }
+    for (task in subAgentTasks) {
+        if (isSubAgentTaskCountedInBadge(
+                extId = PersonalTodoStore.subAgentExternalId(task.taskId, task.createdAtMs),
+                title = task.title,
+                status = task.status,
+                dismissedExternalIds = dismissed,
+                completedExternalIds = completed,
+            )
+        ) {
+            badgeCount++
+        }
+    }
+    return badgeCount
+}
+
+/**
+ * Lightweight pure-counting fast path for the Tasks badge that skips [TaskInboxEntry] allocation,
+ * text sanitization, UUID parsing, and 3x sorting while staying 100% consistent with
+ * [buildTaskInboxProjection].
+ */
 internal fun computeTaskInboxBadgeCount(
     todoState: PersonalTodoState,
     cloudTasks: List<CloudTaskSession>,
     macTasks: List<CloudTaskSession>,
     localTasks: List<CloudTaskSession>,
     subAgentTasks: List<SubAgentDockTask>,
-): Int = buildTaskInboxProjection(
-    todoState = todoState,
-    cloudTasks = cloudTasks,
-    macTasks = macTasks,
-    localTasks = localTasks,
-    subAgentTasks = subAgentTasks,
-).badgeCount
+): Int {
+    val dismissed = todoState.dismissedExternalIds
+    val completed = todoState.completedExternalIds
+    var badgeCount = 0
+    for (task in cloudTasks) {
+        if (isExternalSessionTaskCountedInBadge(
+                extId = PersonalTodoStore.cloudExternalId(task.workItemId),
+                title = task.title,
+                active = task.active,
+                outcome = task.outcome,
+                outcomeUnknown = task.outcomeUnknown,
+                outcomeUnknownAbandoned = task.outcomeUnknownAbandoned,
+                dismissedExternalIds = dismissed,
+                completedExternalIds = completed,
+            )
+        ) {
+            badgeCount++
+        }
+    }
+    for (task in macTasks) {
+        if (isExternalSessionTaskCountedInBadge(
+                extId = PersonalTodoStore.macExternalId(task.workItemId),
+                title = task.title,
+                active = task.active,
+                outcome = task.outcome,
+                outcomeUnknown = task.outcomeUnknown,
+                outcomeUnknownAbandoned = task.outcomeUnknownAbandoned,
+                dismissedExternalIds = dismissed,
+                completedExternalIds = completed,
+            )
+        ) {
+            badgeCount++
+        }
+    }
+    for (task in localTasks) {
+        if (isExternalSessionTaskCountedInBadge(
+                extId = PersonalTodoStore.localExternalId(task.workItemId),
+                title = task.title,
+                active = task.active,
+                outcome = task.outcome,
+                outcomeUnknown = task.outcomeUnknown,
+                outcomeUnknownAbandoned = task.outcomeUnknownAbandoned,
+                dismissedExternalIds = dismissed,
+                completedExternalIds = completed,
+            )
+        ) {
+            badgeCount++
+        }
+    }
+    for (task in subAgentTasks) {
+        if (isSubAgentTaskCountedInBadge(
+                extId = PersonalTodoStore.subAgentExternalId(task.key.taskId, task.key.createdAtMs),
+                title = task.title,
+                status = task.status,
+                dismissedExternalIds = dismissed,
+                completedExternalIds = completed,
+            )
+        ) {
+            badgeCount++
+        }
+    }
+    return badgeCount
+}
+
+internal fun alignToMinuteMs(timestampMs: Long): Long = (timestampMs / 60_000L) * 60_000L
+
+@Composable
+internal fun rememberMinuteAlignedNowMs(): Long {
+    var minuteEpochMs by remember { mutableLongStateOf(alignToMinuteMs(System.currentTimeMillis())) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            val aligned = alignToMinuteMs(now)
+            if (aligned != minuteEpochMs) {
+                minuteEpochMs = aligned
+            }
+            val nextMinuteDelayMs = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
+            delay(nextMinuteDelayMs)
+        }
+    }
+    return minuteEpochMs
+}
 
 internal fun formatRelativeTaskTime(
     timestampMs: Long,
@@ -544,7 +777,7 @@ internal fun PersonalTasksInboxContent(
     onDelegateSuggestion: (PersonalTodoItem) -> Unit,
     onClearCompleted: () -> Unit,
     modifier: Modifier = Modifier,
-    nowMs: Long = System.currentTimeMillis(),
+    nowMs: Long = rememberMinuteAlignedNowMs(),
 ) {
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
@@ -812,15 +1045,20 @@ private fun SwipeableTaskEntryCard(
         }
     }
 
+    val showSwipeReveal by remember(entry.id) {
+        derivedStateOf { abs(offsetX.value) > 1f }
+    }
+    val swipingRight by remember(entry.id) {
+        derivedStateOf { offsetX.value > 0f }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape),
     ) {
         // Swipe reveal layer (amber pin on right-swipe, soft red delete on left-swipe).
-        val currentOffset = offsetX.value
-        if (abs(currentOffset) > 1f) {
-            val swipingRight = currentOffset > 0f
+        if (showSwipeReveal) {
             Row(
                 modifier = Modifier
                     .matchParentSize()
@@ -871,7 +1109,7 @@ private fun SwipeableTaskEntryCard(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .graphicsLayer { translationX = offsetX.value }
                 .testTag("todo-row-${entry.id}")
                 .draggable(
                     state = dragState,

@@ -3,7 +3,6 @@ package app.amber.feature.ui.components.ds
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -127,32 +126,34 @@ fun Modifier.amberGlass(
     highlighted: Boolean = false,
     fill: Color? = null,
     presence: Float = 1f,
+    presenceProvider: (() -> Float)? = null,
 ): Modifier {
     val tokens = LocalAmberTokens.current
     val r = recipe(role, tokens.isDark)
     val (fillTop, fillBottom) = fill?.let { lerp(it, Color.White, if (tokens.isDark) .06f else .12f) to it }
         ?: glassFill(role, tokens)
     val bodyAlpha = if (fill != null) 1f else r.bodyAlpha
-    val accentMix by animateFloatAsState(
+    val accentMixState = animateFloatAsState(
         targetValue = if (highlighted) 1f else 0f,
         animationSpec = tween(180),
         label = "amber-glass-highlight",
     )
-    val p = presence.coerceIn(0f, 1f)
+    val staticPresence = presence.coerceIn(0f, 1f)
     val shadowInk = if (tokens.isDark) Color.Black else lerp(tokens.ink, Color.Black, .35f)
+    val tintStrength = if (tokens.isDark) .16f else .10f
 
     var m: Modifier = this
-    if (p > 0f) {
+    if (presenceProvider == null && staticPresence > 0f) {
         r.ambient?.let { s ->
             m = m.dropShadow(
                 shape,
-                Shadow(radius = s.radius.dp, color = shadowInk.copy(alpha = s.alpha * p), offset = DpOffset(0.dp, s.y.dp)),
+                Shadow(radius = s.radius.dp, color = shadowInk.copy(alpha = s.alpha * staticPresence), offset = DpOffset(0.dp, s.y.dp)),
             )
         }
         r.contact?.let { s ->
             m = m.dropShadow(
                 shape,
-                Shadow(radius = s.radius.dp, color = shadowInk.copy(alpha = s.alpha * p), offset = DpOffset(0.dp, s.y.dp)),
+                Shadow(radius = s.radius.dp, color = shadowInk.copy(alpha = s.alpha * staticPresence), offset = DpOffset(0.dp, s.y.dp)),
             )
         }
     }
@@ -161,12 +162,14 @@ fun Modifier.amberGlass(
         .drawWithCache {
             val hair = max(1, (.5f * density).roundToInt()).toFloat()
             val rimWidth = if (role == AmberGlassRole.Panel) max(hair * 1.5f, 1.dp.toPx()) else hair
-            fun tinted(c: Color): Color =
-                if (accentMix <= 0f || fill != null) c
-                else lerp(c, tokens.accent, (if (tokens.isDark) .16f else .10f) * accentMix)
-            val top = tinted(fillTop).let { it.copy(alpha = it.alpha * bodyAlpha * p) }
-            val bottom = tinted(fillBottom).let { it.copy(alpha = it.alpha * bodyAlpha * p) }
-            val body = Brush.verticalGradient(listOf(top, bottom), startY = 0f, endY = size.height)
+            val baseBody = Brush.verticalGradient(
+                listOf(
+                    fillTop.copy(alpha = fillTop.alpha * bodyAlpha),
+                    fillBottom.copy(alpha = fillBottom.alpha * bodyAlpha),
+                ),
+                startY = 0f,
+                endY = size.height,
+            )
             val bodyOutline = shape.createOutline(size, layoutDirection, this)
 
             // Specular light lives on the upper arc and is gone by the time the curve turns away.
@@ -175,11 +178,11 @@ fun Modifier.amberGlass(
             val lip = min(h * .28f, 12.dp.toPx())
             val white = Color.White
             val rimBrush = Brush.verticalGradient(
-                0f to white.copy(alpha = r.rimTop * p),
-                (fade * .40f / h) to white.copy(alpha = r.rimTop * .35f * p),
+                0f to white.copy(alpha = r.rimTop),
+                (fade * .40f / h) to white.copy(alpha = r.rimTop * .35f),
                 (fade / h) to Color.Transparent,
                 ((h - lip) / h).coerceAtLeast(fade / h) to Color.Transparent,
-                1f to white.copy(alpha = r.rimBottom * p),
+                1f to white.copy(alpha = r.rimBottom),
                 startY = 0f,
                 endY = h,
             )
@@ -194,36 +197,62 @@ fun Modifier.amberGlass(
                 fill != null -> Color.Black
                 else -> tokens.ink
             }
-            val edgeStrong = lerp(
-                edgeBase.copy(alpha = r.edge),
-                tokens.accent.copy(alpha = if (tokens.isDark) .45f else .30f),
-                if (fill == null) accentMix else 0f,
-            ).let { it.copy(alpha = it.alpha * p) }
+            val baseEdgeStrong = edgeBase.copy(alpha = r.edge)
             // Light from above: the top edge carries a subtle hairline that deepens toward the base.
-            val topEdgeFactor = when {
-                accentMix > 0f -> .60f
-                role == AmberGlassRole.Panel -> .15f
-                else -> .35f
-            }
-            val edgeBrush = Brush.verticalGradient(
-                0f to edgeStrong.copy(alpha = edgeStrong.alpha * topEdgeFactor),
-                .55f to edgeStrong.copy(alpha = edgeStrong.alpha * .75f),
-                1f to edgeStrong,
+            val baseTopEdgeFactor = if (role == AmberGlassRole.Panel) .15f else .35f
+            val baseEdgeBrush = Brush.verticalGradient(
+                0f to baseEdgeStrong.copy(alpha = baseEdgeStrong.alpha * baseTopEdgeFactor),
+                .55f to baseEdgeStrong.copy(alpha = baseEdgeStrong.alpha * .75f),
+                1f to baseEdgeStrong,
                 startY = 0f,
                 endY = h,
             )
+            val accentEdgeBrush = if (fill == null) {
+                val accentEdgeStrong = tokens.accent.copy(alpha = if (tokens.isDark) .45f else .30f)
+                Brush.verticalGradient(
+                    0f to accentEdgeStrong.copy(alpha = accentEdgeStrong.alpha * .60f),
+                    .55f to accentEdgeStrong.copy(alpha = accentEdgeStrong.alpha * .75f),
+                    1f to accentEdgeStrong,
+                    startY = 0f,
+                    endY = h,
+                )
+            } else {
+                null
+            }
             val edgeOutline = shape.createOutline(
                 Size(size.width - hair, size.height - hair),
                 layoutDirection,
                 this,
             )
+            val rimStroke = Stroke(rimWidth)
+            val edgeStroke = Stroke(hair)
+            val accentColor = tokens.accent
+
             onDrawBehind {
-                drawOutline(bodyOutline, brush = body)
+                val p = (presenceProvider?.invoke() ?: staticPresence).coerceIn(0f, 1f)
+                if (p <= 0f) return@onDrawBehind
+                val mix = accentMixState.value.coerceIn(0f, 1f)
+
+                drawOutline(bodyOutline, brush = baseBody, alpha = p)
+                if (fill == null && mix > 0f) {
+                    drawOutline(
+                        bodyOutline,
+                        color = accentColor,
+                        alpha = tintStrength * mix * bodyAlpha * p,
+                    )
+                }
                 translate(inset, inset) {
-                    drawOutline(rimOutline, brush = rimBrush, style = Stroke(rimWidth))
+                    drawOutline(rimOutline, brush = rimBrush, alpha = p, style = rimStroke)
                 }
                 translate(hair / 2f, hair / 2f) {
-                    drawOutline(edgeOutline, brush = edgeBrush, style = Stroke(hair))
+                    if (accentEdgeBrush == null || mix <= 0f) {
+                        drawOutline(edgeOutline, brush = baseEdgeBrush, alpha = p, style = edgeStroke)
+                    } else if (mix >= 1f) {
+                        drawOutline(edgeOutline, brush = accentEdgeBrush, alpha = p, style = edgeStroke)
+                    } else {
+                        drawOutline(edgeOutline, brush = baseEdgeBrush, alpha = p * (1f - mix), style = edgeStroke)
+                        drawOutline(edgeOutline, brush = accentEdgeBrush, alpha = p * mix, style = edgeStroke)
+                    }
                 }
             }
         }
