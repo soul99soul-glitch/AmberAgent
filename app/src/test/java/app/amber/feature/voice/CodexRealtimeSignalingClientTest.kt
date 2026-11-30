@@ -1,0 +1,408 @@
+package app.amber.feature.voice
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Request
+import okio.Buffer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+
+class CodexRealtimeSignalingClientTest {
+
+    private val testCreds = CodexRealtimeCredentials(
+        accessToken = "tok-live-secret-123",
+        accountId = "acct_987654321",
+        slotKey = CODEX_VOICE_AUTH_SLOT_ID,
+    )
+
+    private val sampleOfferSdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+
+    @Test
+    fun `Step 1 create call request has exact URL, mandatory headers, and Frameless Bidi body`() {
+        val req = CodexRealtimeWireProtocol.makeCreateCallRequest(
+            offerSdp = sampleOfferSdp,
+            instructions = "Be concise",
+            initialItems = emptyList(),
+            credentials = testCreds,
+            sessionId = "sess-abc-123",
+        )
+
+        assertEquals(
+            "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas",
+            req.url.toString(),
+        )
+        assertEquals("POST", req.method)
+        assertEquals("Bearer tok-live-secret-123", req.header("Authorization"))
+        assertEquals("acct_987654321", req.header("ChatGPT-Account-Id"))
+        assertEquals("quicksilver=v2", req.header("OpenAI-Alpha"))
+        assertEquals("codex_cli_rs", req.header("originator"))
+        assertEquals("sess-abc-123", req.header("x-session-id"))
+        assertEquals("sess-abc-123", req.header("session-id"))
+
+        val bodyBuf = Buffer()
+        req.body!!.writeTo(bodyBuf)
+        val root = Json.parseToJsonElement(bodyBuf.readUtf8()).jsonObject
+        assertEquals(sampleOfferSdp, root["sdp"]?.jsonPrimitive?.content)
+
+        val session = root["session"]!!.jsonObject
+        assertEquals("gpt-live-1.1-codex", session["model"]?.jsonPrimitive?.content)
+        assertEquals("Be concise", session["instructions"]?.jsonPrimitive?.content)
+        assertNull("session.audio must be omitted", session["audio"])
+        assertNull("initial_items must be omitted when empty", session["initial_items"])
+
+        val delegation = session["delegation"]!!.jsonObject
+        assertEquals("client", delegation["type"]?.jsonPrimitive?.content)
+        assertEquals("true", delegation["ack_filler"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `Step 1 includes initial_items when non-empty and rejects blank ChatGPT-Account-Id`() {
+        val req = CodexRealtimeWireProtocol.makeCreateCallRequest(
+            offerSdp = sampleOfferSdp,
+            instructions = "Hi",
+            initialItems = listOf(
+                CodexRealtimeInitialItem(CodexRealtimeInitialItem.Role.USER, "你好"),
+                CodexRealtimeInitialItem(CodexRealtimeInitialItem.Role.ASSISTANT, "在呢"),
+            ),
+            credentials = testCreds,
+            sessionId = "sess-1",
+        )
+        val buf = Buffer()
+        req.body!!.writeTo(buf)
+        val items = Json.parseToJsonElement(buf.readUtf8()).jsonObject["session"]!!.jsonObject["initial_items"]!!.jsonArray
+        assertEquals(2, items.size)
+        assertEquals("input_text", items[0].jsonObject["content"]!!.jsonArray[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("output_text", items[1].jsonObject["content"]!!.jsonArray[0].jsonObject["type"]!!.jsonPrimitive.content)
+
+        try {
+            CodexRealtimeWireProtocol.makeCreateCallRequest(
+                offerSdp = sampleOfferSdp,
+                instructions = "Hi",
+                credentials = testCreds.copy(accountId = "   "),
+                sessionId = "sess-2",
+            )
+            fail("Expected MissingAccountId when accountId is blank")
+        } catch (_: CodexRealtimeException.MissingAccountId) {
+            // Expected
+        }
+    }
+
+    @Test
+    fun `Step 2 sideband request has exact URL and all mandatory auth headers`() {
+        val req = CodexRealtimeWireProtocol.makeSidebandRequest(
+            callId = "rtc_abc123-XYZ",
+            credentials = testCreds,
+            sessionId = "sess-sideband",
+        )
+        assertEquals("https://api.openai.com/v1/live/rtc_abc123-XYZ", req.url.toString())
+        assertEquals("Bearer tok-live-secret-123", req.header("Authorization"))
+        assertEquals("acct_987654321", req.header("ChatGPT-Account-Id"))
+        assertEquals("quicksilver=v2", req.header("OpenAI-Alpha"))
+        assertEquals("codex_cli_rs", req.header("originator"))
+        assertEquals("sess-sideband", req.header("x-session-id"))
+        assertEquals("sess-sideband", req.header("session-id"))
+    }
+
+    @Test
+    fun `decodeAnswerSdp unwraps raw SDP, JSON object variants, and JSON string with strict CRLF`() {
+        val rawLf = "\uFEFF\n\nv=0\no=- 1 2 IN IP4 0.0.0.0\ns=-\n\n"
+        assertEquals(
+            "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\n",
+            CodexRealtimeWireProtocol.decodeAnswerSdp(rawLf.toByteArray()),
+        )
+
+        val jsonDirect = """{"sdp":"v=0\no=- 1 2 IN IP4 0.0.0.0\ns=-"}"""
+        assertEquals(
+            "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\n",
+            CodexRealtimeWireProtocol.decodeAnswerSdp(jsonDirect.toByteArray()),
+        )
+
+        val jsonAnswer = """{"answer":{"sdp":"v=0\r\ns=-"}}"""
+        assertEquals(
+            "v=0\r\ns=-\r\n",
+            CodexRealtimeWireProtocol.decodeAnswerSdp(jsonAnswer.toByteArray()),
+        )
+
+        val jsonData = """{"data":{"sdp":"v=0\rs=-"}}"""
+        assertEquals(
+            "v=0\r\ns=-\r\n",
+            CodexRealtimeWireProtocol.decodeAnswerSdp(jsonData.toByteArray()),
+        )
+
+        val jsonString = "\"v=0\\r\\no=- 1 2 IN IP4 0.0.0.0\\r\\n\""
+        val decodedString = CodexRealtimeWireProtocol.decodeAnswerSdp(jsonString.toByteArray())
+        assertTrue(decodedString.startsWith("v=0\r\n"))
+        assertTrue(decodedString.endsWith("\r\n"))
+
+        val invalidSamples = listOf("", "   ", "not-an-sdp", """{"sdp":"o=- 1 2"}""", """{"error":"bad"}""")
+        for (bad in invalidSamples) {
+            try {
+                CodexRealtimeWireProtocol.decodeAnswerSdp(bad.toByteArray())
+                fail("Expected InvalidAnswerSdp for: $bad")
+            } catch (_: CodexRealtimeException.InvalidAnswerSdp) {
+                // Expected
+            }
+        }
+    }
+
+    @Test
+    fun `extractCallId accepts rtc_ and 36-char UUID and blocks path traversal`() {
+        assertEquals(
+            "rtc_call_9a8b7c-1",
+            CodexRealtimeWireProtocol.extractCallId("https://chatgpt.com/v1/realtime/calls/rtc_call_9a8b7c-1?foo=bar"),
+        )
+        assertEquals(
+            "550e8400-e29b-41d4-a716-446655440000",
+            CodexRealtimeWireProtocol.extractCallId("/backend-api/codex/realtime/calls/550e8400-e29b-41d4-a716-446655440000"),
+        )
+
+        val malicious = listOf(
+            null,
+            "",
+            "https://chatgpt.com/calls/../rtc_123",
+            "https://chatgpt.com/calls/%2e%2e/rtc_123",
+            "https://chatgpt.com/calls/a%2fb/rtc_123",
+            "https://chatgpt.com/calls/..\\rtc_123",
+            "https://chatgpt.com/calls/%5c/rtc_123",
+            "https://chatgpt.com/calls/not-a-valid-id",
+            "https://chatgpt.com/calls/rtc_",
+        )
+        for (bad in malicious) {
+            try {
+                CodexRealtimeWireProtocol.extractCallId(bad)
+                fail("Expected InvalidLocationHeader for: $bad")
+            } catch (_: CodexRealtimeException.InvalidLocationHeader) {
+                // Expected
+            }
+        }
+    }
+
+    @Test
+    fun `attachSideband retries HTTP 404 with 100ms 300ms 800ms backoff`() = runBlocking {
+        val sleeps = mutableListOf<Long>()
+        var attempts = 0
+        val fakeSocket = FakeWebSocketConnection()
+        val client = CodexRealtimeSignalingClient(
+            credentialProvider = FakeCredProvider(testCreds),
+            httpTransport = FakeHttpTransport { error("unused") },
+            webSocketConnector = object : CodexRealtimeWebSocketConnector {
+                override suspend fun connect(request: Request): CodexRealtimeWebSocketConnection {
+                    attempts += 1
+                    if (attempts <= 3) {
+                        throw CodexRealtimeWebSocketConnectException.HttpStatus(404, "Not Found")
+                    }
+                    return fakeSocket
+                }
+            },
+            sleepFn = { ms -> sleeps.add(ms) },
+        )
+
+        client.attachSideband(
+            callId = "rtc_retry_ok",
+            sessionId = "sess-retry",
+            credentials = testCreds,
+            onEvent = {},
+            onDisconnect = {},
+        )
+
+        assertEquals(4, attempts)
+        assertEquals(listOf(100L, 300L, 800L), sleeps)
+        client.closeGracefully()
+        assertEquals(listOf("""{"type":"session.close"}"""), fakeSocket.sentMessages)
+    }
+
+    @Test
+    fun `parseServerEvent parses all 7 Frameless Bidi event types`() {
+        assertEquals(
+            CodexRealtimeServerEvent.SessionStarted("s_1"),
+            CodexRealtimeWireProtocol.parseServerEvent("""{"type":"session.started","session":{"id":"s_1"}}"""),
+        )
+        assertEquals(
+            CodexRealtimeServerEvent.SessionUpdated("s_2"),
+            CodexRealtimeWireProtocol.parseServerEvent("""{"type":"session.updated","session_id":"s_2"}"""),
+        )
+        assertEquals(
+            CodexRealtimeServerEvent.InputTranscriptAdded("in_1", "你好"),
+            CodexRealtimeWireProtocol.parseServerEvent("""{"type":"input_transcript.added","item":{"id":"in_1","text":"你好"}}"""),
+        )
+        assertEquals(
+            CodexRealtimeServerEvent.OutputTranscriptAdded("out_1", "我在听"),
+            CodexRealtimeWireProtocol.parseServerEvent("""{"type":"output_transcript.added","item_id":"out_1","delta":"我在听"}"""),
+        )
+        assertEquals(
+            CodexRealtimeServerEvent.TurnDone(CodexRealtimeServerEvent.TurnRole.USER, "帮我查天气", "t_u"),
+            CodexRealtimeWireProtocol.parseServerEvent("""{"type":"turn.done","turn":{"id":"t_u","role":"user","transcript":"帮我查天气"}}"""),
+        )
+        assertEquals(
+            CodexRealtimeServerEvent.TurnDone(CodexRealtimeServerEvent.TurnRole.ASSISTANT, "北京今天晴", "t_a"),
+            CodexRealtimeWireProtocol.parseServerEvent("""{"type":"turn.done","role":"assistant","transcript":"北京今天晴","item_id":"t_a"}"""),
+        )
+        assertEquals(
+            CodexRealtimeServerEvent.DelegationCreated("del_1", "client", "查询明天北京天气"),
+            CodexRealtimeWireProtocol.parseServerEvent(
+                """{"type":"delegation.created","item":{"id":"del_1","type":"delegation","target":"client","content":[{"type":"input_text","text":"查询明天北京天气"}]}}"""
+            ),
+        )
+        assertEquals(
+            CodexRealtimeServerEvent.Error("rate_limit", "Too many requests"),
+            CodexRealtimeWireProtocol.parseServerEvent("""{"type":"error","error":{"code":"rate_limit","message":"Too many requests"}}"""),
+        )
+        // Non-client delegation target is ignored as Unknown
+        assertEquals(
+            CodexRealtimeServerEvent.Unknown("delegation.created"),
+            CodexRealtimeWireProtocol.parseServerEvent(
+                """{"type":"delegation.created","item":{"id":"del_2","type":"delegation","target":"server","text":"ignore"}}"""
+            ),
+        )
+    }
+
+    @Test
+    fun `chunkUtf8 enforces 500-byte ceiling without splitting CJK or emoji boundaries`() {
+        val mixed = buildString {
+            repeat(120) { append("你好世界🌍👨‍👩‍👧‍👦") }
+            append(" trailing ASCII text")
+        }
+        val chunks = CodexRealtimeTextChunker.chunkUtf8(mixed, maxBytes = 500)
+        assertTrue(chunks.size > 2)
+        for (chunk in chunks) {
+            val bytes = chunk.toByteArray(Charsets.UTF_8)
+            assertTrue("Chunk exceeded 500 bytes: ${bytes.size}", bytes.size <= 500)
+            assertFalse("Chunk contained UTF-8 replacement char", chunk.contains('\uFFFD'))
+        }
+        assertEquals(mixed, chunks.joinToString(""))
+    }
+
+    @Test
+    fun `CodexRealtimeVoiceTransport retries direct WebRTC and completes delegation loop`() = runBlocking {
+        val fakeSocket = FakeWebSocketConnection()
+        val connectDirectFlags = mutableListOf<Boolean>()
+        val peerEngine = object : CodexRealtimePeerConnectionEngine {
+            override var onConnectionLost: ((String) -> Unit)? = null
+            override var onRouteChanged: ((VoiceAudioRoute) -> Unit)? = null
+            var closed = false
+
+            override suspend fun connect(direct: Boolean, exchangeOffer: suspend (String) -> String) {
+                connectDirectFlags.add(direct)
+                if (!direct) throw CodexRealtimeException.WebRtcFailure("VPN blocked ICE")
+                val answer = exchangeOffer(sampleOfferSdp)
+                assertTrue(answer.startsWith("v=0\r\n"))
+            }
+
+            override fun setInputMuted(muted: Boolean) = Unit
+            override fun setRemoteVolume(value: Double) = Unit
+            override fun toggleSpeakerRoute() = Unit
+            override fun currentAudioRoute(): VoiceAudioRoute = VoiceAudioRoute.SPEAKER
+            override suspend fun pollAudioLevels(): CodexRealtimeAudioLevels = CodexRealtimeAudioLevels()
+            override fun close() {
+                closed = true
+            }
+        }
+
+        val signaling = CodexRealtimeSignalingClient(
+            credentialProvider = FakeCredProvider(testCreds),
+            httpTransport = FakeHttpTransport {
+                CodexRealtimeHttpResponse(
+                    statusCode = 201,
+                    body = """{"sdp":"v=0\r\ns=answer\r\n"}""".toByteArray(),
+                    locationHeader = "/v1/realtime/calls/rtc_direct_99",
+                )
+            },
+            webSocketConnector = object : CodexRealtimeWebSocketConnector {
+                override suspend fun connect(request: Request): CodexRealtimeWebSocketConnection = fakeSocket
+            },
+            sleepFn = {},
+        )
+
+        val delegationPromptSeen = CompletableDeferred<String>()
+        val delegationExecutor = object : CodexRealtimeDelegationExecutor {
+            override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit): String {
+                onStatus("正在检索日程…")
+                delegationPromptSeen.complete(prompt)
+                return "明天上午10点有项目评审会。"
+            }
+
+            override fun cancelActiveDelegation() = Unit
+        }
+
+        val transport = CodexRealtimeVoiceTransport(
+            signalingClient = signaling,
+            peerEngine = peerEngine,
+            delegationExecutor = delegationExecutor,
+            instructions = "Test",
+            scope = this,
+        )
+        val statuses = CopyOnWriteArrayList<String?>()
+        transport.attach(
+            VoiceCallTransportCallbacks(
+                onAssistantTextDelta = {},
+                onAssistantTurnCompleted = {},
+                onAssistantTurnFailed = {},
+                onStatusChanged = { line, _ -> statuses.add(line) },
+            )
+        )
+
+        transport.start()
+        assertEquals(listOf(false, true), connectDirectFlags)
+
+        fakeSocket.enqueueIncoming(
+            """{"type":"delegation.created","item":{"id":"del_77","type":"delegation","target":"client","text":"查一下明天日程"}}"""
+        )
+
+        val prompt = withTimeout(2_000L) { delegationPromptSeen.await() }
+        assertEquals("查一下明天日程", prompt)
+
+        withTimeout(2_000L) {
+            while (fakeSocket.sentMessages.none { it.contains("delegation.context_append") }) {
+                delay(20L)
+            }
+        }
+        val sentDelegation = fakeSocket.sentMessages.first { it.contains("delegation.context_append") }
+        assertTrue(sentDelegation.contains("del_77"))
+        assertTrue(sentDelegation.contains("明天上午10点有项目评审会"))
+
+        transport.stop()
+        assertTrue(peerEngine.closed)
+    }
+
+    private class FakeCredProvider(private val creds: CodexRealtimeCredentials) : CodexRealtimeCredentialProvider {
+        override suspend fun resolveCredentials(forceRefresh: Boolean): CodexRealtimeCredentials = creds
+    }
+
+    private class FakeHttpTransport(
+        private val handler: (Request) -> CodexRealtimeHttpResponse,
+    ) : CodexRealtimeHttpTransport {
+        override suspend fun send(request: Request): CodexRealtimeHttpResponse = handler(request)
+    }
+
+    private class FakeWebSocketConnection : CodexRealtimeWebSocketConnection {
+        val sentMessages = CopyOnWriteArrayList<String>()
+        private val incoming = Channel<String>(Channel.UNLIMITED)
+
+        fun enqueueIncoming(text: String) {
+            incoming.trySend(text)
+        }
+
+        override suspend fun sendText(text: String) {
+            sentMessages.add(text)
+        }
+
+        override suspend fun receiveText(): String = incoming.receive()
+
+        override fun close(code: Int) {
+            incoming.close()
+        }
+    }
+}

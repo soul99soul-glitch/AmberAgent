@@ -150,6 +150,11 @@ internal fun ChatPageScaffold(
     val activityStore: AgentToolActivityStore = koinInject()
     val macGatewayRepository: MacGatewayRepository = koinInject()
     val agentSoulStore: AgentSoulStore = koinInject()
+    val voiceSettingsStore: app.amber.feature.voice.VoiceSettingsStore = koinInject()
+    val ttsPlayer: app.amber.feature.voice.AmberTtsPlayer = koinInject()
+    val voiceCallManager: app.amber.feature.voice.VoiceCallSessionManager = koinInject()
+    val ttsPlaybackState by ttsPlayer.state.collectAsStateWithLifecycle()
+    val voiceCallState by voiceCallManager.uiState.collectAsStateWithLifecycle()
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     var agentSoulSheetOpen by rememberSaveable { mutableStateOf(false) }
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
@@ -636,6 +641,8 @@ internal fun ChatPageScaffold(
         remoteSupportsReplyRef,
         remoteSupportsReaction,
         animatedReactionKeys,
+        ttsPlaybackState.activeMessageId,
+        setting.providers,
     ) {
         app.amber.feature.ui.components.message.ChatMessageInteractionCallbacks(
             canReply = { msg ->
@@ -698,6 +705,27 @@ internal fun ChatPageScaffold(
                 }
             },
             animatedReactionKeys = animatedReactionKeys,
+            speakingMessageId = ttsPlaybackState.activeMessageId,
+            onToggleReadAloud = { msg ->
+                val msgId = msg.id.toString()
+                if (ttsPlaybackState.isSpeaking && ttsPlaybackState.activeMessageId == msgId) {
+                    ttsPlayer.stop()
+                } else {
+                    val rawText = msg.parts
+                        .filterIsInstance<UIMessagePart.Text>()
+                        .joinToString("\n") { it.text }
+                    val profile = voiceSettingsStore.activeTtsProfile()
+                    val apiKey = voiceSettingsStore.resolvedTtsApiKey(profile, setting.providers)
+                    val baseUrl = voiceSettingsStore.resolvedTtsBaseUrl(profile, setting.providers)
+                    ttsPlayer.speak(
+                        text = rawText,
+                        profile = profile,
+                        apiKey = apiKey,
+                        baseUrl = baseUrl,
+                        messageId = msgId,
+                    )
+                }
+            },
         )
     }
     CompositionLocalProvider(
@@ -883,6 +911,17 @@ internal fun ChatPageScaffold(
                             onJumpTargetConsumed = { jumpTarget = null },
                             timelineHighlight = timelineHighlight,
                         )
+                        if (voiceCallState.phase.keepsCallSurfaceVisible &&
+                            (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
+                        ) {
+                            app.amber.feature.voice.VoiceCallTimelineBottomGlow(
+                                phase = voiceCallState.phase,
+                                isMuted = voiceCallState.isMuted,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = innerPadding.calculateBottomPadding()),
+                            )
+                        }
                     }
                 },
                 topOverlay = {
@@ -1124,6 +1163,24 @@ internal fun ChatPageScaffold(
                     agentSoulSheetOpen = true
                 },
             )
+
+            if (voiceCallState.phase.isActive &&
+                voiceCallState.presentationMode == app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB &&
+                (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
+            ) {
+                app.amber.feature.voice.VoiceCallImmersiveOrbOverlay(
+                    uiState = voiceCallState,
+                    onCollapseToBar = {
+                        voiceCallManager.setPresentationMode(
+                            app.amber.feature.voice.VoiceCallPresentationMode.INLINE_TALK_BAR
+                        )
+                    },
+                    onInterrupt = voiceCallManager::interruptAndListen,
+                    onToggleMute = voiceCallManager::toggleMute,
+                    onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
+                    onEndCall = voiceCallManager::endCall,
+                )
+            }
         }
     }  // end CompositionLocalProvider(LocalTimelineHighlight)
 }

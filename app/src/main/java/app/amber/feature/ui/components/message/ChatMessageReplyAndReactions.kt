@@ -89,6 +89,10 @@ data class ChatMessageInteractionCallbacks(
     val onTapReplyReference: ((MessageReplyTo) -> Boolean)? = null,
     /** Keys of newly arriving visible reactions (`"<canonicalKey>|<actor>|<seq>"`). Empty on replay. */
     val animatedReactionKeys: Set<String> = emptySet(),
+    /** Currently read-aloud message ID, if any. */
+    val speakingMessageId: String? = null,
+    /** Toggle read-aloud / stop for an assistant message. */
+    val onToggleReadAloud: ((UIMessage) -> Unit)? = null,
 ) {
     companion object {
         val None = ChatMessageInteractionCallbacks()

@@ -309,6 +309,10 @@ fun ChatMessage(
             onRegenerate = onRegenerate,
             isFavorite = isFavorite,
             onToggleFavorite = onToggleFavorite,
+            isReadingAloud = interaction.speakingMessageId == message.id.toString(),
+            onToggleReadAloud = if (message.role == MessageRole.ASSISTANT && interaction.onToggleReadAloud != null) {
+                { interaction.onToggleReadAloud.invoke(message) }
+            } else null,
             onSaveToWorkspace = onSaveToWorkspace?.let { callback -> { callback(message) } },
             onDismissRequest = {
                 showActionsSheet = false

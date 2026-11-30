@@ -91,6 +91,7 @@ import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.settings.defaultReasoningLevelForModel
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.AudioLines
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.ArrowUp
 import com.composables.icons.lucide.X
@@ -186,6 +187,7 @@ internal fun ChatInput(
     onSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
     onLongSendClick: suspend (PendingUserMessageMode, List<UIMessagePart>, Uuid?, ChatReplyDraft?) -> Boolean,
     onCompactContext: () -> Unit = {},
+    onStartVoiceCall: (() -> Unit)? = null,
     applyBottomNavigationInsets: Boolean = true,
 ) {
     val toaster = LocalToaster.current
@@ -580,6 +582,23 @@ internal fun ChatInput(
                                     )
                                 },
                             )
+                        }
+
+                        if (onStartVoiceCall != null && state.isEmptyState && !loading && !state.isEditing()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onStartVoiceCall)
+                                    .size(36.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Lucide.AudioLines,
+                                    contentDescription = "发起语音通话",
+                                    tint = chatTheme.accent,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
                         }
                     }
 

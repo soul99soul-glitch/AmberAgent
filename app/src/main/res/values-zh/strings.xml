@@ -836,8 +836,8 @@
   <string name="setting_page_agent_extensions">技能</string>
   <string name="setting_page_agent_sandbox">Agent 运行环境</string>
   <string name="setting_page_agent_execution">运行环境</string>
-  <string name="setting_page_tts">语音合成</string>
-  <string name="setting_page_tts_desc">系统 TTS 试听、语速与停止控制</string>
+  <string name="setting_page_tts">语音与朗读</string>
+  <string name="setting_page_tts_desc">通话模式、流式 TTS 与极速语音配置</string>
   <string name="setting_page_agent_permissions">权限与批准</string>
   <string name="setting_page_experimental_features">实验性功能</string>
   <string name="setting_page_advanced_features">高级功能</string>

@@ -78,17 +78,23 @@ class OpenAICodexAuthStore(context: Context) {
         keyAlias = "amberagent_openai_codex_oauth",
     )
 
-    fun get(providerId: Uuid): OpenAICodexAuthTokens? {
-        val raw = store.get(providerId.toString()) ?: return null
+    fun get(providerId: Uuid): OpenAICodexAuthTokens? = get(providerId.toString())
+
+    fun get(slotKey: String): OpenAICodexAuthTokens? {
+        val raw = store.get(slotKey) ?: return null
         return runCatching { json.decodeFromString<OpenAICodexAuthTokens>(raw) }.getOrNull()
     }
 
-    fun save(providerId: Uuid, tokens: OpenAICodexAuthTokens) {
-        store.put(providerId.toString(), json.encodeToString(tokens))
+    fun save(providerId: Uuid, tokens: OpenAICodexAuthTokens) = save(providerId.toString(), tokens)
+
+    fun save(slotKey: String, tokens: OpenAICodexAuthTokens) {
+        store.put(slotKey, json.encodeToString(tokens))
     }
 
-    fun clear(providerId: Uuid) {
-        store.remove(providerId.toString())
+    fun clear(providerId: Uuid) = clear(providerId.toString())
+
+    fun clear(slotKey: String) {
+        store.remove(slotKey)
     }
 
     fun exportRawJsonForSync(): String {
@@ -108,8 +114,8 @@ class OpenAICodexOAuthClient(
     // 进程级刷新锁：provider / ChatInput / 设置页各自实例化 client，
     // 但共享同一份存储的 refresh_token —— 并发刷新会触发 Auth0 rotation
     // reuse 检测（invalid_grant 把已登录用户踢出），必须跨实例互斥
-    private fun refreshMutex(providerId: Uuid): Mutex =
-        refreshMutexes.getOrPut(providerId.toString()) { Mutex() }
+    private fun refreshMutex(slotKey: String): Mutex =
+        refreshMutexes.getOrPut(slotKey) { Mutex() }
 
     private companion object {
         val refreshMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
@@ -117,37 +123,40 @@ class OpenAICodexOAuthClient(
         val generationLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
     }
 
-    fun getCached(providerId: Uuid): OpenAICodexAuthTokens? = authStore.get(providerId)
+    fun getCached(providerId: Uuid): OpenAICodexAuthTokens? = getCached(providerId.toString())
 
-    fun logout(providerId: Uuid) = synchronized(generationLock(providerId)) {
-        val key = providerId.toString()
-        generations[key] = (generations[key] ?: 0L) + 1L
-        authStore.clear(providerId)
+    fun getCached(slotKey: String): OpenAICodexAuthTokens? = authStore.get(slotKey)
+
+    fun logout(providerId: Uuid) = logout(providerId.toString())
+
+    fun logout(slotKey: String) = synchronized(generationLock(slotKey)) {
+        generations[slotKey] = (generations[slotKey] ?: 0L) + 1L
+        authStore.clear(slotKey)
     }
 
-    private fun generationLock(id: Uuid): Any =
-        generationLocks.getOrPut(id.toString()) { Any() }
+    private fun generationLock(slotKey: String): Any =
+        generationLocks.getOrPut(slotKey) { Any() }
 
-    private fun generation(id: Uuid): Long = synchronized(generationLock(id)) {
-        generations[id.toString()] ?: 0L
+    private fun generation(slotKey: String): Long = synchronized(generationLock(slotKey)) {
+        generations[slotKey] ?: 0L
     }
 
-    private fun beginAuthorization(id: Uuid): Long = synchronized(generationLock(id)) {
-        val next = (generations[id.toString()] ?: 0L) + 1L
-        generations[id.toString()] = next
+    private fun beginAuthorization(slotKey: String): Long = synchronized(generationLock(slotKey)) {
+        val next = (generations[slotKey] ?: 0L) + 1L
+        generations[slotKey] = next
         next
     }
 
     private fun saveIfCurrent(
-        id: Uuid,
+        slotKey: String,
         expectedGeneration: Long,
         tokens: OpenAICodexAuthTokens,
         advanceGeneration: Boolean = false,
-    ): Boolean = synchronized(generationLock(id)) {
-        if ((generations[id.toString()] ?: 0L) != expectedGeneration) return@synchronized false
-        authStore.save(id, tokens)
+    ): Boolean = synchronized(generationLock(slotKey)) {
+        if ((generations[slotKey] ?: 0L) != expectedGeneration) return@synchronized false
+        authStore.save(slotKey, tokens)
         // A completed login also retires refreshes begun while that login was in flight.
-        if (advanceGeneration) generations[id.toString()] = expectedGeneration + 1L
+        if (advanceGeneration) generations[slotKey] = expectedGeneration + 1L
         true
     }
 
@@ -184,8 +193,11 @@ class OpenAICodexOAuthClient(
         )
     }
 
-    suspend fun pollDeviceCode(providerId: Uuid, authorization: OpenAICodexDeviceAuthorization): OpenAICodexAuthTokens {
-        val loginGeneration = beginAuthorization(providerId)
+    suspend fun pollDeviceCode(providerId: Uuid, authorization: OpenAICodexDeviceAuthorization): OpenAICodexAuthTokens =
+        pollDeviceCode(providerId.toString(), authorization)
+
+    suspend fun pollDeviceCode(slotKey: String, authorization: OpenAICodexDeviceAuthorization): OpenAICodexAuthTokens {
+        val loginGeneration = beginAuthorization(slotKey)
         val startedAt = System.currentTimeMillis()
         while (System.currentTimeMillis() - startedAt < DEVICE_LOGIN_TIMEOUT_MS) {
             val requestBody = json.encodeToString(
@@ -207,7 +219,7 @@ class OpenAICodexOAuthClient(
                 response.isSuccessful -> {
                     val code = json.decodeFromString<DeviceCodeSuccessResponse>(body)
                     val tokens = exchangeAuthorizationCode(code)
-                    if (!saveIfCurrent(providerId, loginGeneration, tokens, advanceGeneration = true)) staleSession()
+                    if (!saveIfCurrent(slotKey, loginGeneration, tokens, advanceGeneration = true)) staleSession()
                     return tokens
                 }
 
@@ -224,14 +236,17 @@ class OpenAICodexOAuthClient(
         error("Codex OAuth device login timed out after 15 minutes.")
     }
 
-    suspend fun getValidAccessToken(providerId: Uuid, forceRefresh: Boolean = false): String {
-        val current = authStore.get(providerId)
+    suspend fun getValidAccessToken(providerId: Uuid, forceRefresh: Boolean = false): String =
+        getValidAccessToken(providerId.toString(), forceRefresh)
+
+    suspend fun getValidAccessToken(slotKey: String, forceRefresh: Boolean = false): String {
+        val current = authStore.get(slotKey)
             ?: error("Codex OAuth is not signed in. Open the OpenAI provider settings and sign in first.")
         val now = System.currentTimeMillis()
         if (!forceRefresh && current.expiresAtMillis - REFRESH_SKEW_MS > now) {
             return current.accessToken
         }
-        return refresh(providerId).accessToken
+        return refresh(slotKey).accessToken
     }
 
     suspend fun fetchUsage(providerId: Uuid): OpenAICodexUsageStatus {
@@ -250,9 +265,11 @@ class OpenAICodexOAuthClient(
         return parseUsageStatus(body)
     }
 
-    suspend fun refresh(providerId: Uuid): OpenAICodexAuthTokens = refreshMutex(providerId).withLock {
-        val generationAtStart = generation(providerId)
-        val current = authStore.get(providerId)
+    suspend fun refresh(providerId: Uuid): OpenAICodexAuthTokens = refresh(providerId.toString())
+
+    suspend fun refresh(slotKey: String): OpenAICodexAuthTokens = refreshMutex(slotKey).withLock {
+        val generationAtStart = generation(slotKey)
+        val current = authStore.get(slotKey)
             ?: error("Codex OAuth is not signed in. Open the OpenAI provider settings and sign in first.")
 
         val requestBody = json.encodeToString(
@@ -280,7 +297,7 @@ class OpenAICodexOAuthClient(
             idToken = idToken,
             fallback = current,
         )
-        if (!saveIfCurrent(providerId, generationAtStart, merged)) staleSession()
+        if (!saveIfCurrent(slotKey, generationAtStart, merged)) staleSession()
         merged
     }
 
@@ -388,16 +405,19 @@ private fun buildTokens(
         ?.let { it * 1000L }
         ?: (System.currentTimeMillis() + FALLBACK_TOKEN_LIFETIME_MS)
 
+    val accessAuthClaims = accessClaims?.get("https://api.openai.com/auth")?.jsonObject
     return OpenAICodexAuthTokens(
         accessToken = accessToken,
         refreshToken = refreshToken,
         expiresAtMillis = max(expiresAt, System.currentTimeMillis() + REFRESH_SKEW_MS),
         accountId = authClaims?.get("chatgpt_account_id")?.jsonPrimitive?.contentOrNull
+            ?: accessAuthClaims?.get("chatgpt_account_id")?.jsonPrimitive?.contentOrNull
             ?: fallback?.accountId,
         email = idClaims?.get("email")?.jsonPrimitive?.contentOrNull
             ?: profileClaims?.get("email")?.jsonPrimitive?.contentOrNull
             ?: fallback?.email,
         planType = authClaims?.get("chatgpt_plan_type")?.jsonPrimitive?.contentOrNull
+            ?: accessAuthClaims?.get("chatgpt_plan_type")?.jsonPrimitive?.contentOrNull
             ?: fallback?.planType,
         idToken = idToken ?: fallback?.idToken,
     )

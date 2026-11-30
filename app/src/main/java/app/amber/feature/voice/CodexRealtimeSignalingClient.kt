@@ -1,0 +1,987 @@
+package app.amber.feature.voice
+
+import app.amber.ai.core.MessageRole
+import app.amber.ai.provider.ProviderSetting
+import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
+import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
+import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
+import app.amber.common.http.await
+import app.amber.core.ai.stripAssistantBubbleSplitMarkers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.text.BreakIterator
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+object CodexRealtimeConstants {
+    const val DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+    const val DEFAULT_MODEL = "gpt-live-1.1-codex"
+    const val ALPHA_HEADER_NAME = "OpenAI-Alpha"
+    const val ALPHA_HEADER_VALUE = "quicksilver=v2"
+    const val ORIGINATOR_VALUE = "codex_cli_rs"
+    const val SIDEBAND_BASE_URL = "wss://api.openai.com/v1/live"
+    val SIDEBAND_404_RETRY_DELAYS_MS: List<Long> = listOf(100L, 300L, 800L)
+    const val MAX_CONTEXT_CHUNK_BYTES = 500
+    const val CREATE_CALL_TIMEOUT_SECONDS = 20L
+}
+
+sealed class CodexRealtimeException(message: String) : Exception(message) {
+    open val shouldRetryDirectWebRtc: Boolean get() = false
+
+    class NotSignedIn : CodexRealtimeException(
+        "尚未登录 ChatGPT 语音通道（Codex），请在「设置 → 语音与朗读」中登录，或切回全能模式。"
+    )
+
+    class MissingAccountId : CodexRealtimeException(
+        "ChatGPT 语音通道缺少账号标识（ChatGPT-Account-Id），请在「设置 → 语音与朗读」中重新登录。"
+    )
+
+    class InvalidUrl(detail: String) : CodexRealtimeException("实时语音地址无效：$detail")
+
+    class InvalidLocationHeader : CodexRealtimeException(
+        "实时语音建连响应缺少有效的通话标识（Location），请稍后重试。"
+    )
+
+    class InvalidAnswerSdp : CodexRealtimeException(
+        "实时语音建连未返回有效的媒体协商内容（SDP），请稍后重试。"
+    )
+
+    class HttpFailure(val statusCode: Int, val detail: String) : CodexRealtimeException(
+        when {
+            statusCode == 401 || statusCode == 403 ->
+                "ChatGPT / Codex 登录已失效或当前账号暂不支持极速语音（HTTP $statusCode），请重新登录或切回全能模式。"
+            detail.isBlank() -> "实时语音建连失败（HTTP $statusCode）。"
+            else -> "实时语音建连失败（HTTP $statusCode）：$detail"
+        }
+    )
+
+    class SidebandConnectFailed(val statusCode: Int?, val detail: String) : CodexRealtimeException(
+        when {
+            statusCode != null && detail.isNotBlank() -> "实时语音控制通道连接失败（HTTP $statusCode）：$detail"
+            statusCode != null -> "实时语音控制通道连接失败（HTTP $statusCode）。"
+            detail.isNotBlank() -> "实时语音控制通道连接失败：$detail"
+            else -> "实时语音控制通道连接失败，请检查网络后重试。"
+        }
+    )
+
+    class SidebandNotConnected : CodexRealtimeException("实时语音控制通道尚未连接。")
+
+    class WebRtcFailure(reason: String) : CodexRealtimeException("实时语音网络通道建立失败：$reason") {
+        override val shouldRetryDirectWebRtc: Boolean get() = true
+    }
+
+    class ServerError(val code: String?, detail: String) : CodexRealtimeException(
+        detail.ifBlank { "实时语音服务端返回错误。" }
+    )
+}
+
+data class CodexRealtimeCredentials(
+    val accessToken: String,
+    val accountId: String,
+    val slotKey: String,
+)
+
+data class CodexRealtimeInitialItem(
+    val role: Role,
+    val text: String,
+) {
+    enum class Role(val wireValue: String, val contentType: String) {
+        USER("user", "input_text"),
+        ASSISTANT("assistant", "output_text"),
+    }
+
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        put("type", "message")
+        put("role", role.wireValue)
+        put(
+            "content",
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("type", role.contentType)
+                        put("text", text)
+                    }
+                )
+            },
+        )
+    }
+}
+
+data class CodexRealtimeCallCreationResult(
+    val callId: String,
+    val answerSdp: String,
+    val sessionId: String,
+    val credentials: CodexRealtimeCredentials,
+)
+
+sealed class CodexRealtimeServerEvent {
+    enum class TurnRole { USER, ASSISTANT, UNKNOWN }
+
+    data class SessionStarted(val sessionId: String?) : CodexRealtimeServerEvent()
+    data class SessionUpdated(val sessionId: String?) : CodexRealtimeServerEvent()
+    data class InputTranscriptAdded(val itemId: String?, val text: String) : CodexRealtimeServerEvent()
+    data class OutputTranscriptAdded(val itemId: String?, val text: String) : CodexRealtimeServerEvent()
+    data class TurnDone(val role: TurnRole, val transcript: String, val itemId: String?) : CodexRealtimeServerEvent()
+    data class DelegationCreated(val itemId: String, val target: String, val prompt: String) : CodexRealtimeServerEvent()
+    data class Error(val code: String?, val message: String) : CodexRealtimeServerEvent()
+    data class Unknown(val type: String) : CodexRealtimeServerEvent()
+}
+
+/**
+ * Splits text into UTF-8 byte-bounded chunks strictly along extended grapheme cluster boundaries
+ * so multi-byte CJK characters, surrogate pairs, and emoji sequences are never split mid-character.
+ */
+object CodexRealtimeTextChunker {
+    fun chunkUtf8(
+        text: String,
+        maxBytes: Int = CodexRealtimeConstants.MAX_CONTEXT_CHUNK_BYTES,
+    ): List<String> {
+        if (text.isEmpty()) return emptyList()
+        val limit = maxBytes.coerceAtLeast(1)
+        if (text.toByteArray(Charsets.UTF_8).size <= limit) return listOf(text)
+
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+        var currentBytes = 0
+
+        val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
+        iterator.setText(text)
+        var start = iterator.first()
+        var end = iterator.next()
+        while (end != BreakIterator.DONE) {
+            val grapheme = text.substring(start, end)
+            val graphemeBytes = grapheme.toByteArray(Charsets.UTF_8).size
+            if (currentBytes > 0 && currentBytes + graphemeBytes > limit) {
+                chunks.add(current.toString())
+                current.clear()
+                current.append(grapheme)
+                currentBytes = graphemeBytes
+            } else {
+                current.append(grapheme)
+                currentBytes += graphemeBytes
+            }
+            start = end
+            end = iterator.next()
+        }
+        if (current.isNotEmpty()) {
+            chunks.add(current.toString())
+        }
+        return chunks
+    }
+}
+
+object CodexRealtimeWireProtocol {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val canonicalUuidRegex = Regex(
+        "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+    private val rtcCallIdRegex = Regex("^rtc_[A-Za-z0-9_-]+$")
+
+    /**
+     * Step 1 URL: appends `/realtime/calls` and sets `?intent=quicksilver&architecture=avas`
+     * when targeting `/backend-api`.
+     */
+    fun makeCreateCallUrl(baseUrl: String = CodexRealtimeConstants.DEFAULT_CODEX_BASE_URL): String {
+        val parsed = baseUrl.trim().toHttpUrlOrNull()
+            ?: throw CodexRealtimeException.InvalidUrl(baseUrl)
+        val trimmedPath = parsed.encodedPath.trim('/')
+        val fullPath = if (trimmedPath.isEmpty()) "/realtime/calls" else "/$trimmedPath/realtime/calls"
+        val builder = parsed.newBuilder().encodedPath(fullPath)
+        if (fullPath.contains("/backend-api")) {
+            builder.removeAllQueryParameters("intent")
+            builder.removeAllQueryParameters("architecture")
+            builder.addQueryParameter("intent", "quicksilver")
+            builder.addQueryParameter("architecture", "avas")
+        }
+        return builder.build().toString()
+    }
+
+    /**
+     * Builds Step 1 HTTP POST JSON request with exact auth headers and session payload.
+     * Deliberately omits `session.audio`, and omits `initial_items` when empty.
+     */
+    fun makeCreateCallRequest(
+        baseUrl: String = CodexRealtimeConstants.DEFAULT_CODEX_BASE_URL,
+        offerSdp: String,
+        instructions: String,
+        initialItems: List<CodexRealtimeInitialItem> = emptyList(),
+        credentials: CodexRealtimeCredentials,
+        sessionId: String,
+        model: String = CodexRealtimeConstants.DEFAULT_MODEL,
+    ): Request {
+        val url = makeCreateCallUrl(baseUrl)
+        val body = buildCreateCallBodyJson(
+            offerSdp = offerSdp,
+            instructions = instructions,
+            initialItems = initialItems,
+            model = model,
+        )
+        return Request.Builder()
+            .url(url)
+            .applyRealtimeAuthHeaders(credentials, sessionId)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/sdp, text/plain, */*")
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+    }
+
+    fun buildCreateCallBodyJson(
+        offerSdp: String,
+        instructions: String,
+        initialItems: List<CodexRealtimeInitialItem> = emptyList(),
+        model: String = CodexRealtimeConstants.DEFAULT_MODEL,
+    ): String {
+        val root = buildJsonObject {
+            put("sdp", offerSdp)
+            putJsonObject("session") {
+                put("model", model)
+                put("instructions", instructions)
+                putJsonObject("delegation") {
+                    put("type", "client")
+                    put("ack_filler", true)
+                }
+                if (initialItems.isNotEmpty()) {
+                    put(
+                        "initial_items",
+                        buildJsonArray {
+                            initialItems.forEach { add(it.toJsonObject()) }
+                        },
+                    )
+                }
+            }
+        }
+        return root.toString()
+    }
+
+    /**
+     * Decodes and normalizes an Answer SDP from `POST realtime/calls`.
+     * Accepts raw SDP, JSON objects (`{"sdp": ...}`, `{"answer":{"sdp": ...}}`, `{"data":{"sdp": ...}}`),
+     * or JSON-encoded string literals (`"v=0\\r\\n..."`).
+     * Enforces RFC 4566 CRLF line endings with trailing `\r\n` and strict `v=0\r\n` prefix.
+     */
+    fun decodeAnswerSdp(rawBytes: ByteArray): String {
+        if (rawBytes.isEmpty()) throw CodexRealtimeException.InvalidAnswerSdp()
+        var raw = rawBytes.decodeToString()
+        if (raw.startsWith('\uFEFF')) raw = raw.substring(1)
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) throw CodexRealtimeException.InvalidAnswerSdp()
+
+        val extracted = when {
+            trimmed.startsWith("{") -> {
+                val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+                    ?: throw CodexRealtimeException.InvalidAnswerSdp()
+                (obj["sdp"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: ((obj["answer"] as? JsonObject)?.get("sdp") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: ((obj["data"] as? JsonObject)?.get("sdp") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: throw CodexRealtimeException.InvalidAnswerSdp()
+            }
+            trimmed.startsWith("\"") -> {
+                val primitive = runCatching { json.parseToJsonElement(trimmed) as? JsonPrimitive }.getOrNull()
+                if (primitive != null && primitive.isString) {
+                    primitive.content
+                } else {
+                    throw CodexRealtimeException.InvalidAnswerSdp()
+                }
+            }
+            else -> raw
+        }
+
+        var candidate = extracted
+        if (candidate.startsWith('\uFEFF')) candidate = candidate.substring(1)
+        val unified = candidate.replace("\r\n", "\n").replace("\r", "\n")
+        val lines = unified.split('\n').toMutableList()
+        while (lines.isNotEmpty() && lines.first().trim().isEmpty()) {
+            lines.removeAt(0)
+        }
+        while (lines.isNotEmpty() && lines.last().trim().isEmpty()) {
+            lines.removeAt(lines.lastIndex)
+        }
+        if (lines.isEmpty()) throw CodexRealtimeException.InvalidAnswerSdp()
+
+        val normalized = lines.joinToString("\r\n") + "\r\n"
+        if (!normalized.startsWith("v=0\r\n")) {
+            throw CodexRealtimeException.InvalidAnswerSdp()
+        }
+        return normalized
+    }
+
+    /**
+     * Extracts and validates `call_id` from the `Location` response header.
+     * Matches the last segment that is either `rtc_*` or a canonical 36-char UUID,
+     * rejecting any `.`, `..`, backslash, or percent-encoded path traversal.
+     */
+    fun extractCallId(rawLocation: String?): String {
+        val trimmed = rawLocation?.trim().orEmpty()
+        if (trimmed.isEmpty()) throw CodexRealtimeException.InvalidLocationHeader()
+
+        val pathPortion = if (trimmed.contains("://")) {
+            val afterScheme = trimmed.substringAfter("://")
+            val slashIdx = afterScheme.indexOf('/')
+            if (slashIdx < 0) throw CodexRealtimeException.InvalidLocationHeader()
+            afterScheme.substring(slashIdx).substringBefore('?').substringBefore('#')
+        } else {
+            trimmed.substringBefore('?').substringBefore('#')
+        }
+
+        val lowered = pathPortion.lowercase(Locale.ROOT)
+        if (pathPortion.contains('\\') ||
+            lowered.contains("%2e") ||
+            lowered.contains("%2f") ||
+            lowered.contains("%5c")
+        ) {
+            throw CodexRealtimeException.InvalidLocationHeader()
+        }
+
+        val rawSegments = pathPortion.split('/').filter { it.isNotEmpty() }
+        if (rawSegments.isEmpty()) throw CodexRealtimeException.InvalidLocationHeader()
+
+        val decodedSegments = ArrayList<String>(rawSegments.size)
+        for (rawSeg in rawSegments) {
+            if (rawSeg == "." || rawSeg == "..") {
+                throw CodexRealtimeException.InvalidLocationHeader()
+            }
+            val decoded = runCatching { URLDecoder.decode(rawSeg, "UTF-8") }.getOrNull()
+                ?: throw CodexRealtimeException.InvalidLocationHeader()
+            if (decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\')) {
+                throw CodexRealtimeException.InvalidLocationHeader()
+            }
+            decodedSegments.add(decoded)
+        }
+
+        return decodedSegments.lastOrNull { isValidCallId(it) }
+            ?: throw CodexRealtimeException.InvalidLocationHeader()
+    }
+
+    fun isValidCallId(candidate: String): Boolean {
+        if (candidate.isEmpty() || candidate == "." || candidate == "..") return false
+        return rtcCallIdRegex.matches(candidate) || canonicalUuidRegex.matches(candidate)
+    }
+
+    fun makeSidebandUrl(callId: String): String {
+        val trimmed = callId.trim()
+        if (!isValidCallId(trimmed)) {
+            throw CodexRealtimeException.InvalidUrl("无效的 call_id")
+        }
+        val encoded = URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20")
+        return "${CodexRealtimeConstants.SIDEBAND_BASE_URL}/$encoded"
+    }
+
+    fun makeSidebandRequest(
+        callId: String,
+        credentials: CodexRealtimeCredentials,
+        sessionId: String,
+    ): Request = Request.Builder()
+        .url(makeSidebandUrl(callId))
+        .applyRealtimeAuthHeaders(credentials, sessionId)
+        .build()
+
+    fun Request.Builder.applyRealtimeAuthHeaders(
+        credentials: CodexRealtimeCredentials,
+        sessionId: String,
+    ): Request.Builder {
+        val token = credentials.accessToken.trim()
+        val accountId = credentials.accountId.trim()
+        if (token.isEmpty()) throw CodexRealtimeException.NotSignedIn()
+        if (accountId.isEmpty()) throw CodexRealtimeException.MissingAccountId()
+
+        return this
+            .header("Authorization", "Bearer $token")
+            .header("ChatGPT-Account-Id", accountId)
+            .header(CodexRealtimeConstants.ALPHA_HEADER_NAME, CodexRealtimeConstants.ALPHA_HEADER_VALUE)
+            .header("originator", CodexRealtimeConstants.ORIGINATOR_VALUE)
+            .header("x-session-id", sessionId)
+            .header("session-id", sessionId)
+    }
+
+    // ---- Frameless Bidi Server Event Parsing (7 Event Types) ----
+
+    fun parseServerEvent(text: String): CodexRealtimeServerEvent? {
+        val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return null
+        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return null
+
+        return when (type) {
+            "session.started" -> {
+                val sid = (obj["session"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
+                    ?: obj["session_id"]?.jsonPrimitive?.contentOrNull
+                CodexRealtimeServerEvent.SessionStarted(sid)
+            }
+            "session.updated" -> {
+                val sid = (obj["session"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
+                    ?: obj["session_id"]?.jsonPrimitive?.contentOrNull
+                CodexRealtimeServerEvent.SessionUpdated(sid)
+            }
+            "input_transcript.added" -> {
+                val item = obj["item"] as? JsonObject
+                val itemId = item?.get("id")?.jsonPrimitive?.contentOrNull
+                    ?: obj["item_id"]?.jsonPrimitive?.contentOrNull
+                val transcript = item?.get("text")?.jsonPrimitive?.contentOrNull
+                    ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["delta"]?.jsonPrimitive?.contentOrNull
+                    ?: ""
+                CodexRealtimeServerEvent.InputTranscriptAdded(itemId, transcript)
+            }
+            "output_transcript.added" -> {
+                val item = obj["item"] as? JsonObject
+                val itemId = item?.get("id")?.jsonPrimitive?.contentOrNull
+                    ?: obj["item_id"]?.jsonPrimitive?.contentOrNull
+                val transcript = item?.get("text")?.jsonPrimitive?.contentOrNull
+                    ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["delta"]?.jsonPrimitive?.contentOrNull
+                    ?: ""
+                CodexRealtimeServerEvent.OutputTranscriptAdded(itemId, transcript)
+            }
+            "turn.done" -> {
+                val turn = obj["turn"] as? JsonObject
+                val roleRaw = (turn?.get("role")?.jsonPrimitive?.contentOrNull
+                    ?: obj["role"]?.jsonPrimitive?.contentOrNull
+                    ?: "").lowercase(Locale.ROOT)
+                val role = when (roleRaw) {
+                    "user" -> CodexRealtimeServerEvent.TurnRole.USER
+                    "assistant" -> CodexRealtimeServerEvent.TurnRole.ASSISTANT
+                    else -> CodexRealtimeServerEvent.TurnRole.UNKNOWN
+                }
+                val transcript = turn?.get("transcript")?.jsonPrimitive?.contentOrNull
+                    ?: turn?.get("text")?.jsonPrimitive?.contentOrNull
+                    ?: obj["transcript"]?.jsonPrimitive?.contentOrNull
+                    ?: ""
+                val itemId = turn?.get("id")?.jsonPrimitive?.contentOrNull
+                    ?: obj["item_id"]?.jsonPrimitive?.contentOrNull
+                CodexRealtimeServerEvent.TurnDone(role, transcript, itemId)
+            }
+            "delegation.created" -> {
+                val item = (obj["item"] as? JsonObject) ?: obj
+                val itemType = item["type"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.ROOT)
+                val target = (item["target"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["target"]?.jsonPrimitive?.contentOrNull
+                    ?: "").lowercase(Locale.ROOT)
+                if ((itemType != null && itemType != "delegation") || target != "client") {
+                    return CodexRealtimeServerEvent.Unknown(type)
+                }
+                val itemId = (item["id"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["item_id"]?.jsonPrimitive?.contentOrNull)?.trim().orEmpty()
+                if (itemId.isEmpty()) return CodexRealtimeServerEvent.Unknown(type)
+                val prompt = extractDelegationPrompt(item, obj)
+                CodexRealtimeServerEvent.DelegationCreated(itemId, target, prompt)
+            }
+            "error" -> {
+                val errObj = obj["error"] as? JsonObject
+                val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull
+                    ?: obj["code"]?.jsonPrimitive?.contentOrNull
+                val message = errObj?.get("message")?.jsonPrimitive?.contentOrNull
+                    ?: obj["message"]?.jsonPrimitive?.contentOrNull
+                    ?: "实时语音服务出现错误"
+                CodexRealtimeServerEvent.Error(code, message)
+            }
+            else -> CodexRealtimeServerEvent.Unknown(type)
+        }
+    }
+
+    private fun extractDelegationPrompt(item: JsonObject, fallbackRoot: JsonObject): String {
+        val contentArray = item["content"] as? JsonArray
+        if (contentArray != null) {
+            val joined = contentArray.mapNotNull { element ->
+                (element as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }.joinToString("\n")
+            if (joined.isNotEmpty()) return joined
+        }
+        val direct = item["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (direct.isNotEmpty()) return direct
+        return fallbackRoot["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+    }
+
+    // ---- Outbound Frameless Bidi Payload Builders ----
+
+    fun makeDelegationContextAppendPayloads(
+        delegationItemId: String,
+        text: String,
+        maxChunkBytes: Int = CodexRealtimeConstants.MAX_CONTEXT_CHUNK_BYTES,
+    ): List<String> = CodexRealtimeTextChunker.chunkUtf8(text, maxChunkBytes).map { chunk ->
+        buildJsonObject {
+            put("type", "delegation.context_append")
+            put("delegation_item_id", delegationItemId)
+            put("text", chunk)
+        }.toString()
+    }
+
+    fun makeSessionContextAppendPayloads(
+        text: String,
+        maxChunkBytes: Int = CodexRealtimeConstants.MAX_CONTEXT_CHUNK_BYTES,
+    ): List<String> = CodexRealtimeTextChunker.chunkUtf8(text, maxChunkBytes).map { chunk ->
+        buildJsonObject {
+            put("type", "session.context_append")
+            put("text", chunk)
+        }.toString()
+    }
+
+    fun makeSessionClosePayload(): String =
+        buildJsonObject { put("type", "session.close") }.toString()
+}
+
+// ---- Testable Seams ----
+
+interface CodexRealtimeCredentialProvider {
+    suspend fun resolveCredentials(forceRefresh: Boolean): CodexRealtimeCredentials
+}
+
+class AndroidCodexRealtimeCredentialProvider(
+    private val providersSupplier: () -> List<ProviderSetting>,
+    private val authStore: OpenAICodexAuthStore,
+    private val oauthClient: OpenAICodexOAuthClient,
+) : CodexRealtimeCredentialProvider {
+    override suspend fun resolveCredentials(forceRefresh: Boolean): CodexRealtimeCredentials {
+        val account = CodexVoiceAccountResolver.resolveSignedInCodexAccount(
+            providers = providersSupplier(),
+            authStore = authStore,
+        ) ?: throw CodexRealtimeException.NotSignedIn()
+
+        val accessToken = oauthClient.getValidAccessToken(account.slotKey, forceRefresh = forceRefresh).trim()
+        if (accessToken.isEmpty()) throw CodexRealtimeException.NotSignedIn()
+
+        val latestTokens = authStore.get(account.slotKey)
+        val accountId = latestTokens?.accountId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: account.accountId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw CodexRealtimeException.MissingAccountId()
+
+        return CodexRealtimeCredentials(
+            accessToken = accessToken,
+            accountId = accountId,
+            slotKey = account.slotKey,
+        )
+    }
+}
+
+data class CodexRealtimeHttpResponse(
+    val statusCode: Int,
+    val body: ByteArray,
+    val locationHeader: String?,
+)
+
+interface CodexRealtimeHttpTransport {
+    suspend fun send(request: Request): CodexRealtimeHttpResponse
+}
+
+class OkHttpCodexRealtimeHttpTransport(
+    baseClient: OkHttpClient,
+) : CodexRealtimeHttpTransport {
+    private val client: OkHttpClient = baseClient.newBuilder()
+        .callTimeout(CodexRealtimeConstants.CREATE_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(CodexRealtimeConstants.CREATE_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
+    override suspend fun send(request: Request): CodexRealtimeHttpResponse {
+        client.newCall(request).await().use { response ->
+            return CodexRealtimeHttpResponse(
+                statusCode = response.code,
+                body = response.body.bytes(),
+                locationHeader = response.header("Location"),
+            )
+        }
+    }
+}
+
+sealed class CodexRealtimeWebSocketConnectException(message: String) : Exception(message) {
+    class HttpStatus(val statusCode: Int, val detail: String) : CodexRealtimeWebSocketConnectException(detail)
+    class Transport(val detail: String) : CodexRealtimeWebSocketConnectException(detail)
+}
+
+interface CodexRealtimeWebSocketConnection {
+    suspend fun sendText(text: String)
+    suspend fun receiveText(): String
+    fun close(code: Int = 1000)
+}
+
+interface CodexRealtimeWebSocketConnector {
+    suspend fun connect(request: Request): CodexRealtimeWebSocketConnection
+}
+
+class OkHttpCodexWebSocketConnection(
+    private val webSocket: WebSocket,
+    private val incoming: Channel<String>,
+) : CodexRealtimeWebSocketConnection {
+    private val closed = AtomicBoolean(false)
+
+    override suspend fun sendText(text: String) {
+        if (closed.get()) throw CodexRealtimeException.SidebandNotConnected()
+        val accepted = webSocket.send(text)
+        if (!accepted) throw CodexRealtimeException.SidebandNotConnected()
+    }
+
+    override suspend fun receiveText(): String {
+        val result = incoming.receiveCatching()
+        result.getOrNull()?.let { return it }
+        throw result.exceptionOrNull() ?: IllegalStateException("WebSocket closed")
+    }
+
+    override fun close(code: Int) {
+        if (closed.compareAndSet(false, true)) {
+            runCatching { webSocket.close(code, null) }
+            incoming.close()
+        }
+    }
+}
+
+class OkHttpCodexWebSocketConnector(
+    baseClient: OkHttpClient,
+) : CodexRealtimeWebSocketConnector {
+    private val wsClient: OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    override suspend fun connect(request: Request): CodexRealtimeWebSocketConnection {
+        val openDeferred = CompletableDeferred<OkHttpCodexWebSocketConnection>()
+        val incoming = Channel<String>(capacity = Channel.UNLIMITED)
+        val settled = AtomicBoolean(false)
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (settled.compareAndSet(false, true)) {
+                    openDeferred.complete(OkHttpCodexWebSocketConnection(webSocket, incoming))
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                incoming.trySend(text)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+                incoming.close(IllegalStateException(reason.ifBlank { "WebSocket closing ($code)" }))
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                incoming.close(IllegalStateException(reason.ifBlank { "WebSocket closed ($code)" }))
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val statusCode = response?.code
+                val detail = t.message?.takeIf { it.isNotBlank() }
+                    ?: response?.message?.takeIf { it.isNotBlank() }
+                    ?: "WebSocket 握手失败"
+                if (settled.compareAndSet(false, true)) {
+                    val ex = if (statusCode != null && statusCode != 101) {
+                        CodexRealtimeWebSocketConnectException.HttpStatus(statusCode, detail)
+                    } else {
+                        CodexRealtimeWebSocketConnectException.Transport(detail)
+                    }
+                    openDeferred.completeExceptionally(ex)
+                } else {
+                    incoming.close(t)
+                }
+            }
+        }
+
+        val webSocket = wsClient.newWebSocket(request, listener)
+        try {
+            return openDeferred.await()
+        } catch (e: CancellationException) {
+            webSocket.cancel()
+            incoming.close(e)
+            throw e
+        } catch (e: Throwable) {
+            webSocket.cancel()
+            incoming.close(e)
+            throw e
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin Codex Realtime v3 signaling & Sideband client:
+ * 1. `POST https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas`
+ * 2. `wss://api.openai.com/v1/live/<call_id>` with `[100ms, 300ms, 800ms]` 404 Instant Connect retry
+ * 3. Frameless Bidi event streaming + 500-byte UTF-8 safe outbound chunking
+ */
+class CodexRealtimeSignalingClient(
+    private val credentialProvider: CodexRealtimeCredentialProvider,
+    private val httpTransport: CodexRealtimeHttpTransport,
+    private val webSocketConnector: CodexRealtimeWebSocketConnector,
+    private val baseUrl: String = CodexRealtimeConstants.DEFAULT_CODEX_BASE_URL,
+    private val retryDelaysMs: List<Long> = CodexRealtimeConstants.SIDEBAND_404_RETRY_DELAYS_MS,
+    private val sleepFn: suspend (Long) -> Unit = { delay(it) },
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+) {
+    private val mutex = Mutex()
+    private var activeSocket: CodexRealtimeWebSocketConnection? = null
+    private var receiveJob: Job? = null
+
+    suspend fun createCall(
+        offerSdp: String,
+        instructions: String,
+        initialItems: List<CodexRealtimeInitialItem> = emptyList(),
+        sessionId: String = UUID.randomUUID().toString().lowercase(Locale.ROOT),
+    ): CodexRealtimeCallCreationResult {
+        var credentials = credentialProvider.resolveCredentials(forceRefresh = false)
+        var response = executeCreateCall(offerSdp, instructions, initialItems, credentials, sessionId)
+
+        if (response.statusCode == 401) {
+            credentials = credentialProvider.resolveCredentials(forceRefresh = true)
+            response = executeCreateCall(offerSdp, instructions, initialItems, credentials, sessionId)
+        }
+
+        if (response.statusCode !in 200..299) {
+            throw CodexRealtimeException.HttpFailure(
+                statusCode = response.statusCode,
+                detail = extractSafeErrorMessage(response.body),
+            )
+        }
+
+        val answerSdp = CodexRealtimeWireProtocol.decodeAnswerSdp(response.body)
+        val callId = CodexRealtimeWireProtocol.extractCallId(response.locationHeader)
+        return CodexRealtimeCallCreationResult(
+            callId = callId,
+            answerSdp = answerSdp,
+            sessionId = sessionId,
+            credentials = credentials,
+        )
+    }
+
+    private suspend fun executeCreateCall(
+        offerSdp: String,
+        instructions: String,
+        initialItems: List<CodexRealtimeInitialItem>,
+        credentials: CodexRealtimeCredentials,
+        sessionId: String,
+    ): CodexRealtimeHttpResponse {
+        val request = CodexRealtimeWireProtocol.makeCreateCallRequest(
+            baseUrl = baseUrl,
+            offerSdp = offerSdp,
+            instructions = instructions,
+            initialItems = initialItems,
+            credentials = credentials,
+            sessionId = sessionId,
+        )
+        return httpTransport.send(request)
+    }
+
+    suspend fun attachSideband(
+        callId: String,
+        sessionId: String,
+        credentials: CodexRealtimeCredentials,
+        onEvent: (CodexRealtimeServerEvent) -> Unit,
+        onDisconnect: (String) -> Unit,
+    ) {
+        disconnectSideband(sendCloseFrame = false)
+        val request = CodexRealtimeWireProtocol.makeSidebandRequest(
+            callId = callId,
+            credentials = credentials,
+            sessionId = sessionId,
+        )
+
+        var lastError: Throwable? = null
+        val totalAttempts = retryDelaysMs.size + 1
+        for (attempt in 0 until totalAttempts) {
+            try {
+                val socket = webSocketConnector.connect(request)
+                mutex.withLock {
+                    activeSocket = socket
+                    receiveJob?.cancel()
+                    receiveJob = scope.launch {
+                        runReceiveLoop(socket, onEvent, onDisconnect)
+                    }
+                }
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CodexRealtimeWebSocketConnectException) {
+                lastError = e
+                if (e is CodexRealtimeWebSocketConnectException.HttpStatus &&
+                    e.statusCode == 404 &&
+                    attempt < retryDelaysMs.size
+                ) {
+                    sleepFn(retryDelaysMs[attempt])
+                    continue
+                }
+                when (e) {
+                    is CodexRealtimeWebSocketConnectException.HttpStatus ->
+                        throw CodexRealtimeException.SidebandConnectFailed(e.statusCode, e.detail)
+                    is CodexRealtimeWebSocketConnectException.Transport ->
+                        throw CodexRealtimeException.SidebandConnectFailed(null, e.detail)
+                }
+            } catch (e: Throwable) {
+                lastError = e
+                throw CodexRealtimeException.SidebandConnectFailed(null, e.message.orEmpty())
+            }
+        }
+
+        val finalHttp = lastError as? CodexRealtimeWebSocketConnectException.HttpStatus
+        throw CodexRealtimeException.SidebandConnectFailed(
+            statusCode = finalHttp?.statusCode,
+            detail = finalHttp?.detail ?: lastError?.message ?: "Sideband 重试后仍无法连接",
+        )
+    }
+
+    suspend fun sendDelegationContextAppend(delegationItemId: String, text: String) {
+        val socket = mutex.withLock { activeSocket } ?: throw CodexRealtimeException.SidebandNotConnected()
+        val payloads = CodexRealtimeWireProtocol.makeDelegationContextAppendPayloads(delegationItemId, text)
+        for (payload in payloads) {
+            socket.sendText(payload)
+        }
+    }
+
+    suspend fun sendSessionContextAppend(text: String) {
+        val socket = mutex.withLock { activeSocket } ?: throw CodexRealtimeException.SidebandNotConnected()
+        val payloads = CodexRealtimeWireProtocol.makeSessionContextAppendPayloads(text)
+        for (payload in payloads) {
+            socket.sendText(payload)
+        }
+    }
+
+    suspend fun closeGracefully() {
+        val socket = mutex.withLock { activeSocket }
+        if (socket != null) {
+            runCatching { socket.sendText(CodexRealtimeWireProtocol.makeSessionClosePayload()) }
+        }
+        disconnectSideband(sendCloseFrame = false)
+    }
+
+    suspend fun disconnectSideband(sendCloseFrame: Boolean = true) {
+        val socketToClose = mutex.withLock {
+            receiveJob?.cancel()
+            receiveJob = null
+            val current = activeSocket
+            activeSocket = null
+            current
+        } ?: return
+
+        if (sendCloseFrame) {
+            runCatching { socketToClose.sendText(CodexRealtimeWireProtocol.makeSessionClosePayload()) }
+        }
+        socketToClose.close(1000)
+    }
+
+    private suspend fun runReceiveLoop(
+        socket: CodexRealtimeWebSocketConnection,
+        onEvent: (CodexRealtimeServerEvent) -> Unit,
+        onDisconnect: (String) -> Unit,
+    ) {
+        while (scope.isActive) {
+            try {
+                val text = socket.receiveText()
+                CodexRealtimeWireProtocol.parseServerEvent(text)?.let(onEvent)
+            } catch (e: CancellationException) {
+                return
+            } catch (e: Throwable) {
+                val stillCurrent = mutex.withLock {
+                    if (activeSocket === socket) {
+                        activeSocket = null
+                        receiveJob = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (stillCurrent) {
+                    socket.close(1001)
+                    onDisconnect("实时语音控制通道已断开：${e.message.orEmpty()}")
+                }
+                return
+            }
+        }
+    }
+
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+
+        fun extractSafeErrorMessage(body: ByteArray): String {
+            if (body.isEmpty()) return ""
+            val raw = body.decodeToString()
+            val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+            if (obj != null) {
+                (obj["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }?.let { return it.take(240) }
+                obj["detail"]?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }?.let { return it.take(240) }
+                obj["message"]?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }?.let { return it.take(240) }
+            }
+            return raw.trim().take(240)
+        }
+    }
+}
+
+object CodexRealtimePromptBuilder {
+    fun buildInstructions(agentName: String, soulMarkdown: String? = null): String {
+        val name = agentName.trim().ifEmpty { "Amber" }
+        val sections = mutableListOf(
+            "你是 $name，用户的个人 AI 助手，正在通过实时全双工语音通话与用户交流。",
+            VoiceCallPromptPolicy.spokenStylePrompt,
+            """
+            【主脑委派规则】
+            - 日常闲聊、快速问答、追问澄清请直接自然口语回答。
+            - 当用户需要查询联网信息、查看或记录个人记忆、操作日程/待办/工作区文件、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具。
+            - 委派执行期间可先用 1 句简短自然的话安抚对方；收到 `delegation.context_append` 核实结果后，用 1–3 句口语提炼重点播报，不要编造未核实的细节。
+            """.trimIndent(),
+        )
+        val soul = soulMarkdown?.trim().orEmpty()
+        if (soul.isNotEmpty()) {
+            sections.add("【人设要点（精简）】\n${soul.take(600)}")
+        }
+        return sections.joinToString("\n\n")
+    }
+
+    fun buildInitialItems(
+        messages: List<UIMessage>,
+        maxMessages: Int = 8,
+        maxTotalChars: Int = 2_400,
+    ): List<CodexRealtimeInitialItem> {
+        val collected = mutableListOf<CodexRealtimeInitialItem>()
+        var usedChars = 0
+
+        for (message in messages.asReversed()) {
+            if (collected.size >= maxMessages) break
+            val role = when (message.role) {
+                MessageRole.USER -> CodexRealtimeInitialItem.Role.USER
+                MessageRole.ASSISTANT -> CodexRealtimeInitialItem.Role.ASSISTANT
+                else -> continue
+            }
+            val rawText = message.parts
+                .filterIsInstance<UIMessagePart.Text>()
+                .joinToString("\n") { it.text }
+            val cleaned = stripAssistantBubbleSplitMarkers(rawText).trim()
+            if (cleaned.isEmpty()) continue
+            val clipped = cleaned.take(400)
+            if (usedChars + clipped.length > maxTotalChars && collected.isNotEmpty()) {
+                break
+            }
+            usedChars += clipped.length
+            collected.add(CodexRealtimeInitialItem(role, clipped))
+        }
+        return collected.asReversed()
+    }
+}

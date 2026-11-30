@@ -1067,6 +1067,9 @@ dependencies {
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
 
+    // WebRTC (audio-only PeerConnection for Codex Realtime v3 voice calls)
+    implementation(libs.webrtc.android)
+
     // modules
     implementation(project(":ai"))
     implementation(project(":document"))

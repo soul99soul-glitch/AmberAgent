@@ -1,0 +1,571 @@
+package app.amber.feature.voice
+
+import android.content.Context
+import android.content.SharedPreferences
+import app.amber.ai.provider.OpenAIAuthMode
+import app.amber.ai.provider.ProviderSetting
+import app.amber.ai.provider.providers.openai.OpenAIChatGptSiwcAuthStore
+import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
+import app.amber.ai.provider.providers.openai.OpenAICodexAuthTokens
+import app.amber.core.settings.secret.SecretDescriptor
+import app.amber.core.settings.secret.SecretStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+/**
+ * Dedicated Keystore-backed OAuth slot for ChatGPT / Codex Realtime voice authorization,
+ * strictly isolated from chat providers (especially official SIWC chat providers).
+ */
+const val CODEX_VOICE_AUTH_SLOT_ID = "__amber_codex_voice__"
+
+@Serializable
+enum class TtsProviderKind(
+    val displayName: String,
+    val subtitle: String,
+    val defaultBaseUrl: String,
+    val defaultModel: String,
+    val modelPresets: List<String>,
+    val voicePresets: List<Pair<String, String>>,
+) {
+    @SerialName("system")
+    SYSTEM(
+        displayName = "系统语音",
+        subtitle = "离线零延迟兜底，无需网络和 Key",
+        defaultBaseUrl = "",
+        defaultModel = "system",
+        modelPresets = listOf("system"),
+        voicePresets = listOf("system" to "跟随系统语言"),
+    ),
+
+    @SerialName("openai_compatible")
+    OPENAI_COMPATIBLE(
+        displayName = "OpenAI 兼容",
+        subtitle = "复用 OpenAI / 中转站 /v1/audio/speech",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        defaultModel = "gpt-4o-mini-tts",
+        modelPresets = listOf("gpt-4o-mini-tts", "tts-1", "tts-1-hd"),
+        voicePresets = listOf(
+            "coral" to "Coral（自然温暖）",
+            "alloy" to "Alloy（中性清晰）",
+            "nova" to "Nova（轻快女声）",
+            "shimmer" to "Shimmer（柔和女声）",
+            "echo" to "Echo（沉稳男声）",
+            "sage" to "Sage（知性沉静）",
+        ),
+    ),
+
+    @SerialName("minimax")
+    MINIMAX(
+        displayName = "MiniMax Speech",
+        subtitle = "中文情感与呼吸韵律顶配（T2A v2）",
+        defaultBaseUrl = "https://api.minimaxi.com/v1",
+        defaultModel = "speech-2.6-turbo",
+        modelPresets = listOf("speech-2.6-turbo", "speech-2.8-hd", "speech-2.6-hd"),
+        voicePresets = listOf(
+            "female-shaonv" to "少女音色",
+            "female-yujie" to "御姐音色",
+            "female-tianmei" to "甜美女声",
+            "male-qn-qingse" to "青涩青年",
+            "male-qn-jingying" to "精英青年",
+            "presenter_female" to "播报女声",
+        ),
+    ),
+
+    @SerialName("cosyvoice")
+    COSYVOICE(
+        displayName = "CosyVoice",
+        subtitle = "阿里云 DashScope / 硅基流动高性价比流式",
+        defaultBaseUrl = "https://api.siliconflow.cn/v1",
+        defaultModel = "FunAudioLLM/CosyVoice2-0.5B",
+        modelPresets = listOf("FunAudioLLM/CosyVoice2-0.5B", "cosyvoice-v2", "cosyvoice-v3-flash"),
+        voicePresets = listOf(
+            "FunAudioLLM/CosyVoice2-0.5B:alex" to "Alex（硅基流动）",
+            "FunAudioLLM/CosyVoice2-0.5B:anna" to "Anna（硅基流动）",
+            "FunAudioLLM/CosyVoice2-0.5B:bella" to "Bella（硅基流动）",
+            "longxiaochun_v2" to "龙小淳（DashScope v2）",
+            "longanyang" to "龙安洋（DashScope v3）",
+        ),
+    );
+
+    val defaultVoiceId: String
+        get() = voicePresets.firstOrNull()?.first.orEmpty()
+}
+
+/**
+ * Unified TTS engine profile persisted without plaintext secrets.
+ * API keys are stored exclusively in [SecretStore] or reused live from an existing OpenAI-compatible provider.
+ */
+@Serializable
+data class TtsEngineProfile(
+    val id: String,
+    val name: String,
+    val provider: TtsProviderKind,
+    val baseUrl: String = "",
+    val apiKeyRef: String? = null,
+    val linkedChatProviderId: String? = null,
+    val groupId: String? = null,
+    val model: String = "",
+    val voiceId: String = "",
+    val speed: Double = 1.0,
+    val instructions: String = "",
+    val streaming: Boolean = true,
+) {
+    val clampedSpeed: Double
+        get() = speed.coerceIn(0.5, 2.0)
+
+    companion object {
+        const val SYSTEM_PROFILE_ID = "system"
+
+        fun systemDefault(speed: Double = 1.0): TtsEngineProfile = TtsEngineProfile(
+            id = SYSTEM_PROFILE_ID,
+            name = "系统语音",
+            provider = TtsProviderKind.SYSTEM,
+            baseUrl = "",
+            apiKeyRef = null,
+            linkedChatProviderId = null,
+            groupId = null,
+            model = "system",
+            voiceId = "system",
+            speed = speed.coerceIn(0.5, 2.0),
+            instructions = "",
+            streaming = false,
+        )
+    }
+}
+
+@Serializable
+enum class VoiceCallInterruptMode(val title: String, val detail: String) {
+    @SerialName("auto")
+    AUTO(
+        title = "自动打断（推荐）",
+        detail = "开口约 0.22 秒即平滑掐断播报，外放依赖硬件回声消除",
+    ),
+
+    @SerialName("headphones_only")
+    HEADPHONES_ONLY(
+        title = "仅耳机自动打断",
+        detail = "佩戴耳机自动插话打断；外放时点击按钮即可打断",
+    ),
+
+    @SerialName("push_to_talk")
+    PUSH_TO_TALK(
+        title = "点按说话",
+        detail = "嘈杂环境防误触，点按按钮开始或结束说话",
+    ),
+}
+
+@Serializable
+enum class VoiceAsrMode(val title: String, val detail: String) {
+    @SerialName("on_device_preferred")
+    ON_DEVICE_PREFERRED(
+        title = "系统实时识别（端侧优先）",
+        detail = "零费用、零首字延迟，支持实时字幕与离线优先",
+    ),
+
+    @SerialName("cloud_openai")
+    CLOUD_OPENAI(
+        title = "云端高精度转写（Whisper）",
+        detail = "停顿切段后上传 /v1/audio/transcriptions，中英混读更准",
+    ),
+}
+
+@Serializable
+enum class VoiceCallEngineMode(
+    val title: String,
+    val shortBadge: String,
+    val detail: String,
+) {
+    @SerialName("cascaded")
+    CASCADED(
+        title = "全能模式（任意模型 + 流式 TTS）",
+        shortBadge = "全能",
+        detail = "兼容任意已配置聊天模型与云端流式 TTS，直接沿用当前对话与本地/Mac/云端完整能力",
+    ),
+
+    @SerialName("codex_realtime")
+    CODEX_REALTIME(
+        title = "ChatGPT 极速语音",
+        shortBadge = "极速",
+        detail = "WebRTC 直连 ChatGPT 语音通道（gpt-live-1.1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑",
+    ),
+}
+
+@Serializable
+enum class CodexRealtimeVoice(val wireId: String, val displayName: String) {
+    @SerialName("cove")
+    COVE("cove", "Cove（沉稳自然）"),
+
+    @SerialName("juniper")
+    JUNIPER("juniper", "Juniper（清亮开朗）"),
+
+    @SerialName("maple")
+    MAPLE("maple", "Maple（温暖亲切）"),
+
+    @SerialName("spruce")
+    SPRUCE("spruce", "Spruce（温和低沉）"),
+
+    @SerialName("ember")
+    EMBER("ember", "Ember（明亮热情）"),
+
+    @SerialName("vale")
+    VALE("vale", "Vale（柔和细腻）"),
+
+    @SerialName("breeze")
+    BREEZE("breeze", "Breeze（轻快灵动）"),
+
+    @SerialName("arbor")
+    ARBOR("arbor", "Arbor（从容稳重）"),
+
+    @SerialName("sol")
+    SOL("sol", "Sol（阳光清晰）");
+
+    companion object {
+        val DEFAULT: CodexRealtimeVoice = COVE
+    }
+}
+
+data class CodexVoiceAccountSummary(
+    val slotKey: String,
+    val providerName: String,
+    val email: String?,
+    val planType: String?,
+    val accountId: String?,
+    val isDedicatedVoiceSlot: Boolean,
+) {
+    val displayLabel: String
+        get() {
+            val cleanEmail = email?.trim().orEmpty()
+            val cleanPlan = planType?.trim().orEmpty()
+            return when {
+                cleanEmail.isNotEmpty() && cleanPlan.isNotEmpty() -> "$cleanEmail · $cleanPlan"
+                cleanEmail.isNotEmpty() -> cleanEmail
+                else -> providerName
+            }
+        }
+}
+
+data class OpenAICompatibleProviderSummary(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val hasApiKey: Boolean,
+)
+
+@Serializable
+data class AndroidVoiceSettings(
+    val activeTtsProfileId: String = TtsEngineProfile.SYSTEM_PROFILE_ID,
+    val systemSpeechSpeed: Double = 1.0,
+    val profiles: List<TtsEngineProfile> = emptyList(),
+    val callEngineMode: VoiceCallEngineMode = VoiceCallEngineMode.CASCADED,
+    val codexRealtimeVoice: CodexRealtimeVoice = CodexRealtimeVoice.COVE,
+    val callInterruptMode: VoiceCallInterruptMode = VoiceCallInterruptMode.AUTO,
+    val asrMode: VoiceAsrMode = VoiceAsrMode.ON_DEVICE_PREFERRED,
+    val cloudAsrBaseUrl: String = "",
+    val cloudAsrModel: String = "whisper-1",
+    val cloudAsrLinkedProviderId: String? = null,
+    val cloudAsrApiKeyRef: String? = null,
+    val showLiveTranscriptInCall: Boolean = true,
+)
+
+/**
+ * Pure helper resolving Codex voice accounts & distinguishing official SIWC chat accounts.
+ * Priority: existing signed-in CODEX_OAUTH provider (enabled first) -> dedicated `__amber_codex_voice__` slot.
+ * Strictly never touches or uses `OpenAIAuthMode.CHATGPT_SIWC`.
+ */
+object CodexVoiceAccountResolver {
+    fun resolveSignedInCodexAccount(
+        providers: List<ProviderSetting>,
+        loadTokens: (slotKey: String) -> OpenAICodexAuthTokens?,
+    ): CodexVoiceAccountSummary? {
+        val codexProviders = providers
+            .filterIsInstance<ProviderSetting.OpenAI>()
+            .filter { it.authMode == OpenAIAuthMode.CODEX_OAUTH }
+            .sortedByDescending { it.enabled }
+
+        for (openAI in codexProviders) {
+            val key = openAI.id.toString()
+            val tokens = loadTokens(key)
+            if (tokens != null && tokens.accessToken.isNotBlank()) {
+                return CodexVoiceAccountSummary(
+                    slotKey = key,
+                    providerName = openAI.name.trim().ifEmpty { "ChatGPT / Codex" },
+                    email = tokens.email,
+                    planType = tokens.planType,
+                    accountId = tokens.accountId,
+                    isDedicatedVoiceSlot = false,
+                )
+            }
+        }
+
+        val dedicated = loadTokens(CODEX_VOICE_AUTH_SLOT_ID)
+        if (dedicated != null && dedicated.accessToken.isNotBlank()) {
+            return CodexVoiceAccountSummary(
+                slotKey = CODEX_VOICE_AUTH_SLOT_ID,
+                providerName = "ChatGPT 语音通道",
+                email = dedicated.email,
+                planType = dedicated.planType,
+                accountId = dedicated.accountId,
+                isDedicatedVoiceSlot = true,
+            )
+        }
+        return null
+    }
+
+    fun resolveSignedInCodexAccount(
+        providers: List<ProviderSetting>,
+        authStore: OpenAICodexAuthStore,
+    ): CodexVoiceAccountSummary? = resolveSignedInCodexAccount(providers) { slotKey ->
+        authStore.get(slotKey)
+    }
+
+    fun resolveSignedInSiwcEmail(
+        providers: List<ProviderSetting>,
+        loadSiwcEmail: (providerId: kotlin.uuid.Uuid) -> String?,
+    ): String? {
+        val siwcProviders = providers
+            .filterIsInstance<ProviderSetting.OpenAI>()
+            .filter { it.authMode == OpenAIAuthMode.CHATGPT_SIWC }
+            .sortedByDescending { it.enabled }
+
+        for (openAI in siwcProviders) {
+            val email = loadSiwcEmail(openAI.id)?.trim()
+            if (!email.isNullOrEmpty()) return email
+        }
+        return null
+    }
+
+    fun resolveSignedInSiwcEmail(
+        providers: List<ProviderSetting>,
+        siwcAuthStore: OpenAIChatGptSiwcAuthStore,
+    ): String? = resolveSignedInSiwcEmail(providers) { providerId ->
+        val tokens = siwcAuthStore.get(providerId) ?: return@resolveSignedInSiwcEmail null
+        tokens.email?.trim()?.takeIf { it.isNotEmpty() }
+            ?: providers.filterIsInstance<ProviderSetting.OpenAI>()
+                .firstOrNull { it.id == providerId }
+                ?.name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "ChatGPT"
+    }
+}
+
+class VoiceSettingsStore(
+    context: Context,
+    private val secretStore: SecretStore,
+) {
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private val _settings = MutableStateFlow(loadFromPrefs())
+    val settings: StateFlow<AndroidVoiceSettings> = _settings.asStateFlow()
+
+    val current: AndroidVoiceSettings
+        get() = _settings.value
+
+    fun update(transform: (AndroidVoiceSettings) -> AndroidVoiceSettings) {
+        val next = transform(_settings.value)
+        persist(next)
+        _settings.value = next
+    }
+
+    fun activeTtsProfile(): TtsEngineProfile {
+        val s = _settings.value
+        if (s.activeTtsProfileId != TtsEngineProfile.SYSTEM_PROFILE_ID) {
+            s.profiles.firstOrNull { it.id == s.activeTtsProfileId }?.let { return it }
+        }
+        return TtsEngineProfile.systemDefault(speed = s.systemSpeechSpeed)
+    }
+
+    fun selectActiveTtsProfile(id: String) {
+        update { s ->
+            if (id == TtsEngineProfile.SYSTEM_PROFILE_ID || s.profiles.any { it.id == id }) {
+                s.copy(activeTtsProfileId = id)
+            } else {
+                s
+            }
+        }
+    }
+
+    fun setSystemSpeechSpeed(speed: Double) {
+        update { it.copy(systemSpeechSpeed = speed.coerceIn(0.5, 2.0)) }
+    }
+
+    fun upsertTtsProfile(
+        profile: TtsEngineProfile,
+        apiKey: String?,
+        activate: Boolean = false,
+        providers: List<ProviderSetting> = emptyList(),
+    ): TtsEngineProfile? {
+        var updated = profile
+        val descriptor = ttsSecretDescriptor(updated.id)
+        if (updated.linkedChatProviderId != null) {
+            if (updated.provider != TtsProviderKind.OPENAI_COMPATIBLE ||
+                resolvedTtsApiKey(updated, providers) == null
+            ) {
+                return null
+            }
+        } else {
+            val rawKey = apiKey?.trim().orEmpty()
+            if (rawKey.isNotEmpty()) {
+                secretStore.update(descriptor, rawKey)
+                updated = updated.copy(apiKeyRef = descriptor.key)
+            } else if (updated.apiKeyRef == null && secretStore.has(descriptor)) {
+                updated = updated.copy(apiKeyRef = descriptor.key)
+            }
+        }
+
+        update { s ->
+            val list = s.profiles.toMutableList()
+            val idx = list.indexOfFirst { it.id == updated.id }
+            if (idx >= 0) list[idx] = updated else list.add(updated)
+            s.copy(
+                profiles = list,
+                activeTtsProfileId = if (activate) updated.id else s.activeTtsProfileId,
+            )
+        }
+        return updated
+    }
+
+    fun deleteTtsProfile(id: String) {
+        val existing = _settings.value.profiles.firstOrNull { it.id == id } ?: return
+        val descriptor = existing.apiKeyRef?.let(SecretDescriptor::fromKey) ?: ttsSecretDescriptor(existing.id)
+        secretStore.delete(descriptor)
+        update { s ->
+            val remaining = s.profiles.filterNot { it.id == id }
+            s.copy(
+                profiles = remaining,
+                activeTtsProfileId = if (s.activeTtsProfileId == id) {
+                    TtsEngineProfile.SYSTEM_PROFILE_ID
+                } else {
+                    s.activeTtsProfileId
+                },
+            )
+        }
+    }
+
+    fun hasStoredTtsApiKey(profile: TtsEngineProfile, providers: List<ProviderSetting>): Boolean =
+        !resolvedTtsApiKey(profile, providers).isNullOrBlank()
+
+    fun resolvedTtsApiKey(profile: TtsEngineProfile, providers: List<ProviderSetting>): String? {
+        val linkedId = profile.linkedChatProviderId
+        if (linkedId != null) {
+            if (profile.provider != TtsProviderKind.OPENAI_COMPATIBLE) return null
+            val openAI = findOpenAICompatibleProvider(linkedId, providers) ?: return null
+            if (CloudTtsClient.httpEndpoint(openAI.baseUrl, "/audio/speech") == null) return null
+            val key = openAI.apiKey.trim()
+            return key.takeIf { it.isNotEmpty() && !isMaskedSecret(it) }
+        }
+        val descriptor = profile.apiKeyRef?.let(SecretDescriptor::fromKey) ?: ttsSecretDescriptor(profile.id)
+        val loaded = secretStore.read(descriptor)?.trim()
+        return loaded?.takeIf { it.isNotEmpty() && !isMaskedSecret(it) }
+    }
+
+    fun resolvedTtsBaseUrl(profile: TtsEngineProfile, providers: List<ProviderSetting>): String {
+        val linkedId = profile.linkedChatProviderId
+        if (linkedId != null && profile.provider == TtsProviderKind.OPENAI_COMPATIBLE) {
+            findOpenAICompatibleProvider(linkedId, providers)?.let { return it.baseUrl.trim() }
+        }
+        val explicit = profile.baseUrl.trim()
+        return explicit.ifEmpty { profile.provider.defaultBaseUrl }
+    }
+
+    fun setCloudAsrApiKey(apiKey: String?) {
+        val descriptor = asrSecretDescriptor()
+        val trimmed = apiKey?.trim().orEmpty()
+        if (trimmed.isNotEmpty()) {
+            secretStore.update(descriptor, trimmed)
+            update { it.copy(cloudAsrApiKeyRef = descriptor.key) }
+        } else {
+            secretStore.delete(descriptor)
+            update { it.copy(cloudAsrApiKeyRef = null) }
+        }
+    }
+
+    fun resolvedCloudAsrConfiguration(providers: List<ProviderSetting>): Triple<String, String?, String> {
+        val s = _settings.value
+        val model = s.cloudAsrModel.trim().ifEmpty { "whisper-1" }
+
+        val linkedId = s.cloudAsrLinkedProviderId?.trim()?.takeIf { it.isNotEmpty() }
+        if (linkedId != null) {
+            val openAI = findOpenAICompatibleProvider(linkedId, providers)
+                ?: return Triple("", null, model)
+            val key = openAI.apiKey.trim().takeIf { it.isNotEmpty() && !isMaskedSecret(it) }
+            return Triple(openAI.baseUrl.trim(), key, model)
+        }
+
+        val keyRef = s.cloudAsrApiKeyRef?.let(SecretDescriptor::fromKey) ?: asrSecretDescriptor()
+        val storedKey = secretStore.read(keyRef)?.trim()?.takeIf { it.isNotEmpty() && !isMaskedSecret(it) }
+        if (storedKey != null) {
+            val url = s.cloudAsrBaseUrl.trim().ifEmpty { "https://api.openai.com/v1" }
+            return Triple(url, storedKey, model)
+        }
+
+        val url = s.cloudAsrBaseUrl.trim()
+        if (url.isEmpty()) {
+            val fallback = providers
+                .filterIsInstance<ProviderSetting.OpenAI>()
+                .firstOrNull {
+                    it.enabled &&
+                        it.authMode == OpenAIAuthMode.API_KEY &&
+                        it.apiKey.trim().isNotEmpty() &&
+                        !isMaskedSecret(it.apiKey.trim())
+                }
+            if (fallback != null) {
+                return Triple(fallback.baseUrl.trim(), fallback.apiKey.trim(), model)
+            }
+        }
+        return Triple(url.ifEmpty { "https://api.openai.com/v1" }, null, model)
+    }
+
+    fun availableOpenAICompatibleProviders(providers: List<ProviderSetting>): List<OpenAICompatibleProviderSummary> =
+        providers
+            .filterIsInstance<ProviderSetting.OpenAI>()
+            .filter { it.authMode == OpenAIAuthMode.API_KEY }
+            .map { openAI ->
+                val key = openAI.apiKey.trim()
+                OpenAICompatibleProviderSummary(
+                    id = openAI.id.toString(),
+                    name = openAI.name.trim().ifEmpty { "OpenAI" },
+                    baseUrl = openAI.baseUrl.trim(),
+                    hasApiKey = key.isNotEmpty() && !isMaskedSecret(key),
+                )
+            }
+
+    private fun findOpenAICompatibleProvider(id: String, providers: List<ProviderSetting>): ProviderSetting.OpenAI? =
+        providers
+            .filterIsInstance<ProviderSetting.OpenAI>()
+            .firstOrNull { it.authMode == OpenAIAuthMode.API_KEY && it.id.toString().equals(id, ignoreCase = true) }
+
+    private fun loadFromPrefs(): AndroidVoiceSettings {
+        val raw = prefs.getString(SETTINGS_KEY, null) ?: return AndroidVoiceSettings()
+        return runCatching { json.decodeFromString<AndroidVoiceSettings>(raw) }
+            .getOrDefault(AndroidVoiceSettings())
+    }
+
+    private fun persist(settings: AndroidVoiceSettings) {
+        prefs.edit().putString(SETTINGS_KEY, json.encodeToString(settings)).apply()
+    }
+
+    private fun isMaskedSecret(value: String): Boolean =
+        value.startsWith("••") || value.startsWith("***")
+
+    companion object {
+        private const val PREFS_NAME = "amber_voice_settings_v1"
+        private const val SETTINGS_KEY = "voice_settings_json"
+        private const val SECRET_SCOPE_VOICE = "voice_tts"
+
+        fun ttsSecretDescriptor(profileId: String): SecretDescriptor =
+            SecretDescriptor(scope = SECRET_SCOPE_VOICE, ownerId = profileId, fieldName = "api_key")
+
+        fun asrSecretDescriptor(): SecretDescriptor =
+            SecretDescriptor(scope = SECRET_SCOPE_VOICE, ownerId = "cloud_asr", fieldName = "api_key")
+    }
+}

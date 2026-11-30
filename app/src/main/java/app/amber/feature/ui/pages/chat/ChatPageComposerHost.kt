@@ -1,6 +1,14 @@
 package app.amber.feature.ui.pages.chat
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings as AndroidSettings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -220,6 +228,8 @@ internal fun ChatPageComposerHost(
     val macGatewayRepository: MacGatewayRepository = koinInject()
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
     val webMountSessionOwner: WebMountSessionOwner = koinInject()
+    val voiceCallManager: app.amber.feature.voice.VoiceCallSessionManager = koinInject()
+    val voiceCallState by voiceCallManager.uiState.collectAsStateWithLifecycle()
     val webMountSessions by webMountSessionOwner.sessions.collectAsStateWithLifecycle()
     val conversationIdString = conversation.id.toString()
     val conversationWebMountSessions = remember(webMountSessions, conversationIdString) {
@@ -250,6 +260,39 @@ internal fun ChatPageComposerHost(
     val stage = checkNotNull(LocalPersonalAgentStage.current)
     val localComposerPlaceholder = stringResource(R.string.personal_agent_composer_placeholder)
     val activeDialogueRole = stage.dialogueRole
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            voiceCallManager.startCall(
+                conversationId = conversation.id,
+                dialogueRole = activeDialogueRole,
+                dialogueGeneration = stage.dialogueGeneration,
+            )
+        } else {
+            voiceCallManager.failWithPermissionError(
+                message = "需要麦克风权限才能给 Agent 打电话，请在系统设置中开启麦克风。",
+                requiresSettings = true,
+            )
+        }
+    }
+    val startVoiceCall: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            voiceCallManager.startCall(
+                conversationId = conversation.id,
+                dialogueRole = activeDialogueRole,
+                dialogueGeneration = stage.dialogueGeneration,
+            )
+        } else {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+    val showVoiceTalkBar = voiceCallState.phase.keepsCallSurfaceVisible &&
+        (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
     val remoteFollowupTargetFlow = remember(macGatewayRepository, activeDialogueRole, conversation.id) {
         val convId = conversation.id.toString()
         if (activeDialogueRole != null) {
@@ -369,84 +412,121 @@ internal fun ChatPageComposerHost(
                 onCancel = { inputState.replyDraft = null },
             )
         }
-        ChatInput(
-            submissionOwner = inputSubmissionOwner,
-            belowComposerContent = stage.bottomChrome,
-            aboveComposerContent = {
-                ChatComposerCloudStatusDockHost(
-                    conversationId = conversation.id,
-                    macGatewayRepository = macGatewayRepository,
-                    localAsyncTaskCoordinator = localAsyncTaskCoordinator,
-                )
-                if (subAgentDockEverShown || subAgentDockHasTasks) {
-                    SubAgentStatusDock(
-                        currentConversationId = conversation.id,
-                        onOpenConversation = { sourceId ->
-                            if (sourceId != conversation.id) {
-                                scope.launch {
-                                    if (conversationRepository.existsConversationById(sourceId)) {
-                                        onOpenConversation(sourceId)
-                                    } else {
-                                        toaster.show(context.getString(R.string.workspace_source_unavailable), type = ToastType.Error)
+        if (showVoiceTalkBar) {
+            val tokens = app.amber.feature.ui.theme.LocalAmberTokens.current
+            Surface(color = tokens.bg) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    app.amber.feature.voice.VoiceCallTalkBar(
+                        uiState = voiceCallState,
+                        onExpandOrb = {
+                            voiceCallManager.setPresentationMode(
+                                app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB
+                            )
+                        },
+                        onInterrupt = voiceCallManager::interruptAndListen,
+                        onToggleMute = voiceCallManager::toggleMute,
+                        onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
+                        onTogglePushToTalk = voiceCallManager::togglePushToTalk,
+                        onEndCall = voiceCallManager::endCall,
+                        onRetry = voiceCallManager::retryLastCall,
+                        onOpenSettings = {
+                            val intent = Intent(
+                                AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null),
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { context.startActivity(intent) }
+                        },
+                        onDismissFailed = voiceCallManager::dismissFailedState,
+                    )
+                    stage.bottomChrome()
+                }
+            }
+        } else {
+            ChatInput(
+                submissionOwner = inputSubmissionOwner,
+                belowComposerContent = stage.bottomChrome,
+                aboveComposerContent = {
+                    ChatComposerCloudStatusDockHost(
+                        conversationId = conversation.id,
+                        macGatewayRepository = macGatewayRepository,
+                        localAsyncTaskCoordinator = localAsyncTaskCoordinator,
+                    )
+                    if (subAgentDockEverShown || subAgentDockHasTasks) {
+                        SubAgentStatusDock(
+                            currentConversationId = conversation.id,
+                            onOpenConversation = { sourceId ->
+                                if (sourceId != conversation.id) {
+                                    scope.launch {
+                                        if (conversationRepository.existsConversationById(sourceId)) {
+                                            onOpenConversation(sourceId)
+                                        } else {
+                                            toaster.show(context.getString(R.string.workspace_source_unavailable), type = ToastType.Error)
+                                        }
                                     }
                                 }
-                            }
-                        },
+                            },
+                        )
+                    }
+                },
+                state = inputState,
+                loading = loading,
+                settings = setting,
+                conversation = conversation,
+                contextCompacts = contextCompacts,
+                compactLifecycleState = compactLifecycleState,
+                onCancelClick = onStop,
+                enableSearch = enableWebSearch,
+                onToggleSearch = {
+                    onUpdateSettings(setting.copy(enableWebSearch = !enableWebSearch))
+                },
+                sandboxActivity = visibleSandboxActivity,
+                onOpenSandbox = onOpenSandbox,
+                onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
+                onPreviousSandbox = onPreviousSandbox,
+                onNextSandbox = onNextSandbox,
+                onCancelSandbox = onCancelSandbox,
+                webMountSessions = visibleWebMountSessions,
+                webMountActivity = scopedLiveSandboxActivity
+                    ?.takeIf { it.runtime == "WebMount" && it.isActiveOperation() }
+                    ?.title,
+                onDismissWebMount = {
+                    dismissedWebMountSessionIds = conversationWebMountSessions.map { it.sessionId }
+                },
+                onOpenWebMountSession = onOpenWebMountSession,
+                suggestionFillPulseKey = suggestionFillPulseKey,
+                onSendClick = inputActions::send,
+                onLongSendClick = inputActions::longSend,
+                onCompactContext = onCompactContext,
+                onStartVoiceCall = startVoiceCall,
+                currentChatModel = currentChatModel,
+                onOpenModelPicker = onOpenModelPicker,
+                modelLabelOverride = modelLabelOverride,
+                showLocalFocusTools = showLocalFocusTools,
+                placeholderOverride = composerPlaceholderOverride,
+                modelPickerOpen = modelPickerOpen,
+                modelPickerTransitioning = modelPickerTransitioning,
+                keyboardDismissRequested = keyboardDismissRequested,
+                modeOverlayOpen = modeOverlayOpen,
+                inputFocused = inputFocused,
+                onInputFocusChanged = onInputFocusChanged,
+                focusRequester = composerFocusRequester,
+                onSelectReasoningLevel = onSelectReasoningLevel,
+                onUpdateSettings = onUpdateSettings,
+                onUpdateSearchService = { index ->
+                    onUpdateSettings(
+                        setting.copy(
+                            searchServiceSelected = index
+                        )
                     )
-                }
-            },
-            state = inputState,
-            loading = loading,
-            settings = setting,
-            conversation = conversation,
-            contextCompacts = contextCompacts,
-            compactLifecycleState = compactLifecycleState,
-            onCancelClick = onStop,
-            enableSearch = enableWebSearch,
-            onToggleSearch = {
-                onUpdateSettings(setting.copy(enableWebSearch = !enableWebSearch))
-            },
-            sandboxActivity = visibleSandboxActivity,
-            onOpenSandbox = onOpenSandbox,
-            onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
-            onPreviousSandbox = onPreviousSandbox,
-            onNextSandbox = onNextSandbox,
-            onCancelSandbox = onCancelSandbox,
-            webMountSessions = visibleWebMountSessions,
-            webMountActivity = scopedLiveSandboxActivity
-                ?.takeIf { it.runtime == "WebMount" && it.isActiveOperation() }
-                ?.title,
-            onDismissWebMount = {
-                dismissedWebMountSessionIds = conversationWebMountSessions.map { it.sessionId }
-            },
-            onOpenWebMountSession = onOpenWebMountSession,
-            suggestionFillPulseKey = suggestionFillPulseKey,
-            onSendClick = inputActions::send,
-            onLongSendClick = inputActions::longSend,
-            onCompactContext = onCompactContext,
-            currentChatModel = currentChatModel,
-            onOpenModelPicker = onOpenModelPicker,
-            modelLabelOverride = modelLabelOverride,
-            showLocalFocusTools = showLocalFocusTools,
-            placeholderOverride = composerPlaceholderOverride,
-            modelPickerOpen = modelPickerOpen,
-            modelPickerTransitioning = modelPickerTransitioning,
-            keyboardDismissRequested = keyboardDismissRequested,
-            modeOverlayOpen = modeOverlayOpen,
-            inputFocused = inputFocused,
-            onInputFocusChanged = onInputFocusChanged,
-            focusRequester = composerFocusRequester,
-            onSelectReasoningLevel = onSelectReasoningLevel,
-            onUpdateSettings = onUpdateSettings,
-            onUpdateSearchService = { index ->
-                onUpdateSettings(
-                    setting.copy(
-                        searchServiceSelected = index
-                    )
-                )
-            },
-            applyBottomNavigationInsets = false,
-        )
+                },
+                applyBottomNavigationInsets = false,
+            )
+        }
     }
 }
 

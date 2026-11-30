@@ -67,6 +67,7 @@ slf4j = "2.0.17"
 sqlite-android = "0bbaa7a8b4c485c0d4b385425113fe33ead6c3c0"
 bouncycastle = "1.79"
 shizuku = "13.1.5"
+webrtc-android = "150.7871.09"
 
 [libraries]
 androidx-camera-core = { module = "androidx.camera:camera-core", version.ref = "cameraCore" }
@@ -189,6 +190,7 @@ sqlite-android = { module = "com.github.requery:sqlite-android", version.ref = "
 bouncycastle-bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
 shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }
 shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref = "shizuku" }
+webrtc-android = { group = "io.github.webrtc-sdk", name = "android", version.ref = "webrtc-android" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

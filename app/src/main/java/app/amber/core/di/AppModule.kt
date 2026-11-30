@@ -28,6 +28,12 @@ import app.amber.feature.notes.AgentNotesStore
 import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.todo.PersonalTodoStore
+import app.amber.feature.voice.AmberTtsPlayer
+import app.amber.feature.voice.CloudTtsClient
+import app.amber.feature.voice.CloudTtsSynthesizer
+import app.amber.feature.voice.VoiceCallSessionManager
+import app.amber.feature.voice.VoiceSettingsStore
+import okhttp3.OkHttpClient
 import org.koin.dsl.module
 
 val appModule = module {
@@ -137,5 +143,34 @@ val appModule = module {
         AILoggingManager()
     }
 
+    single {
+        VoiceSettingsStore(
+            context = get<Context>(),
+            secretStore = get<SecretStore>(),
+        )
+    }
 
+    single<CloudTtsSynthesizer> {
+        CloudTtsClient(baseClient = get<OkHttpClient>())
+    }
+
+    single {
+        AmberTtsPlayer(
+            context = get<Context>(),
+            cloudTtsClient = get<CloudTtsSynthesizer>(),
+        )
+    }
+
+    single {
+        VoiceCallSessionManager(
+            context = get<Context>(),
+            okHttpClient = get<OkHttpClient>(),
+            settingsStore = get(),
+            voiceSettingsStore = get(),
+            ttsPlayer = get(),
+            chatService = get(),
+            macGatewayRepository = get(),
+            agentSoulStore = get(),
+        )
+    }
 }

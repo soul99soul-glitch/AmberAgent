@@ -56,6 +56,8 @@ import com.composables.icons.lucide.RotateCw
 import com.composables.icons.lucide.Quote
 import com.composables.icons.lucide.Share2
 import com.composables.icons.lucide.TextSelect
+import com.composables.icons.lucide.Volume2
+import com.composables.icons.lucide.VolumeX
 import app.amber.agent.R
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.pages.chat.bubbleReactionChoices
@@ -86,6 +88,8 @@ fun ChatMessageActionsSheet(
     onSaveToWorkspace: (() -> Unit)? = null,
     isFavorite: Boolean = false,
     onToggleFavorite: (() -> Unit)? = null,
+    isReadingAloud: Boolean = false,
+    onToggleReadAloud: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -168,6 +172,15 @@ fun ChatMessageActionsSheet(
                             text = stringResource(R.string.copy),
                             workspace = workspace,
                             onClick = { dismissThen(onCopy) },
+                        )
+                        MessageActionDivider(workspace)
+                    }
+                    if (onToggleReadAloud != null && hasTextContent) {
+                        MessageActionRow(
+                            icon = if (isReadingAloud) Lucide.VolumeX else Lucide.Volume2,
+                            text = if (isReadingAloud) "停止朗读" else "朗读",
+                            workspace = workspace,
+                            onClick = { dismissThen(onToggleReadAloud) },
                         )
                         MessageActionDivider(workspace)
                     }

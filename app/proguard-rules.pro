@@ -59,3 +59,7 @@
 
 # QuickJS invokes Java callbacks over JNI by class/method name.
 -keep class com.whl.quickjs.** { *; }
+
+# WebRTC invokes org.webrtc Java classes and callbacks over JNI.
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**

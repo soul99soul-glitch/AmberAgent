@@ -172,9 +172,13 @@ class ChatSessionResolverImpl(
         }
 
         val specialistBot = specialistBotStore?.resolveTurnBot(conversationId, messages)
-        val specialistPrompt = specialistBot?.let {
-            buildSpecialistBotSystemPrompt(it, agentSoulStore?.state?.value?.displayName.orEmpty())
-        }
+        val specialistPrompt = listOfNotNull(
+            specialistBot?.let {
+                buildSpecialistBotSystemPrompt(it, agentSoulStore?.state?.value?.displayName.orEmpty())
+            },
+            app.amber.feature.voice.VoiceCallPromptPolicy.spokenStylePrompt
+                .takeIf { app.amber.feature.voice.VoiceCallRuntimeRegistry.isActive(conversationId.toString()) },
+        ).joinToString("\n\n").takeIf { it.isNotBlank() }
         val currentRelayHop = extractRelayHopFromMessages(messages)
         val botTools = botCollaborationCoordinator?.createToolsForConversation(
             conversationId = specialistBot?.let { Uuid.parse(it.conversationId) } ?: conversationId,
