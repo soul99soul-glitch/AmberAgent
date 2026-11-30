@@ -1447,6 +1447,11 @@ struct ChatPage {
 
   private selectBottomDockTab(tab: BottomDockTab): void {
     if (this.bottomDockTab === tab) return;
+    // 任务 ⇄ 动态在已展开浮层内切换时，由 ChatComposerPane 与 AmberBottomModeBar 各自独立驱动方向性滑动动画
+    if (this.bottomDockTab !== 'chat' && tab !== 'chat') {
+      this.bottomDockTab = tab;
+      return;
+    }
     const reduced: boolean = AppStorage.get<boolean>('reduceMotion') === true;
     animateTo({ duration: reduced ? 140 : 240, curve: Curve.FastOutSlowIn }, (): void => {
       this.bottomDockTab = tab;

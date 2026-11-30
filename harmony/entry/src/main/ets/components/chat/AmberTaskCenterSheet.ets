@@ -73,6 +73,7 @@ export struct AmberTaskCenterSheet {
   @StorageProp(APP_STORAGE_MAIN_CONVERSATION_ID) mainConversationIdStore: string = '';
   @ObjectLink cloudDialogue: ChatCloudDialogueSession;
   @Prop currentConversationId: string = '';
+  @Prop isActive: boolean = true;
 
   onBackToChat: () => void = (): void => {};
   onJumpToConversation: (conversationId: string) => void = (_conversationId: string): void => {};
@@ -114,7 +115,7 @@ export struct AmberTaskCenterSheet {
     }).catch((): void => {});
     this.refreshMacSessions();
     this.pollTimer = setInterval((): void => {
-      this.refreshMacSessions();
+      if (this.isActive) this.refreshMacSessions();
     }, 3500);
   }
 

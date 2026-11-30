@@ -28,7 +28,7 @@ export struct ChatComposerPane {
   @Prop storageDegraded: boolean = false;
   @Prop retryStatus: string = '';
   @Prop manualCompacting: boolean = false;
-  @Prop activeTab: BottomDockTab = 'chat';
+  @Prop @Watch('onActiveTabChange') activeTab: BottomDockTab = 'chat';
   @Prop attentionTaskCount: number = 0;
   @Prop runningTaskCount: number = 0;
   @Prop unreadNotesCount: number = 0;
@@ -47,6 +47,90 @@ export struct ChatComposerPane {
   onContinueNoteInChat: (entry: NotesWallEntry) => void = (_entry: NotesWallEntry): void => {};
   @StorageProp('reduceMotion') reduceMotion: boolean = false;
   @State private panelDragOffsetY: number = 0;
+  @State private dockSlideProgress: number = 0;
+  @State private dockViewportWidth: number = 360;
+  @State private dockTransitioning: boolean = false;
+  private prevActiveTab: BottomDockTab = 'chat';
+  private dockSettleTimer: number = -1;
+  private dockTransitionSeq: number = 0;
+
+  aboutToAppear(): void {
+    this.prevActiveTab = this.activeTab;
+    this.dockSlideProgress = this.activeTab === 'notes' ? 1 : 0;
+  }
+
+  aboutToDisappear(): void {
+    this.clearDockSettleTimer();
+  }
+
+  private clearDockSettleTimer(): void {
+    if (this.dockSettleTimer >= 0) {
+      clearTimeout(this.dockSettleTimer);
+      this.dockSettleTimer = -1;
+    }
+  }
+
+  private onActiveTabChange(): void {
+    const prev: BottomDockTab = this.prevActiveTab;
+    const next: BottomDockTab = this.activeTab;
+    this.prevActiveTab = next;
+
+    if (next === 'chat') {
+      this.clearDockSettleTimer();
+      this.dockTransitionSeq++;
+      this.dockTransitioning = false;
+      return;
+    }
+
+    const targetProgress: number = next === 'notes' ? 1 : 0;
+    if (prev === 'chat') {
+      // 从对话首次展开浮层：直接定位到目标页，避免与外层垂直弹出叠加横向飞入
+      this.clearDockSettleTimer();
+      this.dockTransitionSeq++;
+      this.dockTransitioning = false;
+      this.dockSlideProgress = targetProgress;
+      return;
+    }
+
+    // 任务 ⇄ 动态方向性左右滑动 + 柔和淡入淡出（单一标量驱动，连点安全重定位不留幽灵层）
+    this.clearDockSettleTimer();
+    const seq: number = ++this.dockTransitionSeq;
+    const durationMs: number = this.reduceMotion ? 140 : 260;
+    this.dockTransitioning = true;
+    this.getUIContext().animateTo({ duration: durationMs, curve: Curve.EaseOut }, (): void => {
+      this.dockSlideProgress = targetProgress;
+    });
+    this.dockSettleTimer = setTimeout((): void => {
+      if (this.dockTransitionSeq === seq) {
+        this.dockSettleTimer = -1;
+        this.dockTransitioning = false;
+      }
+    }, durationMs + 20);
+  }
+
+  private dockSlideDistance(): number {
+    return this.reduceMotion ? 24 : this.dockViewportWidth;
+  }
+
+  private tasksPaneTranslateX(): number {
+    return -this.dockSlideProgress * this.dockSlideDistance();
+  }
+
+  private notesPaneTranslateX(): number {
+    return (1 - this.dockSlideProgress) * this.dockSlideDistance();
+  }
+
+  private tasksPaneOpacity(): number {
+    return Math.max(0, Math.min(1, 1 - this.dockSlideProgress * 0.92));
+  }
+
+  private notesPaneOpacity(): number {
+    return Math.max(0, Math.min(1, 0.08 + this.dockSlideProgress * 0.92));
+  }
+
+  private isDockPaneVisible(pane: 'tasks' | 'notes'): boolean {
+    return this.dockTransitioning || this.activeTab === pane;
+  }
 
   @Builder
   InlineDockPanel(): void {
@@ -78,57 +162,58 @@ export struct ChatComposerPane {
             }),
         )
 
-        // 统一高度外壳内，任务（左）与动态（右）方向性平滑切换，避免外框跳塌
+        // 统一高度外壳内，任务（左）⇄ 动态（右）方向性左右滑动 + 柔和淡入淡出，保持外层浮层稳定不重弹
         Stack({ alignContent: Alignment.Top }) {
-          if (this.activeTab === 'tasks') {
-            Column() {
-              AmberTaskCenterSheet({
-                cloudDialogue: this.cloudDialogue,
-                currentConversationId: this.presentation.conversation?.id ?? '',
-                onBackToChat: (): void => { this.onSelectTab('chat'); },
-                onJumpToConversation: (id: string): void => {
-                  this.onSelectTab('chat');
-                  this.onOpenConversation(id);
-                },
-                onDelegateSuggestion: (item: PersonalTodoItem): void => {
-                  this.onSelectTab('chat');
-                  this.onDelegateSuggestion(item);
-                },
-              })
-            }
-            .width('100%')
-            .height('100%')
-            .transition(
-              this.reduceMotion
-                ? TransitionEffect.OPACITY.animation({ duration: 140, curve: Curve.EaseOut })
-                : TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: -24 }))
-                    .animation({ duration: 220, curve: Curve.FastOutSlowIn }),
-            )
-          } else {
-            Column() {
-              AmberNotesWallSheet({
-                cloudDialogue: this.cloudDialogue,
-                onBackToChat: (): void => { this.onSelectTab('chat'); },
-                onOpenProactiveSettings: (): void => { this.onOpenTasksSettings(); },
-                onContinueInChat: (entry: NotesWallEntry): void => {
-                  this.onSelectTab('chat');
-                  this.onContinueNoteInChat(entry);
-                },
-              })
-            }
-            .width('100%')
-            .height('100%')
-            .transition(
-              this.reduceMotion
-                ? TransitionEffect.OPACITY.animation({ duration: 140, curve: Curve.EaseOut })
-                : TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: 24 }))
-                    .animation({ duration: 220, curve: Curve.FastOutSlowIn }),
-            )
+          Column() {
+            AmberTaskCenterSheet({
+              cloudDialogue: this.cloudDialogue,
+              currentConversationId: this.presentation.conversation?.id ?? '',
+              isActive: this.activeTab === 'tasks',
+              onBackToChat: (): void => { this.onSelectTab('chat'); },
+              onJumpToConversation: (id: string): void => {
+                this.onSelectTab('chat');
+                this.onOpenConversation(id);
+              },
+              onDelegateSuggestion: (item: PersonalTodoItem): void => {
+                this.onSelectTab('chat');
+                this.onDelegateSuggestion(item);
+              },
+            })
           }
+          .width('100%')
+          .height('100%')
+          .translate({ x: this.tasksPaneTranslateX() })
+          .opacity(this.tasksPaneOpacity())
+          .visibility(this.isDockPaneVisible('tasks') ? Visibility.Visible : Visibility.Hidden)
+          .hitTestBehavior(this.activeTab === 'tasks' ? HitTestMode.Default : HitTestMode.None)
+
+          Column() {
+            AmberNotesWallSheet({
+              cloudDialogue: this.cloudDialogue,
+              onBackToChat: (): void => { this.onSelectTab('chat'); },
+              onOpenProactiveSettings: (): void => { this.onOpenTasksSettings(); },
+              onContinueInChat: (entry: NotesWallEntry): void => {
+                this.onSelectTab('chat');
+                this.onContinueNoteInChat(entry);
+              },
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .translate({ x: this.notesPaneTranslateX() })
+          .opacity(this.notesPaneOpacity())
+          .visibility(this.isDockPaneVisible('notes') ? Visibility.Visible : Visibility.Hidden)
+          .hitTestBehavior(this.activeTab === 'notes' ? HitTestMode.Default : HitTestMode.None)
         }
         .width('100%')
         .layoutWeight(1)
         .clip(true)
+        .onAreaChange((_old: Area, area: Area): void => {
+          const w: number = Number(area.width);
+          if (Number.isFinite(w) && w > 0 && Math.abs(w - this.dockViewportWidth) > 0.5) {
+            this.dockViewportWidth = w;
+          }
+        })
       }
       .width('100%')
       .height(430)
