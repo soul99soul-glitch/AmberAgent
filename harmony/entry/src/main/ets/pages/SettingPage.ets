@@ -127,6 +127,8 @@ struct SettingPage {
       onRowClick: (): void => { this.go('pages/AgentSoulPage'); } })
     CardRow({ label: '灵魂与记忆', iconName: 'ph_database', plateStyle: 'accent',
       onRowClick: (): void => { this.go('pages/SettingAgentMemoryPageFull'); } })
+    CardRow({ label: '主动任务与定时', iconName: 'ph_bell', plateStyle: 'accent',
+      onRowClick: (): void => { this.go('pages/SettingCronTasksPage'); } })
     CardRow({ label: '运行环境', iconName: 'ph_terminalWindow', plateStyle: 'accent',
       onRowClick: (): void => { this.go('pages/SettingSandboxPage'); } })
     CardRow({ label: '技能', iconName: 'ph_wrench', plateStyle: 'accent',

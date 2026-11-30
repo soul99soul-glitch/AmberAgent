@@ -1,6 +1,6 @@
 // AmberBottomModeBar — 底栏双态原位切换器
-// - 静息态：黄金配重 3+1（[ 对话 | 任务 [N] | 中心 ] + [ 本机 ⇄ 云端 ]）
-// - 聚焦态：150ms 淡变切为写作元控制栏（[ 模型名 ] + [ ✦ 新话题 | 💭 思考强度 | 上下文环 ]）
+// - 静息态：黄金配重 3+1（[ 对话 | 任务 [N] | 动态 [N] ] + [ 本机 ⇄ 云端 ]）
+// - 聚焦态：150ms 淡变切为写作元控制栏（[ 模型名 ] + [ 💭 思考强度 | 上下文环 ]）
 
 import { formatContextTokens, formatTargetModelPillLabel } from '@amber/chat-domain';
 import type { CloudExecutionTarget } from '@amber/chat-domain';
@@ -14,7 +14,7 @@ import { ChatModelContextSession } from '../../platform_impl/chat/ChatModelConte
 import { AmberHostSwitcherPill } from './AmberHostSwitcherPill.ets';
 import { Icon } from '../ui/Icon.ets';
 
-export type BottomDockTab = 'chat' | 'tasks' | 'hubs';
+export type BottomDockTab = 'chat' | 'tasks' | 'notes';
 
 @Component
 export struct AmberBottomModeBar {
@@ -29,6 +29,7 @@ export struct AmberBottomModeBar {
   @Prop @Watch('onActiveTabChange') activeTab: BottomDockTab = 'chat';
   @Prop attentionTaskCount: number = 0;
   @Prop runningTaskCount: number = 0;
+  @Prop unreadNotesCount: number = 0;
   @State private indicatorX: number = 0;
   @State private indicatorW: number = 48;
   @State private indicatorReady: boolean = false;
@@ -40,13 +41,13 @@ export struct AmberBottomModeBar {
 
   private tabIndexOf(tab: BottomDockTab): number {
     if (tab === 'tasks') return 1;
-    if (tab === 'hubs') return 2;
+    if (tab === 'notes') return 2;
     return 0;
   }
 
   private tabForIndex(index: number): BottomDockTab {
     if (index === 1) return 'tasks';
-    if (index === 2) return 'hubs';
+    if (index === 2) return 'notes';
     return 'chat';
   }
 
@@ -232,7 +233,7 @@ export struct AmberBottomModeBar {
         Row({ space: 2 }) {
           this.TabChip('chat', '对话', 0, false)
           this.TabChip('tasks', '任务', this.totalTaskBadge(), this.attentionTaskCount > 0)
-          this.TabChip('hubs', '中心', 0, false)
+          this.TabChip('notes', '动态', this.unreadNotesCount, false)
         }
         .alignItems(VerticalAlign.Center)
       }

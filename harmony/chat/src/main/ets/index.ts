@@ -1591,7 +1591,7 @@ export type {
   CloudDialogueReactionRequest, CloudDialogueReactionResult,
   CloudDialogueInputState, CloudDialogueKnownEventKind, CloudDialogueEventKind,
   CloudDialogueEventRole, CloudDialogueRiskLevel, CloudDialogueSourceRefInput,
-  CloudDialogueSourceRefEntry, CloudDialogueSourceChip, CloudDialogueApprovalPayload,
+  CloudDialogueSourceRefEntry, CloudDialogueSourceChip, CloudDialogueApprovalPayload, CloudDialogueProactiveMeta,
   CloudDialogueReceipt, CloudDialogueEvent, CloudDialogueEventsPage,
   CloudDialogueCardKind, CloudDialogueCardStatus, CloudDialogueCardModel,
 } from './chat/cloud_dialogue_contract.ts';
@@ -1683,3 +1683,43 @@ export type {
   CronRoutingTarget, ProjectLocalProactiveParams, ProjectLocalProactiveResult,
 } from './chat/local_proactive_bridge.ts';
 export type { AgentCronBotResolver } from './chat/agent_cron_tools.ts';
+
+export {
+  TODO_ADD_TOOL_NAME, TODO_COMPLETE_TOOL_NAME, TODO_LIST_TOOL_NAME,
+  PERSONAL_TODO_TOOL_NAMES,
+  TODO_MAX_TITLE_LENGTH, TODO_MAX_NOTE_LENGTH, TODO_MAX_SUMMARY_LENGTH,
+  TODO_MAX_SOURCE_LABEL_LENGTH, TODO_MAX_STORED_ITEMS, TODO_MAX_TRACKED_EXTERNAL_IDS,
+  RECENT_DONE_COMPACT_LIMIT,
+  cloudTodoExternalId, macTodoExternalId, localTodoExternalId, subAgentTodoExternalId,
+  parsePersonalTodoKind, isPersonalTodoDoneBucket,
+  sanitizeTodoSingleLine, sanitizeTodoMultiLine,
+  emptyPersonalTodoState, serializePersonalTodoEnvelope, parsePersonalTodoEnvelope,
+  PersonalTodoStore, createPersonalTodoTools,
+  isPlaceholderTaskTitle, sanitizeExternalTaskDisplayText, resolveReadableConversationSource,
+  buildTaskInboxProjection, computeTaskInboxBadgeCount, formatRelativeTaskTime,
+} from './chat/personal_todo.ts';
+export type {
+  PersonalTodoKind, PersonalTodoItem, PersonalTodoState,
+  PersonalTodoAddInput, PersonalTodoCompleteQuery,
+  PersonalTodoPersistencePort, PersonalTodoStoreOptions, PersonalTodoToolsDeps,
+  TaskInboxEntryKind, TaskInboxStatusTone, ExternalTaskProjectionInput,
+  TaskInboxEntry, TaskInboxProjection, BuildTaskInboxProjectionParams,
+} from './chat/personal_todo.ts';
+
+export {
+  LEAVE_NOTE_TOOL_NAME,
+  NOTE_MAX_TITLE_LENGTH, NOTE_MAX_BODY_LENGTH, NOTE_MAX_AUTHOR_LENGTH,
+  NOTE_MAX_STORED_NOTES, NOTE_MAX_TRACKED_CLOUD_IDS,
+  sanitizeNoteSingleLine, sanitizeNoteMultiLine, deriveNoteTitleFromBody,
+  emptyAgentNotesState, serializeAgentNotesEnvelope, parseAgentNotesEnvelope,
+  AgentNotesStore, createLeaveNoteTool,
+  sanitizeNoteBody, parseNotePreviewMarkdown, flattenNotePreviewSpans,
+  stripNoteMarkdownSyntax, findNotesWallEntryById, buildNotesWallProjection,
+} from './chat/agent_notes.ts';
+export type {
+  AgentNoteSourceKind, AgentNoteItem, AgentNotesState, AgentNoteAddInput,
+  AgentNotesPersistencePort, AgentNotesStoreOptions, NoteAuthorDescriptor,
+  CloudProactiveCardItem, LeaveNoteToolDeps,
+  NotePreviewSpanKind, NotePreviewInlineSpan, NotePreviewLine,
+  NotesWallEntry, NotesWallProjection, BuildNotesWallProjectionParams,
+} from './chat/agent_notes.ts';

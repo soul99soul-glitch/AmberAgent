@@ -3,7 +3,11 @@ import type { ChatRuntime } from './ChatRuntimeContracts.ets';
 import type { McpSettingsPort, AgentTool, AgentToolActivityStore, Assistant, ChatStreamProvider, Conversation, LocalToolOption, McpToolActivityPort, PendingUserMessage, TerminalApprovalGuard, TextGenerationParams, UIMessage, UIMessagePart, UIMessagePartImage, JsonObject, JevWebCandidate, MessageChunk, WebMountGoalCandidate, WebMountGoalDecision, WebMountGoalHostPorts, WebMountGoalRequest, WebMountObservation, AutoApprovalReview, ConversationRepository, KeyValueStore, CompactStore, SkillWorkspacePort, SessionAccessGrantStore, McpManager, SkillManager, PosixWorkspaceManager, RecipeStore, PluginStore, ModelSlotPort, WeatherPort, ToolSearchReranker, ChatEpisodeLedger, LocalMessageReactionResult } from '@amber/chat-domain';
 import { asChatStreamProvider, createClipboardTool, createConversationContextTools, createConversationHistoryTools, createConversationQueueTools, createEpisodeRecallTool, createHealthSummaryTool, createPersonalContextTools, createWeatherReadTool, createDeviceScheduleTools, createMcpManagementTools, createMcpServerTools, createMemoryTools, createRunPlanUpdateTool, createSearchTools, createSkillTools, createTerminalApprovalGuard, createProviderManagementTools, PROVIDERS_KEY, createModelSlotTool, createMcpDescribeTool, currentMessages, filterToolProfile, makeCompactPolicy, makeTextGenerationParams, patchAssistant, createWebMountGoalAdapter, createWebMountGoalTool, makeSystemMessage, makeUserMessage, toText, createMessageReactionTool, applyLocalAgentReactionToConversation, extractRelayHopFromMessages } from '@amber/chat-domain';
 import { loadEpisodeLedger } from '../platform_impl/chat/ChatEpisodeStore.ets';
-import { projectEpisodeLedger } from '@amber/chat-domain';
+import { projectEpisodeLedger, DEFAULT_AGENT_SOUL_NAME } from '@amber/chat-domain';
+import type { NoteAuthorDescriptor } from '@amber/chat-domain';
+import { createEntryPersonalTodoTools } from '../platform_impl/PersonalTodoRuntime.ets';
+import { createEntryLeaveNoteTool } from '../platform_impl/AgentNotesRuntime.ets';
+import { getCachedMainSoulState } from '../platform_impl/SpecialistBotRuntime.ets';
 import type { WebMountParityToolsDeps } from '../platform_impl/WebMountParityTools.ets';
 import type { WebMountAdvancedToolsDeps } from '../platform_impl/WebMountAdvancedTools.ets';
 import type { ImageGenToolDeps, EditSourceImage } from '../platform_impl/ImageGenTool.ets';
@@ -337,6 +341,29 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
                 ? ports.createBotTools(ctx.conversationId,
                     ctx.openingRelayHop ?? extractRelayHopFromMessages(currentMessages(conversation)))
                 : []),
+            ...createEntryPersonalTodoTools(ctx.conversationId, (): string | null => {
+                if (seed.specialistBot !== null && seed.specialistBot !== undefined) {
+                    return seed.specialistBot.name;
+                }
+                return '主对话';
+            }),
+            createEntryLeaveNoteTool(ctx.conversationId, (): NoteAuthorDescriptor => {
+                if (seed.specialistBot !== null && seed.specialistBot !== undefined) {
+                    return {
+                        botId: seed.specialistBot.id,
+                        name: seed.specialistBot.name,
+                        avatarEmoji: seed.specialistBot.avatarEmoji,
+                        isMainPersona: false,
+                    };
+                }
+                const soulName: string = getCachedMainSoulState().displayName.trim();
+                return {
+                    botId: null,
+                    name: soulName.length > 0 ? soulName : DEFAULT_AGENT_SOUL_NAME,
+                    avatarEmoji: null,
+                    isMainPersona: true,
+                };
+            }),
             createMessageReactionTool(async (targetMessageId: string | null, emoji: string | null): Promise<LocalMessageReactionResult> => {
                 let outcome: LocalMessageReactionResult = {
                     applied: false,

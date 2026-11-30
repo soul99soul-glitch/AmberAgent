@@ -3,8 +3,9 @@ import type {
   MacDecisionTrustContext, CloudDialogueCardModel, CloudConfigViewDto, CloudExecutionTarget,
   MessageOriginRef, MessageReplyTo, MessageReactions, MessageReactionActor,
   CloudDialogueFeatureSupport, CloudDialogueReplyRefInput, CloudDialogueReactionResult,
-  ComposerReplyDraft, FoldedReactionEntry,
+  ComposerReplyDraft, FoldedReactionEntry, CloudProactiveCardItem,
 } from '@amber/chat-domain';
+import { deriveNoteTitleFromBody } from '@amber/chat-domain';
 import {
   makeUIMessage, makeMessageNode, toMessageNode,
   patchConversation, newId, nowIso,
@@ -46,6 +47,7 @@ const MAX_SEEN_EVENT_IDS: number = 500;
 const MAX_STORED_INPUTS: number = 60;
 const MAX_STORED_TASKS: number = 30;
 const MAX_STORED_CARDS: number = 24;
+const MAX_STORED_PROACTIVE_CARDS: number = 120;
 const MAX_SINGLE_LINE_CHARS: number = 140;
 
 export interface CloudDialogueInputRecord {
@@ -129,6 +131,7 @@ interface PersistedCloudDialogueSlice {
   inputs: CloudDialogueInputRecord[];
   tasks: CloudDialogueTaskRecord[];
   smartCards?: CloudDialogueCardModel[];
+  proactiveCards?: CloudProactiveCardItem[];
   foldedReactions?: FoldedReactionEntry[];
 }
 
@@ -212,6 +215,7 @@ export class ChatCloudDialogueSession {
   tasks: CloudDialogueTaskRecord[] = [];
   inputs: CloudDialogueInputRecord[] = [];
   smartCards: CloudDialogueCardModel[] = [];
+  proactiveCards: CloudProactiveCardItem[] = [];
   cloudConfig: CloudConfigViewDto | null = null;
   cloudConfigLoading: boolean = false;
   cloudConfigUnsupported: boolean = false;
@@ -631,6 +635,7 @@ export class ChatCloudDialogueSession {
       this.inputs = Array.isArray(slice.inputs) ? slice.inputs.slice(-MAX_STORED_INPUTS) : [];
       this.tasks = Array.isArray(slice.tasks) ? slice.tasks.slice(-MAX_STORED_TASKS) : [];
       this.smartCards = Array.isArray(slice.smartCards) ? slice.smartCards : [];
+      this.proactiveCards = Array.isArray(slice.proactiveCards) ? slice.proactiveCards.slice(-MAX_STORED_PROACTIVE_CARDS) : [];
       this.foldedReactions = Array.isArray(slice.foldedReactions) ? slice.foldedReactions : [];
       this.supportedFeatures = { negotiated: false, replyRef: false, reaction: false, raw: [] };
       this.animatedReactionMessageIds = [];
@@ -651,6 +656,7 @@ export class ChatCloudDialogueSession {
     this.inputs = [];
     this.tasks = [];
     this.smartCards = [];
+    this.proactiveCards = [];
     this.foldedReactions = [];
     this.animatedReactionMessageIds = [];
     this.liveReactionAnimationArmed = false;
@@ -690,6 +696,7 @@ export class ChatCloudDialogueSession {
       inputs: this.inputs.slice(-MAX_STORED_INPUTS),
       tasks: this.tasks.slice(-MAX_STORED_TASKS),
       smartCards: this.smartCards,
+      proactiveCards: this.proactiveCards.slice(-MAX_STORED_PROACTIVE_CARDS),
       foldedReactions: this.foldedReactions,
     };
     await this.ports.kvStore.put(CLOUD_DIALOGUE_STATE_KEY, JSON.stringify(slice));
@@ -2011,6 +2018,9 @@ export class ChatCloudDialogueSession {
       await this.appendOrUpdateConversationMessage(
         owner, msgId, 'assistant', ev.text, meta, remoteSource, originRef, ev.replyTo ?? undefined, folded, eventCreatedAtMs,
       );
+      if (isProactive) {
+        this.upsertProactiveCardFromEvent(ev, owner, eventCreatedAtMs ?? Date.now());
+      }
       if (!isAck && !isProactive) this.emitSuggestionEvent(ev, owner);
       return;
     }
@@ -2340,6 +2350,76 @@ export class ChatCloudDialogueSession {
     });
     if (appendedNew && ports.currentConversation()?.id === convId && ports.autoScrollEnabled()) {
       ports.jumpToBottom();
+    }
+  }
+
+  private upsertProactiveCardFromEvent(ev: CloudDialogueEvent, ownerConversationId: string, receivedAtMs: number): void {
+    const signalId: string = (ev.proactiveSignalId ?? ev.proactive?.signalId ?? ev.id).trim();
+    const text: string = ev.text.trim();
+    if (signalId.length === 0 || text.length === 0) return;
+    const rawTitle: string = (ev.proactive?.title ?? '').trim();
+    const title: string = rawTitle.length > 0 ? rawTitle : (deriveNoteTitleFromBody(text) || '主动发现');
+    const checkPrompt: string | null = typeof ev.proactive?.checkPrompt === 'string' && ev.proactive.checkPrompt.trim().length > 0
+      ? ev.proactive.checkPrompt.trim()
+      : null;
+    const convId: string | null = ownerConversationId.trim().length > 0 ? ownerConversationId.trim() : null;
+    const idx: number = this.proactiveCards.findIndex(
+      (c: CloudProactiveCardItem): boolean => c.signalId === signalId,
+    );
+    const prev: CloudProactiveCardItem | undefined = idx >= 0 ? this.proactiveCards[idx] : undefined;
+    const nextCard: CloudProactiveCardItem = {
+      signalId,
+      eventId: ev.id.trim().length > 0 ? ev.id.trim() : `proactive:${signalId}`,
+      title,
+      text,
+      receivedAtMs: prev !== undefined && prev.receivedAtMs > 0 ? prev.receivedAtMs : receivedAtMs,
+      conversationId: convId ?? (prev !== undefined ? prev.conversationId : null),
+      feedbackState: prev !== undefined ? prev.feedbackState : null,
+      checkPrompt: checkPrompt ?? (prev !== undefined ? (prev.checkPrompt ?? null) : null),
+    };
+    const nextList: CloudProactiveCardItem[] = this.proactiveCards.slice();
+    if (idx >= 0) {
+      nextList[idx] = nextCard;
+    } else {
+      nextList.push(nextCard);
+    }
+    this.proactiveCards = nextList.slice(-MAX_STORED_PROACTIVE_CARDS);
+    this.uiTick++;
+  }
+
+  async dismissProactiveCard(signalId: string, conversationId: string): Promise<void> {
+    const cleanId: string = signalId.trim();
+    if (cleanId.length === 0) return;
+    const idx: number = this.proactiveCards.findIndex(
+      (c: CloudProactiveCardItem): boolean => c.signalId === cleanId,
+    );
+    if (idx >= 0) {
+      const cur: CloudProactiveCardItem = this.proactiveCards[idx];
+      const updated: CloudProactiveCardItem = {
+        signalId: cur.signalId,
+        eventId: cur.eventId,
+        title: cur.title,
+        text: cur.text,
+        receivedAtMs: cur.receivedAtMs,
+        conversationId: cur.conversationId,
+        feedbackState: 'dismiss',
+        checkPrompt: cur.checkPrompt ?? null,
+      };
+      const next: CloudProactiveCardItem[] = this.proactiveCards.slice();
+      next[idx] = updated;
+      this.proactiveCards = next;
+      this.uiTick++;
+      await this.persistSlice().catch((): void => {});
+    }
+    if (this.connection !== null) {
+      const targetConv: string = conversationId.trim().length > 0
+        ? conversationId.trim()
+        : (this.boundConversationId || this.ports?.currentConversation()?.id || '');
+      try {
+        await MacGatewayClient.of(this.connection).postProactiveSignalFeedback(cleanId, 'dismiss', targetConv);
+      } catch (_e) {
+        // Offline or unsupported gateway: local archive state already persisted
+      }
     }
   }
 

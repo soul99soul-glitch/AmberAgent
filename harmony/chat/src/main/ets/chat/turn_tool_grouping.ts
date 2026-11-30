@@ -248,6 +248,10 @@ const humanToolNameFallback = (toolName: string, inputObj: JsonObject | null): s
   if (lower === 'bot_list') return '正在查看专职小助手';
   if (lower === 'bot_send_message') return '正在转交专职小助手处理';
   if (lower === 'react_to_message') return '正在回应表情';
+  if (lower === 'todo_add') return '正在记录待办';
+  if (lower === 'todo_complete') return '正在更新待办状态';
+  if (lower === 'todo_list') return '正在查看待办清单';
+  if (lower === 'leave_note') return '正在写一条动态便签';
   if (lower.startsWith('agent_task_') || lower.startsWith('task_') || lower.startsWith('cron_')) {
     return '正在安排任务';
   }

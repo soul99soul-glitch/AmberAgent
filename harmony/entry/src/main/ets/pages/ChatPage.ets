@@ -201,9 +201,18 @@ import {
 import {
   consecutiveTurnToolFailures, projectEpisodeLedger, PersonaMoodStabilizer,
   applyToolOutcomeResolutionToConversation,
+  buildTaskInboxProjection, buildNotesWallProjection,
+  cloudTodoExternalId, localTodoExternalId, stripNoteMarkdownSyntax,
   type AmberPersonaMood, type ToolOutcomeResolution,
+  type PersonalTodoItem, type NotesWallEntry, type ExternalTaskProjectionInput,
+  type TaskInboxProjection,
 } from '@amber/chat-domain';
-import { toggleConversationInHub } from '../platform_impl/chat/AmberHubStore.ets';
+import {
+  APP_STORAGE_PERSONAL_TODOS_EPOCH, getPersonalTodoStore, hydratePersonalTodoStore,
+} from '../platform_impl/PersonalTodoRuntime.ets';
+import {
+  APP_STORAGE_AGENT_NOTES_EPOCH, getAgentNotesStore, hydrateAgentNotesStore,
+} from '../platform_impl/AgentNotesRuntime.ets';
 
 // D-122:沙盒 sheet 代码块底色(设置面 ROW 惯例同值)
 interface ChatArchiveRouteParams { conversationId: string; nodeId: string; }
@@ -338,7 +347,6 @@ struct ChatPage {
   @State topBarMood: AmberPersonaMood = 'idle';
   private moodStabilizer: PersonaMoodStabilizer = new PersonaMoodStabilizer();
   private moodTimer: number = -1;
-  private openingHubConversation: boolean = false;
   private unsubEpisodeLedger: (() => void) | null = null;
   private boundEpisodeConvId: string = '';
   // 装配请求由关闭/离页失效，迟到回调不能重开菜单或覆盖下一次请求。
@@ -837,10 +845,12 @@ struct ChatPage {
     }, 525);
     // 1:1 原型空态 hero:问候句 3.2s 淡入淡出轮换
     this.startGreetTimer();
-    // 水合专职 Bot 列表与主会话 ID（用于协作工具权限与删除回退）
+    // 水合专职 Bot 列表、主会话 ID、个人待办收件箱与动态便签墙
     hydrateSpecialistBotStore().catch((): void => {});
     hydrateMainConversationId(getChatKvStore()).catch((): void => {});
     syncCachedMainSoulState(getChatKvStore()).catch((): void => {});
+    hydratePersonalTodoStore().catch((): void => {});
+    hydrateAgentNotesStore().catch((): void => {});
     // 每次进入(含从选择器返回)刷新模型标签
     this.composer.refreshQuickMessages();
     hydrateSubAgentSetting().then((setting): void => {
@@ -1036,6 +1046,16 @@ struct ChatPage {
               && manual.output.length === 0 && manual.approvalState.type === 'auto') this.presentation.resumeToolLoop(full);
           }
           this.composer.drainPendingQueue();
+          const existingInitialText: string = params ? (params['initialText'] ?? '') : '';
+          const existingSendMode: string = params ? (params['sendMode'] ?? 'send') : 'send';
+          if (existingInitialText.length > 0 && this.pageAlive) {
+            this.composer.setInputText(existingInitialText);
+            if (existingSendMode === 'append') {
+              this.composer.sendWithoutAnswer();
+            } else {
+              this.composer.send();
+            }
+          }
         });
     } else {
       // 新对话:支持 router 参数 assistantId 指定助手(D-028)
@@ -1145,30 +1165,61 @@ struct ChatPage {
     router.replaceUrl({ url: 'pages/ChatPage' });
   }
 
-  private async startHubConversation(hubId: string, instruction: string, title: string): Promise<void> {
-    if (this.openingHubConversation) return;
-    this.openingHubConversation = true;
-    const draft: string = instruction.trim().length > 0
-      ? `[专题·${title}] ${instruction.trim()}\n\n` : `[专题·${title}] `;
-    const assistantId: string | undefined = this.presentation.conversation?.assistantId;
-    try {
-      const assistants: Assistant[] = await getChatAssistants();
-      const picked: Assistant = assistants.find((item: Assistant): boolean => item.id === assistantId) ?? assistants[0];
-      if (!this.pageAlive || !this.pageVisible) return;
-      this.composer.flushInputDraft();
-      const conversation: Conversation = seedConversationWithPresets(
-        makeConversation(newId(), [], { assistantId: picked.id, title: title }), picked);
-      await getChatRepository().save(conversation);
-      await getChatKvStore().put(`chat_input_draft/${conversation.id}`, draft);
-      await toggleConversationInHub(getChatKvStore(), hubId, conversation.id);
-      if (this.pageAlive && this.pageVisible) {
-        await router.pushUrl({ url: 'pages/ChatPage', params: { conversationId: conversation.id } });
-      }
-    } catch (error) {
-      if (this.pageAlive) this.presentation.errorMsg = (error as Error).message;
-    } finally {
-      this.openingHubConversation = false;
+  private delegateTodoSuggestionToMain(item: PersonalTodoItem): void {
+    const curId: string = this.presentation.conversation?.id ?? '';
+    const mainId: string = this.mainConversationIdStore.trim().length > 0
+      ? this.mainConversationIdStore.trim()
+      : (getMainConversationIdSync() || curId);
+    const notePart: string = item.note.trim().length > 0 ? `\n补充说明：${item.note.trim()}` : '';
+    const prompt: string = `请帮我处理这项待办：「${item.title}」${notePart}`;
+    if (mainId.length > 0) {
+      getPersonalTodoStore().adoptAndAttachConversation(item.id, mainId, '主对话').catch((): void => {});
     }
+    if (mainId.length === 0 || mainId === curId) {
+      this.composer.setInputText(prompt);
+      this.composer.send();
+      return;
+    }
+    ensureBotTargetConversation(mainId, getChatRepository(), getChatAssistants)
+      .then((): void => {
+        if (!this.pageAlive) return;
+        router.replaceUrl({
+          url: 'pages/ChatPage',
+          params: { conversationId: mainId, initialText: prompt, sendMode: 'send' },
+        });
+      })
+      .catch((err: Error): void => {
+        if (this.pageAlive) this.presentation.errorMsg = err.message;
+      });
+  }
+
+  private continueNoteInChat(entry: NotesWallEntry): void {
+    const curId: string = this.presentation.conversation?.id ?? '';
+    const mainId: string = this.mainConversationIdStore.trim().length > 0
+      ? this.mainConversationIdStore.trim()
+      : getMainConversationIdSync();
+    const targetConvId: string = (entry.conversationId !== null && entry.conversationId.trim().length > 0)
+      ? entry.conversationId.trim()
+      : (mainId.length > 0 ? mainId : curId);
+    const explicitPrompt: string = entry.cloudCard !== null && typeof entry.cloudCard.checkPrompt === 'string'
+      ? entry.cloudCard.checkPrompt.trim()
+      : '';
+    const cleanBody: string = stripNoteMarkdownSyntax(entry.body);
+    const snippet: string = cleanBody.length > 360 ? `${cleanBody.substring(0, 359)}…` : cleanBody;
+    const prompt: string = explicitPrompt.length > 0
+      ? explicitPrompt
+      : (snippet.length > 0 && snippet !== entry.title
+        ? `关于动态「${entry.title}」：\n${snippet}\n\n我们接着聊这个。`
+        : `关于动态「${entry.title}」，我们接着聊这个。`);
+    if (targetConvId.length === 0 || targetConvId === curId) {
+      this.composer.setInputText(prompt);
+      this.composer.send();
+      return;
+    }
+    router.replaceUrl({
+      url: 'pages/ChatPage',
+      params: { conversationId: targetConvId, initialText: prompt, sendMode: 'send' },
+    });
   }
 
   private countTimelineArtifacts(): number {
@@ -1182,13 +1233,87 @@ struct ChatPage {
   }
 
   @StorageProp('runningSubAgentCount') private runningSubAgentCount: number = 0;
+  @StorageProp(APP_STORAGE_PERSONAL_TODOS_EPOCH) private personalTodosEpoch: number = 0;
+  @StorageProp(APP_STORAGE_AGENT_NOTES_EPOCH) private agentNotesEpoch: number = 0;
+
+  private taskInboxProjectionSnapshot(): TaskInboxProjection {
+    if (this.personalTodosEpoch < 0 || this.cloudDialogue.uiTick < 0) {
+      return {
+        activeItems: [],
+        suggestedItems: [],
+        recentDoneItems: [],
+        badgeCount: 0,
+        attentionCount: 0,
+        completedExternalIdsInView: [],
+      };
+    }
+    const extInputs: ExternalTaskProjectionInput[] = [];
+    const seenCloudIds: Set<string> = new Set<string>();
+    for (const t of this.cloudDialogue.tasks) {
+      seenCloudIds.add(t.workItemId);
+      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
+      if (t.status === 'queued' || t.status === 'running') status = 'running';
+      else if (t.status === 'blocked') status = 'blocked';
+      else if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'unknown' || t.outcomeUnknown === true) {
+        status = 'failed';
+      } else if (t.status === 'cancelled') status = 'cancelled';
+      extInputs.push({
+        externalId: cloudTodoExternalId(t.workItemId),
+        kind: 'cloud_task',
+        title: t.title,
+        endpointLabel: '云端',
+        conversationId: this.cloudDialogue.conversationIdForTask(t.workItemId, t.topicId),
+        status,
+        progressText: t.progressText,
+        resultText: t.resultText,
+        updatedAtMs: t.updatedAt,
+      });
+    }
+    for (const lt of getConversationTaskRunner().recentTasks(24)) {
+      if (seenCloudIds.has(lt.taskId)) continue;
+      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
+      if (lt.status === 'queued' || lt.status === 'running') status = 'running';
+      else if (lt.status === 'failed' || lt.status === 'interrupted') status = 'failed';
+      else if (lt.status === 'cancelled') status = 'cancelled';
+      extInputs.push({
+        externalId: localTodoExternalId(lt.taskId),
+        kind: 'local_task',
+        title: lt.title,
+        endpointLabel: '本机',
+        conversationId: lt.conversationId,
+        status,
+        progressText: lt.progressText,
+        resultText: lt.resultText,
+        updatedAtMs: lt.updatedAt,
+      });
+    }
+    return buildTaskInboxProjection({
+      todoState: getPersonalTodoStore().snapshot(),
+      externalTasks: extInputs,
+      mainConversationId: this.mainConversationIdStore.trim().length > 0
+        ? this.mainConversationIdStore.trim()
+        : getMainConversationIdSync(),
+      specialistBots: this.specialistBotsSnapshot(),
+    });
+  }
 
   private runningTaskBadgeCount(): number {
-    const cloudOrLocal: number = this.cloudDialogue.runningTasks().length;
-    const otherRunning: number = this.presentation.runningConversationIds.filter(
-      (id: string): boolean => id !== (this.presentation.conversation?.id ?? ''),
-    ).length;
-    return cloudOrLocal + otherRunning + this.runningSubAgentCount;
+    const proj: TaskInboxProjection = this.taskInboxProjectionSnapshot();
+    const nonAttentionActive: number = Math.max(0, proj.badgeCount - proj.attentionCount);
+    return nonAttentionActive + this.runningSubAgentCount;
+  }
+
+  private unreadNotesBadgeCount(): number {
+    if (this.agentNotesEpoch < 0 || this.cloudDialogue.uiTick < 0) return 0;
+    return buildNotesWallProjection({
+      notesState: getAgentNotesStore().snapshot(),
+      cloudCards: this.cloudDialogue.proactiveCards,
+      mainConversationId: this.mainConversationIdStore.trim().length > 0
+        ? this.mainConversationIdStore.trim()
+        : getMainConversationIdSync(),
+      mainPersonaName: this.agentSoulDisplayName,
+      specialistBots: this.specialistBotsSnapshot(),
+    }).unreadCount;
   }
 
   private pendingApprovalCount(): number {
@@ -1280,13 +1405,7 @@ struct ChatPage {
   }
 
   private attentionTaskBadgeCount(): number {
-    let count: number = 0;
-    for (const task of this.cloudDialogue.tasks) {
-      if (task.status === 'failed' && this.dismissedNoticeIds.indexOf(`cloud:${task.workItemId}`) < 0) count++;
-    }
-    count += this.pendingApprovalCount();
-    if (this.consecutiveErrorCount() >= 4) count++;
-    return count;
+    return this.taskInboxProjectionSnapshot().attentionCount;
   }
 
   private buildTopBarNotices(): TopBarNoticeItem[] {
@@ -2049,6 +2168,7 @@ struct ChatPage {
           activeTab: this.bottomDockTab,
           attentionTaskCount: this.attentionTaskBadgeCount(),
           runningTaskCount: this.runningTaskBadgeCount(),
+          unreadNotesCount: this.unreadNotesBadgeCount(),
           pendingApprovalCount: this.pendingApprovalCount(),
           consecutiveErrorCount: this.consecutiveErrorCount(),
           hasUnrecoveredError: this.consecutiveErrorCount() >= 4,
@@ -2057,15 +2177,16 @@ struct ChatPage {
           onSelectTab: (tab: BottomDockTab): void => { this.selectBottomDockTab(tab); },
           onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
           onOpenTasksSettings: (): void => { router.pushUrl({ url: 'pages/SettingCronTasksPage' }); },
-          onOpenHubsPlaceholder: (): void => { router.pushUrl({ url: 'pages/MiniAppListPage' }); },
           onOpenConversation: (id: string): void => {
             if (id.length > 0 && id !== (this.presentation.conversation?.id ?? '')) {
               router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: id } });
             }
           },
-          onFocusApproval: (): void => { this.timeline.jumpToBottom(); },
-          onStartWithHubInstruction: (hubId: string, instruction: string, title: string): void => {
-            this.startHubConversation(hubId, instruction, title);
+          onDelegateSuggestion: (item: PersonalTodoItem): void => {
+            this.delegateTodoSuggestionToMain(item);
+          },
+          onContinueNoteInChat: (entry: NotesWallEntry): void => {
+            this.continueNoteInChat(entry);
           },
           sandboxContent: (): void => { this.sandboxContent(); },
           runtimeContent: (): void => { this.runtimeContent(); },

@@ -88,6 +88,10 @@ const TOOL_STATIC_LABELS: Record<string, string> = {
   'bot_list': '查看专职 Bot 列表',
   'bot_send_message': '与专职 Bot 协作',
   'react_to_message': '贴气泡表情',
+  'todo_add': '记录待办',
+  'todo_complete': '更新待办状态',
+  'todo_list': '查看待办清单',
+  'leave_note': '发布动态便签',
   'episode_recall': '回忆归档话题',
 };
 

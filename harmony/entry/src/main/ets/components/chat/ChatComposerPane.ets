@@ -1,3 +1,4 @@
+import type { NotesWallEntry, PersonalTodoItem } from '@amber/chat-domain';
 import { resolveCloudComposerPlaceholder } from '@amber/chat-domain';
 import { ChatComposerSession } from '../../platform_impl/chat/ChatComposerSession.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
@@ -7,7 +8,7 @@ import { ChatCloudDialogueStrip } from './ChatCloudDialogueStrip.ets';
 import { ComposerReplyDraftBar } from './MessageInteractionParts.ets';
 import { AmberBottomModeBar, type BottomDockTab } from './AmberBottomModeBar.ets';
 import { AmberTaskCenterSheet } from './AmberTaskCenterSheet.ets';
-import { AmberHubsSheet } from './AmberHubsSheet.ets';
+import { AmberNotesWallSheet } from './AmberNotesWallSheet.ets';
 import { ChatInput } from '../ChatInput.ets';
 import { JevCompletionNoticeView } from '../JevCompletionNotice.ets';
 import { Icon } from '../ui/Icon.ets';
@@ -30,6 +31,7 @@ export struct ChatComposerPane {
   @Prop activeTab: BottomDockTab = 'chat';
   @Prop attentionTaskCount: number = 0;
   @Prop runningTaskCount: number = 0;
+  @Prop unreadNotesCount: number = 0;
   @Prop pendingApprovalCount: number = 0;
   @Prop consecutiveErrorCount: number = 0;
   @Prop hasUnrecoveredError: boolean = false;
@@ -40,11 +42,9 @@ export struct ChatComposerPane {
   onSelectTab: (tab: BottomDockTab) => void = (_tab: BottomDockTab): void => {};
   onOpenGatewaySettings: () => void = (): void => {};
   onOpenTasksSettings: () => void = (): void => {};
-  onOpenHubsPlaceholder: () => void = (): void => {};
   onOpenConversation: (conversationId: string) => void = (_id: string): void => {};
-  onFocusApproval: () => void = (): void => {};
-  onStartWithHubInstruction: (hubId: string, instruction: string, title: string) => void =
-    (_id: string, _inst: string, _title: string): void => {};
+  onDelegateSuggestion: (item: PersonalTodoItem) => void = (_item: PersonalTodoItem): void => {};
+  onContinueNoteInChat: (entry: NotesWallEntry) => void = (_entry: NotesWallEntry): void => {};
   @StorageProp('reduceMotion') reduceMotion: boolean = false;
   @State private panelDragOffsetY: number = 0;
 
@@ -78,25 +78,22 @@ export struct ChatComposerPane {
             }),
         )
 
-        // 统一高度外壳内，任务（左）与中心（右）方向性平滑切换，避免外框跳塌
+        // 统一高度外壳内，任务（左）与动态（右）方向性平滑切换，避免外框跳塌
         Stack({ alignContent: Alignment.Top }) {
           if (this.activeTab === 'tasks') {
             Column() {
               AmberTaskCenterSheet({
                 cloudDialogue: this.cloudDialogue,
                 currentConversationId: this.presentation.conversation?.id ?? '',
-                pendingApprovalCount: this.pendingApprovalCount,
-                consecutiveErrorCount: this.consecutiveErrorCount,
-                hasUnrecoveredError: this.hasUnrecoveredError,
                 onBackToChat: (): void => { this.onSelectTab('chat'); },
-                onOpenTasksSettings: (): void => { this.onOpenTasksSettings(); },
-                onOpenGatewaySettings: (): void => { this.onOpenGatewaySettings(); },
                 onJumpToConversation: (id: string): void => {
                   this.onSelectTab('chat');
                   this.onOpenConversation(id);
                 },
-                onFocusApproval: (): void => { this.onFocusApproval(); },
-                onStatusMessage: (msg: string): void => { this.presentation.errorMsg = msg; },
+                onDelegateSuggestion: (item: PersonalTodoItem): void => {
+                  this.onSelectTab('chat');
+                  this.onDelegateSuggestion(item);
+                },
               })
             }
             .width('100%')
@@ -109,17 +106,14 @@ export struct ChatComposerPane {
             )
           } else {
             Column() {
-              AmberHubsSheet({
-                currentConversationId: this.presentation.conversation?.id ?? '',
+              AmberNotesWallSheet({
+                cloudDialogue: this.cloudDialogue,
                 onBackToChat: (): void => { this.onSelectTab('chat'); },
-                onOpenConversation: (id: string): void => {
+                onOpenProactiveSettings: (): void => { this.onOpenTasksSettings(); },
+                onContinueInChat: (entry: NotesWallEntry): void => {
                   this.onSelectTab('chat');
-                  this.onOpenConversation(id);
+                  this.onContinueNoteInChat(entry);
                 },
-                onStartWithInstruction: (hubId: string, instruction: string, title: string): void => {
-                  this.onStartWithHubInstruction(hubId, instruction, title);
-                },
-                onOpenMiniApps: (): void => { this.onOpenHubsPlaceholder(); },
               })
             }
             .width('100%')
@@ -386,6 +380,7 @@ export struct ChatComposerPane {
           activeTab: this.activeTab,
           attentionTaskCount: this.attentionTaskCount,
           runningTaskCount: this.runningTaskCount,
+          unreadNotesCount: this.unreadNotesCount,
           onSelectTab: (tab: BottomDockTab): void => { this.onSelectTab(tab); },
           onOpenGatewaySettings: (): void => { this.onOpenGatewaySettings(); },
         })

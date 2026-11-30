@@ -14,6 +14,7 @@ import { createEntryCronPersistencePort, createEntryCronSchedulerPort, AGENT_CRO
 import { loadAgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
 import { beginConversationRun } from '../platform_impl/ConversationRunGuard.ets';
 import { ensureBotTargetConversation, getSpecialistBotStore, hydrateMainConversationId } from '../platform_impl/SpecialistBotRuntime.ets';
+import { getAgentNotesStore } from '../platform_impl/AgentNotesRuntime.ets';
 import type { ChatRuntime } from './ChatRuntimeContracts.ets';
 const DOMAIN: number = 0x0001;
 const TAG: string = 'DeepRead.Container';
@@ -207,6 +208,24 @@ export const createCronRuntime = (ports: CronRuntimePorts): CronRuntime => {
                             messageId: projectedMessageId,
                         });
                     }
+                }
+                // 幂等投影非静默 Cron 产出到「动态」便签墙，区分主化身与专职 Bot 署名
+                if (replyText !== null && !isSilentProactiveReply(replyText)) {
+                    const noteProjectionKey: string = `cron:${task.id}:run:${task.runCount}`;
+                    const boundBot: SpecialistBot | null = finalTarget !== null ? finalTarget.specialistBot : null;
+                    const resolvedConvId: string = finalTarget !== null ? finalTarget.conversationId : out.id;
+                    const mainName: string = mainSoul.displayName.trim().length > 0 ? mainSoul.displayName.trim() : 'Amber';
+                    await getAgentNotesStore().add({
+                        id: noteProjectionKey,
+                        title: task.title,
+                        body: replyText,
+                        authorBotId: boundBot !== null ? boundBot.id : null,
+                        authorName: boundBot !== null ? boundBot.name : mainName,
+                        authorAvatarEmoji: boundBot !== null ? boundBot.avatarEmoji : null,
+                        isMainPersona: boundBot === null,
+                        conversationId: resolvedConvId,
+                        sourceKind: 'cron',
+                    }).catch((): void => {});
                 }
                 notifyCronCompleted(task.id, task.title);
             }

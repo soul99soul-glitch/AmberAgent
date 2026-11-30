@@ -95,6 +95,14 @@ export interface CloudDialogueSourceChip {
   lineRange?: string;
 }
 
+export interface CloudDialogueProactiveMeta {
+  signalId?: string | null;
+  title?: string | null;
+  category?: string | null;
+  topicKey?: string | null;
+  checkPrompt?: string | null;
+}
+
 export interface CloudDialogueApprovalPayload {
   approvalId?: string | null;
   toolCallId?: string | null;
@@ -153,6 +161,7 @@ export interface CloudDialogueEvent {
   replyTo?: MessageReplyTo | null;
   proactiveSignalId?: string | null;
   signalId?: string | null;
+  proactive?: CloudDialogueProactiveMeta | null;
   // M3 message_reaction payload (nested target or flat fields)
   target?: MessageOriginRef | null;
   targetConversationId?: string | null;
@@ -608,8 +617,24 @@ export const normalizeCloudDialogueEvent = (raw: Partial<CloudDialogueEvent>): C
   if (originLedgerId !== undefined) ev.originLedgerId = originLedgerId;
   const replyTo: MessageReplyTo | undefined = normalizeCloudDialogueReplyTo(raw.replyTo);
   if (replyTo !== undefined) ev.replyTo = replyTo;
+  const rawProactive: CloudDialogueProactiveMeta | null | undefined = raw.proactive;
+  if (rawProactive !== undefined && rawProactive !== null && typeof rawProactive === 'object') {
+    const pMeta: CloudDialogueProactiveMeta = {};
+    const pSignalId: string | undefined = readOptionalString(rawProactive.signalId);
+    if (pSignalId !== undefined) pMeta.signalId = pSignalId;
+    const pTitle: string | undefined = readOptionalString(rawProactive.title);
+    if (pTitle !== undefined) pMeta.title = pTitle;
+    const pCategory: string | undefined = readOptionalString(rawProactive.category);
+    if (pCategory !== undefined) pMeta.category = pCategory;
+    const pTopicKey: string | undefined = readOptionalString(rawProactive.topicKey);
+    if (pTopicKey !== undefined) pMeta.topicKey = pTopicKey;
+    const pCheckPrompt: string | undefined = readOptionalString(rawProactive.checkPrompt);
+    if (pCheckPrompt !== undefined) pMeta.checkPrompt = pCheckPrompt;
+    ev.proactive = pMeta;
+  }
   const signalId: string | undefined = readOptionalString(raw.proactiveSignalId)
     ?? readOptionalString(raw.signalId)
+    ?? readOptionalString(ev.proactive?.signalId)
     ?? (ev.id.startsWith('proactive:') && ev.id.length > 'proactive:'.length
       ? ev.id.substring('proactive:'.length)
       : undefined);

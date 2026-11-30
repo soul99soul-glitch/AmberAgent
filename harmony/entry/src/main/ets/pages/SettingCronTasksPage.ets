@@ -1,23 +1,71 @@
-// SettingCronTasksPage — 定时任务(接 AgentCronManager 真实后端)
-//
-// Android 基准: SettingAgentExtensionsPage.kt:319 SettingCronTasksPage
-//   (列表/启停/立即运行/删除)。鸿蒙接 chat-domain AgentCronManager +
-//   entry AgentCronStore 持久化端口(AppContainer.getAgentCronManager)。
+// SettingCronTasksPage — 设置 → 主动任务与定时
+// 统一收归云端主动心跳/静默/节制配置（MacGatewayClient /v2/proactive/*）与本机定时任务（AgentCronManager），
+// 保持底栏「动态」便签墙零配置表单、纯净阅读。
 
-import { promptAction } from '@kit.ArkUI';
-import type { AgentCronManager, AgentCronTask, SpecialistBot } from '@amber/chat-domain';
+import { promptAction, router } from '@kit.ArkUI';
+import type {
+  AgentCronManager,
+  AgentCronTask,
+  ProactiveRestraintDraft,
+  ProactiveRestraintSnapshot,
+  ProactiveSummaryDto,
+  SpecialistBot,
+} from '@amber/chat-domain';
 import {
-  getAgentCronManager, isAgentCronExecutionAvailable,
+  HEARTBEAT_INTERVAL_PRESETS,
+  HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES,
+  buildProactiveRestraintPatch,
+  formatHeartbeatIntervalLabel,
+  validateHeartbeatIntervalInput,
+} from '@amber/chat-domain';
+import {
+  getAgentCronManager,
+  getChatKvStore,
+  isAgentCronExecutionAvailable,
 } from '../di/AppContainer.ets';
 import {
-  APP_STORAGE_SPECIALIST_BOTS_EPOCH, getSpecialistBotStore, hydrateSpecialistBotStore,
+  MacGatewayClient,
+  MacGatewayError,
+  describeMacGatewayError,
+  loadMacGatewayConnection,
+  type MacGatewayConnection,
+} from '../platform_impl/MacGatewayClient.ets';
+import {
+  APP_STORAGE_SPECIALIST_BOTS_EPOCH,
+  getSpecialistBotStore,
+  hydrateSpecialistBotStore,
 } from '../platform_impl/SpecialistBotRuntime.ets';
 import {
-  BG, SURFACE2, INK, INK3, INK4, LINE2, ACCENT, ERROR, accentSoftBg,
-  BODY, BODY2, META, MONO_SMALL, TEXT_STYLES,
+  ACCENT,
+  BG,
+  BODY,
+  BODY2,
+  ERROR,
+  INK,
+  INK2,
+  INK3,
+  INK4,
+  LINE,
+  LINE2,
+  META,
+  MONO_SMALL,
+  SURFACE2,
+  TEXT_STYLES,
+  accentSoftBg,
 } from '../design/tokens.ets';
 import { FONT_MONO, FONT_SANS, FONT_SANS_SEMIBOLD } from '../design/fonts.ets';
-import { PageTitleBar, SectionHeader, IconSeat, PaperSeparator, PageSpacer } from '../components/PageTemplate.ets';
+import {
+  CardGroup,
+  FooterNote,
+  IconSeat,
+  NavRow,
+  PageSpacer,
+  PageTitleBar,
+  PaperSeparator,
+  PlainSection,
+  SectionHeader,
+  ToggleRow,
+} from '../components/PageTemplate.ets';
 import { Icon } from '../components/ui/Icon.ets';
 
 @Entry
@@ -28,15 +76,149 @@ struct SettingCronTasksPage {
   @StorageProp(APP_STORAGE_SPECIALIST_BOTS_EPOCH) botsEpoch: number = 0;
   @State tasks: AgentCronTask[] = [];
   @State loaded: boolean = false;
+  @State pressedTask: string = '';
+
+  // 云端主动心跳与节制设置（已配对 Mac Gateway 时可用）
+  @State private gatewayConnection: MacGatewayConnection | null = null;
+  @State private proactiveSummary: ProactiveSummaryDto | null = null;
+  @State private proactiveLoading: boolean = false;
+  @State private proactiveSaving: boolean = false;
+  @State private proactiveUnsupported: boolean = false;
+  @State private proactiveAdvancedExpanded: boolean = false;
+  @State private customHeartbeatMinutesDraft: string = '';
+  @State private maxDigsDraft: string = '';
+  @State private maxTokensDraft: string = '';
+  @State private maxDeliveriesDraft: string = '';
+
   private readonly executionAvailable: boolean = isAgentCronExecutionAvailable();
   private manager: AgentCronManager | null = null;
+  private alive: boolean = false;
 
   aboutToAppear(): void {
+    this.alive = true;
     hydrateSpecialistBotStore().catch((): void => {});
     getAgentCronManager().then((m: AgentCronManager): void => {
       this.manager = m;
       this.reload();
     }).catch((): void => { this.loaded = true; });
+    this.loadCloudProactiveState();
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+  }
+
+  onPageShow(): void {
+    this.reload();
+    this.loadCloudProactiveState();
+  }
+
+  private loadCloudProactiveState(): void {
+    loadMacGatewayConnection(getChatKvStore()).then((conn: MacGatewayConnection | null): void => {
+      if (!this.alive) return;
+      this.gatewayConnection = conn;
+      if (conn === null) {
+        this.proactiveSummary = null;
+        this.proactiveUnsupported = false;
+        this.proactiveLoading = false;
+        return;
+      }
+      this.refreshProactiveSummary(conn);
+    }).catch((): void => {});
+  }
+
+  private syncProactiveDrafts(restraint: ProactiveRestraintSnapshot): void {
+    this.customHeartbeatMinutesDraft = restraint.heartbeatIntervalMinutes > 0
+      ? String(restraint.heartbeatIntervalMinutes)
+      : '';
+    this.maxDigsDraft = String(restraint.heartbeatMaxDigsPerDay);
+    this.maxTokensDraft = String(restraint.heartbeatMaxTokensPerDay);
+    this.maxDeliveriesDraft = String(restraint.heartbeatMaxDeliveriesPerDay);
+  }
+
+  private refreshProactiveSummary(connOverride?: MacGatewayConnection | null): void {
+    const conn: MacGatewayConnection | null = connOverride !== undefined ? connOverride : this.gatewayConnection;
+    if (conn === null || this.proactiveLoading) return;
+    this.proactiveLoading = true;
+    MacGatewayClient.of(conn).getProactiveSummary()
+      .then((summary: ProactiveSummaryDto | null): void => {
+        if (!this.alive) return;
+        this.proactiveLoading = false;
+        if (summary === null) {
+          this.proactiveUnsupported = true;
+          this.proactiveSummary = null;
+          return;
+        }
+        this.proactiveUnsupported = false;
+        this.proactiveSummary = summary;
+        this.syncProactiveDrafts(summary.restraint);
+      })
+      .catch((err: Error): void => {
+        if (!this.alive) return;
+        this.proactiveLoading = false;
+        if (err instanceof MacGatewayError && (err.statusCode === 404 || err.statusCode === 501)) {
+          this.proactiveUnsupported = true;
+          this.proactiveSummary = null;
+          return;
+        }
+        promptAction.showToast({ message: describeMacGatewayError(err), duration: 1800 });
+      });
+  }
+
+  private submitProactiveDraft(draft: ProactiveRestraintDraft): void {
+    const conn: MacGatewayConnection | null = this.gatewayConnection;
+    const summary: ProactiveSummaryDto | null = this.proactiveSummary;
+    if (conn === null || summary === null || this.proactiveSaving) return;
+    const built = buildProactiveRestraintPatch(summary.restraint, draft);
+    if (!built.ok) {
+      promptAction.showToast({ message: built.error ?? '参数无效', duration: 1800 });
+      return;
+    }
+    if (built.changedKeys.length === 0) return;
+    this.proactiveSaving = true;
+    MacGatewayClient.of(conn).patchProactiveRestraint(built.patch)
+      .then((updated: ProactiveRestraintSnapshot): void => {
+        if (!this.alive) return;
+        this.proactiveSaving = false;
+        this.proactiveSummary = {
+          restraint: updated,
+          monitorsCount: summary.monitorsCount,
+          webhooksCount: summary.webhooksCount,
+          wakeupsCount: summary.wakeupsCount,
+          recentRunsCount: summary.recentRunsCount,
+        };
+        this.syncProactiveDrafts(updated);
+        promptAction.showToast({ message: '已保存主动巡检设置', duration: 1500 });
+      })
+      .catch((err: Error): void => {
+        if (!this.alive) return;
+        this.proactiveSaving = false;
+        promptAction.showToast({ message: describeMacGatewayError(err), duration: 1800 });
+      });
+  }
+
+  private saveCustomHeartbeatInterval(): void {
+    const check = validateHeartbeatIntervalInput(this.customHeartbeatMinutesDraft);
+    if (!check.ok || check.value === undefined) {
+      promptAction.showToast({ message: check.error ?? '请输入有效间隔', duration: 1800 });
+      return;
+    }
+    this.submitProactiveDraft({ heartbeatIntervalMinutes: check.value });
+  }
+
+  private saveHeartbeatDailyCaps(): void {
+    const digs: number = Number.parseInt(this.maxDigsDraft.trim(), 10);
+    const tokens: number = Number.parseInt(this.maxTokensDraft.trim(), 10);
+    const deliveries: number = Number.parseInt(this.maxDeliveriesDraft.trim(), 10);
+    if (!Number.isFinite(digs) || !Number.isFinite(tokens) || !Number.isFinite(deliveries)) {
+      promptAction.showToast({ message: '上限必须为整数', duration: 1600 });
+      return;
+    }
+    this.submitProactiveDraft({
+      heartbeatMaxDigsPerDay: digs,
+      heartbeatMaxTokensPerDay: tokens,
+      heartbeatMaxDeliveriesPerDay: deliveries,
+    });
   }
 
   private targetBotBadge(t: AgentCronTask): string {
@@ -52,9 +234,11 @@ struct SettingCronTasksPage {
     const m: AgentCronManager | null = this.manager;
     if (m === null) return;
     m.listTasks().then((list: AgentCronTask[]): void => {
+      if (!this.alive) return;
       this.tasks = list;
       this.loaded = true;
     }).catch((e: Error): void => {
+      if (!this.alive) return;
       this.loaded = true;
       promptAction.showToast({ message: e.message, duration: 1800 });
     });
@@ -67,8 +251,6 @@ struct SettingCronTasksPage {
     return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
-  // R17:状态摘要——Cancelled/Suspend 与 Succeeded 明示区分,避免用户把
-  //   「已取消本轮」误读成正常完成。
   private statusLabel(t: AgentCronTask): string {
     if (t.lastStatus === 'Running') return '运行中';
     if (t.lastStatus === 'Queued') return '已排队';
@@ -83,9 +265,174 @@ struct SettingCronTasksPage {
     return t.lastStatus === 'Running';
   }
 
-  @State pressedTask: string = '';
+  @Builder
+  private CloudProactiveCard(): void {
+    if (this.gatewayConnection === null) {
+      NavRow({
+        label: '云端主动巡检与心跳',
+        valueText: '未配对',
+        desc: '配对 Mac Gateway 后可在此配置云端心跳检查间隔、静默时段与每日节制上限',
+        showChevron: true,
+        isLast: true,
+        onRowClick: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
+      })
+    } else if (this.proactiveUnsupported) {
+      NavRow({
+        label: '云端主动巡检与心跳',
+        desc: '当前网关版本尚未开放心跳配置',
+        showChevron: false,
+        isLast: true,
+      })
+    } else if (this.proactiveSummary === null) {
+      NavRow({
+        label: this.proactiveLoading ? '正在读取云端心跳配置…' : '点击读取云端心跳配置',
+        showChevron: false,
+        isLast: true,
+        onRowClick: (): void => { this.refreshProactiveSummary(); },
+      })
+    } else {
+      NavRow({
+        label: '云端心跳间隔',
+        valueText: formatHeartbeatIntervalLabel(this.proactiveSummary.restraint.heartbeatIntervalMinutes),
+        desc: '30 分钟为推荐巡检间隔；有变化才会在「动态」便签墙留言',
+        linkText: this.proactiveLoading ? '刷新中…' : '刷新',
+        showChevron: false,
+        onRowClick: (): void => { this.refreshProactiveSummary(); },
+      })
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+        ForEach(HEARTBEAT_INTERVAL_PRESETS.slice(), (minutes: number): void => {
+          Text(minutes === 0
+            ? '关闭'
+            : (minutes === HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES
+              ? '30分 · 推荐'
+              : (minutes >= 60 ? `${minutes / 60}小时` : `${minutes}分`)))
+            .fontSize(12.5)
+            .fontWeight(this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes
+              ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes
+              ? this.accentColorStore : INK2)
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .margin({ right: 8, bottom: 8 })
+            .borderRadius(999)
+            .backgroundColor(this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes
+              ? accentSoftBg(this.accentColorStore) : SURFACE2)
+            .border({
+              width: this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes ? 1 : 0.75,
+              color: this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes
+                ? this.accentColorStore : LINE,
+            })
+            .onClick((): void => {
+              if (!this.proactiveSaving) {
+                this.submitProactiveDraft({ heartbeatIntervalMinutes: minutes });
+              }
+            })
+        }, (minutes: number): string => `cron-hb-${minutes}-${this.proactiveSummary?.restraint.heartbeatIntervalMinutes}`)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 2, bottom: 6 })
 
-  @Builder taskRow(t: AgentCronTask, isLast: boolean): void {
+      ToggleRow({
+        label: '静默时段',
+        desc: `${this.proactiveSummary.restraint.quietHoursStart}–${this.proactiveSummary.restraint.quietHoursEnd}（静默期不打扰）`,
+        checked: this.proactiveSummary.restraint.quietHoursEnabled,
+        onToggle: (): void => {
+          if (!this.proactiveSaving && this.proactiveSummary !== null) {
+            this.submitProactiveDraft({ quietHoursEnabled: !this.proactiveSummary.restraint.quietHoursEnabled });
+          }
+        },
+      })
+
+      if (this.proactiveSummary.restraint.autoReactionsSupportedByServer) {
+        ToggleRow({
+          label: 'Agent 自动气泡表情',
+          desc: '允许 Amber 在已结束的云端对话中回应表情',
+          checked: this.proactiveSummary.restraint.autoReactionsEnabled,
+          onToggle: (): void => {
+            if (!this.proactiveSaving && this.proactiveSummary !== null) {
+              this.submitProactiveDraft({ autoReactionsEnabled: !this.proactiveSummary.restraint.autoReactionsEnabled });
+            }
+          },
+        })
+      }
+
+      NavRow({
+        label: '更多节制设置',
+        valueText: this.proactiveAdvancedExpanded
+          ? '收起'
+          : `每日上限 ${this.proactiveSummary.restraint.heartbeatMaxDeliveriesPerDay} 次`,
+        desc: '自定义间隔、今日巡检用量与每日上限',
+        showChevron: true,
+        isLast: !this.proactiveAdvancedExpanded,
+        onRowClick: (): void => {
+          this.proactiveAdvancedExpanded = !this.proactiveAdvancedExpanded;
+        },
+      })
+
+      if (this.proactiveAdvancedExpanded) {
+        Row({ space: 8 }) {
+          TextInput({ text: this.customHeartbeatMinutesDraft, placeholder: '自定义间隔 15–1440 分钟' })
+            .type(InputType.Number)
+            .layoutWeight(1)
+            .onChange((value: string): void => { this.customHeartbeatMinutesDraft = value; })
+          Button(this.proactiveSaving ? '保存中…' : '应用')
+            .enabled(!this.proactiveSaving && this.customHeartbeatMinutesDraft.trim().length > 0)
+            .onClick((): void => { this.saveCustomHeartbeatInterval(); })
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 4, bottom: 8 })
+
+        NavRow({
+          label: '今日巡检用量',
+          valueText: `检查 ${this.proactiveSummary.restraint.heartbeatDigsToday}/${this.proactiveSummary.restraint.heartbeatMaxDigsPerDay}`,
+          desc: `Token ${this.proactiveSummary.restraint.heartbeatTokensUsedToday}/${this.proactiveSummary.restraint.heartbeatMaxTokensPerDay} · 留言 ${this.proactiveSummary.restraint.heartbeatDeliveriesToday}/${this.proactiveSummary.restraint.heartbeatMaxDeliveriesPerDay}`,
+          showChevron: false,
+        })
+
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text('检查上限').fontSize(11).fontColor(INK3)
+              TextInput({ text: this.maxDigsDraft })
+                .type(InputType.Number)
+                .onChange((v: string): void => { this.maxDigsDraft = v; })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+            Column({ space: 2 }) {
+              Text('Token 上限').fontSize(11).fontColor(INK3)
+              TextInput({ text: this.maxTokensDraft })
+                .type(InputType.Number)
+                .onChange((v: string): void => { this.maxTokensDraft = v; })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+            Column({ space: 2 }) {
+              Text('留言上限').fontSize(11).fontColor(INK3)
+              TextInput({ text: this.maxDeliveriesDraft })
+                .type(InputType.Number)
+                .onChange((v: string): void => { this.maxDeliveriesDraft = v; })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+
+          Row() {
+            Text(`时区 ${this.proactiveSummary.restraint.zoneId}`)
+              .fontSize(11)
+              .fontColor(INK3)
+              .layoutWeight(1)
+            Button(this.proactiveSaving ? '保存中…' : '保存上限')
+              .enabled(!this.proactiveSaving)
+              .onClick((): void => { this.saveHeartbeatDailyCaps(); })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 4, bottom: 12 })
+      }
+    }
+  }
+
+  @Builder
+  private taskRow(t: AgentCronTask, isLast: boolean): void {
     Column() {
       Row() {
         IconSeat({ iconName: 'clock' }).margin({ right: 12 })
@@ -168,7 +515,6 @@ struct SettingCronTasksPage {
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .layoutWeight(1).clip(true).alignItems(VerticalAlign.Center)
-            // R17:运行中提供「停止本轮」入口(停当前生成;下一周期仍按计划保留)
             if (this.isRunning(t)) {
               Text('停止本轮')
                 .fontSize(MONO_SMALL).fontWeight(FontWeight.Medium).lineHeight(TEXT_STYLES.meta.lineHeight)
@@ -267,43 +613,49 @@ struct SettingCronTasksPage {
     Column() {
       // 主题纪元重挂载(勿拆):epoch 变化 → 整页子树销毁重建,全量重读令牌
       ForEach([this.themeEpoch], (_e: number): void => {
-      PageTitleBar({ title: '定时任务' })
+        PageTitleBar({ title: '主动任务与定时' })
 
-      if (!this.executionAvailable) {
-        Text('当前 Harmony 版本暂不支持后台执行。已有任务仅供查看，不能启用或立即运行。')
-          .fontSize(BODY2).fontWeight(FontWeight.Normal).lineHeight(TEXT_STYLES.secondary.lineHeight)
-          .fontFamily(FONT_SANS).fontColor(ERROR)
-          .width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 })
-      }
-
-      if (this.loaded && this.tasks.length === 0) {
-        Column() {
-          Text('// 暂无定时任务')
-            .fontSize(META).fontWeight(FontWeight.Medium).lineHeight(TEXT_STYLES.meta.lineHeight)
-            .fontColor(INK3).fontFamily(FONT_MONO)
-          Text('在对话中让 Agent 用 cron 工具创建，会显示在这里')
-            .fontSize(BODY2).fontWeight(FontWeight.Normal).lineHeight(TEXT_STYLES.secondary.lineHeight)
-            .fontFamily(FONT_SANS).fontColor(INK4).margin({ top: 8 })
-        }
-        .width('100%').padding({ top: 80 }).alignItems(HorizontalAlign.Center)
-      } else {
         Scroll() {
           Column() {
-            SectionHeader({ label: '任务列表' })
-            ForEach(this.tasks, (t: AgentCronTask, idx: number): void => {
-              this.taskRow(t, idx === this.tasks.length - 1);
-            }, (t: AgentCronTask): string => t.id)
+            PlainSection({ label: '云端主动巡检与心跳' })
+            CardGroup({ radius: 18, stroke: true, content: (): void => { this.CloudProactiveCard(); } })
+              .margin({ left: 16, right: 16 })
+            FooterNote({ text: '主动提醒与巡检结论会自动沉淀到聊天底栏「动态」便签墙，这里统一管理开关与频率。' })
+
+            SectionHeader({ label: '本机定时任务' })
+            if (!this.executionAvailable) {
+              Text('当前 Harmony 版本暂不支持后台执行。已有任务仅供查看，不能启用或立即运行。')
+                .fontSize(BODY2).fontWeight(FontWeight.Normal).lineHeight(TEXT_STYLES.secondary.lineHeight)
+                .fontFamily(FONT_SANS).fontColor(ERROR)
+                .width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 })
+            }
+
+            if (this.loaded && this.tasks.length === 0) {
+              Column() {
+                Text('// 暂无本机定时任务')
+                  .fontSize(META).fontWeight(FontWeight.Medium).lineHeight(TEXT_STYLES.meta.lineHeight)
+                  .fontColor(INK3).fontFamily(FONT_MONO)
+                Text('在对话中让 Amber 或专职 Bot 帮你创建定时任务，完成后结果会自动贴到「动态」便签墙')
+                  .fontSize(BODY2).fontWeight(FontWeight.Normal).lineHeight(TEXT_STYLES.secondary.lineHeight)
+                  .fontFamily(FONT_SANS).fontColor(INK4).margin({ top: 8 })
+                  .textAlign(TextAlign.Center)
+                  .padding({ left: 24, right: 24 })
+              }
+              .width('100%').padding({ top: 36, bottom: 24 }).alignItems(HorizontalAlign.Center)
+            } else {
+              ForEach(this.tasks, (t: AgentCronTask, idx: number): void => {
+                this.taskRow(t, idx === this.tasks.length - 1);
+              }, (t: AgentCronTask): string => t.id)
+            }
             PageSpacer()
           }
           .width('100%')
         }
         .layoutWeight(1)
         .align(Alignment.TopStart)
-      }
-    
       }, (e: number): string => `theme-${e}`)
-}
-      .opacity(this.themeEpoch >= 0 ? 1 : 1)
+    }
+    .opacity(this.themeEpoch >= 0 ? 1 : 1)
     .width('100%').height('100%').backgroundColor(BG)
   }
 }

@@ -223,8 +223,11 @@ export const toolCategory = (name: string): string => {
   if (name === 'bot_create' || name === 'bot_list' || name === 'bot_send_message') {
     return 'bot';
   }
-  if (name === 'react_to_message') {
+  if (name === 'react_to_message' || name === 'leave_note') {
     return 'context';
+  }
+  if (name === 'todo_add' || name === 'todo_complete' || name === 'todo_list') {
+    return 'task';
   }
   if (name.startsWith('conversation_') || name.startsWith('session_') || name === 'episode_recall') return 'context';
   if (name.startsWith('deep_read_')) return 'deep_read';
@@ -545,14 +548,15 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     needsApproval = false;
     autoApprovable = true;
     concurrencySafe = false;
-  } else if (name === 'bot_list') {
+  } else if (name === 'bot_list' || name === 'todo_list') {
     mutates = false;
     risk = 'normal';
     riskExplicit = true;
     needsApproval = false;
     autoApprovable = true;
     concurrencySafe = true;
-  } else if (name === 'bot_create' || name === 'bot_send_message' || name === 'react_to_message') {
+  } else if (name === 'bot_create' || name === 'bot_send_message' || name === 'react_to_message'
+    || name === 'todo_add' || name === 'todo_complete' || name === 'leave_note') {
     mutates = true;
     risk = 'normal';
     riskExplicit = true;

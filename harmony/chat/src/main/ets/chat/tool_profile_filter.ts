@@ -32,6 +32,10 @@ export const PROFILE_MINIMAL_TOOLS: readonly string[] = Object.freeze([
   'bot_list',
   'bot_send_message',
   'react_to_message',
+  'todo_add',
+  'todo_complete',
+  'todo_list',
+  'leave_note',
   'episode_recall',
 ]);
 

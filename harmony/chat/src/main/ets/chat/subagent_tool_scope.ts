@@ -153,7 +153,11 @@ export const scopedSubAgentTools = (allowedTools: AgentTool[]): AgentTool[] => {
       && tool.name !== 'bot_create'
       && tool.name !== 'bot_list'
       && tool.name !== 'bot_send_message'
-      && tool.name !== 'react_to_message');
+      && tool.name !== 'react_to_message'
+      && tool.name !== 'todo_add'
+      && tool.name !== 'todo_complete'
+      && tool.name !== 'todo_list'
+      && tool.name !== 'leave_note');
   if (availableTools.length === 0) return [];
 
   const requestedTools: Set<string> = new Set<string>();

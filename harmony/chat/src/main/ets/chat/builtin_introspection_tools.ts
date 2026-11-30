@@ -56,6 +56,8 @@ const RESIDENT_EXACT_TOOLS: string[] = [
   'agent_soul_get', 'agent_soul_update',
   // Specialist Bot collaboration & local bubble reaction tools stay always resident.
   'bot_create', 'bot_list', 'bot_send_message', 'react_to_message',
+  // Personal Action Inbox todos & Notes wall stay always resident without tool_search.
+  'todo_add', 'todo_complete', 'todo_list', 'leave_note',
 ];
 
 const RESIDENT_CONTEXT_TOOLS: string[] = [
