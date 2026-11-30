@@ -1735,3 +1735,74 @@ export {
   reduceInlineStatusInput, nextInlineStatusUpdateDelayMs, reduceInlineStatusTimerElapsed,
 } from './chat/inline_status_pacer.ts';
 export type { InlineStatusPacerState } from './chat/inline_status_pacer.ts';
+
+// ===== 统一流式 TTS + 全双工语音通话 + 方案 B Codex Realtime v3 =====
+export {
+  CODE_BLOCK_SPOKEN_CUE, TABLE_SPOKEN_CUE, LINK_SPOKEN_CUE,
+  STREAMING_TTS_FIRST_CHUNK_MIN_CHARS, STREAMING_TTS_FIRST_CHUNK_CLAUSE_THRESHOLD,
+  STREAMING_TTS_SUBSEQUENT_MIN_CHARS, STREAMING_TTS_SUBSEQUENT_MAX_CHARS,
+  normalizeForSpeech, StreamingSentenceChunker,
+} from './voice/speech_text_normalizer.ts';
+
+export {
+  SYSTEM_TTS_PROFILE_ID, VOICE_SETTINGS_KEY, CODEX_VOICE_AUTH_SLOT_ID,
+  TTS_PROVIDER_KINDS, CLOUD_TTS_PROVIDER_KINDS, CODEX_REALTIME_VOICES,
+  clampSpeechSpeed, ttsProviderDisplayName, ttsProviderSubtitle,
+  ttsProviderDefaultBaseUrl, ttsProviderDefaultModel, ttsProviderModelPresets,
+  ttsProviderVoicePresets, ttsProviderDefaultVoiceId, codexRealtimeVoiceLabel,
+  voiceCallEngineModeTitle, voiceCallEngineModeShortBadge, voiceCallEngineModeDetail,
+  voiceCallInterruptModeTitle, makeSystemTtsProfile, makeTtsProfile, makeVoiceSettings,
+  cloneTtsProfile, resolveActiveTtsProfile, upsertVoiceTtsProfile, deleteVoiceTtsProfile,
+  parseVoiceSettings, serializeVoiceSettings, loadVoiceSettings, saveVoiceSettings,
+  formatCodexVoiceAccountLabel,
+} from './voice/voice_settings.ts';
+export type {
+  TtsProviderKind, TtsVoicePreset, TtsEngineProfile,
+  VoiceCallInterruptMode, VoiceCallEngineMode, CodexRealtimeVoice,
+  VoiceSettings, CodexVoiceAccountSummary,
+} from './voice/voice_settings.ts';
+
+export {
+  buildCloudHttpEndpoint, buildOpenAISpeechEndpoint, buildMiniMaxEndpoint,
+  buildDashScopeSpeechEndpoint, buildCloudTtsRequest, decodeHexAudio,
+  extractCloudTtsErrorMessage, decodeMiniMaxT2AResponse, extractDashScopeAudioUrl,
+} from './voice/cloud_tts_protocol.ts';
+export type { CloudTtsResponseMode, CloudTtsHttpRequestSpec } from './voice/cloud_tts_protocol.ts';
+
+export {
+  isVoiceCallPhaseActive, keepsVoiceCallSurfaceVisible, acceptsUserSpeechInPhase,
+  isHeadwornAudioRoute, voiceCallPhaseTitle,
+  VOICE_REGULAR_SILENCE_MS, VOICE_INCOMPLETE_CLAUSE_SILENCE_MS, recommendedEndpointSilenceMs,
+  VOICE_SUSTAINED_SPEECH_MS, VOICE_INTERRUPT_FADE_OUT_MS, VOICE_INTERRUPTED_BANNER_MS,
+  shouldTriggerAutomaticBargeIn, isLightweightBackchannel, isExplicitStopCommand,
+  classifySpokenDirective, VOICE_CALL_SPOKEN_STYLE_PROMPT,
+  VoiceCallPromptRegistry, sharedVoiceCallPromptRegistry,
+  VoiceCallStateMachine, formatCallDuration, formatCallTimelineSummary,
+} from './voice/voice_call_state.ts';
+export type {
+  VoiceCallPhase, VoiceAudioRoute, SpokenDirectiveKind, VoiceCallStateSnapshot,
+} from './voice/voice_call_state.ts';
+
+export {
+  CODEX_REALTIME_DEFAULT_BASE_URL, CODEX_REALTIME_DEFAULT_MODEL,
+  CODEX_REALTIME_ALPHA_HEADER, CODEX_REALTIME_ALPHA_VALUE, CODEX_REALTIME_ORIGINATOR,
+  CODEX_REALTIME_SIDEBAND_BASE_URL, CODEX_REALTIME_SIDEBAND_404_RETRY_DELAYS_MS,
+  CODEX_REALTIME_MAX_CONTEXT_CHUNK_BYTES,
+  CodexRealtimeError, CodexRealtimeWebSocketConnectError, CodexRealtimeSignalingClient,
+  codexUtf8ByteLength, chunkUtf8Safe, makeCodexRealtimeCreateCallUrl,
+  buildCodexRealtimeAuthHeaders, buildCodexRealtimeCreateCallRequest,
+  decodeAnswerSDP, isValidCodexCallId, extractCallIdFromLocation,
+  makeCodexRealtimeSidebandUrl, buildCodexRealtimeSidebandRequest,
+  parseCodexRealtimeServerEvent, makeDelegationContextAppendPayloads,
+  makeSessionContextAppendPayloads, makeSessionClosePayload,
+  buildCodexRealtimeInstructions, buildCodexRealtimeInitialItems,
+} from './voice/codex_realtime_protocol.ts';
+export type {
+  CodexRealtimeErrorCode, CodexRealtimeCredentials, CodexRealtimeInitialItem,
+  CodexRealtimeCreateCallRequestSpec, CodexRealtimeSidebandRequestSpec,
+  CodexRealtimeCallCreationResult, CodexRealtimeTurnRole, CodexRealtimeServerEvent,
+  BuildCreateCallRequestInput, CodexRealtimeHttpResponse, CodexRealtimeHttpTransport,
+  CodexRealtimeWebSocketCallbacks, CodexRealtimeWebSocketConnection,
+  CodexRealtimeWebSocketConnector, CodexRealtimeCredentialProvider,
+  CodexRealtimeSignalingClientDeps,
+} from './voice/codex_realtime_protocol.ts';
