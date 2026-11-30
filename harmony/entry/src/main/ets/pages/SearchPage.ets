@@ -8,7 +8,7 @@ import type {
   Conversation, ConversationSummary, JsonObject, JsonValue, SearchSettings, UIMessage,
   UIMessagePartText,
 } from '@amber/chat-domain';
-import { currentMessages, loadSearchPrefs, searchOrchestratorSearch } from '@amber/chat-domain';
+import { currentMessages, loadSearchPrefs, searchOrchestratorSearch, stripAssistantBubbleSplitMarkers } from '@amber/chat-domain';
 import { getChatKvStore, getChatRepository } from '../di/AppContainer.ets';
 import { ensureSearchSdk } from '../platform_impl/SearchSdkInit.ets';
 import { EntryAbortController } from '../platform_impl/EntryAbortController.ets';
@@ -123,7 +123,8 @@ const messageResultsFrom = async (
         for (const rawPart of message.parts) {
           if (rawPart.type === 'text') textParts.push((rawPart as UIMessagePartText).text);
         }
-        const text: string = textParts.join('\n');
+        const rawText: string = textParts.join('\n');
+        const text: string = message.role === 'assistant' ? stripAssistantBubbleSplitMarkers(rawText) : rawText;
         if (!text.toLowerCase().includes(needle)) continue;
         const nodeId: string = conversation.messageNodes[nodeIndex].id;
         results.push({

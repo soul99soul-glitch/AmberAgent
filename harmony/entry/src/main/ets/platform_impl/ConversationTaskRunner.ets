@@ -13,6 +13,7 @@ import {
   cancelToolByUser, toText, withFollowupReceiptMetadata, withInterjectionMetadata,
   markInterruptedSideEffectToolsUnknown, humanToolActivityPhrase,
   classifyInboundTurnFastLocal, resolveLiveInterjection, buildLocalInterjectionReply,
+  stripAssistantBubbleSplitMarkers,
   type FollowupReceiptState,
 } from '@amber/chat-domain';
 import { refreshPersonaStatus } from './ConversationRunAuxiliary.ets';
@@ -1392,7 +1393,7 @@ export class ConversationTaskRunner {
           input.updatedAt = Date.now();
         }
       }
-      task.resultText = toText(finalAssistant).trim();
+      task.resultText = stripAssistantBubbleSplitMarkers(toText(finalAssistant)).trim();
       task.progressText = sanitizeSingleLineProgress(
         task.resultText.length > 0 ? `已完成：${task.resultText}` : '已完成');
       task.updatedAt = Date.now();
@@ -1488,7 +1489,7 @@ export class ConversationTaskRunner {
 
     const partialMsg: UIMessage = combineTaskGeneratedAssistantMessage(
       task.assistantMessageId, generatedMessages, '[任务已停止]', true);
-    task.resultText = toText(partialMsg).trim();
+    task.resultText = stripAssistantBubbleSplitMarkers(toText(partialMsg)).trim();
 
     await this.runService.mutateStoredConversation(task.conversationId, (latest: Conversation): Conversation => {
       let nextConv: Conversation = replaceNodeMessageById(latest, task.assistantNodeId, partialMsg);

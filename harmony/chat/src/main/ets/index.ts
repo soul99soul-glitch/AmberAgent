@@ -1723,3 +1723,15 @@ export type {
   NotePreviewSpanKind, NotePreviewInlineSpan, NotePreviewLine,
   NotesWallEntry, NotesWallProjection, BuildNotesWallProjectionParams,
 } from './chat/agent_notes.ts';
+
+export {
+  ASSISTANT_BUBBLE_SPLIT_TAG, ASSISTANT_BUBBLE_SPLIT_PROMPT,
+  splitExplicitAssistantBubbles, splitCompletedExplicitAssistantBubbles,
+  stripAssistantBubbleSplitMarkers, isStandaloneAssistantBubbleSplitLine,
+} from './chat/assistant_bubble_split.ts';
+
+export {
+  INLINE_STATUS_MIN_UPDATE_INTERVAL_MS, INITIAL_INLINE_STATUS_PACER_STATE,
+  reduceInlineStatusInput, nextInlineStatusUpdateDelayMs, reduceInlineStatusTimerElapsed,
+} from './chat/inline_status_pacer.ts';
+export type { InlineStatusPacerState } from './chat/inline_status_pacer.ts';

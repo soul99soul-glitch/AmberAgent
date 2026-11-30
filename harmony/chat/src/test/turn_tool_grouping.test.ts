@@ -163,32 +163,46 @@ test('single-line turn status stays alive in plain human Chinese until final rep
   assert.equal(p4.tailTurnProgress?.statusKind, 'completed');
 });
 
-test('splitCompletedParagraphs buffers incomplete trailing paragraphs while streaming and preserves code fences', () => {
+test('splitCompletedParagraphs splits only on explicit <amber-split/> outside code/math fences and keeps guardrails', () => {
+  // 无显式标记：流式阶段不按空行乱切，完成后保持单气泡
   assert.deepEqual(splitCompletedParagraphs('第一段还没写完', true), []);
   assert.deepEqual(splitCompletedParagraphs('第一段还没写完', false), ['第一段还没写完']);
   assert.deepEqual(
     splitCompletedParagraphs('第一段写完了。\n\n第二段正在写', true),
-    ['第一段写完了。'],
+    [],
   );
   assert.deepEqual(
-    splitCompletedParagraphs('第一段。\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```', true),
-    ['第一段。'],
+    splitCompletedParagraphs('第一段写完了。\n\n第二段写完了。', false),
+    ['第一段写完了。\n\n第二段写完了。'],
+  );
+
+  // 显式 <amber-split/>：流式阶段立即提交已闭合气泡，完成态输出全部气泡
+  assert.deepEqual(
+    splitCompletedParagraphs('第一段。\n\n同气泡补充。\n<amber-split/>\n第二段正在写', true),
+    ['第一段。\n\n同气泡补充。'],
   );
   assert.deepEqual(
-    splitCompletedParagraphs('第一段。\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\n第三段进行中', true),
-    ['第一段。', '```ts\nconst a = 1;\n\nconst b = 2;\n```'],
+    splitCompletedParagraphs('第一段。\n\n同气泡补充。\n<amber-split/>\n第二段完成。', false),
+    ['第一段。\n\n同气泡补充。', '第二段完成。'],
+  );
+
+  // 代码块内的 <amber-split/> 不拆条
+  assert.deepEqual(
+    splitCompletedParagraphs('示例：\n\n```xml\n<amber-split/>\n```\n\n继续写', true),
+    [],
   );
   assert.deepEqual(
-    splitCompletedParagraphs('第一段。\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\n第三段完成。', false),
-    ['第一段。', '```ts\nconst a = 1;\n\nconst b = 2;\n```', '第三段完成。'],
+    splitCompletedParagraphs('示例：\n\n```xml\n<amber-split/>\n```\n\n写完了。', false),
+    ['示例：\n\n```xml\n<amber-split/>\n```\n\n写完了。'],
   );
-  // 独立 Markdown 标题自动与后继列表/段落合并，不拆成孤立大标题气泡
+
+  // 独立标题/分隔线护栏：不拆出孤立大标题或分隔线气泡
   assert.deepEqual(
-    splitCompletedParagraphs('## 赵大哥多嘴两句\n\n1. 第一条\n2. 第二条\n\n收尾一句。', false),
+    splitCompletedParagraphs('## 赵大哥多嘴两句\n<amber-split/>\n1. 第一条\n2. 第二条\n<amber-split/>\n---\n<amber-split/>\n收尾一句。', false),
     ['## 赵大哥多嘴两句\n\n1. 第一条\n2. 第二条', '收尾一句。'],
   );
   assert.deepEqual(
-    splitCompletedParagraphs('## 赵大哥多嘴两句\n\n1. 正在写', true),
+    splitCompletedParagraphs('## 赵大哥多嘴两句\n<amber-split/>\n1. 正在写', true),
     [],
   );
 });

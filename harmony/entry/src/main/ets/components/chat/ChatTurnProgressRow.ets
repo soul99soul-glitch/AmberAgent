@@ -7,6 +7,14 @@
 import { ACCENT, ERROR, INK, INK2, INK3 } from '../../design/tokens.ets';
 import { FONT_SANS } from '../../design/fonts.ets';
 import { Icon } from '../ui/Icon.ets';
+import type { InlineStatusPacerState } from '@amber/chat-domain';
+import {
+  INLINE_STATUS_MIN_UPDATE_INTERVAL_MS,
+  INITIAL_INLINE_STATUS_PACER_STATE,
+  nextInlineStatusUpdateDelayMs,
+  reduceInlineStatusInput,
+  reduceInlineStatusTimerElapsed,
+} from '@amber/chat-domain';
 
 const DOT_SHADE_TIERS: number[] = [1.0, 0.72, 0.46];
 const WAVE_FRAME_MS: number = 33;
@@ -17,15 +25,18 @@ export struct ChatTurnProgressRow {
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @StorageProp('reduceMotion') @Watch('syncWaveTimer') reduceMotion: boolean = false;
   @StorageProp('appBackgrounded') @Watch('syncWaveTimer') appBackgrounded: boolean = false;
-  @Prop @Watch('syncWaveTimer') statusKind: string = 'completed';
-  @Prop headline: string = '';
+  @Prop @Watch('onStatusChanged') statusKind: string = 'completed';
+  @Prop @Watch('onStatusChanged') headline: string = '';
   @Prop stepCount: number = 0;
   @Prop hasError: boolean = false;
   @Prop streaming: boolean = false;
   onOpenDetails: () => void = (): void => {};
 
   @State private waveTick: number = 0;
+  @State private pacedHeadline: string = '';
   private waveTimer: number = -1;
+  private pacerTimer: number = -1;
+  private pacerState: InlineStatusPacerState = INITIAL_INLINE_STATUS_PACER_STATE;
   private mounted: boolean = false;
 
   private isLive(): boolean {
@@ -36,10 +47,55 @@ export struct ChatTurnProgressRow {
     return !this.isLive() && (this.hasError || this.statusKind === 'error');
   }
 
+  private visibleHeadline(): string {
+    if (this.isLive()) {
+      return this.pacedHeadline.length > 0 ? this.pacedHeadline : this.headline;
+    }
+    return this.isErrorState() ? this.headline : '';
+  }
+
   private shouldDisplay(): boolean {
-    if (this.themeEpoch < 0 || this.headline.length === 0) return false;
+    if (this.themeEpoch < 0) return false;
     // 临时态：仅在思考/调用工具/组织回复过程中，或存在未恢复错误时展示
-    return this.isLive() || this.isErrorState();
+    return (this.isLive() || this.isErrorState()) && this.visibleHeadline().length > 0;
+  }
+
+  private stopPacerTimer(): void {
+    if (this.pacerTimer !== -1) {
+      clearTimeout(this.pacerTimer);
+      this.pacerTimer = -1;
+    }
+  }
+
+  private schedulePacerTimer(nowMs: number): void {
+    this.stopPacerTimer();
+    if (!this.mounted || !this.isLive()) return;
+    const delayMs: number | null = nextInlineStatusUpdateDelayMs(
+      this.pacerState, nowMs, INLINE_STATUS_MIN_UPDATE_INTERVAL_MS);
+    if (delayMs === null) return;
+    this.pacerTimer = setTimeout((): void => {
+      this.pacerTimer = -1;
+      if (!this.mounted || !this.isLive()) return;
+      const firedAt: number = Date.now();
+      this.pacerState = reduceInlineStatusTimerElapsed(
+        this.pacerState, firedAt, INLINE_STATUS_MIN_UPDATE_INTERVAL_MS);
+      this.pacedHeadline = this.pacerState.displayedText ?? '';
+      this.schedulePacerTimer(firedAt);
+    }, delayMs);
+  }
+
+  private syncPacedHeadline(): void {
+    const nowMs: number = Date.now();
+    const live: boolean = this.isLive();
+    this.pacerState = reduceInlineStatusInput(
+      this.pacerState, live, this.headline, '', nowMs, INLINE_STATUS_MIN_UPDATE_INTERVAL_MS);
+    this.pacedHeadline = live ? (this.pacerState.displayedText ?? '') : '';
+    this.schedulePacerTimer(nowMs);
+  }
+
+  onStatusChanged(): void {
+    this.syncPacedHeadline();
+    this.syncWaveTimer();
   }
 
   private stopWaveTimer(): void {
@@ -67,12 +123,16 @@ export struct ChatTurnProgressRow {
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.syncPacedHeadline();
     this.syncWaveTimer();
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.stopPacerTimer();
     this.stopWaveTimer();
+    this.pacerState = INITIAL_INLINE_STATUS_PACER_STATE;
+    this.pacedHeadline = '';
   }
 
   private waveOffsetY(dotIndex: number): number {
@@ -127,7 +187,7 @@ export struct ChatTurnProgressRow {
         }
 
         Stack({ alignContent: Alignment.Start }) {
-          ForEach([this.headline], (headline: string): void => {
+          ForEach([this.visibleHeadline()], (headline: string): void => {
             Text(headline)
               .fontSize(13.5)
               .fontFamily(FONT_SANS)
@@ -155,7 +215,7 @@ export struct ChatTurnProgressRow {
       .onClick((): void => {
         this.onOpenDetails();
       })
-      .accessibilityText(this.headline)
+      .accessibilityText(this.visibleHeadline())
     }
   }
 }

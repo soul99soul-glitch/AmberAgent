@@ -10,6 +10,10 @@ import { readInterjectionKind } from './inbound_turn_triage.ts';
 import { toolInputDisplayTitle, toolStaticLabel } from './tool_display.ts';
 import type { ToolActivityStatus } from './tool_activity.ts';
 import { toolActivityStatus, toolOutputJson } from './tool_activity.ts';
+import {
+  splitCompletedExplicitAssistantBubbles,
+  stripAssistantBubbleSplitMarkers,
+} from './assistant_bubble_split.ts';
 
 export type AssistantTurnRole = 'head' | 'member' | 'none';
 
@@ -35,77 +39,10 @@ export interface MessageTurnProjection {
   standaloneToolIds: string[];
 }
 
-// 整段气泡模式切分器：按代码块（``` / ~~~）外的空行切出已完成段落；
-// 流式进行中（streaming=true）暂存未闭合尾段，直到遇到空行或回复结束再整段呈现；
-// 独立的 Markdown 标题行（如 `## 小结`）自动挂到下一段正文/列表一起输出，避免拆出孤立标题气泡。
-const isStandaloneMarkdownHeading = (chunk: string): boolean =>
-  !chunk.includes('\n') && /^#{1,6}\s+\S/.test(chunk);
-
-export const splitCompletedParagraphs = (text: string, streaming: boolean): string[] => {
-  const normalized: string = text.replace(/\r\n/g, '\n');
-  if (normalized.trim().length === 0) return [];
-  const lines: string[] = normalized.split('\n');
-  const paragraphs: string[] = [];
-  const pendingHeadings: string[] = [];
-  let current: string[] = [];
-  let fenceChar: string = '';
-  let fenceLen: number = 0;
-
-  const pushChunk = (chunk: string, allowHoldHeading: boolean): void => {
-    if (allowHoldHeading && isStandaloneMarkdownHeading(chunk)) {
-      pendingHeadings.push(chunk);
-      return;
-    }
-    if (pendingHeadings.length > 0) {
-      paragraphs.push(`${pendingHeadings.join('\n\n')}\n\n${chunk}`);
-      pendingHeadings.length = 0;
-    } else {
-      paragraphs.push(chunk);
-    }
-  };
-
-  for (let i: number = 0; i < lines.length; i++) {
-    const line: string = lines[i];
-    const trimmed: string = line.trim();
-    if (fenceChar.length === 0) {
-      if (trimmed.length === 0) {
-        if (current.length > 0) {
-          const chunk: string = current.join('\n').trim();
-          if (chunk.length > 0) pushChunk(chunk, true);
-          current = [];
-        }
-        continue;
-      }
-      const fenceMatch: RegExpMatchArray | null = trimmed.match(/^(`{3,}|~{3,})/);
-      if (fenceMatch !== null) {
-        fenceChar = fenceMatch[1][0];
-        fenceLen = fenceMatch[1].length;
-      }
-      current.push(line);
-    } else {
-      current.push(line);
-      if (trimmed.startsWith(fenceChar)) {
-        let count: number = 0;
-        while (count < trimmed.length && trimmed[count] === fenceChar) count++;
-        if (count >= fenceLen && trimmed.slice(count).trim().length === 0) {
-          fenceChar = '';
-          fenceLen = 0;
-        }
-      }
-    }
-  }
-
-  if (!streaming) {
-    if (current.length > 0) {
-      const tail: string = current.join('\n').trim();
-      if (tail.length > 0) pushChunk(tail, false);
-    }
-    if (pendingHeadings.length > 0) {
-      paragraphs.push(pendingHeadings.join('\n\n'));
-    }
-  }
-  return paragraphs;
-};
+// 整段气泡模式切分器（方案 A）：仅按代码块（``` / ~~~）与 `$$` 块级公式外的显式 `<amber-split/>` 切分；
+// 移除按 `\n\n` 空行猜测拆气泡逻辑，流式进行中仅提交已闭合的显式分段，完成态与 `splitExplicitAssistantBubbles` 完全一致。
+export const splitCompletedParagraphs = (text: string, streaming: boolean): string[] =>
+  splitCompletedExplicitAssistantBubbles(text, streaming);
 
 const SUBAGENT_OR_COUNCIL_TOOLS: ReadonlySet<string> = new Set<string>([
   'subagent_start', 'subagent_wait', 'subagent_read', 'subagent_cancel',
@@ -286,9 +223,12 @@ const humanToolErrorHeadline = (part: UIMessagePartTool): string => {
   return phrase.length > 0 ? `${phrase}时遇到问题` : '处理请求时遇到问题';
 };
 
-const hasVisibleTextContent = (msg: UIMessage): boolean => {
+const hasVisibleTextContent = (msg: UIMessage, stripIncompleteTail: boolean): boolean => {
   for (const part of msg.parts as UIMessagePart[]) {
-    if (part.type === 'text' && part.text.trim().length > 0) return true;
+    if (part.type === 'text' &&
+      stripAssistantBubbleSplitMarkers(part.text, stripIncompleteTail).trim().length > 0) {
+      return true;
+    }
   }
   return false;
 };
@@ -308,7 +248,7 @@ const summarizeAssistantTurn = (
   let hasOutputText: boolean = false;
 
   for (const msg of turnMessages) {
-    if (hasVisibleTextContent(msg)) hasOutputText = true;
+    if (hasVisibleTextContent(msg, isStreamingTurn)) hasOutputText = true;
     for (const part of msg.parts as UIMessagePart[]) {
       if (part.type === 'reasoning') {
         const r = part as UIMessagePartReasoning;

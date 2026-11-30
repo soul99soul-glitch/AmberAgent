@@ -4,6 +4,7 @@
 import type { UIMessage, UIMessagePart } from './message.ts';
 import { toText } from './message.ts';
 import type { MessageNode } from './conversation.ts';
+import { stripAssistantBubbleSplitMarkers } from './assistant_bubble_split.ts';
 
 export const EPISODE_IDLE_TIMEOUT_SECONDS: number = 10800; // 3 hours
 export const EPISODE_IDLE_TIMEOUT_MS: number = EPISODE_IDLE_TIMEOUT_SECONDS * 1000;
@@ -192,7 +193,8 @@ export const deterministicEpisodeSummary = (
   let lastAssistantText: string = '';
   let userTurns: number = 0;
   for (const m of segment) {
-    const txt: string = toText(m).trim();
+    const raw: string = toText(m);
+    const txt: string = (m.role === 'assistant' ? stripAssistantBubbleSplitMarkers(raw) : raw).trim();
     if (m.role === 'user') {
       userTurns++;
       if (firstUserText.length === 0 && txt.length > 0) firstUserText = txt;

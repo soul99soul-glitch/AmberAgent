@@ -12,7 +12,7 @@ import { router } from '@kit.ArkUI';
 import { promptAction } from '@kit.ArkUI';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import type { ConversationSummary, Conversation, MessageSearchHit, UIMessage } from '@amber/chat-domain';
-import { currentMessages, toText } from '@amber/chat-domain';
+import { currentMessages, stripAssistantBubbleSplitMarkers, toText } from '@amber/chat-domain';
 import { getChatRepository } from '../di/AppContainer.ets';
 import {
   BG, INK, INK2, INK3, ACCENT, LINE, SURFACE, BODY2, META, lineHeightForSize, MOTION_OVERLAY,
@@ -163,7 +163,8 @@ struct HistoryPage {
         parts.push(`# ${title}\n\n_${conv.updateAt}_\n\n`);
         const msgs: UIMessage[] = currentMessages(conv);
         for (const m of msgs) {
-          const text: string = toText(m).trim();
+          const raw: string = toText(m);
+          const text: string = (m.role === 'assistant' ? stripAssistantBubbleSplitMarkers(raw) : raw).trim();
           if (text.length === 0) continue;
           parts.push(`**${m.role}**:\n\n${text}\n\n`);
         }

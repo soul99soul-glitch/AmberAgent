@@ -28,6 +28,7 @@ import {
   makeConversation,
   parseAgentSoulState,
   seedConversationWithPresets,
+  stripAssistantBubbleSplitMarkers,
   toText,
 } from '@amber/chat-domain';
 import { KeyedAsyncMutex, writeTextFileAtomic } from './AtomicJsonFile.ets';
@@ -204,7 +205,7 @@ export const recordSpecialistBotReply = (
     ? messages.filter((message: UIMessage): boolean => !isLocalProactiveResult(message)).pop()
     : messages.find((message: UIMessage): boolean => message.id === assistantMessageId);
   if (reply === undefined || reply.role !== 'assistant') return;
-  const preview: string = toText(reply).trim();
+  const preview: string = stripAssistantBubbleSplitMarkers(toText(reply)).trim();
   if (preview.length === 0) return;
   const createdAt: number = Date.parse(reply.createdAt);
   store.recordIncomingReply({

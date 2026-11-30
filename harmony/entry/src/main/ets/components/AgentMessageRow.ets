@@ -8,8 +8,13 @@ import type {
 } from '@amber/chat-domain';
 import {
   ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
-  miniAppStatusProjection, parseAskUserQuestions, splitCompletedParagraphs, streamToolIndex,
+  miniAppStatusProjection, parseAskUserQuestions, streamToolIndex,
 } from '@amber/chat-domain';
+import {
+  splitCompletedExplicitAssistantBubbles,
+  splitExplicitAssistantBubbles,
+  stripAssistantBubbleSplitMarkers,
+} from '../platform_impl/chat/AssistantBubbleSplit.ets';
 import type { ToolApprovalPartLocator, UIMessagePartMiniApp, ToolOutcomeResolution } from '@amber/chat-domain';
 import { MarkdownText } from './MarkdownText.ets';
 import { ChatMessageReasoning } from './ChatMessageReasoning.ets';
@@ -426,13 +431,14 @@ export struct AgentMessageRow {
     return this.streaming && p.finishedAt === null;
   }
 
-  // 纯文本:text part 拼接 + 去 **/`(收藏等用途)
+  // 纯文本:text part 拼接 + 剥离分条标记 + 去 **/`(收藏等用途)
   private plainText(): string {
     let s: string = '';
     for (const p of this.message.parts) {
       if (p.type === 'text') s += p.text;
     }
-    return s.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+    const cleaned: string = this.message.role === 'assistant' ? stripAssistantBubbleSplitMarkers(s) : s;
+    return cleaned.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
   }
 
   // :952-960 已拒绝展示:'已拒绝' + 非空白 reason → ': reason'(红色;
@@ -647,8 +653,12 @@ export struct AgentMessageRow {
       const block: MessagePartBlock = blocks[index];
       if (block.kind !== 'content' || block.part.type !== 'text') continue;
       texts.push({ partIndex: block.index, text: block.part.text });
-      let segments = parseResponseContent(block.part.text,
-        this.streaming && this.isLastTextBlock(blocks, index), undefined, !this.streaming, declaredIds);
+      const activeTail: boolean = this.streaming && this.isLastTextBlock(blocks, index);
+      const displayText: string = this.message.role === 'assistant'
+        ? stripAssistantBubbleSplitMarkers(block.part.text, activeTail)
+        : block.part.text;
+      let segments = parseResponseContent(displayText,
+        activeTail, undefined, !this.streaming, declaredIds);
       for (const result of validations) {
         if (result.partIndex === block.index) segments = applySvgValidation(
           segments, result.start, result.id, result.snapshot, result.ok, result.error);
@@ -750,10 +760,57 @@ export struct AgentMessageRow {
     })
   }
 
+  private isActiveTailTextBlock(bi: number): boolean {
+    return this.streaming && this.isLastTextBlock(this.getBlocks(), bi);
+  }
+
   private visibleParagraphsForBlock(bi: number, partIndex: number): string[] {
     const raw: string = this.contentTextAt(partIndex);
-    const activeTail: boolean = this.streaming && this.isLastTextBlock(this.getBlocks(), bi);
-    return splitCompletedParagraphs(raw, activeTail);
+    return splitCompletedExplicitAssistantBubbles(raw, this.isActiveTailTextBlock(bi));
+  }
+
+  private explicitAssistantBubblesForBlock(bi: number, partIndex: number): string[] {
+    const raw: string = this.contentTextAt(partIndex);
+    return splitExplicitAssistantBubbles(raw, this.isActiveTailTextBlock(bi));
+  }
+
+  private cleanAssistantTextAt(bi: number, partIndex: number): string {
+    const raw: string = this.contentTextAt(partIndex);
+    return stripAssistantBubbleSplitMarkers(raw, this.isActiveTailTextBlock(bi));
+  }
+
+  @Builder
+  private ExplicitBubbleTextBlock(bi: number, partIndex: number): void {
+    if (this.explicitAssistantBubblesForBlock(bi, partIndex).length > 0) {
+      Column({ space: 8 }) {
+        ForEach(this.explicitAssistantBubblesForBlock(bi, partIndex), (segment: string, si: number): void => {
+          Column() {
+            MarkdownText({
+              viewState: this.viewState,
+              content: segment,
+              fontSize: this.bodyFontSize(),
+              fontColor: INK,
+              fillWidth: false,
+              streaming: this.isActiveTailTextBlock(bi) && this.textDeltasLive &&
+                si === this.explicitAssistantBubblesForBlock(bi, partIndex).length - 1,
+              chatFontFamily: this.chatFontFamily,
+              enableLatexRendering: this.enableLatexRendering,
+              codeBlockAutoCollapse: this.codeBlockAutoCollapse,
+              showLineNumbers: this.showLineNumbers,
+              streamKey: `${this.streamKeyTag}${this.message.id}#${partIndex}#b${si}`,
+              onVisibleGrow: (): void => { this.onTextGrow(); },
+            })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .backgroundColor(SURFACE2)
+          .borderRadius(10)
+        }, (_segment: string, si: number): string => `${this.message.id}-${partIndex}-b-${si}`)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .margin({ bottom: 4 })
+    }
   }
 
   private hasEmbeddedWidgetSyntax(partIndex: number): boolean {
@@ -781,7 +838,7 @@ export struct AgentMessageRow {
         Column() {
           WidgetMessageContent({
             viewState: this.viewState,
-            content: this.contentTextAt(partIndex),
+            content: stripAssistantBubbleSplitMarkers(this.contentTextAt(partIndex), false),
             assets: this.responseAssets(), messageStreaming: false,
             declaredContentIds: this.responseDeclaredIds(),
             smartUiSourcePrefix: JSON.stringify([this.smartUiConversationId, this.message.id, partIndex]),
@@ -990,12 +1047,30 @@ export struct AgentMessageRow {
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
+          } else if (this.showAssistantBubble && !this.hasEmbeddedWidgetSyntax(block.index)) {
+            Column() {
+              this.ExplicitBubbleTextBlock(bi, block.index)
+              if (this.cloudDialogueCardAt(block.index) !== null) {
+                CloudDialogueSmartCard({
+                  card: this.cloudDialogueCardAt(block.index)!,
+                  busy: this.isCloudCardBusy(this.cloudDialogueCardAt(block.index)!),
+                  busyAction: this.isCloudCardBusy(this.cloudDialogueCardAt(block.index)!) ? this.busyCloudCardAction : '',
+                  canOpenTaskCenter: true,
+                  onApprove: (card: CloudDialogueCardModel): void => { this.onApproveCloudCard(card); },
+                  onReject: (card: CloudDialogueCardModel): void => { this.onRejectCloudCard(card); },
+                  onRequestRevision: (card: CloudDialogueCardModel): void => { this.onReviseCloudCard(card); },
+                  onOpenTaskCenter: (): void => { this.onOpenTaskCenter(); },
+                })
+              }
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
           } else {
             Column() {
               if (this.enableGenerativeWidgets) {
               WidgetMessageContent({
                 viewState: this.viewState,
-                content: this.contentTextAt(block.index),
+                content: this.cleanAssistantTextAt(bi, block.index),
                 assets: this.responseAssets(), messageStreaming: this.streaming,
                 declaredContentIds: this.responseDeclaredIds(),
                 smartUiSourcePrefix: JSON.stringify([this.smartUiConversationId, this.message.id, block.index]),
@@ -1046,7 +1121,7 @@ export struct AgentMessageRow {
               } else {
                 MarkdownText({
                   viewState: this.viewState,
-                  content: this.contentTextAt(block.index), fontSize: this.bodyFontSize(), fontColor: INK,
+                  content: this.cleanAssistantTextAt(bi, block.index), fontSize: this.bodyFontSize(), fontColor: INK,
                   streaming: this.streaming && this.textDeltasLive && this.isLastTextBlock(this.getBlocks(), bi),
                   chatFontFamily: this.chatFontFamily, enableLatexRendering: this.enableLatexRendering,
                   codeBlockAutoCollapse: this.codeBlockAutoCollapse, showLineNumbers: this.showLineNumbers,

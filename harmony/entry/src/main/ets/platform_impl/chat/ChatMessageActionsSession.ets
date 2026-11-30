@@ -9,6 +9,7 @@ import type { Conversation, ChatTimelineRow, UIMessage, MessageNode, ChatMessage
 import { messageCopyText, toText, nodeCurrentMessage, deleteMessage, forkConversation,
   copyValidCompactsToConversation, newId, LOCAL_ORIGIN_LEDGER_ID,
   markReplyTargetsUnavailableInConversation, reactionChoicesForMessage } from '@amber/chat-domain';
+import { stripAssistantBubbleSplitMarkers } from './AssistantBubbleSplit.ets';
 import type { ConversationRunService } from '../ConversationRunService.ets';
 import { ERROR } from '../../design/tokens.ets';
 import { invalidateChatConversationCompacts } from './ChatCompactionSupport.ets';
@@ -248,7 +249,8 @@ export class ChatMessageActionsSession {
   }
 
   shareMessage(message: UIMessage): void {
-    const text: string = toText(message).trim();
+    const raw: string = toText(message);
+    const text: string = (message.role === 'assistant' ? stripAssistantBubbleSplitMarkers(raw) : raw).trim();
     if (text.length === 0) { promptAction.showToast({ message: '没有可分享的文本', duration: 1200 }); return; }
     try {
       const data: systemShare.SharedData = new systemShare.SharedData({ utd: utd.UniformDataType.PLAIN_TEXT, content: text });

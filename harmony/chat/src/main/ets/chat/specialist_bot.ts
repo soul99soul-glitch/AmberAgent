@@ -4,6 +4,7 @@
 import type { JsonObject, JsonValue } from './json.ts';
 import { newId } from './ids.ts';
 import { DEFAULT_AGENT_SOUL_NAME } from './agent_soul.ts';
+import { stripAssistantBubbleSplitMarkers } from './assistant_bubble_split.ts';
 
 export const DEFAULT_SPECIALIST_BOT_EMOJI: string = '🤖';
 export const SPECIALIST_BOT_MAX_NAME_LENGTH: number = 40;
@@ -85,7 +86,7 @@ export const normalizeSpecialistBotEmoji = (raw?: string | null): string => {
 };
 
 export const sanitizeSpecialistBotPreview = (raw: string): string => {
-  const collapsed: string = raw.trim().replace(/\s+/g, ' ');
+  const collapsed: string = stripAssistantBubbleSplitMarkers(raw).trim().replace(/\s+/g, ' ');
   if (collapsed.length <= SPECIALIST_BOT_MAX_PREVIEW_LENGTH) return collapsed;
   return `${collapsed.substring(0, SPECIALIST_BOT_MAX_PREVIEW_LENGTH - 1).trimEnd()}…`;
 };

@@ -4,7 +4,8 @@ import { conversationHasPendingOrUnexecutedTools, currentMessages, makeChatModel
   makeUserMessage, memoryWorkerModelReferences, patchConversation, recapEligible, runAutoTitle, runMemoryExtraction,
   buildLocalSuggestionContext, runContextAwareSuggestions, toChatModel, toText, readMemoryCitationIds,
   FAST_INTERJECTION_MAX_TOKENS, PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE,
-  PERSONA_STATUS_STREAM_MAX_CHARS, buildPersonaStatusPrompt, PersonaStatusRequest, makeUIMessage } from '@amber/chat-domain';
+  PERSONA_STATUS_STREAM_MAX_CHARS, buildPersonaStatusPrompt, PersonaStatusRequest, makeUIMessage,
+  stripAssistantBubbleSplitMarkers } from '@amber/chat-domain';
 import type { AutoTitleDeps, BuiltSuggestionContext, ChatModel, ContextAwareSuggestionDeps, Conversation, ConversationStore, MemoryExtractionDeps,
   MemoryWorkerModelResolution, MessageChunk, OpenAIChatApi, ReasoningLevel, TextGenerationParams, UIMessage, UIMessagePart } from '@amber/chat-domain';
 import type { ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
@@ -328,6 +329,9 @@ export const completeConversationAuxiliary = (
   const last: UIMessage | null = messages.length > 0 ? messages[messages.length - 1] : null;
   recordSpecialistBotReply(finalized);
   if (!ctx.seed.enableGenerationNotification || !(AppStorage.get<boolean>('appBackgrounded') ?? false)) return;
-  const text: string = last === null ? '' : toText(last).slice(0, 50).trim();
+  const rawLast: string = last === null ? '' : toText(last);
+  const cleanLast: string = last !== null && last.role === 'assistant'
+    ? stripAssistantBubbleSplitMarkers(rawLast) : rawLast;
+  const text: string = cleanLast.slice(0, 50).trim();
   ports.notifyGenerationDone(ctx.seed.runtime.assistant.name, text);
 };

@@ -9,6 +9,7 @@ import type {
 import { makeUIMessage, toText } from './message.ts';
 import type { CloudDialogueReplyRefInput } from './cloud_dialogue_contract.ts';
 import { readProactiveSignalId } from './cloud_dialogue_contract.ts';
+import { stripAssistantBubbleSplitMarkers } from './assistant_bubble_split.ts';
 
 export const LOCAL_ORIGIN_LEDGER_ID: string = 'local';
 export const DEFAULT_CLOUD_ORIGIN_LEDGER_ID: string = 'cloud-main';
@@ -129,7 +130,10 @@ export const buildComposerReplyDraft = (
 ): ComposerReplyDraft | null => {
   if (message.role !== 'user' && message.role !== 'assistant') return null;
   const cleanConv: string = conversationId.trim();
-  const preview: string = sanitizeReplyPreview(toText(message)) || (message.role === 'assistant' ? '助手消息' : '用户消息');
+  const rawText: string = message.role === 'assistant'
+    ? stripAssistantBubbleSplitMarkers(toText(message))
+    : toText(message);
+  const preview: string = sanitizeReplyPreview(rawText) || (message.role === 'assistant' ? '助手消息' : '用户消息');
   if (message.originRef !== undefined
     && message.originRef.conversationId.trim().length > 0
     && message.originRef.originLedgerId.trim().length > 0

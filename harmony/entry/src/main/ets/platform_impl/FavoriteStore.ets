@@ -4,7 +4,7 @@
 //   鸿蒙 RDB 无 favorites 表(cleanupDeletedConversation 注释登记),
 //   用 KV 单键 JSON 数组落盘:列表/新增/删除/按会话级联。
 
-import { nodeCurrentMessage, toText } from '@amber/chat-domain';
+import { nodeCurrentMessage, stripAssistantBubbleSplitMarkers, toText } from '@amber/chat-domain';
 import type { Conversation, MessageNode } from '@amber/chat-domain';
 import { getChatKvStore, getChatRepository } from '../di/AppContainer.ets';
 
@@ -160,7 +160,8 @@ export const setNodeFavorite = (conversationId: string, nodeId: string, selected
     const node: MessageNode | undefined = conversation.messageNodes.find((item: MessageNode): boolean => item.id === nodeId);
     if (node === undefined) throw new Error('待收藏消息已不存在');
     const message = nodeCurrentMessage(node);
-    const text: string = toText(message).trim();
+    const raw: string = toText(message);
+    const text: string = (message.role === 'assistant' ? stripAssistantBubbleSplitMarkers(raw) : raw).trim();
     const preview: string = text.length > 0 ? text : message.role === 'user' ? '[用户消息]' : '[助手消息]';
     const entry: FavoriteEntry = {
       id: `node:${conversationId}:${nodeId}`, conversationId, nodeId,

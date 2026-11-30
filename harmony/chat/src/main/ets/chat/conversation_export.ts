@@ -15,6 +15,7 @@ import { currentMessages } from './conversation.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartText } from './message.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import { redactStoredToolInput } from './tool_input_redaction.ts';
+import { stripAssistantBubbleSplitMarkers } from './assistant_bubble_split.ts';
 
 export interface ConversationExportOptions {
   /** 空 = 全量;否则仅导出这些 node id(保持树序) */
@@ -88,10 +89,12 @@ export const maskSensitiveJsonInline = (text: string): string => {
 };
 
 const messagePlainText = (message: UIMessage, includeReasoning: boolean): string => {
+  const isAssistant: boolean = message.role === 'assistant';
   const chunks: string[] = [];
   for (const part of message.parts) {
     if (part.type === 'text') {
-      chunks.push((part as UIMessagePartText).text);
+      const rawText: string = (part as UIMessagePartText).text;
+      chunks.push(isAssistant ? stripAssistantBubbleSplitMarkers(rawText) : rawText);
     } else if (part.type === 'reasoning' && includeReasoning) {
       chunks.push(`<!-- thinking\n${part.reasoning}\n-->`);
     } else if (part.type === 'tool') {
@@ -109,10 +112,12 @@ const messagePlainText = (message: UIMessage, includeReasoning: boolean): string
 };
 
 export const messageImageExportText = (message: UIMessage, includeReasoning: boolean): string => {
+  const isAssistant: boolean = message.role === 'assistant';
   const chunks: string[] = [];
   for (const part of message.parts) {
-    if (part.type === 'text' && part.text.trim().length > 0) {
-      chunks.push(part.text.trim());
+    if (part.type === 'text') {
+      const cleaned: string = (isAssistant ? stripAssistantBubbleSplitMarkers(part.text) : part.text).trim();
+      if (cleaned.length > 0) chunks.push(cleaned);
     } else if (part.type === 'reasoning' && includeReasoning && part.reasoning.trim().length > 0) {
       chunks.push(`思考过程：\n${part.reasoning.trim()}`);
     }

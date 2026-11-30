@@ -16,6 +16,7 @@ import type { Conversation, MessageNode } from './conversation.ts';
 import { serializeMessageList, parseMessageList } from './serialize.ts';
 import { toText } from './message.ts';
 import { nowIso } from './ids.ts';
+import { stripAssistantBubbleSplitMarkers } from './assistant_bubble_split.ts';
 
 // ===== RDB schema(SQLite 子集,Harmony RDB 兼容) =====
 
@@ -197,7 +198,8 @@ export const messageNodeRowPlainText = (messagesJson: string): string => {
     const msgs = parseMessageList(messagesJson);
     let out = '';
     for (const m of msgs) {
-      const text = toText(m);
+      const raw: string = toText(m);
+      const text: string = m.role === 'assistant' ? stripAssistantBubbleSplitMarkers(raw) : raw;
       if (text.length > 0) out += text + '\n';
     }
     return out;

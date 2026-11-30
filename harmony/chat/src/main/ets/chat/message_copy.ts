@@ -3,6 +3,7 @@ import type { InlineToken } from './markdown_blocks.ts';
 import { parseMarkdown, parseInline, orderedListLabel } from './markdown_blocks.ts';
 import type { UIMessage } from './message.ts';
 import { toText } from './message.ts';
+import { stripAssistantBubbleSplitMarkers } from './assistant_bubble_split.ts';
 
 const inlinePlainText = (tokens: InlineToken[]): string => {
   let text: string = '';
@@ -44,11 +45,16 @@ export const textPartCopyText = (text: string, formatMarkdown: boolean): string 
   formatMarkdown ? text : markdownToPlainText(text);
 
 export const messageCopyText = (message: UIMessage, formatMarkdown: boolean): string => {
-  if (!formatMarkdown) return markdownToPlainText(toText(message));
+  const isAssistant: boolean = message.role === 'assistant';
+  if (!formatMarkdown) {
+    const raw: string = toText(message);
+    return markdownToPlainText(isAssistant ? stripAssistantBubbleSplitMarkers(raw) : raw);
+  }
   let markdown: string = '';
   for (const part of message.parts) {
     if (part.type === 'text') {
-      markdown += `${part.text}\n\n`;
+      const cleanText: string = isAssistant ? stripAssistantBubbleSplitMarkers(part.text) : part.text;
+      markdown += `${cleanText}\n\n`;
     } else if (part.type === 'reasoning') {
       markdown += `> **思考过程:**\n> ${part.reasoning.replace(/\n/g, '\n> ')}\n\n`;
     } else if (part.type === 'tool') {

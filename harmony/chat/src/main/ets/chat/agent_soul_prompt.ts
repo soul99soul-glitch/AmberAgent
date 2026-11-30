@@ -11,6 +11,7 @@ import type { AgentSoulState } from './agent_soul.ts';
 import { DEFAULT_AGENT_SOUL_NAME } from './agent_soul.ts';
 import type { SpecialistBot } from './specialist_bot.ts';
 import { buildSpecialistBotSystemPrompt } from './specialist_bot.ts';
+import { ASSISTANT_BUBBLE_SPLIT_PROMPT } from './assistant_bubble_split.ts';
 
 // PreferencesStore.kt:272-300 DEFAULT_AGENT_SOUL_MARKDOWN(Kotlin raw string 逐字,
 //   开头 """ 后换行与结尾 """ 前换行均属值)
@@ -63,7 +64,7 @@ export const buildConversationalProgressPrompt = (
     ? specialistBot.name.trim()
     : (persona !== undefined && persona !== null && !persona.isDefault && persona.displayName.trim().length > 0
       ? persona.displayName.trim() : DEFAULT_AGENT_SOUL_NAME);
-  return `${CONVERSATIONAL_PROGRESS_RULE}当前对外表达署名：${name}（保持真实一致，勿在每轮重复自报模型 ID）。\n`;
+  return `${CONVERSATIONAL_PROGRESS_RULE}当前对外表达署名：${name}（保持真实一致，勿在每轮重复自报模型 ID）。\n\n${ASSISTANT_BUBBLE_SPLIT_PROMPT}\n`;
 };
 
 export const buildAgentPersonaPrompt = (persona?: AgentSoulState | null): string => {
