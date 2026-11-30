@@ -204,4 +204,33 @@ class PersonalTodoStoreTest {
         assertEquals(mainConvId, adopted.conversationId)
         assertEquals("主对话", adopted.sourceLabel)
     }
+
+    @Test
+    fun asyncCoalescedPersistencePreservesFinalStateAndHandlesCorruptJson() = kotlinx.coroutines.runBlocking {
+        val dir = Files.createTempDirectory("personal-todo-async-test").toFile()
+        try {
+            val file = File(dir, PersonalTodoStore.FILE_NAME)
+            file.writeText("{corrupt-json")
+            val corruptStore = PersonalTodoStore(storageFile = file, asyncPersist = true)
+            assertTrue(corruptStore.list().isEmpty())
+
+            val ids = (1..20).map { idx ->
+                corruptStore.add(title = "异步待办 #$idx").id
+            }
+            corruptStore.togglePinned(ids.last())
+            corruptStore.setCompleted(ids.first(), true, resultSummary = "已完成")
+            // Memory state is updated optimistically before flush completes.
+            assertEquals(20, corruptStore.list().size)
+            assertTrue(corruptStore.findById(ids.last())!!.pinned)
+
+            corruptStore.awaitFlushed()
+            val reloaded = PersonalTodoStore(storageFile = file)
+            assertEquals(20, reloaded.list().size)
+            assertTrue(reloaded.findById(ids.last())!!.pinned)
+            assertTrue(reloaded.findById(ids.first())!!.completed)
+            assertEquals("已完成", reloaded.findById(ids.first())!!.resultSummary)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

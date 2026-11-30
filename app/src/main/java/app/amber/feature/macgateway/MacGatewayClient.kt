@@ -286,11 +286,14 @@ class MacGatewayClient(
         negotiatedDialogueFeatures?.contains(feature) == true
 
     suspend fun pair(secret: String, deviceName: String): MacGatewayPairResponse =
-        decode(send("POST", listOf("v1", "pair"), mapOf("secret" to secret, "platform" to "android", "deviceName" to deviceName)))
+        sendAndDecode(
+            method = "POST",
+            segments = listOf("v1", "pair"),
+            body = mapOf("secret" to secret, "platform" to "android", "deviceName" to deviceName),
+        )
 
-    suspend fun status(): MacGatewayStatus = withContext(Dispatchers.Default) {
-        decode(send("GET", listOf("v1", "status")))
-    }
+    suspend fun status(): MacGatewayStatus =
+        sendAndDecode(method = "GET", segments = listOf("v1", "status"))
 
     suspend fun setMonitored(taskKey: String, monitored: Boolean) {
         send("POST", listOf("v1", "tasks", taskKey, "monitor"), mapOf("monitored" to monitored))
@@ -350,10 +353,10 @@ class MacGatewayClient(
     }
 
     suspend fun macBoard(): List<MacBoardItem> =
-        decode<MacBoardResponse>(send("GET", listOf("v1", "amber", "board"))).board
+        sendAndDecode<MacBoardResponse>(method = "GET", segments = listOf("v1", "amber", "board")).board
 
     suspend fun macSchedules(): List<MacGatewaySchedule> =
-        decode<MacSchedulesResponse>(send("GET", listOf("v1", "amber", "schedules"))).schedules
+        sendAndDecode<MacSchedulesResponse>(method = "GET", segments = listOf("v1", "amber", "schedules")).schedules
 
     suspend fun createMacSchedule(draft: MacScheduleDraft) {
         send("POST", listOf("v1", "amber", "schedules"), draft.requestBody(), singleAttempt = true)
@@ -390,14 +393,13 @@ class MacGatewayClient(
                 put("replyTo", ref.toReplyRefWireJson())
             }
         }
-        val response = sendWithHeaders(
+        return sendAndDecode(
             method = "POST",
             segments = listOf("v2", "dialogue", "messages"),
             body = payload,
             headers = dialogueHeaders(normalizedConversationId),
+            recordDialogueFeatures = true,
         )
-        recordNegotiatedDialogueFeatures(response.headers)
-        return decode(response.body)
     }
 
     /** `POST /v2/work-items/{id}/inputs` — append a followup input to a specific non-terminal task. */
@@ -421,14 +423,13 @@ class MacGatewayClient(
                 put("replyTo", ref.toReplyRefWireJson())
             }
         }
-        val response = sendWithHeaders(
+        return sendAndDecode(
             method = "POST",
             segments = listOf("v2", "work-items", workItemId, "inputs"),
             body = payload,
             headers = dialogueHeaders(normalizedConversationId),
+            recordDialogueFeatures = true,
         )
-        recordNegotiatedDialogueFeatures(response.headers)
-        return decode(response.body)
     }
 
     /** `POST /v2/work-items/{id}/stop` — physically stop and settle a running task. */
@@ -444,14 +445,13 @@ class MacGatewayClient(
             put("requestId", requestId)
             normalizedConversationId?.let { put("conversationId", it) }
         }
-        val response = sendWithHeaders(
+        return sendAndDecode(
             method = "POST",
             segments = listOf("v2", "work-items", workItemId, "stop"),
             body = payload,
             headers = dialogueHeaders(normalizedConversationId),
+            recordDialogueFeatures = true,
         )
-        recordNegotiatedDialogueFeatures(response.headers)
-        return decode(response.body)
     }
 
     /** `GET /v2/dialogue/receipts/{requestId}` — query receipt state (`received`/`consumed`/`cancelled`) and `workItemIds`. */
@@ -461,12 +461,11 @@ class MacGatewayClient(
     ): CloudDialogueReceipt {
         CloudDialogueContract.requireValidRequestId(requestId)
         val normalizedConversationId = CloudDialogueContract.normalizeConversationId(conversationId)
-        val response = sendWithHeaders(
+        return sendAndDecode(
             method = "GET",
             segments = listOf("v2", "dialogue", "receipts", requestId),
             headers = dialogueHeaders(normalizedConversationId),
         )
-        return decode(response.body)
     }
 
     /** `GET /v2/dialogue/events?after={after}&limit={limit}` — poll incremental dialogue timeline events. */
@@ -479,7 +478,7 @@ class MacGatewayClient(
         require(after >= 0L) { "after cursor must be non-negative" }
         val clampedLimit = limit.coerceIn(1, 100)
         val normalizedConversationId = CloudDialogueContract.normalizeConversationId(conversationId)
-        val response = sendWithHeaders(
+        return sendAndDecode(
             method = "GET",
             segments = listOf("v2", "dialogue", "events"),
             queryParameters = buildMap {
@@ -488,9 +487,8 @@ class MacGatewayClient(
                 if (scoped) put("conversationId", requireNotNull(normalizedConversationId))
             },
             headers = dialogueHeaders(normalizedConversationId),
+            recordDialogueFeatures = true,
         )
-        recordNegotiatedDialogueFeatures(response.headers)
-        return decode(response.body)
     }
 
     /**
@@ -523,14 +521,13 @@ class MacGatewayClient(
             put("baseSeq", baseSeq)
             put("emoji", normalizedEmoji?.let(::JsonPrimitive) ?: JsonNull)
         }
-        val response = sendWithHeaders(
+        return sendAndDecode(
             method = "PUT",
             segments = listOf("v2", "dialogue", "messages", validEventId, "reaction"),
             body = payload,
             headers = dialogueHeaders(normalizedConversationId),
+            recordDialogueFeatures = true,
         )
-        recordNegotiatedDialogueFeatures(response.headers)
-        return decode(response.body)
     }
 
     /** Decodes the authoritative current reaction state returned in a 409 Conflict body. */
@@ -563,33 +560,29 @@ class MacGatewayClient(
 
     /** `GET /v2/soul` — fetch authoritative cross-platform Agent Soul state (`C-SOUL-V1.1`). */
     suspend fun getSoul(): AgentSoulState =
-        decode(
-            send(
-                method = "GET",
-                segments = listOf("v2", "soul"),
-                requireFixedPeer = true,
-            ),
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "soul"),
+            requireFixedPeer = true,
         )
 
     /** `PUT /v2/soul` — update cross-platform Agent Soul state (`C-SOUL-V1.1`). */
     suspend fun putSoul(request: AgentSoulPutRequest): AgentSoulState =
-        decode(
-            send(
-                method = "PUT",
-                segments = listOf("v2", "soul"),
-                requireFixedPeer = true,
-                body = buildMap<String, Any> {
-                    put("displayName", request.displayName)
-                    put("tagline", request.tagline)
-                    put("soulMarkdown", request.soulMarkdown)
-                    put("userAddressing", request.userAddressing)
-                    put("avatarPresetId", request.avatarPresetId)
-                    put("isDefault", request.isDefault)
-                    put("updatedAtMs", request.updatedAtMs)
-                    put("source", request.source)
-                    request.baseRevision?.let { put("baseRevision", it) }
-                },
-            ),
+        sendAndDecode(
+            method = "PUT",
+            segments = listOf("v2", "soul"),
+            requireFixedPeer = true,
+            body = buildMap<String, Any> {
+                put("displayName", request.displayName)
+                put("tagline", request.tagline)
+                put("soulMarkdown", request.soulMarkdown)
+                put("userAddressing", request.userAddressing)
+                put("avatarPresetId", request.avatarPresetId)
+                put("isDefault", request.isDefault)
+                put("updatedAtMs", request.updatedAtMs)
+                put("source", request.source)
+                request.baseRevision?.let { put("baseRevision", it) }
+            },
         )
 
     /** Decodes `{"error":"soul_revision_conflict","current":AgentSoulState}` from a 409 Conflict body. */
@@ -604,51 +597,44 @@ class MacGatewayClient(
 
     /** `GET /v2/memory/changes?since=<rev>&limit=1..200` — incremental memory pull (`C-MEM-V1`). */
     suspend fun getMemoryChanges(since: Long, limit: Int = 200): MemoryChangesResponseDto =
-        decode(
-            send(
-                method = "GET",
-                segments = listOf("v2", "memory", "changes"),
-                requireFixedPeer = true,
-                queryParameters = mapOf(
-                    "since" to since.coerceAtLeast(0L).toString(),
-                    "limit" to limit.coerceIn(1, 200).toString(),
-                ),
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "memory", "changes"),
+            requireFixedPeer = true,
+            queryParameters = mapOf(
+                "since" to since.coerceAtLeast(0L).toString(),
+                "limit" to limit.coerceIn(1, 200).toString(),
             ),
         )
 
     /** `POST /v2/memory/batch` — state-idempotent memory batch push (`C-MEM-V1`). */
     suspend fun postMemoryBatch(request: MemoryBatchRequestDto): MemoryBatchResponseDto =
-        decode(
-            send(
-                method = "POST",
-                segments = listOf("v2", "memory", "batch"),
-                requireFixedPeer = true,
-                rawJsonBody = MemorySyncWireJson.encodeToString(MemoryBatchRequestDto.serializer(), request),
-            ),
+        sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "memory", "batch"),
+            requireFixedPeer = true,
+            rawJsonBodyProvider = { MemorySyncWireJson.encodeToString(MemoryBatchRequestDto.serializer(), request) },
         )
 
     /** `GET /v2/proactive/summary` — fetch monitors, webhooks, restraint, recent runs, and pending wakeups. */
     suspend fun proactiveSummary(): CloudProactiveSummary =
-        decode(
-            send(
-                method = "GET",
-                segments = listOf("v2", "proactive", "summary"),
-            ),
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "proactive", "summary"),
         )
 
     /** `GET /v2/proactive/signals/{signalId}` — fetch a single proactive card event; returns `null` on 404. */
     suspend fun proactiveSignal(signalId: String, conversationId: String? = null): CloudDialogueEvent? {
         val validSignalId = ProactiveContract.requireValidSignalId(signalId)
-        val raw = try {
-            send(
+        return try {
+            sendAndDecode<ProactiveSignalResponseDto>(
                 method = "GET",
                 segments = listOf("v2", "proactive", "signals", validSignalId),
                 queryParameters = conversationId?.let { mapOf("conversationId" to it) }.orEmpty(),
-            )
+            ).event
         } catch (_: MacGatewayException.NotFound) {
-            return null
+            null
         }
-        return decode<ProactiveSignalResponseDto>(raw).event
     }
 
     /** `POST /v2/proactive/signals/{signalId}/feedback` — submit idempotent feedback for a proactive card. */
@@ -666,13 +652,11 @@ class MacGatewayClient(
             snoozeMinutes?.let { put("snoozeMinutes", it) }
             muteHours?.let { put("muteHours", it) }
         }
-        return decode(
-            send(
-                method = "POST",
-                segments = listOf("v2", "proactive", "signals", validSignalId, "feedback"),
-                queryParameters = conversationId?.let { mapOf("conversationId" to it) }.orEmpty(),
-                body = payload,
-            ),
+        return sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "proactive", "signals", validSignalId, "feedback"),
+            queryParameters = conversationId?.let { mapOf("conversationId" to it) }.orEmpty(),
+            body = payload,
         )
     }
 
@@ -680,24 +664,20 @@ class MacGatewayClient(
     suspend fun proactiveUnmute(topicKey: String): CloudProactiveRestraintSnapshot {
         val trimmed = topicKey.trim()
         require(trimmed.isNotEmpty()) { "topicKey must not be blank" }
-        return decode<ProactiveRestraintEnvelopeDto>(
-            send(
-                method = "POST",
-                segments = listOf("v2", "proactive", "restraint", "unmute"),
-                body = mapOf("topicKey" to trimmed),
-            ),
+        return sendAndDecode<ProactiveRestraintEnvelopeDto>(
+            method = "POST",
+            segments = listOf("v2", "proactive", "restraint", "unmute"),
+            body = mapOf("topicKey" to trimmed),
         ).restraint
     }
 
     /** `PATCH /v2/proactive/restraint` — partially update restraint, heartbeat, or auto-reaction settings (changed keys only). */
     suspend fun proactivePatchRestraint(patch: CloudProactiveRestraintPatch): CloudProactiveRestraintSnapshot {
         val payload = ProactiveHeartbeatConfig.buildRestraintPatchPayload(patch)
-        val updated = decode<ProactiveRestraintEnvelopeDto>(
-            send(
-                method = "PATCH",
-                segments = listOf("v2", "proactive", "restraint"),
-                body = payload,
-            ),
+        val updated = sendAndDecode<ProactiveRestraintEnvelopeDto>(
+            method = "PATCH",
+            segments = listOf("v2", "proactive", "restraint"),
+            body = payload,
         ).restraint
         if (!updated.confirmsHeartbeatPatch(patch)) throw MacGatewayException.MutationUnconfirmed()
         return updated
@@ -706,12 +686,10 @@ class MacGatewayClient(
     /** `PATCH /v2/proactive/monitors/{id}` — toggle enabled state of a Watchtower monitor. */
     suspend fun proactiveSetMonitorEnabled(id: String, enabled: Boolean): CloudProactiveMonitorRecord {
         val validId = ProactiveContract.requireValidResourceId(id, "monitorId")
-        return decode<ProactiveMonitorEnvelopeDto>(
-            send(
-                method = "PATCH",
-                segments = listOf("v2", "proactive", "monitors", validId),
-                body = mapOf("enabled" to enabled),
-            ),
+        return sendAndDecode<ProactiveMonitorEnvelopeDto>(
+            method = "PATCH",
+            segments = listOf("v2", "proactive", "monitors", validId),
+            body = mapOf("enabled" to enabled),
         ).monitor
     }
 
@@ -728,12 +706,10 @@ class MacGatewayClient(
     suspend fun proactiveSetMonitorDeliveryMode(id: String, mode: String): CloudProactiveMonitorRecord {
         val validId = ProactiveContract.requireValidResourceId(id, "monitorId")
         val normalizedMode = ProactiveContract.normalizeDeliveryMode(mode)
-        return decode<ProactiveMonitorEnvelopeDto>(
-            send(
-                method = "PATCH",
-                segments = listOf("v2", "proactive", "monitors", validId),
-                body = mapOf("deliveryMode" to normalizedMode),
-            ),
+        return sendAndDecode<ProactiveMonitorEnvelopeDto>(
+            method = "PATCH",
+            segments = listOf("v2", "proactive", "monitors", validId),
+            body = mapOf("deliveryMode" to normalizedMode),
         ).monitor
     }
 
@@ -748,15 +724,13 @@ class MacGatewayClient(
     ): CloudProactiveMonitorRecord {
         val (title, url) = ProactiveContract.buildGithubReleaseAtomUrl(owner, repo)
         val normalizedMode = ProactiveContract.normalizeDeliveryMode(deliveryMode)
-        return decode<ProactiveMonitorEnvelopeDto>(
-            send(
-                method = "POST",
-                segments = listOf("v2", "proactive", "monitors"),
-                body = mapOf(
-                    "title" to title,
-                    "url" to url,
-                    "deliveryMode" to normalizedMode,
-                ),
+        return sendAndDecode<ProactiveMonitorEnvelopeDto>(
+            method = "POST",
+            segments = listOf("v2", "proactive", "monitors"),
+            body = mapOf(
+                "title" to title,
+                "url" to url,
+                "deliveryMode" to normalizedMode,
             ),
         ).monitor
     }
@@ -764,12 +738,10 @@ class MacGatewayClient(
     /** `PATCH /v2/proactive/webhooks/{id}` — toggle enabled state of a personal inbound webhook. */
     suspend fun proactiveSetWebhookEnabled(id: String, enabled: Boolean): CloudProactiveWebhookRecord {
         val validId = ProactiveContract.requireValidResourceId(id, "webhookId")
-        return decode<ProactiveWebhookEnvelopeDto>(
-            send(
-                method = "PATCH",
-                segments = listOf("v2", "proactive", "webhooks", validId),
-                body = mapOf("enabled" to enabled),
-            ),
+        return sendAndDecode<ProactiveWebhookEnvelopeDto>(
+            method = "PATCH",
+            segments = listOf("v2", "proactive", "webhooks", validId),
+            body = mapOf("enabled" to enabled),
         ).webhook
     }
 
@@ -833,6 +805,34 @@ class MacGatewayClient(
         val headers: okhttp3.Headers,
     )
 
+    private suspend inline fun <reified T> sendAndDecode(
+        method: String,
+        segments: List<String>,
+        body: Map<String, Any>? = null,
+        rawJsonBody: String? = null,
+        noinline rawJsonBodyProvider: (() -> String)? = null,
+        queryParameters: Map<String, String> = emptyMap(),
+        headers: Map<String, String> = emptyMap(),
+        singleAttempt: Boolean = false,
+        requireFixedPeer: Boolean = false,
+        recordDialogueFeatures: Boolean = false,
+    ): T = sendWithHeaders(
+        method = method,
+        segments = segments,
+        body = body,
+        rawJsonBody = rawJsonBody,
+        rawJsonBodyProvider = rawJsonBodyProvider,
+        queryParameters = queryParameters,
+        headers = headers,
+        singleAttempt = singleAttempt,
+        requireFixedPeer = requireFixedPeer,
+    ) { response ->
+        if (recordDialogueFeatures) {
+            recordNegotiatedDialogueFeatures(response.headers)
+        }
+        decode<T>(response.body)
+    }
+
     private suspend fun send(
         method: String,
         segments: List<String>,
@@ -851,20 +851,23 @@ class MacGatewayClient(
         headers = headers,
         singleAttempt = singleAttempt,
         requireFixedPeer = requireFixedPeer,
-    ).body
+    ) { it.body }
 
-    private suspend fun sendWithHeaders(
+    private suspend fun <T> sendWithHeaders(
         method: String,
         segments: List<String>,
         body: Map<String, Any>? = null,
         rawJsonBody: String? = null,
+        rawJsonBodyProvider: (() -> String)? = null,
         queryParameters: Map<String, String> = emptyMap(),
         headers: Map<String, String> = emptyMap(),
         singleAttempt: Boolean = false,
         requireFixedPeer: Boolean = false,
-    ): HttpResponsePayload =
+        onSuccess: (HttpResponsePayload) -> T,
+    ): T =
         withContext(Dispatchers.IO) {
-            val requestBody = rawJsonBody?.toRequestBody("application/json".toMediaType())
+            val resolvedRawJsonBody = rawJsonBody ?: rawJsonBodyProvider?.invoke()
+            val requestBody = resolvedRawJsonBody?.toRequestBody("application/json".toMediaType())
                 ?: body?.let { map ->
                     JsonObject(map.mapValues { (_, value) ->
                         when (value) {
@@ -916,7 +919,7 @@ class MacGatewayClient(
                 } else null
                 val errorMessage = errorJson?.get("error")?.jsonPrimitive?.content
                 when {
-                    code in 200..299 -> return@withContext HttpResponsePayload(text, responseHeaders)
+                    code in 200..299 -> return@withContext onSuccess(HttpResponsePayload(text, responseHeaders))
                     code == 401 -> throw MacGatewayException.Unauthorized()
                     code == 403 -> throw MacGatewayException.Forbidden(
                         code = errorMessage ?: "HTTP 403",

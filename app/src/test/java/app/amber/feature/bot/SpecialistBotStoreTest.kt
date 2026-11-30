@@ -233,4 +233,23 @@ class SpecialistBotStoreTest {
         assertTrue(prompt.contains("赵匡胤"))
         assertTrue(prompt.contains("bot_send_message"))
     }
+
+    @Test
+    fun `async coalesced persistence updates memory immediately and flushes final state to disk`() = kotlinx.coroutines.runBlocking {
+        val store = SpecialistBotStore(storageFile = storageFile, clock = { nowMs }, asyncPersist = true)
+        val botA = store.create(name = "写作助手", instructions = "润色文章")
+        val botB = store.create(name = "财务助手", instructions = "整理账单")
+        store.recordIncomingReply(botA.conversationId, "初稿好了", timestampMs = nowMs + 10L, messageId = "m1")
+        store.update(botB.id, tagline = "月度对账")
+
+        assertEquals(2, store.list().size)
+        assertEquals(1, store.findById(botA.id)!!.unreadCount)
+        assertEquals("月度对账", store.findById(botB.id)!!.tagline)
+
+        store.awaitFlushed()
+        val reloaded = SpecialistBotStore(storageFile = storageFile, clock = { nowMs })
+        assertEquals(2, reloaded.list().size)
+        assertEquals(1, reloaded.findById(botA.id)!!.unreadCount)
+        assertEquals("月度对账", reloaded.findById(botB.id)!!.tagline)
+    }
 }

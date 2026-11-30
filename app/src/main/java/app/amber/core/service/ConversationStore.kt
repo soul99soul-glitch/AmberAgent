@@ -7,12 +7,15 @@ import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import app.amber.core.repository.ConversationRepository
+import app.amber.core.repository.IndexedMessageNode
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
@@ -58,11 +61,29 @@ class ConversationStore(
     private val restoreWriteGate: SyncRestoreWriteGate? = null,
     private val isMainConversation: (Uuid) -> Boolean = { false },
 ) : ConversationAccess {
+    private data class PrewarmedTimelinePage(
+        val conversationId: Uuid,
+        val offset: Int,
+        val limit: Int,
+        val nodes: List<MessageNode>,
+    )
+
+    private data class PersistedWindowSnapshot(
+        val firstNodeIndex: Int,
+        val nodes: List<MessageNode>,
+        val ftsUnindexedNodeIds: Set<Uuid>,
+    )
+
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
     private val _sessionsVersion = MutableStateFlow(0L)
     private val generationCheckpointAt = ConcurrentHashMap<Uuid, Long>()
     private val timelineLoadMutexes = ConcurrentHashMap<Uuid, Mutex>()
     private val conversationInitMutexes = ConcurrentHashMap<Uuid, Mutex>()
+    private val persistMutexes = ConcurrentHashMap<Uuid, Mutex>()
+    private val persistedWindows = ConcurrentHashMap<Uuid, PersistedWindowSnapshot>()
+    private val prewarmedPageRef = AtomicReference<PrewarmedTimelinePage?>(null)
+    internal val incrementalPersistCount = AtomicInteger(0)
+    internal val prewarmHandoffHitCount = AtomicInteger(0)
     private val deletedConversationIds = ConcurrentHashMap.newKeySet<Uuid>()
     private val deletedConversationRestoreEpochs = ConcurrentHashMap<Uuid, Long>()
     // A Personal Agent main ID can be reused. Room stores createAt to millisecond precision.
@@ -78,6 +99,8 @@ class ConversationStore(
             if (succeeded || dataCommitted) {
                 sessions.values.forEach { it.invalidateAfterRestore() }
                 generationCheckpointAt.clear()
+                persistedWindows.clear()
+                invalidatePrewarmedOlderPage()
                 deletedConversationIds.clear()
                 deletedConversationRestoreEpochs.clear()
                 reopenedMainStarts.clear()
@@ -99,6 +122,9 @@ class ConversationStore(
         sessions.clear()
         timelineLoadMutexes.clear()
         conversationInitMutexes.clear()
+        persistMutexes.clear()
+        persistedWindows.clear()
+        invalidatePrewarmedOlderPage()
     }
 
     override fun addError(error: Throwable, conversationId: Uuid?, title: String?) =
@@ -128,6 +154,9 @@ class ConversationStore(
 
         timelineLoadMutexes.remove(conversationId)
         conversationInitMutexes.remove(conversationId)
+        persistMutexes.remove(conversationId)
+        persistedWindows.remove(conversationId)
+        invalidatePrewarmedOlderPage(conversationId)
         pendingMessageQueue.forgetSession(conversationId)
         session.cleanup()
         _sessionsVersion.update { version -> version + 1 }
@@ -190,6 +219,11 @@ class ConversationStore(
 
             val window = conversationRepo.getConversationTailById(conversationId, INITIAL_TIMELINE_NODE_COUNT)
             if (window != null) {
+                persistedWindows[conversationId] = PersistedWindowSnapshot(
+                    firstNodeIndex = window.oldestLoadedIndex,
+                    nodes = window.conversation.messageNodes,
+                    ftsUnindexedNodeIds = emptySet(),
+                )
                 updateConversation(conversationId, window.conversation)
                 session.setTimelineLoadState(
                     ConversationTimelineLoadState(
@@ -202,6 +236,7 @@ class ConversationStore(
                     )
                 )
             } else {
+                persistedWindows.remove(conversationId)
                 // 新建对话, 并添加预设消息
                 val currentSettings = settingsStore.settingsFlow.filterNot { it.init }.first()
                 val fresh = Conversation.ofId(
@@ -232,6 +267,11 @@ class ConversationStore(
         if (!loadState.initialized) {
             val fullConversation = conversationRepo.getConversationById(conversationId)
             if (fullConversation != null) {
+                persistedWindows[conversationId] = PersistedWindowSnapshot(
+                    firstNodeIndex = 0,
+                    nodes = fullConversation.messageNodes,
+                    ftsUnindexedNodeIds = emptySet(),
+                )
                 updateConversation(conversationId, fullConversation)
                 session.setTimelineLoadState(
                     ConversationTimelineLoadState(
@@ -273,11 +313,65 @@ class ConversationStore(
             return emptyList()
         }
         val offset = (loadState.oldestLoadedIndex - TIMELINE_PREFETCH_BATCH_SIZE).coerceAtLeast(0)
-        return conversationRepo.getConversationNodePage(
+        val limit = loadState.oldestLoadedIndex - offset
+        val cached = prewarmedPageRef.get()
+        if (cached != null &&
+            cached.conversationId == conversationId &&
+            cached.offset == offset &&
+            cached.limit == limit
+        ) {
+            return cached.nodes
+        }
+        val nodes = conversationRepo.getConversationNodePage(
             conversationId = conversationId,
             offset = offset,
-            limit = loadState.oldestLoadedIndex - offset,
+            limit = limit,
         )
+        if (conversationId !in deletedConversationIds &&
+            sessions[conversationId]?.timelineLoadState?.value?.oldestLoadedIndex == loadState.oldestLoadedIndex
+        ) {
+            prewarmedPageRef.set(
+                PrewarmedTimelinePage(
+                    conversationId = conversationId,
+                    offset = offset,
+                    limit = limit,
+                    nodes = nodes,
+                )
+            )
+        }
+        return nodes
+    }
+
+    private fun consumePrewarmedOlderPage(
+        conversationId: Uuid,
+        offset: Int,
+        limit: Int,
+    ): List<MessageNode>? {
+        while (true) {
+            val cached = prewarmedPageRef.get() ?: return null
+            val matches = cached.conversationId == conversationId &&
+                cached.offset == offset &&
+                cached.limit == limit
+            if (!matches && cached.conversationId != conversationId) return null
+            if (prewarmedPageRef.compareAndSet(cached, null)) {
+                if (matches) {
+                    prewarmHandoffHitCount.incrementAndGet()
+                    return cached.nodes
+                }
+                return null
+            }
+        }
+    }
+
+    private fun invalidatePrewarmedOlderPage(conversationId: Uuid? = null) {
+        if (conversationId == null) {
+            prewarmedPageRef.set(null)
+            return
+        }
+        val cached = prewarmedPageRef.get() ?: return
+        if (cached.conversationId == conversationId) {
+            prewarmedPageRef.compareAndSet(cached, null)
+        }
     }
 
     private suspend fun loadOlderTimelineBatch(conversationId: Uuid, batchSize: Int): Boolean {
@@ -299,11 +393,12 @@ class ConversationStore(
             session.setTimelineLoadState(loadState.copy(prefetchingOlder = true))
 
             val olderNodes = try {
-                conversationRepo.getConversationNodePage(
-                    conversationId = conversationId,
-                    offset = nextOffset,
-                    limit = nextLimit,
-                )
+                consumePrewarmedOlderPage(conversationId, nextOffset, nextLimit)
+                    ?: conversationRepo.getConversationNodePage(
+                        conversationId = conversationId,
+                        offset = nextOffset,
+                        limit = nextLimit,
+                    )
             } catch (error: Throwable) {
                 // A cancelled caller (e.g. a UI effect restarting) must not leave the flag set:
                 // the timeline stops auto-loading older pages while prefetchingOlder is true.
@@ -316,6 +411,18 @@ class ConversationStore(
                 val mergedNodes = olderNodes.filterNot { it.id in existingNodeIds } + latestConversation.messageNodes
                 mergedNodeCount = mergedNodes.size
                 latestConversation.copy(messageNodes = mergedNodes)
+            }
+            persistedWindows.computeIfPresent(conversationId) { _, prev ->
+                val existingIds = prev.nodes.mapTo(HashSet(prev.nodes.size)) { it.id }
+                val prefixNodes = olderNodes.filterNot { it.id in existingIds }
+                if (nextOffset <= prev.firstNodeIndex && nextOffset + prefixNodes.size == prev.firstNodeIndex) {
+                    prev.copy(
+                        firstNodeIndex = nextOffset,
+                        nodes = prefixNodes + prev.nodes,
+                    )
+                } else {
+                    null
+                }
             }
 
             val isFullyLoaded = nextOffset == 0 || olderNodes.isEmpty()
@@ -462,7 +569,9 @@ class ConversationStore(
             val index = current.messageNodes.indexOfFirst { node -> node.messages.any { it.id == localMessageId } }
             if (index < 0) {
                 if (window.timelineLoadState.value.oldestLoadedIndex == 0) return@withConversationWrite false
-                return@withConversationWrite conversationRepo.updateStoredMessageMetadata(conversationId, localMessageId, ::bind)
+                val updatedOffscreen = conversationRepo.updateStoredMessageMetadata(conversationId, localMessageId, ::bind)
+                if (updatedOffscreen) invalidatePrewarmedOlderPage(conversationId)
+                return@withConversationWrite updatedOffscreen
             }
             val node = current.messageNodes[index]
             val messages = node.messages.map(::bind)
@@ -779,32 +888,126 @@ class ConversationStore(
         indexFts: Boolean,
         titleOverride: String? = null,
     ): Boolean {
-        if (conversationId in deletedConversationIds || isSuperseded(conversation)) return false
-        val exists = conversationRepo.existsConversationById(conversation.id)
-        if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {
-            return false
+        val mutex = persistMutexes.computeIfAbsent(conversationId) { Mutex() }
+        return mutex.withLock {
+            if (conversationId in deletedConversationIds || isSuperseded(conversation)) return@withLock false
+            val exists = conversationRepo.existsConversationById(conversation.id)
+            if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {
+                return@withLock false
+            }
+            if (!exists) {
+                val inserted = conversationRepo.insertConversation(conversation)
+                if (inserted) {
+                    persistedWindows[conversationId] = PersistedWindowSnapshot(
+                        firstNodeIndex = 0,
+                        nodes = conversation.messageNodes,
+                        ftsUnindexedNodeIds = emptySet(),
+                    )
+                }
+                return@withLock inserted
+            }
+            val loadState = session(conversationId).timelineLoadState.value
+            if (!loadState.initialized) {
+                return@withLock saveConversationInternalLocked(conversationId, conversation)
+            }
+            // A window checkpoint may have queued before a metadata command. It owns
+            // message content; the current session owns the latest title and suggestions.
+            val current = getConversationFlow(conversationId).value
+            val checkpoint = conversation.copy(
+                title = titleOverride ?: current.title,
+                chatSuggestions = current.chatSuggestions,
+                updateAt = maxOf(conversation.updateAt, current.updateAt),
+            )
+            val startIndex = loadState.oldestLoadedIndex.coerceAtLeast(0)
+            val newNodes = checkpoint.messageNodes
+            val prev = persistedWindows[conversationId]
+            val canIncremental = prev != null &&
+                prev.firstNodeIndex == startIndex &&
+                newNodes.size >= prev.nodes.size &&
+                prev.nodes.indices.all { i -> newNodes[i].id == prev.nodes[i].id }
+
+            if (canIncremental) {
+                val prevNodes = prev!!.nodes
+                val dirtyNodes = ArrayList<IndexedMessageNode>(2)
+                for (i in prevNodes.indices) {
+                    val candidate = newNodes[i]
+                    if (candidate != prevNodes[i]) {
+                        dirtyNodes.add(IndexedMessageNode(startIndex + i, candidate))
+                    }
+                }
+                for (i in prevNodes.size until newNodes.size) {
+                    dirtyNodes.add(IndexedMessageNode(startIndex + i, newNodes[i]))
+                }
+                val dirtyIds = dirtyNodes.mapTo(HashSet(dirtyNodes.size)) { it.node.id }
+                if (indexFts) {
+                    val ftsCandidateIds = if (prev.ftsUnindexedNodeIds.isEmpty()) {
+                        dirtyIds
+                    } else {
+                        HashSet<Uuid>(prev.ftsUnindexedNodeIds.size + dirtyIds.size).apply {
+                            addAll(prev.ftsUnindexedNodeIds)
+                            addAll(dirtyIds)
+                        }
+                    }
+                    val ftsNodes = if (ftsCandidateIds.isEmpty()) {
+                        emptyList()
+                    } else {
+                        newNodes.filter { it.id in ftsCandidateIds }
+                    }
+                    val existingPrevIds = if (ftsNodes.isEmpty()) {
+                        emptySet()
+                    } else {
+                        prevNodes.mapTo(HashSet(prevNodes.size)) { it.id }
+                    }
+                    val ftsDeleteNodeIds = ftsNodes.asSequence()
+                        .filter { it.id in existingPrevIds }
+                        .map { it.id.toString() }
+                        .toList()
+                    conversationRepo.upsertConversationDirtyNodes(
+                        conversation = checkpoint,
+                        dirtyNodes = dirtyNodes,
+                        ftsNodes = ftsNodes,
+                        ftsDeleteNodeIds = ftsDeleteNodeIds,
+                    )
+                    persistedWindows[conversationId] = PersistedWindowSnapshot(
+                        firstNodeIndex = startIndex,
+                        nodes = newNodes,
+                        ftsUnindexedNodeIds = emptySet(),
+                    )
+                } else {
+                    conversationRepo.upsertConversationDirtyNodes(
+                        conversation = checkpoint,
+                        dirtyNodes = dirtyNodes,
+                    )
+                    val nextUnindexed = if (dirtyIds.isEmpty()) {
+                        prev.ftsUnindexedNodeIds
+                    } else {
+                        prev.ftsUnindexedNodeIds + dirtyIds
+                    }
+                    persistedWindows[conversationId] = PersistedWindowSnapshot(
+                        firstNodeIndex = startIndex,
+                        nodes = newNodes,
+                        ftsUnindexedNodeIds = nextUnindexed,
+                    )
+                }
+                incrementalPersistCount.incrementAndGet()
+            } else {
+                conversationRepo.upsertConversationWindow(
+                    conversation = checkpoint,
+                    firstNodeIndex = startIndex,
+                    indexFts = indexFts,
+                )
+                persistedWindows[conversationId] = PersistedWindowSnapshot(
+                    firstNodeIndex = startIndex,
+                    nodes = newNodes,
+                    ftsUnindexedNodeIds = if (indexFts) {
+                        emptySet()
+                    } else {
+                        newNodes.mapTo(HashSet(newNodes.size)) { it.id }
+                    },
+                )
+            }
+            true
         }
-        if (!exists) {
-            return conversationRepo.insertConversation(conversation)
-        }
-        val loadState = session(conversationId).timelineLoadState.value
-        if (!loadState.initialized) {
-            return saveConversationInternal(conversationId, conversation)
-        }
-        // A window checkpoint may have queued before a metadata command. It owns
-        // message content; the current session owns the latest title and suggestions.
-        val current = getConversationFlow(conversationId).value
-        val checkpoint = conversation.copy(
-            title = titleOverride ?: current.title,
-            chatSuggestions = current.chatSuggestions,
-            updateAt = maxOf(conversation.updateAt, current.updateAt),
-        )
-        conversationRepo.upsertConversationWindow(
-            conversation = checkpoint,
-            firstNodeIndex = loadState.oldestLoadedIndex,
-            indexFts = indexFts,
-        )
-        return true
     }
 
     private suspend fun <T> withConversationWrite(block: suspend () -> T): T {
@@ -892,6 +1095,13 @@ class ConversationStore(
     }
 
     private suspend fun saveConversationInternal(conversationId: Uuid, conversation: Conversation): Boolean {
+        val mutex = persistMutexes.computeIfAbsent(conversationId) { Mutex() }
+        return mutex.withLock {
+            saveConversationInternalLocked(conversationId, conversation)
+        }
+    }
+
+    private suspend fun saveConversationInternalLocked(conversationId: Uuid, conversation: Conversation): Boolean {
         if (conversationId in deletedConversationIds || isSuperseded(conversation)) return false
         val exists = conversationRepo.existsConversationById(conversation.id)
         if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {
@@ -915,6 +1125,12 @@ class ConversationStore(
         } else {
             conversationRepo.updateConversation(updatedConversation)
         }
+        persistedWindows[conversationId] = PersistedWindowSnapshot(
+            firstNodeIndex = 0,
+            nodes = updatedConversation.messageNodes,
+            ftsUnindexedNodeIds = emptySet(),
+        )
+        invalidatePrewarmedOlderPage(conversationId)
         // Removing old attachments is only safe after the new references commit.
         checkFilesDelete(updatedConversation, previousConversation, expectedRestoreEpoch)
         return true
@@ -948,6 +1164,8 @@ class ConversationStore(
         if (reopenedMainStarts.remove(conversationId) != null) {
             sessions[conversationId]?.invalidateAfterRestore()
         }
+        persistedWindows.remove(conversationId)
+        invalidatePrewarmedOlderPage(conversationId)
         deletedConversationIds.remove(conversationId)
         deletedConversationRestoreEpochs.remove(conversationId)
         pendingMainCleanup.remove(conversationId)?.complete(Unit)
@@ -958,6 +1176,8 @@ class ConversationStore(
 
     private suspend fun finishDeletion(conversation: Conversation, deferCleanup: Boolean) {
         val id = conversation.id
+        persistedWindows.remove(id)
+        invalidatePrewarmedOlderPage(id)
         if (isMainConversation(id)) {
             conversationInitMutexes.computeIfAbsent(id) { Mutex() }.withLock {
                 val start = Instant.ofEpochMilli(maxOf(System.currentTimeMillis(), conversation.createAt.toEpochMilli() + 1))
@@ -1037,8 +1257,16 @@ class ConversationStore(
         val sanitized = sanitizeInvalidMessagesForGeneration(full)
         if (sanitized != full) {
             withConversationWrite {
-                conversationRepo.updateConversation(sanitized)
-                replaceSessionWithFullConversation(conversationId, sanitized)
+                persistMutexes.computeIfAbsent(conversationId) { Mutex() }.withLock {
+                    conversationRepo.updateConversation(sanitized)
+                    persistedWindows[conversationId] = PersistedWindowSnapshot(
+                        firstNodeIndex = 0,
+                        nodes = sanitized.messageNodes,
+                        ftsUnindexedNodeIds = emptySet(),
+                    )
+                    invalidatePrewarmedOlderPage(conversationId)
+                    replaceSessionWithFullConversation(conversationId, sanitized)
+                }
             }
         }
         return sanitized

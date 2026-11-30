@@ -201,4 +201,28 @@ class AgentNotesStoreTest {
         assertEquals("早报简讯", projection.gridNotes.single().title)
         assertEquals(2, projection.unreadCount)
     }
+
+    @Test
+    fun asyncCoalescedPersistencePreservesOrderAndFinalStateOnDisk() = runBlocking {
+        val dir = Files.createTempDirectory("agent-notes-async-test").toFile()
+        try {
+            val file = File(dir, AgentNotesStore.FILE_NAME)
+            var now = 1_000L
+            val store = AgentNotesStore(storageFile = file, clock = { ++now }, asyncPersist = true)
+            val created = (1..15).map { idx ->
+                store.add(title = "便签 $idx", body = "正文 $idx", authorName = "Amber")
+            }
+            store.togglePinned(created.first().id)
+            store.archive(created.last().id)
+            assertEquals(14, store.listActive().size)
+
+            store.awaitFlushed()
+            val reloaded = AgentNotesStore(storageFile = file)
+            assertEquals(14, reloaded.listActive().size)
+            assertTrue(reloaded.findById(created.first().id)!!.pinned)
+            assertTrue(reloaded.findById(created.last().id)!!.archived)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

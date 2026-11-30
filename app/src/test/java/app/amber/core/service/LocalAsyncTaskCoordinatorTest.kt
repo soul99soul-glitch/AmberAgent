@@ -722,6 +722,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             fixture1.store.getConversationFlow(convId).first { conv ->
                 conv.messageNodes.any { it.currentMessage.toText() == "新任务：Queued before kill" }
             }
+            fixture1.coordinator.awaitRecoverySnapshotFlushed()
 
             assertTrue("Recovery snapshot file must exist while tasks are active/queued", recoveryFile.exists())
 
@@ -939,12 +940,58 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
         }
     }
 
+    @Test
+    fun `terminal task eviction trims oldest completed tasks and associated index and submission entries`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture(
+                maxConcurrentTasks = 1,
+                maxRetainedTerminalTasks = 3,
+            )
+            val convId = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(convId))
+            fixture.store.ensureInitialized(convId)
+
+            val gate1 = CompletableDeferred<Unit>()
+            fixture.runner.onTurn("EvictTask-1") { session ->
+                gate1.await()
+                val steer = session.consumeSteerMessages()
+                emit(GenerationChunk.Messages(session.messages + steer + UIMessage.assistant("Done 1")))
+            }
+            assertTrue(fixture.coordinator.submitMessage(convId, listOf(UIMessagePart.Text("EvictTask-1"))))
+            fixture.runner.awaitTurnStarted("EvictTask-1")
+            val task1Id = fixture.coordinator.uiState.value.activeTasksForConversation(convId.toString()).single().workItemId
+            assertTrue(fixture.coordinator.submitFollowup(convId, task1Id, listOf(UIMessagePart.Text("Followup 1"))))
+            gate1.complete(Unit)
+            fixture.runner.awaitTurnCompleted("EvictTask-1")
+            fixture.coordinator.awaitTaskSettledByTitle("EvictTask-1")
+
+            for (i in 2..5) {
+                val title = "EvictTask-$i"
+                assertTrue(fixture.coordinator.submitMessage(convId, listOf(UIMessagePart.Text(title))))
+                fixture.runner.awaitTurnCompleted(title)
+                fixture.coordinator.awaitTaskSettledByTitle(title)
+            }
+
+            val stats = fixture.coordinator.retentionStats()
+            assertEquals(3, stats.taskCount)
+            assertEquals(3, stats.nodeIndexCount)
+            assertEquals(3, stats.runIndexCount)
+            assertEquals(0, stats.submissionMapCount)
+            assertEquals(0, stats.submissionOrderCount)
+            assertEquals(
+                listOf("EvictTask-3", "EvictTask-4", "EvictTask-5"),
+                fixture.coordinator.uiState.value.tasks.map { it.title },
+            )
+        }
+    }
+
     private fun createFixture(
         maxConcurrentTasks: Int = 3,
         recoveryFile: File = File(directory.newFolder(), "recovery.json"),
         sharedStore: ConversationStore? = null,
         sharedRepo: ConversationRepository? = null,
         livingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
+        maxRetainedTerminalTasks: Int = DEFAULT_MAX_RETAINED_TERMINAL_TASKS,
     ): AsyncFixture {
         val root = directory.newFolder()
         val fileContext = object : ContextWrapper(context) { override fun getFilesDir() = root }
@@ -1012,6 +1059,7 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             recoveryFileOverride = recoveryFile,
             liveInterjectionTriager = parallelTriager,
             personaLivingStatusGenerator = livingStatusGenerator,
+            maxRetainedTerminalTasks = maxRetainedTerminalTasks,
         )
         runner.coordinator = coordinator
         return AsyncFixture(coordinator, store, repo, scope, runner, presenter, queue).also(fixtures::add)

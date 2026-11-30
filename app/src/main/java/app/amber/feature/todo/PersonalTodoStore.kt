@@ -2,14 +2,23 @@ package app.amber.feature.todo
 
 import android.content.Context
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import java.io.File
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -48,6 +57,7 @@ enum class PersonalTodoKind(val wireValue: String) {
     }
 }
 
+@Immutable
 @Serializable
 data class PersonalTodoItem(
     val id: String,
@@ -67,6 +77,7 @@ data class PersonalTodoItem(
         get() = completed || kind == PersonalTodoKind.DONE
 }
 
+@Immutable
 data class PersonalTodoState(
     val items: List<PersonalTodoItem> = emptyList(),
     val pinnedExternalIds: Set<String> = emptySet(),
@@ -87,23 +98,33 @@ private data class PersistedPersonalTodoEnvelope(
  * Atomic JSON file-backed store for user/agent to-dos, proactive suggestions, completed recap items,
  * and persistent user overrides (pin / complete / dismiss) on aggregated external tasks.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class PersonalTodoStore(
     private val storageFile: File? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val idGenerator: () -> String = { Uuid.random().toString() },
+    private val asyncPersist: Boolean = false,
+    persistDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
 ) {
     constructor(
         context: Context,
         clock: () -> Long = { System.currentTimeMillis() },
+        asyncPersist: Boolean = true,
     ) : this(
-        storageFile = File(
-            File(context.filesDir, DIRECTORY_NAME).apply { mkdirs() },
-            FILE_NAME,
-        ),
+        storageFile = File(File(context.filesDir, DIRECTORY_NAME), FILE_NAME),
         clock = clock,
+        asyncPersist = asyncPersist,
     )
 
     private val lock = Any()
+    private val persistLock = Any()
+    private val persistScope: CoroutineScope? = if (asyncPersist && storageFile != null) {
+        CoroutineScope(SupervisorJob() + persistDispatcher)
+    } else {
+        null
+    }
+    private var pendingPersistState: PersonalTodoState? = null
+    private var persistJob: Job? = null
     private val _state: MutableStateFlow<PersonalTodoState>
     val state: StateFlow<PersonalTodoState>
 
@@ -362,44 +383,94 @@ class PersonalTodoStore(
         }
     }
 
+    internal suspend fun awaitFlushed() {
+        while (true) {
+            val active = synchronized(persistLock) { persistJob } ?: return
+            active.join()
+            val hasMore = synchronized(persistLock) { pendingPersistState != null || persistJob?.isActive == true }
+            if (!hasMore) return
+        }
+    }
+
     private fun commitLocked(next: PersonalTodoState) {
-        storageFile?.let { file ->
-            val directory = file.absoluteFile.parentFile ?: throw IOException("Missing personal todos directory")
-            Files.createDirectories(directory.toPath())
-            val payload = PersonalTodoJson.encodeToString(
-                PersistedPersonalTodoEnvelope.serializer(),
-                PersistedPersonalTodoEnvelope(
-                    items = next.items,
-                    pinnedExternalIds = next.pinnedExternalIds.toList(),
-                    completedExternalIds = next.completedExternalIds.toList(),
-                    dismissedExternalIds = next.dismissedExternalIds.toList(),
-                ),
-            )
-            val tmp = File.createTempFile("personal-todos-", ".tmp", directory)
-            try {
-                tmp.outputStream().use { output ->
-                    output.write(payload.toByteArray(Charsets.UTF_8))
-                    output.fd.sync()
-                }
-                try {
-                    Files.move(
-                        tmp.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                } catch (_: AtomicMoveNotSupportedException) {
-                    Files.move(
-                        tmp.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                }
-            } finally {
-                tmp.delete()
+        if (asyncPersist) {
+            _state.value = next
+            enqueuePersist(next)
+            return
+        }
+        storageFile?.let { file -> writeStateToDisk(file, next) }
+        _state.value = next
+    }
+
+    private fun enqueuePersist(next: PersonalTodoState) {
+        val scope = persistScope ?: return
+        val file = storageFile ?: return
+        synchronized(persistLock) {
+            pendingPersistState = next
+            if (persistJob?.isActive == true) return
+            persistJob = scope.launch {
+                drainPersistQueue(file)
             }
         }
-        _state.value = next
+    }
+
+    private fun drainPersistQueue(file: File) {
+        while (true) {
+            val snapshot = synchronized(persistLock) {
+                val pending = pendingPersistState
+                if (pending == null) {
+                    persistJob = null
+                    return
+                }
+                pendingPersistState = null
+                pending
+            }
+            try {
+                writeStateToDisk(file, snapshot)
+            } catch (cancelled: CancellationException) {
+                synchronized(persistLock) { persistJob = null }
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w(TAG, "Could not persist personal todos asynchronously", error)
+            }
+        }
+    }
+
+    private fun writeStateToDisk(file: File, next: PersonalTodoState) {
+        val directory = file.absoluteFile.parentFile ?: throw IOException("Missing personal todos directory")
+        Files.createDirectories(directory.toPath())
+        val payload = PersonalTodoJson.encodeToString(
+            PersistedPersonalTodoEnvelope.serializer(),
+            PersistedPersonalTodoEnvelope(
+                items = next.items,
+                pinnedExternalIds = next.pinnedExternalIds.toList(),
+                completedExternalIds = next.completedExternalIds.toList(),
+                dismissedExternalIds = next.dismissedExternalIds.toList(),
+            ),
+        )
+        val tmp = File.createTempFile("personal-todos-", ".tmp", directory)
+        try {
+            tmp.outputStream().use { output ->
+                output.write(payload.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            tmp.delete()
+        }
     }
 
     companion object {

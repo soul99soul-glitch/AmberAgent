@@ -79,20 +79,36 @@ class MessageFtsManager(private val database: AppDatabase) {
     }
 
     suspend fun indexConversationNodes(conversation: Conversation) = withContext(Dispatchers.IO) {
+        deleteNodeIdsInTransaction(conversation.messageNodes.map { it.id.toString() })
         indexConversationNodesInTransaction(conversation)
     }
 
-    /** 见 [indexConversationInTransaction]。 */
+    /**
+     * 见 [indexConversationInTransaction]。
+     * 调用方须已在事务内批量清理旧节点 FTS（如 [deleteNodeIdsInTransaction]），此处不再逐条重复 DELETE。
+     */
     fun indexConversationNodesInTransaction(conversation: Conversation) {
-        val conversationId = conversation.id.toString()
-        conversation.messageNodes.forEach { node ->
-            db.execSQL("DELETE FROM message_fts WHERE node_id = ?", arrayOf(node.id.toString()))
-        }
+        insertNodesInTransaction(
+            conversationId = conversation.id.toString(),
+            title = conversation.title,
+            updateAt = conversation.updateAt,
+            nodes = conversation.messageNodes,
+        )
+    }
+
+    /** 见 [indexConversationInTransaction]：仅插入给定节点集合，用于增量脏节点落盘路径。 */
+    fun insertNodesInTransaction(
+        conversationId: String,
+        title: String,
+        updateAt: Instant,
+        nodes: List<MessageNode>,
+    ) {
+        if (nodes.isEmpty()) return
         insertNodes(
             conversationId = conversationId,
-            title = conversation.title,
-            updateAt = conversation.updateAt.toEpochMilli().toString(),
-            nodes = conversation.messageNodes,
+            title = title,
+            updateAt = updateAt.toEpochMilli().toString(),
+            nodes = nodes,
         )
     }
 

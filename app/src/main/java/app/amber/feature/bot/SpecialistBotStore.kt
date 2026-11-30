@@ -2,14 +2,24 @@ package app.amber.feature.bot
 
 import android.content.Context
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import app.amber.feature.prompts.AgentSoulStore
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlin.uuid.Uuid
@@ -25,6 +35,7 @@ private val SpecialistBotJson = Json {
  * The main persona is always owned exclusively by [app.amber.agent.PersonalAgentMainSessionStore]
  * + [AgentSoulStore] and is never stored in this list.
  */
+@Immutable
 @Serializable
 data class SpecialistBot(
     val id: String,
@@ -49,23 +60,33 @@ private data class PersistedSpecialistBotEnvelope(
 /**
  * Atomic JSON file-backed store for on-device Specialist Bots (zero Room migration).
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class SpecialistBotStore(
     private val storageFile: File? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val idGenerator: () -> String = { Uuid.random().toString() },
+    private val asyncPersist: Boolean = false,
+    persistDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
 ) {
     constructor(
         context: Context,
         clock: () -> Long = { System.currentTimeMillis() },
+        asyncPersist: Boolean = true,
     ) : this(
-        storageFile = File(
-            File(context.filesDir, DIRECTORY_NAME).apply { mkdirs() },
-            FILE_NAME,
-        ),
+        storageFile = File(File(context.filesDir, DIRECTORY_NAME), FILE_NAME),
         clock = clock,
+        asyncPersist = asyncPersist,
     )
 
     private val lock = Any()
+    private val persistLock = Any()
+    private val persistScope: CoroutineScope? = if (asyncPersist && storageFile != null) {
+        CoroutineScope(SupervisorJob() + persistDispatcher)
+    } else {
+        null
+    }
+    private var pendingPersistBots: List<SpecialistBot>? = null
+    private var persistJob: Job? = null
     private val _bots: MutableStateFlow<List<SpecialistBot>>
     val bots: StateFlow<List<SpecialistBot>>
 
@@ -323,29 +344,89 @@ class SpecialistBotStore(
         }.getOrDefault(emptyList())
     }
 
+    internal suspend fun awaitFlushed() {
+        while (true) {
+            val active = synchronized(persistLock) { persistJob } ?: return
+            active.join()
+            val hasMore = synchronized(persistLock) { pendingPersistBots != null || persistJob?.isActive == true }
+            if (!hasMore) return
+        }
+    }
+
     private fun commitLocked(next: List<SpecialistBot>) {
-        storageFile?.let { file ->
-            val directory = file.absoluteFile.parentFile ?: throw IOException("Missing specialist bot directory")
-            Files.createDirectories(directory.toPath())
-            val payload = SpecialistBotJson.encodeToString(
-                PersistedSpecialistBotEnvelope.serializer(),
-                PersistedSpecialistBotEnvelope(bots = next),
-            )
-            val tmp = File.createTempFile("specialist-bots-", ".tmp", directory)
-            try {
-                tmp.outputStream().use { output ->
-                    output.write(payload.toByteArray(Charsets.UTF_8))
-                    output.fd.sync()
-                }
-                Files.move(
-                    tmp.toPath(), file.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
-                )
-            } finally {
-                tmp.delete()
+        if (asyncPersist) {
+            _bots.value = next
+            enqueuePersist(next)
+            return
+        }
+        storageFile?.let { file -> writeBotsToDisk(file, next) }
+        _bots.value = next
+    }
+
+    private fun enqueuePersist(next: List<SpecialistBot>) {
+        val scope = persistScope ?: return
+        val file = storageFile ?: return
+        synchronized(persistLock) {
+            pendingPersistBots = next
+            if (persistJob?.isActive == true) return
+            persistJob = scope.launch {
+                drainPersistQueue(file)
             }
         }
-        _bots.value = next
+    }
+
+    private fun drainPersistQueue(file: File) {
+        while (true) {
+            val snapshot = synchronized(persistLock) {
+                val pending = pendingPersistBots
+                if (pending == null) {
+                    persistJob = null
+                    return
+                }
+                pendingPersistBots = null
+                pending
+            }
+            try {
+                writeBotsToDisk(file, snapshot)
+            } catch (cancelled: CancellationException) {
+                synchronized(persistLock) { persistJob = null }
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w("SpecialistBotStore", "Could not persist specialist bots asynchronously", error)
+            }
+        }
+    }
+
+    private fun writeBotsToDisk(file: File, next: List<SpecialistBot>) {
+        val directory = file.absoluteFile.parentFile ?: throw IOException("Missing specialist bot directory")
+        Files.createDirectories(directory.toPath())
+        val payload = SpecialistBotJson.encodeToString(
+            PersistedSpecialistBotEnvelope.serializer(),
+            PersistedSpecialistBotEnvelope(bots = next),
+        )
+        val tmp = File.createTempFile("specialist-bots-", ".tmp", directory)
+        try {
+            tmp.outputStream().use { output ->
+                output.write(payload.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            tmp.delete()
+        }
     }
 
     private fun tryCommitReplyStateLocked(next: List<SpecialistBot>): Boolean = try {

@@ -53,10 +53,12 @@ import kotlin.time.Clock
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -82,6 +84,7 @@ import kotlinx.serialization.json.Json
 internal const val VIRTUAL_SCREEN_EXECUTOR = "virtual_screen"
 private const val TAG = "LocalAsyncTaskCoord"
 const val DEFAULT_MAX_CONCURRENT_LOCAL_TASKS = 3
+const val DEFAULT_MAX_RETAINED_TERMINAL_TASKS = 100
 
 enum class LocalTaskStatus(val wireValue: String) {
     QUEUED("queued"),
@@ -95,6 +98,9 @@ enum class LocalTaskStatus(val wireValue: String) {
 
     val isActiveOrQueued: Boolean
         get() = this == QUEUED || this == RUNNING
+
+    val isTerminal: Boolean
+        get() = this == COMPLETED || this == CANCELLED || this == FAILED || this == INTERRUPTED
 }
 
 @Serializable
@@ -171,6 +177,7 @@ internal class ManagedLocalTask(
  * - Enforces a bounded local concurrency cap (`maxConcurrentTasks`), queuing excess tasks
  *   with visible queued status until a slot opens.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class LocalAsyncTaskCoordinator(
     private val context: Context,
     private val appScope: CoroutineScope,
@@ -188,8 +195,14 @@ class LocalAsyncTaskCoordinator(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val personaLivingStatusGenerator: PersonaLivingStatusGenerator = PersonaLivingStatusGenerator(),
     private val agentSoulStore: AgentSoulStore? = null,
+    private val recoveryPersistDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
+    private val maxRetainedTerminalTasks: Int = DEFAULT_MAX_RETAINED_TERMINAL_TASKS,
 ) {
     private val slotLock = Any()
+    private val recoveryPersistLock = Any()
+    private var pendingRecoveryRecords: List<PersistedLocalTaskRecord>? = null
+    private var hasPendingRecoveryWrite = false
+    private var recoveryPersistJob: Job? = null
     private val tasksById = ConcurrentHashMap<String, ManagedLocalTask>()
     private val nodeIdToTaskId = ConcurrentHashMap<Uuid, String>()
     private val runIdToTaskId = ConcurrentHashMap<String, String>()
@@ -1177,6 +1190,9 @@ class LocalAsyncTaskCoordinator(
         if (selectedFollowupByConversation[task.conversationId.toString()] == task.taskId) {
             selectedFollowupByConversation.remove(task.conversationId.toString())
         }
+        if (task.status.isTerminal) {
+            synchronized(slotLock) { pruneExcessTerminalTasksLocked(excludeTaskId = task.taskId) }
+        }
         persistRecoverySnapshot()
         publishUiState()
 
@@ -1189,6 +1205,8 @@ class LocalAsyncTaskCoordinator(
             finishConversationKeepAliveIfIdle(task.conversationId)
             refreshConversationSessionJob(task.conversationId)
             task.settled.complete(Unit)
+            val pruned = synchronized(slotLock) { pruneExcessTerminalTasksLocked(excludeTaskId = task.taskId) }
+            if (pruned) publishUiState()
             launchReadyQueuedTasks()
             return
         }
@@ -1215,7 +1233,11 @@ class LocalAsyncTaskCoordinator(
         refreshConversationSessionJob(task.conversationId)
         task.settled.complete(Unit)
 
-        synchronized(slotLock) { runningTaskIds.remove(task.taskId) }
+        val pruned = synchronized(slotLock) {
+            runningTaskIds.remove(task.taskId)
+            pruneExcessTerminalTasksLocked(excludeTaskId = task.taskId)
+        }
+        if (pruned) publishUiState()
         launchReadyQueuedTasks()
     }
 
@@ -1361,6 +1383,9 @@ class LocalAsyncTaskCoordinator(
         }
         if (selectedFollowupByConversation[task.conversationId.toString()] == task.taskId) {
             selectedFollowupByConversation.remove(task.conversationId.toString())
+        }
+        if (task.status.isTerminal) {
+            synchronized(slotLock) { pruneExcessTerminalTasksLocked(excludeTaskId = task.taskId) }
         }
         persistRecoverySnapshot()
         publishUiState()
@@ -1664,7 +1689,7 @@ class LocalAsyncTaskCoordinator(
      * was killed by the OS is marked `INTERRUPTED` and projected at its anchor position.
      */
     suspend fun recoverInterruptedTasks() = withContext(NonCancellable) {
-        val records = readRecoverySnapshot()
+        val records = withContext(recoveryPersistDispatcher) { readRecoverySnapshot() }
         if (records.isEmpty()) return@withContext
         for (record in records) {
             val conversationId = runCatching { Uuid.parse(record.conversationId) }.getOrNull() ?: continue
@@ -1699,7 +1724,9 @@ class LocalAsyncTaskCoordinator(
                 Log.w(TAG, "recoverInterruptedTasks failed for ${record.taskId}", error)
             }
         }
-        runCatching { if (recoveryFile.exists()) recoveryFile.delete() }
+        withContext(recoveryPersistDispatcher) {
+            runCatching { if (recoveryFile.exists()) recoveryFile.delete() }
+        }
     }
 
     private suspend fun persistUserNode(conversationId: Uuid, userNode: MessageNode) {
@@ -1786,21 +1813,129 @@ class LocalAsyncTaskCoordinator(
         publishUiState(activeConversationId = conversationId.toString())
     }
 
+    internal data class RetentionStats(
+        val taskCount: Int,
+        val nodeIndexCount: Int,
+        val runIndexCount: Int,
+        val submissionMapCount: Int,
+        val submissionOrderCount: Int,
+    )
+
+    internal fun retentionStats(): RetentionStats = synchronized(slotLock) {
+        RetentionStats(
+            taskCount = tasksById.size,
+            nodeIndexCount = nodeIdToTaskId.size,
+            runIndexCount = runIdToTaskId.size,
+            submissionMapCount = submissionsById.size,
+            submissionOrderCount = submissionOrder.size,
+        )
+    }
+
+    private fun pruneExcessTerminalTasksLocked(excludeTaskId: String? = null): Boolean {
+        if (maxRetainedTerminalTasks < 0) return false
+        val terminalTasks = tasksById.values.filter { task ->
+            task.status.isTerminal &&
+                task.taskId !in runningTaskIds &&
+                task.taskId !in pausedRelayOwners
+        }
+        val excessCount = terminalTasks.size - maxRetainedTerminalTasks
+        if (excessCount <= 0) return false
+        val victims = terminalTasks
+            .asSequence()
+            .filter { it.taskId != excludeTaskId && it.settled.isCompleted }
+            .sortedBy { it.createdOrder }
+            .take(excessCount)
+            .toList()
+        if (victims.isEmpty()) return false
+        val victimIds = HashSet<String>(victims.size)
+        val victimSubmissionIds = HashSet<String>()
+        for (victim in victims) {
+            victimIds.add(victim.taskId)
+            tasksById.remove(victim.taskId)
+            nodeIdToTaskId.remove(victim.anchorUserNodeId, victim.taskId)
+            victim.runId?.let { runIdToTaskId.remove(it, victim.taskId) }
+            runIdToTaskId.remove(victim.taskId, victim.taskId)
+            for (followup in victim.followups) {
+                victimSubmissionIds.add(followup.submissionId)
+                submissionsById.remove(followup.submissionId)
+            }
+        }
+        runIdToTaskId.entries.removeIf { it.value in victimIds }
+        selectedFollowupByConversation.entries.removeIf { it.value in victimIds }
+        submissionsById.entries.removeIf { (subId, sub) ->
+            if (sub.targetWorkItemId in victimIds) {
+                victimSubmissionIds.add(subId)
+                true
+            } else {
+                false
+            }
+        }
+        if (victimSubmissionIds.isNotEmpty()) {
+            submissionOrder.removeAll(victimSubmissionIds)
+        }
+        return true
+    }
+
+    internal suspend fun awaitRecoverySnapshotFlushed() {
+        while (true) {
+            val active = synchronized(recoveryPersistLock) { recoveryPersistJob } ?: return
+            active.join()
+            val hasMore = synchronized(recoveryPersistLock) {
+                hasPendingRecoveryWrite || recoveryPersistJob?.isActive == true
+            }
+            if (!hasMore) return
+        }
+    }
+
     private fun persistRecoverySnapshot() {
-        runCatching {
-            val activeRecords = tasksById.values
-                .filter { it.status.isActiveOrQueued }
-                .sortedBy { it.createdOrder }
-                .map { task ->
-                    PersistedLocalTaskRecord(
-                        taskId = task.taskId,
-                        conversationId = task.conversationId.toString(),
-                        anchorUserNodeId = task.anchorUserNodeId.toString(),
-                        title = task.title,
-                        status = task.status.wireValue,
-                        runId = task.runId,
-                    )
+        val activeRecords = tasksById.values
+            .filter { it.status.isActiveOrQueued }
+            .sortedBy { it.createdOrder }
+            .map { task ->
+                PersistedLocalTaskRecord(
+                    taskId = task.taskId,
+                    conversationId = task.conversationId.toString(),
+                    anchorUserNodeId = task.anchorUserNodeId.toString(),
+                    title = task.title,
+                    status = task.status.wireValue,
+                    runId = task.runId,
+                )
+            }
+        synchronized(recoveryPersistLock) {
+            pendingRecoveryRecords = activeRecords
+            hasPendingRecoveryWrite = true
+            if (recoveryPersistJob?.isActive == true) return
+            recoveryPersistJob = appScope.launch(recoveryPersistDispatcher) {
+                drainRecoverySnapshotQueue()
+            }
+        }
+    }
+
+    private fun drainRecoverySnapshotQueue() {
+        while (true) {
+            val records = synchronized(recoveryPersistLock) {
+                if (!hasPendingRecoveryWrite) {
+                    recoveryPersistJob = null
+                    return
                 }
+                val snapshot = pendingRecoveryRecords.orEmpty()
+                pendingRecoveryRecords = null
+                hasPendingRecoveryWrite = false
+                snapshot
+            }
+            try {
+                writeRecoverySnapshotToDisk(records)
+            } catch (cancelled: CancellationException) {
+                synchronized(recoveryPersistLock) { recoveryPersistJob = null }
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w(TAG, "persistRecoverySnapshot failed", error)
+            }
+        }
+    }
+
+    private fun writeRecoverySnapshotToDisk(activeRecords: List<PersistedLocalTaskRecord>) {
+        runCatching {
             if (activeRecords.isEmpty()) {
                 if (recoveryFile.exists()) recoveryFile.delete()
             } else {

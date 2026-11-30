@@ -3,7 +3,10 @@ package app.amber.feature.macgateway
 import app.amber.agent.data.db.dao.ProactiveCardDao
 import app.amber.ai.ui.MessageReplyTo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
 /**
@@ -40,9 +43,12 @@ class CloudProactiveRepository internal constructor(
     )
 
     fun cards(gatewayId: String, deviceId: String): Flow<List<ProactiveCard>> =
-        dao.observeForGateway(gatewayId, deviceId).map { entities ->
-            entities.mapNotNull(ProactiveCard::fromEntityOrNull)
-        }
+        dao.observeForGateway(gatewayId, deviceId)
+            .map { entities ->
+                entities.mapNotNull(ProactiveCard::fromEntityOrNull)
+            }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
 
     /**
      * Loads a proactive signal detail: local Room cache first, falling back to

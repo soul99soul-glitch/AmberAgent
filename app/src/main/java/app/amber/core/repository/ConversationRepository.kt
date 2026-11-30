@@ -76,6 +76,7 @@ class ConversationRepository(
                     conversationEntityToConversation(entity, emptyList())
                 }
             }
+            .flowOn(Dispatchers.Default)
     }
 
     /** All conversation rows needed by list surfaces, without loading the nodes JSON column. */
@@ -107,6 +108,7 @@ class ConversationRepository(
                     conversationEntityToConversation(entity, emptyList())
                 }
             }
+            .flowOn(Dispatchers.Default)
     }
 
     fun searchConversationsPaging(titleKeyword: String): Flow<PagingData<Conversation>> = Pager(
@@ -184,7 +186,9 @@ class ConversationRepository(
             startIndex = startIndex.coerceAtLeast(0),
             endIndex = endIndex.coerceAtLeast(0),
         )
-        return decodeMessageNodeEntities(entities)
+        return withContext(Dispatchers.Default) {
+            decodeMessageNodeEntities(entities)
+        }
     }
 
     suspend fun getConversationNodeIndex(
@@ -308,6 +312,64 @@ class ConversationRepository(
             messageNodeDAO.deleteByConversation(conversation.id.toString())
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
             messageFtsManager.indexConversationInTransaction(conversation)
+        }
+    }
+
+    suspend fun upsertConversationDirtyNodes(
+        conversation: Conversation,
+        dirtyNodes: List<IndexedMessageNode>,
+        ftsNodes: List<MessageNode> = emptyList(),
+        ftsDeleteNodeIds: Collection<String> = emptyList(),
+    ) {
+        val conversationId = conversation.id.toString()
+        val encoded = withContext(Dispatchers.Default) {
+            require(dirtyNodes.none { entry -> entry.node.messages.any { message -> message.hasBase64Part() } })
+            val entity = ConversationEntity(
+                id = conversationId,
+                title = conversation.title,
+                nodes = "[]",
+                createAt = conversation.createAt.toEpochMilli(),
+                updateAt = conversation.updateAt.toEpochMilli(),
+                assistantId = conversation.assistantId.toString(),
+                chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions),
+                isPinned = conversation.isPinned,
+                autoApproveToolCalls = conversation.autoApproveToolCalls,
+            )
+            val nodeEntities = dirtyNodes.map { (nodeIndex, node) ->
+                MessageNodeEntity(
+                    id = node.id.toString(),
+                    conversationId = conversationId,
+                    nodeIndex = nodeIndex,
+                    messages = JsonInstant.encodeToString(
+                        node.messages.withSettledCredentialsRedacted().withUnapprovedCredentialsWithheld()
+                    ),
+                    selectIndex = node.selectIndex,
+                )
+            }
+            val nodeStats = dirtyNodes.map { (_, node) -> node.toNodeStat(conversationId) }
+            val dayStats = dirtyNodes.flatMap { (_, node) -> node.toDayStats() }
+            DirtyNodesWritePayload(entity, nodeEntities, nodeStats, dayStats)
+        }
+        database.withTransaction {
+            conversationDAO.updatePreservingCouncilState(encoded.conversationEntity)
+            if (encoded.nodeEntities.isNotEmpty()) {
+                messageNodeDAO.insertAll(encoded.nodeEntities)
+                messageStatsDAO.insertNodeStats(encoded.nodeStats)
+                if (encoded.dayStats.isNotEmpty()) {
+                    messageStatsDAO.insertDayStats(encoded.dayStats)
+                }
+            }
+            if (ftsDeleteNodeIds.isNotEmpty()) {
+                messageFtsManager.deleteNodeIdsInTransaction(ftsDeleteNodeIds)
+            }
+            if (ftsNodes.isNotEmpty()) {
+                messageFtsManager.insertNodesInTransaction(
+                    conversationId = conversationId,
+                    title = conversation.title,
+                    updateAt = conversation.updateAt,
+                    nodes = ftsNodes,
+                )
+            }
         }
     }
 
@@ -512,6 +574,7 @@ class ConversationRepository(
                     conversationEntityToConversation(entity, emptyList())
                 }
             }
+            .flowOn(Dispatchers.Default)
     }
 
     suspend fun togglePinStatus(conversationId: Uuid) {
@@ -699,4 +762,16 @@ data class ConversationWindow(
     val conversation: Conversation,
     val totalNodeCount: Int,
     val oldestLoadedIndex: Int,
+)
+
+data class IndexedMessageNode(
+    val nodeIndex: Int,
+    val node: MessageNode,
+)
+
+private data class DirtyNodesWritePayload(
+    val conversationEntity: ConversationEntity,
+    val nodeEntities: List<MessageNodeEntity>,
+    val nodeStats: List<MessageNodeStatEntity>,
+    val dayStats: List<MessageDayStatEntity>,
 )

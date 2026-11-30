@@ -1180,4 +1180,33 @@ class AgentSoulSyncAndToolsTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun asyncPersistOffloadsDiskWriteAndCoalescesFinalSoulState() = runBlocking {
+        val tempDir = Files.createTempDirectory("agent_soul_async_test").toFile()
+        try {
+            val storageFile = File(tempDir, "agent_soul_state.json")
+            var now = 1_000L
+            val store = AgentSoulStore(
+                storageFile = storageFile,
+                clock = {
+                    now += 10L
+                    now
+                },
+                asyncPersist = true,
+            )
+            for (i in 1..15) {
+                store.update(displayName = "异步角色-$i", tagline = "签名-$i")
+            }
+            assertEquals("异步角色-15", store.state.value.displayName)
+            store.awaitFlushed()
+
+            val reloaded = AgentSoulStore(storageFile = storageFile)
+            assertEquals("异步角色-15", reloaded.state.value.displayName)
+            assertEquals("签名-15", reloaded.state.value.tagline)
+            assertEquals(8, reloaded.state.value.history.size)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

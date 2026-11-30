@@ -1,11 +1,21 @@
 package app.amber.feature.prompts
 
 import android.content.Context
+import android.util.Log
+import androidx.compose.runtime.Immutable
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -17,6 +27,7 @@ private val AgentSoulJson = Json {
 /**
  * Snapshot entry in the `AgentSoulState.history` list (C-SOUL-V1.1 contract).
  */
+@Immutable
 @Serializable
 data class AgentSoulSnapshot(
     val id: String,
@@ -35,6 +46,7 @@ data class AgentSoulSnapshot(
  * [revision] strictly represents the authoritative server revision received from the paired gateway
  * and is never incremented by local edits.
  */
+@Immutable
 @Serializable
 data class AgentSoulState(
     val revision: Long = 0L,
@@ -70,6 +82,7 @@ data class AgentSoulPutRequest(
  * (`409 soul_revision_conflict`, first-connect remote exists, or foreign-gateway origin).
  * Stored separately from [AgentSoulState.history] so remote pulls never overwrite it.
  */
+@Immutable
 @Serializable
 data class AgentSoulDraft(
     val displayName: String = AgentSoulStore.DEFAULT_DISPLAY_NAME,
@@ -121,22 +134,35 @@ private data class PersistedAgentSoulEnvelope(
  * - [applyRemoteSoul] and [applyConflictAndBackup] NEVER set `pendingPush` and NEVER fire
  *   [localMutationListener], preventing echo/loop `PUT` calls (I1).
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AgentSoulStore(
     private val storageFile: File? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
     onLocalMutation: ((AgentSoulState) -> Unit)? = null,
+    private val asyncPersist: Boolean = false,
+    persistDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
 ) {
     constructor(
         context: Context,
         clock: () -> Long = { System.currentTimeMillis() },
         onLocalMutation: ((AgentSoulState) -> Unit)? = null,
+        asyncPersist: Boolean = true,
     ) : this(
-        storageFile = File(File(context.filesDir, "agent_soul").apply { mkdirs() }, "agent_soul_state.json"),
+        storageFile = File(File(context.filesDir, "agent_soul"), "agent_soul_state.json"),
         clock = clock,
         onLocalMutation = onLocalMutation,
+        asyncPersist = asyncPersist,
     )
 
     private val lock = Any()
+    private val persistLock = Any()
+    private val persistScope: CoroutineScope? = if (asyncPersist && storageFile != null) {
+        CoroutineScope(SupervisorJob() + persistDispatcher)
+    } else {
+        null
+    }
+    private var pendingPersistEnvelope: PersistedAgentSoulEnvelope? = null
+    private var persistJob: Job? = null
 
     @Volatile
     private var localMutationListener: ((AgentSoulState) -> Unit)? = onLocalMutation
@@ -845,20 +871,70 @@ class AgentSoulStore(
         }.getOrElse { PersistedAgentSoulEnvelope() }
     }
 
+    internal suspend fun awaitFlushed() {
+        while (true) {
+            val active = synchronized(persistLock) { persistJob } ?: return
+            active.join()
+            val hasMore = synchronized(persistLock) { pendingPersistEnvelope != null || persistJob?.isActive == true }
+            if (!hasMore) return
+        }
+    }
+
     private fun persistLocked() {
         val file = storageFile ?: return
+        val envelope = PersistedAgentSoulEnvelope(
+            state = _state.value,
+            localRevision = _localRevision,
+            syncedRevision = _syncedRevision,
+            pendingPush = _pendingPush,
+            syncedGatewayId = _syncedGatewayId,
+            originGatewayId = _originGatewayId,
+            conflictBackup = _topConflictBackup,
+            gatewayStates = _gatewayStates.toMap(),
+        )
+        if (asyncPersist) {
+            enqueuePersist(file, envelope)
+            return
+        }
+        writeEnvelopeToDisk(file, envelope)
+    }
+
+    private fun enqueuePersist(file: File, envelope: PersistedAgentSoulEnvelope) {
+        val scope = persistScope ?: return
+        synchronized(persistLock) {
+            pendingPersistEnvelope = envelope
+            if (persistJob?.isActive == true) return
+            persistJob = scope.launch {
+                drainPersistQueue(file)
+            }
+        }
+    }
+
+    private fun drainPersistQueue(file: File) {
+        while (true) {
+            val snapshot = synchronized(persistLock) {
+                val pending = pendingPersistEnvelope
+                if (pending == null) {
+                    persistJob = null
+                    return
+                }
+                pendingPersistEnvelope = null
+                pending
+            }
+            try {
+                writeEnvelopeToDisk(file, snapshot)
+            } catch (cancelled: CancellationException) {
+                synchronized(persistLock) { persistJob = null }
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w(TAG, "Could not persist agent soul asynchronously", error)
+            }
+        }
+    }
+
+    private fun writeEnvelopeToDisk(file: File, envelope: PersistedAgentSoulEnvelope) {
         runCatching {
             file.parentFile?.mkdirs()
-            val envelope = PersistedAgentSoulEnvelope(
-                state = _state.value,
-                localRevision = _localRevision,
-                syncedRevision = _syncedRevision,
-                pendingPush = _pendingPush,
-                syncedGatewayId = _syncedGatewayId,
-                originGatewayId = _originGatewayId,
-                conflictBackup = _topConflictBackup,
-                gatewayStates = _gatewayStates.toMap(),
-            )
             val payload = AgentSoulJson.encodeToString(
                 PersistedAgentSoulEnvelope.serializer(),
                 envelope,
@@ -873,6 +949,7 @@ class AgentSoulStore(
     }
 
     companion object {
+        private const val TAG = "AgentSoulStore"
         const val DEFAULT_DISPLAY_NAME = "Amber"
         const val MAX_HISTORY = 8
         const val MAX_NAME_LENGTH = 64

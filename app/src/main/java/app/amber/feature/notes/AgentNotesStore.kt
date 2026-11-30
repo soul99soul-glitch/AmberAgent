@@ -2,14 +2,23 @@ package app.amber.feature.notes
 
 import android.content.Context
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import java.io.File
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -35,6 +44,7 @@ enum class AgentNoteSourceKind(val wireValue: String) {
     BOT_NOTE("bot_note"),
 }
 
+@Immutable
 @Serializable
 data class AgentNoteItem(
     val id: String,
@@ -52,6 +62,7 @@ data class AgentNoteItem(
     val sourceKind: AgentNoteSourceKind = AgentNoteSourceKind.BOT_NOTE,
 )
 
+@Immutable
 data class AgentNotesState(
     val notes: List<AgentNoteItem> = emptyList(),
     val pinnedCloudSignalIds: Set<String> = emptySet(),
@@ -75,23 +86,33 @@ private data class PersistedAgentNotesEnvelope(
  * read / pin / archive overrides for projected Cloud Proactive cards so archived items never
  * resurrect across restarts.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AgentNotesStore(
     private val storageFile: File? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val idGenerator: () -> String = { Uuid.random().toString() },
+    private val asyncPersist: Boolean = false,
+    persistDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
 ) {
     constructor(
         context: Context,
         clock: () -> Long = { System.currentTimeMillis() },
+        asyncPersist: Boolean = true,
     ) : this(
-        storageFile = File(
-            File(context.filesDir, DIRECTORY_NAME).apply { mkdirs() },
-            FILE_NAME,
-        ),
+        storageFile = File(File(context.filesDir, DIRECTORY_NAME), FILE_NAME),
         clock = clock,
+        asyncPersist = asyncPersist,
     )
 
     private val lock = Any()
+    private val persistLock = Any()
+    private val persistScope: CoroutineScope? = if (asyncPersist && storageFile != null) {
+        CoroutineScope(SupervisorJob() + persistDispatcher)
+    } else {
+        null
+    }
+    private var pendingPersistState: AgentNotesState? = null
+    private var persistJob: Job? = null
     private val _state: MutableStateFlow<AgentNotesState>
     val state: StateFlow<AgentNotesState>
 
@@ -266,44 +287,94 @@ class AgentNotesStore(
         }
     }
 
+    internal suspend fun awaitFlushed() {
+        while (true) {
+            val active = synchronized(persistLock) { persistJob } ?: return
+            active.join()
+            val hasMore = synchronized(persistLock) { pendingPersistState != null || persistJob?.isActive == true }
+            if (!hasMore) return
+        }
+    }
+
     private fun commitLocked(next: AgentNotesState) {
-        storageFile?.let { file ->
-            val directory = file.absoluteFile.parentFile ?: throw IOException("Missing agent notes directory")
-            Files.createDirectories(directory.toPath())
-            val payload = AgentNotesJson.encodeToString(
-                PersistedAgentNotesEnvelope.serializer(),
-                PersistedAgentNotesEnvelope(
-                    notes = next.notes,
-                    pinnedCloudSignalIds = next.pinnedCloudSignalIds.toList(),
-                    readCloudSignalIds = next.readCloudSignalIds.toList(),
-                    archivedCloudSignalIds = next.archivedCloudSignalIds.toList(),
-                ),
-            )
-            val tmp = File.createTempFile("agent-notes-", ".tmp", directory)
-            try {
-                tmp.outputStream().use { output ->
-                    output.write(payload.toByteArray(Charsets.UTF_8))
-                    output.fd.sync()
-                }
-                try {
-                    Files.move(
-                        tmp.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                } catch (_: AtomicMoveNotSupportedException) {
-                    Files.move(
-                        tmp.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                }
-            } finally {
-                tmp.delete()
+        if (asyncPersist) {
+            _state.value = next
+            enqueuePersist(next)
+            return
+        }
+        storageFile?.let { file -> writeStateToDisk(file, next) }
+        _state.value = next
+    }
+
+    private fun enqueuePersist(next: AgentNotesState) {
+        val scope = persistScope ?: return
+        val file = storageFile ?: return
+        synchronized(persistLock) {
+            pendingPersistState = next
+            if (persistJob?.isActive == true) return
+            persistJob = scope.launch {
+                drainPersistQueue(file)
             }
         }
-        _state.value = next
+    }
+
+    private fun drainPersistQueue(file: File) {
+        while (true) {
+            val snapshot = synchronized(persistLock) {
+                val pending = pendingPersistState
+                if (pending == null) {
+                    persistJob = null
+                    return
+                }
+                pendingPersistState = null
+                pending
+            }
+            try {
+                writeStateToDisk(file, snapshot)
+            } catch (cancelled: CancellationException) {
+                synchronized(persistLock) { persistJob = null }
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w(TAG, "Could not persist agent notes asynchronously", error)
+            }
+        }
+    }
+
+    private fun writeStateToDisk(file: File, next: AgentNotesState) {
+        val directory = file.absoluteFile.parentFile ?: throw IOException("Missing agent notes directory")
+        Files.createDirectories(directory.toPath())
+        val payload = AgentNotesJson.encodeToString(
+            PersistedAgentNotesEnvelope.serializer(),
+            PersistedAgentNotesEnvelope(
+                notes = next.notes,
+                pinnedCloudSignalIds = next.pinnedCloudSignalIds.toList(),
+                readCloudSignalIds = next.readCloudSignalIds.toList(),
+                archivedCloudSignalIds = next.archivedCloudSignalIds.toList(),
+            ),
+        )
+        val tmp = File.createTempFile("agent-notes-", ".tmp", directory)
+        try {
+            tmp.outputStream().use { output ->
+                output.write(payload.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            tmp.delete()
+        }
     }
 
     companion object {

@@ -67,7 +67,7 @@ val appModule = module {
         AgentNotesStore(context = get<Context>())
     }
 
-    single { AgentPersonaAvatarStore(get()) }
+    single { AgentPersonaAvatarStore(get(), get<AppScope>()) }
 
     single {
         ProactiveDeliveryReceipts(

@@ -25,14 +25,18 @@ import app.amber.feature.prompts.AgentSoulState
 import app.amber.feature.prompts.AgentSoulStore
 import com.google.firebase.messaging.FirebaseMessaging
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainCoroutineDispatcher
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -344,6 +348,7 @@ class MacGatewayRepository(
     onProactiveCard: (suspend (ProactiveCardEntity) -> Unit)? = null,
     private val endpointRole: GatewayEndpointRole = GatewayEndpointRole.CLOUD,
     private val root: MacGatewayRepository? = null,
+    private val backgroundDispatcher: CoroutineDispatcher? = null,
 ) {
     data class State(
         val loaded: Boolean = false,
@@ -397,6 +402,13 @@ class MacGatewayRepository(
     private val _connectionGeneration = MutableStateFlow(0L)
     val connectionGeneration: StateFlow<Long> = _connectionGeneration.asStateFlow()
 
+    private val effectiveBackgroundDispatcher: CoroutineDispatcher =
+        backgroundDispatcher ?: resolveBackgroundDispatcher(appScope)
+    private val backgroundScope: CoroutineScope = CoroutineScope(
+        appScope.coroutineContext + SupervisorJob(appScope.coroutineContext[Job]) + effectiveBackgroundDispatcher,
+    )
+
+    private val legacyMigrationDone = CompletableDeferred<Unit>()
     private val ready = CompletableDeferred<Unit>()
 
     @Volatile
@@ -426,6 +438,7 @@ class MacGatewayRepository(
             onProactiveCard = onProactiveCard,
             endpointRole = GatewayEndpointRole.MAC,
             root = this,
+            backgroundDispatcher = backgroundDispatcher,
         )
     }
 
@@ -446,7 +459,7 @@ class MacGatewayRepository(
         agentSoulStore?.let { store ->
             AgentSoulCloudSyncCoordinator(
                 store = store,
-                scope = appScope,
+                scope = backgroundScope,
                 targetProvider = { activeSoulSyncTarget() },
                 onAuthFailure = { rejectedClient, error ->
                     forget(rejectedClient, error)
@@ -459,7 +472,7 @@ class MacGatewayRepository(
             MemoryCloudSyncCoordinator(
                 repository = repo,
                 stateStore = memorySyncStateStore,
-                scope = appScope,
+                scope = backgroundScope,
                 targetProvider = { activeMemorySyncTarget() },
                 onAuthFailure = { rejectedClient, error ->
                     forget(rejectedClient, error)
@@ -499,7 +512,7 @@ class MacGatewayRepository(
         onMemoryRev = { rev, source ->
             memorySyncCoordinator?.onRemoteMemoryRev(rev, source)
         },
-        persistScope = appScope,
+        persistScope = backgroundScope,
     )
 
     init {
@@ -515,7 +528,7 @@ class MacGatewayRepository(
             }
         }
 
-        appScope.launch {
+        backgroundScope.launch {
             var previousForeground = isForeground.value
             isForeground.collect { foreground ->
                 if (foreground == previousForeground) return@collect
@@ -523,13 +536,13 @@ class MacGatewayRepository(
                 if (foreground) {
                     requestImmediatePoll(REASON_FOREGROUND)
                     if (soulSyncCoordinator != null) {
-                        appScope.launch {
+                        backgroundScope.launch {
                             ready.await()
                             soulSyncCoordinator.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_FOREGROUND)
                         }
                     }
                     if (memorySyncCoordinator != null) {
-                        appScope.launch {
+                        backgroundScope.launch {
                             ready.await()
                             memorySyncCoordinator.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_FOREGROUND)
                         }
@@ -544,9 +557,18 @@ class MacGatewayRepository(
             registerSoulNetworkRecoveryObserver()
         }
 
-        appScope.launch {
-            if (root == null) migrateLegacyConnection() else root.ready.await()
-            val prefs = dataStore.data.first()
+        backgroundScope.launch {
+            val prefs = if (root == null) {
+                val initialPrefs = dataStore.data.first()
+                val migrated = migrateLegacyConnectionIfNeeded(initialPrefs)
+                legacyMigrationDone.complete(Unit)
+                // Launch MAC slot initialization in parallel with CLOUD token/coordinator restore.
+                slot(GatewayEndpointRole.MAC)
+                if (migrated) dataStore.data.first() else initialPrefs
+            } else {
+                root.legacyMigrationDone.await()
+                dataStore.data.first()
+            }
             val connection = decodeConnection(prefs[connectionKey])?.copy(role = endpointRole)
             val legacyToken = prefs[legacyTokenKey]?.takeIf { it.isNotBlank() }
             val token = connection?.let {
@@ -575,23 +597,25 @@ class MacGatewayRepository(
                 cloudMemorySyncEnabled = memorySyncEnabled,
             )
             ready.complete(Unit)
-            if (root == null) slot(GatewayEndpointRole.MAC)
             reconcileCloudPolling()
             if (activeConnection != null) {
                 soulSyncCoordinator?.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_COLD_START)
                 memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_COLD_START)
             }
         }.invokeOnCompletion { failure ->
-            if (failure != null) ready.completeExceptionally(failure)
+            if (failure != null) {
+                legacyMigrationDone.completeExceptionally(failure)
+                ready.completeExceptionally(failure)
+            }
         }
     }
 
-    private suspend fun migrateLegacyConnection() {
-        val prefs = dataStore.data.first()
-        val connection = decodeConnection(prefs[connectionKey]) ?: return
+    private suspend fun migrateLegacyConnectionIfNeeded(prefs: Preferences): Boolean {
+        val connection = decodeConnection(prefs[connectionKey]) ?: return false
         val role = connection.role ?: GatewayEndpointRole.inferLegacy(connection.name, connection.addrs)
-        if (role == GatewayEndpointRole.CLOUD) return
+        if (role == GatewayEndpointRole.CLOUD) return false
         val mac = slot(GatewayEndpointRole.MAC)
+        var migrated = false
         dataStore.edit {
             if (it[mac.connectionKey] != null) return@edit
             it[mac.connectionKey] = encodeConnection(connection.copy(role = role))
@@ -600,7 +624,9 @@ class MacGatewayRepository(
             it[dialogueEnabledKey]?.let { enabled -> it[mac.dialogueEnabledKey] = enabled }
             it[dialogueStateKey]?.let { dialogue -> it[mac.dialogueStateKey] = dialogue }
             clearPairing(it)
+            migrated = true
         }
+        return migrated
     }
 
     suspend fun pair(payload: MacGatewayPairingPayload) {
@@ -741,7 +767,7 @@ class MacGatewayRepository(
     }
 
     fun bindActiveConversation(conversationId: String, expectedConnectionGeneration: Long? = null) {
-        appScope.launch {
+        backgroundScope.launch {
             ready.await()
             pairingMutex.withLock {
                 if (_selectedDialogueRole.value != endpointRole) return@launch
@@ -753,7 +779,7 @@ class MacGatewayRepository(
     }
 
     fun selectFollowupTarget(workItemId: String?, expectedConnectionGeneration: Long? = null) {
-        appScope.launch {
+        backgroundScope.launch {
             ready.await()
             cloudCoordinator.selectFollowupTarget(workItemId, expectedConnectionGeneration)
         }
@@ -995,7 +1021,7 @@ class MacGatewayRepository(
 
     /** Reconciles `/v2/soul` (e.g. on foreground connect or opening the「形象人设」panel). */
     fun syncSoulWithCloud() {
-        appScope.launch {
+        backgroundScope.launch {
             ready.await()
             soulSyncCoordinator?.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_SYNC_ONCE)
         }
@@ -1003,7 +1029,7 @@ class MacGatewayRepository(
 
     /** Triggers a C-MEM-V1 bidirectional memory sync against the paired cloud gateway. */
     fun syncMemoryWithCloud() {
-        appScope.launch {
+        backgroundScope.launch {
             ready.await()
             memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_MANUAL)
         }
@@ -1022,7 +1048,7 @@ class MacGatewayRepository(
             conn.gatewayId
         } ?: return false
         if (enabled && _state.value.connection?.gatewayId == gatewayId) {
-            appScope.launch {
+            backgroundScope.launch {
                 memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_TOGGLE_ENABLED)
             }
         }
@@ -1042,7 +1068,7 @@ class MacGatewayRepository(
     internal fun onNetworkAvailableForSoulSync() {
         val coordinator = soulSyncCoordinator
         if (coordinator != null && coordinator.hasPendingPush()) {
-            appScope.launch {
+            backgroundScope.launch {
                 ready.await()
                 coordinator.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
             }
@@ -1052,7 +1078,7 @@ class MacGatewayRepository(
 
     internal fun onNetworkAvailableForMemorySync() {
         val coordinator = memorySyncCoordinator ?: return
-        appScope.launch {
+        backgroundScope.launch {
             ready.await()
             coordinator.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
         }
@@ -1235,7 +1261,7 @@ class MacGatewayRepository(
     fun onNewPushToken() {
         GatewayEndpointRole.entries.forEach { role ->
             val slot = slot(role)
-            appScope.launch {
+            backgroundScope.launch {
                 val client = slot.activeClient() ?: return@launch
                 runCatching { slot.uploadPushToken(client) }
                     .onFailure { Log.w(TAG, "push token refresh upload failed") }
@@ -1301,7 +1327,7 @@ class MacGatewayRepository(
         synchronized(pollLock) {
             if (cloudPollJob?.isActive == true) return
             lateinit var launched: Job
-            launched = appScope.launch {
+            launched = backgroundScope.launch {
                 try {
                     ready.await()
                     runPollLoop()
@@ -1326,7 +1352,7 @@ class MacGatewayRepository(
 
     private suspend fun runPollLoop() {
         var lastPollAtMs: Long? = null
-        while (appScope.isActive) {
+        while (backgroundScope.isActive) {
             val requestedImmediate = immediatePollRequested.getAndSet(false)
             val forceWhenDisabled = immediatePollForceWhenDisabled.getAndSet(false)
             val state = _state.value
@@ -1648,6 +1674,20 @@ class MacGatewayRepository(
     private companion object {
         const val TAG = "MacGateway"
         const val REASON_FOREGROUND = "foreground"
+
+        fun resolveBackgroundDispatcher(appScope: CoroutineScope): CoroutineDispatcher {
+            val interceptor = appScope.coroutineContext[ContinuationInterceptor]
+            return if (interceptor is CoroutineDispatcher &&
+                interceptor !is MainCoroutineDispatcher &&
+                interceptor !== Dispatchers.Unconfined
+            ) {
+                // Keep injected TestDispatcher (virtual clock) or explicit background dispatchers in tests.
+                interceptor
+            } else {
+                Dispatchers.IO
+            }
+        }
+
         fun decodeConnection(raw: String?): MacGatewayConnection? =
             raw?.let { runCatching { MacGatewayJson.decodeFromString<MacGatewayConnection>(it) }.getOrNull() }
 

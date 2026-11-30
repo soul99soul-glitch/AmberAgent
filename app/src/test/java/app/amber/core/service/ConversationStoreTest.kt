@@ -387,6 +387,68 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         assertNull(fixture.store.getConversationFlowOrNull(idleId))
     }
 
+    @Test
+    fun `incremental dirty node persistence updates edited and appended nodes and indexes deferred FTS`() = runBlocking {
+        val fixture = fixture()
+        val original = conversation(100)
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(original.id)
+        val flow = fixture.store.getConversationFlow(original.id)
+        val fts = MessageFtsManager(database)
+
+        // 1. Append a new user node -> uses incremental dirty-node path and indexes FTS.
+        val userNode = MessageNode.of(UIMessage.user("IncrementalAlpha"))
+        fixture.store.appendUserNode(original.id, userNode)
+        assertEquals(1, fixture.store.incrementalPersistCount.get())
+        assertEquals(userNode.id.toString(), fts.findNodeIdForMessage(original.id.toString(), userNode.currentMessage.id.toString()))
+
+        // 2. Streaming checkpoint with indexFts=false persists node without FTS yet, then final indexFts=true indexes it.
+        val assistantMsg = UIMessage.assistant("StreamedBetaToken")
+        val assistantNode = MessageNode.of(assistantMsg)
+        val withAssistant = flow.value.copy(messageNodes = flow.value.messageNodes + assistantNode)
+        fixture.store.updateConversation(original.id, withAssistant)
+        fixture.store.persistConversationWindow(original.id, withAssistant, indexFts = false)
+        assertEquals(2, fixture.store.incrementalPersistCount.get())
+        assertNull(fts.findNodeIdForMessage(original.id.toString(), assistantMsg.id.toString()))
+
+        // Finalize with identical node content: deferred FTS tracking must still index assistantNode.
+        fixture.store.persistConversationWindow(original.id, withAssistant, indexFts = true)
+        assertEquals(3, fixture.store.incrementalPersistCount.get())
+        assertEquals(assistantNode.id.toString(), fts.findNodeIdForMessage(original.id.toString(), assistantMsg.id.toString()))
+
+        val persisted = fixture.repo.getConversationById(original.id)!!
+        assertEquals(102, persisted.messageNodes.size)
+        assertEquals(original.messageNodes.take(20), persisted.messageNodes.take(20))
+        assertEquals(userNode, persisted.messageNodes[100])
+        assertEquals(assistantNode, persisted.messageNodes[101])
+    }
+
+    @Test
+    fun `prewarmed older timeline page hands off once to loadOlderTimelinePage and clears cache`() = runBlocking {
+        val fixture = fixture()
+        val original = conversation(160)
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(original.id)
+        assertEquals(80, fixture.store.getTimelineLoadStateFlow(original.id).value.oldestLoadedIndex)
+
+        val prewarmed = fixture.store.readOlderTimelinePageForPrewarm(original.id)
+        assertEquals(40, prewarmed.size)
+        assertEquals(original.messageNodes.subList(40, 80), prewarmed)
+
+        val hasMoreAfterFirst = fixture.store.loadOlderTimelinePage(original.id)
+        assertTrue(hasMoreAfterFirst)
+        assertEquals(1, fixture.store.prewarmHandoffHitCount.get())
+        assertEquals(40, fixture.store.getTimelineLoadStateFlow(original.id).value.oldestLoadedIndex)
+        assertEquals(120, fixture.store.getConversationFlow(original.id).value.messageNodes.size)
+
+        // Second page without prewarm reads from DB directly without reusing the consumed cache entry.
+        val hasMoreAfterSecond = fixture.store.loadOlderTimelinePage(original.id)
+        assertFalse(hasMoreAfterSecond)
+        assertEquals(1, fixture.store.prewarmHandoffHitCount.get())
+        assertEquals(0, fixture.store.getTimelineLoadStateFlow(original.id).value.oldestLoadedIndex)
+        assertEquals(original.messageNodes, fixture.store.getConversationFlow(original.id).value.messageNodes)
+    }
+
     private fun fixture(
         scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         settings: MutableStateFlow<Settings> = MutableStateFlow(Settings()),
