@@ -38,11 +38,15 @@ import app.amber.core.service.PendingMessageQueue
 import app.amber.core.service.PendingUserMessageDisplayCopy
 import app.amber.core.service.tools.RunToolCatalogFactory
 import app.amber.feature.bot.BotCollaborationCoordinator
+import app.amber.feature.bot.CRON_SPECIALIST_BOT_ID_METADATA_KEY
+import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.bot.buildSpecialistBotSystemPrompt
 import app.amber.feature.bot.extractRelayHopFromMessages
 import app.amber.feature.prompts.AgentSoulStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.uuid.Uuid
 
 class ChatSessionResolverImpl(
@@ -160,27 +164,13 @@ class ChatSessionResolverImpl(
             }
         }
 
-        val specialistBot = specialistBotStore?.findByConversationId(conversationId.toString())
-        val effectiveSettings = if (specialistBot != null) {
-            val mainPersonaName = agentSoulStore?.state?.value?.displayName
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: AgentSoulStore.DEFAULT_DISPLAY_NAME
-            val specialistPrompt = buildSpecialistBotSystemPrompt(
-                bot = specialistBot,
-                mainPersonaName = mainPersonaName,
-            )
-            settings.copy(
-                systemPrompt = listOf(settings.systemPrompt, specialistPrompt)
-                    .filter { it.isNotBlank() }
-                    .joinToString("\n\n"),
-            )
-        } else {
-            settings
+        val specialistBot = specialistBotStore?.resolveTurnBot(conversationId, messages)
+        val specialistPrompt = specialistBot?.let {
+            buildSpecialistBotSystemPrompt(it, agentSoulStore?.state?.value?.displayName.orEmpty())
         }
         val currentRelayHop = extractRelayHopFromMessages(messages)
         val botTools = botCollaborationCoordinator?.createToolsForConversation(
-            conversationId = conversationId,
+            conversationId = specialistBot?.let { Uuid.parse(it.conversationId) } ?: conversationId,
             currentHop = currentRelayHop,
         ).orEmpty()
 
@@ -194,7 +184,7 @@ class ChatSessionResolverImpl(
         val executionPolicy = app.amber.feature.runtime.ExecutionPolicy.permissive()
         val toolsStartedAt = if (perfEnabled) System.nanoTime() else 0L
         val tools = toolCatalogFactory.createKernelRunTools(
-            settings = effectiveSettings,
+            settings = settings,
             conversationId = conversationId,
             runId = runId,
             conversation = conversation,
@@ -220,7 +210,7 @@ class ChatSessionResolverImpl(
         }
 
         return ChatSession(
-            settings = effectiveSettings,
+            settings = settings,
             model = model,
             messages = messages,
             inputTransformers = buildList {
@@ -246,9 +236,22 @@ class ChatSessionResolverImpl(
             // orchestration) — always present on the chat path; the durable
             // parts self-gate on the runtime flags.
             hooks = hooks,
+            specialistBotPrompt = specialistPrompt,
         )
     }
 
+}
+
+internal fun SpecialistBotStore.resolveTurnBot(
+    conversationId: Uuid,
+    messages: List<UIMessage>,
+): SpecialistBot? {
+    findByConversationId(conversationId.toString())?.let { return it }
+    val trigger = messages.lastOrNull { it.role == MessageRole.USER } ?: return null
+    val assignedId = trigger.parts.filterIsInstance<UIMessagePart.Text>().firstNotNullOfOrNull {
+        (it.metadata?.get(CRON_SPECIALIST_BOT_ID_METADATA_KEY) as? JsonPrimitive)?.contentOrNull
+    }
+    return findById(assignedId)
 }
 
 internal fun resolveMessagesForAnchoredTask(

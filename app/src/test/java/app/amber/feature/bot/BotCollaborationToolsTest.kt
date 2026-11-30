@@ -9,6 +9,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.MainAgentToolProfile
 import app.amber.core.service.describeToolActivityNaturally
+import app.amber.feature.chat.impl.resolveTurnBot
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.tools.TOOL_SEARCH_TOOL_NAME
 import app.amber.feature.tools.ToolExposureState
@@ -180,6 +181,37 @@ class BotCollaborationToolsTest {
         assertFalse(rejected["ok"]!!.jsonPrimitive.boolean)
         assertEquals("main_session_only", rejected["error"]!!.jsonPrimitive.content)
         assertEquals(1, botStore.list().size)
+    }
+
+    @Test
+    fun `scheduled turn takes the native assignment only from its own trigger`() {
+        val bot = botStore.create("日程助理", "管日程")
+        val cronId = Uuid.random()
+        val assigned = UIMessage(role = MessageRole.USER, parts = listOf(
+            UIMessagePart.Text("提醒", metadata = buildJsonObject { put(CRON_SPECIALIST_BOT_ID_METADATA_KEY, bot.id) }),
+        ))
+        assertEquals(bot, botStore.resolveTurnBot(cronId, listOf(assigned, UIMessage.assistant("好"))))
+        assertEquals(null, botStore.resolveTurnBot(cronId, listOf(assigned, UIMessage.user("unassigned"))))
+        assertEquals(bot, botStore.resolveTurnBot(Uuid.parse(bot.conversationId), listOf(UIMessage.user("hi"))))
+        botStore.delete(bot.id)
+        assertEquals(null, botStore.resolveTurnBot(cronId, listOf(assigned)))
+    }
+
+    @Test
+    fun `a specialist can share the display name of main and receives no impossible reply promise`() = runBlocking {
+        val bot = botStore.create("赵匡胤", "负责日程")
+        val send = coordinator.createToolsForConversation(mainConvId, currentHop = 1)
+            .single { it.name == BOT_SEND_MESSAGE_TOOL_NAME }
+        val response = parsePayload(send.execute(buildJsonObject {
+            put("target", bot.name)
+            put("message", "整理提醒")
+            put("reply_to_sender", true)
+        }))
+        assertTrue(response.getValue("ok").jsonPrimitive.boolean)
+        assertFalse(response.getValue("reply_to_sender").jsonPrimitive.boolean)
+        assertEquals(Uuid.parse(bot.conversationId), dispatcher.dispatches.single().targetConversationId)
+        val sent = dispatcher.dispatches.single().content.single() as UIMessagePart.Text
+        assertFalse(sent.text.contains("自动转告"))
     }
 
     @Test

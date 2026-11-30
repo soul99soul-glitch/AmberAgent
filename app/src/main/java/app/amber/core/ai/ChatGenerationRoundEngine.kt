@@ -90,7 +90,6 @@ class ChatGenerationRoundEngine(
     private val aiLoggingManager: AILoggingManager,
     private val conversationContextEngine: ConversationContextEngine,
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
-    private val specialistBotStore: app.amber.feature.bot.SpecialistBotStore? = null,
 ) : GenerationRoundEngine {
 
     override suspend fun generateRound(
@@ -142,7 +141,6 @@ class ChatGenerationRoundEngine(
             tools = tools,
             memoryContextPrompt = memoryContextPrompt,
             loopBudgetPrompt = loopBudgetPrompt,
-            conversation = conversation,
         )
         val system = systemParts.filterIsInstance<UIMessagePart.Text>().joinToString("\n\n") { it.text }
         val contextStartedAt = if (perfEnabled) System.nanoTime() else 0L
@@ -344,20 +342,17 @@ class ChatGenerationRoundEngine(
         tools: List<app.amber.ai.core.Tool>,
         memoryContextPrompt: String,
         loopBudgetPrompt: String,
-        conversation: app.amber.core.model.Conversation? = null,
     ): List<UIMessagePart> {
         val staticPrompt = listOf(
             buildAgentSoulPrompt(settings.agentSoulMarkdown),
             settings.systemPrompt,
+            settings.specialistBotPrompt.orEmpty(),
             "可播放的 HTTP(S) 视频直链（mp4、mov、m4v、m3u8）可单独成段，用 [视频说明](视频直链) 展示播放卡片。视频网页保留普通链接，遵守用户要求的输出格式。",
         ).filter { it.isNotBlank() }.joinToString("\n\n")
 
-        val isSpecialistBotSession = conversation?.id?.toString()
-            ?.let { specialistBotStore?.findByConversationId(it) != null } == true
-
         val dynamicPrompt = buildList {
             if (
-                !isSpecialistBotSession &&
+                settings.specialistBotPrompt == null &&
                 agentSoulStore != null &&
                 (settings.agentSoulMarkdown.isNotBlank() || tools.any { it.name == "agent_soul_update" })
             ) {

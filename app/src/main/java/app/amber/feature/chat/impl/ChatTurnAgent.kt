@@ -72,7 +72,7 @@ class ChatTurnAgent(
 
             kernel.run(
                 GenerationRunSession(
-                    settings = session.settings.toGenerationSettings(session.model),
+                    settings = session.settings.toGenerationSettings(session.model, session.specialistBotPrompt),
                     model = session.model,
                     messages = session.messages,
                     inputTransformers = session.inputTransformers,
@@ -509,4 +509,5 @@ data class ChatSession(
     val executionPolicy: app.amber.feature.runtime.ExecutionPolicy =
         app.amber.feature.runtime.ExecutionPolicy.permissive(),
     val hooks: ChatRunHooks? = null,
+    val specialistBotPrompt: String? = null,
 )

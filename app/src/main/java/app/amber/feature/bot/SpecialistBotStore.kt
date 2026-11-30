@@ -1,8 +1,12 @@
 package app.amber.feature.bot
 
 import android.content.Context
+import android.util.Log
 import app.amber.feature.prompts.AgentSoulStore
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -132,8 +136,7 @@ class SpecialistBotStore(
             lastMessagePreview = "",
             lastMessageAtMs = 0L,
         )
-        _bots.value = _bots.value + bot
-        persistLocked()
+        commitLocked(_bots.value + bot)
         bot
     }
 
@@ -185,19 +188,17 @@ class SpecialistBotStore(
             return@synchronized existing
         }
         val nextList = currentList.toMutableList().apply { set(existingIndex, updated) }
-        _bots.value = nextList
-        persistLocked()
+        commitLocked(nextList)
         updated
     }
 
     fun delete(id: String): SpecialistBot? = synchronized(lock) {
         val existing = _bots.value.firstOrNull { it.id == id } ?: return@synchronized null
-        _bots.value = _bots.value.filterNot { it.id == id }
+        commitLocked(_bots.value.filterNot { it.id == id })
         recordedReplyMessageIds.remove(id)
         if (_activeViewedConversationId.value == existing.conversationId) {
             _activeViewedConversationId.value = null
         }
-        persistLocked()
         existing
     }
 
@@ -206,7 +207,7 @@ class SpecialistBotStore(
         synchronized(lock) {
             _activeViewedConversationId.value = clean
             if (clean != null) {
-                markReadByConversationIdLocked(clean)
+                markReadAtIndexLocked(_bots.value.indexOfFirst { it.conversationId == clean })
             }
         }
     }
@@ -225,35 +226,22 @@ class SpecialistBotStore(
     }
 
     fun markRead(botId: String): Boolean = synchronized(lock) {
-        val currentList = _bots.value
-        val index = currentList.indexOfFirst { it.id == botId }
-        if (index < 0) return@synchronized false
-        val existing = currentList[index]
-        if (existing.unreadCount == 0) return@synchronized false
-        val nextList = currentList.toMutableList().apply {
-            set(index, existing.copy(unreadCount = 0))
-        }
-        _bots.value = nextList
-        persistLocked()
-        true
+        markReadAtIndexLocked(_bots.value.indexOfFirst { it.id == botId })
     }
 
     fun markReadByConversationId(conversationId: String): Boolean = synchronized(lock) {
-        markReadByConversationIdLocked(conversationId)
+        markReadAtIndexLocked(_bots.value.indexOfFirst { it.conversationId == conversationId })
     }
 
-    private fun markReadByConversationIdLocked(conversationId: String): Boolean {
+    private fun markReadAtIndexLocked(index: Int): Boolean {
         val currentList = _bots.value
-        val index = currentList.indexOfFirst { it.conversationId == conversationId }
         if (index < 0) return false
         val existing = currentList[index]
         if (existing.unreadCount == 0) return false
         val nextList = currentList.toMutableList().apply {
             set(index, existing.copy(unreadCount = 0))
         }
-        _bots.value = nextList
-        persistLocked()
-        return true
+        return tryCommitReplyStateLocked(nextList)
     }
 
     /**
@@ -275,42 +263,30 @@ class SpecialistBotStore(
         val existing = currentList[index]
 
         val normalizedMessageId = messageId?.trim()?.takeIf { it.isNotEmpty() }
-        val alreadyRecorded = if (normalizedMessageId != null) {
-            val deque = recordedReplyMessageIds.getOrPut(existing.id) { ArrayDeque() }
-            if (normalizedMessageId in deque) {
-                true
-            } else {
-                deque.addLast(normalizedMessageId)
-                while (deque.size > MAX_DEDUP_MESSAGE_IDS) deque.removeFirst()
-                false
-            }
-        } else {
-            false
-        }
-
-        val cleanPreview = sanitizePreview(preview)
-        val shouldIncrementUnread = incrementUnreadIfNotViewed &&
-            !alreadyRecorded &&
-            _activeViewedConversationId.value != conversationId
-        val nextUnread = if (shouldIncrementUnread) existing.unreadCount + 1 else existing.unreadCount
-        val nextPreview = cleanPreview.ifEmpty { existing.lastMessagePreview }
-        val nextTimestamp = maxOf(existing.lastMessageAtMs, timestampMs)
-
-        if (nextUnread == existing.unreadCount &&
-            nextPreview == existing.lastMessagePreview &&
-            nextTimestamp == existing.lastMessageAtMs
-        ) {
+        if (normalizedMessageId != null && recordedReplyMessageIds[existing.id]?.contains(normalizedMessageId) == true) {
             return@synchronized existing
         }
 
+        val shouldIncrementUnread = incrementUnreadIfNotViewed &&
+            _activeViewedConversationId.value != conversationId
         val updated = existing.copy(
-            unreadCount = nextUnread,
-            lastMessagePreview = nextPreview,
-            lastMessageAtMs = nextTimestamp,
+            unreadCount = if (shouldIncrementUnread) existing.unreadCount + 1 else existing.unreadCount,
+            lastMessagePreview = if (timestampMs >= existing.lastMessageAtMs) {
+                sanitizePreview(preview).ifEmpty { existing.lastMessagePreview }
+            } else {
+                existing.lastMessagePreview
+            },
+            lastMessageAtMs = maxOf(existing.lastMessageAtMs, timestampMs),
         )
-        val nextList = currentList.toMutableList().apply { set(index, updated) }
-        _bots.value = nextList
-        persistLocked()
+        if (updated != existing) {
+            val nextList = currentList.toMutableList().apply { set(index, updated) }
+            if (!tryCommitReplyStateLocked(nextList)) return@synchronized null
+        }
+        if (normalizedMessageId != null) {
+            val recentIds = recordedReplyMessageIds.getOrPut(existing.id) { ArrayDeque() }
+            recentIds.addLast(normalizedMessageId)
+            if (recentIds.size > MAX_DEDUP_MESSAGE_IDS) recentIds.removeFirst()
+        }
         updated
     }
 
@@ -347,21 +323,37 @@ class SpecialistBotStore(
         }.getOrDefault(emptyList())
     }
 
-    private fun persistLocked() {
-        val file = storageFile ?: return
-        runCatching {
-            file.parentFile?.mkdirs()
+    private fun commitLocked(next: List<SpecialistBot>) {
+        storageFile?.let { file ->
+            val directory = file.absoluteFile.parentFile ?: throw IOException("Missing specialist bot directory")
+            Files.createDirectories(directory.toPath())
             val payload = SpecialistBotJson.encodeToString(
                 PersistedSpecialistBotEnvelope.serializer(),
-                PersistedSpecialistBotEnvelope(version = 1, bots = _bots.value),
+                PersistedSpecialistBotEnvelope(bots = next),
             )
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeText(payload)
-            if (!tmp.renameTo(file)) {
-                file.writeText(payload)
+            val tmp = File.createTempFile("specialist-bots-", ".tmp", directory)
+            try {
+                tmp.outputStream().use { output ->
+                    output.write(payload.toByteArray(Charsets.UTF_8))
+                    output.fd.sync()
+                }
+                Files.move(
+                    tmp.toPath(), file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
+                )
+            } finally {
                 tmp.delete()
             }
         }
+        _bots.value = next
+    }
+
+    private fun tryCommitReplyStateLocked(next: List<SpecialistBot>): Boolean = try {
+        commitLocked(next)
+        true
+    } catch (error: IOException) {
+        Log.w("SpecialistBotStore", "Could not save reply metadata", error)
+        false
     }
 
     companion object {

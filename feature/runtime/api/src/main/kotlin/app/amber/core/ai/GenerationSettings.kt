@@ -35,10 +35,11 @@ data class GenerationSettings(
     val transformers: TransformerSettings,
     val memory: MemoryRecallSettings,
     val context: ContextGenerationSettings,
+    val specialistBotPrompt: String? = null,
 )
 
 /** Map only after the caller chooses its model and applies its existing domain overrides. */
-fun Settings.toGenerationSettings(model: Model) = GenerationSettings(
+fun Settings.toGenerationSettings(model: Model, specialistBotPrompt: String? = null) = GenerationSettings(
     provider = model.findProvider(providers),
     defaults = resolveSessionDefaults(model),
     temperature = temperature,
@@ -46,6 +47,7 @@ fun Settings.toGenerationSettings(model: Model) = GenerationSettings(
     customHeaders = customHeaders,
     customBodies = customBodies,
     systemPrompt = systemPrompt,
+    specialistBotPrompt = specialistBotPrompt,
     agentSoulMarkdown = agentRuntime.agentSoulMarkdown,
     enableRecentChatsReference = agentRuntime.enableRecentChatsReference,
     generativeUi = agentRuntime.generativeUi,

@@ -553,7 +553,9 @@ class RouteActivity : FragmentActivity() {
         val notificationLink = remember { notificationDeepLinkFrom(intent) }
         val startMode = remember { readLaunchStartMode() }
         val startScreen = remember {
-            if (ChatPerfHomeEntry.enabled && intent?.getStringExtra("perfPathId") == HOME_FIRST_PATH) {
+            val supportsHomeFixture = ChatPerfHomeEntry.enabled ||
+                BuildConfig.BUILD_TYPE == "benchmarkRelease" || BuildConfig.BUILD_TYPE == "nonMinifiedRelease"
+            if (supportsHomeFixture && intent?.getStringExtra("perfPathId") == HOME_FIRST_PATH) {
                 return@remember Screen.SessionHome
             }
             explicitIntentScreen(intent, notificationLink)?.let { return@remember it }

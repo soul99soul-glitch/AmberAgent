@@ -175,20 +175,22 @@ class ChatApprovalActions(
         return ApprovalDecisionResult(shouldResume = !hasPendingTools)
     }
 
-    suspend fun pendingRunForCurrentApprovalSettings(
+    internal suspend fun pendingRunForCurrentApprovalSettings(
         conversationId: Uuid,
         autoApproveHighRiskTools: Boolean,
+        owner: ManagedLocalTask? = null,
     ): AgentRunId? {
         if (!autoApproveHighRiskTools) return null
         if (!useDurableRuntime()) return null
-        val waitingRun = runTerminalStore?.activeForConversation(conversationId.toString())
+        val waitingRun = (if (owner == null) runTerminalStore?.activeForConversation(conversationId.toString())
+            else owner.runId?.let { runTerminalStore?.get(it) })
             ?.takeIf { it.state == RunTerminalState.WAITING_USER }
             ?: return null
         val expectedRunId = app.amber.core.agent.runtime.AgentRunId(waitingRun.runId)
         if (!isExpectedWaitingUserRun(waitingRun, conversationId, expectedRunId)) return null
         val conversation = conversationStore.ensureFullConversationLoaded(conversationId)
-        val pendingTools = conversation.currentMessages.lastOrNull()?.getTools()
-            ?.filter { it.isPending }
+        val pendingTools = conversation.currentMessages.lastOrNull { owner == null || it.id in owner.streamedMessageIds }
+            ?.getTools()?.filter { it.isPending }
             .orEmpty()
         // ask_user remains an explicit human interaction. Do not re-arm a
         // mixed approval batch from a global setting; the kernel independently
@@ -206,13 +208,18 @@ class ChatApprovalActions(
         return expectedRunId
     }
 
-    internal suspend fun approvePendingAutoApprovableTools(conversationId: Uuid): ApprovalDecisionResult? {
+    internal suspend fun approvePendingAutoApprovableTools(
+        conversationId: Uuid,
+        owner: ManagedLocalTask? = null,
+    ): ApprovalDecisionResult? {
         val conversation = conversationStore.ensureFullConversationLoaded(conversationId)
         var changed = false
         val approvedAll = mutableListOf<Triple<String, String, String>>() // toolCallId, toolName, input
 
         val updatedNodes = conversation.messageNodes.map { node ->
-            val messages = node.messages.map { message ->
+            if (owner != null && node.currentMessage.id !in owner.streamedMessageIds) return@map node
+            val messages = node.messages.map message@{ message ->
+                if (owner != null && message.id != node.currentMessage.id) return@message message
                 val parts = message.parts.map { part ->
                     if (part !is UIMessagePart.Tool || !part.isPending || part.toolName == "ask_user" ||
                         part.requiresIndividualScreenApproval() ||
@@ -243,7 +250,9 @@ class ChatApprovalActions(
             recordCapabilityApproval(callId, toolName, input, approved = true, source = "approve_all")
         }
 
-        val hasPendingTools = updatedNodes.any { node -> node.currentMessage.getTools().any { it.isPending } }
+        val hasPendingTools = updatedNodes.any { node ->
+            (owner == null || node.currentMessage.id in owner.streamedMessageIds) && node.currentMessage.getTools().any { it.isPending }
+        }
 
         return ApprovalDecisionResult(shouldResume = !hasPendingTools)
     }
@@ -310,12 +319,17 @@ class ChatApprovalActions(
         _outcomeUnknown.value = prompts.groupBy { it.conversationId }
     }
 
-    suspend fun reconcileOutcomeUnknown(conversationId: Uuid, effectId: String, retry: Boolean): Boolean =
+    internal suspend fun reconcileOutcomeUnknown(
+        conversationId: Uuid,
+        effectId: String,
+        retry: Boolean,
+        owner: ManagedLocalTask? = null,
+    ): Boolean =
         withCapturedRestoreWriteContext restore@{
             if (!useDurableRuntime()) return@restore false
             val effect = toolEffectLedger!!.get(effectId) ?: return@restore false
             val run = effect.runId?.let { runTerminalStore!!.get(it) } ?: return@restore false
-            if (run.conversationId != conversationId.toString()) return@restore false
+            if (run.conversationId != conversationId.toString() || (owner != null && owner.runId != run.runId)) return@restore false
 
             val abandonedOutput = listOf(
                 UIMessagePart.Text(
@@ -343,8 +357,10 @@ class ChatApprovalActions(
             val conversation = conversationStore.ensureFullConversationLoaded(conversationId)
             var changed = false
             val updatedNodes = conversation.messageNodes.map { node ->
+                if (owner != null && node.currentMessage.id !in owner.streamedMessageIds) return@map node
                 node.copy(
-                    messages = node.messages.map { message ->
+                    messages = node.messages.map message@{ message ->
+                        if (owner != null && message.id != node.currentMessage.id) return@message message
                         message.copy(
                             parts = message.parts.map { part ->
                                 if (part !is UIMessagePart.Tool || part.toolCallId != effect.toolCallId) {

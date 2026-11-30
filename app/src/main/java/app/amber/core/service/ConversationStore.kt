@@ -45,6 +45,8 @@ data class LocalMessageReactionResult(
     val changed: Boolean,
 )
 
+internal enum class DialogueNodeAppendResult { Inserted, AlreadyPresent, Rejected }
+
 /** Loaded conversation windows and the durable rules that keep them consistent. */
 class ConversationStore(
     private val conversationRepo: ConversationRepository,
@@ -383,14 +385,20 @@ class ConversationStore(
         conversationId: Uuid,
         node: MessageNode,
         titleHint: String? = null,
-    ): Boolean {
+    ): Boolean = appendDialogueNode(conversationId, node, titleHint) == DialogueNodeAppendResult.Inserted
+
+    internal suspend fun appendDialogueNode(
+        conversationId: Uuid,
+        node: MessageNode,
+        titleHint: String? = null,
+    ): DialogueNodeAppendResult {
         val mainStart = reopenedMainStarts[conversationId]
-        if (conversationId in deletedConversationIds) return false
+        if (conversationId in deletedConversationIds) return DialogueNodeAppendResult.Rejected
         ensureInitialized(conversationId)
         return withConversationWrite {
             val window = session(conversationId)
             if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
-                return@withConversationWrite false
+                return@withConversationWrite DialogueNodeAppendResult.Rejected
             }
             val current = window.state.value
             val messageId = node.currentMessage.id
@@ -398,16 +406,18 @@ class ConversationStore(
                 (window.timelineLoadState.value.oldestLoadedIndex > 0 &&
                     conversationRepo.findNodeIdForMessage(conversationId, messageId.toString()) != null)
             ) {
-                return@withConversationWrite false
+                return@withConversationWrite DialogueNodeAppendResult.AlreadyPresent
             }
             val title = current.title.ifBlank {
                 titleHint?.lineSequence()?.map(String::trim)?.firstOrNull { it.isNotEmpty() }?.take(48).orEmpty()
             }
             val updated = current.copy(title = title, messageNodes = current.messageNodes + node, updateAt = Instant.now())
             val written = persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = title)
-            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withConversationWrite false
+            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) {
+                return@withConversationWrite DialogueNodeAppendResult.Rejected
+            }
             updateConversation(conversationId, updated)
-            true
+            DialogueNodeAppendResult.Inserted
         }
     }
 
@@ -572,16 +582,11 @@ class ConversationStore(
                 )
             }
             val current = window.state.value
-            val targetNodeIndex = if (normalizedTargetId != null) {
-                current.messageNodes.indexOfLast { node ->
-                    val selected = node.currentMessage
-                    selected.id.toString() == normalizedTargetId ||
-                        selected.originRef?.eventId == normalizedTargetId
-                }
-            } else {
-                current.messageNodes.indexOfLast { node ->
-                    node.currentMessage.role == app.amber.ai.core.MessageRole.USER
-                }
+            val targetNodeIndex = current.messageNodes.indexOfLast { node ->
+                val message = node.currentMessage
+                message.role == app.amber.ai.core.MessageRole.USER &&
+                    (normalizedTargetId == null || message.id.toString() == normalizedTargetId ||
+                        message.originRef?.eventId == normalizedTargetId)
             }
             if (targetNodeIndex < 0) {
                 return@withConversationWrite LocalMessageReactionResult(
@@ -595,6 +600,14 @@ class ConversationStore(
             val targetMessage = targetNode.currentMessage
             val actor = app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
             val existing = targetMessage.reactions[actor]
+            if (existing?.emoji == normalizedEmoji) {
+                return@withConversationWrite LocalMessageReactionResult(
+                    applied = true,
+                    messageId = targetMessage.id.toString(),
+                    emoji = normalizedEmoji,
+                    changed = false,
+                )
+            }
             val nextReactions = targetMessage.reactions.toMutableMap()
             if (normalizedEmoji == null) {
                 nextReactions.remove(actor)
@@ -604,14 +617,6 @@ class ConversationStore(
                     seq = (existing?.seq ?: 0L) + 1L,
                     updatedAtMs = updatedAtMs,
                     sourceLedgerId = app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID,
-                )
-            }
-            if (nextReactions == targetMessage.reactions) {
-                return@withConversationWrite LocalMessageReactionResult(
-                    applied = true,
-                    messageId = targetMessage.id.toString(),
-                    emoji = normalizedEmoji,
-                    changed = false,
                 )
             }
             val updatedNodes = current.messageNodes.mapIndexed { idx, node ->

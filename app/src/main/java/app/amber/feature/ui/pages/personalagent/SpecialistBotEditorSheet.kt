@@ -47,6 +47,7 @@ import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.ui.theme.LocalAmberTokens
+import java.io.IOException
 
 private val BOT_EMOJI_PRESETS = listOf(
     "🤖", "💰", "📅", "📚", "✍️", "🔍", "🎯", "💪", "🍳", "✈️",
@@ -65,6 +66,7 @@ fun SpecialistBotEditorSheet(
     onDeleted: (SpecialistBot) -> Unit = {},
 ) {
     val tokens = LocalAmberTokens.current
+    val changeFailed = stringResource(R.string.specialist_bot_change_failed)
     val isEditing = bot != null
     var name by remember(bot?.id) { mutableStateOf(bot?.name.orEmpty()) }
     var emoji by remember(bot?.id) { mutableStateOf(bot?.avatarEmoji ?: SpecialistBotStore.DEFAULT_AVATAR_EMOJI) }
@@ -237,11 +239,15 @@ fun SpecialistBotEditorSheet(
                                 )
                             }
                         } catch (e: IllegalArgumentException) {
-                            errorText = e.message
+                            errorText = e.message ?: changeFailed
+                            return@Button
+                        } catch (_: IOException) {
                             null
                         }
                         if (saved != null) {
                             onSaved(saved)
+                        } else {
+                            errorText = changeFailed
                         }
                     },
                     modifier = Modifier.heightIn(min = 44.dp),
@@ -265,11 +271,15 @@ fun SpecialistBotEditorSheet(
                 TextButton(
                     onClick = {
                         confirmDelete = false
-                        val removed = specialistBotStore.delete(bot.id)
+                        val removed = try {
+                            specialistBotStore.delete(bot.id)
+                        } catch (_: IOException) {
+                            null
+                        }
                         if (removed != null) {
                             onDeleted(removed)
                         } else {
-                            onDismiss()
+                            errorText = changeFailed
                         }
                     },
                 ) {

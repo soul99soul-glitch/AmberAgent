@@ -29,6 +29,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.core.event.AppEvent
 import app.amber.core.event.AppEventBus
 import app.amber.agent.R
+import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.core.files.FilesManager
 import app.amber.core.model.Conversation
@@ -76,8 +77,13 @@ data class PersonalAgentStage(
     val dialogueRole: GatewayEndpointRole? = null,
     val dialogueGeneration: Long? = null,
     val isModeOverlayOpen: Boolean = false,
-    val activeBotDisplayName: String? = null,
-)
+    val activeSpecialistBot: SpecialistBot? = null,
+) {
+    val activeBotDisplayName: String? get() = activeSpecialistBot?.let { "${it.avatarEmoji} ${it.name}" }
+}
+
+internal fun stageDialogueRole(selectedRole: GatewayEndpointRole?, bot: SpecialistBot?): GatewayEndpointRole? =
+    if (bot == null) selectedRole else null
 
 internal val LocalPersonalAgentStage = compositionLocalOf<PersonalAgentStage?> { null }
 

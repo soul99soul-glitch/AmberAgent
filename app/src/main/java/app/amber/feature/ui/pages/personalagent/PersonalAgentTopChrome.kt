@@ -10,7 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -152,19 +153,16 @@ fun PersonalAgentTopChrome(
         // Center: 70dp Persona or Specialist Bot Medallion + overlapping pill + optional swipe & pagination dots
         val centerSwipeModifier = if (showBotPagination && onSwipeBot != null) {
             Modifier.pointerInput(botSlotCount, activeBotSlotIndex, onSwipeBot) {
-                var cumulativeDrag = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { cumulativeDrag = 0f },
-                    onHorizontalDrag = { _, dragAmount -> cumulativeDrag += dragAmount },
+                var drag = Offset.Zero
+                detectDragGestures(
+                    onDragStart = { drag = Offset.Zero },
+                    onDrag = { _, delta -> drag += delta },
                     onDragEnd = {
-                        if (abs(cumulativeDrag) >= swipeThresholdPx) {
-                            val delta = if (cumulativeDrag < 0f) 1 else -1
+                        if (abs(drag.x) >= swipeThresholdPx && abs(drag.x) > abs(drag.y)) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSwipeBot(delta)
+                            onSwipeBot(if (drag.x < 0f) 1 else -1)
                         }
-                        cumulativeDrag = 0f
                     },
-                    onDragCancel = { cumulativeDrag = 0f },
                 )
             }
         } else {

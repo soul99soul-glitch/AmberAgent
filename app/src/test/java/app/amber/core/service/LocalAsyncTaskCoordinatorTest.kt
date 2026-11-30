@@ -35,6 +35,8 @@ import app.amber.core.repository.FilesRepository
 import app.amber.core.settings.Settings
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.utils.JsonInstant
+import app.amber.feature.bot.BOT_RELAY_HOP_METADATA_KEY
+import app.amber.feature.bot.extractRelayHopFromMessages
 import app.amber.feature.chat.api.ChatTurnInput
 import app.amber.feature.chat.impl.ChatRunHooks
 import app.amber.feature.chat.impl.ChatSession
@@ -70,6 +72,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -92,6 +96,112 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
     fun closeFixtures() {
         fixtures.forEach { it.close() }
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun `relays queue behind same target and complete with their own anchored artifact`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture(maxConcurrentTasks = 2)
+            val target = Uuid.random()
+            val other = Uuid.random()
+            for (id in listOf(target, other)) {
+                fixture.repo.insertConversation(Conversation.ofId(id))
+                fixture.store.ensureInitialized(id)
+            }
+            val finish = CompletableDeferred<Unit>()
+            fixture.runner.onTurn("current") { session ->
+                finish.await()
+                assertTrue(session.consumeSteerMessages().isEmpty())
+                emit(GenerationChunk.Messages(session.messages + UIMessage.assistant("original answer")))
+            }
+            val expected = UIMessage.assistant("relay answer")
+            val parts = listOf(UIMessagePart.Text("进展如何", buildJsonObject { put(BOT_RELAY_HOP_METADATA_KEY, 2) }))
+            fixture.runner.onTurn("进展如何") { session ->
+                assertEquals(2, extractRelayHopFromMessages(session.messages))
+                assertEquals("进展如何", session.messages.last().toText())
+                emit(GenerationChunk.Messages(session.messages + expected))
+            }
+
+            fixture.coordinator.submitMessage(target, listOf(UIMessagePart.Text("current")))
+            fixture.runner.awaitTurnStarted("current")
+            val relay = fixture.coordinator.submitBotMessage(target, parts)
+            assertTrue(relay.queued)
+            val cancelled = fixture.coordinator.submitBotMessage(target, listOf(UIMessagePart.Text("cancel me")))
+            val queued = fixture.coordinator.uiState.value.activeTasksForConversation(target.toString())
+                .single { it.title == "cancel me" }
+            assertTrue(fixture.coordinator.stopTask(target, queued.workItemId))
+            assertNull(cancelled.completion.await())
+
+            val parallel = fixture.coordinator.submitBotMessage(other, listOf(UIMessagePart.Text("elsewhere")))
+            assertFalse(parallel.queued)
+            assertNotNull(parallel.completion.await())
+            assertFalse(relay.completion.isCompleted)
+            finish.complete(Unit)
+
+            val artifact = checkNotNull(relay.completion.await())
+            val nodes = fixture.store.getConversationFlow(target).value.messageNodes
+            assertEquals(nodes.single { it.currentMessage.toText() == "进展如何" }.id.toString(), artifact.producedInNode.value)
+            assertEquals(expected.id.toString(), artifact.assistantMessageId)
+        }
+    }
+
+    @Test
+    fun `unmanaged dispatch keeps its tail until it releases the target`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture()
+            val target = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(target))
+            fixture.store.ensureInitialized(target)
+            val external = Job()
+            fixture.store.session(target).setJob(external)
+            val relay = fixture.coordinator.submitBotMessage(target, listOf(UIMessagePart.Text("queued relay")))
+            assertTrue(relay.queued)
+            assertTrue(fixture.store.getConversationFlow(target).value.currentMessages.isEmpty())
+            assertTrue(external.isActive)
+
+            external.complete()
+            val artifact = checkNotNull(relay.completion.await())
+            val answer = fixture.store.getConversationFlow(target).value.currentMessages.last()
+            assertEquals("Reply:queued relay", answer.toText())
+            assertEquals(answer.id.toString(), artifact.assistantMessageId)
+        }
+    }
+
+    @Test
+    fun `approval resumes relay at original anchor and only delivers final artifact`() = runBlocking {
+        withTimeout(15_000) {
+            val fixture = createFixture()
+            val target = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(target))
+            fixture.store.ensureInitialized(target)
+            val pending = UIMessagePart.Tool("relay-approval", "ask_user", "{}",
+                approvalState = ToolApprovalState.Pending)
+            val finalAnswer = UIMessage.assistant("approved answer")
+            var activations = 0
+            fixture.runner.onTurn("ask for approval") { session ->
+                if (++activations == 1) {
+                    emit(GenerationChunk.Messages(session.messages + UIMessage(
+                        role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("interim"), pending),
+                    )))
+                } else {
+                    assertEquals(ToolApprovalState.Approved, session.messages.last().getTools().single().approvalState)
+                    emit(GenerationChunk.Messages(session.messages + finalAnswer))
+                }
+            }
+            val first = fixture.coordinator.submitBotMessage(target, listOf(UIMessagePart.Text("ask for approval")))
+            fixture.runner.awaitTurnCompleted("ask for approval")
+            assertFalse(first.completion.isCompleted)
+            val second = fixture.coordinator.submitBotMessage(target, listOf(UIMessagePart.Text("next relay")))
+            assertTrue(second.queued)
+            val owner = checkNotNull(fixture.coordinator.pendingApprovalOwner(target, "relay-approval"))
+            val approvals = ChatApprovalActions(context, JsonInstant, fixture.store)
+            assertTrue(fixture.coordinator.applyManagedDecision(owner) {
+                approvals.applyToolApprovalDecision(target, "relay-approval", true, "", null, screenTask = owner)
+            })
+            assertEquals(finalAnswer.id.toString(), first.completion.await()?.assistantMessageId)
+            assertNotNull(second.completion.await())
+            assertEquals(2, activations)
+        }
     }
 
     @Test
@@ -280,15 +390,15 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             fixture.runner.awaitTurnCompleted("打开虚拟屏")
             fixture.coordinator.submitMessage(id, listOf(UIMessagePart.Text("另一件事")))
             fixture.runner.awaitTurnCompleted("另一件事")
-            val task = checkNotNull(fixture.coordinator.pendingScreenTask(id, "open-screen"))
+            val task = checkNotNull(fixture.coordinator.pendingApprovalOwner(id, "open-screen"))
             val approvals = ChatApprovalActions(context, JsonInstant, fixture.store)
-            assertTrue(fixture.coordinator.applyScreenDecision(task) {
+            assertTrue(fixture.coordinator.applyManagedDecision(task) {
                 approvals.applyToolApprovalDecision(id, "open-screen", true, "", null, screenTask = task)
             })
             fixture.coordinator.awaitTaskSettledByTitle("打开虚拟屏")
             assertEquals(2, activations)
             assertEquals(1, fixture.store.getConversationFlow(id).value.currentMessages.count { it.toText() == "已打开" })
-            assertNull(fixture.coordinator.pendingScreenTask(id, "open-screen"))
+            assertNull(fixture.coordinator.pendingApprovalOwner(id, "open-screen"))
             assertTrue(approvals.trustedToolNames(id).isEmpty())
         }
     }
@@ -1059,8 +1169,8 @@ class LocalAsyncTaskCoordinatorTest : DurableRuntimeTestBase() {
             val agent = ChatTurnAgent(kernel, resolver, conversationStore)
             val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
-                    agent.handler.handle(turnInput, LegacyRunScope(runId = runId))
-                    snapshotFlow.value = snapshotFlow.value.copy(status = RunStatus.COMPLETED)
+                    val artifact = agent.handler.handle(turnInput, LegacyRunScope(runId = runId))
+                    snapshotFlow.value = snapshotFlow.value.copy(status = RunStatus.COMPLETED, artifact = artifact)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     snapshotFlow.value = snapshotFlow.value.copy(status = RunStatus.CANCELLED)
                     throw cancelled

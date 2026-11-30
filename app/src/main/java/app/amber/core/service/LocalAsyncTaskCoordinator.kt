@@ -18,6 +18,7 @@ import app.amber.core.agent.runtime.AgentRunner
 import app.amber.core.agent.runtime.AssistantId
 import app.amber.core.agent.runtime.ConversationId
 import app.amber.core.agent.runtime.MessageNodeId
+import app.amber.core.agent.runtime.RunStatus
 import app.amber.core.ai.RunExecutionPhase
 import app.amber.core.ai.RunInterjectionController
 import app.amber.core.ai.transformers.InputMessageTransformer
@@ -26,9 +27,11 @@ import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import app.amber.core.model.toMessageNode
+import app.amber.core.settings.getCurrentChatModel
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.utils.ChatSendTransitionTracker
 import app.amber.core.utils.withSettledCredentialArgumentsRedacted
+import app.amber.feature.chat.api.ChatTurnArtifact
 import app.amber.feature.chat.api.ChatTurnDescriptor
 import app.amber.feature.chat.api.ChatTurnInput
 import app.amber.feature.chat.impl.InterruptedRunProjection
@@ -52,15 +55,20 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -110,6 +118,11 @@ internal data class LocalTaskFollowup(
     @Volatile var state: CloudInputDisposition = CloudInputDisposition.RECEIVED,
 )
 
+internal data class BotTaskDispatch(
+    val queued: Boolean,
+    val completion: Deferred<ChatTurnArtifact?>,
+)
+
 internal class ManagedLocalTask(
     val taskId: String,
     val conversationId: Uuid,
@@ -117,7 +130,9 @@ internal class ManagedLocalTask(
     val title: String,
     val createdOrder: Long,
     val startedAtMs: Long = System.currentTimeMillis(),
-    val userNodePersisted: CompletableDeferred<Unit> = CompletableDeferred(),
+    val userNodePersisted: Deferred<Unit> = CompletableDeferred(),
+    val botCompletion: CompletableDeferred<ChatTurnArtifact?>? = null,
+    val waitForUnmanagedTurn: Boolean = false,
     val isVirtualScreenHandoff: Boolean = false,
     val handoffSourceTaskId: String? = null,
 ) {
@@ -179,6 +194,7 @@ class LocalAsyncTaskCoordinator(
     private val nodeIdToTaskId = ConcurrentHashMap<Uuid, String>()
     private val runIdToTaskId = ConcurrentHashMap<String, String>()
     private val runningTaskIds = LinkedHashSet<String>()
+    private val pausedRelayOwners = mutableSetOf<String>()
     private val waitQueue = ArrayDeque<String>()
     private val submissionsById = ConcurrentHashMap<String, CloudDialogueSubmission>()
     private val submissionOrder = CopyOnWriteArrayList<String>()
@@ -301,6 +317,75 @@ class LocalAsyncTaskCoordinator(
         return true
     }
 
+    /** A relay owns a new user anchor and can never be classified as a steer for another run. */
+    internal suspend fun submitBotMessage(
+        conversationId: Uuid,
+        content: List<UIMessagePart>,
+    ): BotTaskDispatch = withContext(Dispatchers.Main.immediate) {
+        require(!content.isEmptyInputMessage()) { "Task message cannot be empty" }
+        check(settingsStore.settingsFlow.first { !it.init }.getCurrentChatModel() != null) {
+            context.getString(app.amber.agent.R.string.chat_page_select_model_first)
+        }
+        conversationStore.ensureInitialized(conversationId)
+        val session = conversationStore.session(conversationId)
+        val durableOwner = runTerminalStore?.activeForConversation(conversationId.toString())
+        val previousAnchor = synchronized(slotLock) {
+            waitQueue.asReversed().asSequence().map { tasksById.getValue(it) }.firstOrNull {
+                it.conversationId == conversationId && it.waitForUnmanagedTurn && !it.userNodePersisted.isCompleted
+            }?.userNodePersisted
+        }
+        val waitForUnmanaged = previousAnchor != null || hasUnmanagedWork(session) ||
+            (durableOwner != null && findTask(durableOwner.runId) == null)
+        val node = UIMessage(role = MessageRole.USER, parts = userInputPreprocessor.process(content)).toMessageNode()
+        // Legacy approvals resume at the tail. Appending a queued relay there before the
+        // current dispatch releases it would make that approval resume at the wrong node.
+        val persisted = if (waitForUnmanaged) {
+            appScope.async(start = CoroutineStart.UNDISPATCHED) {
+                session.withRefSuspend {
+                    previousAnchor?.join()
+                    combine(
+                        session.generationJob, session.pendingUserMessages, session.state,
+                        runTerminalStore?.observeActivity() ?: flowOf(emptyList()),
+                    ) { _, _, _, runs ->
+                        !hasUnmanagedWork(session) && runs.none {
+                            it.conversationId == conversationId.toString() &&
+                                !it.state.isTerminal && findTask(it.runId) == null
+                        }
+                    }.first { it }
+                    appendUserNodeImmediately(conversationId, node).await()
+                }
+            }
+        } else {
+            appendUserNodeImmediately(conversationId, node)
+        }
+        val completion = CompletableDeferred<ChatTurnArtifact?>()
+        val task = startManagedTask(
+            conversationId, node, node.currentMessage.toText().lineSequence().first().take(48),
+            persisted, botCompletion = completion, waitForUnmanagedTurn = waitForUnmanaged,
+        )
+        if (waitForUnmanaged) {
+            persisted.invokeOnCompletion {
+                appScope.launch {
+                    launchReadyQueuedTasks()
+                    refreshConversationSessionJob(conversationId)
+                }
+            }
+        }
+        BotTaskDispatch(queued = task.status == LocalTaskStatus.QUEUED, completion = completion)
+    }
+
+    private fun hasUnmanagedWork(session: ConversationSession): Boolean {
+        val job = session.getJob()
+        if (job != null && !job.isCompleted && job !== conversationMarkerJobs[session.id]) return true
+        if (session.pendingUserMessages.value.isNotEmpty()) return true
+        val tail = session.state.value.currentMessages.lastOrNull() ?: return false
+        if (tail.getTools().none { it.isPending || !it.isExecuted }) return false
+        return tasksById.values.none {
+            it.conversationId == session.id && tail.id in it.streamedMessageIds &&
+                (it.botCompletion != null || it.backgroundScreen)
+        }
+    }
+
     private fun appendUserNodeImmediately(
         conversationId: Uuid,
         userNode: MessageNode,
@@ -380,13 +465,16 @@ class LocalAsyncTaskCoordinator(
             .toList()
     }
 
-    internal fun pendingScreenTask(conversationId: Uuid, toolCallId: String): ManagedLocalTask? {
+    internal fun pendingApprovalOwner(conversationId: Uuid, toolCallId: String): ManagedLocalTask? {
         val message = conversationStore.sessionOrNull(conversationId)?.state?.value?.currentMessages
             ?.singleOrNull { msg -> msg.getTools().any { it.toolCallId == toolCallId && it.isPending } } ?: return null
         val task = tasksById.values.singleOrNull {
             it.conversationId == conversationId && message.id in it.streamedMessageIds && !it.cancelledByUser
         } ?: return null
-        if (task.backgroundScreen) return task
+        val ownsApproval = synchronized(slotLock) {
+            task.taskId in pausedRelayOwners || hasQueuedRelayLocked(conversationId)
+        }
+        if (task.botCompletion != null || task.backgroundScreen || ownsApproval) return task
         val entry = message.getTools().firstOrNull { it.toolName in setOf("screen_open_app", "screen_run_goal") }
             ?: return null
         val mode = (entry.inputAsJson() as? kotlinx.serialization.json.JsonObject)
@@ -395,9 +483,18 @@ class LocalAsyncTaskCoordinator(
             app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled(context)) }
     }
 
-    /** Continue the approved worker at its original anchor, independently of foreground chat. */
-    internal suspend fun applyScreenDecision(
+    internal fun relayRecoveryOwners(conversationId: Uuid): List<ManagedLocalTask> = synchronized(slotLock) {
+        tasksById.values.filter { task ->
+            task.conversationId == conversationId && !task.cancelledByUser &&
+                (task.status == LocalTaskStatus.RUNNING || task.status == LocalTaskStatus.PAUSED) &&
+                (task.botCompletion != null || task.taskId in pausedRelayOwners || hasQueuedRelayLocked(conversationId))
+        }
+    }
+
+    /** Resume the settled activation at its own anchor after the matching decision. */
+    internal suspend fun applyManagedDecision(
         task: ManagedLocalTask,
+        expectedState: RunTerminalState = RunTerminalState.WAITING_USER,
         apply: suspend () -> ApprovalDecisionResult,
     ): Boolean = task.approvalMutex.withLock {
         task.executionJob?.join()
@@ -405,17 +502,20 @@ class LocalAsyncTaskCoordinator(
         val priorId = task.runId ?: return false
         agentRunner.awaitRunSettled(AgentRunId(priorId))
         val durable = runTerminalStore?.get(priorId)
-        if (durable != null && durable.state != RunTerminalState.WAITING_USER) return false
+        if (durable != null && durable.state != expectedState) return false
+        if (expectedState == RunTerminalState.OUTCOME_UNKNOWN && durable == null) return false
         val decision = apply()
         if (decision.applied && decision.shouldResume) {
             // A non-durable approval ends its kernel activation. Keep the same display owner,
             // but allocate a fresh kernel id instead of reviving a terminal activation.
-            val next = if (durable == null && task.status == LocalTaskStatus.COMPLETED) Uuid.random().toString() else priorId
+            val priorActivationEnded = durable == null && agentRunner.observe(AgentRunId(priorId)).value.status.isTerminal
+            val next = if (priorActivationEnded) Uuid.random().toString() else priorId
             val start = synchronized(slotLock) {
                 if (task.cancelledByUser) return false
                 task.settled = CompletableDeferred()
-                task.resumingPause = task.status == LocalTaskStatus.PAUSED
+                task.resumingPause = task.status == LocalTaskStatus.PAUSED && next == priorId
                 task.runId = next
+                pausedRelayOwners.remove(task.taskId)
                 runIdToTaskId[next] = task.taskId
                 admitTaskLocked(task)
             }
@@ -436,7 +536,7 @@ class LocalAsyncTaskCoordinator(
                 ?.let { return it }
         }
         val active = tasksById.values.filter {
-            it.conversationId == conversationId && it.status.isActiveOrQueued && !it.backgroundScreen
+            it.conversationId == conversationId && it.status.isActiveOrQueued && !it.backgroundScreen && it.botCompletion == null
         }
         return active.filter { it.status == LocalTaskStatus.RUNNING }.maxByOrNull { it.createdOrder }
             ?: active.maxByOrNull { it.createdOrder }
@@ -696,9 +796,11 @@ class LocalAsyncTaskCoordinator(
         conversationId: Uuid,
         userNode: MessageNode,
         title: String,
-        userNodePersisted: CompletableDeferred<Unit>,
+        userNodePersisted: Deferred<Unit>,
         isVirtualScreenHandoff: Boolean = false,
         handoffSourceTaskId: String? = null,
+        botCompletion: CompletableDeferred<ChatTurnArtifact?>? = null,
+        waitForUnmanagedTurn: Boolean = false,
     ): ManagedLocalTask {
         val taskId = Uuid.random().toString()
         val task = ManagedLocalTask(
@@ -709,6 +811,8 @@ class LocalAsyncTaskCoordinator(
             createdOrder = orderCounter.incrementAndGet(),
             startedAtMs = clockMs(),
             userNodePersisted = userNodePersisted,
+            botCompletion = botCompletion,
+            waitForUnmanagedTurn = waitForUnmanagedTurn,
             isVirtualScreenHandoff = isVirtualScreenHandoff,
             handoffSourceTaskId = handoffSourceTaskId,
         )
@@ -735,16 +839,42 @@ class LocalAsyncTaskCoordinator(
     }
 
     private fun admitTaskLocked(task: ManagedLocalTask): Boolean {
-        if (runningTaskIds.size < maxConcurrentTasks) {
-            runningTaskIds.add(task.taskId)
-            task.status = LocalTaskStatus.RUNNING
-            task.progressText = "正在思考…"
+        if (canStartTaskLocked(task)) {
+            markRunningLocked(task)
             return true
         }
         waitQueue.addLast(task.taskId)
         task.status = LocalTaskStatus.QUEUED
         task.progressText = "等待空闲执行槽位…"
         return false
+    }
+
+    private fun hasQueuedRelayLocked(conversationId: Uuid): Boolean =
+        waitQueue.any { id ->
+            val queued = tasksById.getValue(id)
+            queued.conversationId == conversationId && queued.botCompletion != null
+        }
+
+    private fun canStartTaskLocked(task: ManagedLocalTask): Boolean {
+        if (runningTaskIds.size >= maxConcurrentTasks) return false
+        if (task.waitForUnmanagedTurn && !task.userNodePersisted.isCompleted) return false
+        // Keep regular independent chat turns concurrent. Relays wait for their target's
+        // current owner (including an approval pause), without blocking another conversation.
+        fun conflicts(other: ManagedLocalTask) =
+            other !== task && other.conversationId == task.conversationId &&
+                (task.botCompletion != null || other.botCompletion != null)
+        return runningTaskIds.none { conflicts(tasksById.getValue(it)) } &&
+            pausedRelayOwners.none { conflicts(tasksById.getValue(it)) } &&
+            waitQueue.none { id ->
+                val queued = tasksById.getValue(id)
+                queued.createdOrder < task.createdOrder && conflicts(queued)
+            }
+    }
+
+    private fun markRunningLocked(task: ManagedLocalTask) {
+        runningTaskIds.add(task.taskId)
+        task.status = LocalTaskStatus.RUNNING
+        task.progressText = "正在思考…"
     }
 
     fun submitFollowup(
@@ -991,6 +1121,12 @@ class LocalAsyncTaskCoordinator(
         publishUiState()
     }
 
+    private fun ManagedLocalTask.canStop(): Boolean =
+        status.isActiveOrQueued || (botCompletion != null && status == LocalTaskStatus.PAUSED)
+
+    internal fun isBusyForBotDispatch(conversationId: Uuid): Boolean =
+        tasksById.values.any { it.conversationId == conversationId && it.canStop() }
+
     fun hasActiveOrQueuedTasks(conversationId: Uuid, excludingRunId: String? = null): Boolean {
         val excludedTaskId = excludingRunId?.let { runIdToTaskId[it] ?: it }
         return tasksById.values.any { task ->
@@ -1007,9 +1143,9 @@ class LocalAsyncTaskCoordinator(
         } else {
             val selectedId = selectedFollowupByConversation[conversationId.toString()]
             val selectedTask = selectedId?.let(::findTask)
-                ?.takeIf { it.conversationId == conversationId && it.status.isActiveOrQueued }
+                ?.takeIf { it.conversationId == conversationId && it.canStop() }
             selectedTask?.takeUnless { it.backgroundScreen } ?: tasksById.values
-                .filter { it.conversationId == conversationId && it.status.isActiveOrQueued && !it.backgroundScreen }
+                .filter { it.conversationId == conversationId && it.canStop() && !it.backgroundScreen }
                 .maxByOrNull { it.createdOrder }
         } ?: return@withContext false
 
@@ -1019,7 +1155,7 @@ class LocalAsyncTaskCoordinator(
 
     suspend fun stopAllForConversation(conversationId: Uuid) = withContext(NonCancellable) {
         val active = tasksById.values
-            .filter { it.conversationId == conversationId && it.status.isActiveOrQueued }
+            .filter { it.conversationId == conversationId && it.canStop() }
             .sortedByDescending { it.createdOrder }
         for (task in active) {
             stopSpecificTask(task)
@@ -1028,15 +1164,12 @@ class LocalAsyncTaskCoordinator(
 
     private suspend fun stopSpecificTask(task: ManagedLocalTask) {
         val wasQueuedOnly: Boolean
-        var nextToLaunch: ManagedLocalTask? = null
         synchronized(slotLock) {
             if (!task.status.isActiveOrQueued && task.status != LocalTaskStatus.PAUSED) return
             task.cancelledByUser = true
             task.livingStatus.clear()
             wasQueuedOnly = waitQueue.remove(task.taskId)
-            if (runningTaskIds.remove(task.taskId)) {
-                nextToLaunch = pollNextQueuedTaskLocked()
-            }
+            pausedRelayOwners.remove(task.taskId)
             task.status = LocalTaskStatus.CANCELLED
             task.progressText = "已停止"
         }
@@ -1047,13 +1180,16 @@ class LocalAsyncTaskCoordinator(
         persistRecoverySnapshot()
         publishUiState()
 
+        task.botCompletion?.complete(null)
         if (wasQueuedOnly) {
+            if (task.waitForUnmanagedTurn) task.userNodePersisted.cancel()
             task.executionJob?.cancel()
             task.userNodePersisted.join()
             settleTaskMessagesInConversation(task, reason = "user_cancelled")
             finishConversationKeepAliveIfIdle(task.conversationId)
             refreshConversationSessionJob(task.conversationId)
             task.settled.complete(Unit)
+            launchReadyQueuedTasks()
             return
         }
 
@@ -1064,6 +1200,9 @@ class LocalAsyncTaskCoordinator(
                     runId = runId,
                     conversationId = task.conversationId.toString(),
                 )
+            }
+            if (task.botCompletion != null) {
+                runTerminalStore?.cancelWaitingUser(runId, task.conversationId.toString())
             }
             runCatching { agentRunner.cancel(AgentRunId(runId)) }
             runCatching { agentRunner.awaitRunSettled(AgentRunId(runId)) }
@@ -1076,9 +1215,8 @@ class LocalAsyncTaskCoordinator(
         refreshConversationSessionJob(task.conversationId)
         task.settled.complete(Unit)
 
-        nextToLaunch?.let { next ->
-            launchTaskExecution(next)
-        }
+        synchronized(slotLock) { runningTaskIds.remove(task.taskId) }
+        launchReadyQueuedTasks()
     }
 
     private fun launchTaskExecution(task: ManagedLocalTask) {
@@ -1107,6 +1245,7 @@ class LocalAsyncTaskCoordinator(
         }
         val job = appScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var terminalStatus = LocalTaskStatus.COMPLETED
+            var completedArtifact: ChatTurnArtifact? = null
             conversationStore.addConversationReference(task.conversationId)
             try {
                 task.userNodePersisted.await()
@@ -1139,14 +1278,23 @@ class LocalAsyncTaskCoordinator(
                 if (endSnapshot.status.isTerminal) {
                     agentRunner.awaitRunSettled(handle.runId)
                 }
+                val artifact = (endSnapshot.artifact as? ChatTurnArtifact)?.takeIf {
+                    endSnapshot.status == RunStatus.COMPLETED && it.producedInNode == input.messageNodeId &&
+                        task.streamedMessageIds.any { ownedId -> ownedId.toString() == it.assistantMessageId }
+                }
+                val botAwaitingApproval = task.botCompletion != null && artifact != null &&
+                    conversationStore.getConversationFlow(task.conversationId).value.currentMessages.any { message ->
+                        message.id.toString() == artifact.assistantMessageId && message.getTools().any { it.isPending }
+                    }
+                completedArtifact = artifact
                 terminalStatus = when {
-                    task.cancelledByUser || endSnapshot.status == app.amber.core.agent.runtime.RunStatus.CANCELLED ->
+                    task.cancelledByUser || endSnapshot.status == RunStatus.CANCELLED ->
                         LocalTaskStatus.CANCELLED
-                    endSnapshot.status == app.amber.core.agent.runtime.RunStatus.INTERRUPTED ->
+                    endSnapshot.status == RunStatus.INTERRUPTED ->
                         LocalTaskStatus.INTERRUPTED
-                    endSnapshot.status == app.amber.core.agent.runtime.RunStatus.FAILED ->
+                    endSnapshot.status == RunStatus.FAILED ->
                         LocalTaskStatus.FAILED
-                    endSnapshot.status.isPause ->
+                    endSnapshot.status.isPause || botAwaitingApproval ->
                         LocalTaskStatus.PAUSED
                     else ->
                         LocalTaskStatus.COMPLETED
@@ -1161,7 +1309,7 @@ class LocalAsyncTaskCoordinator(
                 withContext(NonCancellable) {
                     statusCollectorJob.cancel()
                     try {
-                        onTaskExecutionFinished(task, terminalStatus)
+                        onTaskExecutionFinished(task, terminalStatus, completedArtifact)
                     } finally {
                         conversationStore.removeConversationReference(task.conversationId)
                     }
@@ -1175,16 +1323,19 @@ class LocalAsyncTaskCoordinator(
     private suspend fun onTaskExecutionFinished(
         task: ManagedLocalTask,
         finalStatus: LocalTaskStatus,
+        completedArtifact: ChatTurnArtifact?,
     ) {
         task.livingStatus.clear()
-        var nextToLaunch: ManagedLocalTask? = null
         var unconsumedFollowupsAtTerminal: List<LocalTaskFollowup> = emptyList()
         synchronized(slotLock) {
             if (task.status != LocalTaskStatus.CANCELLED) {
                 task.status = finalStatus
             }
-            if (runningTaskIds.remove(task.taskId)) {
-                nextToLaunch = pollNextQueuedTaskLocked()
+            runningTaskIds.remove(task.taskId)
+            if (task.status == LocalTaskStatus.PAUSED &&
+                (task.botCompletion != null || hasQueuedRelayLocked(task.conversationId))
+            ) {
+                pausedRelayOwners.add(task.taskId)
             }
             // Terminal-boundary guard: if a live steer interjection arrived after the kernel's
             // last check but before this task transitioned to its terminal state, claim it
@@ -1217,9 +1368,10 @@ class LocalAsyncTaskCoordinator(
         refreshConversationSessionJob(task.conversationId)
         task.settled.complete(Unit)
 
-        nextToLaunch?.let { next ->
-            launchTaskExecution(next)
+        if (task.status != LocalTaskStatus.PAUSED) {
+            task.botCompletion?.complete(completedArtifact.takeIf { task.status == LocalTaskStatus.COMPLETED })
         }
+        launchReadyQueuedTasks()
 
         if (unconsumedFollowupsAtTerminal.isNotEmpty()) {
             launchContinuationForTerminalFollowups(
@@ -1415,18 +1567,24 @@ class LocalAsyncTaskCoordinator(
         )
     }
 
-    private fun pollNextQueuedTaskLocked(): ManagedLocalTask? {
-        while (waitQueue.isNotEmpty() && runningTaskIds.size < maxConcurrentTasks) {
-            val nextId = waitQueue.removeFirst()
-            val nextTask = tasksById[nextId] ?: continue
-            if (nextTask.status == LocalTaskStatus.QUEUED && !nextTask.cancelledByUser) {
-                runningTaskIds.add(nextId)
-                nextTask.status = LocalTaskStatus.RUNNING
-                nextTask.progressText = "正在思考…"
-                return nextTask
+    private fun launchReadyQueuedTasks() {
+        val ready = synchronized(slotLock) {
+            val ready = mutableListOf<ManagedLocalTask>()
+            val iterator = waitQueue.iterator()
+            while (iterator.hasNext() && runningTaskIds.size < maxConcurrentTasks) {
+                val task = tasksById.getValue(iterator.next())
+                if (!canStartTaskLocked(task)) continue
+                iterator.remove()
+                markRunningLocked(task)
+                ready += task
             }
+            ready
         }
-        return null
+        if (ready.isNotEmpty()) {
+            publishUiState()
+            persistRecoverySnapshot()
+            ready.forEach(::launchTaskExecution)
+        }
     }
 
     private fun cancelUnconsumedFollowups(task: ManagedLocalTask) {
@@ -1567,7 +1725,8 @@ class LocalAsyncTaskCoordinator(
     private fun refreshConversationSessionJob(conversationId: Uuid) {
         val session = conversationStore.sessionOrNull(conversationId) ?: return
         val hasActive = tasksById.values.any {
-            it.conversationId == conversationId && it.status.isActiveOrQueued && !it.backgroundScreen
+            it.conversationId == conversationId && it.status.isActiveOrQueued && !it.backgroundScreen &&
+                (!it.waitForUnmanagedTurn || it.userNodePersisted.isCompleted)
         }
         if (hasActive) {
             val marker = conversationMarkerJobs.compute(conversationId) { _, existing ->

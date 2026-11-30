@@ -495,10 +495,8 @@ private fun LocalTaskEditorSheet(
             initialTask?.cronExpression ?: CronSchedulePreset.DAILY_MORNING.cronExpression,
         )
     }
-    var selectedTargetBotId by remember(initialTask, specialistBots) {
-        val existingId = initialTask?.targetBotId?.takeIf { id -> specialistBots.any { it.id == id } }
-        mutableStateOf(existingId)
-    }
+    var targetBotDraft by remember(initialTask) { mutableStateOf(initialTask?.targetBotId) }
+    val selectedTargetBotId = targetBotDraft?.takeIf { id -> specialistBots.any { it.id == id } }
     var validationError by remember { mutableStateOf<String?>(null) }
 
     val effectiveExpression = if (selectedPreset == CronSchedulePreset.CUSTOM) {
@@ -635,7 +633,7 @@ private fun LocalTaskEditorSheet(
                     ) {
                         FilterChip(
                             selected = selectedTargetBotId == null,
-                            onClick = { selectedTargetBotId = null },
+                            onClick = { targetBotDraft = null },
                             label = {
                                 Text(
                                     stringResource(
@@ -649,7 +647,7 @@ private fun LocalTaskEditorSheet(
                         specialistBots.forEach { bot ->
                             FilterChip(
                                 selected = selectedTargetBotId == bot.id,
-                                onClick = { selectedTargetBotId = bot.id },
+                                onClick = { targetBotDraft = bot.id },
                                 label = { Text("${bot.avatarEmoji} ${bot.name}") },
                                 modifier = Modifier.heightIn(min = 38.dp),
                             )

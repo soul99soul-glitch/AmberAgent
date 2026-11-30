@@ -12,7 +12,6 @@ import androidx.test.uiautomator.Until
 /** Compose exports these tags verbatim as accessibility resource IDs on RouteActivity's tree. */
 internal object ProfileTestTags {
     const val PERSONAL_AGENT_HOST_PILL = "personal-agent-host-pill"
-    const val PERSONAL_AGENT_SESSIONS = "personal-agent-sessions"
     const val PERSONAL_AGENT_MORE = "personal-agent-more"
     const val HOME_HEADER_SETTINGS = "home-header-settings"
     const val CHAT_COMPOSER_INPUT = "chat-composer-input"
@@ -29,12 +28,6 @@ internal object ProfileTestTags {
 internal fun targetAppId(): String =
     InstrumentationRegistry.getArguments().getString("targetAppId")
         ?: error("targetAppId not passed as instrumentation runner arg")
-
-/** HOME means the device's persisted launch preference was explicitly configured for this journey. */
-internal fun isExplicitHomeLaunchMode(): Boolean =
-    InstrumentationRegistry.getArguments()
-        .getString("launchStartMode")
-        ?.equals("HOME", ignoreCase = true) == true
 
 internal fun MacrobenchmarkScope.waitForPersonalAgentReady(packageName: String): UiObject2 {
     waitForNode(tag(packageName, ProfileTestTags.PERSONAL_AGENT_HOST_PILL))
@@ -73,20 +66,8 @@ internal fun MacrobenchmarkScope.exercisePersonalAgentInputAndTimeline(packageNa
     scrollTimeline(packageName)
 }
 
-internal fun MacrobenchmarkScope.openExplicitSessionHome(
-    packageName: String,
-    directHomeLaunch: Boolean = isExplicitHomeLaunchMode(),
-) {
-    if (!directHomeLaunch) {
-        waitForPersonalAgentReady(packageName)
-        val menu = tag(packageName, ProfileTestTags.PERSONAL_AGENT_MORE)
-        waitForNode(menu).click()
-        check(device.wait(Until.gone(menu), STAGE_READY_TIMEOUT_MS)) { "Workspace sheet did not open" }
-        val sessions = tag(packageName, ProfileTestTags.PERSONAL_AGENT_SESSIONS)
-        val entry = device.findObject(sessions) ?: waitForNode(By.pkg(packageName).scrollable(true))
-            .scrollUntil(Direction.DOWN, Until.findObject(sessions))
-        checkNotNull(entry) { "All conversations entry missing from workspace sheet" }.click()
-    }
+internal fun MacrobenchmarkScope.startSessionHomeAndWait(packageName: String) {
+    startActivityAndWait { intent -> intent.putExtra("perfPathId", "home-first-first-history") }
     waitForNode(tag(packageName, ProfileTestTags.SESSION_HOME_SEARCH))
     waitForNode(tag(packageName, ProfileTestTags.HOME_HEADER_SETTINGS))
     waitForNode(tag(packageName, ProfileTestTags.SESSION_HOME_LIST))

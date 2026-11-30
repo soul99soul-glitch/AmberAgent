@@ -106,6 +106,7 @@ class ChatRunHooksFactory(
         var reportedTerminal: app.amber.core.ai.GenerationTerminal? = null
         var responseRequest: app.amber.ai.provider.ResponsesResumeRequest? = null
         val streamedMessageIds = ConcurrentHashMap.newKeySet<Uuid>()
+        var runReply: UIMessage? = null
         val managedTask = localAsyncTaskCoordinator?.findTaskForRun(runIdHint, anchorNodeId)
         return app.amber.feature.chat.impl.ChatRunHooks(
             durable = durable,
@@ -172,6 +173,7 @@ class ChatRunHooksFactory(
                 reportedTerminal = terminal
             },
             onStreamingMessages = { runId, messages ->
+                runReply = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
                 messages.forEach { streamedMessageIds.add(it.id) }
                 localAsyncTaskCoordinator?.onStreamingMessages(runId, anchorNodeId, messages)
                 if (managedTask == null) {
@@ -406,21 +408,15 @@ class ChatRunHooksFactory(
                             checkpointConversation = updatedConversation,
                             checkpointLoadState = checkpointLoadState,
                         )
-                        if (specialistBotStore != null &&
-                            specialistBotStore.findByConversationId(conversationId.toString()) != null
-                        ) {
-                            val latestAssistant = finalConversation.currentMessages
-                                .lastOrNull { it.role == MessageRole.ASSISTANT }
-                            val preview = latestAssistant?.parts
-                                ?.filterIsInstance<UIMessagePart.Text>()
-                                ?.joinToString(" ") { it.text.trim() }
-                                ?.trim()
-                                .orEmpty()
+                        val reply = runReply
+                        if (completed && reply != null && specialistBotStore?.findByConversationId(conversationId.toString()) != null) {
+                            val preview = reply.parts.filterIsInstance<UIMessagePart.Text>()
+                                .joinToString(" ") { it.text.trim() }.trim()
                             if (preview.isNotEmpty()) {
                                 specialistBotStore.recordIncomingReply(
                                     conversationId = conversationId.toString(),
                                     preview = preview,
-                                    messageId = latestAssistant?.id?.toString(),
+                                    messageId = reply.id.toString(),
                                 )
                             }
                         }

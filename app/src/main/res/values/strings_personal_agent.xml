@@ -88,6 +88,7 @@
     <string name="specialist_bot_delete_action">Delete Bot</string>
     <string name="specialist_bot_delete_confirm_title">Delete \"%1$s\"?</string>
     <string name="specialist_bot_delete_confirm_message">You will return to the main chat. Past messages stay in the Settings conversation archive.</string>
+    <string name="specialist_bot_change_failed">Could not save your bot changes. Please try again.</string>
     <string name="specialist_bot_top_a11y">Edit specialist bot role and settings</string>
     <string name="setting_page_history_archive">Conversation Archive</string>
     <string name="setting_page_history_archive_desc">Browse, search &amp; manage all past topics</string>

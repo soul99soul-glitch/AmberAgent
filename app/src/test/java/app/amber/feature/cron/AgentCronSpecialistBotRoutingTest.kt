@@ -3,13 +3,17 @@ package app.amber.feature.cron
 import android.app.Application
 import android.content.Context
 import androidx.work.Configuration
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.impl.WorkManagerImpl
 import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.task.AgentTaskStore
 import app.amber.feature.tools.AgentCronTools
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -19,6 +23,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
@@ -117,7 +122,7 @@ class AgentCronSpecialistBotRoutingTest {
 
         val unboundTarget = resolveCronRoutingTarget(
             targetBotId = null,
-            specialistBotStore = botStore,
+            findBot = botStore::findById,
             mainSessionStore = mainSessionStore,
         )!!
         assertEquals(mainId, unboundTarget.conversationId)
@@ -125,7 +130,7 @@ class AgentCronSpecialistBotRoutingTest {
 
         val boundTarget = resolveCronRoutingTarget(
             targetBotId = bot.id,
-            specialistBotStore = botStore,
+            findBot = botStore::findById,
             mainSessionStore = mainSessionStore,
         )!!
         assertEquals(bot.conversationId, boundTarget.conversationId)
@@ -135,11 +140,33 @@ class AgentCronSpecialistBotRoutingTest {
         botStore.delete(bot.id)
         val fallbackTarget = resolveCronRoutingTarget(
             targetBotId = bot.id,
-            specialistBotStore = botStore,
+            findBot = botStore::findById,
             mainSessionStore = mainSessionStore,
         )!!
         assertEquals(mainId, fallbackTarget.conversationId)
         assertNull(fallbackTarget.specialistBot)
+    }
+
+    @Test
+    fun `reassigning or losing a bot starts a fresh task transcript`(): Unit = runBlocking {
+        val first = botStore.create(name = "First", instructions = "First role")
+        val second = botStore.create(name = "Second", instructions = "Second role")
+        val task = manager.createTask("Report", "Summarize", "0 9 * * *", "UTC", true, first.id)
+        createdTaskIds += task.id
+        assertEquals(task.conversationId, manager.updateTask(task.id, title = "New title").conversationId)
+        val rebound = manager.updateTask(task.id, targetBotId = second.id)
+        assertNotEquals(task.conversationId, rebound.conversationId)
+
+        botStore.delete(second.id)
+        val workManager = WorkManager.getInstance(context) as WorkManagerImpl
+        val work = workManager.getWorkInfosForUniqueWork("amberagent_cron_${task.id}").get().single { !it.state.isFinished }
+        withContext(Dispatchers.IO) {
+            workManager.workDatabase.workSpecDao().setState(WorkInfo.State.RUNNING, work.id.toString())
+        }
+        val fallback = manager.prepareTriggeredRun(task.id, work.id, botExists = { botStore.findById(it) != null })!!
+        assertNull(fallback.targetBotId)
+        assertNotEquals(rebound.conversationId, fallback.conversationId)
+        assertEquals(fallback, manager.listTasks().single { it.id == task.id })
     }
 
     @Test

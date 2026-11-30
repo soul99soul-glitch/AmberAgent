@@ -43,6 +43,7 @@ import app.amber.core.settings.ContextCompactionSetting
 import app.amber.core.settings.GenerativeUiSetting
 import app.amber.core.settings.Settings
 import app.amber.core.settings.ModelGroupSessionDefault
+import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.prompts.AgentPromptConfigRepository
 import app.amber.feature.runtime.DurableRuntimeTestBase
 import kotlin.uuid.ExperimentalUuidApi
@@ -176,6 +177,7 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
     private fun engine(
         gateway: ScriptedGateway,
         providerCatalog: ProviderCatalog = providerCatalog(gateway),
+        agentSoulStore: AgentSoulStore? = null,
     ): ChatGenerationRoundEngine {
         val conversationRepo = conversationRepository()
         val memoryRepo = MemoryRepository(
@@ -205,6 +207,7 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             conversationRepo = conversationRepo,
             aiLoggingManager = AILoggingManager(),
             conversationContextEngine = contextEngine,
+            agentSoulStore = agentSoulStore,
         )
     }
 
@@ -218,10 +221,11 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
         transformers: List<MessageTransformer> = emptyList(),
         events: AgentEventWriter? = null,
         firstTurnUserId: Uuid? = messages.lastOrNull { it.role == MessageRole.USER }?.id,
+        specialistBotPrompt: String? = null,
     ): GenerationRoundRequest {
         val resolvedConversation = conversation ?: conversationFor(messages)
         return GenerationRoundRequest(
-            settings = settings.toGenerationSettings(model),
+            settings = settings.toGenerationSettings(model, specialistBotPrompt),
             messages = messages,
             transformers = transformers,
             model = model,
@@ -239,6 +243,24 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             durablePath = events != null,
             firstTurnUserId = firstTurnUserId,
         )
+    }
+
+    @Test
+    fun `provider receives exactly the turn persona and retains execution rules`() = runBlocking {
+        val model = visionModel()
+        val base = settings(model, providerSetting(model))
+        val settings = base.copy(agentRuntime = base.agentRuntime.copy(agentSoulMarkdown = "honest execution"))
+        val gateway = ScriptedGateway(List(2) { ScriptedGateway.Attempt(listOf(completeChunk("ok"))) })
+        val soul = AgentSoulStore(storageFile = null).apply { update(displayName = "主角", soulMarkdown = "主角口吻") }
+        val engine = engine(gateway, agentSoulStore = soul)
+        val specialistPrompt = "<specialist_bot_instructions>日程专员</specialist_bot_instructions>"
+        for (role in listOf(specialistPrompt, null)) {
+            engine.generateRound(request(model, settings, listOf(UIMessage.user("看看今天")), stream = false, specialistBotPrompt = role)) {}
+            val system = gateway.received.last().filter { it.role == MessageRole.SYSTEM }.joinToString { it.toText() }
+            assertTrue("honest execution" in system)
+            assertEquals(role != null, specialistPrompt in system)
+            assertEquals(role == null, "<agent_soul_persona>" in system)
+        }
     }
 
     @Test

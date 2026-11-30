@@ -370,10 +370,7 @@ internal fun buildChatMessageVirtualItems(
 
     if (bodyItems.isEmpty() || (!hasVirtualMarkdown && !shouldSplitComplexMessage)) return null
     val galleryImages = imageAnchorResolver?.orphans() ?: searchPresentation.images
-    // The footer only renders annotations or the multi-variant branch selector.
-    // Emitting an item that draws nothing still costs a lazy subcomposition on
-    // the first viewport, so skip it when both are absent.
-    val needsFooter = message.annotations.isNotEmpty() || node.messages.size > 1
+    val needsFooter = message.reactions.isNotEmpty() || message.annotations.isNotEmpty() || node.messages.size > 1
     return buildList {
         add(ChatMessageVirtualItem.Header(galleryImages = galleryImages))
         addAll(bodyItems)
@@ -611,7 +608,7 @@ internal fun ChatMessageVirtualItemContent(
                                 onToggleEmoji = interaction.onToggleReaction?.let { handler -> { emoji -> handler(message, emoji) } },
                                 animatedReactionKeys = interaction.animatedReactionKeys,
                                 horizontalArrangement = Arrangement.Start,
-                                overlappingBubble = true,
+                                overlappingBubble = LocalSettings.current.displaySetting.showAssistantBubble,
                             )
                         }
                         ChatMessageMessageFooter(

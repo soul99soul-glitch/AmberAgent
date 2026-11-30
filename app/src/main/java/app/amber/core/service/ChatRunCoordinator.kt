@@ -943,10 +943,10 @@ class ChatRunCoordinator(
         val writeContext = restoreWriteContext()
         appScope.launch(writeContext) {
             val screenTasks = localScreenTasks
-            val owner = screenTasks?.pendingScreenTask(conversationId, toolCallId)
+            val owner = screenTasks?.pendingApprovalOwner(conversationId, toolCallId)
             if (owner != null) {
                 try {
-                    screenTasks.applyScreenDecision(owner) {
+                    screenTasks.applyManagedDecision(owner) {
                         approvalActions.applyToolApprovalDecision(conversationId, toolCallId, approved, reason, answer,
                             screenTask = owner, matchesPending = matchesPending)
                     }
@@ -994,11 +994,11 @@ class ChatRunCoordinator(
         val registry = notificationApprovalTokens ?: return@restore false
         val binding = registry.consume(token) ?: return@restore false
         val screenTasks = localScreenTasks
-        val owner = screenTasks?.pendingScreenTask(conversationId, toolCallId)
+        val owner = screenTasks?.pendingApprovalOwner(conversationId, toolCallId)
         if (owner != null) {
-            return@restore screenTasks.applyScreenDecision(owner) {
+            return@restore screenTasks.applyManagedDecision(owner) {
                 if (binding.isExpired() || (binding.runId != null && binding.runId != owner.runId)) {
-                    return@applyScreenDecision ApprovalDecisionResult(shouldResume = false, applied = false)
+                    return@applyManagedDecision ApprovalDecisionResult(shouldResume = false, applied = false)
                 }
                 approvalActions.applyToolApprovalDecision(conversationId, toolCallId, approved, reason, answer, screenTask = owner) { tool ->
                     NotificationApprovalCheck.isValid(binding, runId, conversationId.toString(), toolCallId,
@@ -1060,6 +1060,20 @@ class ChatRunCoordinator(
      * persisted WAITING_USER run under the exact same run id.
      */
     suspend fun resumePendingToolsWithCurrentApprovalSettings(conversationId: Uuid) {
+        val tasks = localScreenTasks
+        val owners = tasks?.relayRecoveryOwners(conversationId).orEmpty()
+        if (tasks != null && owners.isNotEmpty()) {
+            for (owner in owners) {
+                tasks.applyManagedDecision(owner) {
+                    val expected = approvalActions.pendingRunForCurrentApprovalSettings(
+                        conversationId, settingsStore.settingsFlow.value.agentRuntime.autoApproveHighRiskToolCalls, owner,
+                    )
+                    val eligible = expected != null && expected.value == owner.runId
+                    ApprovalDecisionResult(shouldResume = eligible, applied = eligible)
+                }
+            }
+            return
+        }
         val session = getOrCreateSession(conversationId)
         val previousJob = session.getJob()
         previousJob?.join()
@@ -1077,12 +1091,23 @@ class ChatRunCoordinator(
 
     fun approvePendingAutoApprovableTools(conversationId: Uuid) {
         val session = getOrCreateSession(conversationId)
-        if (session.isGenerating) return
+        val tasks = localScreenTasks
+        val owners = tasks?.relayRecoveryOwners(conversationId).orEmpty()
+        if (owners.isEmpty() && session.isGenerating) return
 
         val job = appScope.launch(restoreWriteContext()) {
             try {
-                val decision = approvalActions.approvePendingAutoApprovableTools(conversationId) ?: return@launch
-                if (decision.shouldResume) continueGenerationInline(conversationId)
+                if (tasks != null && owners.isNotEmpty()) {
+                    for (owner in owners) {
+                        tasks.applyManagedDecision(owner) {
+                            approvalActions.approvePendingAutoApprovableTools(conversationId, owner)
+                                ?: ApprovalDecisionResult(shouldResume = false, applied = false)
+                        }
+                    }
+                } else {
+                    val decision = approvalActions.approvePendingAutoApprovableTools(conversationId) ?: return@launch
+                    if (decision.shouldResume) continueGenerationInline(conversationId)
+                }
 
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
@@ -1090,12 +1115,22 @@ class ChatRunCoordinator(
             }
         }
 
-        session.setJob(job)
+        if (owners.isEmpty()) session.setJob(job)
     }
 
     suspend fun reconcileOutcomeUnknown(conversationId: Uuid, effectId: String, retry: Boolean) {
         withCapturedRestoreWriteContext {
-            if (approvalActions.reconcileOutcomeUnknown(conversationId, effectId, retry)) {
+            val tasks = localScreenTasks
+            val runId = toolEffectLedger?.get(effectId)?.runId
+            val owner = tasks?.findTaskForRun(runId)?.takeIf {
+                it.conversationId == conversationId && (it.botCompletion != null || it in tasks.relayRecoveryOwners(conversationId))
+            }
+            if (tasks != null && owner != null) {
+                tasks.applyManagedDecision(owner, RunTerminalState.OUTCOME_UNKNOWN) {
+                    val applied = approvalActions.reconcileOutcomeUnknown(conversationId, effectId, retry, owner)
+                    ApprovalDecisionResult(shouldResume = applied, applied = applied)
+                }
+            } else if (approvalActions.reconcileOutcomeUnknown(conversationId, effectId, retry)) {
                 continueGeneration(conversationId)
             }
         }

@@ -289,7 +289,9 @@ internal fun ChatPageScaffold(
             toaster.show(context.getString(messageRes), type = ToastType.Error)
         },
         sendMessage = send@{ parts, answer, queueMode, messageId, activeReplyDraft ->
-            if (dialogueRole != macGatewayRepository.selectedDialogueRole.value) return@send null
+            if (dialogueRole != stageDialogueRole(macGatewayRepository.selectedDialogueRole.value, stage.activeSpecialistBot)) {
+                return@send null
+            }
             val guardResult = evaluateReplySendGuard(
                 draft = activeReplyDraft,
                 conversationId = conversationIdString,

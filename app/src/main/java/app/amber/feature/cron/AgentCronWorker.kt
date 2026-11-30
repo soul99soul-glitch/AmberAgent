@@ -20,8 +20,10 @@ import app.amber.core.agent.runtime.RunStatus
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.service.ChatService
 import app.amber.core.service.ConversationStore
+import app.amber.core.service.DialogueNodeAppendResult
 import app.amber.core.utils.appLocale
 import app.amber.core.utils.sendNotification
+import app.amber.feature.bot.CRON_SPECIALIST_BOT_ID_METADATA_KEY
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.proactive.heartbeat.tryProactiveForeground
 import kotlinx.coroutines.CancellationException
@@ -31,6 +33,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import kotlin.uuid.Uuid
@@ -50,7 +54,9 @@ class AgentCronWorker(
     }
 
     private suspend fun executeTask(taskId: String, manualRun: Boolean, manager: AgentCronManager): Result {
-        val task = manager.prepareTriggeredRun(taskId, id, manual = manualRun) ?: return Result.success()
+        val specialistBotStore = get<SpecialistBotStore>()
+        val botsAtStart = specialistBotStore.list().associateBy { it.id }
+        val task = manager.prepareTriggeredRun(taskId, id, manualRun, botsAtStart::containsKey) ?: return Result.success()
         if (!manager.markRunStarted(taskId, id)) return Result.success()
         try {
             tryProactiveForeground(
@@ -60,10 +66,9 @@ class AgentCronWorker(
             val conversationId = Uuid.parse(task.conversationId)
             val repository = get<ConversationRepository>()
             val mainSessionStore = get<PersonalAgentMainSessionStore>()
-            val specialistBotStore = getKoin().getOrNull<SpecialistBotStore>()
             val routingTarget = resolveCronRoutingTarget(
                 targetBotId = task.targetBotId,
-                specialistBotStore = specialistBotStore,
+                findBot = botsAtStart::get,
                 mainSessionStore = mainSessionStore,
             )
             val boundBot = routingTarget?.specialistBot
@@ -78,16 +83,6 @@ class AgentCronWorker(
                 appendLine("Schedule: ${task.cronExpression} (${task.timezoneId})")
                 if (manualRun) appendLine("Trigger mode: Run immediately by user request")
                 appendLine("Respond in app locale ${applicationContext.appLocale().toLanguageTag().ifBlank { "en" }} and preserve stable protocol/schema field names.")
-                if (boundBot != null) {
-                    appendLine()
-                    appendLine("<assigned_specialist_bot>")
-                    appendLine("Bot name: ${boundBot.name} (${boundBot.avatarEmoji})")
-                    if (boundBot.tagline.isNotBlank()) appendLine("Tagline: ${boundBot.tagline}")
-                    appendLine("Instructions:")
-                    appendLine(boundBot.instructions.trim())
-                    appendLine("</assigned_specialist_bot>")
-                    appendLine("Complete this scheduled task in the voice, perspective, and scope of the assigned specialist bot above.")
-                }
                 if (!recentContext.isNullOrBlank()) {
                     appendLine()
                     val tag = if (boundBot != null) "recent_bot_conversation_context" else "recent_main_conversation_context"
@@ -100,10 +95,13 @@ class AgentCronWorker(
                 append(task.prompt)
             }
             val chatService = get<ChatService>()
+            val assignment = boundBot?.let { bot ->
+                buildJsonObject { put(CRON_SPECIALIST_BOT_ID_METADATA_KEY, bot.id) }
+            }
             val result = withTimeout(CRON_GENERATION_TIMEOUT_MS) {
                 chatService.startTaskMessage(
                     conversationId = conversationId,
-                    content = listOf(UIMessagePart.Text(prompt)),
+                    content = listOf(UIMessagePart.Text(prompt, metadata = assignment)),
                 ).awaitTerminal()
             }
             if (result.status != RunStatus.COMPLETED) {
@@ -114,30 +112,32 @@ class AgentCronWorker(
             }
             val replyText = readProactiveRunReplyText(repository, conversationId, result)
             val summary = readProactiveRunSummary(repository, conversationId, result)
+            // A replaced worker no longer owns this result or its visible side effects.
+            if (!manager.markRunCompleted(taskId, id, resultSummary = summary)) return Result.success()
             val projectionKey = "cron:${task.id}:$id"
-            val projectedConversationId = projectLocalProactiveResultToConversation(
+            val deliveryTarget = resolveCronRoutingTarget(task.targetBotId, specialistBotStore::findById, mainSessionStore)
+            val projection = projectLocalProactiveResultToConversation(
                 conversationStore = get<ConversationStore>(),
-                targetConversationId = routingTarget?.conversationId,
+                targetConversationId = deliveryTarget?.conversationId,
                 sourceConversationId = conversationId,
                 projectionKey = projectionKey,
                 taskTitle = task.title,
                 replyText = replyText ?: summary,
             )
-            if (boundBot != null && projectedConversationId != null) {
-                specialistBotStore?.recordIncomingReply(
-                    conversationId = boundBot.conversationId,
+            if (deliveryTarget?.specialistBot != null && projection == DialogueNodeAppendResult.Inserted) {
+                specialistBotStore.recordIncomingReply(
+                    conversationId = deliveryTarget.conversationId,
                     preview = summary ?: replyText.orEmpty(),
                     messageId = deterministicLocalProactiveMessageId(projectionKey).toString(),
                 )
             }
-            if (manager.markRunCompleted(taskId, id, resultSummary = summary)) {
-                sendCronNotification(
-                    task = task,
-                    success = true,
-                    summary = summary,
-                    targetConversationId = projectedConversationId ?: routingTarget?.conversationId ?: task.conversationId,
-                )
-            }
+            sendCronNotification(
+                task = task,
+                success = true,
+                summary = summary,
+                targetConversationId = deliveryTarget?.conversationId
+                    ?.takeUnless { projection == DialogueNodeAppendResult.Rejected } ?: task.conversationId,
+            )
         } catch (error: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             if (manager.markRunFailed(taskId, id, error.message ?: error::class.simpleName.orEmpty())) {

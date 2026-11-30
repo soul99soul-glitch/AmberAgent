@@ -68,8 +68,7 @@ class StartupBenchmarks {
             setupBlock = {
                 killProcess()
                 pressHome()
-                startActivityAndWait()
-                openExplicitSessionHome(packageName)
+                startSessionHomeAndWait(packageName)
             },
             measureBlock = {
                 exerciseSessionHomeAndConversation(packageName)

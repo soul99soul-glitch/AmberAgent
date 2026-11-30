@@ -5,6 +5,8 @@ import android.net.Uri
 import app.amber.agent.R
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.service.PendingUserMessageMode
+import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.ui.components.ai.ChatInputSubmissionOwner
 import app.amber.feature.ui.hooks.ChatInputAttachmentKind
 import app.amber.feature.ui.hooks.ChatInputState
@@ -22,6 +24,16 @@ import kotlin.uuid.Uuid
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class ChatPageInputActionsTest {
+    @Test
+    fun specialistStageSendsLocallyWithEitherRemoteHostSelectedForMain() {
+        val bot = SpecialistBot(id = "specialist", name = "Specialist", conversationId = Uuid.random().toString())
+        for (selectedRole in GatewayEndpointRole.entries) {
+            assertEquals(null, stageDialogueRole(selectedRole, bot))
+            assertEquals(selectedRole, stageDialogueRole(selectedRole, null))
+        }
+        assertEquals(null, stageDialogueRole(null, null))
+    }
+
     @Test
     fun unresolvedEditShowsImportFeedbackBeforeEmptyOrModelGateForBothActions() {
         val input = ChatInputState().apply { bindToConversation("conversation-a") }

@@ -62,6 +62,7 @@ import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.pages.chat.ChatReplyDraft
 import app.amber.feature.ui.pages.chat.LocalChatTheme
+import app.amber.feature.ui.pages.chat.LocalPersonalAgentStage
 import app.amber.feature.ui.pages.chat.bubbleReactionChoices
 import app.amber.feature.ui.theme.LocalAmberTokens
 import coil3.compose.AsyncImage
@@ -389,12 +390,11 @@ private fun AgentReactionMiniAvatar(
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val avatarStore = remember { GlobalContext.getOrNull()?.getOrNull<AgentPersonaAvatarStore>() }
-    val avatarBytes = if (avatarStore != null) {
-        avatarStore.avatar.collectAsStateWithLifecycle().value
-    } else {
-        null
-    }
+    val botEmoji = LocalPersonalAgentStage.current?.activeSpecialistBot?.avatarEmoji
+    val avatarBytes = if (botEmoji == null) {
+        val avatarStore = remember { GlobalContext.getOrNull()?.getOrNull<AgentPersonaAvatarStore>() }
+        avatarStore?.avatar?.collectAsStateWithLifecycle()?.value
+    } else null
     val chatTheme = LocalChatTheme.current
     Box(
         modifier = modifier
@@ -413,7 +413,7 @@ private fun AgentReactionMiniAvatar(
             )
         } else {
             Text(
-                text = "A",
+                text = botEmoji ?: "A",
                 fontSize = 9.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = chatTheme.accent,

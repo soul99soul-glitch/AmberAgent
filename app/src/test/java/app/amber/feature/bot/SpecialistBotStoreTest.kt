@@ -1,12 +1,14 @@
 package app.amber.feature.bot
 
 import java.io.File
+import java.io.IOException
 import kotlin.io.path.createTempDirectory
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -26,6 +28,19 @@ class SpecialistBotStoreTest {
     @After
     fun tearDown() {
         tempDir.deleteRecursively()
+    }
+
+    // A directory at the destination makes atomic replacement fail even in tests run as root.
+    private fun withBlockedReplacement(block: () -> Unit) {
+        val saved = File(tempDir, "saved.json")
+        assertTrue(storageFile.renameTo(saved))
+        assertTrue(storageFile.mkdir())
+        try {
+            block()
+        } finally {
+            assertTrue(storageFile.delete())
+            assertTrue(saved.renameTo(storageFile))
+        }
     }
 
     @Test
@@ -85,6 +100,76 @@ class SpecialistBotStoreTest {
         } catch (_: IllegalArgumentException) {
             // Expected.
         }
+    }
+
+    @Test
+    fun `failed profile writes keep published list and viewed conversation intact`() {
+        val store = SpecialistBotStore(storageFile)
+        val bot = store.create("Writer", "Write drafts")
+        store.setActiveViewedConversation(bot.conversationId)
+        store.recordIncomingReply(bot.conversationId, "First draft", messageId = "first")
+        val before = store.bots.value
+
+        withBlockedReplacement {
+            assertThrows(IOException::class.java) { store.create("Editor", "Edit drafts") }
+            assertThrows(IOException::class.java) { store.update(bot.id, name = "Author") }
+            assertThrows(IOException::class.java) { store.delete(bot.id) }
+            assertEquals(before, store.bots.value)
+            assertEquals(bot.conversationId, store.activeViewedConversationId.value)
+        }
+
+        assertEquals(before, SpecialistBotStore(storageFile).list())
+        store.clearActiveViewedConversation(bot.conversationId)
+        store.recordIncomingReply(bot.conversationId, "First draft", messageId = "first")
+        assertEquals(before, store.bots.value)
+        val editor = store.create("Editor", "Edit drafts")
+        assertEquals("Author", store.update(bot.id, name = "Author")?.name)
+        assertNotNull(store.delete(bot.id))
+        assertEquals(listOf(editor), SpecialistBotStore(storageFile).list())
+    }
+
+    @Test
+    fun `failed reply and read writes can be retried`() {
+        val store = SpecialistBotStore(storageFile)
+        val bot = store.create("Writer", "Write drafts")
+        val first = store.recordIncomingReply(bot.conversationId, "First draft", 10, "first")!!
+
+        withBlockedReplacement {
+            assertNull(store.recordIncomingReply(bot.conversationId, "Second draft", 20, "second"))
+            assertFalse(store.markRead(bot.id))
+            store.setActiveViewedConversation(bot.conversationId)
+            assertEquals(first, store.findById(bot.id))
+        }
+
+        assertEquals(first, SpecialistBotStore(storageFile).findById(bot.id))
+        store.clearActiveViewedConversation(bot.conversationId)
+        val retry = store.recordIncomingReply(bot.conversationId, "Second draft", 20, "second")!!
+        assertEquals(2, retry.unreadCount)
+        assertEquals("Second draft", retry.lastMessagePreview)
+        assertEquals(retry, store.recordIncomingReply(bot.conversationId, "Second draft", 30, "second"))
+        assertTrue(store.markReadByConversationId(bot.conversationId))
+        assertEquals(0, SpecialistBotStore(storageFile).findById(bot.id)!!.unreadCount)
+    }
+
+    @Test
+    fun `late duplicates and out of order replies preserve the newest preview`() {
+        val store = SpecialistBotStore(storageFile)
+        val bot = store.create("Writer", "Write drafts")
+        store.recordIncomingReply(bot.conversationId, "First", 10, "first")
+        val latest = store.recordIncomingReply(bot.conversationId, "Latest", 30, "latest")!!
+
+        assertEquals(latest, store.recordIncomingReply(bot.conversationId, "First", 40, "first"))
+        val delayed = store.recordIncomingReply(bot.conversationId, "Older", 20, "older")!!
+        assertEquals(3, delayed.unreadCount)
+        assertEquals("Latest", delayed.lastMessagePreview)
+        assertEquals(30L, delayed.lastMessageAtMs)
+
+        store.setActiveViewedConversation(bot.conversationId)
+        val viewed = store.recordIncomingReply(bot.conversationId, "Seen", 25, "seen")!!
+        store.clearActiveViewedConversation(bot.conversationId)
+        assertEquals(viewed, store.recordIncomingReply(bot.conversationId, "Seen", 50, "seen"))
+        assertEquals(0, viewed.unreadCount)
+        assertEquals(viewed, SpecialistBotStore(storageFile).findById(bot.id))
     }
 
     @Test

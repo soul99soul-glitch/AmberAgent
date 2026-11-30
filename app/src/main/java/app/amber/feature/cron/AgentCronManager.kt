@@ -157,7 +157,7 @@ class AgentCronManager(
                     if (nextEnabled) {
                         requireNotNull(nextRunAt) { "Schedule expression has no run time in the next 366 days" }
                     }
-                    task.copy(
+                    task.withTargetBot(nextTargetBotId).copy(
                         title = nextTitle,
                         prompt = nextPrompt,
                         cronExpression = expression.raw,
@@ -167,7 +167,6 @@ class AgentCronManager(
                         nextRunAtMs = nextRunAt,
                         lastError = null,
                         lastStatus = AgentCronTaskStatus.Idle,
-                        targetBotId = nextTargetBotId,
                     ).also { updated = it }
                 }
             }
@@ -245,6 +244,7 @@ class AgentCronManager(
         id: String,
         workerId: UUID,
         manual: Boolean = false,
+        botExists: (String) -> Boolean = { true },
     ): AgentCronTask? = withContext(Dispatchers.IO) {
         mutationMutex.withLock {
             if (!isCurrentWorker(id, workerId)) return@withLock null
@@ -260,7 +260,7 @@ class AgentCronManager(
                     } else {
                         null
                     }
-                    task.copy(
+                    task.withTargetBot(task.targetBotId?.takeIf(botExists)).copy(
                         lastRunAtMs = now,
                         nextRunAtMs = nextRunAt,
                         lastStatus = AgentCronTaskStatus.Queued,
@@ -559,6 +559,10 @@ class AgentCronManager(
             .getOrDefault(ZoneId.systemDefault())
 
     private fun workName(id: String) = "amberagent_cron_$id"
+
+    // The run transcript includes the assigned bot's borrowed conversation and past answers.
+    private fun AgentCronTask.withTargetBot(botId: String?): AgentCronTask =
+        if (botId == targetBotId) this else copy(targetBotId = botId, conversationId = Uuid.random().toString())
 
     private fun AgentCronTask.toAgentTaskSnapshot(status: AgentTaskStatus? = null) = AgentTaskSnapshot(
         taskId = id,

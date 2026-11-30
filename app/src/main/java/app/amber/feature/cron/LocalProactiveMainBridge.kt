@@ -13,9 +13,9 @@ import app.amber.core.model.Conversation
 import app.amber.core.model.toMessageNode
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.service.ConversationStore
+import app.amber.core.service.DialogueNodeAppendResult
 import app.amber.core.utils.ChatSendTransitionTracker
 import app.amber.feature.bot.SpecialistBot
-import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.chat.api.ChatTurnArtifact
 import kotlinx.coroutines.CancellationException
 import java.util.UUID
@@ -94,10 +94,10 @@ internal data class CronRoutingTarget(
 
 internal fun resolveCronRoutingTarget(
     targetBotId: String?,
-    specialistBotStore: SpecialistBotStore?,
+    findBot: (String) -> SpecialistBot?,
     mainSessionStore: PersonalAgentMainSessionStore,
 ): CronRoutingTarget? {
-    val boundBot = targetBotId?.trim()?.takeIf { it.isNotEmpty() }?.let { specialistBotStore?.findById(it) }
+    val boundBot = targetBotId?.trim()?.takeIf { it.isNotEmpty() }?.let(findBot)
     if (boundBot != null) {
         return CronRoutingTarget(conversationId = boundBot.conversationId, specialistBot = boundBot)
     }
@@ -196,11 +196,11 @@ internal suspend fun projectLocalProactiveResultToConversation(
     projectionKey: String,
     taskTitle: String?,
     replyText: String?,
-): String? {
-    if (isSilentProactiveReply(replyText)) return null
-    val targetIdRaw = targetConversationId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val targetUuid = runCatching { Uuid.parse(targetIdRaw) }.getOrNull() ?: return null
-    if (targetUuid == sourceConversationId) return targetIdRaw
+): DialogueNodeAppendResult {
+    if (isSilentProactiveReply(replyText)) return DialogueNodeAppendResult.Rejected
+    val targetIdRaw = targetConversationId?.trim() ?: return DialogueNodeAppendResult.Rejected
+    val targetUuid = runCatching { Uuid.parse(targetIdRaw) }.getOrNull() ?: return DialogueNodeAppendResult.Rejected
+    if (targetUuid == sourceConversationId) return DialogueNodeAppendResult.AlreadyPresent
 
     val body = formatProjectedProactiveMessage(taskTitle, replyText!!.trim())
     val messageId = deterministicLocalProactiveMessageId(projectionKey)
@@ -217,20 +217,20 @@ internal suspend fun projectLocalProactiveResultToConversation(
     ).toMessageNode()
 
     return try {
-        val inserted = conversationStore.appendCloudDialogueNode(
+        val result = conversationStore.appendDialogueNode(
             conversationId = targetUuid,
             node = node,
             titleHint = taskTitle,
         )
-        if (inserted) {
+        if (result == DialogueNodeAppendResult.Inserted) {
             ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
         }
-        targetIdRaw
+        result
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (error: Exception) {
         Log.w(TAG, "Unable to project proactive result into target conversation", error)
-        null
+        DialogueNodeAppendResult.Rejected
     }
 }
 
@@ -248,7 +248,7 @@ internal suspend fun projectLocalProactiveResultToMain(
     replyText: String?,
 ): String? {
     val mainIdRaw = runCatching { mainSessionStore.localMainConversationId() }.getOrNull() ?: return null
-    return projectLocalProactiveResultToConversation(
+    val result = projectLocalProactiveResultToConversation(
         conversationStore = conversationStore,
         targetConversationId = mainIdRaw,
         sourceConversationId = sourceConversationId,
@@ -256,4 +256,5 @@ internal suspend fun projectLocalProactiveResultToMain(
         taskTitle = taskTitle,
         replyText = replyText,
     )
+    return mainIdRaw.takeUnless { result == DialogueNodeAppendResult.Rejected }
 }

@@ -274,6 +274,7 @@ val chatModule = module {
             chatServiceProvider = { get<ChatService>() },
             conversationRepository = get(),
             conversationStore = get(),
+            recoveryGate = get(),
             appScope = get<AppScope>(),
         )
     }

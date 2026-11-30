@@ -10,6 +10,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -34,14 +35,19 @@ import app.amber.ai.ui.UIMessage
 import app.amber.agent.R
 import app.amber.core.model.MessageNode
 import app.amber.core.settings.Settings
+import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
 import app.amber.feature.ui.context.Navigator
 import app.amber.feature.ui.pages.chat.canOfferBubbleReaction
 import org.junit.Assert.assertEquals
+import org.junit.After
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.koin.compose.KoinIsolatedContext
+import org.koin.dsl.koinApplication
+import org.koin.dsl.module
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.shadows.ShadowDialog
@@ -54,6 +60,35 @@ import org.robolectric.annotation.GraphicsMode
 class ChatMessageLongPressTest {
     @get:Rule
     val compose = createComposeRule()
+    private val di = koinApplication { modules(module { single { AgentSoulStore() } }) }
+
+    @After
+    fun closeFixture() {
+        di.close()
+    }
+
+    @Test
+    fun splitConversationalRowKeepsBubblesAfterLeavingComposition() {
+        var mounted by mutableStateOf(true)
+        var messageId by mutableStateOf("first")
+        var text by mutableStateOf("one\n\ntwo")
+        compose.setContent {
+            val rows = rememberSaveableStateHolder()
+            if (mounted) rows.SaveableStateProvider(messageId) {
+                androidx.compose.material3.Text(rememberConversationalAssistantBubbles(text).size.toString())
+            }
+        }
+        compose.onNodeWithText("2").assertExists()
+        compose.runOnIdle { mounted = false }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            text = "one\n\ntwo\n\nthree\n\nfour\n\nfive"
+            mounted = true
+        }
+        compose.onNodeWithText("5").assertExists()
+        compose.runOnIdle { messageId = "fresh" }
+        compose.onNodeWithText("1").assertExists()
+    }
 
     @Test
     fun completedReplyOpensActionsByLongPressWithoutFooterIcons() {
@@ -274,7 +309,7 @@ class ChatMessageLongPressTest {
                 LocalSettings provides Settings(),
                 LocalNavController provides Navigator(mutableListOf()),
             ) {
-                MaterialTheme(content = block)
+                KoinIsolatedContext(di) { MaterialTheme(content = block) }
             }
         }
     }

@@ -88,6 +88,7 @@
     <string name="specialist_bot_delete_action">删除 Bot</string>
     <string name="specialist_bot_delete_confirm_title">删除「%1$s」？</string>
     <string name="specialist_bot_delete_confirm_message">删除后将返回主对话，原有聊天记录仍保留在设置的历史会话存档中。</string>
+    <string name="specialist_bot_change_failed">未能保存对专职 Bot 的更改，请重试。</string>
     <string name="specialist_bot_top_a11y">查看或编辑专职 Bot 职责与设置</string>
     <string name="setting_page_history_archive">历史会话存档</string>
     <string name="setting_page_history_archive_desc">浏览、搜索与管理全部历史话题</string>

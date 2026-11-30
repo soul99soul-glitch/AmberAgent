@@ -19,6 +19,7 @@ import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.sync.core.SyncRestoreWriteRejectedException
+import app.amber.feature.cron.projectLocalProactiveResultToConversation
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.ConversationStoreCloudDialogueSink
 import app.amber.feature.runtime.DurableRuntimeTestBase
@@ -93,6 +94,23 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         assertEquals(original.messageNodes + appended, fixture.repo.getConversationById(original.id)!!.messageNodes)
         assertEquals(81, fixture.store.getConversationFlow(original.id).value.messageNodes.size)
         assertEquals(45, fixture.store.getTimelineLoadStateFlow(original.id).value.oldestLoadedIndex)
+    }
+
+    @Test
+    fun `local reaction rejects assistant targets and replay keeps the saved reaction`() = runBlocking {
+        val fixture = fixture()
+        val user = UIMessage.user("你好")
+        val assistant = UIMessage.assistant("早")
+        val chat = conversation(0).copy(messageNodes = listOf(MessageNode.of(user), MessageNode.of(assistant)))
+        fixture.repo.insertConversation(chat)
+        assertFalse(fixture.store.applyLocalAgentReaction(chat.id, assistant.id.toString(), "👍").applied)
+        assertTrue(fixture.store.applyLocalAgentReaction(chat.id, emoji = "👍", updatedAtMs = 1).changed)
+        val replay = fixture.store.applyLocalAgentReaction(chat.id, user.id.toString(), "👍", updatedAtMs = 2)
+        assertTrue(replay.applied)
+        assertFalse(replay.changed)
+        val saved = fixture.repo.getConversationById(chat.id)!!.currentMessages
+        assertEquals(1L, saved.first().reactions.values.single().updatedAtMs)
+        assertTrue(saved.last().reactions.isEmpty())
     }
 
     @Test
@@ -182,6 +200,26 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         sink.appendUserMessage(id, "late remote echo", "old-event")
         assertSame(before, flow.value)
         assertNull(fixture.repo.getConversationById(original.id))
+    }
+
+    @Test
+    fun `proactive delivery distinguishes a newly persisted reply from replay and a deleted target`() = runBlocking {
+        val fixture = fixture()
+        val source = Uuid.random()
+        val target = Uuid.random()
+        suspend fun project() = projectLocalProactiveResultToConversation(
+            conversationStore = fixture.store,
+            targetConversationId = target.toString(),
+            sourceConversationId = source,
+            projectionKey = "cron:task:occurrence",
+            taskTitle = "Report",
+            replyText = "Ready",
+        )
+        assertEquals(DialogueNodeAppendResult.Inserted, project())
+        assertEquals(DialogueNodeAppendResult.AlreadyPresent, project())
+        assertEquals(1, fixture.repo.getConversationById(target)!!.messageNodes.size)
+        fixture.store.markDeleted(target, fixture.gate.currentEpoch())
+        assertEquals(DialogueNodeAppendResult.Rejected, project())
     }
 
     @Test

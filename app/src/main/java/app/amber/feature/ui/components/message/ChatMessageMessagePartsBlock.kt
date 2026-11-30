@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -629,23 +630,11 @@ internal fun MessagePartsBlock(
                                             val liveStreamingSurfaceMounted = remember(messageId, blockContentKey) {
                                                 booleanArrayOf(false)
                                             }
-                                            val hasSplitIntoMultipleBubbles = remember(messageId, blockContentKey) {
-                                                booleanArrayOf(false)
-                                            }
                                             if (isPersonalAgentStage && !effectiveStreaming) {
                                                 val animateSettledBubbleEntrance =
                                                     appearedDuringLiveTurn && !liveStreamingSurfaceMounted[0]
-                                                val bubbleSegments = remember(
-                                                    visibleAssistantText,
-                                                    hasSplitIntoMultipleBubbles[0],
-                                                ) {
-                                                    splitConversationalAssistantBubbles(
-                                                        text = visibleAssistantText,
-                                                        preserveExistingSplit = hasSplitIntoMultipleBubbles[0],
-                                                    )
-                                                }
-                                                if (bubbleSegments.size > 1) {
-                                                    hasSplitIntoMultipleBubbles[0] = true
+                                                val bubbleSegments = key(messageId, blockContentKey, replyDeliveryMode, regexes) {
+                                                    rememberConversationalAssistantBubbles(visibleAssistantText)
                                                 }
                                                 val renderedSegmentCountRef = remember {
                                                     intArrayOf(if (animateSettledBubbleEntrance) 0 else bubbleSegments.size)
@@ -1055,6 +1044,17 @@ private val MarkdownListLineRegex = Regex("""^(?:[-*+•]|\d+[.)])\s+""")
 private val MarkdownRuleLineRegex = Regex("""^(?:-{3,}|\*{3,}|_{3,})$""")
 private val MarkdownCodeFenceRegex = Regex("""(?m)^\s*(?:```|~~~)""")
 private val HtmlOrWidgetTagRegex = Regex("""</?[a-zA-Z][\w-]*[\s>]""")
+
+@Composable
+internal fun rememberConversationalAssistantBubbles(text: String): List<String> {
+    // A keyed lazy row can leave composition while later paragraphs are arriving.
+    val split = rememberSaveable { booleanArrayOf(false) }
+    val segments = remember(text) { splitConversationalAssistantBubbles(text, preserveExistingSplit = split[0]) }
+    if (segments.size > 1 && !split[0]) {
+        SideEffect { split[0] = true }
+    }
+    return segments
+}
 
 /**
  * Splits short, natural multi-paragraph conversational assistant replies (2–4 blank-line-separated

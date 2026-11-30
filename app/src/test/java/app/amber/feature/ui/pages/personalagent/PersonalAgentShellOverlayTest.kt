@@ -13,6 +13,11 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.performClick
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
@@ -95,6 +100,30 @@ class PersonalAgentShellOverlayTest {
         } finally {
             stopKoin()
         }
+    }
+
+    @Test
+    fun avatarSwipesCycleSpecialistsWithoutOpeningTheirEditor() {
+        val bot = app.amber.feature.bot.SpecialistBotStore().create("专员", "管日程")
+        val swipes = mutableListOf<Int>()
+        var edits = 0
+        compose.setContent {
+            PersonalAgentTopChrome(
+                topicLabel = bot.name, generating = false, shelfOpen = false, shelfItemCount = 0,
+                onOpenWorkspace = {}, onOpenAgentSoul = { edits++ }, onTopicClick = {}, onStop = {},
+                onToggleShelf = {}, activeSpecialistBot = bot, botSlotCount = 2, activeBotSlotIndex = 1,
+                hasUnreadOtherBots = true, onSwipeBot = { swipes.add(it) },
+            )
+        }
+        val avatar = compose.onNodeWithTag("chat-header-agent-soul")
+        compose.onNodeWithTag("personal-agent-unread-dot").assertIsDisplayed()
+        avatar.performTouchInput { swipeLeft() }
+        avatar.performTouchInput { swipeRight() }
+        avatar.performTouchInput { swipeDown() }
+        assertEquals(listOf(1, -1), swipes)
+        assertEquals(0, edits)
+        avatar.performTouchInput { click(center) }
+        assertEquals(1, edits)
     }
 
     @Test

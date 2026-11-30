@@ -249,7 +249,7 @@ fun ChatMessage(
                 onToggleEmoji = interaction.onToggleReaction?.let { handler -> { emoji -> handler(message, emoji) } },
                 animatedReactionKeys = interaction.animatedReactionKeys,
                 horizontalArrangement = if (message.role == MessageRole.USER) Arrangement.End else Arrangement.Start,
-                overlappingBubble = true,
+                overlappingBubble = message.role == MessageRole.USER || settings.showAssistantBubble,
             )
         }
 

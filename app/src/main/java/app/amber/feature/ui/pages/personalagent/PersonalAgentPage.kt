@@ -35,6 +35,7 @@ import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
 import app.amber.feature.ui.pages.chat.ChatPage
 import app.amber.feature.ui.pages.chat.PersonalAgentStage
+import app.amber.feature.ui.pages.chat.stageDialogueRole
 import app.amber.feature.ui.pages.phoneuse.VirtualDisplayMiniWindowOverlay
 import app.amber.feature.ui.pages.proactive.LocalProactiveCardDetailOpener
 import app.amber.feature.ui.pages.proactive.ProactiveDetailSheet
@@ -94,24 +95,13 @@ fun PersonalAgentPage(
     var stageConversationId by rememberSaveable(chat?.id) {
         mutableStateOf(chat?.id ?: mainId)
     }
-    LaunchedEffect(chat?.id) {
-        if (chat?.id != null) {
-            stageConversationId = chat.id
-        }
-    }
-
     val activeSpecialistBot = remember(specialistBots, stageConversationId) {
         specialistBots.firstOrNull { it.conversationId == stageConversationId }
     }
     val resolvedId = stageConversationId
     val resolvedUuid = remember(resolvedId) { Uuid.parse(resolvedId) }
-    val effectiveDialogueRole = if (activeSpecialistBot != null) null else dialogueRole
+    val effectiveDialogueRole = stageDialogueRole(dialogueRole, activeSpecialistBot)
 
-    // Track currently viewed conversation so background specialist bot replies increment unread
-    // only when the user is not looking at that bot, and clear unread immediately on entry.
-    LaunchedEffect(resolvedId) {
-        specialistBotStore.markReadByConversationId(resolvedId)
-    }
     LifecycleResumeEffect(resolvedId) {
         specialistBotStore.setActiveViewedConversation(resolvedId)
         onPauseOrDispose {
@@ -234,7 +224,7 @@ fun PersonalAgentPage(
                             null -> null
                         },
                         isModeOverlayOpen = activeTab != PersonalAgentModeTab.CHAT,
-                        activeBotDisplayName = activeSpecialistBot?.let { "${it.avatarEmoji} ${it.name}" },
+                        activeSpecialistBot = activeSpecialistBot,
                         topChrome = { headerState ->
                             val resolvedTopicLabel = if (activeSpecialistBot != null) {
                                 activeSpecialistBot.name

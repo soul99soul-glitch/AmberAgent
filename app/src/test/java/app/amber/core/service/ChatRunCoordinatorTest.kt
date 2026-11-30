@@ -42,6 +42,8 @@ import app.amber.core.settings.CapabilityFlags
 import app.amber.core.settings.Settings
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.utils.JsonInstant
+import app.amber.feature.chat.api.ChatTurnArtifact
+import app.amber.feature.chat.api.ChatTurnInput
 import app.amber.feature.bubble.AgentBubbleReducer
 import app.amber.feature.bubble.AgentBubbleUiState
 import app.amber.feature.bubble.AgentBubblePhase
@@ -53,6 +55,7 @@ import app.amber.feature.runtime.PauseReason
 import app.amber.feature.runtime.RunRecoveryService
 import app.amber.feature.runtime.RunTerminalState
 import app.amber.feature.runtime.StoredResponseGateway
+import app.amber.feature.tools.ToolEffectClass
 import app.amber.feature.runtime.StoredResponseStopCancel
 import app.amber.feature.task.AgentTaskScheduler
 import app.amber.feature.task.AgentTaskStore
@@ -78,6 +81,8 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -99,6 +104,81 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
     fun closeOwners() {
         fixtures.forEach { it.close() }
         Dispatchers.resetMain()
+    }
+
+    private enum class RelayRecovery { SETTINGS, BATCH_APPROVAL, UNKNOWN_EFFECT }
+
+    @Test fun `approval settings resume the relay ahead of its queued successor`() =
+        verifyRelayRecovery(RelayRecovery.SETTINGS)
+
+    @Test fun `batch tool approval resumes the relay ahead of its queued successor`() =
+        verifyRelayRecovery(RelayRecovery.BATCH_APPROVAL)
+
+    @Test fun `effect reconciliation resumes the relay ahead of its queued successor`() =
+        verifyRelayRecovery(RelayRecovery.UNKNOWN_EFFECT)
+
+    private fun verifyRelayRecovery(path: RelayRecovery) = runBlocking {
+        withTimeout(15_000) {
+            val fixture = fixture()
+            val tasks = LocalAsyncTaskCoordinator(
+                context, fixture.scope, fixture.settings, fixture.store, UserInputPreprocessor(fixture.settings),
+                fixture.presenter, fixture.runner, runTerminalStore = runTerminalStore,
+                recoveryFileOverride = java.io.File(directory.newFolder(), "recovery.json"),
+            )
+            fixture.coordinator.localScreenTasks = tasks
+            val target = Uuid.random()
+            fixture.repo.insertConversation(Conversation.ofId(target))
+            val relay = tasks.submitBotMessage(target, listOf(UIMessagePart.Text("relay")))
+            fixture.runner.firstLaunched.await()
+            val runId = fixture.runner.handles.single().runId
+            val anchor = fixture.store.getConversationFlow(target).value.messageNodes.single()
+            val pending = UIMessagePart.Tool(
+                "relay-call", "file_write", "{}", approvalState = ToolApprovalState.Pending,
+                metadata = buildJsonObject { put("run_id", runId.value) },
+            )
+            val toolMessage = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(pending))
+            fixture.store.appendUserNode(target, MessageNode.of(toolMessage))
+            tasks.onStreamingMessages(runId.value, anchor.id, listOf(anchor.currentMessage, toolMessage))
+            runTerminalStore.begin(runId.value, target.toString(), null)
+            val parked = if (path == RelayRecovery.UNKNOWN_EFFECT) RunTerminalState.OUTCOME_UNKNOWN else RunTerminalState.WAITING_USER
+            runTerminalStore.pause(runId.value, parked, null)
+            fixture.runner.publish(0, RunStatus.valueOf(parked.name))
+            fixture.runner.firstSettled.complete(Unit)
+            tasks.awaitTaskSettledByTitle("relay")
+            val successor = tasks.submitBotMessage(target, listOf(UIMessagePart.Text("queued")))
+            assertTrue(successor.queued)
+
+            when (path) {
+                RelayRecovery.SETTINGS -> {
+                    val settings = fixture.settings.settingsFlow as MutableStateFlow<Settings>
+                    settings.value = settings.value.copy(agentRuntime = settings.value.agentRuntime.copy(autoApproveHighRiskToolCalls = true))
+                    fixture.coordinator.resumePendingToolsWithCurrentApprovalSettings(target)
+                }
+                RelayRecovery.BATCH_APPROVAL -> fixture.coordinator.approvePendingAutoApprovableTools(target)
+                RelayRecovery.UNKNOWN_EFFECT -> {
+                    val effect = ledger.prepare(runId.value, 0, pending.toolCallId, pending.toolName, pending.input, ToolEffectClass.NON_IDEMPOTENT_WRITE)
+                    ledger.markStarted(effect.effectId, "digest")
+                    ledger.markOutcomeUnknown(effect.effectId, "interrupted")
+                    fixture.coordinator.reconcileOutcomeUnknown(target, effect.effectId, retry = false)
+                }
+            }
+            fixture.runner.secondLaunched.await()
+            assertEquals(runId, fixture.runner.handles[1].runId)
+            val resumedAnchor = fixture.runner.turns[1].messageNodeId
+            assertEquals(anchor.id.toString(), resumedAnchor.value)
+            val tool = fixture.store.getConversationFlow(target).value.currentMessages.single { it.id == toolMessage.id }.getTools().single()
+            when (path) {
+                RelayRecovery.SETTINGS -> assertTrue(tool.isPending)
+                RelayRecovery.BATCH_APPROVAL -> assertEquals(ToolApprovalState.Approved, tool.approvalState)
+                RelayRecovery.UNKNOWN_EFFECT -> assertTrue(tool.approvalState is ToolApprovalState.Denied)
+            }
+            val answer = UIMessage.assistant("finished")
+            tasks.onStreamingMessages(runId.value, anchor.id, listOf(anchor.currentMessage, toolMessage, answer))
+            runTerminalStore.finish(runId.value, RunTerminalState.COMPLETED)
+            fixture.runner.publish(1, RunStatus.COMPLETED, ChatTurnArtifact(answer.id.toString(), resumedAnchor))
+            assertEquals(answer.id.toString(), relay.completion.await()?.assistantMessageId)
+            Unit
+        }
     }
 
     @Test
@@ -485,6 +565,7 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
     private class QueueRunner : AgentRunner {
         private val descriptor = AgentDescriptorId("chat_turn")
         val handles = mutableListOf<AgentRunHandle>()
+        val turns = mutableListOf<ChatTurnInput>()
         private val snapshots = mutableMapOf<AgentRunId, MutableStateFlow<AgentRunSnapshot>>()
         val firstLaunched = CompletableDeferred<Unit>()
         val secondLaunched = CompletableDeferred<Unit>()
@@ -495,6 +576,7 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
         override fun <I : AgentInput> launch(descriptorId: AgentDescriptorId, input: I, requestedRunId: AgentRunId?): Result<AgentRunHandle> {
             val handle = AgentRunHandle(requestedRunId ?: AgentRunId("queue-run-${handles.size}"), descriptor)
             handles += handle
+            turns += input as ChatTurnInput
             snapshots[handle.runId] = MutableStateFlow(AgentRunSnapshot(handle.runId, null, descriptor, RunStatus.RUNNING, 1, null))
             if (handles.size == 1) {
                 firstLaunched.complete(Unit)
@@ -513,9 +595,9 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
             }
         }
         override suspend fun listUnfinishedRuns(): List<AgentRunSnapshot> = snapshots.values.map { it.value }.filterNot { it.status.isTerminal }
-        fun publish(index: Int, status: RunStatus) {
+        fun publish(index: Int, status: RunStatus, artifact: ChatTurnArtifact? = null) {
             val flow = snapshots.getValue(handles[index].runId)
-            flow.value = flow.value.copy(status = status)
+            flow.value = flow.value.copy(status = status, artifact = artifact)
         }
     }
 }

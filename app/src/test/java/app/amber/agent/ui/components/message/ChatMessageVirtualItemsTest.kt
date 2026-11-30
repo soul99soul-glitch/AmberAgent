@@ -1,6 +1,8 @@
 package app.amber.feature.ui.components.message
 
 import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
+import app.amber.ai.ui.MessageReactionState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.settings.ReplyDeliveryMode
@@ -164,6 +166,22 @@ class ChatMessageVirtualItemsTest {
         assertTrue(items.any { it is ChatMessageVirtualItem.Header })
         assertTrue(items.any { it is ChatMessageVirtualItem.MarkdownChild })
         assertFalse(items.any { it is ChatMessageVirtualItem.Footer })
+    }
+
+    @Test
+    fun reactionOnVirtualizedSingleVariantMessageGetsAFooter() {
+        val message = UIMessage.assistant(longMarkdown()).copy(
+            reactions = mapOf(MESSAGE_REACTION_ACTOR_USER to MessageReactionState("👍")),
+        )
+        val items = buildChatMessageVirtualItems(
+            node = MessageNode.of(message),
+            assistant = null,
+            showAssistantBubble = true,
+            loading = false,
+            lastMessage = false,
+        ).orEmpty()
+
+        assertEquals(ChatMessageVirtualItem.Footer, items.lastOrNull())
     }
 
     @Test

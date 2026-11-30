@@ -13,8 +13,7 @@ import org.junit.runner.RunWith
  *    first-input-ready (`includeInStartupProfile = true`).
  * 2. [personalAgentInputAndTimeline] — default `PersonalAgent` journey covering first input,
  *    submission (offline / unconfigured-provider safe), and timeline scrolling.
- * 3. [explicitSessionHome] — explicit legacy `HOME` (`SessionHome`) journey via either the
- *    top-bar Sessions entry or `-Pandroid.testInstrumentationRunnerArguments.launchStartMode=HOME`.
+ * 3. [explicitSessionHome] — explicit legacy `HOME` (`SessionHome`) benchmark launch.
  */
 @RunWith(AndroidJUnit4::class)
 @LargeTest
@@ -60,8 +59,7 @@ class BaselineProfileGenerator {
         ) {
             killProcess()
             pressHome()
-            startActivityAndWait()
-            openExplicitSessionHome(packageName)
+            startSessionHomeAndWait(packageName)
             exerciseSessionHomeAndConversation(packageName)
         }
     }

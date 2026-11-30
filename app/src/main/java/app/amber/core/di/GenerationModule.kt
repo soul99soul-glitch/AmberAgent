@@ -21,7 +21,6 @@ val generationModule = module {
             aiLoggingManager = get(),
             conversationContextEngine = get(),
             agentSoulStore = get(),
-            specialistBotStore = get(),
         )
     }
     single {

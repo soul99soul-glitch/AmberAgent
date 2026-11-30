@@ -6,13 +6,12 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
-import app.amber.core.agent.runtime.RunStatus
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.service.ChatService
 import app.amber.core.service.ConversationStore
-import app.amber.feature.chat.api.ChatTurnArtifact
 import app.amber.feature.cron.proactiveRunReplyText
 import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.runtime.ColdStartRuntimeRecoveryGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +37,8 @@ val BOT_COLLABORATION_TOOL_NAMES: Set<String> = setOf(
     BOT_SEND_MESSAGE_TOOL_NAME,
 )
 
+const val CRON_SPECIALIST_BOT_ID_METADATA_KEY = "cron_specialist_bot_id"
+
 const val MAX_BOT_RELAY_HOPS = 2
 const val BOT_RELAY_HOP_METADATA_KEY = "bot_relay_hop"
 const val BOT_RELAY_FROM_ID_METADATA_KEY = "bot_relay_from_id"
@@ -62,98 +63,47 @@ interface BotMessageDispatcher {
     ): BotDispatchResult
 }
 
-/**
- * Production dispatcher backed by [ChatService.startTaskMessage] so each specialist bot runs
- * concurrently on its own independent conversation without blocking the sender.
- */
+/** Submits independent anchored turns to the existing local execution queue. */
 class ChatServiceBotMessageDispatcher(
     private val chatServiceProvider: () -> ChatService,
     private val conversationRepository: ConversationRepository,
     private val conversationStore: ConversationStore,
+    private val recoveryGate: ColdStartRuntimeRecoveryGate,
     private val appScope: CoroutineScope,
 ) : BotMessageDispatcher {
     override fun isRunning(conversationId: Uuid): Boolean {
         val service = chatServiceProvider()
-        if (conversationId in service.activeConversationIds.value) return true
-        return service.localAsyncTaskCoordinator?.hasActiveOrQueuedTasks(conversationId) == true
+        return conversationId in service.activeConversationIds.value ||
+            service.localAsyncTaskCoordinator?.isBusyForBotDispatch(conversationId) == true
     }
 
     override suspend fun dispatchAsync(
         targetConversationId: Uuid,
         content: List<UIMessagePart>,
         onCompleted: suspend (replyText: String?, assistantMessageId: String?) -> Unit,
-    ): BotDispatchResult {
-        val service = chatServiceProvider()
-        return try {
-            val taskRun = service.startTaskMessage(
-                conversationId = targetConversationId,
-                content = content,
-            )
-            appScope.launch(Dispatchers.IO) {
-                try {
-                    val terminal = taskRun.awaitTerminal()
-                    if (terminal.status == RunStatus.COMPLETED) {
-                        val messageId = (terminal.artifact as? ChatTurnArtifact)?.assistantMessageId
-                        val replyText = extractCompletedReplyText(targetConversationId, messageId)
-                        onCompleted(replyText, messageId)
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    // Errors are already surfaced on the target bot's conversation error store.
-                }
+    ): BotDispatchResult = try {
+        recoveryGate.awaitReady()
+        val tasks = checkNotNull(chatServiceProvider().localAsyncTaskCoordinator)
+        val dispatch = tasks.submitBotMessage(targetConversationId, content)
+        appScope.launch(Dispatchers.IO) {
+            val artifact = dispatch.completion.await() ?: return@launch
+            val messageId = artifact.assistantMessageId
+            try {
+                val reply = conversationStore.getConversationFlowOrNull(targetConversationId)?.value
+                    ?.proactiveRunReplyText(messageId)
+                    ?: conversationRepository.getConversationById(targetConversationId)?.proactiveRunReplyText(messageId)
+                onCompleted(reply, messageId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.w("BotMessageDispatcher", "Failed to deliver completed relay", error)
             }
-            BotDispatchResult(dispatched = true, status = "dispatched")
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (busyOrFailed: IllegalStateException) {
-            // If the target bot is already mid-turn, enqueue into its own conversation so work is not lost.
-            if (busyOrFailed.message?.contains("already has running or pending work", ignoreCase = true) == true) {
-                val accepted = service.sendMessage(
-                    conversationId = targetConversationId,
-                    content = content,
-                    answer = true,
-                )
-                if (accepted) {
-                    BotDispatchResult(dispatched = true, status = "queued")
-                } else {
-                    BotDispatchResult(dispatched = false, status = "error", error = "目标 Bot 无法接收该消息")
-                }
-            } else {
-                BotDispatchResult(
-                    dispatched = false,
-                    status = "error",
-                    error = busyOrFailed.message ?: "启动目标 Bot 失败",
-                )
-            }
-        } catch (error: Throwable) {
-            BotDispatchResult(
-                dispatched = false,
-                status = "error",
-                error = error.message ?: error::class.simpleName ?: "启动目标 Bot 失败",
-            )
         }
-    }
-
-    private suspend fun extractCompletedReplyText(
-        conversationId: Uuid,
-        assistantMessageId: String?,
-    ): String? {
-        if (!assistantMessageId.isNullOrBlank()) {
-            val fromRepo = runCatching {
-                conversationRepository.getConversationById(conversationId)?.proactiveRunReplyText(assistantMessageId)
-            }.getOrNull()
-            if (!fromRepo.isNullOrBlank()) return fromRepo
-        }
-        val live = conversationStore.getConversationFlowOrNull(conversationId)?.value
-            ?: runCatching { conversationRepository.getConversationById(conversationId) }.getOrNull()
-            ?: return null
-        val latestAssistant = live.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT } ?: return null
-        return latestAssistant.parts
-            .filterIsInstance<UIMessagePart.Text>()
-            .joinToString("\n\n") { it.text.trim() }
-            .trim()
-            .takeIf { it.isNotEmpty() }
+        BotDispatchResult(dispatched = true, status = if (dispatch.queued) "queued" else "dispatched")
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        BotDispatchResult(dispatched = false, status = "error", error = error.message ?: "启动目标 Bot 失败")
     }
 }
 
@@ -258,7 +208,9 @@ class BotCollaborationCoordinator(
                         messageId = assistantMessageId,
                     )
                 }
-                if (replyToSender && cleanReply.isNotEmpty() && hop + 1 <= MAX_BOT_RELAY_HOPS) {
+                if (replyToSender && cleanReply.isNotEmpty() && hop < MAX_BOT_RELAY_HOPS &&
+                    (senderBot == null || specialistBotStore.findById(senderBot.id) != null)
+                ) {
                     val responderId = targetBot?.id ?: "main"
                     val responderName = targetBot?.name ?: mainPersonaDisplayName()
                     val backParts = buildRelayParts(
@@ -369,6 +321,13 @@ class BotCollaborationCoordinator(
                     avatarEmoji = avatarEmoji.ifEmpty { SpecialistBotStore.DEFAULT_AVATAR_EMOJI },
                     tagline = tagline,
                 )
+            } catch (error: java.io.IOException) {
+                val payload = buildJsonObject {
+                    put("ok", false)
+                    put("error", "storage_error")
+                    put("message", "无法保存该专职 Bot，请检查设备存储后重试。")
+                }
+                return@Tool listOf(UIMessagePart.Text(payload.toString()))
             } catch (error: IllegalArgumentException) {
                 val payload = buildJsonObject {
                     put("ok", false)
@@ -529,11 +488,9 @@ class BotCollaborationCoordinator(
 
             val mainConvIdStr = mainSessionStore.localMainConversationId()
             val mainName = mainPersonaDisplayName()
-            val targetIsMain = targetRaw.equals("main", ignoreCase = true) ||
-                SpecialistBotStore.isReservedMainName(targetRaw) ||
-                targetRaw.equals(mainName, ignoreCase = true)
-
-            val targetBot = if (targetIsMain) null else specialistBotStore.findByIdOrName(targetRaw)
+            val targetBot = specialistBotStore.findByIdOrName(targetRaw)
+            val targetIsMain = targetBot == null && (SpecialistBotStore.isReservedMainName(targetRaw) ||
+                targetRaw.equals(mainName, ignoreCase = true))
             if (!targetIsMain && targetBot == null) {
                 val available = specialistBotStore.list().map { it.name }
                 val payload = buildJsonObject {
@@ -560,13 +517,14 @@ class BotCollaborationCoordinator(
                 return@Tool listOf(UIMessagePart.Text(payload.toString()))
             }
 
+            val canReply = replyToSender && nextHop < MAX_BOT_RELAY_HOPS
             val dispatchResult = dispatchBetweenBots(
                 senderConversationId = conversationId,
                 targetConversationId = targetConvId,
                 targetBot = targetBot,
                 message = message,
                 hop = nextHop,
-                replyToSender = replyToSender,
+                replyToSender = canReply,
             )
 
             val payload = buildJsonObject {
@@ -577,7 +535,7 @@ class BotCollaborationCoordinator(
                 put("target_conversation_id", targetConvIdStr)
                 put("hop", nextHop)
                 put("max_hops", MAX_BOT_RELAY_HOPS)
-                put("reply_to_sender", replyToSender)
+                put("reply_to_sender", canReply && dispatchResult.dispatched)
                 dispatchResult.error?.let { put("error", it) }
             }
             listOf(UIMessagePart.Text(payload.toString()))
