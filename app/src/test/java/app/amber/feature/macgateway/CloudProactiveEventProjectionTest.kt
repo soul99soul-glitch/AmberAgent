@@ -594,4 +594,55 @@ class CloudProactiveEventProjectionTest {
         assertNull(meta.wakeupId)
         assertNull(meta.originSignalId)
     }
+
+    @Test
+    fun proactiveEventPreservesServerCreatedAtMsOverLocalSyncClock() = runBlocking {
+        val historicalCreatedAtMs = 1_764_374_400_000L // historical morning brief timestamp
+        val pageJson = """
+            {
+              "nextCursor": 12,
+              "items": [
+                {
+                  "seq": 12,
+                  "id": "proactive:sig_hist_1",
+                  "kind": "proactive_message",
+                  "role": "assistant",
+                  "text": "晨间简报内容",
+                  "topicId": "proactive:sig_hist_1",
+                  "createdAtMs": $historicalCreatedAtMs,
+                  "proactive": {
+                    "signalId": "sig_hist_1",
+                    "topicKey": "pulse:morning",
+                    "category": "PULSE_DIGEST",
+                    "title": "晨间 Pulse 简报"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val server = startServer { method, path, _ ->
+            if (method == "GET" && path.startsWith("/v2/dialogue/events")) 200 to pageJson
+            else 500 to """{"error":"unexpected"}"""
+        }
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "tok", scheme = "http")
+            val cardStore = InMemoryProactiveCardStore()
+            val coordinator = CloudDialogueCoordinator(
+                clientProvider = { client },
+                timelineSink = CloudDialogueTimelineSink.NoOp,
+                persistState = {},
+                persistCoalesceWindowMs = 0L,
+                onProactiveCard = { cardStore.insert(it) },
+                nowMs = { historicalCreatedAtMs + 86_400_000L },
+            )
+            val conn = MacGatewayConnection("gw-1", "Cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev-1")
+            coordinator.restore(enabled = true, connection = conn, persisted = null)
+            coordinator.pollOnce()
+
+            val stored = cardStore.all().single()
+            assertEquals(historicalCreatedAtMs, stored.receivedAt)
+        } finally {
+            server.stop(0)
+        }
+    }
 }

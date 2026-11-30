@@ -584,6 +584,7 @@ class ToolExposureState private constructor(
             "jev_status",
             "agent_soul_get",
             "agent_soul_update",
+            "react_to_message",
             "file_list",
             "file_read",
             "file_write",

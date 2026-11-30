@@ -37,6 +37,14 @@ private const val GENERATION_CHECKPOINT_INTERVAL_MS = 10_000L
 private const val INITIAL_TIMELINE_NODE_COUNT = 80
 private const val TIMELINE_PREFETCH_BATCH_SIZE = 40
 
+/** Result of a local agent reaction update applied via [ConversationStore.applyLocalAgentReaction]. */
+data class LocalMessageReactionResult(
+    val applied: Boolean,
+    val messageId: String?,
+    val emoji: String?,
+    val changed: Boolean,
+)
+
 /** Loaded conversation windows and the durable rules that keep them consistent. */
 class ConversationStore(
     private val conversationRepo: ConversationRepository,
@@ -532,6 +540,108 @@ class ConversationStore(
             if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withConversationWrite false
             updateConversation(conversationId, updated)
             true
+        }
+    }
+
+    /**
+     * Attaches or removes a local agent emoji reaction on a message in [conversationId].
+     * When [targetMessageId] is null/blank, targets the latest [app.amber.ai.core.MessageRole.USER]
+     * message in the loaded conversation window.
+     */
+    suspend fun applyLocalAgentReaction(
+        conversationId: Uuid,
+        targetMessageId: String? = null,
+        emoji: String?,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ): LocalMessageReactionResult {
+        val normalizedEmoji = emoji?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedTargetId = targetMessageId?.trim()?.takeIf { it.isNotEmpty() }
+        val mainStart = reopenedMainStarts[conversationId]
+        if (conversationId in deletedConversationIds) {
+            return LocalMessageReactionResult(applied = false, messageId = null, emoji = normalizedEmoji, changed = false)
+        }
+        ensureInitialized(conversationId)
+        return withConversationWrite {
+            val window = session(conversationId)
+            if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
+                return@withConversationWrite LocalMessageReactionResult(
+                    applied = false,
+                    messageId = null,
+                    emoji = normalizedEmoji,
+                    changed = false,
+                )
+            }
+            val current = window.state.value
+            val targetNodeIndex = if (normalizedTargetId != null) {
+                current.messageNodes.indexOfLast { node ->
+                    val selected = node.currentMessage
+                    selected.id.toString() == normalizedTargetId ||
+                        selected.originRef?.eventId == normalizedTargetId
+                }
+            } else {
+                current.messageNodes.indexOfLast { node ->
+                    node.currentMessage.role == app.amber.ai.core.MessageRole.USER
+                }
+            }
+            if (targetNodeIndex < 0) {
+                return@withConversationWrite LocalMessageReactionResult(
+                    applied = false,
+                    messageId = null,
+                    emoji = normalizedEmoji,
+                    changed = false,
+                )
+            }
+            val targetNode = current.messageNodes[targetNodeIndex]
+            val targetMessage = targetNode.currentMessage
+            val actor = app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT
+            val existing = targetMessage.reactions[actor]
+            val nextReactions = targetMessage.reactions.toMutableMap()
+            if (normalizedEmoji == null) {
+                nextReactions.remove(actor)
+            } else {
+                nextReactions[actor] = app.amber.ai.ui.MessageReactionState(
+                    emoji = normalizedEmoji,
+                    seq = (existing?.seq ?: 0L) + 1L,
+                    updatedAtMs = updatedAtMs,
+                    sourceLedgerId = app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID,
+                )
+            }
+            if (nextReactions == targetMessage.reactions) {
+                return@withConversationWrite LocalMessageReactionResult(
+                    applied = true,
+                    messageId = targetMessage.id.toString(),
+                    emoji = normalizedEmoji,
+                    changed = false,
+                )
+            }
+            val updatedNodes = current.messageNodes.mapIndexed { idx, node ->
+                if (idx != targetNodeIndex) {
+                    node
+                } else {
+                    node.copy(
+                        messages = node.messages.mapIndexed { msgIdx, msg ->
+                            if (msgIdx == node.selectIndex) msg.copy(reactions = nextReactions.toMap()) else msg
+                        },
+                    )
+                }
+            }
+            val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
+            val written = persistConversationWindowInternal(conversationId, updated, indexFts = false)
+            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) {
+                return@withConversationWrite LocalMessageReactionResult(
+                    applied = false,
+                    messageId = targetMessage.id.toString(),
+                    emoji = normalizedEmoji,
+                    changed = false,
+                )
+            }
+            updateConversation(conversationId, updated)
+            LocalMessageReactionResult(
+                applied = true,
+                messageId = targetMessage.id.toString(),
+                emoji = normalizedEmoji,
+                changed = true,
+            )
         }
     }
 

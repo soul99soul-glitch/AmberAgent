@@ -166,6 +166,7 @@ internal fun describeToolActivityNaturally(
         // Utilities
         "clipboard_tool" -> "正在查看剪贴板"
         "get_time_info" -> "正在核对时间"
+        "react_to_message" -> "正在回应消息"
         "use_skill" -> "正在按流程处理"
         // Terminal / SSH
         "run_shell",

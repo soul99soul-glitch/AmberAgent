@@ -76,7 +76,7 @@ class CloudProactiveRepository internal constructor(
             event = event,
             gatewayId = connection.gatewayId,
             deviceId = connection.deviceId,
-            receivedAt = nowMs(),
+            receivedAt = event.createdAtMs?.takeIf { it > 0L } ?: nowMs(),
         )
     }
 

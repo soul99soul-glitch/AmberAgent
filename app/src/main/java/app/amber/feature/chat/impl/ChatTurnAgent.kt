@@ -17,6 +17,7 @@ import app.amber.core.ai.GenerationRunSession
 import app.amber.core.ai.toGenerationSettings
 import app.amber.core.ai.GenerationTerminal
 import app.amber.core.ai.RunKernel
+import app.amber.core.utils.ChatSendTransitionTracker
 import app.amber.core.utils.withUnapprovedCredentialsWithheld
 import app.amber.core.service.ConversationAccess
 import app.amber.core.model.toMessageNode
@@ -41,6 +42,16 @@ class ChatTurnAgent(
         var failure: Throwable? = null
         var hooks: ChatRunHooks? = null
         val checkpointCoalescer = StreamCheckpointCoalescer()
+        val conversationUuid = Uuid.parse(input.conversationId.value)
+        val preExistingAssistantIds = conversationAccess
+            .getConversationFlow(conversationUuid)
+            .value
+            .messageNodes
+            .asSequence()
+            .map { it.currentMessage }
+            .filter { it.role == app.amber.ai.core.MessageRole.ASSISTANT }
+            .mapTo(HashSet()) { it.id }
+        val markedLiveAssistantIds = HashSet<Uuid>()
 
         try {
             val session = sessionResolver.resolve(input, runId, events = scope.events)
@@ -101,9 +112,16 @@ class ChatTurnAgent(
                 when (chunk) {
                     is GenerationChunk.Messages -> {
                         lastMessages = chunk.messages
+                        chunk.messages.forEach { msg ->
+                            if (msg.role == app.amber.ai.core.MessageRole.ASSISTANT &&
+                                msg.id !in preExistingAssistantIds &&
+                                markedLiveAssistantIds.add(msg.id)
+                            ) {
+                                ChatSendTransitionTracker.markLiveAssistantArrival(msg.id.toString())
+                            }
+                        }
                         // Stream the latest message list to chat.db so UI updates
                         // in real time (mirrors the legacy path's behavior).
-                        val conversationUuid = Uuid.parse(input.conversationId.value)
                         val anchorNodeUuid = runCatching { Uuid.parse(input.messageNodeId.value) }.getOrNull()
                         conversationAccess.updateConversationState(conversationUuid) { current ->
                             mergeMessages(
@@ -160,7 +178,8 @@ class ChatTurnAgent(
             val screenId = hooks?.backgroundScreenId?.invoke()
             val result = lastMessages.lastOrNull()
             if (screenId != null && result?.role == app.amber.ai.core.MessageRole.ASSISTANT) {
-                conversationAccess.updateConversationState(Uuid.parse(input.conversationId.value)) { current ->
+                ChatSendTransitionTracker.markLiveAssistantArrival(result.id.toString())
+                conversationAccess.updateConversationState(conversationUuid) { current ->
                     current.copy(messageNodes = current.messageNodes.map { node ->
                         val message = node.currentMessage
                         if (message.id != result.id || message.virtualScreenRunId != screenId) node
@@ -279,9 +298,15 @@ private fun mergeMessagesIntoConversation(
             }
 
             val existingMessageIndex = existingNode.messages.indexOfFirst { it.id == message.id }
+            val existingMessage = if (existingMessageIndex >= 0) existingNode.messages[existingMessageIndex] else null
+            val mergedMessage = if (existingMessage != null && existingMessage.reactions != message.reactions) {
+                message.copy(reactions = existingMessage.reactions)
+            } else {
+                message
+            }
             if (
                 existingMessageIndex >= 0 &&
-                existingNode.messages[existingMessageIndex] === message &&
+                existingMessage === mergedMessage &&
                 existingNode.selectIndex == existingMessageIndex
             ) {
                 return@forEachIndexed
@@ -289,10 +314,10 @@ private fun mergeMessagesIntoConversation(
 
             val nextMessages = existingNode.messages.toMutableList()
             val nextSelectIndex = if (existingMessageIndex >= 0) {
-                nextMessages[existingMessageIndex] = message
+                nextMessages[existingMessageIndex] = mergedMessage
                 existingMessageIndex
             } else {
-                nextMessages.add(message)
+                nextMessages.add(mergedMessage)
                 nextMessages.lastIndex
             }
             val nextNode = existingNode.copy(
@@ -340,7 +365,12 @@ private fun mergeMessagesIntoConversation(
     var changed = baseConversation !== conversation
     val updatedNodes = baseConversation.messageNodes.map { node ->
         val selected = node.currentMessage
-        val replacement = generatedById[selected.id] ?: return@map node
+        val rawReplacement = generatedById[selected.id] ?: return@map node
+        val replacement = if (rawReplacement.reactions != selected.reactions) {
+            rawReplacement.copy(reactions = selected.reactions)
+        } else {
+            rawReplacement
+        }
         if (replacement === selected || replacement == selected) {
             node
         } else {

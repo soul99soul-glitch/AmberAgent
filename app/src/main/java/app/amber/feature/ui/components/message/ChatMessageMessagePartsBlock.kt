@@ -149,7 +149,9 @@ internal fun MessagePartsBlock(
     messageId: String? = null,
 ) {
     val appearedDuringLiveTurn = remember(messageId) {
-        loading || (messageId != null && app.amber.core.utils.ChatSendTransitionTracker.consumeLiveAssistantArrival(messageId))
+        val consumedLiveArrival = messageId != null &&
+            app.amber.core.utils.ChatSendTransitionTracker.consumeLiveAssistantArrival(messageId)
+        loading || consumedLiveArrival
     }
     val context = LocalContext.current
     val navController = LocalNavController.current
@@ -624,12 +626,17 @@ internal fun MessagePartsBlock(
                                                 themeBorderWidth.takeIf { it > 0.dp }
                                                     ?.let { BorderStroke(it, amberTokens.line) }
                                             }
+                                            val liveStreamingSurfaceMounted = remember(messageId, blockContentKey) {
+                                                booleanArrayOf(false)
+                                            }
                                             if (isPersonalAgentStage && !effectiveStreaming) {
+                                                val animateSettledBubbleEntrance =
+                                                    appearedDuringLiveTurn && !liveStreamingSurfaceMounted[0]
                                                 val bubbleSegments = remember(visibleAssistantText) {
                                                     splitConversationalAssistantBubbles(visibleAssistantText)
                                                 }
                                                 val renderedSegmentCountRef = remember {
-                                                    intArrayOf(if (appearedDuringLiveTurn) 0 else bubbleSegments.size)
+                                                    intArrayOf(if (animateSettledBubbleEntrance) 0 else bubbleSegments.size)
                                                 }
                                                 val batchBaseIndex = renderedSegmentCountRef[0]
                                                 SideEffect {
@@ -650,7 +657,7 @@ internal fun MessagePartsBlock(
                                                                 modifier = Modifier
                                                                     .chatBubbleWidth(assistantWidthFraction)
                                                                     .assistantBubbleEntrance(
-                                                                        animate = appearedDuringLiveTurn,
+                                                                        animate = animateSettledBubbleEntrance,
                                                                         staggerIndex = batchStaggerIndex,
                                                                     )
                                                                     .then(
@@ -693,6 +700,9 @@ internal fun MessagePartsBlock(
                                                     }
                                                 }
                                             } else {
+                                                SideEffect {
+                                                    liveStreamingSurfaceMounted[0] = true
+                                                }
                                                 Surface(
                                                     modifier = Modifier
                                                         .chatBubbleWidth(assistantWidthFraction)

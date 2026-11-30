@@ -614,7 +614,14 @@ class ChatService(
     }
 
     private fun createConversationQueueTools(conversationId: Uuid): List<Tool> =
-        pendingMessageQueue.createTools(conversationId, PendingUserMessageDisplayCopy.from(context))
+        pendingMessageQueue.createTools(conversationId, PendingUserMessageDisplayCopy.from(context)) +
+            app.amber.core.ai.tools.createMessageReactionTool { targetMessageId, emoji ->
+                conversationStore.applyLocalAgentReaction(
+                    conversationId = conversationId,
+                    targetMessageId = targetMessageId,
+                    emoji = emoji,
+                )
+            }
 
 }
 

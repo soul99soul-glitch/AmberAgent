@@ -288,6 +288,7 @@ data class CloudDialogueEvent(
     val targetEventId: String? = null,
     val actor: String? = null,
     val emoji: String? = "",
+    val createdAtMs: Long? = null,
     val updatedAtMs: Long? = null,
 ) {
     internal fun resolvedLedgerId(default: String = DEFAULT_CLOUD_ORIGIN_LEDGER_ID): String =
@@ -1776,7 +1777,7 @@ class CloudDialogueCoordinator(
             seq = event.seq,
             text = event.text.take(ProactiveContract.MAX_CARD_TEXT_LENGTH),
             metaJson = MacGatewayJson.encodeToString(ProactiveEventMeta.serializer(), meta),
-            receivedAt = nextMonotonicTimestampLocked(),
+            receivedAt = event.createdAtMs?.takeIf { it > 0L } ?: nextMonotonicTimestampLocked(),
             notifiedAt = null,
             feedbackState = null,
         )

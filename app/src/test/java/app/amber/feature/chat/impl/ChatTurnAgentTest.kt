@@ -598,4 +598,79 @@ class ChatTurnAgentTest {
         assertEquals("new answer, continued", finalTarget.currentMessage.parts
             .filterIsInstance<UIMessagePart.Text>().single().text)
     }
+
+    @Test
+    fun `local assistant arrival is marked once and mid-turn user reactions are preserved`() = runTest {
+        val conversationId = Uuid.random()
+        val userMsg = UIMessage.user("今天好开心")
+        val userNode = MessageNode.of(userMsg)
+        val conversation = Conversation(
+            id = conversationId,
+            assistantId = AMBER_AGENT_ID,
+            messageNodes = listOf(userNode),
+        )
+        val assistantMsgId = Uuid.random()
+        val firstAssistant = UIMessage(
+            id = assistantMsgId,
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("太好了")),
+        )
+        val secondAssistant = firstAssistant.copy(
+            parts = listOf(UIMessagePart.Text("太好了，替你开心！")),
+        )
+        val access = FakeConversationAccess(conversation)
+        val reaction = app.amber.ai.ui.MessageReactionState(
+            emoji = "❤️",
+            seq = 1L,
+            updatedAtMs = 12345L,
+            sourceLedgerId = app.amber.ai.ui.LOCAL_ORIGIN_LEDGER_ID,
+        )
+        val agent = ChatTurnAgent(
+            kernel = object : RunKernel {
+                override fun run(session: GenerationRunSession) = kotlinx.coroutines.flow.flow {
+                    // Simulate react_to_message mutating the anchor user message mid-turn before the reply chunk.
+                    access.updateConversationState(conversationId) { current ->
+                        current.copy(
+                            messageNodes = current.messageNodes.map { node ->
+                                if (node.currentMessage.id != userMsg.id) node
+                                else node.copy(
+                                    messages = node.messages.map {
+                                        if (it.id == userMsg.id) {
+                                            it.copy(reactions = mapOf(app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT to reaction))
+                                        } else it
+                                    },
+                                )
+                            },
+                        )
+                    }
+                    emit(GenerationChunk.Messages(listOf(userMsg, firstAssistant)))
+                    emit(GenerationChunk.Messages(listOf(userMsg, secondAssistant)))
+                }
+            },
+            sessionResolver = object : ChatSessionResolver {
+                override suspend fun resolve(
+                    input: ChatTurnInput,
+                    runId: String,
+                    events: app.amber.core.agent.runtime.AgentEventWriter?,
+                ) = sessionOf(conversation, hooks = null)
+            },
+            conversationAccess = access,
+        )
+
+        agent.handler.handle(
+            input(conversationId).copy(messageNodeId = MessageNodeId(userNode.id.toString())),
+            LegacyRunScope(runId = AgentRunId("live-arrival-and-reaction")),
+        )
+
+        assertTrue(
+            app.amber.core.utils.ChatSendTransitionTracker.consumeLiveAssistantArrival(assistantMsgId.toString()),
+        )
+        org.junit.Assert.assertFalse(
+            app.amber.core.utils.ChatSendTransitionTracker.consumeLiveAssistantArrival(assistantMsgId.toString()),
+        )
+        val latestUser = access.getConversationFlow(conversationId).value.messageNodes
+            .first { it.currentMessage.id == userMsg.id }
+            .currentMessage
+        assertEquals("❤️", latestUser.reactions[app.amber.ai.ui.MESSAGE_REACTION_ACTOR_AGENT]?.emoji)
+    }
 }

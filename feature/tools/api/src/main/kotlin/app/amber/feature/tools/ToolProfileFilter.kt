@@ -77,6 +77,7 @@ object ToolProfileFilter {
         "jev_status",
         "agent_soul_get",
         "agent_soul_update",
+        "react_to_message",
     )
 
     private val WEB_READ_TOOLS = setOf(

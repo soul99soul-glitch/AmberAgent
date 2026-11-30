@@ -414,7 +414,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             concurrencySafe = true
         }
 
-        "agent_soul_update" -> {
+        "agent_soul_update", "react_to_message" -> {
             mutates = false
             risk = ToolRisk.Normal
             riskExplicit = true
@@ -692,7 +692,7 @@ private fun Tool.mutatesState(): Boolean {
     if (name in EXTERNAL_ACTION_TOOLS || name in SSH_PROFILE_WRITE_TOOL_NAMES) return true
     if (name.startsWith("mcp__")) return true
     if (name == "memory_tool") return true
-    if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get") return false
+    if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get" || name == "react_to_message") return false
     // screen_stop 只结束本次自控会话，不改用户数据；把它当写入会让"停手"也需要审批。
     if (name == "screen_stop") return false
     // screen_add_app 落盘一个可被 screen_run_goal 进入的应用（扩权），
