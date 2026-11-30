@@ -578,4 +578,105 @@ class PersonalAgentShellOverlayTest {
         compose.onNodeWithTag("personal-agent-mode-sheet-bottom-dock").assertDoesNotExist()
         compose.onNodeWithText("panel-TASKS").assertDoesNotExist()
     }
+
+    @Test
+    fun modeSheetTabSlideDirection_resolvesDirectionalSemanticsAndAnimatesLaterally() {
+        assertEquals(1, modeSheetTabSlideDirection(PersonalAgentModeTab.TASKS, PersonalAgentModeTab.CENTER))
+        assertEquals(-1, modeSheetTabSlideDirection(PersonalAgentModeTab.CENTER, PersonalAgentModeTab.TASKS))
+        assertEquals(0, modeSheetTabSlideDirection(PersonalAgentModeTab.TASKS, PersonalAgentModeTab.TASKS))
+        assertEquals(0, modeSheetTabSlideDirection(PersonalAgentModeTab.CENTER, PersonalAgentModeTab.CENTER))
+        assertEquals(0, modeSheetTabSlideDirection(PersonalAgentModeTab.CHAT, PersonalAgentModeTab.TASKS))
+        assertEquals(0, modeSheetTabSlideDirection(PersonalAgentModeTab.TASKS, PersonalAgentModeTab.CHAT))
+        assertEquals(0, modeSheetTabSlideDirection(PersonalAgentModeTab.CHAT, PersonalAgentModeTab.CENTER))
+        assertEquals(0, modeSheetTabSlideDirection(PersonalAgentModeTab.CENTER, PersonalAgentModeTab.CHAT))
+
+        var activeTab by mutableStateOf(PersonalAgentModeTab.TASKS)
+        compose.setContent {
+            PersonalAgentModeSheetOverlay(
+                activeTab = activeTab,
+                onSelectTab = { activeTab = it },
+                bottomBar = {
+                    PersonalAgentBottomBar(
+                        selectedTab = activeTab,
+                        activeTaskCount = 1,
+                        selectedRole = null,
+                        cloud = MacGatewayRepository.State(loaded = true),
+                        mac = MacGatewayRepository.State(loaded = true),
+                        onSelectChat = { activeTab = PersonalAgentModeTab.CHAT },
+                        onOpenTasks = { activeTab = nextModeTabOnTap(activeTab, PersonalAgentModeTab.TASKS) },
+                        onOpenCenter = { activeTab = nextModeTabOnTap(activeTab, PersonalAgentModeTab.CENTER) },
+                        onSelectHost = {},
+                        onOpenGatewayPairing = {},
+                    )
+                },
+                panelBodyContent = { tab ->
+                    androidx.compose.material3.Text(
+                        text = "panel-${tab.name}",
+                        modifier = Modifier.testTag("mode-sheet-test-body-${tab.name}"),
+                    )
+                },
+            )
+        }
+
+        compose.waitForIdle()
+        val sheetBoundsInitial = compose.onNodeWithTag("personal-agent-mode-sheet").getUnclippedBoundsInRoot()
+        val tasksRestingBounds = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
+
+        // TASKS -> CENTER: incoming slides in from right (+X), outgoing slides out left (-X)
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag("personal-agent-tab-center").performClick()
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(96L)
+        compose.waitForIdle()
+
+        assertEquals(PersonalAgentModeTab.CENTER, activeTab)
+        val midForwardSheet = compose.onNodeWithTag("personal-agent-mode-sheet").getUnclippedBoundsInRoot()
+        val midForwardOutgoing = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
+        val midForwardIncoming = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+        assertTrue(
+            "expected outer sheet to remain stationary during TASKS->CENTER (init=${sheetBoundsInitial.top}, mid=${midForwardSheet.top})",
+            abs(midForwardSheet.top.value - sheetBoundsInitial.top.value) <= 0.5f,
+        )
+        assertTrue(
+            "expected outgoing TASKS to slide left (rest=${tasksRestingBounds.left}, mid=${midForwardOutgoing.left})",
+            midForwardOutgoing.left < tasksRestingBounds.left,
+        )
+        assertTrue(
+            "expected incoming CENTER to slide in from right (rest=${tasksRestingBounds.left}, mid=${midForwardIncoming.left})",
+            midForwardIncoming.left > tasksRestingBounds.left,
+        )
+
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        val centerRestingBounds = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+        compose.onNodeWithTag("mode-sheet-test-body-TASKS").assertDoesNotExist()
+
+        // CENTER -> TASKS: incoming slides in from left (-X), outgoing slides out right (+X)
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag("personal-agent-tab-tasks").performClick()
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(96L)
+        compose.waitForIdle()
+
+        val midBackwardSheet = compose.onNodeWithTag("personal-agent-mode-sheet").getUnclippedBoundsInRoot()
+        val midBackwardOutgoing = compose.onNodeWithTag("mode-sheet-test-body-CENTER").getUnclippedBoundsInRoot()
+        val midBackwardIncoming = compose.onNodeWithTag("mode-sheet-test-body-TASKS").getUnclippedBoundsInRoot()
+        assertTrue(
+            "expected outer sheet to remain stationary during CENTER->TASKS (init=${sheetBoundsInitial.top}, mid=${midBackwardSheet.top})",
+            abs(midBackwardSheet.top.value - sheetBoundsInitial.top.value) <= 0.5f,
+        )
+        assertTrue(
+            "expected outgoing CENTER to slide right (rest=${centerRestingBounds.left}, mid=${midBackwardOutgoing.left})",
+            midBackwardOutgoing.left > centerRestingBounds.left,
+        )
+        assertTrue(
+            "expected incoming TASKS to slide in from left (rest=${centerRestingBounds.left}, mid=${midBackwardIncoming.left})",
+            midBackwardIncoming.left < centerRestingBounds.left,
+        )
+
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        compose.onNodeWithTag("mode-sheet-test-body-TASKS").assertIsDisplayed()
+        compose.onNodeWithTag("mode-sheet-test-body-CENTER").assertDoesNotExist()
+    }
 }

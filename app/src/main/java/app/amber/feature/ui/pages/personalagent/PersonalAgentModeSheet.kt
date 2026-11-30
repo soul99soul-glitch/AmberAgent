@@ -3,12 +3,17 @@ package app.amber.feature.ui.pages.personalagent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -57,6 +62,7 @@ import androidx.compose.ui.Modifier
 import app.amber.feature.ui.components.ds.AmberGlassRole
 import app.amber.feature.ui.components.ds.amberGlass
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
@@ -102,6 +108,11 @@ internal const val ModeSheetEnterFadeDurationMs = 180
 internal const val ModeSheetExitSlideDurationMs = 220
 internal const val ModeSheetExitFadeDurationMs = 200
 internal const val ModeSheetSlideFraction = 0.35f
+internal const val ModeSheetTabEnterSlideDurationMs = 250
+internal const val ModeSheetTabEnterFadeDurationMs = 180
+internal const val ModeSheetTabExitSlideDurationMs = 210
+internal const val ModeSheetTabExitFadeDurationMs = 160
+internal const val ModeSheetTabSlideFraction = 0.40f
 
 internal fun resolveModeSheetRenderedTab(
     activeTab: PersonalAgentModeTab,
@@ -110,6 +121,21 @@ internal fun resolveModeSheetRenderedTab(
     activeTab
 } else {
     previousRenderedTab
+}
+
+/**
+ * Horizontal slide direction for switching between sheet tabs:
+ * - `+1` for `TASKS -> CENTER` (incoming slides in from right, outgoing slides out left)
+ * - `-1` for `CENTER -> TASKS` (incoming slides in from left, outgoing slides out right)
+ * - `0` for identical tabs or transitions involving `CHAT` (fade only)
+ */
+internal fun modeSheetTabSlideDirection(
+    from: PersonalAgentModeTab,
+    to: PersonalAgentModeTab,
+): Int = when {
+    from == PersonalAgentModeTab.TASKS && to == PersonalAgentModeTab.CENTER -> 1
+    from == PersonalAgentModeTab.CENTER && to == PersonalAgentModeTab.TASKS -> -1
+    else -> 0
 }
 
 /**
@@ -271,12 +297,37 @@ internal fun PersonalAgentModeSheetOverlay(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(1f),
+                                .weight(1f)
+                                .clipToBounds(),
                         ) {
                             AnimatedContent(
                                 targetState = renderedTab,
+                                modifier = Modifier.fillMaxSize(),
                                 transitionSpec = {
-                                    fadeIn(tween(durationMillis = 150)) togetherWith fadeOut(tween(durationMillis = 120))
+                                    val direction = modeSheetTabSlideDirection(initialState, targetState)
+                                    val transform = if (direction != 0) {
+                                        (
+                                            slideInHorizontally(
+                                                animationSpec = tween(
+                                                    durationMillis = ModeSheetTabEnterSlideDurationMs,
+                                                    easing = ModeSheetEnterEasing,
+                                                ),
+                                                initialOffsetX = { (it * ModeSheetTabSlideFraction * direction).roundToInt() },
+                                            ) + fadeIn(tween(durationMillis = ModeSheetTabEnterFadeDurationMs))
+                                            ) togetherWith (
+                                            slideOutHorizontally(
+                                                animationSpec = tween(
+                                                    durationMillis = ModeSheetTabExitSlideDurationMs,
+                                                    easing = ModeSheetExitEasing,
+                                                ),
+                                                targetOffsetX = { (-it * ModeSheetTabSlideFraction * direction).roundToInt() },
+                                            ) + fadeOut(tween(durationMillis = ModeSheetTabExitFadeDurationMs))
+                                            )
+                                    } else {
+                                        fadeIn(tween(durationMillis = ModeSheetTabEnterFadeDurationMs)) togetherWith
+                                            fadeOut(tween(durationMillis = ModeSheetTabExitFadeDurationMs))
+                                    }
+                                    transform.using(SizeTransform(clip = true))
                                 },
                                 label = "personalAgentModeSheetBody",
                             ) { tab ->
@@ -376,16 +427,7 @@ private fun ModeSheetHeaderRow(
 ) {
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
-    val titleRes = if (activeTab == PersonalAgentModeTab.CENTER) {
-        R.string.personal_agent_tab_center
-    } else {
-        R.string.personal_agent_tab_tasks
-    }
-    val subtitleRes = if (activeTab == PersonalAgentModeTab.CENTER) {
-        R.string.personal_agent_center_subtitle
-    } else {
-        R.string.personal_agent_tasks_subtitle
-    }
+    val headerSlideOffsetPx = with(LocalDensity.current) { 12.dp.roundToPx() }
     val closeA11y = stringResource(R.string.personal_agent_panel_close_a11y)
     val notesSettingsA11y = stringResource(R.string.personal_agent_notes_settings_a11y)
 
@@ -396,24 +438,71 @@ private fun ModeSheetHeaderRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                text = stringResource(titleRes),
-                style = type.screenTitle.copy(fontSize = 18.sp, lineHeight = 24.sp),
-                color = tokens.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = stringResource(subtitleRes),
-                style = type.meta.copy(fontSize = 12.sp, lineHeight = 16.sp),
-                color = tokens.ink3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        AnimatedContent(
+            targetState = activeTab,
+            modifier = Modifier
+                .weight(1f)
+                .clipToBounds(),
+            transitionSpec = {
+                val direction = modeSheetTabSlideDirection(initialState, targetState)
+                val transform = if (direction != 0) {
+                    (
+                        slideInHorizontally(
+                            animationSpec = tween(durationMillis = 200, easing = ModeSheetEnterEasing),
+                            initialOffsetX = { headerSlideOffsetPx * direction },
+                        ) + fadeIn(tween(durationMillis = 160))
+                        ) togetherWith (
+                        slideOutHorizontally(
+                            animationSpec = tween(durationMillis = 160, easing = ModeSheetExitEasing),
+                            targetOffsetX = { -headerSlideOffsetPx * direction },
+                        ) + fadeOut(tween(durationMillis = 120))
+                        )
+                } else {
+                    fadeIn(tween(durationMillis = 140)) togetherWith fadeOut(tween(durationMillis = 120))
+                }
+                transform.using(SizeTransform(clip = false))
+            },
+            label = "personalAgentModeSheetHeaderTitle",
+        ) { tab ->
+            val titleRes = if (tab == PersonalAgentModeTab.CENTER) {
+                R.string.personal_agent_tab_center
+            } else {
+                R.string.personal_agent_tab_tasks
+            }
+            val subtitleRes = if (tab == PersonalAgentModeTab.CENTER) {
+                R.string.personal_agent_center_subtitle
+            } else {
+                R.string.personal_agent_tasks_subtitle
+            }
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(titleRes),
+                    style = type.screenTitle.copy(fontSize = 18.sp, lineHeight = 24.sp),
+                    color = tokens.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(subtitleRes),
+                    style = type.meta.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                    color = tokens.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
-        if (activeTab == PersonalAgentModeTab.CENTER) {
+        AnimatedVisibility(
+            visible = activeTab == PersonalAgentModeTab.CENTER,
+            enter = fadeIn(tween(durationMillis = 180)) + scaleIn(
+                initialScale = 0.88f,
+                animationSpec = tween(durationMillis = 180, easing = ModeSheetEnterEasing),
+            ),
+            exit = fadeOut(tween(durationMillis = 130)) + scaleOut(
+                targetScale = 0.88f,
+                animationSpec = tween(durationMillis = 130, easing = ModeSheetExitEasing),
+            ),
+        ) {
             Box(
                 modifier = Modifier
                     .size(40.dp)
