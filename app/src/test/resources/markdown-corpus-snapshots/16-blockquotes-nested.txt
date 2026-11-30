@@ -28,7 +28,7 @@
       text=kotlin
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=> val msg = "code inside a blockquote"
+        text=> val msg = "code inside a blockquote"
 > println(msg)
   text=The content above is fully rendered inside the quote boundary.
   text=Lazy Continuation

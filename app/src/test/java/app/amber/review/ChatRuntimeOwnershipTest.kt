@@ -223,6 +223,7 @@ class ChatRuntimeOwnershipTest {
         ).also(presenters::add)
         ReflectionFixture.set(coordinator, "runPresenter", presenter)
         ReflectionFixture.set(coordinator, "screenCaptureManager", ScreenCaptureManager(context))
+        ReflectionFixture.set(coordinator, "personaLivingStatusGenerator", app.amber.core.service.PersonaLivingStatusGenerator())
         ReflectionFixture.set(service, "runCoordinator", coordinator)
         return Fixture(service, coordinator, session, activeRuns, runner, queue)
     }

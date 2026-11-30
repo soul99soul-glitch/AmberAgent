@@ -49,7 +49,7 @@
       text=kotlin
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=val input = ChatTurnInput(
+        text=val input = ChatTurnInput(
  assistantId = "assistant_01",
  userMessage = "Explain coroutines in 3 sentences.",
  attachments = emptyList()

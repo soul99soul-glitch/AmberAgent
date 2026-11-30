@@ -793,6 +793,7 @@ class PersonalAgentShellOverlayTest {
         // 1) First open on TASKS: only TASKS mounts during the 280ms enter slide.
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { activeTab = PersonalAgentModeTab.TASKS }
+        compose.waitForIdle()
         compose.mainClock.advanceTimeBy(100L)
         compose.waitForIdle()
         assertEquals(1, mountCounts[PersonalAgentModeTab.TASKS])
@@ -811,12 +812,14 @@ class PersonalAgentShellOverlayTest {
 
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { activeTab = PersonalAgentModeTab.TASKS }
+        compose.waitForIdle()
         compose.mainClock.advanceTimeBy(32L)
         compose.waitForIdle()
         assertEquals(2, mountCounts[PersonalAgentModeTab.TASKS])
         assertEquals(1, mountCounts[PersonalAgentModeTab.CENTER])
 
         compose.runOnIdle { activeTab = PersonalAgentModeTab.CENTER }
+        compose.waitForIdle()
         compose.mainClock.advanceTimeBy(32L)
         compose.waitForIdle()
         assertEquals(2, mountCounts[PersonalAgentModeTab.CENTER])

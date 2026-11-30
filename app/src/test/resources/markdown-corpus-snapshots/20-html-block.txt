@@ -24,6 +24,6 @@
       text=plaintext
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=Preformatted text here
+        text=Preformatted text here
  with extra spaces
  and controlled indentation

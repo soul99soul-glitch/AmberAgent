@@ -1513,6 +1513,7 @@ class MacGatewayRepository(
         }
 
     internal suspend fun awaitReady() {
+        root?.ready?.await()
         ready.await()
     }
 

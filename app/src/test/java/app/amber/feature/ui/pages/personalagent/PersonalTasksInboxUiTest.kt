@@ -15,7 +15,7 @@ import app.amber.feature.macgateway.CloudTaskSession
 import app.amber.feature.todo.PersonalTodoItem
 import app.amber.feature.todo.PersonalTodoKind
 import app.amber.feature.todo.PersonalTodoStore
-import app.amber.feature.ui.components.ai.SubAgentDockKey
+import app.amber.feature.ui.components.ai.SubAgentDockRunKey
 import app.amber.feature.ui.components.ai.SubAgentDockStatus
 import app.amber.feature.ui.components.ai.SubAgentDockTask
 import kotlin.uuid.Uuid
@@ -219,16 +219,16 @@ class PersonalTasksInboxUiTest {
             CloudTaskSession(workItemId = "l-done", topicId = "t", conversationId = convId, title = "本地已完成", active = false, outcome = "completed", updatedAtMs = 31L),
         )
         val subAgentTasks = listOf(
-            SubAgentDockTask(key = SubAgentDockKey("sa-run", 1L), title = "子代理检索", status = SubAgentDockStatus.RUNNING, startedAtMs = 1L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-wait", 2L), title = "子代理等审批", status = SubAgentDockStatus.APPROVAL_REQUIRED, startedAtMs = 2L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-fail", 3L), title = "子代理失败", status = SubAgentDockStatus.FAILED, startedAtMs = 3L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-timeout", 4L), title = "子代理超时", status = SubAgentDockStatus.TIMED_OUT, startedAtMs = 4L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-int", 5L), title = "子代理中断", status = SubAgentDockStatus.INTERRUPTED, startedAtMs = 5L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-done", 6L), title = "子代理完成", status = SubAgentDockStatus.COMPLETED, startedAtMs = 6L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-cancel", 7L), title = "子代理取消", status = SubAgentDockStatus.CANCELLED, startedAtMs = 7L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-dismissed", 10L), title = "子代理已忽略", status = SubAgentDockStatus.FAILED, startedAtMs = 10L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-user-done", 11L), title = "子代理手动完成", status = SubAgentDockStatus.FAILED, startedAtMs = 11L),
-            SubAgentDockTask(key = SubAgentDockKey("sa-placeholder", 12L), title = "work_abc12345", status = SubAgentDockStatus.RUNNING, startedAtMs = 12L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-run", 1L), title = "子代理检索", sourceConversationId = null, status = SubAgentDockStatus.RUNNING, startedAtMs = 1L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-wait", 2L), title = "子代理等审批", sourceConversationId = null, status = SubAgentDockStatus.APPROVAL_REQUIRED, startedAtMs = 2L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-fail", 3L), title = "子代理失败", sourceConversationId = null, status = SubAgentDockStatus.FAILED, startedAtMs = 3L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-timeout", 4L), title = "子代理超时", sourceConversationId = null, status = SubAgentDockStatus.TIMED_OUT, startedAtMs = 4L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-int", 5L), title = "子代理中断", sourceConversationId = null, status = SubAgentDockStatus.INTERRUPTED, startedAtMs = 5L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-done", 6L), title = "子代理完成", sourceConversationId = null, status = SubAgentDockStatus.COMPLETED, startedAtMs = 6L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-cancel", 7L), title = "子代理取消", sourceConversationId = null, status = SubAgentDockStatus.CANCELLED, startedAtMs = 7L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-dismissed", 10L), title = "子代理已忽略", sourceConversationId = null, status = SubAgentDockStatus.FAILED, startedAtMs = 10L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-user-done", 11L), title = "子代理手动完成", sourceConversationId = null, status = SubAgentDockStatus.FAILED, startedAtMs = 11L),
+            SubAgentDockTask(key = SubAgentDockRunKey("sa-placeholder", 12L), title = "work_abc12345", sourceConversationId = null, status = SubAgentDockStatus.RUNNING, startedAtMs = 12L),
         )
 
         val todoState = store.state.value

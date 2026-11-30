@@ -4,7 +4,7 @@
       text=plaintext
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=$ ./gradlew :app:assembleDebug
+        text=$ ./gradlew :app:assembleDebug
 
 > Task :app:preBuild UP-TO-DATE
 > Task :app:preDebugBuild UP-TO-DATE
@@ -22,7 +22,7 @@ BUILD SUCCESSFUL in 14s
       text=plaintext
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=[database]
+        text=[database]
 host = 127.0.0.1
 port = 5432
 name = amberagent_dev
@@ -37,7 +37,7 @@ log_level = info
       text=plaintext
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=--- a/app/build.gradle.kts
+        text=--- a/app/build.gradle.kts
 +++ b/app/build.gradle.kts
 @@ -12,7 +12,7 @@
  android {
@@ -53,6 +53,6 @@ log_level = info
       text=plaintext
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=ANDROID_HOME=/Users/dev/Library/Android/sdk
+        text=ANDROID_HOME=/Users/dev/Library/Android/sdk
 JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home
 GRADLE_USER_HOME=/Users/dev/.gradle

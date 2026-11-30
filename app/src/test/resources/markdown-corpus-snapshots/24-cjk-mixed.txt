@@ -39,7 +39,7 @@
       text=kotlin
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=// 用户仓库：先返回缓存，再获取远程数据
+        text=// 用户仓库：先返回缓存，再获取远程数据
 class UserRepository(private val api: UserApi, private val dao: UserDao) {
  fun getUser(id: String): Flow<User> = flow {
  dao.getUser(id)?.let { emit(it) } // 发送缓存值

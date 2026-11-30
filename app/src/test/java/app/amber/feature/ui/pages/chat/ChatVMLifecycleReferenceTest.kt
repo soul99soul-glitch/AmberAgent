@@ -3,6 +3,8 @@ package app.amber.feature.ui.pages.chat
 import android.app.Application
 import android.content.ContextWrapper
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
+import java.util.concurrent.atomic.AtomicInteger
 import app.amber.agent.data.db.fts.MessageFtsManager
 import app.amber.core.agent.runtime.AgentRunId
 import app.amber.core.context.CompactLifecycleState
@@ -111,12 +113,14 @@ class ChatVMLifecycleReferenceTest : DurableRuntimeTestBase() {
         val convId = Uuid.random()
         val errorsFlow = MutableStateFlow<List<ChatError>>(emptyList())
         val coordinator = ReflectionFixture.allocate<ChatRunCoordinator>()
+        ReflectionFixture.set(coordinator, "conversationStore", store)
         ReflectionFixture.set(coordinator, "activeKernelRuns", MutableStateFlow(emptyMap<Uuid, AgentRunId>()))
         val engine = ReflectionFixture.allocate<ConversationContextEngine>()
         ReflectionFixture.set(engine, "compactLifecycleStates", MutableStateFlow(emptyMap<String, CompactLifecycleState>()))
         val service = ReflectionFixture.allocate<ChatService>()
         ReflectionFixture.set(service, "conversationStore", store)
         ReflectionFixture.set(service, "runCoordinator", coordinator)
+        ReflectionFixture.set(service, "approvalActions", app.amber.core.service.ChatApprovalActions(context, Json, store))
         ReflectionFixture.set(service, "contextEngine", engine)
         ReflectionFixture.set(service, "hooksFactory", ReflectionFixture.allocate<ChatRunHooksFactory>())
         ReflectionFixture.set(service, "errors", errorsFlow)
@@ -138,15 +142,21 @@ class ChatVMLifecycleReferenceTest : DurableRuntimeTestBase() {
         )
         models.put("chat:$convId", vm)
 
+        fun currentRefCount(): Int {
+            val session = store.session(convId)
+            val field = session::class.java.getDeclaredField("refCount").apply { isAccessible = true }
+            return (field.get(session) as AtomicInteger).get()
+        }
+
         // Constructing ChatVM does not eagerly pin a ConversationStore reference or collect UI-only flows.
-        assertEquals(0, store.session(convId).referenceCount)
+        assertEquals(0, currentRefCount())
         assertEquals(0, errorsFlow.subscriptionCount.value)
 
         // ChatPage's DisposableEffect acquires on entry and releases cleanly on switch/dispose.
         vm.acquireConversationReference()
-        assertEquals(1, store.session(convId).referenceCount)
+        assertEquals(1, currentRefCount())
         vm.releaseConversationReference()
-        assertEquals(0, store.session(convId).referenceCount)
+        assertEquals(0, currentRefCount())
 
         // Subscribing to UI flows starts upstream collection; unsubscribing stops it after 5s timeout.
         val collectedWebSearch = mutableListOf<Boolean>()

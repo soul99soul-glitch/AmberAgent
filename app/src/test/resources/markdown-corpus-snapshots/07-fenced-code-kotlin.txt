@@ -4,7 +4,7 @@
       text=kotlin
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=class UserRepository(
+        text=class UserRepository(
  private val api: UserApi,
  private val db: UserDao,
  private val dispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -26,7 +26,7 @@
       text=kotlin
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=sealed interface UiState<out T> {
+        text=sealed interface UiState<out T> {
  data object Loading : UiState<Nothing>
  data class Success<T>(val data: T) : UiState<T>
  data class Error(val message: String, val cause: Throwable? = null) : UiState<Nothing>
@@ -48,7 +48,7 @@ fun <T> UiStateContent(
       text=kotlin
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=fun String.toSlug(): String =
+        text=fun String.toSlug(): String =
  this.lowercase()
  .replace(Regex("[^a-z0-9\\s-]"), "")
  .trim()

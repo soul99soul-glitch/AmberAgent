@@ -29,7 +29,7 @@
       text=kotlin
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=fun nestedCode() = "I am inside a level-2 list item"
+        text=fun nestedCode() = "I am inside a level-2 list item"
   text=◦
   text=Level 2 item after the code block
   text=•
@@ -60,7 +60,7 @@
       text=kotlin
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=val x = "code inside loose list item"
+        text=val x = "code inside loose list item"
   text=Another paragraph in the same item.
   text=•
   text=Second loose item

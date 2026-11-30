@@ -35,5 +35,5 @@ And another hard-break new line.
       text=plaintext
       role=Button desc=Save
       role=Button desc=Copy Code
-            text=line with two trailing spaces 
+        text=line with two trailing spaces 
 next line — the spaces above are preserved as-is
