@@ -1,0 +1,244 @@
+// VoiceSettingsStore.ets — 鸿蒙语音设置、加密 TTS Key 侧表与 Codex 语音账号解析
+// 原则：明文 Key 绝不进 KV，统一落 ProviderKeyVault；独立槽位 __amber_codex_voice__ 不干扰官方 SIWC 服务商。
+
+import type {
+  VoiceSettings, TtsEngineProfile, CodexVoiceAccountSummary,
+  ProviderSetting, ProviderSettingOpenAIVariant, SecretFieldStore,
+} from '@amber/chat-domain';
+import {
+  CODEX_VOICE_AUTH_SLOT_ID, SYSTEM_TTS_PROFILE_ID,
+  loadVoiceSettings, saveVoiceSettings, makeVoiceSettings, resolveActiveTtsProfile,
+  upsertVoiceTtsProfile, deleteVoiceTtsProfile, cloneTtsProfile,
+  ttsProviderDefaultBaseUrl, loadProviders, isRedactedSecretPlaceholder,
+} from '@amber/chat-domain';
+import { getChatKvStore } from '../../di/AppContainer.ets';
+import { createEntrySecretFieldStore } from '../ProviderKeyVault.ets';
+import { loadCodexTokens, clearCodexTokens, type CodexTokens } from '../CodexOAuthClient.ets';
+
+export interface OpenAICompatibleProviderOption {
+  id: string;
+  name: string;
+  baseUrl: string;
+  hasApiKey: boolean;
+}
+
+export interface ResolvedTtsCredentials {
+  profile: TtsEngineProfile;
+  baseUrl: string;
+  apiKey: string;
+}
+
+const secretStore: SecretFieldStore = createEntrySecretFieldStore();
+
+const ttsKeyRefFor = (profileId: string): string => `voice_tts:${profileId}`;
+
+export const readVoiceSettings = (): Promise<VoiceSettings> =>
+  loadVoiceSettings(getChatKvStore());
+
+export const writeVoiceSettings = (settings: VoiceSettings): Promise<void> =>
+  saveVoiceSettings(getChatKvStore(), settings);
+
+export const listOpenAICompatibleChatProviders = async (): Promise<OpenAICompatibleProviderOption[]> => {
+  const providers: ProviderSetting[] | null = await loadProviders(getChatKvStore());
+  if (providers === null) return [];
+  const out: OpenAICompatibleProviderOption[] = [];
+  for (let i: number = 0; i < providers.length; i++) {
+    const p: ProviderSetting = providers[i];
+    if (p.type !== 'openai') continue;
+    const v: ProviderSettingOpenAIVariant = p as ProviderSettingOpenAIVariant;
+    if (v.authMode === 'chatgpt_siwc' || v.authMode === 'codex_oauth') continue;
+    const key: string = v.apiKey.trim();
+    out.push({
+      id: v.id,
+      name: v.name.trim().length > 0 ? v.name.trim() : 'OpenAI 兼容',
+      baseUrl: v.baseUrl.trim(),
+      hasApiKey: key.length > 0 && !isRedactedSecretPlaceholder(key),
+    });
+  }
+  return out;
+};
+
+const findOpenAIChatProviderById = async (id: string): Promise<ProviderSettingOpenAIVariant | null> => {
+  const target: string = id.trim().toLowerCase();
+  if (target.length === 0) return null;
+  const providers: ProviderSetting[] | null = await loadProviders(getChatKvStore());
+  if (providers === null) return null;
+  for (let i: number = 0; i < providers.length; i++) {
+    const p: ProviderSetting = providers[i];
+    if (p.type === 'openai' && p.id.toLowerCase() === target) {
+      return p as ProviderSettingOpenAIVariant;
+    }
+  }
+  return null;
+};
+
+export const resolveTtsCredentials = async (
+  profile: TtsEngineProfile,
+  overrideApiKey: string = '',
+): Promise<ResolvedTtsCredentials> => {
+  if (profile.provider === 'system') {
+    return { profile: cloneTtsProfile(profile), baseUrl: '', apiKey: '' };
+  }
+
+  let baseUrl: string = profile.baseUrl.trim();
+  let apiKey: string = overrideApiKey.trim();
+
+  if (profile.linkedChatProviderId.trim().length > 0 && profile.provider === 'openai_compatible') {
+    const linked: ProviderSettingOpenAIVariant | null = await findOpenAIChatProviderById(profile.linkedChatProviderId);
+    if (linked !== null) {
+      if (linked.baseUrl.trim().length > 0) baseUrl = linked.baseUrl.trim();
+      if (apiKey.length === 0) {
+        const candidate: string = linked.apiKey.trim();
+        if (candidate.length > 0 && !isRedactedSecretPlaceholder(candidate)) {
+          apiKey = candidate;
+        }
+      }
+    }
+  } else if (apiKey.length === 0) {
+    const ref: string = profile.apiKeyRef.trim().length > 0 ? profile.apiKeyRef.trim() : ttsKeyRefFor(profile.id);
+    try {
+      const stored: string | null = await secretStore.read(ref, 'apiKey');
+      if (stored !== null && stored.trim().length > 0 && !isRedactedSecretPlaceholder(stored.trim())) {
+        apiKey = stored.trim();
+      }
+    } catch (_e) {
+      // Vault unavailable -> treat as empty key so UI prompts cleanly
+    }
+  }
+
+  if (baseUrl.length === 0) {
+    baseUrl = ttsProviderDefaultBaseUrl(profile.provider);
+  }
+  return { profile: cloneTtsProfile(profile), baseUrl: baseUrl, apiKey: apiKey };
+};
+
+export const hasStoredTtsApiKey = async (profile: TtsEngineProfile): Promise<boolean> => {
+  if (profile.provider === 'system') return true;
+  const resolved: ResolvedTtsCredentials = await resolveTtsCredentials(profile);
+  return resolved.apiKey.length > 0;
+};
+
+export const saveVoiceTtsProfileWithSecret = async (
+  profile: TtsEngineProfile,
+  rawApiKey: string,
+  activate: boolean = false,
+): Promise<VoiceSettings> => {
+  const updated: TtsEngineProfile = cloneTtsProfile(profile);
+  const keyRef: string = ttsKeyRefFor(updated.id);
+  const trimmedKey: string = rawApiKey.trim();
+
+  if (updated.linkedChatProviderId.trim().length > 0 && updated.provider === 'openai_compatible') {
+    updated.apiKeyRef = '';
+  } else if (trimmedKey.length > 0 && !isRedactedSecretPlaceholder(trimmedKey)) {
+    await secretStore.write(keyRef, 'apiKey', trimmedKey);
+    updated.apiKeyRef = keyRef;
+  } else if (updated.apiKeyRef.length === 0) {
+    try {
+      const existing: string | null = await secretStore.read(keyRef, 'apiKey');
+      if (existing !== null && existing.trim().length > 0) {
+        updated.apiKeyRef = keyRef;
+      }
+    } catch (_e) {
+      // Ignore probe error
+    }
+  }
+
+  const current: VoiceSettings = await readVoiceSettings();
+  const next: VoiceSettings = upsertVoiceTtsProfile(current, updated, activate);
+  await writeVoiceSettings(next);
+  return next;
+};
+
+export const removeVoiceTtsProfileWithSecret = async (profileId: string): Promise<VoiceSettings> => {
+  const current: VoiceSettings = await readVoiceSettings();
+  const existing: TtsEngineProfile | undefined = current.profiles.find((p: TtsEngineProfile): boolean => p.id === profileId);
+  if (existing !== undefined) {
+    const keyRef: string = existing.apiKeyRef.length > 0 ? existing.apiKeyRef : ttsKeyRefFor(existing.id);
+    try {
+      await secretStore.remove(keyRef, 'apiKey');
+    } catch (_e) {
+      // Best-effort secret cleanup
+    }
+  }
+  const next: VoiceSettings = deleteVoiceTtsProfile(current, profileId);
+  await writeVoiceSettings(next);
+  return next;
+};
+
+export const resolveActiveVoiceTtsCredentials = async (): Promise<ResolvedTtsCredentials> => {
+  const settings: VoiceSettings = await readVoiceSettings();
+  const active: TtsEngineProfile = resolveActiveTtsProfile(settings);
+  return resolveTtsCredentials(active);
+};
+
+// Resolves a signed-in Codex / ChatGPT subscription account for Scheme B realtime voice.
+// Checks enabled Codex providers first, then dedicated __amber_codex_voice__ slot.
+// Never reads or modifies official chatgpt_siwc providers.
+export const resolveSignedInCodexVoiceAccount = async (): Promise<CodexVoiceAccountSummary | null> => {
+  const providers: ProviderSetting[] | null = await loadProviders(getChatKvStore());
+  const codexProviders: ProviderSettingOpenAIVariant[] = [];
+  if (providers !== null) {
+    for (let i: number = 0; i < providers.length; i++) {
+      const p: ProviderSetting = providers[i];
+      if (p.type !== 'openai') continue;
+      const v: ProviderSettingOpenAIVariant = p as ProviderSettingOpenAIVariant;
+      if (v.authMode === 'codex_oauth') {
+        codexProviders.push(v);
+      }
+    }
+  }
+  codexProviders.sort((a: ProviderSettingOpenAIVariant, b: ProviderSettingOpenAIVariant): number => {
+    if (a.enabled === b.enabled) return 0;
+    return a.enabled ? -1 : 1;
+  });
+
+  for (let i: number = 0; i < codexProviders.length; i++) {
+    const p: ProviderSettingOpenAIVariant = codexProviders[i];
+    const tokens: CodexTokens | null = await loadCodexTokens(p.id);
+    if (tokens !== null && tokens.accessToken.trim().length > 0) {
+      return {
+        providerId: p.id,
+        providerName: p.name.trim().length > 0 ? p.name.trim() : 'ChatGPT / Codex',
+        email: tokens.email,
+        planType: tokens.planType,
+        accountId: tokens.accountId,
+        isDedicatedSlot: false,
+      };
+    }
+  }
+
+  const slotTokens: CodexTokens | null = await loadCodexTokens(CODEX_VOICE_AUTH_SLOT_ID);
+  if (slotTokens !== null && slotTokens.accessToken.trim().length > 0) {
+    return {
+      providerId: CODEX_VOICE_AUTH_SLOT_ID,
+      providerName: 'ChatGPT 语音通道',
+      email: slotTokens.email,
+      planType: slotTokens.planType,
+      accountId: slotTokens.accountId,
+      isDedicatedSlot: true,
+    };
+  }
+  return null;
+};
+
+export const signOutDedicatedCodexVoiceSlot = async (): Promise<void> => {
+  await clearCodexTokens(CODEX_VOICE_AUTH_SLOT_ID);
+};
+
+export const selectActiveTtsProfileId = async (profileId: string): Promise<VoiceSettings> => {
+  const current: VoiceSettings = await readVoiceSettings();
+  const exists: boolean = profileId === SYSTEM_TTS_PROFILE_ID
+    || current.profiles.some((p: TtsEngineProfile): boolean => p.id === profileId);
+  if (!exists) return current;
+  const next: VoiceSettings = makeVoiceSettings({
+    activeTtsProfileId: profileId,
+    systemSpeechSpeed: current.systemSpeechSpeed,
+    profiles: current.profiles,
+    callEngineMode: current.callEngineMode,
+    codexRealtimeVoice: current.codexRealtimeVoice,
+    callInterruptMode: current.callInterruptMode,
+    showLiveTranscriptInCall: current.showLiveTranscriptInCall,
+  });
+  await writeVoiceSettings(next);
+  return next;
+};

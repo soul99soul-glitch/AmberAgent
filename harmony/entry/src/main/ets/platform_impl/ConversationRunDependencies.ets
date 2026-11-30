@@ -25,6 +25,7 @@ import {
   regexOutputTransformer, createThinkTagTransformer, toChatModel, toText,
   recallMemorySelections, memoryRecallScoreToDebugText, selectMemoryProfile, createMemoryCitationTransformer,
   annotateSmartUiWeatherBindings, activeEpisodeMessages, formatRecentEpisodesIndex, projectEpisodeLedger,
+  VOICE_CALL_SPOKEN_STYLE_PROMPT, sharedVoiceCallPromptRegistry,
 } from '@amber/chat-domain';
 import { loadEpisodeLedger } from './chat/ChatEpisodeStore.ets';
 import { getSpecialistBotStore } from './SpecialistBotRuntime.ets';
@@ -212,6 +213,9 @@ const extraSystemBlocks = async (ctx: DetachedConversationContext, ports: Conver
   episodes: Promise<ChatEpisodeLedger>): Promise<string[]> => {
   const blocks: string[] = ctx.seed.generativeWidgetsEnabled
     ? [resolveGenerativeWidgetInstruction('declared-content-v1')] : [];
+  if (sharedVoiceCallPromptRegistry.isActiveFor(ctx.conversationId)) {
+    blocks.push(VOICE_CALL_SPOKEN_STYLE_PROMPT);
+  }
   const episodeLedger: ChatEpisodeLedger = await episodes;
   const episodesIndex: string = formatRecentEpisodesIndex(episodeLedger);
   if (episodesIndex.length > 0) blocks.push(episodesIndex);

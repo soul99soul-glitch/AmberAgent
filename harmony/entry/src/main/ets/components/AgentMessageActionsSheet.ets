@@ -8,10 +8,12 @@ export struct AgentMessageActionsSheet {
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @Prop canQuote: boolean = true;
   @Prop canReact: boolean = true;
+  @Prop isSpeaking: boolean = false;
   @Prop reactionChoices: string[] = ['👍', '🫶', '🎉', '❤️'];
   @Prop userReactionEmoji: string = '';
   onQuote: () => void = (): void => {};
   onReact: (emoji: string | null) => void = (_e: string | null): void => {};
+  onSpeak: () => void = (): void => {};
   onSelectText: () => void = (): void => {};
   onCopy: () => void = (): void => {};
   onRegenerate: () => void = (): void => {};
@@ -55,6 +57,8 @@ export struct AgentMessageActionsSheet {
           this.actionRow('reply', '引用回复', (): void => { this.onQuote(); })
           Divider().color(LINE).strokeWidth(0.5).margin({ left: 48 })
         }
+        this.actionRow('speaker', this.isSpeaking ? '停止朗读' : '朗读', (): void => { this.onSpeak(); })
+        Divider().color(LINE).strokeWidth(0.5).margin({ left: 48 })
         this.actionRow('edit', '选择文字', (): void => { this.onSelectText(); })
         Divider().color(LINE).strokeWidth(0.5).margin({ left: 48 })
         this.actionRow('copy', '复制', (): void => { this.onCopy(); })

@@ -55,11 +55,13 @@ export struct ChatInput {
   @Prop sendOnEnter: boolean = false;
   @Prop pasteLongTextAsFile: boolean = false;
   @Prop pasteLongTextThreshold: number = 1000;
+  @Prop voiceCallAvailable: boolean = false;
   // D0-8:@提及角色候选(ChatPage 装配;空数组 = 不启用面板)
   @Prop mentionRoles: MentionRoleItem[] = [];
   onTextChange: (value: string) => void = (_v: string): void => {};
   onSend: () => void = (): void => {};
   onStop: () => void = (): void => {};
+  onStartVoiceCall: () => void = (): void => {};
   onSendWithoutAnswer: () => void = (): void => {};
   onPickImage: () => void = (): void => {};
   onTakePhoto: () => void = (): void => {};
@@ -332,7 +334,7 @@ export struct ChatInput {
         .alignItems(VerticalAlign.Center)
         .margin({ right: 8 })
 
-        // 分离式 54×54vp 圆形发送/停止按钮（生成期无草稿显示停止钮，有草稿切回主发送钮）
+        // 分离式 54×54vp 圆形发送/停止/语音通话按钮（生成期无草稿显示停止钮，静息空草稿显示语音通话钮，有草稿切回主发送钮）
         if (this.sending && !this.hasDraft()) {
           Row() {
             Column().width(14).height(14).backgroundColor(ACCENT_INK).borderRadius(3)
@@ -347,6 +349,21 @@ export struct ChatInput {
           .onTouch((e: TouchEvent): void => { this.pressTouch(false, e); })
           .onClick((): void => { this.onStop(); })
           .accessibilityText('停止生成')
+        } else if (this.voiceCallAvailable && !this.hasDraft() && !this.editing && !this.disabled) {
+          Row() {
+            Icon({ name: 'ph_headphones', iconSize: 21, color: INK })
+          }
+          .width(54).height(54)
+          .borderRadius(999)
+          .backgroundColor(SURFACE)
+          .border({ width: 1, color: LINE })
+          .shadow({ radius: 12, color: HOME_GLASS_SHADOW, offsetY: 3 })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .scale({ x: this.sendScale, y: this.sendScale })
+          .onTouch((e: TouchEvent): void => { this.pressTouch(false, e); })
+          .onClick((): void => { this.onStartVoiceCall(); })
+          .accessibilityText('发起语音通话')
         } else {
           Row() {
             Icon({ name: 'arrow_up', iconSize: 21, color: this.canSend() ? ACCENT_INK : INK2 })

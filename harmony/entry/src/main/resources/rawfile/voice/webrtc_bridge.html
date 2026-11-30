@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Amber WebRTC Audio Bridge</title>
+</head>
+<body>
+  <audio id="remoteAudio" autoplay playsinline></audio>
+  <script>
+    // Minimal self-contained WebRTC audio-only bridge for ArkWeb.
+    // Security boundary: NEVER holds OAuth tokens, headers, or signaling URLs.
+    (function () {
+      'use strict';
+
+      var pc = null;
+      var localStream = null;
+      var localTrack = null;
+      var muted = false;
+      var audioEl = document.getElementById('remoteAudio');
+
+      function notify(eventObj) {
+        try {
+          if (window.amberRtcBridge && typeof window.amberRtcBridge.onEvent === 'function') {
+            window.amberRtcBridge.onEvent(JSON.stringify(eventObj));
+          }
+        } catch (_e) {
+          // Host bridge unavailable during teardown
+        }
+      }
+
+      function closePeer() {
+        try {
+          if (pc) {
+            pc.oniceconnectionstatechange = null;
+            pc.onconnectionstatechange = null;
+            pc.ontrack = null;
+            pc.close();
+          }
+        } catch (_e) {}
+        pc = null;
+
+        try {
+          if (localStream) {
+            var tracks = localStream.getTracks();
+            for (var i = 0; i < tracks.length; i++) {
+              try { tracks[i].stop(); } catch (_e2) {}
+            }
+          }
+        } catch (_e3) {}
+        localStream = null;
+        localTrack = null;
+
+        try {
+          if (audioEl) {
+            audioEl.pause();
+            audioEl.srcObject = null;
+          }
+        } catch (_e4) {}
+      }
+
+      async function createOffer(reqId) {
+        closePeer();
+        if (typeof RTCPeerConnection !== 'function') {
+          notify({ type: 'offer_error', reqId: reqId, message: '当前设备 WebView 不支持 WebRTC（RTCPeerConnection 不可用）' });
+          return;
+        }
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+          notify({ type: 'offer_error', reqId: reqId, message: '当前环境不支持麦克风媒体采集（getUserMedia 不可用）' });
+          return;
+        }
+
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+            },
+            video: false,
+          });
+        } catch (err) {
+          var reason = err && err.message ? err.message : String(err);
+          notify({ type: 'offer_error', reqId: reqId, message: '麦克风采集失败：' + reason });
+          return;
+        }
+
+        try {
+          pc = new RTCPeerConnection({
+            iceServers: [
+              { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+            ],
+          });
+
+          var audioTracks = localStream.getAudioTracks();
+          if (audioTracks.length === 0) {
+            throw new Error('未获取到有效麦克风音频轨');
+          }
+          localTrack = audioTracks[0];
+          localTrack.enabled = !muted;
+          pc.addTrack(localTrack, localStream);
+
+          pc.ontrack = function (event) {
+            try {
+              var remoteStream = (event.streams && event.streams[0]) ? event.streams[0] : new MediaStream([event.track]);
+              if (audioEl) {
+                audioEl.srcObject = remoteStream;
+                var p = audioEl.play();
+                if (p && typeof p.catch === 'function') {
+                  p.catch(function () {});
+                }
+              }
+            } catch (_e) {}
+          };
+
+          pc.oniceconnectionstatechange = function () {
+            if (!pc) return;
+            notify({
+              type: 'state',
+              iceState: pc.iceConnectionState || 'unknown',
+              connState: pc.connectionState || 'unknown',
+            });
+          };
+
+          pc.onconnectionstatechange = function () {
+            if (!pc) return;
+            notify({
+              type: 'state',
+              iceState: pc.iceConnectionState || 'unknown',
+              connState: pc.connectionState || 'unknown',
+            });
+          };
+
+          var offer = await pc.createOffer({
+            offerToReceiveAudio: true,
+            offerToReceiveVideo: false,
+          });
+          await pc.setLocalDescription(offer);
+
+          var sdp = (pc.localDescription && pc.localDescription.sdp) ? pc.localDescription.sdp : (offer.sdp || '');
+          if (!sdp || sdp.indexOf('v=0') !== 0) {
+            throw new Error('生成的本地 SDP Offer 无效');
+          }
+          notify({ type: 'offer_ok', reqId: reqId, sdp: sdp });
+        } catch (err2) {
+          closePeer();
+          var msg = err2 && err2.message ? err2.message : String(err2);
+          notify({ type: 'offer_error', reqId: reqId, message: 'WebRTC 初始化失败：' + msg });
+        }
+      }
+
+      async function setRemoteAnswer(reqId, answerSdp) {
+        if (!pc) {
+          notify({ type: 'answer_error', reqId: reqId, message: 'WebRTC 连接尚未初始化' });
+          return;
+        }
+        try {
+          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          notify({ type: 'answer_ok', reqId: reqId });
+        } catch (err) {
+          var msg = err && err.message ? err.message : String(err);
+          notify({ type: 'answer_error', reqId: reqId, message: '远端 Answer SDP 应用失败：' + msg });
+        }
+      }
+
+      function setMuted(nextMuted) {
+        muted = !!nextMuted;
+        if (localTrack) {
+          localTrack.enabled = !muted;
+        }
+      }
+
+      window.__amberRtc = {
+        createOffer: createOffer,
+        setRemoteAnswer: setRemoteAnswer,
+        setMuted: setMuted,
+        close: closePeer,
+      };
+
+      notify({ type: 'ready' });
+    })();
+  </script>
+</body>
+</html>

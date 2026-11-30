@@ -1,0 +1,264 @@
+// VoiceCallTalkBar.ets — 原位语音通话条（对齐 iOS Inline TalkBar）
+// 通话激活或失败态时原位替换输入框，展示精细阶段态、实时字幕、静音/打断/挂断与失败一键切回全能模式。
+
+import {
+  voiceCallPhaseTitle, voiceCallEngineModeShortBadge, formatCallDuration,
+} from '@amber/chat-domain';
+import {
+  ACCENT, ACCENT_INK, ERROR, ERROR_BG, HOME_GLASS_SHADOW, INK, INK2, INK3,
+  LINE, SIGNAL, STATUS_AMBER, SURFACE, SURFACE2, accentEdge, accentSoftBg,
+} from '../../design/tokens.ets';
+import { FONT_MONO, FONT_SANS, FONT_SANS_SEMIBOLD } from '../../design/fonts.ets';
+import { VoiceCallController } from '../../platform_impl/voice/VoiceCallController.ets';
+import { Icon } from '../ui/Icon.ets';
+
+@Component
+export struct VoiceCallTalkBar {
+  @ObjectLink controller: VoiceCallController;
+  @StorageProp('themeEpoch') themeEpoch: number = 0;
+  @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  onOpenVoiceSettings: () => void = (): void => {};
+
+  private phaseDotColor(): string {
+    if (this.controller.phase === 'failed') return ERROR;
+    if (this.controller.phase === 'listening' || this.controller.phase === 'hearing') return SIGNAL;
+    if (this.controller.phase === 'interrupted' || this.controller.phase === 'acting') return STATUS_AMBER;
+    return this.accentColorStore;
+  }
+
+  private subtitleText(): string {
+    if (this.controller.statusLine.trim().length > 0) return this.controller.statusLine.trim();
+    if (!this.controller.showLiveTranscript) return '';
+    if (this.controller.phase === 'hearing' && this.controller.userTranscript.trim().length > 0) {
+      return `我：${this.controller.userTranscript.trim()}`;
+    }
+    if (this.controller.assistantTranscript.trim().length > 0) {
+      return this.controller.assistantTranscript.trim();
+    }
+    if (this.controller.userTranscript.trim().length > 0) {
+      return `我：${this.controller.userTranscript.trim()}`;
+    }
+    return '';
+  }
+
+  private actionButtonLabel(): string {
+    if (this.controller.phase === 'speaking' || this.controller.phase === 'thinking' || this.controller.phase === 'acting') {
+      return '打断';
+    }
+    return '说话';
+  }
+
+  build(): void {
+    Column({ space: 8 }) {
+      if (this.controller.fallbackNotice.length > 0) {
+        Text(this.controller.fallbackNotice)
+          .fontSize(11.5)
+          .fontFamily(FONT_SANS)
+          .fontColor(STATUS_AMBER)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .padding({ left: 12, right: 12 })
+      }
+
+      if (this.controller.phase === 'failed') {
+        // Inline failed surface with honest error, retry, one-tap switch to 全能模式, and close
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Column()
+              .width(8).height(8).borderRadius(999).backgroundColor(ERROR)
+            Text('通话中断')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontFamily(FONT_SANS_SEMIBOLD)
+              .fontColor(ERROR)
+            Blank()
+            Text(voiceCallEngineModeShortBadge(this.controller.engineMode))
+              .fontSize(11)
+              .fontFamily(FONT_MONO)
+              .fontColor(INK3)
+              .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+              .borderRadius(999)
+              .backgroundColor(SURFACE2)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Text(this.controller.errorMessage)
+            .fontSize(13)
+            .fontFamily(FONT_SANS)
+            .fontColor(INK2)
+            .lineHeight(19)
+            .width('100%')
+
+          Row({ space: 8 }) {
+            Text('重试')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ACCENT_INK)
+              .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+              .borderRadius(999)
+              .backgroundColor(this.accentColorStore)
+              .onClick((): void => { this.controller.retryCall().catch((): void => {}); })
+
+            if (this.controller.engineMode === 'codex_realtime') {
+              Text('切回全能模式')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(INK)
+                .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                .borderRadius(999)
+                .backgroundColor(SURFACE2)
+                .border({ width: 0.75, color: LINE })
+                .onClick((): void => { this.controller.switchToCascadedMode().catch((): void => {}); })
+            }
+
+            Text('语音设置')
+              .fontSize(13)
+              .fontColor(INK2)
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .onClick((): void => { this.onOpenVoiceSettings(); })
+
+            Blank()
+
+            Text('关闭')
+              .fontSize(13)
+              .fontColor(INK3)
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .onClick((): void => { this.controller.dismissFailedState(); })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding(14)
+        .borderRadius(22)
+        .backgroundColor(ERROR_BG)
+        .border({ width: 0.9, color: ERROR })
+      } else {
+        // Active full-duplex TalkBar
+        Column({ space: 8 }) {
+          if (this.subtitleText().length > 0) {
+            Text(this.subtitleText())
+              .fontSize(13)
+              .fontFamily(FONT_SANS)
+              .fontColor(INK2)
+              .lineHeight(19)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+              .borderRadius(14)
+              .backgroundColor(SURFACE2)
+          }
+
+          Row({ space: 8 }) {
+            // Left: live state dot + phase title + mode badge + duration
+            Row({ space: 7 }) {
+              if (this.controller.phase === 'connecting' || this.controller.phase === 'thinking' || this.controller.phase === 'acting') {
+                LoadingProgress()
+                  .width(14)
+                  .height(14)
+                  .color(this.phaseDotColor())
+              } else {
+                Column()
+                  .width(9)
+                  .height(9)
+                  .borderRadius(999)
+                  .backgroundColor(this.phaseDotColor())
+              }
+
+              Column({ space: 1 }) {
+                Row({ space: 6 }) {
+                  Text(voiceCallPhaseTitle(this.controller.phase))
+                    .fontSize(13.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontFamily(FONT_SANS_SEMIBOLD)
+                    .fontColor(INK)
+                    .maxLines(1)
+                  Text(voiceCallEngineModeShortBadge(this.controller.engineMode))
+                    .fontSize(10.5)
+                    .fontFamily(FONT_MONO)
+                    .fontColor(this.accentColorStore)
+                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .borderRadius(999)
+                    .backgroundColor(accentSoftBg(this.accentColorStore))
+                }
+                .alignItems(VerticalAlign.Center)
+
+                Text(formatCallDuration(this.controller.durationSeconds))
+                  .fontSize(11)
+                  .fontFamily(FONT_MONO)
+                  .fontColor(INK3)
+              }
+              .alignItems(HorizontalAlign.Start)
+            }
+            .layoutWeight(1)
+            .alignItems(VerticalAlign.Center)
+
+            // Mute toggle
+            Row() {
+              Text(this.controller.muted ? '已静音' : '静音')
+                .fontSize(12.5)
+                .fontFamily(FONT_SANS)
+                .fontColor(this.controller.muted ? ERROR : INK2)
+            }
+            .height(40)
+            .padding({ left: 11, right: 11 })
+            .borderRadius(999)
+            .backgroundColor(this.controller.muted ? ERROR_BG : SURFACE2)
+            .border({ width: 0.75, color: this.controller.muted ? ERROR : LINE })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .onClick((): void => { this.controller.toggleMute(); })
+            .accessibilityText(this.controller.muted ? '取消静音' : '静音麦克风')
+
+            // Interrupt / Push-to-talk action
+            if (this.controller.phase === 'speaking' || this.controller.phase === 'thinking' || this.controller.phase === 'acting') {
+              Row() {
+                Text(this.actionButtonLabel())
+                  .fontSize(12.5)
+                  .fontFamily(FONT_SANS)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.accentColorStore)
+              }
+              .height(40)
+              .padding({ left: 11, right: 11 })
+              .borderRadius(999)
+              .backgroundColor(accentSoftBg(this.accentColorStore))
+              .border({ width: 0.75, color: accentEdge(this.accentColorStore) })
+              .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
+              .onClick((): void => { this.controller.interruptOrSpeakNow(); })
+              .accessibilityText('打断当前回复')
+            }
+
+            // Hang up button
+            Row() {
+              Icon({ name: 'close', iconSize: 18, color: '#FFFFFF' })
+            }
+            .width(42)
+            .height(42)
+            .borderRadius(999)
+            .backgroundColor(ERROR)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .onClick((): void => { this.controller.hangUp(); })
+            .accessibilityText('挂断语音通话')
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding({ left: 14, right: 10, top: 10, bottom: 10 })
+        .borderRadius(26)
+        .backgroundColor(SURFACE)
+        .border({ width: 1, color: accentEdge(this.accentColorStore) })
+        .shadow({ radius: 14, color: HOME_GLASS_SHADOW, offsetY: 3 })
+      }
+    }
+    .opacity(this.themeEpoch >= 0 && this.controller.uiTick >= 0 ? 1 : 1)
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 4, bottom: 8 })
+  }
+}

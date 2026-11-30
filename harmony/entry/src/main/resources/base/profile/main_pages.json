@@ -45,6 +45,7 @@
     "pages/SettingSearchServiceEditorSheet",
     "pages/SettingSubAgentPage",
     "pages/SettingSystemAccessPage",
+    "pages/SettingVoicePage",
     "pages/SkillsPage",
     "pages/SettingSSHProfilesPage",
     "pages/TerminalPage",

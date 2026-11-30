@@ -117,6 +117,8 @@ struct SettingPage {
       onRowClick: (): void => { this.go('pages/SettingAppearancePage'); } })
     CardRow({ label: '显示与字体', iconName: 'ph_slidersHorizontal', plateStyle: 'accent',
       onRowClick: (): void => { this.go('pages/SettingDisplayPage'); } })
+    CardRow({ label: '语音与朗读', iconName: 'ph_headphones', plateStyle: 'accent',
+      onRowClick: (): void => { this.go('pages/SettingVoicePage'); } })
     CardRow({ label: 'Mac Gateway', iconName: 'ph_laptop', plateStyle: 'accent', isLast: true,
       onRowClick: (): void => { this.go('pages/SettingMacGatewayPage'); } })
   }

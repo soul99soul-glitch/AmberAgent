@@ -12,6 +12,8 @@ import { AmberNotesWallSheet } from './AmberNotesWallSheet.ets';
 import { ChatInput } from '../ChatInput.ets';
 import { JevCompletionNoticeView } from '../JevCompletionNotice.ets';
 import { Icon } from '../ui/Icon.ets';
+import { VoiceCallController } from '../../platform_impl/voice/VoiceCallController.ets';
+import { VoiceCallTalkBar } from '../voice/VoiceCallTalkBar.ets';
 import { ACCENT, BG, BG_FADE_END, BG_FADE_START, ERROR, ERROR_BG, HOME_GLASS_EDGE, HOME_GLASS_SHADOW, INK2, INK3, LINE, META, OVERLAY, SURFACE2 } from '../../design/tokens.ets';
 
 @Component
@@ -20,6 +22,7 @@ export struct ChatComposerPane {
   @ObjectLink presentation: ChatConversationPresentation;
   @ObjectLink cloudDialogue: ChatCloudDialogueSession;
   @ObjectLink modelContext: ChatModelContextSession;
+  @ObjectLink voiceCall: VoiceCallController;
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @StorageProp('agentSoulDisplayName') agentSoulDisplayName: string = 'Amber';
@@ -40,6 +43,7 @@ export struct ChatComposerPane {
   onRetryStorage: () => void = (): void => {};
   onSelectTab: (tab: BottomDockTab) => void = (_tab: BottomDockTab): void => {};
   onOpenGatewaySettings: () => void = (): void => {};
+  onOpenVoiceSettings: () => void = (): void => {};
   onOpenTasksSettings: () => void = (): void => {};
   onOpenConversation: (conversationId: string) => void = (_id: string): void => {};
   onDelegateSuggestion: (item: PersonalTodoItem) => void = (_item: PersonalTodoItem): void => {};
@@ -400,55 +404,66 @@ export struct ChatComposerPane {
             .width('100%').padding({ left: 20, right: 20, top: 6, bottom: 4 })
         }
 
-        // 点「任务」或「中心」时临时收起输入框，保持组件挂载以保留草稿不丢失
+        // 点「任务」或「中心」时临时收起输入框，保持组件挂载以保留草稿不丢失；通话态原位变形为 TalkBar
         Column() {
-          if (this.composer.replyDraft !== null && this.composer.editingNodeId.length === 0) {
-            ComposerReplyDraftBar({
-              draft: this.composer.replyDraft,
-              isCloudMode: this.cloudDialogue.isActiveMode(),
-              replyRefSupported: this.cloudDialogue.supportsCloudReplyRef(),
-              agentDisplayName: this.agentSoulDisplayName,
-              onCancel: (): void => { this.composer.clearReplyDraft(); },
+          if (this.voiceCall.isCallSurfaceVisible()) {
+            VoiceCallTalkBar({
+              controller: this.voiceCall,
+              onOpenVoiceSettings: (): void => { this.onOpenVoiceSettings(); },
+            })
+          } else {
+            if (this.composer.replyDraft !== null && this.composer.editingNodeId.length === 0) {
+              ComposerReplyDraftBar({
+                draft: this.composer.replyDraft,
+                isCloudMode: this.cloudDialogue.isActiveMode(),
+                replyRefSupported: this.cloudDialogue.supportsCloudReplyRef(),
+                agentDisplayName: this.agentSoulDisplayName,
+                onCancel: (): void => { this.composer.clearReplyDraft(); },
+              })
+            }
+            if (this.presentation.suggestions.length > 0
+              && this.composer.inputText.trim().length === 0
+              && !this.effectiveSending()
+              && this.composer.editingNodeId.length === 0) {
+              this.SuggestionStrip()
+            }
+            ChatInput({
+              disabled: ((this.storageDegraded || !this.presentation.conversationLoaded) && !this.effectiveSending()) || this.manualCompacting,
+              text: this.composer.inputText,
+              placeholder: this.composerPlaceholder(),
+              sending: this.effectiveSending(),
+              editing: this.composer.editingNodeId.length > 0,
+              hasImages: this.composer.pendingImages.length > 0 || this.composer.pendingDocs.length > 0,
+              subAgentEnabled: this.composer.subAgentEnabled,
+              subAgentMode: this.composer.subAgentMode,
+              quickMessages: this.composer.quickMessages,
+              mentionRoles: this.composer.mentionRoles,
+              sendOnEnter: this.presentation.displaySettings.sendOnEnter,
+              pasteLongTextAsFile: this.presentation.displaySettings.pasteLongTextAsFile,
+              pasteLongTextThreshold: this.presentation.displaySettings.pasteLongTextThreshold,
+              voiceCallAvailable: !this.cloudDialogue.isActiveMode(),
+              onTextChange: (v: string): void => {
+                this.composer.setInputText(v);
+              },
+              onSend: (): void => { this.composer.send(); },
+              onStop: (): void => {
+                this.stopActiveGeneration();
+              },
+              onStartVoiceCall: (): void => {
+                this.voiceCall.startCall().catch((): void => {});
+              },
+              onSendWithoutAnswer: (): void => { this.composer.sendWithoutAnswer(); },
+              onPickImage: (): void => { this.composer.pickImages(); },
+              onTakePhoto: (): void => { this.composer.takePhoto(); },
+              onPickFile: (): void => { this.composer.pickFiles(); },
+              onPasteAsFile: (t: string): void => { this.composer.attachPastedText(t); },
+              onCancelEdit: (): void => { this.composer.cancelEdit(); },
+              onClearInput: (): void => { this.composer.setInputText(''); },
+              onCompactContext: (): void => { this.onCompact(); },
+              onInsertText: (t: string): void => { this.composer.setInputText(t); },
+              onFocusChange: (focused: boolean): void => { this.composer.setInputFocused(focused); },
             })
           }
-          if (this.presentation.suggestions.length > 0
-            && this.composer.inputText.trim().length === 0
-            && !this.effectiveSending()
-            && this.composer.editingNodeId.length === 0) {
-            this.SuggestionStrip()
-          }
-          ChatInput({
-            disabled: ((this.storageDegraded || !this.presentation.conversationLoaded) && !this.effectiveSending()) || this.manualCompacting,
-            text: this.composer.inputText,
-            placeholder: this.composerPlaceholder(),
-            sending: this.effectiveSending(),
-            editing: this.composer.editingNodeId.length > 0,
-            hasImages: this.composer.pendingImages.length > 0 || this.composer.pendingDocs.length > 0,
-            subAgentEnabled: this.composer.subAgentEnabled,
-            subAgentMode: this.composer.subAgentMode,
-            quickMessages: this.composer.quickMessages,
-            mentionRoles: this.composer.mentionRoles,
-            sendOnEnter: this.presentation.displaySettings.sendOnEnter,
-            pasteLongTextAsFile: this.presentation.displaySettings.pasteLongTextAsFile,
-            pasteLongTextThreshold: this.presentation.displaySettings.pasteLongTextThreshold,
-            onTextChange: (v: string): void => {
-              this.composer.setInputText(v);
-            },
-            onSend: (): void => { this.composer.send(); },
-            onStop: (): void => {
-              this.stopActiveGeneration();
-            },
-            onSendWithoutAnswer: (): void => { this.composer.sendWithoutAnswer(); },
-            onPickImage: (): void => { this.composer.pickImages(); },
-            onTakePhoto: (): void => { this.composer.takePhoto(); },
-            onPickFile: (): void => { this.composer.pickFiles(); },
-            onPasteAsFile: (t: string): void => { this.composer.attachPastedText(t); },
-            onCancelEdit: (): void => { this.composer.cancelEdit(); },
-            onClearInput: (): void => { this.composer.setInputText(''); },
-            onCompactContext: (): void => { this.onCompact(); },
-            onInsertText: (t: string): void => { this.composer.setInputText(t); },
-            onFocusChange: (focused: boolean): void => { this.composer.setInputFocused(focused); },
-          })
         }
         .width('100%')
         .opacity(this.activeTab === 'chat' ? 1 : 0)

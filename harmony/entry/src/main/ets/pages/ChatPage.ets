@@ -218,6 +218,9 @@ import {
 import {
   APP_STORAGE_AGENT_NOTES_EPOCH, getAgentNotesStore, hydrateAgentNotesStore,
 } from '../platform_impl/AgentNotesRuntime.ets';
+import { VoiceCallController } from '../platform_impl/voice/VoiceCallController.ets';
+import { VoiceWebRtcBridgeHost } from '../platform_impl/voice/WebRtcAudioBridge.ets';
+import { sharedUnifiedTtsEngine } from '../platform_impl/voice/UnifiedStreamingTtsEngine.ets';
 
 // D-122:沙盒 sheet 代码块底色(设置面 ROW 惯例同值)
 interface ChatArchiveRouteParams { conversationId: string; nodeId: string; }
@@ -310,6 +313,7 @@ struct ChatPage {
   @State artifacts: ChatArtifactSession = new ChatArtifactSession();
   @State @Watch('syncTopBarMood') timeline: ChatTimelineSession = new ChatTimelineSession();
   @State smartUi: ChatSmartUiSession = new ChatSmartUiSession();
+  @State voiceCall: VoiceCallController = new VoiceCallController();
   // D-087:任务模型选择快照(compress/title/suggestion;aboutToAppear 异步加载,
   //   与 ocrSeed/searchSettings 同档;null = 未解析或无可用模型 → 回退 chat 运行态)
   private compressChoice: ChatProviderChoice | null = null;
@@ -421,6 +425,8 @@ struct ChatPage {
     this.messageActions.dispose();
     this.drawer.dispose();
     this.artifacts.dispose();
+    this.voiceCall.dispose();
+    if (sharedUnifiedTtsEngine.isSpeaking()) sharedUnifiedTtsEngine.stop();
     this.timeline.dispose();
     this.smartUi.dispose();
     if (this.unsubEpisodeLedger !== null) {
@@ -694,6 +700,13 @@ struct ChatPage {
       stop: (): void => { this.presentation.requestStop(); },
       submitVerdict: (command: ConversationVerdictCommand): boolean => this.presentation.submitConversationRun(command),
     });
+    this.voiceCall.bind({
+      runService: getConversationRunService(),
+      currentConversation: (): Conversation | null => this.presentation.conversation,
+      agentDisplayName: (): string => this.activeAgentDisplayName(),
+      agentSoulMarkdown: (): string => this.agentRuntime.agentSoulMarkdown,
+      onSyncTimeline: (): void => { this.timeline.syncDataSource(); },
+    });
     this.messageActions.start({
       repository: getChatRepository(), runService: getConversationRunService(), compactStore: getCompactStore(),
       currentConversation: (): Conversation | null => this.presentation.conversation,
@@ -704,6 +717,19 @@ struct ChatPage {
       onEdit: (row: MsgRow): void => { this.composer.startEditMessage(row); },
       canQuote: (row: MsgRow): boolean => this.cloudDialogue.canQuoteMessageInCurrentMode(row.message),
       canReact: (row: MsgRow): boolean => this.cloudDialogue.canReactToMessageInCurrentMode(row.message),
+      isSpeakingMessage: (messageId: string): boolean => sharedUnifiedTtsEngine.activeMessageId() === messageId,
+      onSpeak: (row: MsgRow): void => {
+        sharedUnifiedTtsEngine.speakMessage(row.message.id, toText(row.message), {
+          onFallbackToSystem: (reason: string): void => {
+            promptAction.showToast({ message: `云端朗读已降级系统语音：${reason}`, duration: 2200 });
+          },
+          onError: (msg: string): void => {
+            promptAction.showToast({ message: `朗读失败：${msg}`, duration: 2000 });
+          },
+        }).catch((err: Error): void => {
+          promptAction.showToast({ message: `朗读失败：${err.message}`, duration: 2000 });
+        });
+      },
       onQuote: (row: MsgRow): void => {
         const convId: string = this.presentation.conversation?.id ?? '';
         const draft: ComposerReplyDraft | null = buildComposerReplyDraft(row.message, convId);
@@ -2252,7 +2278,7 @@ struct ChatPage {
       Column() {
         ChatComposerPane({
           composer: this.composer, presentation: this.presentation, cloudDialogue: this.cloudDialogue,
-          modelContext: this.modelContext,
+          modelContext: this.modelContext, voiceCall: this.voiceCall,
           navBarHeight: this.navBarHeight,
           keyboardVisible: this.timeline.imeKeyboardHeightVp > 0,
           storageDegraded: this.storageDegraded,
@@ -2267,6 +2293,7 @@ struct ChatPage {
           onRetryStorage: (): void => { getChatRepository().list().catch((error: Error): void => { this.presentation.errorMsg = error.message; }); },
           onSelectTab: (tab: BottomDockTab): void => { this.selectBottomDockTab(tab); },
           onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
+          onOpenVoiceSettings: (): void => { router.pushUrl({ url: 'pages/SettingVoicePage' }); },
           onOpenTasksSettings: (): void => { router.pushUrl({ url: 'pages/SettingCronTasksPage' }); },
           onOpenConversation: (id: string): void => {
             if (id.length > 0 && id !== (this.presentation.conversation?.id ?? '')) {
@@ -2396,6 +2423,11 @@ struct ChatPage {
     //   title '拒绝工具执行'/hint '原因（可选）'/confirm '拒绝'/dismiss '取消'
     //   (strings.xml:204/:203/:202);AlertDialog → Stack overlay(同 D-101 先例)
     ChatToolDenyOverlay({ session: this.runDetails })
+
+    // 方案 B 极速语音轻量 1×1 隐藏 ArkWeb WebRTC 音频桥（仅在极速通话期间按需挂载，绝不接触任何 OAuth Token）
+    if (this.voiceCall.webRtcHostMounted) {
+      VoiceWebRtcBridgeHost({ bridge: this.voiceCall.getWebRtcBridge() })
+    }
     
       }, (e: number): string => `theme-${e}`)
 }

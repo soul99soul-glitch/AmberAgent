@@ -22,10 +22,12 @@ export struct ChatMessageActionsView {
         AgentMessageActionsSheet({
           canQuote: this.session.actionsSheetCanQuote(),
           canReact: this.session.actionsSheetCanReact(),
+          isSpeaking: this.session.actionsSheetIsSpeaking(),
           reactionChoices: this.session.actionsSheetReactionChoices(),
           userReactionEmoji: this.session.actionsSheetUserReactionEmoji(),
           onQuote: (): void => { this.session.quoteActionsSheetMessage(); },
           onReact: (emoji: string | null): void => { this.session.reactActionsSheetMessage(emoji); },
+          onSpeak: (): void => { this.session.speakActionsSheetMessage(); },
           onSelectText: (): void => { this.session.copyActionsSheetMessage(); },
           onCopy: (): void => { this.session.copyAssistantMessage(); },
           onRegenerate: (): void => { this.session.regenerateActionsSheetMessage(); },

@@ -61,6 +61,8 @@
       { "name": "ohos.permission.HDR_BRIGHTNESS", "reason": "$string:reason_hdr_brightness" },
       { "name": "ohos.permission.WRITE_CALENDAR", "reason": "$string:reason_calendar",
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" } },
+      { "name": "ohos.permission.MICROPHONE", "reason": "$string:reason_microphone",
+        "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" } },
       { "name": "ohos.permission.APPROXIMATELY_LOCATION", "reason": "$string:reason_location",
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" } },
       // 闹钟/定时通知(reminderAgentManager;system_grant,声明即授权)

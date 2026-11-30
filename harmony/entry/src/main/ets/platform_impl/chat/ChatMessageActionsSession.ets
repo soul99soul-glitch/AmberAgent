@@ -27,6 +27,8 @@ export interface ChatMessageActionsDependencies {
   onEdit: (row: ChatTimelineRow) => void;
   onQuote?: (row: ChatTimelineRow) => void;
   onReact?: (row: ChatTimelineRow, emoji: string | null) => void;
+  onSpeak?: (row: ChatTimelineRow) => void;
+  isSpeakingMessage?: (messageId: string) => boolean;
   canQuote?: (row: ChatTimelineRow) => boolean;
   canReact?: (row: ChatTimelineRow) => boolean;
   onRegenerate: (nodeId: string) => void;
@@ -163,6 +165,16 @@ export class ChatMessageActionsSession {
   reactActionsSheetMessage(emoji: string | null): void {
     const row: ChatTimelineRow | null = this.currentActionsRow();
     if (row !== null) this.dependencies?.onReact?.(row, emoji);
+  }
+  actionsSheetIsSpeaking(): boolean {
+    const row: ChatTimelineRow | null = this.currentActionsRow();
+    if (row === null) return false;
+    return this.dependencies?.isSpeakingMessage !== undefined
+      ? this.dependencies.isSpeakingMessage(row.message.id) : false;
+  }
+  speakActionsSheetMessage(): void {
+    const row: ChatTimelineRow | null = this.currentActionsRow();
+    if (row !== null) this.dependencies?.onSpeak?.(row);
   }
   copyActionsSheetMessage(): void {
     const row: ChatTimelineRow | null = this.currentActionsRow();
