@@ -2355,8 +2355,8 @@ export class ChatCloudDialogueSession {
 
   private upsertProactiveCardFromEvent(ev: CloudDialogueEvent, ownerConversationId: string, receivedAtMs: number): void {
     const signalId: string = (ev.proactiveSignalId ?? ev.proactive?.signalId ?? ev.id).trim();
-    const text: string = ev.text.trim();
-    if (signalId.length === 0 || text.length === 0) return;
+    const text: string = ev.text;
+    if (signalId.length === 0 || text.trim().length === 0) return;
     const rawTitle: string = (ev.proactive?.title ?? '').trim();
     const title: string = rawTitle.length > 0 ? rawTitle : (deriveNoteTitleFromBody(text) || '主动发现');
     const checkPrompt: string | null = typeof ev.proactive?.checkPrompt === 'string' && ev.proactive.checkPrompt.trim().length > 0

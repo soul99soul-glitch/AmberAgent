@@ -7,6 +7,7 @@
 // - 卡片预览解析 Markdown 内联样式（绝不裸露 **、###、[文本](链接)）；点击弹出详情 Sheet（showClose: false + 自定义关闭钮），
 //   正文复用对话气泡 MarkdownText 完整排版，底部提供「接着聊」「置顶」「知道了」
 
+import { promptAction } from '@kit.ArkUI';
 import type {
   NotePreviewInlineSpan,
   NotesWallEntry,
@@ -21,6 +22,7 @@ import {
   flattenNotePreviewSpans,
   formatRelativeTaskTime,
   parseNotePreviewMarkdown,
+  sanitizeNoteBody,
   stripNoteMarkdownSyntax,
 } from '@amber/chat-domain';
 import { ChatCloudDialogueSession } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
@@ -55,6 +57,14 @@ import { AmberPersonaMedallion } from './AmberPersonaMedallion.ets';
 import { MarkdownText } from '../MarkdownText.ets';
 import { Icon } from '../ui/Icon.ets';
 
+interface NotesWallContent {
+  projection: NotesWallProjection;
+}
+
+interface NoteDetailContent {
+  entry: NotesWallEntry;
+}
+
 interface StaggeredNoteColumns {
   left: NotesWallEntry[];
   right: NotesWallEntry[];
@@ -76,7 +86,8 @@ export struct AmberNotesWallSheet {
   onOpenProactiveSettings: () => void = (): void => {};
   onContinueInChat: (entry: NotesWallEntry) => void = (_entry: NotesWallEntry): void => {};
 
-  @State private selectedNoteId: string = '';
+  @State private detailOpen: boolean = false;
+  @State private selectedNote: NotesWallEntry | null = null;
 
   aboutToAppear(): void {
     hydrateAgentNotesStore().catch((): void => {});
@@ -100,19 +111,26 @@ export struct AmberNotesWallSheet {
     });
   }
 
+  private focusEntries(projection: NotesWallProjection): NotesWallEntry[] {
+    return projection.focusNote === null ? [] : [projection.focusNote];
+  }
+
   private isEmptyProjection(p: NotesWallProjection): boolean {
     return p.focusNote === null && p.gridNotes.length === 0;
   }
 
   private selectedEntry(): NotesWallEntry | null {
-    return findNotesWallEntryById(this.currentProjection(), this.selectedNoteId);
+    if (this.selectedNote === null) return null;
+    // An archived entry leaves the wall before the sheet finishes closing.
+    return findNotesWallEntryById(this.currentProjection(), this.selectedNote.id) ?? this.selectedNote;
   }
 
   private openDetail(entry: NotesWallEntry): void {
+    this.selectedNote = entry;
+    this.detailOpen = true;
     if (!entry.read) {
       this.markEntryRead(entry);
     }
-    this.selectedNoteId = entry.id;
   }
 
   private markEntryRead(entry: NotesWallEntry): void {
@@ -126,26 +144,29 @@ export struct AmberNotesWallSheet {
 
   private toggleEntryPin(entry: NotesWallEntry): void {
     const store = getAgentNotesStore();
-    if (entry.isCloudCard) {
-      store.toggleCloudCardPinned(entry.rawId).catch((): void => {});
-    } else {
-      store.togglePinned(entry.rawId).catch((): void => {});
-    }
+    const update: Promise<boolean> = entry.isCloudCard
+      ? store.toggleCloudCardPinned(entry.rawId)
+      : store.togglePinned(entry.rawId);
+    update.catch((): void => { promptAction.showToast({ message: '暂时无法更新置顶，请重试' }); });
   }
 
-  private archiveEntry(entry: NotesWallEntry): void {
-    this.selectedNoteId = '';
+  private async archiveEntry(entry: NotesWallEntry): Promise<void> {
     const store = getAgentNotesStore();
-    if (entry.isCloudCard) {
-      store.archiveCloudCard(entry.rawId).catch((): void => {});
-      this.cloudDialogue.dismissProactiveCard(entry.rawId, entry.conversationId ?? '').catch((): void => {});
-    } else {
-      store.archive(entry.rawId).catch((): void => {});
+    let archived: boolean;
+    try {
+      archived = entry.isCloudCard ? await store.archiveCloudCard(entry.rawId) : await store.archive(entry.rawId);
+    } catch {
+      promptAction.showToast({ message: '暂时无法归档，请重试' });
+      return;
+    }
+    if (this.selectedNote?.id === entry.id) this.detailOpen = false;
+    if (archived && entry.isCloudCard) {
+      await this.cloudDialogue.dismissProactiveCard(entry.rawId, entry.conversationId ?? '');
     }
   }
 
   private continueEntryInChat(entry: NotesWallEntry): void {
-    this.selectedNoteId = '';
+    this.detailOpen = false;
     this.onContinueInChat(entry);
   }
 
@@ -155,7 +176,7 @@ export struct AmberNotesWallSheet {
     let leftWeight: number = 0;
     let rightWeight: number = 0;
     for (const note of notes) {
-      const estWeight: number = 48 + Math.min(120, Math.ceil(stripNoteMarkdownSyntax(note.body).length * 0.9));
+      const estWeight: number = 48 + Math.min(120, Math.ceil(sanitizeNoteBody(note.body).length * 0.9));
       if (leftWeight <= rightWeight) {
         left.push(note);
         leftWeight += estWeight;
@@ -191,12 +212,12 @@ export struct AmberNotesWallSheet {
 
   private shouldShowBodyPreview(entry: NotesWallEntry): boolean {
     if (entry.body.trim().length === 0) return false;
-    const stripped: string = stripNoteMarkdownSyntax(entry.body);
+    const stripped: string = stripNoteMarkdownSyntax(sanitizeNoteBody(entry.body));
     return stripped.length > 0 && stripped !== entry.title;
   }
 
   private previewSpans(entry: NotesWallEntry): NotePreviewInlineSpan[] {
-    return flattenNotePreviewSpans(parseNotePreviewMarkdown(entry.body));
+    return flattenNotePreviewSpans(parseNotePreviewMarkdown(sanitizeNoteBody(entry.body)));
   }
 
   private spanFontColor(span: NotePreviewInlineSpan): string {
@@ -439,17 +460,18 @@ export struct AmberNotesWallSheet {
   }
 
   @Builder
-  private StaggeredWallBody(projection: NotesWallProjection): void {
+  private StaggeredWallBody(content: NotesWallContent): void {
     Scroll() {
       Column({ space: 10 }) {
-        if (projection.focusNote !== null) {
-          this.FocusPostcard(projection.focusNote)
-        }
+        ForEach(this.focusEntries(content.projection), (entry: NotesWallEntry): void => {
+          this.FocusPostcard(entry)
+        }, (entry: NotesWallEntry): string =>
+          `${entry.id}-${entry.pinned}-${entry.read}-${entry.createdAtMs}`)
 
-        if (projection.gridNotes.length > 0) {
+        if (content.projection.gridNotes.length > 0) {
           Row({ space: 10 }) {
             Column({ space: 10 }) {
-              ForEach(this.splitIntoStaggeredColumns(projection.gridNotes).left, (entry: NotesWallEntry): void => {
+              ForEach(this.splitIntoStaggeredColumns(content.projection.gridNotes).left, (entry: NotesWallEntry): void => {
                 this.StickyNoteCard(entry)
               }, (entry: NotesWallEntry): string =>
                 `l-${entry.id}-${entry.pinned}-${entry.read}-${entry.createdAtMs}`)
@@ -458,7 +480,7 @@ export struct AmberNotesWallSheet {
             .alignItems(HorizontalAlign.Start)
 
             Column({ space: 10 }) {
-              ForEach(this.splitIntoStaggeredColumns(projection.gridNotes).right, (entry: NotesWallEntry): void => {
+              ForEach(this.splitIntoStaggeredColumns(content.projection.gridNotes).right, (entry: NotesWallEntry): void => {
                 this.StickyNoteCard(entry)
               }, (entry: NotesWallEntry): string =>
                 `r-${entry.id}-${entry.pinned}-${entry.read}-${entry.createdAtMs}`)
@@ -483,26 +505,26 @@ export struct AmberNotesWallSheet {
   @Builder
   private NoteDetailSheetContent(): void {
     if (this.selectedEntry() !== null) {
-      this.NoteDetailBody(this.selectedEntry()!)
+      this.NoteDetailBody({ entry: this.selectedEntry()! })
     }
   }
 
   @Builder
-  private NoteDetailBody(entry: NotesWallEntry): void {
+  private NoteDetailBody(content: NoteDetailContent): void {
     Column({ space: 14 }) {
       // 详情顶栏：署名头像 + 相对时间 + 置顶标记 + 自定义圆形关闭钮（配合 showClose: false）
       Row({ space: 10 }) {
-        this.AuthorAvatar(entry, 38)
+        this.AuthorAvatar(content.entry, 38)
         Column({ space: 2 }) {
-          Text(entry.authorName)
+          Text(content.entry.authorName)
             .fontSize(15)
             .fontFamily(FONT_SANS_SEMIBOLD)
             .fontWeight(FontWeight.Medium)
             .fontColor(INK)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (formatRelativeTaskTime(entry.createdAtMs).length > 0) {
-            Text(formatRelativeTaskTime(entry.createdAtMs))
+          if (formatRelativeTaskTime(content.entry.createdAtMs).length > 0) {
+            Text(formatRelativeTaskTime(content.entry.createdAtMs))
               .fontSize(12)
               .fontFamily(FONT_SANS)
               .fontColor(INK4)
@@ -511,7 +533,7 @@ export struct AmberNotesWallSheet {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        if (entry.pinned) {
+        if (content.entry.pinned) {
           Icon({ name: 'pin_fill', iconSize: 16, color: this.accentColorStore })
         }
 
@@ -525,7 +547,7 @@ export struct AmberNotesWallSheet {
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
         .accessibilityText('关闭便签详情')
-        .onClick((): void => { this.selectedNoteId = ''; })
+        .onClick((): void => { this.detailOpen = false; })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -533,8 +555,8 @@ export struct AmberNotesWallSheet {
       // 正文区：清洗后的标题 + 复用对话气泡 MarkdownText 完整排版
       Scroll() {
         Column({ space: 10 }) {
-          if (entry.title.length > 0) {
-            Text(entry.title)
+          if (content.entry.title.length > 0) {
+            Text(content.entry.title)
               .fontSize(18)
               .lineHeight(25)
               .fontFamily(FONT_SANS_SEMIBOLD)
@@ -542,9 +564,9 @@ export struct AmberNotesWallSheet {
               .fontColor(INK)
               .width('100%')
           }
-          if (this.shouldShowBodyPreview(entry)) {
+          if (content.entry.body.trim().length > 0 && content.entry.body.trim() !== content.entry.title) {
             MarkdownText({
-              content: entry.body,
+              content: content.entry.body,
               fontSize: 14.5,
               fontColor: INK2,
               fillWidth: true,
@@ -578,23 +600,23 @@ export struct AmberNotesWallSheet {
         .backgroundColor(this.accentColorStore)
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .onClick((): void => { this.continueEntryInChat(entry); })
+        .onClick((): void => { this.continueEntryInChat(content.entry); })
 
         Row() {
-          Text(entry.pinned ? '取消置顶' : '置顶')
+          Text(content.entry.pinned ? '取消置顶' : '置顶')
             .fontSize(13)
             .fontFamily(FONT_SANS_MEDIUM)
-            .fontColor(entry.pinned ? this.accentColorStore : INK2)
+            .fontColor(content.entry.pinned ? this.accentColorStore : INK2)
             .maxLines(1)
         }
         .height(42)
         .padding({ left: 15, right: 15 })
         .borderRadius(999)
         .backgroundColor(SURFACE)
-        .border({ width: 0.75, color: entry.pinned ? accentEdge(this.accentColorStore) : LINE })
+        .border({ width: 0.75, color: content.entry.pinned ? accentEdge(this.accentColorStore) : LINE })
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .onClick((): void => { this.toggleEntryPin(entry); })
+        .onClick((): void => { this.toggleEntryPin(content.entry); })
 
         Row() {
           Text('知道了')
@@ -610,7 +632,7 @@ export struct AmberNotesWallSheet {
         .border({ width: 0.75, color: LINE })
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .onClick((): void => { this.archiveEntry(entry); })
+        .onClick((): void => { this.archiveEntry(content.entry); })
       }
       .width('100%')
       .padding({ top: 4 })
@@ -670,20 +692,20 @@ export struct AmberNotesWallSheet {
       if (this.isEmptyProjection(this.currentProjection())) {
         this.EmptyStateView()
       } else {
-        this.StaggeredWallBody(this.currentProjection())
+        this.StaggeredWallBody({ projection: this.currentProjection() })
       }
     }
     .opacity(this.themeEpoch >= 0 ? 1 : 1)
     .width('100%')
     .height('100%')
     .padding({ left: 16, right: 16, top: 2, bottom: 10 })
-    .bindSheet(this.selectedNoteId.length > 0, this.NoteDetailSheetContent(), {
+    .bindSheet($$this.detailOpen, this.NoteDetailSheetContent(), {
       height: SheetSize.LARGE,
       detents: [SheetSize.MEDIUM, SheetSize.LARGE],
       showClose: false,
       dragBar: true,
       backgroundColor: BG,
-      onDisappear: (): void => { this.selectedNoteId = ''; },
+      onDisappear: (): void => { this.selectedNote = null; },
     })
   }
 }

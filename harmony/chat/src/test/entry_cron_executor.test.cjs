@@ -43,6 +43,7 @@ const harness = async ({
   const domain = await import('../main/ets/index.ts');
   const events = [], requests = [], saved = [], toolSignals = [];
   const botStore = new domain.SpecialistBotStore();
+  const notes = new domain.AgentNotesStore();
   const bot = targetBot ? await botStore.create({ name: 'Finance Bot', instructions: 'bot-only-instruction' }) : null;
   const task = { id: 'task', title: 'Cron fixture', prompt: '检查任务', runCount: 1,
     conversationId: existing ? 'existing' : '', targetBotId: bot?.id };
@@ -94,6 +95,7 @@ const harness = async ({
     loadSearchPrefs: async () => ({ enableWebSearch: false }),
     loadAgentRuntimeSnapshot: async () => ({ maxToolLoopSteps: 128, agentSoulMarkdown: 'Execution rules' }),
     getSpecialistBotStore: () => botStore,
+    getAgentNotesStore: () => notes,
     hydrateMainConversationId: async () => targetBot ? 'main' : '',
     ensureBotTargetConversation: async id => {
       if (!(await store.getById(id))) await store.save(domain.makeConversation(id));
@@ -110,7 +112,7 @@ const harness = async ({
     createMcpServerTools: () => [],
     createTimeTool: () => domain.createTimeTool(() => new Date('2026-10-18T00:00:00Z')),
   };
-  return { domain, task, events, requests, saved, toolSignals, repository, params, botStore, bot,
+  return { domain, task, events, requests, saved, toolSignals, repository, params, botStore, bot, notes,
     execute: loadExecutor(host) };
 };
 
@@ -118,12 +120,26 @@ test('Entry Cron initializes a never-opened Bot, projects once and increments un
   const h = await harness({ targetBot: true, script: [text('First result'), text('Repeated result')] });
   assert.equal(await h.repository.getById(h.bot.conversationId), null);
   await h.execute('task');
+  const note = h.notes.listActive()[0];
+  assert.equal(note.id, 'cron:task:run:1');
+  assert.equal(note.authorBotId, h.bot.id);
+  assert.equal(note.conversationId, h.bot.conversationId);
+  assert.equal(note.body, 'First result');
+  await h.notes.archive(note.id);
   await h.execute('task');
   assert.ok(h.requests[0].messages.some(message => h.domain.toText(message).includes('bot-only-instruction')));
   const projected = h.domain.currentMessages(await h.repository.getById(h.bot.conversationId));
   assert.equal(projected.length, 1);
   assert.match(h.domain.toText(projected[0]), /First result/);
   assert.equal(h.botStore.findById(h.bot.id).unreadCount, 1);
+  assert.equal(h.notes.listActive().length, 0, 'A retry of the same run must leave the note archived');
+});
+
+test('Entry Cron skips the notes wall when the model asks to stay silent', async () => {
+  const h = await harness({ script: [text('NO_REPLY')] });
+  await h.execute('task');
+  assert.equal(h.notes.listActive().length, 0);
+  assert.ok(h.events.some(event => event[0] === 'completed'));
 });
 
 test('Entry Cron falls back to main and excludes the deleted Bot’s previous run history', async () => {

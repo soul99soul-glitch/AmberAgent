@@ -1,4 +1,4 @@
-import type { NotesWallEntry, PersonalTodoItem } from '@amber/chat-domain';
+import type { NotesWallEntry, PersonalTodoItem, TaskInboxProjection } from '@amber/chat-domain';
 import { resolveCloudComposerPlaceholder } from '@amber/chat-domain';
 import { ChatComposerSession } from '../../platform_impl/chat/ChatComposerSession.ets';
 import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConversationPresentation.ets';
@@ -29,8 +29,7 @@ export struct ChatComposerPane {
   @Prop retryStatus: string = '';
   @Prop manualCompacting: boolean = false;
   @Prop @Watch('onActiveTabChange') activeTab: BottomDockTab = 'chat';
-  @Prop attentionTaskCount: number = 0;
-  @Prop runningTaskCount: number = 0;
+  @Prop taskInbox: TaskInboxProjection;
   @Prop unreadNotesCount: number = 0;
   @Prop pendingApprovalCount: number = 0;
   @Prop consecutiveErrorCount: number = 0;
@@ -166,9 +165,7 @@ export struct ChatComposerPane {
         Stack({ alignContent: Alignment.Top }) {
           Column() {
             AmberTaskCenterSheet({
-              cloudDialogue: this.cloudDialogue,
-              currentConversationId: this.presentation.conversation?.id ?? '',
-              isActive: this.activeTab === 'tasks',
+              inbox: this.taskInbox,
               onBackToChat: (): void => { this.onSelectTab('chat'); },
               onJumpToConversation: (id: string): void => {
                 this.onSelectTab('chat');
@@ -463,8 +460,8 @@ export struct ChatComposerPane {
           inputFocused: this.composer.inputFocused,
           hasDraftText: this.composer.inputText.trim().length > 0,
           activeTab: this.activeTab,
-          attentionTaskCount: this.attentionTaskCount,
-          runningTaskCount: this.runningTaskCount,
+          attentionTaskCount: this.taskInbox.attentionCount,
+          runningTaskCount: this.taskInbox.badgeCount - this.taskInbox.attentionCount,
           unreadNotesCount: this.unreadNotesCount,
           onSelectTab: (tab: BottomDockTab): void => { this.onSelectTab(tab); },
           onOpenGatewaySettings: (): void => { this.onOpenGatewaySettings(); },

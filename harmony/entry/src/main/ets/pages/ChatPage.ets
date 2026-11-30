@@ -64,6 +64,7 @@ import {
   getChatKvStore, getCompactStore, ChatProviderChoice, prepareProviderApi, readTaskModelReference, TASK_TITLE_MODEL_KEY, TASK_SUGGESTION_MODEL_KEY, TASK_COMPRESS_MODEL_KEY,
   resolveTaskModelReference, loadTaskPrompts, TaskPrompts, initMcpManager, getAgentTaskTools,
   getAgentCronTools, hydrateSubAgentSetting, getSubAgentManager, isModelCouncilEnabled,
+  APP_STORAGE_TASK_INBOX_SUB_AGENT_RUNS,
 } from '../di/AppContainer.ets';
 import type { SubAgentRun } from '@amber/chat-domain';
 // Phase 1:消息流跟随底部(纯逻辑 helper,零 SDK 依赖;ChatPage 侧只做状态接线)
@@ -168,8 +169,11 @@ import { chatCompactionErrorText } from '../platform_impl/chat/ChatCompactionSup
 import { ChatConversationPresentation } from '../platform_impl/chat/ChatConversationPresentation.ets';
 import { ChatComposerSession } from '../platform_impl/chat/ChatComposerSession.ets';
 import type { PendingDoc } from '../platform_impl/chat/ChatComposerSession.ets';
-import { ChatCloudDialogueSession } from '../platform_impl/chat/ChatCloudDialogueSession.ets';
-import { loadMacGatewayConnection, sameApprovalPairing, type CloudDialogueEvent } from '../platform_impl/MacGatewayClient.ets';
+import { ChatCloudDialogueSession, shortWorkItemId } from '../platform_impl/chat/ChatCloudDialogueSession.ets';
+import {
+  MacGatewayClient, loadMacGatewayConnection, sameApprovalPairing,
+  type CloudDialogueEvent, type MacGatewaySession,
+} from '../platform_impl/MacGatewayClient.ets';
 import type { CloudDialogueCardModel, MacDecisionTrustContext } from '@amber/chat-domain';
 import { isRemoteApprovalForbidden } from '@amber/chat-domain';
 import { authenticateForMacDecision, isMacDecisionUnlockedForeground } from '../platform_impl/MacGatewayTrustAuth.ets';
@@ -202,7 +206,8 @@ import {
   consecutiveTurnToolFailures, projectEpisodeLedger, PersonaMoodStabilizer,
   applyToolOutcomeResolutionToConversation,
   buildTaskInboxProjection, buildNotesWallProjection,
-  cloudTodoExternalId, localTodoExternalId, stripNoteMarkdownSyntax,
+  cloudTodoExternalId, localTodoExternalId, macTodoExternalId, subAgentTodoExternalId,
+  sanitizeNoteBody, stripNoteMarkdownSyntax,
   type AmberPersonaMood, type ToolOutcomeResolution,
   type PersonalTodoItem, type NotesWallEntry, type ExternalTaskProjectionInput,
   type TaskInboxProjection,
@@ -330,7 +335,10 @@ struct ChatPage {
   // TopModelMenu:顶部模型快速切换下拉(Android TopModelMenu.kt)
   @State chatHeaderHeight: number = 108;
   @State composerHeight: number = 132;
-  @State bottomDockTab: BottomDockTab = 'chat';
+  @State @Watch('syncMacTaskPolling') bottomDockTab: BottomDockTab = 'chat';
+  @State private macTaskSessions: MacGatewaySession[] = [];
+  private macTaskPollTimer: number = -1;
+  private macTaskRefreshInFlight: boolean = false;
   @State private busyCloudCardKey: string = '';
   @State private busyCloudCardAction: string = '';
   @State dismissedNoticeIds: string[] = [];
@@ -402,6 +410,7 @@ struct ChatPage {
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageAlive = false;
     this.pageVisible = false;
+    this.syncMacTaskPolling();
     this.clearBotConversationViewed();
     this.resetTopBarMood();
     this.presentation.dispose();
@@ -454,6 +463,7 @@ struct ChatPage {
     this.smartUi.show();
     this.timeline.enableKeyboardAvoidance();
     this.pageVisible = true;
+    this.syncMacTaskPolling();
     this.homePaneVisible = true;
     markWantRoutingReady(this.getUIContext().getRouter());
     this.syncStreamingFrameRate();
@@ -510,6 +520,7 @@ struct ChatPage {
     this.clearComposerSuggestions();
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageVisible = false;
+    this.syncMacTaskPolling();
     this.clearBotConversationViewed();
     this.resetTopBarMood();
     this.homePaneVisible = false;
@@ -850,6 +861,7 @@ struct ChatPage {
     hydrateMainConversationId(getChatKvStore()).catch((): void => {});
     syncCachedMainSoulState(getChatKvStore()).catch((): void => {});
     hydratePersonalTodoStore().catch((): void => {});
+    getSubAgentManager().catch((): void => {});
     hydrateAgentNotesStore().catch((): void => {});
     // 每次进入(含从选择器返回)刷新模型标签
     this.composer.refreshQuickMessages();
@@ -1204,7 +1216,7 @@ struct ChatPage {
     const explicitPrompt: string = entry.cloudCard !== null && typeof entry.cloudCard.checkPrompt === 'string'
       ? entry.cloudCard.checkPrompt.trim()
       : '';
-    const cleanBody: string = stripNoteMarkdownSyntax(entry.body);
+    const cleanBody: string = stripNoteMarkdownSyntax(sanitizeNoteBody(entry.body));
     const snippet: string = cleanBody.length > 360 ? `${cleanBody.substring(0, 359)}…` : cleanBody;
     const prompt: string = explicitPrompt.length > 0
       ? explicitPrompt
@@ -1232,9 +1244,99 @@ struct ChatPage {
     return count;
   }
 
-  @StorageProp('runningSubAgentCount') private runningSubAgentCount: number = 0;
+  @StorageProp(APP_STORAGE_TASK_INBOX_SUB_AGENT_RUNS) private taskInboxSubAgentRuns: SubAgentRun[] = [];
   @StorageProp(APP_STORAGE_PERSONAL_TODOS_EPOCH) private personalTodosEpoch: number = 0;
   @StorageProp(APP_STORAGE_AGENT_NOTES_EPOCH) private agentNotesEpoch: number = 0;
+
+  private buildExternalInputs(): ExternalTaskProjectionInput[] {
+    const out: ExternalTaskProjectionInput[] = [];
+    const seenCloudIds: Set<string> = new Set<string>();
+    for (const t of this.cloudDialogue.tasks) {
+      seenCloudIds.add(t.workItemId);
+      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
+      if (t.status === 'queued' || t.status === 'running') status = 'running';
+      else if (t.status === 'blocked') status = 'blocked';
+      else if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'unknown' || t.outcomeUnknown === true) {
+        status = 'failed';
+      } else if (t.status === 'cancelled') status = 'cancelled';
+      out.push({
+        externalId: cloudTodoExternalId(t.workItemId),
+        kind: 'cloud_task',
+        title: t.title === `任务 ${shortWorkItemId(t.workItemId)}` ? '云端任务' : t.title,
+        endpointLabel: '云端',
+        conversationId: this.cloudDialogue.conversationIdForTask(t.workItemId, t.topicId),
+        status,
+        progressText: t.progressText,
+        resultText: t.resultText,
+        updatedAtMs: t.updatedAt,
+      });
+    }
+
+    for (const s of this.macTaskSessions) {
+      const stateLower: string = s.state.toLowerCase();
+      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
+      if (s.pendingApproval !== undefined || stateLower === 'waiting' || stateLower === 'stalled') {
+        status = 'blocked';
+      } else if (s.abnormal || stateLower === 'failed' || stateLower === 'error') {
+        status = 'failed';
+      } else if (stateLower === 'running' || stateLower === 'working' || stateLower === 'active') {
+        status = 'running';
+      } else if (stateLower === 'cancelled') {
+        status = 'cancelled';
+      }
+      out.push({
+        externalId: macTodoExternalId(s.key),
+        kind: 'mac_task',
+        title: s.subject.trim().length > 0 ? s.subject : s.agent,
+        endpointLabel: s.host && s.host.trim().length > 0 ? s.host.trim() : 'Mac',
+        conversationId: '',
+        status,
+        progressText: s.waitReason ?? '',
+        resultText: '',
+        updatedAtMs: s.updatedAt,
+      });
+    }
+
+    for (const lt of getConversationTaskRunner().recentTasks(24)) {
+      if (seenCloudIds.has(lt.taskId)) continue;
+      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
+      if (lt.status === 'queued' || lt.status === 'running') status = 'running';
+      else if (lt.status === 'failed' || lt.status === 'interrupted') status = 'failed';
+      else if (lt.status === 'cancelled') status = 'cancelled';
+      out.push({
+        externalId: localTodoExternalId(lt.taskId),
+        kind: 'local_task',
+        title: lt.title,
+        endpointLabel: '本机',
+        conversationId: lt.conversationId,
+        status,
+        progressText: lt.progressText,
+        resultText: lt.resultText,
+        updatedAtMs: lt.updatedAt,
+      });
+    }
+
+    for (const run of this.taskInboxSubAgentRuns) {
+      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
+      if (run.status === 'running') status = 'running';
+      else if (run.status === 'approval_required') status = 'blocked';
+      else if (run.status === 'failed' || run.status === 'interrupted' || run.status === 'timed_out') {
+        status = 'failed';
+      } else if (run.status === 'cancelled') status = 'cancelled';
+      out.push({
+        externalId: subAgentTodoExternalId(run.runId, run.startedAtMs),
+        kind: 'sub_agent_task',
+        title: run.task.objective.trim().length > 0 ? run.task.objective : run.definition.name,
+        endpointLabel: '子代理',
+        conversationId: run.parentConversationId,
+        status,
+        progressText: run.displayText ?? '',
+        resultText: '',
+        updatedAtMs: run.updatedAtMs,
+      });
+    }
+    return out;
+  }
 
   private taskInboxProjectionSnapshot(): TaskInboxProjection {
     if (this.personalTodosEpoch < 0 || this.cloudDialogue.uiTick < 0) {
@@ -1247,60 +1349,14 @@ struct ChatPage {
         completedExternalIdsInView: [],
       };
     }
-    const extInputs: ExternalTaskProjectionInput[] = [];
-    const seenCloudIds: Set<string> = new Set<string>();
-    for (const t of this.cloudDialogue.tasks) {
-      seenCloudIds.add(t.workItemId);
-      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
-      if (t.status === 'queued' || t.status === 'running') status = 'running';
-      else if (t.status === 'blocked') status = 'blocked';
-      else if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'unknown' || t.outcomeUnknown === true) {
-        status = 'failed';
-      } else if (t.status === 'cancelled') status = 'cancelled';
-      extInputs.push({
-        externalId: cloudTodoExternalId(t.workItemId),
-        kind: 'cloud_task',
-        title: t.title,
-        endpointLabel: '云端',
-        conversationId: this.cloudDialogue.conversationIdForTask(t.workItemId, t.topicId),
-        status,
-        progressText: t.progressText,
-        resultText: t.resultText,
-        updatedAtMs: t.updatedAt,
-      });
-    }
-    for (const lt of getConversationTaskRunner().recentTasks(24)) {
-      if (seenCloudIds.has(lt.taskId)) continue;
-      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
-      if (lt.status === 'queued' || lt.status === 'running') status = 'running';
-      else if (lt.status === 'failed' || lt.status === 'interrupted') status = 'failed';
-      else if (lt.status === 'cancelled') status = 'cancelled';
-      extInputs.push({
-        externalId: localTodoExternalId(lt.taskId),
-        kind: 'local_task',
-        title: lt.title,
-        endpointLabel: '本机',
-        conversationId: lt.conversationId,
-        status,
-        progressText: lt.progressText,
-        resultText: lt.resultText,
-        updatedAtMs: lt.updatedAt,
-      });
-    }
     return buildTaskInboxProjection({
       todoState: getPersonalTodoStore().snapshot(),
-      externalTasks: extInputs,
+      externalTasks: this.buildExternalInputs(),
       mainConversationId: this.mainConversationIdStore.trim().length > 0
         ? this.mainConversationIdStore.trim()
         : getMainConversationIdSync(),
       specialistBots: this.specialistBotsSnapshot(),
     });
-  }
-
-  private runningTaskBadgeCount(): number {
-    const proj: TaskInboxProjection = this.taskInboxProjectionSnapshot();
-    const nonAttentionActive: number = Math.max(0, proj.badgeCount - proj.attentionCount);
-    return nonAttentionActive + this.runningSubAgentCount;
   }
 
   private unreadNotesBadgeCount(): number {
@@ -1404,10 +1460,6 @@ struct ChatPage {
     }
   }
 
-  private attentionTaskBadgeCount(): number {
-    return this.taskInboxProjectionSnapshot().attentionCount;
-  }
-
   private buildTopBarNotices(): TopBarNoticeItem[] {
     const notices: TopBarNoticeItem[] = [];
     const currentId: string = this.presentation.conversation?.id ?? '';
@@ -1443,6 +1495,41 @@ struct ChatPage {
       });
     }
     return notices;
+  }
+
+  private syncMacTaskPolling(): void {
+    if (!this.pageVisible || this.bottomDockTab !== 'tasks') {
+      if (this.macTaskPollTimer !== -1) {
+        clearInterval(this.macTaskPollTimer);
+        this.macTaskPollTimer = -1;
+      }
+      return;
+    }
+    if (this.macTaskPollTimer === -1) {
+      this.refreshMacTaskSessions();
+      this.macTaskPollTimer = setInterval((): void => { this.refreshMacTaskSessions(); }, 3500);
+    }
+  }
+
+  private async refreshMacTaskSessions(): Promise<void> {
+    if (!this.pageAlive || !this.pageVisible || this.bottomDockTab !== 'tasks' || this.macTaskRefreshInFlight) return;
+    this.macTaskRefreshInFlight = true;
+    try {
+      const conn = await loadMacGatewayConnection(getChatKvStore());
+      if (!this.pageAlive || !this.pageVisible || this.bottomDockTab !== 'tasks') return;
+      if (conn === null) {
+        this.macTaskSessions = [];
+        return;
+      }
+      const status = await MacGatewayClient.of(conn).status();
+      if (this.pageAlive && Array.isArray(status.sessions)) {
+        this.macTaskSessions = status.sessions;
+      }
+    } catch {
+      // Keep the last successful snapshot when the Mac is temporarily unreachable.
+    } finally {
+      this.macTaskRefreshInFlight = false;
+    }
   }
 
   private selectBottomDockTab(tab: BottomDockTab): void {
@@ -2171,8 +2258,7 @@ struct ChatPage {
           storageDegraded: this.storageDegraded,
           manualCompacting: this.modelContext.manualCompacting, retryStatus: this.runDetails.retryStatus,
           activeTab: this.bottomDockTab,
-          attentionTaskCount: this.attentionTaskBadgeCount(),
-          runningTaskCount: this.runningTaskBadgeCount(),
+          taskInbox: this.taskInboxProjectionSnapshot(),
           unreadNotesCount: this.unreadNotesBadgeCount(),
           pendingApprovalCount: this.pendingApprovalCount(),
           consecutiveErrorCount: this.consecutiveErrorCount(),

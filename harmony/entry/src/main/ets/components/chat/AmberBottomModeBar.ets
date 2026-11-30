@@ -104,8 +104,10 @@ export struct AmberBottomModeBar {
     return this.tabForIndex(bestIdx);
   }
 
-  private totalTaskBadge(): number {
-    return this.attentionTaskCount + this.runningTaskCount;
+  private badgeCountFor(tab: BottomDockTab): number {
+    if (tab === 'tasks') return this.attentionTaskCount + this.runningTaskCount;
+    if (tab === 'notes') return this.unreadNotesCount;
+    return 0;
   }
 
   private activeTarget(): CloudExecutionTarget {
@@ -176,7 +178,7 @@ export struct AmberBottomModeBar {
   }
 
   @Builder
-  TabChip(tab: BottomDockTab, label: string, badgeCount: number, isAttention: boolean): void {
+  TabChip(tab: BottomDockTab, label: string): void {
     Row({ space: 4 }) {
       Text(label)
         .fontSize(12.5)
@@ -184,15 +186,15 @@ export struct AmberBottomModeBar {
         .fontWeight(this.activeTab === tab ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.activeTab === tab ? INK : INK2)
         .maxLines(1)
-      if (badgeCount > 0) {
-        Text(`${badgeCount}`)
+      if (this.badgeCountFor(tab) > 0) {
+        Text(`${this.badgeCountFor(tab)}`)
           .fontSize(10)
           .fontFamily(FONT_MONO)
           .fontWeight(FontWeight.Bold)
           .fontColor(ACCENT_INK)
           .padding({ left: 5, right: 5, top: 1, bottom: 1 })
           .borderRadius(999)
-          .backgroundColor(isAttention ? ERROR : STATUS_AMBER)
+          .backgroundColor(tab === 'tasks' && this.attentionTaskCount > 0 ? ERROR : STATUS_AMBER)
       }
     }
     .height(30)
@@ -231,9 +233,9 @@ export struct AmberBottomModeBar {
         }
 
         Row({ space: 2 }) {
-          this.TabChip('chat', '对话', 0, false)
-          this.TabChip('tasks', '任务', this.totalTaskBadge(), this.attentionTaskCount > 0)
-          this.TabChip('notes', '动态', this.unreadNotesCount, false)
+          this.TabChip('chat', '对话')
+          this.TabChip('tasks', '任务')
+          this.TabChip('notes', '动态')
         }
         .alignItems(VerticalAlign.Center)
       }

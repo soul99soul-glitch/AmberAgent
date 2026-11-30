@@ -103,7 +103,7 @@ export const sanitizeNoteSingleLine = (raw: string, maxLength: number): string =
 };
 
 export const sanitizeNoteMultiLine = (raw: string, maxLength: number): string => {
-  const trimmed: string = raw.trim();
+  const trimmed: string = raw.replace(/^(?:[ \t]*(?:\r\n|\n|\r))+/, '').trimEnd();
   if (trimmed.length <= maxLength) return trimmed;
   return `${trimmed.substring(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
 };
@@ -111,7 +111,7 @@ export const sanitizeNoteMultiLine = (raw: string, maxLength: number): string =>
 export const deriveNoteTitleFromBody = (body: string): string => {
   const lines: string[] = body.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   for (const line of lines) {
-    const stripped: string = line.trim().replace(/^[#\-*>•\s]+/, '').trim();
+    const stripped: string = stripNoteMarkdownSyntax(sanitizeNoteBody(line));
     if (stripped.length > 0) {
       return sanitizeNoteSingleLine(stripped, 32);
     }
@@ -242,7 +242,7 @@ export const parseAgentNotesEnvelope = (raw: string | null): AgentNotesState => 
       const body: string = sanitizeNoteMultiLine(readStr(obj, 'body'), NOTE_MAX_BODY_LENGTH);
       if (id.length === 0 || body.length === 0 || seenIds.has(id)) continue;
       seenIds.add(id);
-      const titleRaw: string = sanitizeNoteSingleLine(readStr(obj, 'title'), NOTE_MAX_TITLE_LENGTH);
+      const titleRaw: string = sanitizeNoteTitle(readStr(obj, 'title'));
       const authorRaw: string = sanitizeNoteSingleLine(readStr(obj, 'authorName'), NOTE_MAX_AUTHOR_LENGTH);
       notes.push({
         id,
@@ -373,7 +373,7 @@ export class AgentNotesStore {
     await this.ensureLoaded();
     return this.mutex.withLock(async (): Promise<AgentNoteItem> => {
       const cleanBody: string = sanitizeNoteMultiLine(input.body, NOTE_MAX_BODY_LENGTH);
-      const rawTitle: string = sanitizeNoteSingleLine(input.title, NOTE_MAX_TITLE_LENGTH);
+      const rawTitle: string = sanitizeNoteTitle(input.title);
       const cleanTitle: string = rawTitle.length > 0 ? rawTitle : deriveNoteTitleFromBody(cleanBody);
       if (cleanTitle.length === 0 || cleanBody.length === 0) {
         throw new Error('便签标题与内容不能为空');
@@ -600,8 +600,8 @@ export const createLeaveNoteTool = (deps: LeaveNoteToolDeps): AgentTool => {
         ? (input as JsonObject)
         : null;
       const title: string = obj !== null ? readStr(obj, 'title').trim() : '';
-      const body: string = obj !== null ? readStr(obj, 'body').trim() : '';
-      if (title.length === 0 || body.length === 0) {
+      const body: string = obj !== null ? readStr(obj, 'body') : '';
+      if (title.length === 0 || body.trim().length === 0) {
         return noteTextResult({
           ok: false,
           error: 'invalid_arguments',
@@ -938,6 +938,9 @@ export const stripNoteMarkdownSyntax = (raw: string): string => {
   return parts.join(' ').replace(/\s{2,}/g, ' ').trim();
 };
 
+const sanitizeNoteTitle = (raw: string): string =>
+  sanitizeNoteSingleLine(stripNoteMarkdownSyntax(sanitizeNoteBody(raw)), NOTE_MAX_TITLE_LENGTH);
+
 // ===== 便签墙投影（焦点明信片 + 2 列错落便签墙）=====
 
 export interface NotesWallEntry {
@@ -1008,13 +1011,11 @@ export const buildNotesWallProjection = (params: BuildNotesWallProjectionParams)
   // 1. Persisted on-device notes (Cron / Heartbeat / leave_note).
   for (const note of notesState.notes) {
     if (note.archived) continue;
-    const cleanBody: string = sanitizeNoteBody(note.body);
-    const firstBodyLine: string = cleanBody.split('\n')[0] ?? '';
-    const titleCandidate: string = stripNoteMarkdownSyntax(sanitizeNoteBody(note.title));
+    const titleCandidate: string = sanitizeNoteTitle(note.title);
     const cleanTitle: string = titleCandidate.length > 0
       ? titleCandidate
-      : stripNoteMarkdownSyntax(firstBodyLine);
-    if (cleanTitle.length === 0 && cleanBody.length === 0) continue;
+      : deriveNoteTitleFromBody(note.body);
+    if (cleanTitle.length === 0 && note.body.trim().length === 0) continue;
 
     const liveBot: SpecialistBot | undefined = note.authorBotId !== null
       ? botsById.get(note.authorBotId)
@@ -1042,7 +1043,7 @@ export const buildNotesWallProjection = (params: BuildNotesWallProjectionParams)
       authorAvatarEmoji: authorEmoji,
       isMainPersona: note.isMainPersona && liveBot === undefined,
       title: cleanTitle,
-      body: cleanBody,
+      body: note.body,
       createdAtMs: note.createdAtMs,
       conversationId: convId,
       pinned: note.pinned,
@@ -1060,10 +1061,8 @@ export const buildNotesWallProjection = (params: BuildNotesWallProjectionParams)
     if (feedback === 'dismiss' || feedback === 'mute_topic') continue;
     if (archivedCloudSet.has(signalId)) continue;
 
-    const cleanBody: string = sanitizeNoteBody(card.text);
-    const titleCandidate: string = stripNoteMarkdownSyntax(sanitizeNoteBody(card.title));
+    const titleCandidate: string = sanitizeNoteTitle(card.title);
     const cleanTitle: string = titleCandidate.length > 0 ? titleCandidate : '主动发现';
-    if (cleanTitle.length === 0 && cleanBody.length === 0) continue;
 
     const isRead: boolean = feedback.length > 0 || readCloudSet.has(signalId);
     const isPinned: boolean = pinnedCloudSet.has(signalId);
@@ -1080,7 +1079,7 @@ export const buildNotesWallProjection = (params: BuildNotesWallProjectionParams)
       authorAvatarEmoji: null,
       isMainPersona: true,
       title: cleanTitle,
-      body: cleanBody,
+      body: card.text,
       createdAtMs: card.receivedAtMs,
       conversationId: convId,
       pinned: isPinned,

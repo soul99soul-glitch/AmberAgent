@@ -9,6 +9,7 @@ import { makeAgentTool } from '../main/ets/chat/tool.ts';
 import type { ToolExposureState } from '../main/ets/chat/tool_exposure.ts';
 import { createToolExposureState } from '../main/ets/chat/tool_exposure.ts';
 import { createToolSearchTool } from '../main/ets/chat/builtin_introspection_tools.ts';
+import { createTimeTool } from '../main/ets/chat/builtin_time_tool.ts';
 import { createToolRegistry } from '../main/ets/chat/tool_registry.ts';
 
 const dummy = (name: string): AgentTool => makeAgentTool({
@@ -65,6 +66,14 @@ test('exposeToolNames:懒模式 — 已知名加入可见集,未知名忽略', (
   assert.ok(visible.includes('hidden_tool_3'));
   assert.ok(visible.includes('hidden_tool_7'));
   assert.equal(visible.includes('ghost_tool'), false);
+});
+
+test('get_time_info is available on the first model step even with lazy tool exposure', () => {
+  const tools = [createTimeTool(), ...Array.from({ length: 41 }, (_, i) => dummy(`hidden_tool_${i}`))];
+  tools.push(createToolSearchTool(createToolRegistry(tools)));
+  const state = createToolExposureState(tools);
+  assert.equal(state.enabled, true);
+  assert.ok(namesOf(state.toolsForStep()).includes('get_time_info'));
 });
 
 // ===== observeExecutedTools + expandedToolNames(:291-301/:373-380) =====

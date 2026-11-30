@@ -5,46 +5,9 @@
 // - 左圆勾选完成；右滑置顶/取消置顶、左滑删除/清理，操作后通过 PersonalTodoStore 实时同步减少底栏角标
 // - 零工程/调试字段（过滤 UUID、generation/terminal、原始报错与占位标题）
 
-import type {
-  ExternalTaskProjectionInput,
-  PersonalTodoItem,
-  SpecialistBot,
-  SubAgentManager,
-  SubAgentRun,
-  TaskInboxEntry,
-  TaskInboxProjection,
-} from '@amber/chat-domain';
-import {
-  RECENT_DONE_COMPACT_LIMIT,
-  buildTaskInboxProjection,
-  cloudTodoExternalId,
-  formatRelativeTaskTime,
-  localTodoExternalId,
-  macTodoExternalId,
-  subAgentTodoExternalId,
-} from '@amber/chat-domain';
-import { getChatKvStore, getConversationTaskRunner, getSubAgentManager } from '../../di/AppContainer.ets';
-import { ChatCloudDialogueSession } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
-import type { LocalTaskRecord } from '../../platform_impl/ConversationTaskRunner.ets';
-import {
-  MacGatewayClient,
-  loadMacGatewayConnection,
-  type MacGatewayConnection,
-  type MacGatewaySession,
-  type MacGatewayStatus,
-} from '../../platform_impl/MacGatewayClient.ets';
-import {
-  APP_STORAGE_PERSONAL_TODOS_EPOCH,
-  getPersonalTodoStore,
-  hydratePersonalTodoStore,
-} from '../../platform_impl/PersonalTodoRuntime.ets';
-import {
-  APP_STORAGE_MAIN_CONVERSATION_ID,
-  APP_STORAGE_SPECIALIST_BOTS_EPOCH,
-  getMainConversationIdSync,
-  getSpecialistBotStore,
-  hydrateSpecialistBotStore,
-} from '../../platform_impl/SpecialistBotRuntime.ets';
+import type { PersonalTodoItem, TaskInboxEntry, TaskInboxProjection } from '@amber/chat-domain';
+import { RECENT_DONE_COMPACT_LIMIT, formatRelativeTaskTime } from '@amber/chat-domain';
+import { getPersonalTodoStore } from '../../platform_impl/PersonalTodoRuntime.ets';
 import {
   ACCENT,
   ACCENT_INK,
@@ -68,202 +31,14 @@ export struct AmberTaskCenterSheet {
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('darkMode') darkMode: boolean = false;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
-  @StorageProp(APP_STORAGE_PERSONAL_TODOS_EPOCH) todosEpoch: number = 0;
-  @StorageProp(APP_STORAGE_SPECIALIST_BOTS_EPOCH) botsEpoch: number = 0;
-  @StorageProp(APP_STORAGE_MAIN_CONVERSATION_ID) mainConversationIdStore: string = '';
-  @ObjectLink cloudDialogue: ChatCloudDialogueSession;
-  @Prop currentConversationId: string = '';
-  @Prop isActive: boolean = true;
+  @Prop inbox: TaskInboxProjection;
 
   onBackToChat: () => void = (): void => {};
   onJumpToConversation: (conversationId: string) => void = (_conversationId: string): void => {};
   onDelegateSuggestion: (item: PersonalTodoItem) => void = (_item: PersonalTodoItem): void => {};
 
-  @State private localTasks: LocalTaskRecord[] = [];
-  @State private subAgentRuns: SubAgentRun[] = [];
-  @State private macSessions: MacGatewaySession[] = [];
   @State private doneExpanded: boolean = false;
-
   private listScroller: ListScroller = new ListScroller();
-  private unsubscribeRunner: (() => void) | null = null;
-  private unsubscribeSubAgents: (() => void) | null = null;
-  private pollTimer: number = -1;
-  private alive: boolean = false;
-
-  aboutToAppear(): void {
-    this.alive = true;
-    hydratePersonalTodoStore().catch((): void => {});
-    hydrateSpecialistBotStore().catch((): void => {});
-    const runner = getConversationTaskRunner();
-    runner.ensureHydrated().then((): void => {
-      if (this.alive) this.localTasks = runner.recentTasks(24);
-    }).catch((): void => {});
-    this.unsubscribeRunner = runner.subscribe((): void => {
-      if (this.alive) this.localTasks = runner.recentTasks(24);
-    });
-    const owner: (() => void) | null = this.unsubscribeRunner;
-    getSubAgentManager().then((manager: SubAgentManager): void => {
-      if (!this.alive || this.unsubscribeRunner !== owner) return;
-      const refresh = (): void => {
-        const active: SubAgentRun[] = manager.listActive();
-        this.subAgentRuns = active.concat(manager.recentRuns(24).filter(
-          (run: SubAgentRun): boolean => run.status !== 'running',
-        ));
-      };
-      this.unsubscribeSubAgents = manager.onRunsChanged(refresh);
-      refresh();
-    }).catch((): void => {});
-    this.refreshMacSessions();
-    this.pollTimer = setInterval((): void => {
-      if (this.isActive) this.refreshMacSessions();
-    }, 3500);
-  }
-
-  aboutToDisappear(): void {
-    this.alive = false;
-    if (this.unsubscribeRunner !== null) {
-      this.unsubscribeRunner();
-      this.unsubscribeRunner = null;
-    }
-    this.unsubscribeSubAgents?.();
-    this.unsubscribeSubAgents = null;
-    if (this.pollTimer >= 0) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = -1;
-    }
-  }
-
-  private refreshMacSessions(): void {
-    if (!this.cloudDialogue.paired) {
-      this.macSessions = [];
-      return;
-    }
-    loadMacGatewayConnection(getChatKvStore()).then(async (conn: MacGatewayConnection | null): Promise<void> => {
-      if (conn === null || !this.alive) return;
-      try {
-        const st: MacGatewayStatus = await MacGatewayClient.of(conn).status();
-        if (this.alive && Array.isArray(st.sessions)) {
-          this.macSessions = st.sessions;
-        }
-      } catch (_e) {
-        // Offline gateway: keep cached list without exposing errors
-      }
-    }).catch((): void => {});
-  }
-
-  private buildExternalInputs(): ExternalTaskProjectionInput[] {
-    const out: ExternalTaskProjectionInput[] = [];
-    const seenCloudIds: Set<string> = new Set<string>();
-    for (const t of this.cloudDialogue.tasks) {
-      seenCloudIds.add(t.workItemId);
-      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
-      if (t.status === 'queued' || t.status === 'running') status = 'running';
-      else if (t.status === 'blocked') status = 'blocked';
-      else if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'unknown' || t.outcomeUnknown === true) {
-        status = 'failed';
-      } else if (t.status === 'cancelled') status = 'cancelled';
-      out.push({
-        externalId: cloudTodoExternalId(t.workItemId),
-        kind: 'cloud_task',
-        title: t.title,
-        endpointLabel: '云端',
-        conversationId: this.cloudDialogue.conversationIdForTask(t.workItemId, t.topicId),
-        status,
-        progressText: t.progressText,
-        resultText: t.resultText,
-        updatedAtMs: t.updatedAt,
-      });
-    }
-
-    for (const s of this.macSessions) {
-      const stateLower: string = s.state.toLowerCase();
-      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
-      if (s.pendingApproval !== undefined || stateLower === 'waiting' || stateLower === 'stalled') {
-        status = 'blocked';
-      } else if (s.abnormal || stateLower === 'failed' || stateLower === 'error') {
-        status = 'failed';
-      } else if (stateLower === 'running' || stateLower === 'working' || stateLower === 'active') {
-        status = 'running';
-      } else if (stateLower === 'cancelled') {
-        status = 'cancelled';
-      }
-      out.push({
-        externalId: macTodoExternalId(s.key),
-        kind: 'mac_task',
-        title: s.subject.trim().length > 0 ? s.subject : s.agent,
-        endpointLabel: s.host && s.host.trim().length > 0 ? s.host.trim() : 'Mac',
-        conversationId: '',
-        status,
-        progressText: s.waitReason ?? '',
-        resultText: '',
-        updatedAtMs: s.updatedAt,
-      });
-    }
-
-    for (const lt of this.localTasks) {
-      if (seenCloudIds.has(lt.taskId)) continue;
-      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
-      if (lt.status === 'queued' || lt.status === 'running') status = 'running';
-      else if (lt.status === 'failed' || lt.status === 'interrupted') status = 'failed';
-      else if (lt.status === 'cancelled') status = 'cancelled';
-      out.push({
-        externalId: localTodoExternalId(lt.taskId),
-        kind: 'local_task',
-        title: lt.title,
-        endpointLabel: '本机',
-        conversationId: lt.conversationId,
-        status,
-        progressText: lt.progressText,
-        resultText: lt.resultText,
-        updatedAtMs: lt.updatedAt,
-      });
-    }
-
-    for (const run of this.subAgentRuns) {
-      let status: 'running' | 'blocked' | 'failed' | 'completed' | 'cancelled' = 'completed';
-      if (run.status === 'running') status = 'running';
-      else if (run.status === 'approval_required') status = 'blocked';
-      else if (run.status === 'failed' || run.status === 'interrupted' || run.status === 'timed_out') {
-        status = 'failed';
-      } else if (run.status === 'cancelled') status = 'cancelled';
-      out.push({
-        externalId: subAgentTodoExternalId(run.runId, run.startedAtMs),
-        kind: 'sub_agent_task',
-        title: run.task.objective.trim().length > 0 ? run.task.objective : run.definition.name,
-        endpointLabel: '子代理',
-        conversationId: run.parentConversationId,
-        status,
-        progressText: run.displayText ?? '',
-        resultText: '',
-        updatedAtMs: run.updatedAtMs,
-      });
-    }
-    return out;
-  }
-
-  private currentProjection(): TaskInboxProjection {
-    // 消费 AppStorage 纪元，确保增删改完成后实时重建投影
-    if (this.todosEpoch < 0 || this.botsEpoch < 0 || this.cloudDialogue.uiTick < 0) {
-      return {
-        activeItems: [],
-        suggestedItems: [],
-        recentDoneItems: [],
-        badgeCount: 0,
-        attentionCount: 0,
-        completedExternalIdsInView: [],
-      };
-    }
-    const mainId: string = this.mainConversationIdStore.trim().length > 0
-      ? this.mainConversationIdStore.trim()
-      : getMainConversationIdSync();
-    const bots: SpecialistBot[] = getSpecialistBotStore().list();
-    return buildTaskInboxProjection({
-      todoState: getPersonalTodoStore().snapshot(),
-      externalTasks: this.buildExternalInputs(),
-      mainConversationId: mainId,
-      specialistBots: bots,
-    });
-  }
 
   private isEmptyProjection(p: TaskInboxProjection): boolean {
     return p.activeItems.length === 0 && p.suggestedItems.length === 0 && p.recentDoneItems.length === 0;
@@ -310,8 +85,8 @@ export struct AmberTaskCenterSheet {
     }
   }
 
-  private handleClearCompleted(p: TaskInboxProjection): void {
-    getPersonalTodoStore().clearCompleted(p.completedExternalIdsInView).catch((): void => {});
+  private handleClearCompleted(): void {
+    getPersonalTodoStore().clearCompleted(this.inbox.completedExternalIdsInView).catch((): void => {});
   }
 
   private cardBorderColor(entry: TaskInboxEntry, isSuggestion: boolean): string {
@@ -400,20 +175,20 @@ export struct AmberTaskCenterSheet {
     .onClick((): void => { this.handleDelete(entry); })
   }
 
+  private sectionHeaderText(section: 'active' | 'suggested' | 'done'): string {
+    if (section === 'active') return `进行中与待办 · ${this.inbox.activeItems.length}`;
+    if (section === 'suggested') return `为你发现 · ${this.inbox.suggestedItems.length}`;
+    return `最近做过 · ${this.inbox.recentDoneItems.length}`;
+  }
+
   @Builder
-  private SectionHeaderRow(
-    title: string,
-    count: number,
-    showDiscoveryIcon: boolean,
-    trailingActionLabel: string,
-    onTrailingAction: (() => void) | null,
-  ): void {
+  private SectionHeaderRow(section: 'active' | 'suggested' | 'done'): void {
     Row() {
       Row({ space: 5 }) {
-        if (showDiscoveryIcon) {
+        if (section === 'suggested') {
           Icon({ name: 'ph_lightbulb', iconSize: 13, color: this.accentColorStore })
         }
-        Text(`${title} · ${count}`)
+        Text(this.sectionHeaderText(section))
           .fontSize(12)
           .fontFamily(FONT_SANS_SEMIBOLD)
           .fontWeight(FontWeight.Medium)
@@ -423,14 +198,14 @@ export struct AmberTaskCenterSheet {
 
       Blank()
 
-      if (trailingActionLabel.length > 0 && onTrailingAction !== null) {
-        Text(trailingActionLabel)
+      if (section === 'done') {
+        Text('清空已完成')
           .fontSize(12)
           .fontFamily(FONT_SANS_MEDIUM)
           .fontColor(INK3)
           .padding({ left: 8, right: 4, top: 4, bottom: 4 })
           .borderRadius(8)
-          .onClick((): void => { onTrailingAction(); })
+          .onClick((): void => { this.handleClearCompleted(); })
       }
     }
     .width('100%')
@@ -600,13 +375,13 @@ export struct AmberTaskCenterSheet {
   }
 
   @Builder
-  private InboxListBody(projection: TaskInboxProjection): void {
+  private InboxListBody(): void {
     List({ space: 8, scroller: this.listScroller }) {
-      if (projection.activeItems.length > 0) {
+      if (this.inbox.activeItems.length > 0) {
         ListItem() {
-          this.SectionHeaderRow('进行中与待办', projection.activeItems.length, false, '', null)
+          this.SectionHeaderRow('active')
         }
-        ForEach(projection.activeItems, (entry: TaskInboxEntry): void => {
+        ForEach(this.inbox.activeItems, (entry: TaskInboxEntry): void => {
           ListItem() {
             this.TaskRowCard(entry, false)
           }
@@ -627,11 +402,11 @@ export struct AmberTaskCenterSheet {
           `${entry.id}-${entry.pinned}-${entry.completed}-${entry.statusTone}-${entry.sortTimestampMs}-${entry.title}`)
       }
 
-      if (projection.suggestedItems.length > 0) {
+      if (this.inbox.suggestedItems.length > 0) {
         ListItem() {
-          this.SectionHeaderRow('为你发现', projection.suggestedItems.length, true, '', null)
+          this.SectionHeaderRow('suggested')
         }
-        ForEach(projection.suggestedItems, (entry: TaskInboxEntry): void => {
+        ForEach(this.inbox.suggestedItems, (entry: TaskInboxEntry): void => {
           ListItem() {
             this.TaskRowCard(entry, true)
           }
@@ -652,17 +427,11 @@ export struct AmberTaskCenterSheet {
           `${entry.id}-${entry.pinned}-${entry.completed}-${entry.sortTimestampMs}-${entry.title}`)
       }
 
-      if (projection.recentDoneItems.length > 0) {
+      if (this.inbox.recentDoneItems.length > 0) {
         ListItem() {
-          this.SectionHeaderRow(
-            '最近做过',
-            projection.recentDoneItems.length,
-            false,
-            '清空已完成',
-            (): void => { this.handleClearCompleted(projection); },
-          )
+          this.SectionHeaderRow('done')
         }
-        ForEach(this.visibleDoneItems(projection), (entry: TaskInboxEntry): void => {
+        ForEach(this.visibleDoneItems(this.inbox), (entry: TaskInboxEntry): void => {
           ListItem() {
             this.TaskRowCard(entry, false)
           }
@@ -682,10 +451,10 @@ export struct AmberTaskCenterSheet {
         }, (entry: TaskInboxEntry): string =>
           `${entry.id}-${entry.pinned}-${entry.completed}-${entry.sortTimestampMs}-${entry.title}`)
 
-        if (projection.recentDoneItems.length > RECENT_DONE_COMPACT_LIMIT) {
+        if (this.inbox.recentDoneItems.length > RECENT_DONE_COMPACT_LIMIT) {
           ListItem() {
             Row({ space: 4 }) {
-              Text(this.doneExpanded ? '收起' : `展开其余 ${this.hiddenDoneCount(projection)} 项`)
+              Text(this.doneExpanded ? '收起' : `展开其余 ${this.hiddenDoneCount(this.inbox)} 项`)
                 .fontSize(12.5)
                 .fontFamily(FONT_SANS_MEDIUM)
                 .fontColor(INK3)
@@ -745,10 +514,10 @@ export struct AmberTaskCenterSheet {
       .alignItems(VerticalAlign.Center)
       .padding({ left: 2, right: 2, bottom: 2 })
 
-      if (this.isEmptyProjection(this.currentProjection())) {
+      if (this.isEmptyProjection(this.inbox)) {
         this.EmptyStateView()
       } else {
-        this.InboxListBody(this.currentProjection())
+        this.InboxListBody()
       }
     }
     .opacity(this.themeEpoch >= 0 ? 1 : 1)

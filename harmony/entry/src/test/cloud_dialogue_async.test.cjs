@@ -227,6 +227,60 @@ test('MacGatewayClient reuses SPKI public-key pinning and calls /v2/dialogue/* +
   );
 });
 
+test('Cloud proactive events preserve Markdown and report dismiss to the gateway', async () => {
+  const kv = createMemoryKv({
+    mac_gateway_connection_v1: JSON.stringify(SAMPLE_CONNECTION),
+    mac_gateway_cloud_dialogue_enabled_v1: 'true',
+  });
+  const markdown = '    const offset =  1;\n\n**摘要**: [报告](https://example.com)';
+  const { mod: gatewayMod, rcpCalls } = loadMacGatewayModule(async (req) => {
+    const url = new URL(req.url);
+    const after = Number(url.searchParams.get('after') ?? '0');
+    const payload = url.pathname.endsWith('/events') ? {
+      items: after === 0 ? [{
+        id: 'proactive:sig-notes', seq: 1, kind: 'proactive_message', role: 'assistant',
+        conversationId: 'conv-notes', text: markdown, proactive: { title: '### **晨报**' },
+      }] : [],
+      nextCursor: 1,
+    } : { ok: true };
+    return { statusCode: 200, body: new TextEncoder().encode(JSON.stringify(payload)).buffer };
+  }, kv);
+  const { ChatCloudDialogueSession } = loadCloudDialogueModule(gatewayMod);
+  let conversation = domain.makeConversation('conv-notes');
+  const session = new ChatCloudDialogueSession();
+  session.start({
+    kvStore: kv,
+    currentConversation: () => conversation,
+    mutateConversation: async (_id, update) => {
+      conversation = update(conversation) ?? conversation;
+      return conversation;
+    },
+    error: (message) => assert.fail(message),
+    autoScrollEnabled: () => false,
+    jumpToBottom: () => {},
+  });
+  await session.refreshConfigAndStart();
+  await session.pollOnce();
+
+  const card = session.proactiveCards[0];
+  assert.equal(card.signalId, 'sig-notes');
+  assert.equal(card.text, markdown);
+  const store = new domain.AgentNotesStore();
+  const wall = () => domain.buildNotesWallProjection({
+    notesState: store.snapshot(), cloudCards: session.proactiveCards,
+  });
+  assert.equal(wall().focusNote?.title, '晨报');
+  assert.equal(wall().unreadCount, 1);
+  await store.archiveCloudCard(card.signalId);
+  await session.dismissProactiveCard(card.signalId, card.conversationId);
+  assert.equal(wall().unreadCount, 0);
+  assert.equal(session.proactiveCards[0].feedbackState, 'dismiss');
+  const feedback = rcpCalls.find(req => req.url.includes('/v2/proactive/signals/sig-notes/feedback'));
+  assert.equal(feedback?.method, 'POST');
+  assert.equal(new URL(feedback.url).searchParams.get('conversationId'), 'conv-notes');
+  assert.deepEqual(JSON.parse(feedback.body), { action: 'dismiss' });
+});
+
 test('Cloud mode switch disabled keeps local composer path untouched; enabled routes to cloud without local fallback', async () => {
   const kv = createMemoryKv({
     mac_gateway_connection_v1: JSON.stringify(SAMPLE_CONNECTION),

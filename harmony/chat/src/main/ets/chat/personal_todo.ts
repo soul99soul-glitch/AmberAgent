@@ -1212,12 +1212,12 @@ export const buildTaskInboxProjection = (params: BuildTaskInboxProjectionParams)
       if (task.status === 'failed') {
         badge = '未能完成';
         tone = 'failed';
-        subtitle = '未能完成 · 可点此查看或左滑清理';
+        subtitle = convId === null ? '未能完成 · 可左滑清理' : '未能完成 · 可点此查看或左滑清理';
         attentionCount++;
       } else if (task.status === 'blocked') {
         badge = '待确认';
         tone = 'attention';
-        subtitle = '等你确认一下 · 点此查看';
+        subtitle = convId === null ? '等你确认一下' : '等你确认一下 · 点此查看';
         attentionCount++;
       }
       activeList.push({

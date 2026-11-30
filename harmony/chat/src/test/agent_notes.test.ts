@@ -6,6 +6,8 @@ import {
   parseNotePreviewMarkdown,
   flattenNotePreviewSpans,
   stripNoteMarkdownSyntax,
+  sanitizeNoteBody,
+  deriveNoteTitleFromBody,
   buildNotesWallProjection,
   isResidentTool,
   scopedSubAgentTools,
@@ -234,14 +236,15 @@ describe('Notes Wall projection (leave_note + Cron + Cloud ProactiveCard)', () =
     assert.equal(proj.gridNotes.length, 2);
     assert.equal(proj.unreadCount, 2);
 
-    // Bot note uses live specialist bot name & emoji, strips raw ** & ### from title, strips UUID from body
+    // The preview hides UUIDs while the detail keeps the original Markdown.
     const projectedBotNote = proj.gridNotes.find((n) => n.rawId === botNote.id);
     assert.ok(projectedBotNote !== undefined);
     assert.equal(projectedBotNote.title, '机票提醒');
     assert.equal(projectedBotNote.authorName, '旅行搭子');
     assert.equal(projectedBotNote.authorAvatarEmoji, '🧳');
     assert.equal(projectedBotNote.isMainPersona, false);
-    assert.equal(projectedBotNote.body.includes('123e4567'), false);
+    assert.equal(projectedBotNote.body, botNote.body);
+    assert.equal(sanitizeNoteBody(projectedBotNote.body).includes('123e4567'), false);
 
     // Pinning botNote promotes it to focusNote
     await store.togglePinned(botNote.id);
@@ -264,5 +267,21 @@ describe('Notes Wall projection (leave_note + Cron + Cloud ProactiveCard)', () =
       specialistBots: [sampleBot()],
     });
     assert.equal(afterArchive.gridNotes.some((n) => n.id === 'cloud:sig-1'), false);
+  });
+
+  it('cleans title markup before shortening and retains Markdown whitespace and links across reload', async () => {
+    const port = new NotesMemoryPersistence();
+    const store = new AgentNotesStore({ persistence: port });
+    const longUrl = `https://example.com/${'report/'.repeat(20)}`;
+    const link = `[本周报告](${longUrl})`;
+    const body = `    const offset =  1;\n\n${link}  \n下一行`;
+    assert.equal(deriveNoteTitleFromBody(`### **${link}**`), '本周报告');
+    await store.add({ title: `### **${link}**`, body, authorName: 'Amber', isMainPersona: true });
+    const reloaded = new AgentNotesStore({ persistence: port });
+    await reloaded.ensureLoaded();
+
+    const wall = buildNotesWallProjection({ notesState: reloaded.snapshot(), cloudCards: [] });
+    assert.equal(wall.focusNote?.title, '本周报告');
+    assert.equal(wall.focusNote?.body, body);
   });
 });
