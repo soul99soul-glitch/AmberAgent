@@ -6,7 +6,6 @@ import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.Transition
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
@@ -110,12 +109,6 @@ fun ChatPage(
             parametersOf(id.toString())
         }
     )
-    DisposableEffect(id) {
-        vm.acquireConversationReference()
-        onDispose {
-            vm.releaseConversationReference()
-        }
-    }
     LaunchedEffect(vm) {
         app.amber.feature.ui.utils.ChatPerfHomeEntry.chatObserved(id.toString())
         ChatPerfTrace.entryRequested()

@@ -63,6 +63,7 @@ class ConversationStore(
 ) : ConversationAccess {
     private data class PrewarmedTimelinePage(
         val conversationId: Uuid,
+        val restoreEpoch: Long?,
         val offset: Int,
         val limit: Int,
         val nodes: List<MessageNode>,
@@ -222,7 +223,8 @@ class ConversationStore(
                 persistedWindows[conversationId] = PersistedWindowSnapshot(
                     firstNodeIndex = window.oldestLoadedIndex,
                     nodes = window.conversation.messageNodes,
-                    ftsUnindexedNodeIds = emptySet(),
+                    // A previous process may have committed a checkpoint without indexing it.
+                    ftsUnindexedNodeIds = window.conversation.messageNodes.mapTo(HashSet()) { it.id },
                 )
                 updateConversation(conversationId, window.conversation)
                 session.setTimelineLoadState(
@@ -270,7 +272,7 @@ class ConversationStore(
                 persistedWindows[conversationId] = PersistedWindowSnapshot(
                     firstNodeIndex = 0,
                     nodes = fullConversation.messageNodes,
-                    ftsUnindexedNodeIds = emptySet(),
+                    ftsUnindexedNodeIds = fullConversation.messageNodes.mapTo(HashSet()) { it.id },
                 )
                 updateConversation(conversationId, fullConversation)
                 session.setTimelineLoadState(
@@ -307,40 +309,47 @@ class ConversationStore(
         return loadOlderTimelineBatch(conversationId, TIMELINE_PREFETCH_BATCH_SIZE)
     }
 
-    internal suspend fun readOlderTimelinePageForPrewarm(conversationId: Uuid): List<MessageNode> {
-        val loadState = sessions[conversationId]?.timelineLoadState?.value ?: return emptyList()
-        if (!loadState.initialized || loadState.isFullyLoaded || loadState.oldestLoadedIndex <= 0) {
-            return emptyList()
-        }
-        val offset = (loadState.oldestLoadedIndex - TIMELINE_PREFETCH_BATCH_SIZE).coerceAtLeast(0)
-        val limit = loadState.oldestLoadedIndex - offset
-        val cached = prewarmedPageRef.get()
-        if (cached != null &&
-            cached.conversationId == conversationId &&
-            cached.offset == offset &&
-            cached.limit == limit
-        ) {
-            return cached.nodes
-        }
-        val nodes = conversationRepo.getConversationNodePage(
-            conversationId = conversationId,
-            offset = offset,
-            limit = limit,
-        )
-        if (conversationId !in deletedConversationIds &&
-            sessions[conversationId]?.timelineLoadState?.value?.oldestLoadedIndex == loadState.oldestLoadedIndex
-        ) {
-            prewarmedPageRef.set(
-                PrewarmedTimelinePage(
-                    conversationId = conversationId,
-                    offset = offset,
-                    limit = limit,
-                    nodes = nodes,
-                )
+    internal suspend fun readOlderTimelinePageForPrewarm(conversationId: Uuid): List<MessageNode> =
+        withTimelineLock(conversationId) {
+            val session = sessions[conversationId] ?: return@withTimelineLock emptyList()
+            val loadState = session.timelineLoadState.value
+            if (!loadState.initialized || loadState.isFullyLoaded || loadState.oldestLoadedIndex <= 0) {
+                return@withTimelineLock emptyList()
+            }
+            val restoreEpoch = restoreWriteGate?.currentEpoch()
+            val offset = (loadState.oldestLoadedIndex - TIMELINE_PREFETCH_BATCH_SIZE).coerceAtLeast(0)
+            val limit = loadState.oldestLoadedIndex - offset
+            val cached = prewarmedPageRef.get()
+            if (cached != null &&
+                cached.conversationId == conversationId &&
+                cached.restoreEpoch == restoreEpoch &&
+                cached.offset == offset &&
+                cached.limit == limit
+            ) {
+                return@withTimelineLock cached.nodes
+            }
+            val nodes = conversationRepo.getConversationNodePage(
+                conversationId = conversationId,
+                offset = offset,
+                limit = limit,
             )
+            if (conversationId !in deletedConversationIds &&
+                sessions[conversationId] === session &&
+                session.timelineLoadState.value.oldestLoadedIndex == loadState.oldestLoadedIndex &&
+                restoreWriteGate?.currentEpoch() == restoreEpoch
+            ) {
+                prewarmedPageRef.set(
+                    PrewarmedTimelinePage(
+                        conversationId = conversationId,
+                        restoreEpoch = restoreEpoch,
+                        offset = offset,
+                        limit = limit,
+                        nodes = nodes,
+                    )
+                )
+            }
+            nodes
         }
-        return nodes
-    }
 
     private fun consumePrewarmedOlderPage(
         conversationId: Uuid,
@@ -350,6 +359,7 @@ class ConversationStore(
         while (true) {
             val cached = prewarmedPageRef.get() ?: return null
             val matches = cached.conversationId == conversationId &&
+                cached.restoreEpoch == restoreWriteGate?.currentEpoch() &&
                 cached.offset == offset &&
                 cached.limit == limit
             if (!matches && cached.conversationId != conversationId) return null
@@ -374,18 +384,20 @@ class ConversationStore(
         }
     }
 
-    private suspend fun loadOlderTimelineBatch(conversationId: Uuid, batchSize: Int): Boolean {
-        val mutex = timelineLoadMutexes.computeIfAbsent(conversationId) { Mutex() }
-        return mutex.withLock {
-            val session = sessions[conversationId] ?: return@withLock false
+    private suspend fun <T> withTimelineLock(conversationId: Uuid, block: suspend () -> T): T =
+        timelineLoadMutexes.computeIfAbsent(conversationId) { Mutex() }.withLock { block() }
+
+    private suspend fun loadOlderTimelineBatch(conversationId: Uuid, batchSize: Int): Boolean =
+        withTimelineLock(conversationId) {
+            val session = sessions[conversationId] ?: return@withTimelineLock false
             val loadState = session.timelineLoadState.value
             if (!loadState.initialized) {
                 session.setTimelineLoadState(loadState.copy(prefetchingOlder = false))
-                return@withLock false
+                return@withTimelineLock false
             }
             if (loadState.oldestLoadedIndex <= 0) {
                 session.setTimelineLoadState(loadState.copy(prefetchingOlder = false, isFullyLoaded = true))
-                return@withLock false
+                return@withTimelineLock false
             }
 
             val nextOffset = (loadState.oldestLoadedIndex - batchSize).coerceAtLeast(0)
@@ -419,6 +431,7 @@ class ConversationStore(
                     prev.copy(
                         firstNodeIndex = nextOffset,
                         nodes = prefixNodes + prev.nodes,
+                        ftsUnindexedNodeIds = prev.ftsUnindexedNodeIds + prefixNodes.map { it.id },
                     )
                 } else {
                     null
@@ -437,7 +450,6 @@ class ConversationStore(
             )
             !isFullyLoaded
         }
-    }
 
     internal suspend fun loadFullConversationForGeneration(conversationId: Uuid): Conversation {
         val windowConversation = getConversationFlow(conversationId).value
@@ -545,44 +557,47 @@ class ConversationStore(
         if (conversationId in deletedConversationIds) return false
         ensureInitialized(conversationId)
         return withConversationWrite {
-            val window = session(conversationId)
-            if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
-                return@withConversationWrite false
-            }
-            fun bind(message: app.amber.ai.ui.UIMessage): app.amber.ai.ui.UIMessage {
-                if (message.id != localMessageId ||
-                    (message.originGatewayId != null && message.originGatewayId != gatewayId)
-                ) return message
-                val previous = message.replyTo
-                val resolvedReply = if (previous?.unavailable == true &&
-                    (replyTo == null || previous.toOriginRef() == replyTo.toOriginRef())
-                ) previous else replyTo ?: previous
-                return message.copy(
-                    originRef = originRef,
-                    originGatewayId = gatewayId,
-                    replyTo = resolvedReply,
-                    reactions = mergeReactionMaps(message.reactions, foldedReactions),
-                )
-            }
+            // Serialize an offscreen ACK with reading and merging its timeline page.
+            withTimelineLock(conversationId) {
+                val window = session(conversationId)
+                if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
+                    return@withTimelineLock false
+                }
+                fun bind(message: app.amber.ai.ui.UIMessage): app.amber.ai.ui.UIMessage {
+                    if (message.id != localMessageId ||
+                        (message.originGatewayId != null && message.originGatewayId != gatewayId)
+                    ) return message
+                    val previous = message.replyTo
+                    val resolvedReply = if (previous?.unavailable == true &&
+                        (replyTo == null || previous.toOriginRef() == replyTo.toOriginRef())
+                    ) previous else replyTo ?: previous
+                    return message.copy(
+                        originRef = originRef,
+                        originGatewayId = gatewayId,
+                        replyTo = resolvedReply,
+                        reactions = mergeReactionMaps(message.reactions, foldedReactions),
+                    )
+                }
 
-            val current = window.state.value
-            val index = current.messageNodes.indexOfFirst { node -> node.messages.any { it.id == localMessageId } }
-            if (index < 0) {
-                if (window.timelineLoadState.value.oldestLoadedIndex == 0) return@withConversationWrite false
-                val updatedOffscreen = conversationRepo.updateStoredMessageMetadata(conversationId, localMessageId, ::bind)
-                if (updatedOffscreen) invalidatePrewarmedOlderPage(conversationId)
-                return@withConversationWrite updatedOffscreen
+                val current = window.state.value
+                val index = current.messageNodes.indexOfFirst { node -> node.messages.any { it.id == localMessageId } }
+                if (index < 0) {
+                    if (window.timelineLoadState.value.oldestLoadedIndex == 0) return@withTimelineLock false
+                    val updatedOffscreen = conversationRepo.updateStoredMessageMetadata(conversationId, localMessageId, ::bind)
+                    if (updatedOffscreen) invalidatePrewarmedOlderPage(conversationId)
+                    return@withTimelineLock updatedOffscreen
+                }
+                val node = current.messageNodes[index]
+                val messages = node.messages.map(::bind)
+                if (messages == node.messages) return@withTimelineLock false
+                val updatedNodes = current.messageNodes.toMutableList()
+                updatedNodes[index] = node.copy(messages = messages)
+                val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
+                val written = persistConversationWindowInternal(conversationId, updated, indexFts = false)
+                if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withTimelineLock false
+                updateConversation(conversationId, updated)
+                true
             }
-            val node = current.messageNodes[index]
-            val messages = node.messages.map(::bind)
-            if (messages == node.messages) return@withConversationWrite false
-            val updatedNodes = current.messageNodes.toMutableList()
-            updatedNodes[index] = node.copy(messages = messages)
-            val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
-            val written = persistConversationWindowInternal(conversationId, updated, indexFts = false)
-            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withConversationWrite false
-            updateConversation(conversationId, updated)
-            true
         }
     }
 

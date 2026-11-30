@@ -241,7 +241,11 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         val event = Uuid.random().toString()
         val cloudOrigin = MessageOriginRef(conv, "cloud-main", event)
         val macOrigin = MessageOriginRef(conv, "mac-main", event)
+        assertTrue(fixture.store.readOlderTimelinePageForPrewarm(seeded.id).any { it.currentMessage.id == pending.id })
         assertTrue(cloud.bindMessageOrigin(conv, pending.id.toString(), MessageOriginRef(conv, "cloud-main", "receipt"), quote))
+        fixture.store.loadOlderTimelinePage(seeded.id)
+        val loadedReceipt = fixture.store.getConversationFlow(seeded.id).value.currentMessages.first { it.id == pending.id }
+        assertEquals("receipt", loadedReceipt.originRef?.eventId)
         cloud.appendAssistantReplyWithMeta(conv, "one", event, "topic", cloudOrigin)
         mac.appendAssistantReplyWithMeta(conv, "two", event, "topic", macOrigin)
         cloudB.appendAssistantReplyWithMeta(conv, "three", event, "topic", cloudOrigin)
@@ -421,6 +425,28 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
         assertEquals(original.messageNodes.take(20), persisted.messageNodes.take(20))
         assertEquals(userNode, persisted.messageNodes[100])
         assertEquals(assistantNode, persisted.messageNodes[101])
+    }
+
+    @Test
+    fun `reopened session indexes checkpointed messages on the next indexed write`() = runBlocking {
+        val initial = fixture()
+        val original = conversation(2)
+        initial.repo.insertConversation(original)
+        initial.store.ensureInitialized(original.id)
+        val assistant = UIMessage.assistant("Checkpoint before restart")
+        val node = MessageNode.of(assistant)
+        val checkpoint = original.copy(messageNodes = original.messageNodes + node)
+        initial.store.persistConversationWindow(original.id, checkpoint, indexFts = false)
+
+        val fts = MessageFtsManager(database)
+        val id = original.id.toString()
+        assertNull(fts.findNodeIdForMessage(id, assistant.id.toString()))
+
+        val reopened = fixture().store
+        reopened.ensureInitialized(original.id)
+        reopened.appendUserNode(original.id, MessageNode.of(UIMessage.user("Continue after restart")))
+
+        assertEquals(node.id.toString(), fts.findNodeIdForMessage(id, assistant.id.toString()))
     }
 
     @Test

@@ -202,15 +202,10 @@ class ChatVM(
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(UI_STATE_STOP_TIMEOUT_MS), null)
 
-    fun acquireConversationReference() {
-        chatService.addConversationReference(_conversationId)
-    }
-
-    fun releaseConversationReference() {
-        chatService.removeConversationReference(_conversationId)
-    }
-
     init {
+        // These flows belong to one session across navigation and configuration changes.
+        chatService.addConversationReference(_conversationId)
+
         viewModelScope.launch {
             var hasInitialized = timelineLoadState.value.initialized
             timelineLoadState.map { it.initialized }.distinctUntilChanged().collectLatest { initialized ->
@@ -307,6 +302,11 @@ class ChatVM(
         viewModelScope.launch {
             chatService.reconcileOutcomeUnknown(_conversationId, effectId, retry)
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        chatService.removeConversationReference(_conversationId)
     }
 
     // 用户设置

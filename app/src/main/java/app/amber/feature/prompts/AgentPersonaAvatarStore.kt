@@ -43,16 +43,13 @@ internal class AgentPersonaAvatarStore(
     private val savedAvatar = MutableStateFlow<ByteArray?>(null)
     val avatar = savedAvatar.asStateFlow()
 
-    @Volatile
     private var mutatedSinceInit = false
 
     private val loadJob: Job = (scope ?: CoroutineScope(SupervisorJob() + ioDispatcher)).launch(ioDispatcher) {
-        val loaded = writeMutex.withLock {
-            if (mutatedSinceInit) return@withLock null
-            runCatching { file.readFully() }.getOrNull()?.takeIf { it.isNotEmpty() }
-        }
-        if (loaded != null && !mutatedSinceInit) {
-            savedAvatar.value = loaded
+        writeMutex.withLock {
+            if (!mutatedSinceInit) {
+                savedAvatar.value = runCatching { file.readFully() }.getOrNull()?.takeIf { it.isNotEmpty() }
+            }
         }
     }
 
@@ -91,7 +88,6 @@ internal class AgentPersonaAvatarStore(
 
     suspend fun save(image: ByteArray?) = withContext(ioDispatcher) {
         writeMutex.withLock {
-            mutatedSinceInit = true
             val output = file.startWrite()
             try {
                 if (image != null) output.write(image)
@@ -100,6 +96,7 @@ internal class AgentPersonaAvatarStore(
                 file.failWrite(output)
                 throw error
             }
+            mutatedSinceInit = true
             savedAvatar.value = image
         }
     }

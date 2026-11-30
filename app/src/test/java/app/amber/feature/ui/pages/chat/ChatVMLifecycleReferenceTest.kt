@@ -51,6 +51,8 @@ import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -74,7 +76,7 @@ class ChatVMLifecycleReferenceTest : DurableRuntimeTestBase() {
     }
 
     @Test
-    fun conversationReferenceIsDrivenByPageAcquireReleaseAndUiFlowsUseWhileSubscribed() = runTest {
+    fun retainedViewModelKeepsItsConversationAfterUiStopsCollecting() = runTest {
         val gate = SyncRestoreWriteGate()
         val appScope = AppScope()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -102,7 +104,7 @@ class ChatVMLifecycleReferenceTest : DurableRuntimeTestBase() {
             ),
             gate,
         )
-        val store = ConversationStore(repo, settings, scope, files, queue, ChatErrorStore(), gate)
+        val store = ConversationStore(repo, settings, backgroundScope, files, queue, ChatErrorStore(), gate)
         cleanup = {
             store.cleanup()
             queue.cleanup()
@@ -148,15 +150,8 @@ class ChatVMLifecycleReferenceTest : DurableRuntimeTestBase() {
             return (field.get(session) as AtomicInteger).get()
         }
 
-        // Constructing ChatVM does not eagerly pin a ConversationStore reference or collect UI-only flows.
-        assertEquals(0, currentRefCount())
-        assertEquals(0, errorsFlow.subscriptionCount.value)
-
-        // ChatPage's DisposableEffect acquires on entry and releases cleanly on switch/dispose.
-        vm.acquireConversationReference()
         assertEquals(1, currentRefCount())
-        vm.releaseConversationReference()
-        assertEquals(0, currentRefCount())
+        assertEquals(0, errorsFlow.subscriptionCount.value)
 
         // Subscribing to UI flows starts upstream collection; unsubscribing stops it after 5s timeout.
         val collectedWebSearch = mutableListOf<Boolean>()
@@ -179,5 +174,11 @@ class ChatVMLifecycleReferenceTest : DurableRuntimeTestBase() {
         runCurrent()
         assertEquals(0, errorsFlow.subscriptionCount.value)
         assertFalse(vm.viewModelScope.coroutineContext[Job]!!.isCancelled)
+        assertSame(vm.conversation, store.getConversationFlow(convId))
+
+        models.clear()
+        advanceTimeBy(6_000L)
+        runCurrent()
+        assertNull(store.sessionOrNull(convId))
     }
 }
