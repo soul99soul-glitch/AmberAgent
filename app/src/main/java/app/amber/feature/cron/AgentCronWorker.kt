@@ -12,12 +12,14 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import app.amber.agent.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
+import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.agent.R
 import app.amber.agent.RouteActivity
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.runtime.RunStatus
 import app.amber.core.repository.ConversationRepository
 import app.amber.core.service.ChatService
+import app.amber.core.service.ConversationStore
 import app.amber.core.utils.appLocale
 import app.amber.core.utils.sendNotification
 import app.amber.feature.proactive.heartbeat.tryProactiveForeground
@@ -55,12 +57,26 @@ class AgentCronWorker(
                 onDenied = { Log.w(TAG, "Continuing scheduled task without foreground promotion", it) },
             )
             val conversationId = Uuid.parse(task.conversationId)
+            val repository = get<ConversationRepository>()
+            val mainSessionStore = get<PersonalAgentMainSessionStore>()
+            val mainRecentContext = readMainConversationRecentContext(
+                repository = repository,
+                mainSessionStore = mainSessionStore,
+                excludeConversationId = conversationId,
+            )
             val prompt = buildString {
                 appendLine("This is an AmberAgent on-device scheduled proactive task trigger.")
                 appendLine("Task name: ${task.title}")
                 appendLine("Schedule: ${task.cronExpression} (${task.timezoneId})")
                 if (manualRun) appendLine("Trigger mode: Run immediately by user request")
                 appendLine("Respond in app locale ${applicationContext.appLocale().toLanguageTag().ifBlank { "en" }} and preserve stable protocol/schema field names.")
+                if (!mainRecentContext.isNullOrBlank()) {
+                    appendLine()
+                    appendLine("<recent_main_conversation_context readonly=\"true\">")
+                    appendLine(mainRecentContext)
+                    appendLine("</recent_main_conversation_context>")
+                    appendLine("Use the recent main conversation context above only as background awareness if relevant to this scheduled task.")
+                }
                 appendLine()
                 append(task.prompt)
             }
@@ -77,9 +93,23 @@ class AgentCronWorker(
                     result.error,
                 )
             }
-            val summary = readProactiveRunSummary(get<ConversationRepository>(), conversationId, result)
+            val replyText = readProactiveRunReplyText(repository, conversationId, result)
+            val summary = readProactiveRunSummary(repository, conversationId, result)
+            val projectedMainConversationId = projectLocalProactiveResultToMain(
+                conversationStore = get<ConversationStore>(),
+                mainSessionStore = mainSessionStore,
+                sourceConversationId = conversationId,
+                projectionKey = "cron:${task.id}:$id",
+                taskTitle = task.title,
+                replyText = replyText ?: summary,
+            )
             if (manager.markRunCompleted(taskId, id, resultSummary = summary)) {
-                sendCronNotification(task, success = true, summary = summary)
+                sendCronNotification(
+                    task = task,
+                    success = true,
+                    summary = summary,
+                    targetConversationId = projectedMainConversationId ?: task.conversationId,
+                )
             }
         } catch (error: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
@@ -110,6 +140,7 @@ class AgentCronWorker(
         success: Boolean,
         summary: String? = null,
         error: Throwable? = null,
+        targetConversationId: String = task.conversationId,
     ) {
         val title = if (success) {
             applicationContext.getString(R.string.cron_notification_completed_title, task.title)
@@ -140,7 +171,7 @@ class AgentCronWorker(
                 useBigTextStyle = true
                 category = if (success) NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_ERROR
                 priority = if (success) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH
-                contentIntent = buildConversationPendingIntent(task.conversationId)
+                contentIntent = buildConversationPendingIntent(targetConversationId)
             }
         } catch (notificationError: RuntimeException) {
             Log.w(TAG, "Unable to post scheduled task result", notificationError)

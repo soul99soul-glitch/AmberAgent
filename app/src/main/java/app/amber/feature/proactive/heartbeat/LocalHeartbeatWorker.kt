@@ -16,14 +16,21 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import app.amber.agent.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
+import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.agent.R
 import app.amber.agent.RouteActivity
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.runtime.RunStatus
+import app.amber.core.repository.ConversationRepository
 import app.amber.core.service.ChatService
+import app.amber.core.service.ConversationStore
 import app.amber.core.utils.appLocale
 import app.amber.core.utils.sendNotification
 import app.amber.feature.cron.AgentCronManager
+import app.amber.feature.cron.isSilentProactiveReply
+import app.amber.feature.cron.projectLocalProactiveResultToMain
+import app.amber.feature.cron.readMainConversationRecentContext
+import app.amber.feature.cron.readProactiveRunReplyText
 import app.amber.feature.cron.readProactiveRunSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -133,10 +140,24 @@ class LocalHeartbeatWorker(
                 onDenied = { Log.w(TAG, "Continuing heartbeat without foreground promotion", it) },
             )
             val conversationId = Uuid.parse(checkIn.state.heartbeatConversationId)
+            val repository = get<ConversationRepository>()
+            val mainSessionStore = get<PersonalAgentMainSessionStore>()
+            val mainRecentContext = readMainConversationRecentContext(
+                repository = repository,
+                mainSessionStore = mainSessionStore,
+                excludeConversationId = conversationId,
+            )
             val prompt = buildString {
                 appendLine("This is an AmberAgent on-device L1 self-driven periodic check-in.")
                 appendLine("Respond concisely in app locale ${applicationContext.appLocale().toLanguageTag().ifBlank { "zh-CN" }}.")
-                appendLine("Only surface concrete, actionable updates; keep it brief.")
+                appendLine("Only surface concrete, actionable updates; keep it brief. If there is nothing new or actionable, reply exactly HEARTBEAT_OK.")
+                if (!mainRecentContext.isNullOrBlank()) {
+                    appendLine()
+                    appendLine("<recent_main_conversation_context readonly=\"true\">")
+                    appendLine(mainRecentContext)
+                    appendLine("</recent_main_conversation_context>")
+                    appendLine("Use the recent main conversation context above only as background awareness.")
+                }
                 appendLine()
                 append(checkIn.config.periodicCheckInPrompt)
             }
@@ -151,13 +172,24 @@ class LocalHeartbeatWorker(
             check(terminal.status == RunStatus.COMPLETED) {
                 terminal.error?.message ?: "Local heartbeat check-in ended ${terminal.status}"
             }
-            val summary = readProactiveRunSummary(get(), conversationId, terminal)
+            val replyText = readProactiveRunReplyText(repository, conversationId, terminal)
+            val summary = readProactiveRunSummary(repository, conversationId, terminal)
                 ?: applicationContext.getString(R.string.local_heartbeat_notification_completed_content)
             store.recordTick(now, LocalHeartbeatDecisionCode.EXECUTED, summary)
-            try {
-                sendHeartbeatNotification(conversationId.toString(), summary)
-            } catch (error: RuntimeException) {
-                Log.w(TAG, "Unable to post heartbeat result", error)
+            if (!isSilentProactiveReply(replyText)) {
+                val projectedMainConversationId = projectLocalProactiveResultToMain(
+                    conversationStore = get<ConversationStore>(),
+                    mainSessionStore = mainSessionStore,
+                    sourceConversationId = conversationId,
+                    projectionKey = "heartbeat:$id",
+                    taskTitle = null,
+                    replyText = replyText ?: summary,
+                )
+                try {
+                    sendHeartbeatNotification(projectedMainConversationId ?: conversationId.toString(), summary)
+                } catch (error: RuntimeException) {
+                    Log.w(TAG, "Unable to post heartbeat result", error)
+                }
             }
         } else if (dispatched > 0) {
             val summary = applicationContext.getString(R.string.local_heartbeat_dispatched_due_tasks_summary, dispatched)
