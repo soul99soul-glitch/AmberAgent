@@ -208,6 +208,7 @@ val agentRuntimeModule = module {
             agentSoulStore = get(),
             botCollaborationCoordinator = get(),
             personalTodoStore = get(),
+            agentNotesStore = get(),
         )
     }
 

@@ -26,7 +26,7 @@
     <string name="personal_agent_composer_placeholder">Message Amber…</string>
     <string name="personal_agent_tab_chat">Chat</string>
     <string name="personal_agent_tab_tasks">Tasks</string>
-    <string name="personal_agent_tab_center">Center</string>
+    <string name="personal_agent_tab_center">Notes</string>
     <string name="personal_agent_top_inbox_a11y">Proactive Center</string>
     <string name="personal_agent_top_menu_a11y">Workspace</string>
     <string name="personal_agent_top_persona_a11y">Customize Persona</string>
@@ -66,7 +66,17 @@
     <string name="composer_context_compact_action">Compact context</string>
     <string name="personal_agent_panel_close_a11y">Close panel</string>
     <string name="personal_agent_tasks_subtitle">To-dos, suggestions &amp; recap</string>
-    <string name="personal_agent_center_subtitle">On-device schedules, local heartbeat &amp; cloud proactive</string>
+    <string name="personal_agent_center_subtitle">Notes &amp; discoveries</string>
+    <string name="personal_agent_notes_settings_a11y">Proactive &amp; schedule settings</string>
+    <string name="personal_agent_notes_empty_title">No notes yet</string>
+    <string name="personal_agent_notes_empty_desc">Scheduled updates, check-in discoveries, and notes from Amber or your specialist bots will show up here.</string>
+    <string name="personal_agent_notes_empty_action">Set up schedules &amp; check-ins</string>
+    <string name="personal_agent_notes_continue_chat">Continue in chat</string>
+    <string name="personal_agent_notes_pin">Pin</string>
+    <string name="personal_agent_notes_unpin">Unpin</string>
+    <string name="personal_agent_notes_got_it">Got it</string>
+    <string name="setting_page_proactive_and_cron">Proactive &amp; Schedules</string>
+    <string name="setting_page_proactive_and_cron_desc">On-device schedules, check-ins &amp; cloud proactive</string>
     <string name="personal_agent_tasks_active_section">Active &amp; to-dos</string>
     <string name="personal_agent_tasks_suggested_section">Suggested for you</string>
     <string name="personal_agent_tasks_recap_section">Recently done</string>

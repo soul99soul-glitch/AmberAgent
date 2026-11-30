@@ -75,21 +75,24 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
 import app.amber.core.service.LocalAsyncTaskCoordinator
 import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.macgateway.ProactiveFeedbackAction
+import app.amber.feature.notes.AgentNotesStore
+import app.amber.feature.prompts.AgentPersonaAvatarStore
+import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.todo.PersonalTodoItem
 import app.amber.feature.todo.PersonalTodoStore
 import app.amber.feature.ui.components.ai.SubAgentDockState
-import app.amber.feature.ui.pages.proactive.CloudProactiveCenterBody
-import app.amber.feature.ui.pages.proactive.CloudProactiveCenterVM
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.RefreshCw
+import com.composables.icons.lucide.Settings
 import com.composables.icons.lucide.SlidersHorizontal
 import com.composables.icons.lucide.X
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import kotlin.math.roundToInt
 
@@ -127,6 +130,8 @@ internal fun PersonalAgentModeSheetOverlay(
     mainConversationId: String = "",
     onOpenConversation: (String) -> Unit = {},
     onDelegateSuggestion: (PersonalTodoItem) -> Unit = {},
+    onOpenProactiveSettings: () -> Unit = {},
+    onContinueNoteInChat: (NotesWallEntry) -> Unit = {},
     panelBodyContent: (@Composable (PersonalAgentModeTab) -> Unit)? = null,
 ) {
     val visible = activeTab != PersonalAgentModeTab.CHAT
@@ -219,18 +224,6 @@ internal fun PersonalAgentModeSheetOverlay(
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
                 ) {
-                    // Only initialize proactive center VM when the Center tab is actually viewed;
-                    // latched via renderedTab so dismissing Center never blanks out mid-exit.
-                    val proactiveVm: CloudProactiveCenterVM? = if (
-                        panelBodyContent == null && renderedTab == PersonalAgentModeTab.CENTER
-                    ) {
-                        koinViewModel()
-                    } else {
-                        null
-                    }
-                    val proactiveSession = proactiveVm?.session?.collectAsStateWithLifecycle()?.value
-                    val proactiveUiState = proactiveSession?.uiState?.collectAsStateWithLifecycle()?.value
-
                     Column(modifier = Modifier.fillMaxSize()) {
                         // Draggable handle + header
                         Column(
@@ -265,13 +258,13 @@ internal fun PersonalAgentModeSheetOverlay(
                             Spacer(Modifier.height(10.dp))
                             ModeSheetHeaderRow(
                                 activeTab = renderedTab,
-                                showCenterRefresh = renderedTab == PersonalAgentModeTab.CENTER &&
-                                    proactiveUiState?.isPaired == true,
-                                centerRefreshEnabled = proactiveUiState?.let { !it.loading && !it.refreshing } ?: false,
-                                onRefreshCenter = { proactiveSession?.refresh() },
                                 onOpenTaskSettings = {
                                     onSelectTab(PersonalAgentModeTab.CHAT)
                                     onOpenTaskSettings()
+                                },
+                                onOpenProactiveSettings = {
+                                    onSelectTab(PersonalAgentModeTab.CHAT)
+                                    onOpenProactiveSettings()
                                 },
                                 onClose = { onSelectTab(PersonalAgentModeTab.CHAT) },
                             )
@@ -314,18 +307,20 @@ internal fun PersonalAgentModeSheetOverlay(
                                             )
                                         }
                                         PersonalAgentModeTab.CENTER -> {
-                                            val session = proactiveSession
-                                            if (session != null) {
-                                                key(session) {
-                                                    CloudProactiveCenterBody(
-                                                        vm = session,
-                                                        contentPadding = PaddingValues(bottom = 12.dp),
-                                                        modifier = Modifier
-                                                            .fillMaxSize()
-                                                            .testTag("personal-agent-center-panel"),
-                                                    )
-                                                }
-                                            }
+                                            PersonalAgentNotesWallPanelBody(
+                                                mainConversationId = mainConversationId,
+                                                onContinueInChat = { entry ->
+                                                    onSelectTab(PersonalAgentModeTab.CHAT)
+                                                    onContinueNoteInChat(entry)
+                                                },
+                                                onOpenProactiveSettings = {
+                                                    onSelectTab(PersonalAgentModeTab.CHAT)
+                                                    onOpenProactiveSettings()
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .testTag("personal-agent-center-panel"),
+                                            )
                                         }
                                         PersonalAgentModeTab.CHAT -> Unit
                                     }
@@ -382,16 +377,14 @@ internal fun PersonalAgentModeSheetOverlay(
 @Composable
 private fun ModeSheetHeaderRow(
     activeTab: PersonalAgentModeTab,
-    showCenterRefresh: Boolean,
-    centerRefreshEnabled: Boolean,
-    onRefreshCenter: () -> Unit,
     onOpenTaskSettings: () -> Unit,
+    onOpenProactiveSettings: () -> Unit,
     onClose: () -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
     val titleRes = if (activeTab == PersonalAgentModeTab.CENTER) {
-        R.string.proactive_center_title
+        R.string.personal_agent_tab_center
     } else {
         R.string.personal_agent_tab_tasks
     }
@@ -401,6 +394,7 @@ private fun ModeSheetHeaderRow(
         R.string.personal_agent_tasks_subtitle
     }
     val closeA11y = stringResource(R.string.personal_agent_panel_close_a11y)
+    val notesSettingsA11y = stringResource(R.string.personal_agent_notes_settings_a11y)
 
     Row(
         modifier = Modifier
@@ -443,20 +437,20 @@ private fun ModeSheetHeaderRow(
                     modifier = Modifier.size(17.dp),
                 )
             }
-        } else if (showCenterRefresh) {
+        } else if (activeTab == PersonalAgentModeTab.CENTER) {
             Box(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
-                    .testTag("proactive-center-refresh")
-                    .clickable(enabled = centerRefreshEnabled, role = Role.Button, onClick = onRefreshCenter)
-                    .semantics { contentDescription = "刷新" },
+                    .testTag("personal-agent-notes-settings")
+                    .clickable(role = Role.Button, onClick = onOpenProactiveSettings)
+                    .semantics { contentDescription = notesSettingsA11y },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Lucide.RefreshCw,
+                    imageVector = Lucide.Settings,
                     contentDescription = null,
-                    tint = if (centerRefreshEnabled) tokens.ink2 else tokens.ink4,
+                    tint = tokens.ink2,
                     modifier = Modifier.size(17.dp),
                 )
             }
@@ -553,6 +547,90 @@ private fun PersonalAgentTasksPanelBody(
         onClearCompleted = {
             todoStore.clearCompleted(projection.completedExternalIdsInView)
         },
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun PersonalAgentNotesWallPanelBody(
+    mainConversationId: String,
+    onContinueInChat: (NotesWallEntry) -> Unit,
+    onOpenProactiveSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val notesStore: AgentNotesStore = koinInject()
+    val specialistBotStore: SpecialistBotStore = koinInject()
+    val agentSoulStore: AgentSoulStore = koinInject()
+    val avatarStore: AgentPersonaAvatarStore = koinInject()
+    val macGatewayRepository: MacGatewayRepository = koinInject()
+    val proactiveRepository: CloudProactiveRepository = koinInject()
+    val scope = rememberCoroutineScope()
+
+    val notesState by notesStore.state.collectAsStateWithLifecycle()
+    val specialistBots by specialistBotStore.bots.collectAsStateWithLifecycle()
+    val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
+    val personaAvatar by avatarStore.avatar.collectAsStateWithLifecycle()
+    val gatewayState by macGatewayRepository.state.collectAsStateWithLifecycle()
+
+    val activeConnection = gatewayState.connection
+    val cloudCardsFlow = remember(activeConnection?.gatewayId, activeConnection?.deviceId, proactiveRepository) {
+        if (activeConnection != null) {
+            proactiveRepository.cards(activeConnection.gatewayId, activeConnection.deviceId)
+        } else {
+            flowOf(emptyList())
+        }
+    }
+    val cloudCards by cloudCardsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val projection = remember(
+        notesState,
+        cloudCards,
+        mainConversationId,
+        soulState.displayName,
+        specialistBots,
+    ) {
+        buildNotesWallProjection(
+            notesState = notesState,
+            cloudCards = cloudCards,
+            mainConversationId = mainConversationId,
+            mainPersonaName = soulState.displayName,
+            specialistBots = specialistBots,
+        )
+    }
+
+    PersonalNotesWallContent(
+        projection = projection,
+        personaAvatar = personaAvatar,
+        onMarkRead = { entry ->
+            if (entry.isCloudCard) {
+                notesStore.markCloudCardRead(entry.rawId)
+            } else {
+                notesStore.markRead(entry.rawId)
+            }
+        },
+        onTogglePin = { entry ->
+            if (entry.isCloudCard) {
+                notesStore.toggleCloudCardPinned(entry.rawId)
+            } else {
+                notesStore.togglePinned(entry.rawId)
+            }
+        },
+        onArchive = { entry ->
+            if (entry.isCloudCard) {
+                notesStore.archiveCloudCard(entry.rawId)
+                entry.cloudCard?.let { card ->
+                    scope.launch {
+                        runCatching {
+                            proactiveRepository.sendFeedback(card, ProactiveFeedbackAction.DISMISS)
+                        }
+                    }
+                }
+            } else {
+                notesStore.archive(entry.rawId)
+            }
+        },
+        onContinueInChat = onContinueInChat,
+        onOpenProactiveSettings = onOpenProactiveSettings,
         modifier = modifier,
     )
 }

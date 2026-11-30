@@ -24,6 +24,7 @@ import app.amber.feature.macgateway.ProactiveDeepLinkInbox
 import app.amber.feature.macgateway.ProactiveFeedbackExecutor
 import app.amber.feature.macgateway.ProactiveNotificationPresenter
 import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.notes.AgentNotesStore
 import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.todo.PersonalTodoStore
@@ -60,6 +61,10 @@ val appModule = module {
 
     single {
         PersonalTodoStore(context = get<Context>())
+    }
+
+    single {
+        AgentNotesStore(context = get<Context>())
     }
 
     single { AgentPersonaAvatarStore(get()) }

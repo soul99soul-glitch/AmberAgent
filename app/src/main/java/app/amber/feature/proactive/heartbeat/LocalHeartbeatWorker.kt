@@ -32,6 +32,9 @@ import app.amber.feature.cron.projectLocalProactiveResultToMain
 import app.amber.feature.cron.readMainConversationRecentContext
 import app.amber.feature.cron.readProactiveRunReplyText
 import app.amber.feature.cron.readProactiveRunSummary
+import app.amber.feature.notes.AgentNoteSourceKind
+import app.amber.feature.notes.AgentNotesStore
+import app.amber.feature.prompts.AgentSoulStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -185,8 +188,26 @@ class LocalHeartbeatWorker(
                     taskTitle = null,
                     replyText = replyText ?: summary,
                 )
+                val targetConvId = projectedMainConversationId ?: conversationId.toString()
+                runCatching {
+                    val notesStore = getKoin().getOrNull<AgentNotesStore>() ?: return@runCatching
+                    val body = (replyText ?: summary).trim()
+                    if (body.isNotEmpty()) {
+                        val mainName = getKoin().getOrNull<AgentSoulStore>()?.state?.value?.displayName?.trim()
+                            ?.takeIf { it.isNotEmpty() } ?: AgentSoulStore.DEFAULT_DISPLAY_NAME
+                        notesStore.add(
+                            id = "heartbeat:$id",
+                            title = AgentNotesStore.deriveTitleFromBody(summary).ifEmpty { "主动发现" },
+                            body = body,
+                            authorName = mainName,
+                            isMainPersona = true,
+                            conversationId = targetConvId,
+                            sourceKind = AgentNoteSourceKind.HEARTBEAT,
+                        )
+                    }
+                }.onFailure { Log.w(TAG, "Unable to record heartbeat note", it) }
                 try {
-                    sendHeartbeatNotification(projectedMainConversationId ?: conversationId.toString(), summary)
+                    sendHeartbeatNotification(targetConvId, summary)
                 } catch (error: RuntimeException) {
                     Log.w(TAG, "Unable to post heartbeat result", error)
                 }

@@ -25,7 +25,10 @@ import app.amber.core.utils.appLocale
 import app.amber.core.utils.sendNotification
 import app.amber.feature.bot.CRON_SPECIALIST_BOT_ID_METADATA_KEY
 import app.amber.feature.bot.SpecialistBotStore
+import app.amber.feature.notes.AgentNoteSourceKind
+import app.amber.feature.notes.AgentNotesStore
 import app.amber.feature.proactive.heartbeat.tryProactiveForeground
+import app.amber.feature.prompts.AgentSoulStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -131,12 +134,33 @@ class AgentCronWorker(
                     messageId = deterministicLocalProactiveMessageId(projectionKey).toString(),
                 )
             }
+            val resolvedConversationId = deliveryTarget?.conversationId
+                ?.takeUnless { projection == DialogueNodeAppendResult.Rejected } ?: task.conversationId
+            val noteBody = (replyText ?: summary)?.trim().orEmpty()
+            if (noteBody.isNotEmpty() && !isSilentProactiveReply(replyText)) {
+                runCatching {
+                    val notesStore = getKoin().getOrNull<AgentNotesStore>() ?: return@runCatching
+                    val bot = deliveryTarget?.specialistBot
+                    val mainName = getKoin().getOrNull<AgentSoulStore>()?.state?.value?.displayName?.trim()
+                        ?.takeIf { it.isNotEmpty() } ?: AgentSoulStore.DEFAULT_DISPLAY_NAME
+                    notesStore.add(
+                        id = projectionKey,
+                        title = task.title,
+                        body = noteBody,
+                        authorBotId = bot?.id,
+                        authorName = bot?.name ?: mainName,
+                        authorAvatarEmoji = bot?.avatarEmoji,
+                        isMainPersona = bot == null,
+                        conversationId = resolvedConversationId,
+                        sourceKind = AgentNoteSourceKind.CRON,
+                    )
+                }.onFailure { Log.w(TAG, "Unable to record cron note", it) }
+            }
             sendCronNotification(
                 task = task,
                 success = true,
                 summary = summary,
-                targetConversationId = deliveryTarget?.conversationId
-                    ?.takeUnless { projection == DialogueNodeAppendResult.Rejected } ?: task.conversationId,
+                targetConversationId = resolvedConversationId,
             )
         } catch (error: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()

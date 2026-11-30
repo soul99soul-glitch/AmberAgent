@@ -31,6 +31,7 @@ import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
+import app.amber.feature.macgateway.ProactiveFeedbackAction
 import app.amber.feature.macgateway.ProactiveForegroundStageTracker
 import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.feature.ui.components.ds.amberCanvas
@@ -370,6 +371,63 @@ fun PersonalAgentPage(
                             conversationId = mainUuid,
                             content = listOf(UIMessagePart.Text(prompt)),
                         )
+                    }
+                },
+                onOpenProactiveSettings = {
+                    navController.navigate(Screen.CloudProactiveCenter) {
+                        launchSingleTop = true
+                    }
+                },
+                onContinueNoteInChat = { entry ->
+                    val targetConvId = entry.conversationId
+                        ?.takeIf { runCatching { Uuid.parse(it) }.isSuccess }
+                        ?: mainId
+                    val targetUuid = Uuid.parse(targetConvId)
+                    stageConversationId = targetConvId
+                    val isSpecialistTarget = targetConvId != mainId
+                    val followUpPrompt = buildString {
+                        append("关于这条动态留言「")
+                        append(entry.title)
+                        append("」，我们接着聊聊。")
+                        val excerpt = entry.body.trim().take(240)
+                        if (excerpt.isNotEmpty() && excerpt != entry.title) {
+                            append("\n\n原留言摘录：")
+                            append(excerpt)
+                        }
+                    }
+                    val cloudCard = entry.cloudCard
+                    val targetSlot = if (!isSpecialistTarget) {
+                        dialogueRole?.let { macGatewayRepository.slot(it) }
+                    } else {
+                        null
+                    }
+                    if (cloudCard != null && targetSlot != null && targetSlot.state.value.isCloudDialogueActive) {
+                        scope.launch {
+                            runCatching { proactiveRepository.act(cloudCard, targetConvId) }
+                        }
+                    } else if (targetSlot != null && targetSlot.state.value.isCloudDialogueActive) {
+                        val generation = targetSlot.connectionGeneration.value
+                        scope.launch {
+                            runCatching {
+                                targetSlot.sendCloudMessage(
+                                    conversationId = targetConvId,
+                                    text = followUpPrompt,
+                                    expectedConnectionGeneration = generation,
+                                )
+                            }
+                        }
+                    } else {
+                        chatService.sendMessage(
+                            conversationId = targetUuid,
+                            content = listOf(UIMessagePart.Text(followUpPrompt)),
+                        )
+                        if (cloudCard != null) {
+                            scope.launch {
+                                runCatching {
+                                    proactiveRepository.sendFeedback(cloudCard, ProactiveFeedbackAction.REPLIED)
+                                }
+                            }
+                        }
                     }
                 },
                 bottomBar = renderBottomBar,

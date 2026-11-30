@@ -43,6 +43,9 @@ import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.bot.SpecialistBotStore
 import app.amber.feature.bot.buildSpecialistBotSystemPrompt
 import app.amber.feature.bot.extractRelayHopFromMessages
+import app.amber.feature.notes.AgentNotesStore
+import app.amber.feature.notes.NoteAuthorDescriptor
+import app.amber.feature.notes.createLeaveNoteTool
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.todo.PersonalTodoStore
 import app.amber.feature.todo.createPersonalTodoTools
@@ -67,6 +70,7 @@ class ChatSessionResolverImpl(
     private val agentSoulStore: AgentSoulStore? = null,
     private val botCollaborationCoordinator: BotCollaborationCoordinator? = null,
     private val personalTodoStore: PersonalTodoStore? = null,
+    private val agentNotesStore: AgentNotesStore? = null,
 ) : ChatSessionResolver {
 
     override suspend fun resolve(
@@ -183,6 +187,30 @@ class ChatSessionResolverImpl(
                 sourceLabelProvider = { specialistBot?.name ?: "主对话" },
             )
         }.orEmpty()
+        val noteTools = agentNotesStore?.let { store ->
+            listOf(
+                createLeaveNoteTool(
+                    notesStore = store,
+                    conversationId = conversationId,
+                    authorDescriptorProvider = {
+                        if (specialistBot != null) {
+                            NoteAuthorDescriptor(
+                                botId = specialistBot.id,
+                                name = specialistBot.name,
+                                avatarEmoji = specialistBot.avatarEmoji,
+                                isMainPersona = false,
+                            )
+                        } else {
+                            NoteAuthorDescriptor(
+                                name = agentSoulStore?.state?.value?.displayName?.trim()
+                                    ?.takeIf { it.isNotEmpty() } ?: AgentSoulStore.DEFAULT_DISPLAY_NAME,
+                                isMainPersona = true,
+                            )
+                        }
+                    },
+                ),
+            )
+        }.orEmpty()
 
         // Per-run tool surface: identical gates to the legacy loop (capability
         // audit, recipe runtime, thread graph, JS cell), keyed by this runId.
@@ -210,7 +238,7 @@ class ChatSessionResolverImpl(
                     targetMessageId = targetMessageId,
                     emoji = emoji,
                 )
-            } + botTools + todoTools,
+            } + botTools + todoTools + noteTools,
             autoApprovedToolNames = hooks.autoApprovedToolNames,
             events = events,
             executionPolicy = executionPolicy,

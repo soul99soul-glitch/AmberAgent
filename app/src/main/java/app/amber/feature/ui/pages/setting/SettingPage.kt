@@ -81,6 +81,7 @@ import com.composables.icons.lucide.AudioLines
 import com.composables.icons.lucide.ChartNoAxesColumnIncreasing
 import com.composables.icons.lucide.ChevronLeft
 import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.Clock
 import com.composables.icons.lucide.Cloud
 import com.composables.icons.lucide.Contrast
 import com.composables.icons.lucide.Cpu
@@ -198,6 +199,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 SettingHomeGroup(
                     R.string.setting_page_agent_runtime,
                     navController,
+                    SettingHomeEntry(
+                        R.string.setting_page_proactive_and_cron,
+                        Lucide.Clock,
+                        Screen.CloudProactiveCenter,
+                        subtitle = R.string.setting_page_proactive_and_cron_desc,
+                    ),
                     SettingHomeEntry(R.string.setting_page_agent_memory, Lucide.Database, Screen.SettingAgentMemory),
                     SettingHomeEntry(R.string.setting_page_agent_execution, Lucide.Terminal, Screen.SettingAgentExecution),
                     SettingHomeEntry(R.string.setting_page_agent_extensions, Lucide.Wrench, Screen.SettingAgentExtensions),

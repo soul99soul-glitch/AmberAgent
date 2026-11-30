@@ -26,7 +26,7 @@
     <string name="personal_agent_composer_placeholder">傳訊息給 Amber…</string>
     <string name="personal_agent_tab_chat">對話</string>
     <string name="personal_agent_tab_tasks">任務</string>
-    <string name="personal_agent_tab_center">中心</string>
+    <string name="personal_agent_tab_center">動態</string>
     <string name="personal_agent_top_inbox_a11y">主動提醒中心</string>
     <string name="personal_agent_top_menu_a11y">工作台</string>
     <string name="personal_agent_top_persona_a11y">自訂形象與人設</string>
@@ -66,7 +66,17 @@
     <string name="composer_context_compact_action">壓縮上下文</string>
     <string name="personal_agent_panel_close_a11y">關閉面板</string>
     <string name="personal_agent_tasks_subtitle">待辦、建議與回顧</string>
-    <string name="personal_agent_center_subtitle">本機定時、自驅心跳與雲端主動跟進</string>
+    <string name="personal_agent_center_subtitle">主動留言與發現</string>
+    <string name="personal_agent_notes_settings_a11y">主動任務與定時設定</string>
+    <string name="personal_agent_notes_empty_title">還沒有主動留言</string>
+    <string name="personal_agent_notes_empty_desc">定時任務回報、自動巡檢發現，以及 Amber 和專職助手留下的便籤都會像明信片一樣貼在這裡。</string>
+    <string name="personal_agent_notes_empty_action">去設定開啟定時與巡檢</string>
+    <string name="personal_agent_notes_continue_chat">接著聊</string>
+    <string name="personal_agent_notes_pin">置頂</string>
+    <string name="personal_agent_notes_unpin">取消置頂</string>
+    <string name="personal_agent_notes_got_it">知道了</string>
+    <string name="setting_page_proactive_and_cron">主動任務與定時</string>
+    <string name="setting_page_proactive_and_cron_desc">本機定時、自動巡檢與雲端主動跟進</string>
     <string name="personal_agent_tasks_active_section">進行中與待辦</string>
     <string name="personal_agent_tasks_suggested_section">為你發現</string>
     <string name="personal_agent_tasks_recap_section">最近做過</string>

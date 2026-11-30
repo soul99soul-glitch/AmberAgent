@@ -101,6 +101,7 @@ class ChatService(
     val localAsyncTaskCoordinator: LocalAsyncTaskCoordinator? = null,
     private val botCollaborationCoordinator: app.amber.feature.bot.BotCollaborationCoordinator? = null,
     private val personalTodoStore: app.amber.feature.todo.PersonalTodoStore? = null,
+    private val agentNotesStore: app.amber.feature.notes.AgentNotesStore? = null,
 ) : ConversationAccess {
     val errors: StateFlow<List<ChatError>> = errorStore.errors
 
@@ -634,6 +635,14 @@ class ChatService(
                 app.amber.feature.todo.createPersonalTodoTools(
                     todoStore = store,
                     conversationId = conversationId,
+                )
+            }.orEmpty() +
+            agentNotesStore?.let { store ->
+                listOf(
+                    app.amber.feature.notes.createLeaveNoteTool(
+                        notesStore = store,
+                        conversationId = conversationId,
+                    ),
                 )
             }.orEmpty()
 

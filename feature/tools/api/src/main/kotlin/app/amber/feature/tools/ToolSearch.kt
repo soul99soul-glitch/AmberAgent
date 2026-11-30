@@ -394,6 +394,9 @@ class ToolSearchIndex(
                 "todo_list" -> addAll(listOf("查看待办", "待办列表", "列出待办", "回顾任务"))
             }
         }
+        if (name == "leave_note") {
+            addAll(listOf("便签", "留言", "留便签", "动态", "发现", "提醒卡", "note", "sticky note", "leave note"))
+        }
         if (name.startsWith("cron_task_")) {
             addAll(
                 listOf(
@@ -607,6 +610,7 @@ class ToolExposureState private constructor(
             "todo_add",
             "todo_complete",
             "todo_list",
+            "leave_note",
             "file_list",
             "file_read",
             "file_write",
