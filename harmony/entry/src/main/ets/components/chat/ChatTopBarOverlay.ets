@@ -3,9 +3,10 @@
 // - 左侧 ☰ 呼出抽屉（两栏折叠时可隐藏或保持对齐），右侧 ChatTopBarTrailingDock 常态产物架/长按菜单，有提醒变卫星胶囊
 // - 居中 76vp 动态形象徽章（点按打开人设面板）+ 重叠 8vp 的 32vp 高、最大 268vp 活动/标题胶囊（长按 0.45s 停止生成）
 
-import type { AmberPersonaMood } from '@amber/chat-domain';
+import type { AmberPersonaMood, SpecialistBot } from '@amber/chat-domain';
+import { DEFAULT_SPECIALIST_BOT_EMOJI } from '@amber/chat-domain';
 import {
-  ACCENT, ACCENT_INK, BG_GLASS, ERROR, HOME_GLASS_EDGE, HOME_GLASS_SHADOW,
+  ACCENT, ACCENT_INK, BG, BG_GLASS, ERROR, HOME_GLASS_EDGE, HOME_GLASS_SHADOW,
   INK, INK2, INK3, LINE, META, SIGNAL, STATUS_AMBER, SURFACE, SURFACE2, accentEdge, accentSoftBg,
 } from '../../design/tokens.ets';
 import { FONT_MONO, FONT_SANS } from '../../design/fonts.ets';
@@ -40,9 +41,16 @@ export struct ChatTopBarOverlay {
   @Prop agentSoulIsDefault: boolean = true;
   @Prop artifactCount: number = 0;
   @Prop notices: TopBarNoticeItem[] = [];
+  @Prop hasUnreadOtherBots: boolean = false;
+  @Prop activeSpecialistBot: SpecialistBot | null = null;
+  @Prop botSlotCount: number = 1;
+  @Prop activeBotSlotIndex: number = 0;
   @State private noticesExpanded: boolean = false;
+  @State private medallionPressed: boolean = false;
+  @State private avatarDragSwiped: boolean = false;
   onOpenDrawer: () => void = (): void => {};
   onOpenPersona: () => void = (): void => {};
+  onSwipeBot: (delta: number) => void = (_delta: number): void => {};
   onOpenRecap: () => void = (): void => {};
   onScrollToActiveTail: () => void = (): void => {};
   onStopGeneration: () => void = (): void => {};
@@ -61,8 +69,58 @@ export struct ChatTopBarOverlay {
     if (this.activityLabel.trim().length > 0) return this.activityLabel.trim();
     if (this.sending) return '正在思考';
     if (this.recapLoading) return '正在整理对话回顾…';
+    if (this.activeSpecialistBot !== null && this.activeSpecialistBot.name.trim().length > 0) {
+      return this.activeSpecialistBot.name.trim();
+    }
     if (this.episodeTitle.trim().length > 0) return this.episodeTitle.trim();
     return this.title.trim().length > 0 ? this.title.trim() : '新对话';
+  }
+
+  private showBotPagination(): boolean {
+    return this.botSlotCount > 1;
+  }
+
+  private botSlotIndices(): number[] {
+    const out: number[] = [];
+    for (let i: number = 0; i < this.botSlotCount; i++) out.push(i);
+    return out;
+  }
+
+  @Builder
+  private CenterAvatarVisual(): void {
+    if (this.activeSpecialistBot !== null) {
+      Stack({ alignContent: Alignment.Center }) {
+        Text(this.activeSpecialistBot.avatarEmoji.trim().length > 0
+          ? this.activeSpecialistBot.avatarEmoji.trim()
+          : DEFAULT_SPECIALIST_BOT_EMOJI)
+          .fontSize(32)
+          .maxLines(1)
+      }
+      .width(76)
+      .height(76)
+      .margin(4)
+      .borderRadius(999)
+      .clip(true)
+      .backgroundColor(this.appBackgrounded ? BG_GLASS : SURFACE)
+      .backgroundBlurStyle(
+        this.appBackgrounded ? BlurStyle.NONE : BlurStyle.Thin,
+        { colorMode: ThemeColorMode.SYSTEM, adaptiveColor: AdaptiveColor.DEFAULT, scale: 0.6 },
+      )
+      .border({
+        width: this.sending ? 2 : 1.5,
+        color: this.sending ? this.accentColorStore : HOME_GLASS_EDGE,
+      })
+      .shadow({ radius: 14, color: HOME_GLASS_SHADOW, offsetY: 4 })
+    } else {
+      AmberPersonaMedallion({
+        medallionSize: 76,
+        displayName: this.agentSoulDisplayName,
+        isDefault: this.agentSoulIsDefault,
+        sending: this.sending,
+        mood: this.mood,
+        sheetOpen: this.sheetOpen || this.noticesExpanded,
+      })
+    }
   }
 
   private primaryNotice(): TopBarNoticeItem | null {
@@ -79,6 +137,80 @@ export struct ChatTopBarOverlay {
     if (kind === 'failed') return ERROR;
     if (kind === 'completed') return SIGNAL;
     return this.accentColorStore;
+  }
+
+  @Builder
+  private TopCapsulePillBlock(): void {
+    Column() {
+      if (this.editingTitle) {
+        TextInput({ text: this.titleInput, placeholder: '会话标题' })
+          .fontSize(13)
+          .fontFamily(FONT_SANS)
+          .fontColor(INK)
+          .height(32)
+          .constraintSize({ maxWidth: 240 })
+          .padding({ left: 12, right: 12 })
+          .backgroundColor(SURFACE)
+          .borderRadius(999)
+          .border({ width: 0.75, color: this.accentColorStore })
+          .onChange((v: string): void => { this.onTitleInputChange(v); })
+          .hitTestBehavior(HitTestMode.Default)
+      } else {
+        Row({ space: 6 }) {
+          if (this.sending || this.recapLoading) {
+            LoadingProgress()
+              .width(13)
+              .height(13)
+              .color(this.accentColorStore)
+          } else {
+            Column()
+              .width(6)
+              .height(6)
+              .borderRadius(999)
+              .backgroundColor(this.agentSoulIsDefault ? this.accentColorStore : SIGNAL)
+          }
+
+          Text(this.capsuleDisplayText())
+            .fontSize(13)
+            .fontFamily(FONT_SANS)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(INK)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 210 })
+        }
+        .height(32)
+        .constraintSize({ minWidth: 88, maxWidth: 268 })
+        .padding({ left: 12, right: 14 })
+        .borderRadius(999)
+        .backgroundColor(SURFACE)
+        .border({
+          width: 0.9,
+          color: this.sending ? accentEdge(this.accentColorStore) : LINE,
+        })
+        .shadow({ radius: 10, color: HOME_GLASS_SHADOW, offsetY: 2 })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .hitTestBehavior(HitTestMode.Default)
+        .onClick((): void => {
+          if (this.sending) {
+            this.onScrollToActiveTail();
+          } else {
+            this.onOpenRecap();
+          }
+        })
+        .gesture(
+          LongPressGesture({ duration: 450 })
+            .onAction((): void => {
+              if (this.sending) this.onStopGeneration();
+            }),
+        )
+        .accessibilityText(this.sending
+          ? '正在生成，轻点定位当前输出尾部，长按停止生成'
+          : `当前话题：${this.capsuleDisplayText()}，轻点查看对话回顾`)
+      }
+    }
+    .margin({ top: -16 })
   }
 
   @Builder
@@ -101,17 +233,29 @@ export struct ChatTopBarOverlay {
           Row().width(44).height(44)
         } else {
           Row() {
-            Row() {
-              Icon({ name: 'menu', iconSize: 19, color: INK })
+            Stack({ alignContent: Alignment.TopEnd }) {
+              Row() {
+                Icon({ name: 'menu', iconSize: 19, color: INK })
+              }
+              .width(40)
+              .height(40)
+              .borderRadius(999)
+              .backgroundColor(SURFACE)
+              .border({ width: 0.9, color: LINE })
+              .shadow({ radius: 10, color: HOME_GLASS_SHADOW, offsetY: 2 })
+              .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
+
+              if (this.hasUnreadOtherBots) {
+                Column()
+                  .width(9)
+                  .height(9)
+                  .borderRadius(999)
+                  .backgroundColor('#E5484D')
+                  .border({ width: 1.5, color: BG })
+                  .margin({ top: 1, right: 1 })
+              }
             }
-            .width(40)
-            .height(40)
-            .borderRadius(999)
-            .backgroundColor(SURFACE)
-            .border({ width: 0.9, color: LINE })
-            .shadow({ radius: 10, color: HOME_GLASS_SHADOW, offsetY: 2 })
-            .justifyContent(FlexAlign.Center)
-            .alignItems(VerticalAlign.Center)
           }
           .width(44)
           .height(44)
@@ -119,7 +263,7 @@ export struct ChatTopBarOverlay {
           .alignItems(VerticalAlign.Center)
           .hitTestBehavior(HitTestMode.Default)
           .onClick((): void => { this.onOpenDrawer(); })
-          .accessibilityText('打开导航与历史抽屉')
+          .accessibilityText(this.hasUnreadOtherBots ? '打开工作台，有其他专职 Bot 未读回复' : '打开工作台')
         }
 
         Blank()
@@ -226,102 +370,104 @@ export struct ChatTopBarOverlay {
       .alignItems(VerticalAlign.Center)
       .hitTestBehavior(HitTestMode.Transparent)
 
-      // ── 2. 上层居中悬垂形象/活动胶囊岛（外置于模糊带之上，总控制高 108vp）──
-      Column() {
+      // ── 2. 上层居中悬垂形象/活动胶囊岛（外置于模糊带之上；0 专职 Bot 零变化不注册横滑，≥1 支持横向优先滑切）──
+      if (this.showBotPagination()) {
         Column() {
-          AmberPersonaMedallion({
-            medallionSize: 76,
-            displayName: this.agentSoulDisplayName,
-            isDefault: this.agentSoulIsDefault,
-            sending: this.sending,
-            mood: this.mood,
-            sheetOpen: this.sheetOpen || this.noticesExpanded,
-          })
-        }
-        .margin({ top: this.statusBarHeight + 4 })
-        .hitTestBehavior(HitTestMode.Default)
-        .onClick((): void => { this.onOpenPersona(); })
-        .accessibilityText('打开形象人设与记忆面板')
-
-        // 下方重叠 8vp 悬垂 32vp 高、最大宽 268vp 胶囊（两侧各留 >=56vp 净空）
-        Column() {
-          if (this.editingTitle) {
-            TextInput({ text: this.titleInput, placeholder: '会话标题' })
-              .fontSize(13)
-              .fontFamily(FONT_SANS)
-              .fontColor(INK)
-              .height(32)
-              .constraintSize({ maxWidth: 240 })
-              .padding({ left: 12, right: 12 })
-              .backgroundColor(SURFACE)
-              .borderRadius(999)
-              .border({ width: 0.75, color: this.accentColorStore })
-              .onChange((v: string): void => { this.onTitleInputChange(v); })
-              .hitTestBehavior(HitTestMode.Default)
-          } else {
-            Row({ space: 6 }) {
-              if (this.sending || this.recapLoading) {
-                LoadingProgress()
-                  .width(13)
-                  .height(13)
-                  .color(this.accentColorStore)
-              } else {
-                Column()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(999)
-                  .backgroundColor(this.agentSoulIsDefault ? this.accentColorStore : SIGNAL)
-              }
-
-              Text(this.capsuleDisplayText())
-                .fontSize(13)
-                .fontFamily(FONT_SANS)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(INK)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .constraintSize({ maxWidth: 210 })
-            }
-            .height(32)
-            .constraintSize({ minWidth: 88, maxWidth: 268 })
-            .padding({ left: 12, right: 14 })
-            .borderRadius(999)
-            .backgroundColor(SURFACE)
-            .border({
-              width: 0.9,
-              color: this.sending ? accentEdge(this.accentColorStore) : LINE,
-            })
-            .shadow({ radius: 10, color: HOME_GLASS_SHADOW, offsetY: 2 })
-            .justifyContent(FlexAlign.Center)
-            .alignItems(VerticalAlign.Center)
-            .hitTestBehavior(HitTestMode.Default)
-            .onClick((): void => {
-              if (this.sending) {
-                this.onScrollToActiveTail();
-              } else {
-                this.onOpenRecap();
-              }
-            })
-            .gesture(
-              LongPressGesture({ duration: 450 })
-                .onAction((): void => {
-                  if (this.sending) this.onStopGeneration();
-                }),
-            )
-            .accessibilityText(this.sending
-              ? '正在生成，轻点定位当前输出尾部，长按停止生成'
-              : `当前话题：${this.capsuleDisplayText()}，轻点查看对话回顾`)
+          Stack({ alignContent: Alignment.Center }) {
+            this.CenterAvatarVisual()
           }
+          .width(84)
+          .height(84)
+          .borderRadius(999)
+          .clip(true)
+          .scale({ x: this.medallionPressed ? 0.94 : 1, y: this.medallionPressed ? 0.94 : 1 })
+          .animation({ duration: 120, curve: Curve.FastOutSlowIn })
+          .margin({ top: this.statusBarHeight + 4 })
+          .hitTestBehavior(HitTestMode.Default)
+          .onTouch((event: TouchEvent): void => {
+            if (event.type === TouchType.Down) {
+              this.medallionPressed = true;
+              this.avatarDragSwiped = false;
+            } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+              this.medallionPressed = false;
+            }
+          })
+          .onClick((): void => {
+            if (this.avatarDragSwiped) {
+              this.avatarDragSwiped = false;
+              return;
+            }
+            this.onOpenPersona();
+          })
+          .accessibilityText(this.activeSpecialistBot !== null ? '编辑当前专职 Bot，左右滑切换成员' : '打开形象人设与记忆面板，左右滑切换专职 Bot')
+
+          // 下方重叠 8vp 悬垂 32vp 高、最大宽 268vp 胶囊（两侧各留 >=56vp 净空）
+          this.TopCapsulePillBlock()
+
+          Row({ space: 5 }) {
+            ForEach(this.botSlotIndices(), (slotIdx: number): void => {
+              Column()
+                .width(slotIdx === this.activeBotSlotIndex ? 5 : 4)
+                .height(slotIdx === this.activeBotSlotIndex ? 5 : 4)
+                .borderRadius(999)
+                .backgroundColor(INK)
+                .opacity(slotIdx === this.activeBotSlotIndex ? 0.56 : 0.2)
+            }, (slotIdx: number): string => `bot-dot-${slotIdx}-${this.activeBotSlotIndex}`)
+          }
+          .margin({ top: 5 })
+          .alignItems(VerticalAlign.Center)
         }
-        .margin({ top: -16 })
+        .padding({ left: 56, right: 56 })
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(HitTestMode.Transparent)
+        .gesture(
+          PanGesture({ direction: PanDirection.Horizontal, distance: 12 })
+            .onActionStart((): void => {
+              this.medallionPressed = false;
+            })
+            .onActionEnd((event: GestureEvent): void => {
+              this.medallionPressed = false;
+              if (Math.abs(event.offsetX) >= 32 && Math.abs(event.offsetX) > Math.abs(event.offsetY)) {
+                this.avatarDragSwiped = true;
+                this.onSwipeBot(event.offsetX < 0 ? 1 : -1);
+              }
+            }),
+        )
+        .onAreaChange((_old: Area, area: Area): void => {
+          const h: number = Number(area.height);
+          if (Number.isFinite(h) && h > 0) this.onControlsHeightChange(h);
+        })
+      } else {
+        Column() {
+          Stack({ alignContent: Alignment.Center }) {
+            this.CenterAvatarVisual()
+          }
+          .width(84)
+          .height(84)
+          .borderRadius(999)
+          .clip(true)
+          .scale({ x: this.medallionPressed ? 0.94 : 1, y: this.medallionPressed ? 0.94 : 1 })
+          .animation({ duration: 120, curve: Curve.FastOutSlowIn })
+          .margin({ top: this.statusBarHeight + 4 })
+          .hitTestBehavior(HitTestMode.Default)
+          .onTouch((event: TouchEvent): void => {
+            if (event.type === TouchType.Down) this.medallionPressed = true;
+            else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.medallionPressed = false;
+          })
+          .onClick((): void => { this.onOpenPersona(); })
+          .accessibilityText('打开形象人设与记忆面板')
+
+          // 下方重叠 8vp 悬垂 32vp 高、最大宽 268vp 胶囊（两侧各留 >=56vp 净空）
+          this.TopCapsulePillBlock()
+        }
+        .padding({ left: 56, right: 56 })
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(HitTestMode.Transparent)
+        .onAreaChange((_old: Area, area: Area): void => {
+          const h: number = Number(area.height);
+          if (Number.isFinite(h) && h > 0) this.onControlsHeightChange(h);
+        })
       }
-      .padding({ left: 56, right: 56 })
-      .alignItems(HorizontalAlign.Center)
-      .hitTestBehavior(HitTestMode.Transparent)
-      .onAreaChange((_old: Area, area: Area): void => {
-        const h: number = Number(area.height);
-        if (Number.isFinite(h) && h > 0) this.onControlsHeightChange(h);
-      })
 
       // ── 3. 卫星提醒展开浮层（同挂 overlay 层，圆角 30vp）──
       if (this.noticesExpanded && this.notices.length > 0) {

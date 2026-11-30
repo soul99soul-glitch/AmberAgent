@@ -3,6 +3,7 @@ import { beginConversationCompaction } from './ConversationRunGuard.ets';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
   AgentSoulState,
+  SpecialistBot,
   ChatTurnDeps, ChatStreamProvider, CompactPolicy, CompactResult, Conversation,
   ConversationSummary, DisplaySetting, MemoryRecallRuntimeGate, MemoryRecallSelection,
   MemoryRecord, MemoryScope, MemoryProfileSelection, MemoryReadRepository,
@@ -26,6 +27,7 @@ import {
   annotateSmartUiWeatherBindings, activeEpisodeMessages, formatRecentEpisodesIndex, projectEpisodeLedger,
 } from '@amber/chat-domain';
 import { loadEpisodeLedger } from './chat/ChatEpisodeStore.ets';
+import { getSpecialistBotStore } from './SpecialistBotRuntime.ets';
 import type { ChatRuntime, ChatProviderRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type {
   DetachedConversationContext, PreparedConversationSeed,
@@ -142,10 +144,13 @@ export const prepareConversationSeed = async (
     hilog.warn(DOMAIN, TAG, 'Subagent settings unavailable for this run');
   }
   const agentSoulPersona: AgentSoulState = parseAgentSoulState(await kv.get(AGENT_SOUL_STORAGE_KEY));
+  await getSpecialistBotStore().ensureLoaded().catch((): SpecialistBot[] => []);
+  const specialistBot: SpecialistBot | null = getSpecialistBotStore().findByConversationId(conversation.id);
   return {
     runtime,
     agentRuntime: await loadAgentRuntimeSnapshot(kv),
     agentSoulPersona,
+    specialistBot,
     compressChoice: await ports.resolveTaskChoice(compressReference, runtime.resolvedChoice),
     taskPrompts: await ports.loadTaskPrompts(),
     searchSettings: await loadSearchPrefs(kv),
@@ -389,6 +394,7 @@ export const buildConversationTurnDeps = (ctx: DetachedConversationContext, port
       seed.agentRuntime.agentSoulMarkdown,
       seed.agentSoulPersona ?? defaultAgentSoulState(),
       true,
+      seed.specialistBot ?? null,
     ),
     inputTransformers: inputTransformers(ctx, ports),
     modelSupportsImageInput: rt.modelSupportsImageInput,

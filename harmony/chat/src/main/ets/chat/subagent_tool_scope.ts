@@ -144,12 +144,16 @@ const createScopedToolPolicyExplainTool = (registry: ToolRegistry): AgentTool =>
 export const scopedSubAgentTools = (allowedTools: AgentTool[]): AgentTool[] => {
   if (allowedTools.length === 0) return [];
 
-  // SSH 配置写工具与形象人设写工具只留给主会话:子代理拿不到 create/update/delete。
+  // SSH 配置写工具、形象人设写工具、专职 Bot 协作工具与气泡表情工具只留给前台对话：子代理一律排除。
   const availableTools: AgentTool[] = allowedTools.filter(
     (tool: AgentTool): boolean =>
       !tool.name.startsWith('subagent_')
       && !isSSHProfileMainSessionOnly(tool.name)
-      && tool.name !== 'agent_soul_update');
+      && tool.name !== 'agent_soul_update'
+      && tool.name !== 'bot_create'
+      && tool.name !== 'bot_list'
+      && tool.name !== 'bot_send_message'
+      && tool.name !== 'react_to_message');
   if (availableTools.length === 0) return [];
 
   const requestedTools: Set<string> = new Set<string>();

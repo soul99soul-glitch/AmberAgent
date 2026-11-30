@@ -220,6 +220,12 @@ export const toolCategory = (name: string): string => {
   if (name === 'agent_prompt_config' || name === 'agent_soul_get' || name === 'agent_soul_update') {
     return 'prompt_config';
   }
+  if (name === 'bot_create' || name === 'bot_list' || name === 'bot_send_message') {
+    return 'bot';
+  }
+  if (name === 'react_to_message') {
+    return 'context';
+  }
   if (name.startsWith('conversation_') || name.startsWith('session_') || name === 'episode_recall') return 'context';
   if (name.startsWith('deep_read_')) return 'deep_read';
   if (name.startsWith('cron_task_')) return 'cron';
@@ -539,6 +545,20 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     needsApproval = false;
     autoApprovable = true;
     concurrencySafe = false;
+  } else if (name === 'bot_list') {
+    mutates = false;
+    risk = 'normal';
+    riskExplicit = true;
+    needsApproval = false;
+    autoApprovable = true;
+    concurrencySafe = true;
+  } else if (name === 'bot_create' || name === 'bot_send_message' || name === 'react_to_message') {
+    mutates = true;
+    risk = 'normal';
+    riskExplicit = true;
+    needsApproval = false;
+    autoApprovable = true;
+    concurrencySafe = name === 'react_to_message';
   } else if (name === 'agent_prompt_config') {
     const action: string = inputStringValue(input, 'action') ?? 'get';
     const readOnly: boolean = action === 'get';

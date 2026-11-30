@@ -76,6 +76,7 @@ export struct ChatTimelineView {
   @Prop animatedReactionMessageIds: string[] = [];
   @ObjectLink cloudDialogue: ChatCloudDialogueSession;
   @Prop agentDisplayName: string = 'Amber';
+  @Prop specialistBotEmoji: string = '';
   onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
   onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
   onReactionAnimationConsumed: (messageId: string) => void = (_id: string): void => {};
@@ -120,6 +121,7 @@ export struct ChatTimelineView {
           animatedReactionMessageIds: this.animatedReactionMessageIds,
           canReactToMessage: this.cloudDialogue.canReactToMessageInCurrentMode(item.message),
           agentDisplayName: this.agentDisplayName,
+          specialistBotEmoji: this.specialistBotEmoji,
           onLocateReplyTarget: this.onLocateReplyTarget,
           onToggleUserReaction: this.onToggleUserReaction,
           onReactionAnimationConsumed: this.onReactionAnimationConsumed,

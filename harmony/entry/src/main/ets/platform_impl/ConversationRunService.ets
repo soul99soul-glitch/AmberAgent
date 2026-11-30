@@ -2,7 +2,7 @@ import type { Context } from '@kit.AbilityKit';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import BuildProfile from 'BuildProfile';
 import type {
-  ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState, PersonaStatusRequest,
+  ActiveTaskPhaseKind, ActiveTaskStatusSummary, AgentSoulState, PersonaStatusRequest, SpecialistBot,
   Conversation, UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartTool, MessageReplyTo,
   PendingUserMessage, PendingUserMessageMode, ConversationCompact, KernelPhase,
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
@@ -13,6 +13,7 @@ import {
   newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage,
   patchConversation, applyStopGeneration, streamContentLength, shouldCheckpoint,
   checkpointConversationTail, checkpointRegenerateConversation,
+  preserveExistingReactionsOnConversation,
   runChatTurnWithTools, runRegenerateAtWithTools, runToolLoopContinuation,
   runAppendUserMessage, runAssistantReply, editMessage, applyToolApprovalToConversation,
   conversationHasPendingTools, isToolExecuted, isToolPending,
@@ -69,6 +70,7 @@ export interface DebugVisualReplayCommand {
 export interface PreparedConversationSeed {
   runtime: ChatRuntime; agentRuntime: AgentRuntimeSnapshot;
   agentSoulPersona?: AgentSoulState;
+  specialistBot?: SpecialistBot | null;
   compressChoice: ChatProviderChoice | null; taskPrompts: TaskPrompts;
   searchSettings: SearchSettings; ocrSeed: OcrSeed | null; miniAppSetting: MiniAppSetting;
   userNickname: string;
@@ -693,9 +695,10 @@ export class ConversationRunService {
     if (!checkpoint) record.raw = [];
     const saved: Promise<void> = this.write(session, async (): Promise<void> => {
       if (session.record !== record) throw new Error('会话运行已结束');
-      // Message/state changes belong to the engine; field mutations share the same session tail.
+      // Message/state changes belong to the engine; field mutations and mid-turn reactions share the same session tail.
       const latest: Conversation | null = session.latest;
-      const effective: Conversation = latest === null ? conversation : patchConversation(conversation, {
+      const mergedReactions: Conversation = preserveExistingReactionsOnConversation(conversation, latest);
+      const effective: Conversation = latest === null ? mergedReactions : patchConversation(mergedReactions, {
         title: latest.title, chatSuggestions: latest.chatSuggestions, isPinned: latest.isPinned,
       });
       await this.storage.repository.save(effective);
@@ -735,6 +738,16 @@ export class ConversationRunService {
       if (updated === null) return null;
       if (updated.id !== conversationId) throw new Error('字段变更保存目标不匹配');
       await this.storage.repository.save(updated);
+      if (session.record !== null) {
+        if (session.state.visualConversation !== null) {
+          session.state.visualConversation = preserveExistingReactionsOnConversation(
+            session.state.visualConversation, updated);
+        }
+        if (session.record.context !== null) {
+          session.record.context.conversation = preserveExistingReactionsOnConversation(
+            session.record.context.conversation, updated);
+        }
+      }
       this.applyConversation(session, updated);
       return updated;
     }).finally(release);

@@ -160,6 +160,7 @@ export interface CloudDialogueEvent {
   targetEventId?: string | null;
   actor?: MessageReactionActor | string | null;
   emoji?: string | null;
+  createdAtMs?: number | null;
   updatedAtMs?: number | null;
   causedByInputId?: string | null;
   causedByRequestId?: string | null;
@@ -634,6 +635,8 @@ export const normalizeCloudDialogueEvent = (raw: Partial<CloudDialogueEvent>): C
     const cleanEmoji: string = raw.emoji.trim();
     ev.emoji = cleanEmoji.length > 0 ? cleanEmoji : null;
   }
+  const createdAtMs: number | undefined = readOptionalFiniteNumber(raw.createdAtMs);
+  if (createdAtMs !== undefined && createdAtMs > 0) ev.createdAtMs = Math.floor(createdAtMs);
   const updatedAtMs: number | undefined = readOptionalFiniteNumber(raw.updatedAtMs);
   if (updatedAtMs !== undefined) ev.updatedAtMs = Math.floor(updatedAtMs);
   const causedByInputId: string | undefined = readOptionalString(raw.causedByInputId);
@@ -764,7 +767,9 @@ export const extractCloudDialogueCard = (
     toolCallId: readTrimmedString(ev.toolCallId),
     sessionKey: readTrimmedString(ev.sessionKey),
     status: cardKind === 'approval' ? 'pending' : 'readonly',
-    createdAt: Date.now(),
+    createdAt: typeof ev.createdAtMs === 'number' && Number.isFinite(ev.createdAtMs) && ev.createdAtMs > 0
+      ? Math.floor(ev.createdAtMs)
+      : Date.now(),
   };
   const epoch: number | undefined = readOptionalFiniteNumber(ev.epoch);
   if (epoch !== undefined) card.epoch = epoch;

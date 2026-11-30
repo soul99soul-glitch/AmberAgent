@@ -32,7 +32,7 @@ import type {
   AgentTool, MessageChunk, OpenAIChatApi, AskedAnswers, ConversationCompact, ImageGuardSettings,
   VisionModelHealth, VisionProbeDeps, ProviderModel, ProviderSetting, SandboxActivityUiState,
   InteractiveTurnRunResult, ChatTimelineRow, SmartUiDocument, SmartUiDraftSource, SmartUiScalar,
-  SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft,
+  SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft, SpecialistBot,
 } from '@amber/chat-domain';
 import {
   currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
@@ -191,6 +191,14 @@ import { getAgentSoulSynchronizer, observeGatewaySoulRevision, syncAgentSoulFrom
 import { observeGatewayMemoryRev, syncMemoryNow } from '../platform_impl/MemorySync.ets';
 import { AgentEmbodimentSheet } from '../components/soul/AgentEmbodimentSheet.ets';
 import {
+  SpecialistBotEditorSheet, type SpecialistBotDraft,
+} from '../components/chat/SpecialistBotEditorSheet.ets';
+import {
+  APP_STORAGE_MAIN_CONVERSATION_ID, APP_STORAGE_SPECIALIST_BOTS_EPOCH,
+  ensureSpecialistBotConversation, getMainConversationIdSync, getSpecialistBotStore,
+  hydrateMainConversationId, hydrateSpecialistBotStore, setMainConversationId, syncCachedMainSoulState,
+} from '../platform_impl/SpecialistBotRuntime.ets';
+import {
   consecutiveTurnToolFailures, projectEpisodeLedger, PersonaMoodStabilizer,
   applyToolOutcomeResolutionToConversation,
   type AmberPersonaMood, type ToolOutcomeResolution,
@@ -241,6 +249,8 @@ struct ChatPage {
   @StorageProp('agentSoulDisplayName') agentSoulDisplayName: string = 'Amber';
   @StorageProp('agentSoulTagline') agentSoulTagline: string = '';
   @StorageProp('agentSoulIsDefault') agentSoulIsDefault: boolean = true;
+  @StorageProp(APP_STORAGE_SPECIALIST_BOTS_EPOCH) specialistBotsEpoch: number = 0;
+  @StorageProp(APP_STORAGE_MAIN_CONVERSATION_ID) mainConversationIdStore: string = '';
   @StorageProp('activeArtifactInteraction') activeArtifactInteraction: string = '';
   @StorageProp('chatStorageDegraded') storageDegraded: boolean = false;
   // 两栏(平板 / 折叠屏展开横屏):左侧首页窄栏 + 右侧本页聊天,见 design/adaptive.ets
@@ -317,6 +327,8 @@ struct ChatPage {
   @State dismissedNoticeIds: string[] = [];
   @State episodeHeaderTitle: string = '';
   @State embodimentSheetOpen: boolean = false;
+  @State botEditorOpen: boolean = false;
+  @State editingSpecialistBot: SpecialistBot | null = null;
   @State turnStepsSheetOpen: boolean = false;
   @State turnStepsTitle: string = '';
   @State turnStepsTools: UIMessagePartTool[] = [];
@@ -362,6 +374,7 @@ struct ChatPage {
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageAlive = false;
     this.pageVisible = false;
+    getSpecialistBotStore().clearActiveViewedConversation(this.presentation.conversation?.id ?? null);
     this.resetTopBarMood();
     this.presentation.dispose();
     this.composer.dispose();
@@ -416,7 +429,10 @@ struct ChatPage {
     this.homePaneVisible = true;
     markWantRoutingReady(this.getUIContext().getRouter());
     this.syncStreamingFrameRate();
-    if (this.presentation.conversation !== null) this.presentation.attachConversationRun(this.presentation.conversation.id, true);
+    if (this.presentation.conversation !== null) {
+      this.presentation.attachConversationRun(this.presentation.conversation.id, true);
+      getSpecialistBotStore().setActiveViewedConversation(this.presentation.conversation.id).catch((): void => {});
+    }
     this.startGreetTimer();
     this.presentation.refreshRestoredConversation().catch((e: Error): void => {
       if (this.pageAlive) this.presentation.errorMsg = e.message;
@@ -467,6 +483,7 @@ struct ChatPage {
     this.clearComposerSuggestions();
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageVisible = false;
+    getSpecialistBotStore().clearActiveViewedConversation(this.presentation.conversation?.id ?? null);
     this.resetTopBarMood();
     this.homePaneVisible = false;
     this.presentation.hide();
@@ -492,6 +509,7 @@ struct ChatPage {
     if (this.runDetails.denyDialogOpen) { this.runDetails.dismissDenyDialog(); return true; }
     if (this.modelContext.modelMenuOpen || this.modelContext.modelMenuLoading) { this.modelContext.closeModelMenu(); return true; }
     if (this.modelContext.contextMeterOpen) { this.modelContext.contextMeterOpen = false; return true; }
+    if (this.botEditorOpen) { this.botEditorOpen = false; return true; }
     if (this.bottomDockTab !== 'chat') { this.selectBottomDockTab('chat'); return true; }
     if (this.drawer.drawerOpen) { this.drawer.closeDrawer(); return true; }
     return false;
@@ -615,6 +633,8 @@ struct ChatPage {
         this.composer.setInputText(prompt);
         try { focusControl.requestFocus('chat_composer_textarea'); } catch (_e) {}
       },
+      isSpecialistBotConversation: (conversationId: string): boolean =>
+        getSpecialistBotStore().findByConversationId(conversationId) !== null,
     });
     this.modelContext.start({
       currentConversation: (): Conversation | null => this.presentation.conversation,
@@ -797,6 +817,15 @@ struct ChatPage {
     }, 525);
     // 1:1 原型空态 hero:问候句 3.2s 淡入淡出轮换
     this.startGreetTimer();
+    // 水合专职 Bot 列表与主会话 ID（用于协作工具权限与删除回退）
+    hydrateSpecialistBotStore().then((): void => {
+      const curId: string = this.presentation.conversation?.id ?? '';
+      if (this.pageAlive && curId.length > 0) {
+        getSpecialistBotStore().setActiveViewedConversation(curId).catch((): void => {});
+      }
+    }).catch((): void => {});
+    hydrateMainConversationId(getChatKvStore()).catch((): void => {});
+    syncCachedMainSoulState(getChatKvStore()).catch((): void => {});
     // 每次进入(含从选择器返回)刷新模型标签
     this.composer.refreshQuickMessages();
     hydrateSubAgentSetting().then((setting): void => {
@@ -884,6 +913,12 @@ struct ChatPage {
     const initialIndexParam: string = params ? (params['initialMessageIndex'] ?? '') : '';
     const initialNodeIdParam: string = params ? (params['nodeId'] ?? '') : '';
     if (convId.length > 0) {
+      getSpecialistBotStore().setActiveViewedConversation(convId).catch((): void => {});
+      hydrateSpecialistBotStore().then((): void => {
+        if (getSpecialistBotStore().findByConversationId(convId) === null && getMainConversationIdSync().length === 0) {
+          setMainConversationId(getChatKvStore(), convId).catch((): void => {});
+        }
+      }).catch((): void => {});
       this.composer.useExistingConversationDraft();
       const existingRun: ConversationRunSnapshot | null = getConversationRunService().snapshot(convId);
       this.presentation.attachConversationRun(convId);
@@ -1000,6 +1035,10 @@ struct ChatPage {
           }
         }
         const fresh = makeConversation(newId(), [], { assistantId: picked.id });
+        if (getMainConversationIdSync().length === 0) {
+          setMainConversationId(getChatKvStore(), fresh.id).catch((): void => {});
+        }
+        getSpecialistBotStore().setActiveViewedConversation(fresh.id).catch((): void => {});
         this.presentation.conversation = seedConversationWithPresets(fresh, picked);
         this.presentation.unsavedConversationSeed = this.presentation.conversation;
         getConversationRunService().seedNewConversation(this.presentation.conversation);
@@ -1153,7 +1192,7 @@ struct ChatPage {
   }
 
   private hasOverlaySheetOpen(): boolean {
-    return !this.pageVisible || this.embodimentSheetOpen
+    return !this.pageVisible || this.embodimentSheetOpen || this.botEditorOpen
       || this.turnStepsSheetOpen
       || this.presentation.recapOpen
       || this.modelContext.modelMenuOpen || this.modelContext.compactSummaryOpen
@@ -1576,6 +1615,148 @@ struct ChatPage {
     promptAction.showToast({ message: '已填入输入框，确认后发送', duration: 1800 });
   }
 
+  private specialistBotsSnapshot(): SpecialistBot[] {
+    if (this.specialistBotsEpoch < 0) return [];
+    return getSpecialistBotStore().list();
+  }
+
+  private activeSpecialistBot(): SpecialistBot | null {
+    if (this.specialistBotsEpoch < 0) return null;
+    const convId: string = this.presentation.conversation?.id ?? '';
+    if (convId.length === 0) return null;
+    return getSpecialistBotStore().findByConversationId(convId);
+  }
+
+  private activeAgentDisplayName(): string {
+    const bot: SpecialistBot | null = this.activeSpecialistBot();
+    return bot !== null ? bot.name : this.agentSoulDisplayName;
+  }
+
+  private activeSpecialistBotEmoji(): string {
+    const bot: SpecialistBot | null = this.activeSpecialistBot();
+    return bot !== null ? bot.avatarEmoji : '';
+  }
+
+  private botSlotCount(): number {
+    return 1 + this.specialistBotsSnapshot().length;
+  }
+
+  private activeBotSlotIndex(): number {
+    const bot: SpecialistBot | null = this.activeSpecialistBot();
+    if (bot === null) return 0;
+    const bots: SpecialistBot[] = this.specialistBotsSnapshot();
+    const idx: number = bots.findIndex((b: SpecialistBot): boolean => b.id === bot.id);
+    return idx >= 0 ? idx + 1 : 0;
+  }
+
+  private hasUnreadOtherBots(): boolean {
+    if (this.specialistBotsEpoch < 0) return false;
+    return getSpecialistBotStore().hasUnreadExcluding(this.presentation.conversation?.id ?? null);
+  }
+
+  private gatewaySummaryLabel(): string {
+    if (this.cloudDialogue.uiTick < 0) return '';
+    if (this.cloudDialogue.paired) {
+      const name: string = this.cloudDialogue.gatewayName.trim();
+      return name.length > 0 ? `已连接 ${name}` : '已连接 Mac Gateway';
+    }
+    return '未配对网关';
+  }
+
+  private openPrimaryMainConversation(): void {
+    const mainId: string = this.mainConversationIdStore.trim().length > 0
+      ? this.mainConversationIdStore.trim()
+      : getMainConversationIdSync();
+    const curId: string = this.presentation.conversation?.id ?? '';
+    if (mainId.length > 0 && mainId === curId) return;
+    if (mainId.length > 0) {
+      router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: mainId } });
+    } else {
+      router.replaceUrl({ url: 'pages/ChatPage' });
+    }
+  }
+
+  private openSpecialistBotConversation(bot: SpecialistBot): void {
+    const curId: string = this.presentation.conversation?.id ?? '';
+    if (curId === bot.conversationId) return;
+    ensureSpecialistBotConversation(bot, getChatRepository(), getChatAssistants)
+      .then((): void => {
+        if (!this.pageAlive) return;
+        router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: bot.conversationId } });
+      })
+      .catch((err: Error): void => {
+        if (this.pageAlive) this.presentation.errorMsg = err.message;
+      });
+  }
+
+  private switchToBotSlot(delta: number): void {
+    const bots: SpecialistBot[] = this.specialistBotsSnapshot();
+    const total: number = 1 + bots.length;
+    if (total <= 1) return;
+    const currentIdx: number = this.activeBotSlotIndex();
+    const nextIdx: number = ((currentIdx + delta) % total + total) % total;
+    if (nextIdx === currentIdx) return;
+    if (nextIdx === 0) {
+      this.openPrimaryMainConversation();
+      return;
+    }
+    const targetBot: SpecialistBot | undefined = bots[nextIdx - 1];
+    if (targetBot !== undefined) {
+      this.openSpecialistBotConversation(targetBot);
+    }
+  }
+
+  private openBotEditor(bot: SpecialistBot | null): void {
+    this.editingSpecialistBot = bot;
+    this.botEditorOpen = true;
+  }
+
+  private async saveSpecialistBotDraft(draft: SpecialistBotDraft): Promise<void> {
+    const store = getSpecialistBotStore();
+    if (draft.id.length > 0) {
+      await store.update(draft.id, {
+        name: draft.name,
+        avatarEmoji: draft.avatarEmoji,
+        tagline: draft.tagline,
+        instructions: draft.instructions,
+      });
+      promptAction.showToast({ message: `已保存「${draft.name}」`, duration: 1500 });
+      return;
+    }
+    const created: SpecialistBot = await store.create({
+      name: draft.name,
+      avatarEmoji: draft.avatarEmoji,
+      tagline: draft.tagline,
+      instructions: draft.instructions,
+    });
+    await ensureSpecialistBotConversation(created, getChatRepository(), getChatAssistants);
+    if (this.pageAlive) {
+      router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: created.conversationId } });
+    }
+  }
+
+  private async deleteSpecialistBot(bot: SpecialistBot): Promise<void> {
+    const viewingDeleted: boolean = (this.presentation.conversation?.id ?? '') === bot.conversationId;
+    await getSpecialistBotStore().delete(bot.id);
+    if (viewingDeleted && this.pageAlive) {
+      this.openPrimaryMainConversation();
+    }
+    promptAction.showToast({ message: `已删除「${bot.name}」`, duration: 1500 });
+  }
+
+  @Builder
+  BotEditorSheet(): void {
+    SpecialistBotEditorSheet({
+      editingBot: this.editingSpecialistBot,
+      onClose: (): void => {
+        this.botEditorOpen = false;
+        this.editingSpecialistBot = null;
+      },
+      onSave: (draft: SpecialistBotDraft): Promise<void> => this.saveSpecialistBotDraft(draft),
+      onDelete: (bot: SpecialistBot): Promise<void> => this.deleteSpecialistBot(bot),
+    })
+  }
+
   @Builder
   EmbodimentSheet(): void {
     AgentEmbodimentSheet({
@@ -1622,6 +1803,20 @@ struct ChatPage {
         dragBar: true,
         backgroundColor: BG,
         onDisappear: (): void => { this.embodimentSheetOpen = false; },
+      })
+
+    Column() {}
+      .width(0).height(0)
+      .hitTestBehavior(HitTestMode.None)
+      .bindSheet(this.botEditorOpen, this.BotEditorSheet(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: BG,
+        onDisappear: (): void => {
+          this.botEditorOpen = false;
+          this.editingSpecialistBot = null;
+        },
       })
 
   }
@@ -1719,7 +1914,8 @@ struct ChatPage {
         highlightedMessageId: this.highlightedMessageId,
         animatedReactionMessageIds: this.cloudDialogue.animatedReactionMessageIds,
         cloudDialogue: this.cloudDialogue,
-        agentDisplayName: this.agentSoulDisplayName,
+        agentDisplayName: this.activeAgentDisplayName(),
+        specialistBotEmoji: this.activeSpecialistBotEmoji(),
         onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.handleLocateReplyTarget(reply),
         onToggleUserReaction: (row: MsgRow, emoji: string | null): void => { this.handleToggleMessageReaction(row, emoji); },
         onReactionAnimationConsumed: (messageId: string): void => { this.cloudDialogue.clearAnimatedReaction(messageId); },
@@ -1730,7 +1926,11 @@ struct ChatPage {
         && this.timeline.rows.length === 0 && !this.presentation.sending) {
         Column() {
           Row() {
-            if (this.agentSoulIsDefault || this.agentSoulDisplayName === 'Amber') {
+            if (this.activeSpecialistBot() !== null) {
+              Text(this.activeSpecialistBot()!.name)
+                .fontSize(26).fontWeight(FontWeight.Bold).fontColor(INK)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            } else if (this.agentSoulIsDefault || this.agentSoulDisplayName === 'Amber') {
               DotText({ text: 'AMBER', dotScale: 3.4, color: INK, glow: true })
             } else {
               Text(this.agentSoulDisplayName)
@@ -1744,13 +1944,19 @@ struct ChatPage {
           }
           .constraintSize({ minHeight: 44 })
           .alignItems(VerticalAlign.Center)
-          .accessibilityText('形象人设')
-          .onClick((): void => { this.embodimentSheetOpen = true; })
+          .accessibilityText(this.activeSpecialistBot() !== null ? '编辑专职 Bot' : '形象人设')
+          .onClick((): void => {
+            const activeBot: SpecialistBot | null = this.activeSpecialistBot();
+            if (activeBot !== null) this.openBotEditor(activeBot);
+            else this.embodimentSheetOpen = true;
+          })
 
-          Text(this.agentSoulTagline.trim().length > 0 ? this.agentSoulTagline : GREETINGS[this.greetIdx])
+          Text(this.activeSpecialistBot() !== null
+            ? (this.activeSpecialistBot()!.tagline.trim().length > 0 ? this.activeSpecialistBot()!.tagline : '专职小 Bot 已就绪，直接交代任务即可')
+            : (this.agentSoulTagline.trim().length > 0 ? this.agentSoulTagline : GREETINGS[this.greetIdx]))
             .fontSize(15).fontColor(INK3)
             .margin({ top: 10 })
-            .opacity(this.agentSoulTagline.trim().length > 0 ? 1 : this.greetOpacity)
+            .opacity(this.activeSpecialistBot() !== null || this.agentSoulTagline.trim().length > 0 ? 1 : this.greetOpacity)
         }
         .alignItems(HorizontalAlign.Center)
         .width('100%')
@@ -1780,8 +1986,17 @@ struct ChatPage {
         agentSoulIsDefault: this.agentSoulIsDefault,
         artifactCount: this.countTimelineArtifacts(),
         notices: this.buildTopBarNotices(),
+        hasUnreadOtherBots: this.hasUnreadOtherBots(),
+        activeSpecialistBot: this.activeSpecialistBot(),
+        botSlotCount: this.botSlotCount(),
+        activeBotSlotIndex: this.activeBotSlotIndex(),
         onOpenDrawer: (): void => { this.drawer.openDrawer(); },
-        onOpenPersona: (): void => { this.embodimentSheetOpen = true; },
+        onOpenPersona: (): void => {
+          const activeBot: SpecialistBot | null = this.activeSpecialistBot();
+          if (activeBot !== null) this.openBotEditor(activeBot);
+          else this.embodimentSheetOpen = true;
+        },
+        onSwipeBot: (delta: number): void => { this.switchToBotSlot(delta); },
         onOpenRecap: (): void => {
           if (!this.presentation.editingTitle) this.presentation.openRecap();
         },
@@ -1881,10 +2096,46 @@ struct ChatPage {
       })
     }
 
-    ChatConversationDrawerView({ session: this.drawer,
-      currentConversationId: this.presentation.conversation?.id ?? '', runningIds: this.presentation.runningConversationIds,
-      userNickname: this.presentation.userNickname, userAvatar: this.presentation.userAvatar,
-      onNewTopic: (): void => { this.startNewTopicAction(); },
+    ChatConversationDrawerView({
+      session: this.drawer,
+      currentConversationId: this.presentation.conversation?.id ?? '',
+      isViewingMainConversation: this.activeSpecialistBot() === null,
+      gatewaySummaryText: this.gatewaySummaryLabel(),
+      specialistBots: this.specialistBotsSnapshot(),
+      runningIds: this.presentation.runningConversationIds,
+      userNickname: this.presentation.userNickname,
+      userAvatar: this.presentation.userAvatar,
+      onSelectMainConversation: (): void => { this.openPrimaryMainConversation(); },
+      onSelectBot: (bot: SpecialistBot): void => { this.openSpecialistBotConversation(bot); },
+      onCreateBot: (): void => {
+        setTimeout((): void => {
+          if (this.pageAlive) this.openBotEditor(null);
+        }, 160);
+      },
+      onEditBot: (bot: SpecialistBot): void => {
+        setTimeout((): void => {
+          if (this.pageAlive) this.openBotEditor(bot);
+        }, 160);
+      },
+      onDeleteBot: (bot: SpecialistBot): void => {
+        AlertDialog.show({
+          title: '删除专职 Bot',
+          message: `确定删除「${bot.name}」吗？删除后如正在查看该会话会自动回到主对话。`,
+          primaryButton: { value: '取消', action: (): void => {} },
+          secondaryButton: {
+            value: '删除',
+            fontColor: ERROR,
+            action: (): void => {
+              this.deleteSpecialistBot(bot).catch((err: Error): void => {
+                if (this.pageAlive) this.presentation.errorMsg = err.message;
+              });
+            },
+          },
+        });
+      },
+      onOpenCronTasks: (): void => { router.pushUrl({ url: 'pages/SettingCronTasksPage' }); },
+      onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
+      onOpenArtifactShelf: (): void => { this.artifacts.openArtifactShelf(); },
       onOpenAppearance: (): void => { router.pushUrl({ url: 'pages/SettingAppearancePage' }); },
     })
 

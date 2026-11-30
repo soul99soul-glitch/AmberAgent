@@ -84,6 +84,10 @@ const TOOL_STATIC_LABELS: Record<string, string> = {
   'wm_act': '执行网页动作批',
   'agent_soul_get': '读取形象人设',
   'agent_soul_update': '更新形象人设',
+  'bot_create': '创建专职 Bot',
+  'bot_list': '查看专职 Bot 列表',
+  'bot_send_message': '与专职 Bot 协作',
+  'react_to_message': '贴气泡表情',
   'episode_recall': '回忆归档话题',
 };
 

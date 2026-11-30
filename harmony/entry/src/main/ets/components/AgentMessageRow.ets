@@ -298,6 +298,7 @@ export struct AgentMessageRow {
   @Prop animateReaction: boolean = false;
   @Prop canReact: boolean = true;
   @Prop agentDisplayName: string = 'Amber';
+  @Prop specialistBotEmoji: string = '';
   onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
   onToggleUserReaction: (emoji: string | null) => void = (_e: string | null): void => {};
   onReactionAnimationConsumed: () => void = (): void => {};
@@ -1162,6 +1163,7 @@ export struct AgentMessageRow {
         showModelName: this.showModelName,
         showModelIcon: this.showModelIcon,
         isAssistantContinuation: this.isAssistantContinuation,
+        senderDisplayNameOverride: this.specialistBotEmoji.trim().length > 0 ? this.agentDisplayName : '',
       })
       if (!this.paragraphBubbleMode && this.turnRole === 'head' && this.turnHeadline.length > 0) {
         ChatTurnProgressRow({
@@ -1191,6 +1193,8 @@ export struct AgentMessageRow {
           canReact: this.canReact,
           animateArrival: this.animateReaction,
           agentDisplayName: this.agentDisplayName,
+          specialistBotEmoji: this.specialistBotEmoji,
+          overlappingBubble: true,
           onToggleUserReaction: (emoji: string | null): void => { this.onToggleUserReaction(emoji); },
           onAnimationConsumed: (): void => { this.onReactionAnimationConsumed(); },
         })

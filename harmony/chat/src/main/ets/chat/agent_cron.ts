@@ -67,6 +67,7 @@ export interface AgentCronTask {
   lastStatus: AgentCronTaskStatus;   // 默认 Idle
   lastError: string | null;
   runCount: number;                  // 默认 0
+  targetBotId?: string | null;       // 可选绑定的专职 Bot ID（null 表示主会话）
 }
 
 export interface AgentCronTaskInit {
@@ -84,6 +85,7 @@ export interface AgentCronTaskInit {
   lastStatus?: AgentCronTaskStatus;
   lastError?: string | null;
   runCount?: number;
+  targetBotId?: string | null;
 }
 
 export const makeAgentCronTask = (init: AgentCronTaskInit): AgentCronTask => ({
@@ -101,6 +103,9 @@ export const makeAgentCronTask = (init: AgentCronTaskInit): AgentCronTask => ({
   lastStatus: init.lastStatus ?? 'Idle',
   lastError: init.lastError !== undefined ? init.lastError : null,
   runCount: init.runCount ?? 0,
+  targetBotId: init.targetBotId !== undefined && init.targetBotId !== null && init.targetBotId.trim().length > 0
+    ? init.targetBotId.trim()
+    : null,
 });
 
 const AGENT_CRON_STATUS_NAMES: AgentCronTaskStatus[] = [
@@ -152,6 +157,9 @@ const cronTaskToJson = (task: AgentCronTask): JsonObject => {
   j['lastStatus'] = task.lastStatus;
   j['lastError'] = task.lastError !== null ? task.lastError : null;
   j['runCount'] = task.runCount;
+  if (task.targetBotId !== undefined && task.targetBotId !== null && task.targetBotId.length > 0) {
+    j['targetBotId'] = task.targetBotId;
+  }
   return j;
 };
 
@@ -187,7 +195,7 @@ export class AgentCronManager {
   // :59-92
   async createTask(
     title: string, prompt: string, cronExpression: string,
-    timezoneId: string | null, enabled: boolean,
+    timezoneId: string | null, enabled: boolean, targetBotId?: string | null,
   ): Promise<AgentCronTask> {
     const safePrompt: string = prompt.trim();
     if (safePrompt.length === 0) throw new Error('Cron task prompt cannot be blank');
@@ -199,6 +207,10 @@ export class AgentCronManager {
     if (enabled && nextRunAt === null) {
       throw new Error('Cron expression has no run time in the next 366 days');
     }
+    const cleanTargetBotId: string | null =
+      targetBotId !== undefined && targetBotId !== null && targetBotId.trim().length > 0
+        ? targetBotId.trim()
+        : null;
     const task: AgentCronTask = makeAgentCronTask({
       id: newId(),
       title: safeTitle.substring(0, 80),
@@ -210,6 +222,7 @@ export class AgentCronManager {
       createdAtMs: now,
       updatedAtMs: now,
       nextRunAtMs: nextRunAt,
+      targetBotId: cleanTargetBotId,
     });
     await this.replaceTasks((tasks: AgentCronTask[]): AgentCronTask[] => [...tasks, task]);
     this.schedule(task);
@@ -227,6 +240,8 @@ export class AgentCronManager {
       cronExpression?: string | null;
       timezoneId?: string | null;
       enabled?: boolean | null;
+      targetBotId?: string | null;
+      clearTargetBot?: boolean;
     } = {},
   ): Promise<AgentCronTask> {
     let updated: AgentCronTask | null = null;
@@ -247,6 +262,16 @@ export class AgentCronManager {
         );
         const nextEnabled: boolean =
           patch.enabled !== undefined && patch.enabled !== null ? patch.enabled : task.enabled;
+        const prevTargetBotId: string | null = task.targetBotId ?? null;
+        let nextTargetBotId: string | null = prevTargetBotId;
+        if (patch.clearTargetBot === true) {
+          nextTargetBotId = null;
+        } else if (patch.targetBotId !== undefined) {
+          nextTargetBotId = patch.targetBotId !== null && patch.targetBotId.trim().length > 0
+            ? patch.targetBotId.trim()
+            : null;
+        }
+        const rebindRotated: boolean = nextTargetBotId !== prevTargetBotId;
         const expression: CronExpression = cronExpressionParse(nextCron);
         const now: number = Date.now();
         const nextRunAt: number | null = nextEnabled ? cronNextRunAfter(expression, now, nextZone) : null;
@@ -259,7 +284,7 @@ export class AgentCronManager {
           prompt: nextPrompt,
           cronExpression: expression.raw,
           timezoneId: nextZone,
-          conversationId: task.conversationId,
+          conversationId: rebindRotated ? newId() : task.conversationId,
           enabled: nextEnabled,
           createdAtMs: task.createdAtMs,
           updatedAtMs: now,
@@ -268,6 +293,7 @@ export class AgentCronManager {
           lastStatus: 'Idle',
           lastError: null,
           runCount: task.runCount,
+          targetBotId: nextTargetBotId,
         });
         updated = next;
         return next;
@@ -351,6 +377,7 @@ export class AgentCronManager {
           lastStatus: 'Queued',
           lastError: null,
           runCount: task.runCount + 1,
+          targetBotId: task.targetBotId ?? null,
         });
         prepared = next;
         return next;
@@ -559,6 +586,7 @@ export class AgentCronManager {
         lastStatus: strictStatus(obj, 'lastStatus'),
         lastError: strictStrOrNull(obj, 'lastError'),
         runCount: strictNum(obj, 'runCount'),
+        targetBotId: strictStrOrNull(obj, 'targetBotId'),
       });
     });
   }
@@ -595,6 +623,7 @@ export class AgentCronManager {
         lastStatus: status ?? 'Idle',
         lastError: lenientStr(obj, 'lastError') ?? null,
         runCount: lenientNum(obj, 'runCount') ?? 0,
+        targetBotId: lenientStr(obj, 'targetBotId') ?? null,
       }));
     });
     return out;
@@ -638,6 +667,7 @@ export class AgentCronManager {
       lastStatus: task.lastStatus,
       lastError: task.lastError,
       runCount: task.runCount,
+      targetBotId: task.targetBotId ?? null,
     };
   }
 

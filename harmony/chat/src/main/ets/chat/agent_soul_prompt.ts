@@ -9,6 +9,8 @@
 
 import type { AgentSoulState } from './agent_soul.ts';
 import { DEFAULT_AGENT_SOUL_NAME } from './agent_soul.ts';
+import type { SpecialistBot } from './specialist_bot.ts';
+import { buildSpecialistBotSystemPrompt } from './specialist_bot.ts';
 
 // PreferencesStore.kt:272-300 DEFAULT_AGENT_SOUL_MARKDOWN(Kotlin raw string 逐字,
 //   开头 """ 后换行与结尾 """ 前换行均属值)
@@ -53,9 +55,14 @@ export const CONVERSATIONAL_PROGRESS_RULE: string =
   + '- 从第 2 轮工具调用起，常规只读工具尽量静默推进，仅在阶段切换、关键发现、遇到阻塞或需要用户拍板时再输出清晰说明。\n'
   + '- 若任务属于重度多步调研或可拆分为独立分支，优先调用子代理（`subagent_start`）并行分担并及时综合结论，保持主对话轻快聚焦。\n';
 
-export const buildConversationalProgressPrompt = (persona?: AgentSoulState | null): string => {
-  const name: string = persona !== undefined && persona !== null && !persona.isDefault && persona.displayName.trim().length > 0
-    ? persona.displayName.trim() : DEFAULT_AGENT_SOUL_NAME;
+export const buildConversationalProgressPrompt = (
+  persona?: AgentSoulState | null,
+  specialistBot?: SpecialistBot | null,
+): string => {
+  const name: string = specialistBot !== undefined && specialistBot !== null && specialistBot.name.trim().length > 0
+    ? specialistBot.name.trim()
+    : (persona !== undefined && persona !== null && !persona.isDefault && persona.displayName.trim().length > 0
+      ? persona.displayName.trim() : DEFAULT_AGENT_SOUL_NAME);
   return `${CONVERSATIONAL_PROGRESS_RULE}当前对外表达署名：${name}（保持真实一致，勿在每轮重复自报模型 ID）。\n`;
 };
 
@@ -84,11 +91,13 @@ export const buildAgentPersonaPrompt = (persona?: AgentSoulState | null): string
   return block;
 };
 
-// GenerationPrompts.kt:15-28 — 底层执行守则(<agents_md>)与自定义形象人设(<agent_persona>)解耦拼装
+// GenerationPrompts.kt:15-28 — 底层执行守则(<agents_md>)与自定义形象人设(<agent_persona>)解耦拼装；
+// 专职 Bot 会话使用独立 rolePrompt 替换主化身人设，并保留底层执行守则与全局记忆/工具能力。
 export const buildAgentSoulPrompt = (
   soulMarkdown: string,
   persona?: AgentSoulState | null,
   includeConversationalProgress: boolean = false,
+  specialistBot?: SpecialistBot | null,
 ): string => {
   const soul: string = soulMarkdown.trim();
   const baseBlock: string = soul.length === 0
@@ -96,7 +105,17 @@ export const buildAgentSoulPrompt = (
     : '\n**AmberAgent Soul / agents.md**\n'
       + 'The following app-level behavior guide is injected into every conversation:\n'
       + `<agents_md>\n${soul}\n</agents_md>\n`;
-  const personaBlock: string = buildAgentPersonaPrompt(persona);
-  const progressBlock: string = includeConversationalProgress ? buildConversationalProgressPrompt(persona) : '';
-  return baseBlock + personaBlock + progressBlock;
+  let roleBlock: string = '';
+  if (specialistBot !== undefined && specialistBot !== null) {
+    const mainName: string = persona !== undefined && persona !== null && persona.displayName.trim().length > 0
+      ? persona.displayName.trim()
+      : DEFAULT_AGENT_SOUL_NAME;
+    roleBlock = `\n${buildSpecialistBotSystemPrompt(specialistBot, mainName)}\n`;
+  } else {
+    roleBlock = buildAgentPersonaPrompt(persona);
+  }
+  const progressBlock: string = includeConversationalProgress
+    ? buildConversationalProgressPrompt(persona, specialistBot)
+    : '';
+  return baseBlock + roleBlock + progressBlock;
 };

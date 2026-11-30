@@ -79,6 +79,7 @@ struct SettingMacGatewayPage {
   @State private maxDigsDraft: string = '';
   @State private maxTokensDraft: string = '';
   @State private maxDeliveriesDraft: string = '';
+  @State private proactiveAdvancedExpanded: boolean = false;
   @State notice: string = '';
   @State noticeIsError: boolean = false;
   private timer: number = -1;
@@ -785,70 +786,9 @@ struct SettingMacGatewayPage {
       .width('100%')
       .padding({ left: 14, right: 14, top: 2, bottom: 6 })
 
-      Row({ space: 8 }) {
-        TextInput({ text: this.customHeartbeatMinutesDraft, placeholder: '自定义间隔 15–1440 分钟' })
-          .type(InputType.Number)
-          .layoutWeight(1)
-          .onChange((value: string): void => { this.customHeartbeatMinutesDraft = value; })
-        Button(this.proactiveSaving ? '保存中…' : '应用')
-          .enabled(!this.proactiveSaving && this.customHeartbeatMinutesDraft.trim().length > 0)
-          .onClick((): void => { this.saveCustomHeartbeatInterval(); })
-      }
-      .width('100%')
-      .padding({ left: 14, right: 14, bottom: 10 })
-
-      NavRow({
-        label: '今日心跳用量（只读）',
-        valueText: `检查 ${this.proactiveSummary.restraint.heartbeatDigsToday}/${this.proactiveSummary.restraint.heartbeatMaxDigsPerDay}`,
-        desc: `Token ${this.proactiveSummary.restraint.heartbeatTokensUsedToday}/${this.proactiveSummary.restraint.heartbeatMaxTokensPerDay} · 会话补充 ${this.proactiveSummary.restraint.heartbeatDeliveriesToday}/${this.proactiveSummary.restraint.heartbeatMaxDeliveriesPerDay}`,
-        showChevron: false,
-      })
-
-      Column({ space: 8 }) {
-        Row({ space: 8 }) {
-          Column({ space: 2 }) {
-            Text('检查上限 (0-48)').fontSize(11).fontColor(INK3)
-            TextInput({ text: this.maxDigsDraft })
-              .type(InputType.Number)
-              .onChange((v: string): void => { this.maxDigsDraft = v; })
-          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-
-          Column({ space: 2 }) {
-            Text('Token 上限').fontSize(11).fontColor(INK3)
-            TextInput({ text: this.maxTokensDraft })
-              .type(InputType.Number)
-              .onChange((v: string): void => { this.maxTokensDraft = v; })
-          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-
-          Column({ space: 2 }) {
-            Text('补充上限 (0-5)').fontSize(11).fontColor(INK3)
-            TextInput({ text: this.maxDeliveriesDraft })
-              .type(InputType.Number)
-              .onChange((v: string): void => { this.maxDeliveriesDraft = v; })
-          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        }
-        .width('100%')
-
-        Row() {
-          Text(`时区 ${this.proactiveSummary.restraint.zoneId}${this.proactiveSummary.restraint.heartbeatLastCheckAtMs !== null ? ` · 上次检查 ${relativeTime(Math.floor(this.proactiveSummary.restraint.heartbeatLastCheckAtMs / 1000))}` : ''}`)
-            .fontSize(11)
-            .fontColor(INK3)
-            .layoutWeight(1)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Button(this.proactiveSaving ? '保存中…' : '保存上限')
-            .enabled(!this.proactiveSaving)
-            .onClick((): void => { this.saveHeartbeatDailyCaps(); })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-      .width('100%')
-      .padding({ left: 14, right: 14, top: 4, bottom: 10 })
-
       ToggleRow({
         label: '静默时段',
-        desc: `${this.proactiveSummary.restraint.quietHoursStart}–${this.proactiveSummary.restraint.quietHoursEnd}（静默期不对外检查、不新调模型）`,
+        desc: `${this.proactiveSummary.restraint.quietHoursStart}–${this.proactiveSummary.restraint.quietHoursEnd}（静默期不打扰）`,
         checked: this.proactiveSummary.restraint.quietHoursEnabled,
         onToggle: (): void => { if (!this.proactiveSaving) this.toggleQuietHours(); },
       })
@@ -858,9 +798,83 @@ struct SettingMacGatewayPage {
           label: 'Agent 自动气泡表情',
           desc: '允许 Amber 在已结束的云端文字对话中回应表情',
           checked: this.proactiveSummary.restraint.autoReactionsEnabled,
-          isLast: true,
           onToggle: (): void => { if (!this.proactiveSaving) this.toggleAutoReactions(); },
         })
+      }
+
+      // 低频高级参数默认折叠，保持主动任务首页简洁易读
+      NavRow({
+        label: '更多节制设置',
+        valueText: this.proactiveAdvancedExpanded ? '收起' : `每日上限 ${this.proactiveSummary.restraint.heartbeatMaxDeliveriesPerDay} 次`,
+        desc: '自定义检查间隔、每日用量与额度上限',
+        showChevron: true,
+        isLast: !this.proactiveAdvancedExpanded,
+        onRowClick: (): void => {
+          this.proactiveAdvancedExpanded = !this.proactiveAdvancedExpanded;
+        },
+      })
+
+      if (this.proactiveAdvancedExpanded) {
+        Row({ space: 8 }) {
+          TextInput({ text: this.customHeartbeatMinutesDraft, placeholder: '自定义间隔 15–1440 分钟' })
+            .type(InputType.Number)
+            .layoutWeight(1)
+            .onChange((value: string): void => { this.customHeartbeatMinutesDraft = value; })
+          Button(this.proactiveSaving ? '保存中…' : '应用')
+            .enabled(!this.proactiveSaving && this.customHeartbeatMinutesDraft.trim().length > 0)
+            .onClick((): void => { this.saveCustomHeartbeatInterval(); })
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 4, bottom: 8 })
+
+        NavRow({
+          label: '今日巡检用量',
+          valueText: `检查 ${this.proactiveSummary.restraint.heartbeatDigsToday}/${this.proactiveSummary.restraint.heartbeatMaxDigsPerDay}`,
+          desc: `Token ${this.proactiveSummary.restraint.heartbeatTokensUsedToday}/${this.proactiveSummary.restraint.heartbeatMaxTokensPerDay} · 会话补充 ${this.proactiveSummary.restraint.heartbeatDeliveriesToday}/${this.proactiveSummary.restraint.heartbeatMaxDeliveriesPerDay}`,
+          showChevron: false,
+        })
+
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text('检查上限 (0-48)').fontSize(11).fontColor(INK3)
+              TextInput({ text: this.maxDigsDraft })
+                .type(InputType.Number)
+                .onChange((v: string): void => { this.maxDigsDraft = v; })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+            Column({ space: 2 }) {
+              Text('Token 上限').fontSize(11).fontColor(INK3)
+              TextInput({ text: this.maxTokensDraft })
+                .type(InputType.Number)
+                .onChange((v: string): void => { this.maxTokensDraft = v; })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+            Column({ space: 2 }) {
+              Text('补充上限 (0-5)').fontSize(11).fontColor(INK3)
+              TextInput({ text: this.maxDeliveriesDraft })
+                .type(InputType.Number)
+                .onChange((v: string): void => { this.maxDeliveriesDraft = v; })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+
+          Row() {
+            Text(`时区 ${this.proactiveSummary.restraint.zoneId}${this.proactiveSummary.restraint.heartbeatLastCheckAtMs !== null ? ` · 上次检查 ${relativeTime(Math.floor(this.proactiveSummary.restraint.heartbeatLastCheckAtMs / 1000))}` : ''}`)
+              .fontSize(11)
+              .fontColor(INK3)
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Button(this.proactiveSaving ? '保存中…' : '保存上限')
+              .enabled(!this.proactiveSaving)
+              .onClick((): void => { this.saveHeartbeatDailyCaps(); })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 4, bottom: 12 })
       }
     }
   }

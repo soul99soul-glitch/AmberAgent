@@ -1,7 +1,7 @@
 // Builds platform capabilities for a captured run; live catalog refresh remains in ConversationRunTools.
 import type { ChatRuntime } from './ChatRuntimeContracts.ets';
-import type { McpSettingsPort, AgentTool, AgentToolActivityStore, Assistant, ChatStreamProvider, Conversation, LocalToolOption, McpToolActivityPort, PendingUserMessage, TerminalApprovalGuard, TextGenerationParams, UIMessage, UIMessagePart, UIMessagePartImage, JsonObject, JevWebCandidate, MessageChunk, WebMountGoalCandidate, WebMountGoalDecision, WebMountGoalHostPorts, WebMountGoalRequest, WebMountObservation, AutoApprovalReview, ConversationRepository, KeyValueStore, CompactStore, SkillWorkspacePort, SessionAccessGrantStore, McpManager, SkillManager, PosixWorkspaceManager, RecipeStore, PluginStore, ModelSlotPort, WeatherPort, ToolSearchReranker, ChatEpisodeLedger } from '@amber/chat-domain';
-import { asChatStreamProvider, createClipboardTool, createConversationContextTools, createConversationHistoryTools, createConversationQueueTools, createEpisodeRecallTool, createHealthSummaryTool, createPersonalContextTools, createWeatherReadTool, createDeviceScheduleTools, createMcpManagementTools, createMcpServerTools, createMemoryTools, createRunPlanUpdateTool, createSearchTools, createSkillTools, createTerminalApprovalGuard, createProviderManagementTools, PROVIDERS_KEY, createModelSlotTool, createMcpDescribeTool, currentMessages, filterToolProfile, makeCompactPolicy, makeTextGenerationParams, patchAssistant, createWebMountGoalAdapter, createWebMountGoalTool, makeSystemMessage, makeUserMessage, toText } from '@amber/chat-domain';
+import type { McpSettingsPort, AgentTool, AgentToolActivityStore, Assistant, ChatStreamProvider, Conversation, LocalToolOption, McpToolActivityPort, PendingUserMessage, TerminalApprovalGuard, TextGenerationParams, UIMessage, UIMessagePart, UIMessagePartImage, JsonObject, JevWebCandidate, MessageChunk, WebMountGoalCandidate, WebMountGoalDecision, WebMountGoalHostPorts, WebMountGoalRequest, WebMountObservation, AutoApprovalReview, ConversationRepository, KeyValueStore, CompactStore, SkillWorkspacePort, SessionAccessGrantStore, McpManager, SkillManager, PosixWorkspaceManager, RecipeStore, PluginStore, ModelSlotPort, WeatherPort, ToolSearchReranker, ChatEpisodeLedger, LocalMessageReactionResult } from '@amber/chat-domain';
+import { asChatStreamProvider, createClipboardTool, createConversationContextTools, createConversationHistoryTools, createConversationQueueTools, createEpisodeRecallTool, createHealthSummaryTool, createPersonalContextTools, createWeatherReadTool, createDeviceScheduleTools, createMcpManagementTools, createMcpServerTools, createMemoryTools, createRunPlanUpdateTool, createSearchTools, createSkillTools, createTerminalApprovalGuard, createProviderManagementTools, PROVIDERS_KEY, createModelSlotTool, createMcpDescribeTool, currentMessages, filterToolProfile, makeCompactPolicy, makeTextGenerationParams, patchAssistant, createWebMountGoalAdapter, createWebMountGoalTool, makeSystemMessage, makeUserMessage, toText, createMessageReactionTool, applyLocalAgentReactionToConversation, extractRelayHopFromMessages } from '@amber/chat-domain';
 import { loadEpisodeLedger } from '../platform_impl/chat/ChatEpisodeStore.ets';
 import { projectEpisodeLedger } from '@amber/chat-domain';
 import type { WebMountParityToolsDeps } from '../platform_impl/WebMountParityTools.ets';
@@ -60,6 +60,11 @@ export interface ConversationToolCompositionPorts {
     createWebMountAdvancedTools: (deps: WebMountAdvancedToolsDeps) => AgentTool[];
     getHttpClient: () => HttpClient;
     compressProvider: (seed: PreparedConversationSeed) => ChatStreamProvider;
+    createBotTools?: (conversationId: string, currentHop: number) => AgentTool[];
+    mutateStoredConversation?: (
+        conversationId: string,
+        update: (latest: Conversation) => Conversation | null,
+    ) => Promise<Conversation | null>;
 }
 export const createConversationToolComposition = (ports: ConversationToolCompositionPorts): ConversationRunToolPorts => {
     // E12(goal):主模型选择器 — 同一 parent runtime API/身份,只许选有限候选 ID 或 handback
@@ -326,7 +331,47 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             ...seed.agentTaskTools,
             ports.getPermissionsStatusTool(), ports.createJevStatusTool(), ...seed.agentCronTools,
             createRunPlanUpdateTool(), createHealthSummaryTool(createEntryHealthReadPort()),
-            ...ports.createSoulTools(),
+            ...ports.createSoulTools().filter((t: AgentTool): boolean =>
+                seed.specialistBot === null || seed.specialistBot === undefined || t.name !== 'agent_soul_update'),
+            ...(ports.createBotTools !== undefined
+                ? ports.createBotTools(ctx.conversationId, extractRelayHopFromMessages(currentMessages(conversation)))
+                : []),
+            createMessageReactionTool(async (targetMessageId: string | null, emoji: string | null): Promise<LocalMessageReactionResult> => {
+                let outcome: LocalMessageReactionResult = {
+                    applied: false,
+                    messageId: null,
+                    emoji,
+                    changed: false,
+                    error: 'message_not_found',
+                };
+                const mutate = ports.mutateStoredConversation;
+                if (mutate !== undefined) {
+                    await mutate(ctx.conversationId, (latest: Conversation): Conversation | null => {
+                        const res = applyLocalAgentReactionToConversation(latest, targetMessageId, emoji, Date.now());
+                        outcome = {
+                            applied: res.applied,
+                            messageId: res.messageId,
+                            emoji: res.emoji,
+                            changed: res.changed,
+                            error: res.error,
+                        };
+                        return res.applied && res.changed ? res.conversation : null;
+                    });
+                } else {
+                    await ctx.mutateConversation((latest: Conversation): Conversation | null => {
+                        const res = applyLocalAgentReactionToConversation(latest, targetMessageId, emoji, Date.now());
+                        outcome = {
+                            applied: res.applied,
+                            messageId: res.messageId,
+                            emoji: res.emoji,
+                            changed: res.changed,
+                            error: res.error,
+                        };
+                        return res.applied && res.changed ? res.conversation : null;
+                    });
+                }
+                return outcome;
+            }),
             ...(localOptions.indexOf('clipboard') >= 0 ? [createClipboardTool(createEntryClipboardPort())] : []),
             ...createPersonalContextTools({
                 port: createEntryPersonalContextPort(),

@@ -151,6 +151,7 @@ export interface ChatCloudDialoguePorts {
   onMemoryRev?: (memoryRev: number, connection: MacGatewayConnection) => void;
   onCloudSuggestionEligible?: (events: CloudDialogueEvent[], replyId: string, conversationId: string) => void;
   onRequestRevision?: (prompt: string, card: CloudDialogueCardModel) => void;
+  isSpecialistBotConversation?: (conversationId: string) => boolean;
 }
 
 export const formatCloudInputStateBadge = (
@@ -288,7 +289,14 @@ export class ChatCloudDialogueSession {
     });
   }
 
+  isCurrentConversationSpecialistBot(): boolean {
+    if (this.ports === null || this.ports.isSpecialistBotConversation === undefined) return false;
+    const convId: string = this.ports.currentConversation()?.id ?? '';
+    return convId.length > 0 && this.ports.isSpecialistBotConversation(convId);
+  }
+
   isActiveMode(): boolean {
+    if (this.isCurrentConversationSpecialistBot()) return false;
     return this.enabled && this.paired && this.connection !== null;
   }
 
@@ -1992,8 +2000,11 @@ export class ChatCloudDialogueSession {
         ? { conversationId: owner, originLedgerId: resolvedLedgerId, eventId: ev.id }
         : undefined;
       const folded: MessageReactions | undefined = projectFoldedReactionsForTarget(this.foldedReactions, originRef);
+      const eventCreatedAtMs: number | undefined = typeof ev.createdAtMs === 'number' && Number.isFinite(ev.createdAtMs) && ev.createdAtMs > 0
+        ? Math.floor(ev.createdAtMs)
+        : undefined;
       await this.appendOrUpdateConversationMessage(
-        owner, msgId, 'assistant', ev.text, meta, remoteSource, originRef, ev.replyTo ?? undefined, folded,
+        owner, msgId, 'assistant', ev.text, meta, remoteSource, originRef, ev.replyTo ?? undefined, folded, eventCreatedAtMs,
       );
       if (!isAck && !isProactive) this.emitSuggestionEvent(ev, owner);
       return;
@@ -2070,8 +2081,11 @@ export class ChatCloudDialogueSession {
         ? { conversationId: owner, originLedgerId: resolvedLedgerId, eventId: ev.id }
         : undefined;
       const folded: MessageReactions | undefined = projectFoldedReactionsForTarget(this.foldedReactions, originRef);
+      const resultCreatedAtMs: number | undefined = typeof ev.createdAtMs === 'number' && Number.isFinite(ev.createdAtMs) && ev.createdAtMs > 0
+        ? Math.floor(ev.createdAtMs)
+        : undefined;
       await this.appendOrUpdateConversationMessage(
-        owner, msgId, 'assistant', body, meta, remoteSource, originRef, ev.replyTo ?? undefined, folded,
+        owner, msgId, 'assistant', body, meta, remoteSource, originRef, ev.replyTo ?? undefined, folded, resultCreatedAtMs,
       );
       if (finalStatus === 'completed') this.emitSuggestionEvent(ev, owner);
     }
@@ -2260,6 +2274,7 @@ export class ChatCloudDialogueSession {
     originRef?: MessageOriginRef,
     replyTo?: MessageReplyTo,
     foldedReactions?: MessageReactions,
+    createdAtMs?: number,
   ): Promise<void> {
     if (this.ports === null) return;
     if (convId.length === 0) return;
@@ -2300,10 +2315,13 @@ export class ChatCloudDialogueSession {
       }
       appendedNew = true;
       const newParts: UIMessagePart[] = [{ type: 'text', text: text, metadata: metadata }];
+      const createdAtIso: string = typeof createdAtMs === 'number' && Number.isFinite(createdAtMs) && createdAtMs > 0
+        ? new Date(Math.floor(createdAtMs)).toISOString()
+        : nowIso();
       const createdMsg: UIMessage = makeUIMessage(role, newParts, {
         id: messageId,
-        createdAt: nowIso(),
-        finishedAt: role === 'assistant' ? nowIso() : null,
+        createdAt: createdAtIso,
+        finishedAt: role === 'assistant' ? createdAtIso : null,
         modelId: role === 'assistant' ? (remoteSource === 'mac' ? 'mac-gateway' : 'cloud-gateway') : null,
         originRef: originRef,
         replyTo: replyTo,

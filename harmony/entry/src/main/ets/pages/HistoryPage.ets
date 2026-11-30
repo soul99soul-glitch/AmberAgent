@@ -11,16 +11,17 @@
 import { router } from '@kit.ArkUI';
 import { promptAction } from '@kit.ArkUI';
 import { fileIo, picker } from '@kit.CoreFileKit';
-import type { ConversationSummary, Conversation, UIMessage } from '@amber/chat-domain';
+import type { ConversationSummary, Conversation, MessageSearchHit, UIMessage } from '@amber/chat-domain';
 import { currentMessages, toText } from '@amber/chat-domain';
 import { getChatRepository } from '../di/AppContainer.ets';
 import {
-  BG, INK3, ACCENT, LINE, SURFACE, BODY2, lineHeightForSize, MOTION_OVERLAY,
+  BG, INK, INK2, INK3, ACCENT, LINE, SURFACE, BODY2, META, lineHeightForSize, MOTION_OVERLAY,
 } from '../design/tokens.ets';
-import { FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD } from '../design/fonts.ets';
+import { FONT_SANS, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD } from '../design/fonts.ets';
 import {
   CenteredTitleBar, PlainSection, CardGroup, CardRow, PageSpacer,
 } from '../components/PageTemplate.ets';
+import { Icon } from '../components/ui/Icon.ets';
 
 interface HistoryGroup {
   date: string;
@@ -40,12 +41,15 @@ interface ExportEntry {
 struct HistoryPage {
   @StorageProp('themeEpoch') themeEpoch: number = 0; // 主题重建订阅(勿删):epoch 递增即重读令牌
   @State groups: HistoryGroup[] = [];
+  @State messageHits: MessageSearchHit[] = [];
+  @State searchText: string = '';
   @State loaded: boolean = false;
   // 多选导出
   @State selecting: boolean = false;
   @State selectedIds: string[] = [];
   // aboutToAppear 与首次 onPageShow 都会触发 reload,首屏只加载一次
   private firstShowDone: boolean = false;
+  private reloadSeq: number = 0;
 
   aboutToAppear(): void {
     this.reload();
@@ -59,8 +63,14 @@ struct HistoryPage {
     }
   }
 
-  private reload(): void {
-    getChatRepository().list().then((list: ConversationSummary[]): void => {
+  private reload(queryText: string = this.searchText): void {
+    const seq: number = ++this.reloadSeq;
+    const query: string = queryText.trim();
+    const request: Promise<ConversationSummary[]> = query.length > 0
+      ? getChatRepository().search(query)
+      : getChatRepository().list();
+    request.then((list: ConversationSummary[]): void => {
+      if (seq !== this.reloadSeq) return;
       const sorted: ConversationSummary[] = list.slice().sort(
         (a: ConversationSummary, b: ConversationSummary): number =>
           b.updateAt.localeCompare(a.updateAt),
@@ -82,7 +92,18 @@ struct HistoryPage {
       }
       this.groups = acc;
       this.loaded = true;
-    }).catch((): void => { this.loaded = true; });
+    }).catch((): void => {
+      if (seq === this.reloadSeq) this.loaded = true;
+    });
+    if (query.length > 0) {
+      getChatRepository().searchMessages(query, 20).then((hits: MessageSearchHit[]): void => {
+        if (seq === this.reloadSeq) this.messageHits = hits;
+      }).catch((): void => {
+        if (seq === this.reloadSeq) this.messageHits = [];
+      });
+    } else {
+      this.messageHits = [];
+    }
   }
 
   private localDateOf(iso: string): string {
@@ -213,17 +234,49 @@ struct HistoryPage {
       // 主题纪元重挂载(勿拆):epoch 变化 → 整页子树销毁重建,全量重读令牌
       ForEach([this.themeEpoch], (_e: number): void => {
       CenteredTitleBar({
-        title: '历史记录',
+        title: '历史会话存档',
         actionText: this.selecting ? '取消' : '选择',
         onAction: (): void => { this.toggleSelecting(); },
       })
 
-      if (this.loaded && this.groups.length === 0) {
+      // 搜索栏：支持按标题与消息内容检索全部历史会话
+      Row({ space: 8 }) {
+        Icon({ name: 'search', iconSize: 14, color: INK3 })
+        TextInput({ text: this.searchText, placeholder: '搜索历史会话与消息内容' })
+          .fontSize(14)
+          .fontColor(INK)
+          .placeholderColor(INK3)
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .layoutWeight(1)
+          .onChange((value: string): void => {
+            this.searchText = value;
+            this.reload(value);
+          })
+        if (this.searchText.length > 0) {
+          Icon({ name: 'close', iconSize: 12, color: INK3 })
+            .padding(4)
+            .onClick((): void => {
+              this.searchText = '';
+              this.reload('');
+            })
+        }
+      }
+      .width('calc(100% - 32vp)')
+      .height(40)
+      .margin({ left: 16, right: 16, top: 8, bottom: 4 })
+      .padding({ left: 14, right: 10 })
+      .borderRadius(14)
+      .backgroundColor(SURFACE)
+      .border({ width: 0.75, color: LINE })
+      .alignItems(VerticalAlign.Center)
+
+      if (this.loaded && this.groups.length === 0 && this.messageHits.length === 0) {
         Column() {
-          Text('暂无历史')
+          Text(this.searchText.trim().length > 0 ? '未找到匹配会话' : '暂无历史')
             .fontSize(15).fontWeight(600).lineHeight(lineHeightForSize(15))
             .fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK3)
-          Text('对话记录会按日期归档在这里')
+          Text(this.searchText.trim().length > 0 ? '换个关键词试试' : '对话记录会按日期归档在这里')
             .fontSize(13).lineHeight(lineHeightForSize(13))
             .fontFamily(FONT_SANS_MEDIUM).fontColor(INK3)
             .margin({ top: 8 })
@@ -243,6 +296,50 @@ struct HistoryPage {
               .width('100%')
             }
           }, (g: HistoryGroup): string => g.date)
+          if (this.messageHits.length > 0) {
+            ListItem() {
+              Column() {
+                PlainSection({ label: `消息命中 · ${this.messageHits.length}` })
+                Column() {
+                  ForEach(this.messageHits, (hit: MessageSearchHit, idx: number): void => {
+                    Column({ space: 3 }) {
+                      Text(hit.conversationTitle.length > 0 ? hit.conversationTitle : '未命名会话')
+                        .fontSize(BODY2)
+                        .fontWeight(FontWeight.Medium)
+                        .fontFamily(FONT_SANS)
+                        .fontColor(INK)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(hit.snippet)
+                        .fontSize(META)
+                        .fontFamily(FONT_SANS)
+                        .fontColor(INK2)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .width('100%')
+                    .alignItems(HorizontalAlign.Start)
+                    .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+                    .onClick((): void => {
+                      const params: Record<string, string> = {};
+                      params['conversationId'] = hit.conversationId;
+                      router.pushUrl({ url: 'pages/ChatPage', params: params });
+                    })
+                    if (idx < this.messageHits.length - 1) {
+                      Divider().color(LINE).strokeWidth(0.5).margin({ left: 16 })
+                    }
+                  }, (hit: MessageSearchHit, idx: number): string => `${hit.conversationId}-${idx}`)
+                }
+                .width('calc(100% - 32vp)')
+                .margin({ left: 16, right: 16 })
+                .borderRadius(18)
+                .backgroundColor(SURFACE)
+                .border({ width: 0.75, color: LINE })
+                .clip(true)
+              }
+              .width('100%')
+            }
+          }
           ListItem() {
             PageSpacer()
           }

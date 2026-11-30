@@ -26,6 +26,7 @@ export struct ChatMessageAvatar {
   @Prop showModelName: boolean = true;
   @Prop showModelIcon: boolean = false;
   @Prop isAssistantContinuation: boolean = false;
+  @Prop senderDisplayNameOverride: string = '';
   @State cursorOn: boolean = true;
   private blinkTimer: number = -1;
 
@@ -73,9 +74,12 @@ export struct ChatMessageAvatar {
     return '';
   }
 
-  // C-SOUL-V1 + 跨端云端统一规范: 仅在回合首条显示当前角色名，按来源标注本机 / ·云端 / ·Mac
+  // C-SOUL-V1 + 跨端云端统一规范: 仅在回合首条显示当前角色名，专职 Bot 会话使用 Bot 名称
   private modelLabel(): string {
-    return formatAssistantSenderLabel(this.agentSoulDisplayName, this.message);
+    const name: string = this.senderDisplayNameOverride.trim().length > 0
+      ? this.senderDisplayNameOverride.trim()
+      : this.agentSoulDisplayName;
+    return formatAssistantSenderLabel(name, this.message);
   }
 
   build(): void {

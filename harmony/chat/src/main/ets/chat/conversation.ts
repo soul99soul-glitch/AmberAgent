@@ -130,8 +130,14 @@ export const updateCurrentMessages = (conv: Conversation, messages: UIMessage[])
     if (matchedIdx >= 0) {
       const existingNode: MessageNode = existingNodes[matchedIdx];
       const existingMsgIdx: number = existingNode.messages.findIndex((m: UIMessage): boolean => m.id === message.id);
+      const existingMsg: UIMessage | undefined = existingMsgIdx >= 0 ? existingNode.messages[existingMsgIdx] : undefined;
+      const mergedMessage: UIMessage = existingMsg !== undefined
+        && existingMsg.reactions !== undefined
+        && message.reactions === undefined
+        ? { ...message, reactions: existingMsg.reactions }
+        : message;
       if (existingMsgIdx >= 0
-        && existingNode.messages[existingMsgIdx] === message
+        && existingMsg === mergedMessage
         && existingNode.selectIndex === existingMsgIdx) {
         newNodes.push(existingNode);
         if (matchedIdx !== i) anyNodeChanged = true;
@@ -139,10 +145,10 @@ export const updateCurrentMessages = (conv: Conversation, messages: UIMessage[])
         const updatedMessages: UIMessage[] = [...existingNode.messages];
         let nextSelectIndex: number = existingNode.selectIndex;
         if (existingMsgIdx >= 0) {
-          updatedMessages[existingMsgIdx] = message;
+          updatedMessages[existingMsgIdx] = mergedMessage;
           nextSelectIndex = existingMsgIdx;
         } else {
-          updatedMessages.push(message);
+          updatedMessages.push(mergedMessage);
           nextSelectIndex = updatedMessages.length - 1;
         }
         newNodes.push({ ...existingNode, messages: updatedMessages, selectIndex: nextSelectIndex });

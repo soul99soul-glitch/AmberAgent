@@ -54,6 +54,8 @@ const RESIDENT_EXACT_TOOLS: string[] = [
   'provider_list', 'provider_configure', 'provider_models', 'settings_set_model_slot',
   // Agent Soul persona tools must always stay resident in main chat without tool_search.
   'agent_soul_get', 'agent_soul_update',
+  // Specialist Bot collaboration & local bubble reaction tools stay always resident.
+  'bot_create', 'bot_list', 'bot_send_message', 'react_to_message',
 ];
 
 const RESIDENT_CONTEXT_TOOLS: string[] = [

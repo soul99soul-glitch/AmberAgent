@@ -26,6 +26,14 @@ import {
 
 const SPRITE_MODES: AmberPersonaMood[] = ['idle', 'running', 'needs_input', 'blocked'];
 
+// 模块级同步像素缓存：切到专职 Bot 再切回主头像时，首帧直接复用已解码 PixelMap，避免闪现默认头像。
+class DecodedStaticAvatarCache {
+  uri: string = '';
+  pixelMap: image.PixelMap | null = null;
+}
+
+const staticAvatarCache: DecodedStaticAvatarCache = new DecodedStaticAvatarCache();
+
 @Component
 export struct AmberPersonaMedallion {
   @StorageProp('themeEpoch') themeEpoch: number = 0;
@@ -49,12 +57,14 @@ export struct AmberPersonaMedallion {
   @State private pulseOpacity: number = 0.35;
   @State private frameIndex: number = 0;
   @State private spriteReady: boolean = false;
+  @State private staticAvatarReady: boolean = false;
 
   private frameStep: number = 0;
   private frameTimer: number = -1;
   private pulsePhase: boolean = false;
   private loadedSpriteUri: string = '';
   private spriteGeneration: number = 0;
+  private staticLoadGeneration: number = 0;
   // row-major 4x4: index = row * 4 + col
   private spritePixelMaps: image.PixelMap[] = [];
   private canvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
@@ -184,12 +194,14 @@ export struct AmberPersonaMedallion {
   }
 
   onAvatarUriChanged(): void {
+    this.syncStaticAvatarCacheAsync();
     this.reloadSpriteSheetAsync();
     this.syncAnimationTimer();
   }
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.syncStaticAvatarCacheAsync();
     this.reloadSpriteSheetAsync();
     this.syncAnimationTimer();
   }
@@ -199,7 +211,50 @@ export struct AmberPersonaMedallion {
     this.canvasReady = false;
     this.stopTimer();
     this.spriteGeneration += 1;
+    this.staticLoadGeneration += 1;
     this.releaseSpriteFrames();
+  }
+
+  private cachedStaticAvatarPixelMap(): image.PixelMap | null {
+    const uri: string = this.activeAvatarUri();
+    if (uri.length === 0) return null;
+    if (staticAvatarCache.uri === uri && staticAvatarCache.pixelMap !== null) {
+      return staticAvatarCache.pixelMap;
+    }
+    return null;
+  }
+
+  private syncStaticAvatarCacheAsync(): void {
+    const sprite: boolean = this.previewPreset.length > 0 ? this.previewSpriteSheet : this.avatarSpriteStore;
+    const uri: string = sprite ? '' : this.activeAvatarUri();
+    if (uri.length === 0) {
+      this.staticAvatarReady = false;
+      return;
+    }
+    if (staticAvatarCache.uri === uri && staticAvatarCache.pixelMap !== null) {
+      this.staticAvatarReady = true;
+      return;
+    }
+    const gen: number = ++this.staticLoadGeneration;
+    this.decodeImageSource(uri).then(async (source: image.ImageSource | null): Promise<void> => {
+      if (source === null) return;
+      try {
+        const pm: image.PixelMap = await source.createPixelMap();
+        if (!this.mounted || gen !== this.staticLoadGeneration || this.activeAvatarUri() !== uri) {
+          try { await pm.release(); } catch (_e) {}
+          return;
+        }
+        const prev: image.PixelMap | null = staticAvatarCache.pixelMap;
+        staticAvatarCache.uri = uri;
+        staticAvatarCache.pixelMap = pm;
+        if (prev !== null && prev !== pm) {
+          try { prev.release().catch((): void => {}); } catch (_e) {}
+        }
+        this.staticAvatarReady = true;
+      } finally {
+        try { await source.release(); } catch (_e) {}
+      }
+    }).catch((): void => {});
   }
 
   private releaseSpriteFrames(): void {
@@ -453,12 +508,21 @@ export struct AmberPersonaMedallion {
             .height(this.medallionSize - 6)
             .borderRadius(999)
             .objectFit(ImageFit.Cover)
+            .syncLoad(true)
+        } else if (this.activeAvatarUri().length > 0 && this.staticAvatarReady && this.cachedStaticAvatarPixelMap() !== null) {
+          Image(this.cachedStaticAvatarPixelMap()!)
+            .width(this.medallionSize - 6)
+            .height(this.medallionSize - 6)
+            .borderRadius(999)
+            .objectFit(ImageFit.Cover)
+            .syncLoad(true)
         } else if (this.activeAvatarUri().length > 0) {
           Image(this.activeAvatarUri())
             .width(this.medallionSize - 6)
             .height(this.medallionSize - 6)
             .borderRadius(999)
             .objectFit(ImageFit.Cover)
+            .syncLoad(true)
         } else {
           Column()
             .width(this.medallionSize - 8)

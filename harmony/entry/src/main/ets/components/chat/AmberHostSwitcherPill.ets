@@ -16,11 +16,16 @@ export struct AmberHostSwitcherPill {
   @StorageProp('appBackgrounded') appBackgrounded: boolean = false;
   onOpenGatewaySettings: () => void = (): void => {};
 
+  private isSpecialistBot(): boolean {
+    return this.cloudDialogue.uiTick >= 0 && this.cloudDialogue.isCurrentConversationSpecialistBot();
+  }
+
   private isCloudActive(): boolean {
     return this.cloudDialogue.uiTick >= 0 && this.cloudDialogue.isActiveMode();
   }
 
   private handlePrimaryTap(): void {
+    if (this.isSpecialistBot()) return;
     if (!this.cloudDialogue.paired) {
       this.onOpenGatewaySettings();
       return;
@@ -84,13 +89,15 @@ export struct AmberHostSwitcherPill {
     })
     .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
-    .enabled(!this.cloudDialogue.switchingMode)
+    .enabled(!this.cloudDialogue.switchingMode && !this.isSpecialistBot())
     .onClick((): void => {
       this.handlePrimaryTap();
     })
     .bindContextMenu(this.HostMenu(), ResponseType.LongPress)
-    .accessibilityText(this.isCloudActive()
-      ? '当前为云端主对话，点按切换本机，长按打开宿主菜单'
-      : (this.cloudDialogue.paired ? '当前为本机对话，点按切换云端，长按打开宿主菜单' : '未配对云端网关，点按前往配对'))
+    .accessibilityText(this.isSpecialistBot()
+      ? '专职 Bot 使用本机执行，切回主对话可恢复原云端设置'
+      : (this.isCloudActive()
+        ? '当前为云端主对话，点按切换本机，长按打开宿主菜单'
+        : (this.cloudDialogue.paired ? '当前为本机对话，点按切换云端，长按打开宿主菜单' : '未配对云端网关，点按前往配对')))
   }
 }

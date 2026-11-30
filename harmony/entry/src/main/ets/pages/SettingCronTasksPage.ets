@@ -5,12 +5,15 @@
 //   entry AgentCronStore 持久化端口(AppContainer.getAgentCronManager)。
 
 import { promptAction } from '@kit.ArkUI';
-import type { AgentCronManager, AgentCronTask } from '@amber/chat-domain';
+import type { AgentCronManager, AgentCronTask, SpecialistBot } from '@amber/chat-domain';
 import {
   getAgentCronManager, isAgentCronExecutionAvailable,
 } from '../di/AppContainer.ets';
 import {
-  BG, SURFACE2, INK, INK3, INK4, LINE2, ACCENT, ERROR,
+  APP_STORAGE_SPECIALIST_BOTS_EPOCH, getSpecialistBotStore, hydrateSpecialistBotStore,
+} from '../platform_impl/SpecialistBotRuntime.ets';
+import {
+  BG, SURFACE2, INK, INK3, INK4, LINE2, ACCENT, ERROR, accentSoftBg,
   BODY, BODY2, META, MONO_SMALL, TEXT_STYLES,
 } from '../design/tokens.ets';
 import { FONT_MONO, FONT_SANS, FONT_SANS_SEMIBOLD } from '../design/fonts.ets';
@@ -22,16 +25,27 @@ import { Icon } from '../components/ui/Icon.ets';
 struct SettingCronTasksPage {
   @StorageProp('themeEpoch') themeEpoch: number = 0; // 主题重建订阅(勿删):epoch 递增即重读令牌
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  @StorageProp(APP_STORAGE_SPECIALIST_BOTS_EPOCH) botsEpoch: number = 0;
   @State tasks: AgentCronTask[] = [];
   @State loaded: boolean = false;
   private readonly executionAvailable: boolean = isAgentCronExecutionAvailable();
   private manager: AgentCronManager | null = null;
 
   aboutToAppear(): void {
+    hydrateSpecialistBotStore().catch((): void => {});
     getAgentCronManager().then((m: AgentCronManager): void => {
       this.manager = m;
       this.reload();
     }).catch((): void => { this.loaded = true; });
+  }
+
+  private targetBotBadge(t: AgentCronTask): string {
+    if (this.botsEpoch < 0) return '';
+    const botId: string = typeof t.targetBotId === 'string' ? t.targetBotId.trim() : '';
+    if (botId.length === 0) return '主对话';
+    const found: SpecialistBot | null = getSpecialistBotStore().findById(botId);
+    if (found !== null) return `${found.avatarEmoji} ${found.name}`;
+    return '主对话（原 Bot 已删）';
   }
 
   private reload(): void {
@@ -120,28 +134,38 @@ struct SettingCronTasksPage {
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
 
+          Row({ space: 6 }) {
+            Text(this.targetBotBadge(t))
+              .fontSize(11)
+              .fontFamily(FONT_SANS)
+              .fontColor(this.accentColorStore)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(999)
+              .backgroundColor(accentSoftBg(this.accentColorStore))
+              .maxLines(1)
+            Text(`下次 ${this.fmtTime(t.nextRunAtMs)}`)
+              .fontSize(11.5)
+              .fontFamily(FONT_SANS)
+              .fontColor(INK3)
+              .maxLines(1)
+            if (this.statusLabel(t).length > 0) {
+              Text(`· ${this.statusLabel(t)}`)
+                .fontSize(11.5)
+                .fontFamily(FONT_SANS)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(t.lastStatus === 'Failed' ? ERROR : INK3)
+                .maxLines(1)
+            }
+          }
+          .margin({ top: 4 })
+          .alignItems(VerticalAlign.Center)
+
           Row() {
             Row() {
               Text(t.cronExpression)
                 .fontSize(MONO_SMALL).fontWeight(FontWeight.Normal).lineHeight(TEXT_STYLES.meta.lineHeight)
-                .fontFamily(FONT_MONO).fontColor(INK3)
+                .fontFamily(FONT_MONO).fontColor(INK4)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(`下次 ${this.fmtTime(t.nextRunAtMs)}`)
-                .fontSize(MONO_SMALL).fontWeight(FontWeight.Normal).lineHeight(TEXT_STYLES.meta.lineHeight)
-                .fontFamily(FONT_MONO).fontColor(INK4).margin({ left: 10 })
-                .maxLines(1)
-              Text(`已跑 ${t.runCount} 次`)
-                .fontSize(MONO_SMALL).fontWeight(FontWeight.Normal).lineHeight(TEXT_STYLES.meta.lineHeight)
-                .fontFamily(FONT_MONO).fontColor(INK4).margin({ left: 10 })
-                .maxLines(1)
-              if (this.statusLabel(t).length > 0) {
-                Text(this.statusLabel(t))
-                  .fontSize(MONO_SMALL).fontWeight(FontWeight.Medium).lineHeight(TEXT_STYLES.meta.lineHeight)
-                  .fontFamily(FONT_MONO)
-                  .fontColor(t.lastStatus === 'Failed' ? ERROR : INK3)
-                  .margin({ left: 10 })
-                  .maxLines(1)
-              }
             }
             .layoutWeight(1).clip(true).alignItems(VerticalAlign.Center)
             // R17:运行中提供「停止本轮」入口(停当前生成;下一周期仍按计划保留)

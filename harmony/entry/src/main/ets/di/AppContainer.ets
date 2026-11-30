@@ -37,6 +37,7 @@ import { createEntryWeatherPort } from '../platform_impl/WeatherPort.ets';
 import { createWebMountParityTools } from '../platform_impl/WebMountParityTools.ets';
 import { createFeishuDocsTools } from '../platform_impl/FeishuDocsTools.ets';
 import { createSoulTools } from '../platform_impl/SoulTools.ets';
+import { getEntryBotCollaborationCoordinator } from '../platform_impl/SpecialistBotRuntime.ets';
 import { guardPage, createWebMountTools } from '../platform_impl/WebMountTools.ets';
 import { createWebMountAdvancedTools } from '../platform_impl/WebMountAdvancedTools.ets';
 import type { ProviderModelRuntime } from './ProviderModelRuntime.ets';
@@ -127,7 +128,9 @@ const cron: CronRuntime = createCronRuntime({
     ensureSearchSdk: ensureSearchSdk,
     initMcpManager: capabilities.initMcpManager,
     getMcpManager: capabilities.getMcpManager,
-    getAgentTaskStore: tasks.getAgentTaskStore
+    getAgentTaskStore: tasks.getAgentTaskStore,
+    mutateStoredConversation: (conversationId: string, update: (latest: Conversation) => Conversation | null): Promise<Conversation | null> =>
+        getConversationRunService().mutateStoredConversation(conversationId, update),
 });
 const subAgents: SubAgentRuntime = createSubAgentRuntime({
     getChatKvStore: resources.getChatKvStore,
@@ -350,7 +353,17 @@ const createConversationExecution = (): ConversationRunExecution => {
         guardPage: guardPage,
         createWebMountAdvancedTools: createWebMountAdvancedTools,
         getHttpClient: (): HttpClient => resources.getAppContainer().httpClient,
-        compressProvider: (seed: PreparedConversationSeed): ChatStreamProvider => buildConversationCompressProvider(seed, turnPorts)
+        compressProvider: (seed: PreparedConversationSeed): ChatStreamProvider => buildConversationCompressProvider(seed, turnPorts),
+        createBotTools: (conversationId: string, currentHop: number): AgentTool[] =>
+            getEntryBotCollaborationCoordinator({
+                kv: getChatKvStore(),
+                repository: getChatRepository(),
+                getAssistants: getChatAssistants,
+                getRunService: getConversationRunService,
+                getTaskRunner: getConversationTaskRunner,
+            }).createToolsForConversation(conversationId, currentHop),
+        mutateStoredConversation: (conversationId: string, update: (latest: Conversation) => Conversation | null): Promise<Conversation | null> =>
+            getConversationRunService().mutateStoredConversation(conversationId, update),
     });
     return {
         prepareSeed: (conversation: Conversation): Promise<PreparedConversationSeed> => prepareConversationSeed(conversation, preparation),

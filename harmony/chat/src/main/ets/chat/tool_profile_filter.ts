@@ -28,6 +28,10 @@ export const PROFILE_MINIMAL_TOOLS: readonly string[] = Object.freeze([
   'conversation_context_status',
   'agent_soul_get',
   'agent_soul_update',
+  'bot_create',
+  'bot_list',
+  'bot_send_message',
+  'react_to_message',
   'episode_recall',
 ]);
 

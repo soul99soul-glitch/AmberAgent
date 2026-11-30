@@ -1,15 +1,16 @@
 // MessageInteractionParts.ets — M3 气泡引用卡片、表情反应角标与输入框引用草稿条（ArkTS V1）
 
 import type {
-  ComposerReplyDraft, MessageReactions, MessageReplyTo,
+  ComposerReplyDraft, GroupedReactionBadge, MessageReactions, MessageReplyTo,
 } from '@amber/chat-domain';
 import {
-  describeMessageReactionsAccessibility, LOCAL_ORIGIN_LEDGER_ID,
+  describeMessageReactionsAccessibility, groupMessageReactions, LOCAL_ORIGIN_LEDGER_ID,
 } from '@amber/chat-domain';
 import {
-  ACCENT, accentSoftBg, ERROR, ERROR_BG, INK, INK2, INK3, LABEL, LINE, META, SURFACE, SURFACE2,
+  ACCENT, accentSoftBg, BG, ERROR, ERROR_BG, HOME_GLASS_SHADOW, INK, INK2, INK3, LABEL, LINE, META, SURFACE, SURFACE2,
 } from '../../design/tokens.ets';
 import { FONT_SANS } from '../../design/fonts.ets';
+import { APP_STORAGE_SOUL_AVATAR_URI } from '../../platform_impl/AgentSoulSync.ets';
 import { Icon } from '../ui/Icon.ets';
 
 @Component
@@ -104,11 +105,15 @@ export struct MessageReactionBadges {
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @StorageProp('reduceMotion') reduceMotion: boolean = false;
+  @StorageProp('darkMode') darkMode: boolean = false;
+  @StorageProp(APP_STORAGE_SOUL_AVATAR_URI) avatarUriStore: string = '';
   @Prop reactions: MessageReactions;
   @Prop isUserBubble: boolean = false;
   @Prop canReact: boolean = true;
   @Prop animateArrival: boolean = false;
   @Prop agentDisplayName: string = 'Amber';
+  @Prop specialistBotEmoji: string = '';
+  @Prop overlappingBubble: boolean = true;
   onToggleUserReaction: (emoji: string | null) => void = (_e: string | null): void => {};
   onAnimationConsumed: () => void = (): void => {};
 
@@ -135,47 +140,90 @@ export struct MessageReactionBadges {
     return clean.length > 0 ? clean : 'Amber';
   }
 
+  private agentInitial(): string {
+    const clean: string = this.agentShortName();
+    return Array.from(clean)[0]?.toUpperCase() ?? 'A';
+  }
+
+  @Builder
+  private AgentMiniAvatar(): void {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.specialistBotEmoji.trim().length > 0) {
+        Text(this.specialistBotEmoji.trim())
+          .fontSize(9.5)
+          .maxLines(1)
+      } else if (this.avatarUriStore.trim().length > 0) {
+        Image(this.avatarUriStore.trim())
+          .width(16)
+          .height(16)
+          .borderRadius(999)
+          .objectFit(ImageFit.Cover)
+      } else {
+        Text(this.agentInitial())
+          .fontSize(9)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.accentColorStore)
+      }
+    }
+    .width(16)
+    .height(16)
+    .borderRadius(999)
+    .clip(true)
+    .backgroundColor(accentSoftBg(this.accentColorStore))
+    .border({ width: 0.5, color: LINE })
+  }
+
   build(): void {
     Row({ space: 6 }) {
-      if (this.reactions.agent !== undefined && this.reactions.agent.emoji.length > 0) {
+      ForEach(groupMessageReactions(this.reactions), (group: GroupedReactionBadge): void => {
         Row({ space: 4 }) {
-          Text(this.reactions.agent.emoji)
+          Text(group.emoji)
             .fontSize(13)
-          Text(this.agentShortName())
-            .fontSize(11)
-            .fontColor(INK3)
-            .fontFamily(FONT_SANS)
-            .maxLines(1)
+          if (group.hasAgent) {
+            this.AgentMiniAvatar()
+          }
+          if (group.count > 1) {
+            Text(`${group.count}`)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(group.hasUser ? this.accentColorStore : INK3)
+              .fontFamily(FONT_SANS)
+          }
         }
-        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-        .backgroundColor(SURFACE)
+        .padding({
+          left: 7,
+          right: group.hasAgent && group.count <= 1 ? 5 : 7,
+          top: 3,
+          bottom: 3,
+        })
+        .backgroundColor(group.hasUser ? accentSoftBg(this.accentColorStore) : SURFACE)
         .borderRadius(999)
-        .border({ width: 0.75, color: LINE })
-        .accessibilityText(`${this.agentShortName()} 对这条消息回应了 ${this.reactions.agent.emoji}`)
-      }
-
-      if (this.reactions.user !== undefined && this.reactions.user.emoji.length > 0) {
-        Row({ space: 4 }) {
-          Text(this.reactions.user.emoji)
-            .fontSize(13)
-          Text('你')
-            .fontSize(11)
-            .fontColor(this.accentColorStore)
-            .fontFamily(FONT_SANS)
-        }
-        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-        .backgroundColor(accentSoftBg(this.accentColorStore))
-        .borderRadius(999)
-        .border({ width: 0.75, color: this.accentColorStore })
-        .accessibilityText(`你对这条消息回应了 ${this.reactions.user.emoji}${this.canReact ? '，轻点可撤回' : ''}`)
+        .border({
+          width: this.overlappingBubble ? 1.5 : 0.75,
+          color: this.overlappingBubble ? BG : (group.hasUser ? this.accentColorStore : LINE),
+        })
+        .shadow(this.overlappingBubble && !this.darkMode
+          ? { radius: 6, color: HOME_GLASS_SHADOW, offsetY: 1.5 }
+          : { radius: 0, color: Color.Transparent })
+        .accessibilityText(group.hasUser && group.hasAgent
+          ? `你和${this.agentShortName()}都回应了 ${group.emoji}`
+          : (group.hasAgent
+            ? `${this.agentShortName()} 对这条消息回应了 ${group.emoji}`
+            : `你对这条消息回应了 ${group.emoji}${this.canReact ? '，轻点可撤回' : ''}`))
         .onClick((): void => {
-          if (this.canReact) {
+          if (group.hasUser && this.canReact) {
             this.onToggleUserReaction(null);
           }
         })
-      }
+      }, (g: GroupedReactionBadge): string => `${g.emoji}-${g.hasUser ? 1 : 0}-${g.hasAgent ? 1 : 0}-${g.count}`)
     }
-    .margin({ top: 4 })
+    .margin({
+      top: this.overlappingBubble ? (this.isUserBubble ? -12 : -10) : 4,
+      right: this.overlappingBubble && this.isUserBubble ? 10 : 0,
+      left: this.overlappingBubble && !this.isUserBubble ? 10 : 0,
+      bottom: 2,
+    })
+    .zIndex(2)
     .opacity(this.themeEpoch >= 0 ? this.pillOpacity : this.pillOpacity)
     .scale({ x: this.pillScale, y: this.pillScale })
     .accessibilityText(describeMessageReactionsAccessibility(this.reactions, this.agentDisplayName))

@@ -66,6 +66,7 @@ export struct ChatTimelineMessageItem {
   @Prop animatedReactionMessageIds: string[] = [];
   @Prop canReactToMessage: boolean = true;
   @Prop agentDisplayName: string = 'Amber';
+  @Prop specialistBotEmoji: string = '';
   onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
   onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
   onReactionAnimationConsumed: (messageId: string) => void = (_id: string): void => {};
@@ -212,6 +213,7 @@ export struct ChatTimelineMessageItem {
         animateReaction: this.animatedReactionMessageIds.indexOf(this.item.message.id) >= 0,
         canReact: this.canReactToMessage,
         agentDisplayName: this.agentDisplayName,
+        specialistBotEmoji: this.specialistBotEmoji,
         onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.onLocateReplyTarget(reply),
         onToggleUserReaction: (emoji: string | null): void => { this.onToggleUserReaction(this.item.row, emoji); },
         onReactionAnimationConsumed: (): void => { this.onReactionAnimationConsumed(this.item.message.id); },

@@ -1609,11 +1609,14 @@ export {
   mergeReactionsWithFolded, applyReactionToUIMessage,
   applyFoldedReactionsToConversation, markReplyTargetsUnavailableInConversation,
   findLoadedMessageIndexByReplyTo, describeMessageReactionsAccessibility,
+  groupMessageReactions, applyLocalAgentReactionToConversation,
+  preserveExistingReactionsOnConversation,
 } from './chat/message_interactions.ts';
 export type {
   ComposerReplyDraft, ReplyDraftValidation, FoldedReactionSlot,
   FoldedReactionEntry, FoldReactionResult, ApplyReactionMessageResult,
-  ApplyFoldedReactionsConversationResult,
+  ApplyFoldedReactionsConversationResult, GroupedReactionBadge,
+  ApplyLocalAgentReactionOutcome,
 } from './chat/message_interactions.ts';
 
 export {
@@ -1636,3 +1639,47 @@ export { buildPersonaStatusPrompt, cleanPersonaStatus, PersonaStatusRequest,
   PERSONA_STATUS_MAX_TOKENS, PERSONA_STATUS_TEMPERATURE,
   PERSONA_STATUS_TIMEOUT_MS, PERSONA_STATUS_APPEND_DEBOUNCE_MS,
   PERSONA_STATUS_STREAM_MAX_CHARS } from './chat/persona_status.ts';
+
+export {
+  DEFAULT_SPECIALIST_BOT_EMOJI, SPECIALIST_BOT_MAX_NAME_LENGTH,
+  SPECIALIST_BOT_MAX_TAGLINE_LENGTH, SPECIALIST_BOT_MAX_INSTRUCTIONS_LENGTH,
+  SPECIALIST_BOT_MAX_PREVIEW_LENGTH,
+  isReservedMainBotName, normalizeSpecialistBotEmoji, sanitizeSpecialistBotPreview,
+  serializeSpecialistBotsEnvelope, parseSpecialistBotsEnvelope,
+  SpecialistBotStore, buildSpecialistBotSystemPrompt,
+} from './chat/specialist_bot.ts';
+export type {
+  SpecialistBot, SpecialistBotCreateInput, SpecialistBotUpdateInput,
+  RecordIncomingReplyInput, SpecialistBotPersistencePort, SpecialistBotStoreOptions,
+} from './chat/specialist_bot.ts';
+
+export {
+  BOT_CREATE_TOOL_NAME, BOT_LIST_TOOL_NAME, BOT_SEND_MESSAGE_TOOL_NAME,
+  BOT_COLLABORATION_TOOL_NAMES, CRON_SPECIALIST_BOT_ID_METADATA_KEY,
+  MAX_BOT_RELAY_HOPS, BOT_RELAY_HOP_METADATA_KEY, BOT_RELAY_FROM_ID_METADATA_KEY,
+  BOT_RELAY_FROM_NAME_METADATA_KEY,
+  PerTargetBotMessageDispatcher, extractRelayHopFromMessages,
+  BotCollaborationCoordinator,
+} from './chat/bot_collaboration_tools.ts';
+export type {
+  BotDispatchResult, BotRelayCompletion, BotMessageDispatcher,
+  BotCollaborationCoordinatorDeps,
+} from './chat/bot_collaboration_tools.ts';
+
+export {
+  REACT_TO_MESSAGE_TOOL_NAME, createMessageReactionTool,
+} from './chat/message_reaction_tool.ts';
+export type { LocalMessageReactionResult } from './chat/message_reaction_tool.ts';
+
+export {
+  PROACTIVE_BRIDGE_MAX_MESSAGES, PROACTIVE_BRIDGE_MAX_PER_MESSAGE_CHARS,
+  PROACTIVE_BRIDGE_MAX_TOTAL_CHARS, PROACTIVE_BRIDGE_MAX_REPLY_CHARS,
+  formatRecentConversationContext, resolveCronRoutingTarget,
+  extractProactiveRunReplyText, isSilentProactiveReply,
+  formatProjectedProactiveMessage, deterministicLocalProactiveMessageId,
+  projectLocalProactiveResultToConversation,
+} from './chat/local_proactive_bridge.ts';
+export type {
+  CronRoutingTarget, ProjectLocalProactiveParams, ProjectLocalProactiveResult,
+} from './chat/local_proactive_bridge.ts';
+export type { AgentCronBotResolver } from './chat/agent_cron_tools.ts';

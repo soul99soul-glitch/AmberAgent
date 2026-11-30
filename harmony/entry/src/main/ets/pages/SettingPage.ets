@@ -166,8 +166,8 @@ struct SettingPage {
       onRowClick: (): void => { this.go('pages/SettingBackupPage'); } })
     CardRow({ label: '聊天记录存储', valueText: this.storageLabel, iconName: 'ph_files', plateStyle: 'accent',
       onRowClick: (): void => { this.go('pages/SettingFilesPage'); } })
-    // 历史/收藏在别处无入口(基准截图虽无此两行,鸿蒙不能静默丢功能)
-    CardRow({ label: '历史记录', iconName: 'ph_clockCounterClockwise', plateStyle: 'accent',
+    // 历史会话存档（原抽屉历史已收归设置，保留全部历史与搜索）
+    CardRow({ label: '历史会话存档', iconName: 'ph_clockCounterClockwise', plateStyle: 'accent',
       onRowClick: (): void => { this.go('pages/HistoryPage'); } })
     CardRow({ label: '收藏', iconName: 'ph_star', plateStyle: 'accent',
       onRowClick: (): void => { this.go('pages/FavoritePage'); } })

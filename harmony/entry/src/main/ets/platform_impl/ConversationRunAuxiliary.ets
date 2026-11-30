@@ -12,6 +12,7 @@ import type { DetachedConversationContext, PreparedConversationSeed } from './Co
 import { EntryAbortController } from './EntryAbortController.ets';
 import { systemLanguage } from './AgentRuntimePrefs.ets';
 import { beginConversationRun } from './ConversationRunGuard.ets';
+import { getSpecialistBotStore } from './SpecialistBotRuntime.ets';
 
 import type { MemoryReadRepository, ProviderSetting, TaskModelReference } from '@amber/chat-domain';
 import type { MemoryExtractionStoreOps } from './MemoryStore.ets';
@@ -323,9 +324,20 @@ export const completeConversationAuxiliary = (
       hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'conversation recap failed: %{public}s', error.message);
     });
   }
-  if (!ctx.seed.enableGenerationNotification || !(AppStorage.get<boolean>('appBackgrounded') ?? false)) return;
   const messages: UIMessage[] = currentMessages(finalized);
   const last: UIMessage | null = messages.length > 0 ? messages[messages.length - 1] : null;
+  if (last !== null && last.role === 'assistant') {
+    const replyPreview: string = toText(last).trim();
+    if (replyPreview.length > 0 && getSpecialistBotStore().findByConversationId(finalized.id) !== null) {
+      getSpecialistBotStore().recordIncomingReply({
+        conversationId: finalized.id,
+        preview: replyPreview,
+        timestampMs: Date.now(),
+        messageId: last.id,
+      }).catch((): void => {});
+    }
+  }
+  if (!ctx.seed.enableGenerationNotification || !(AppStorage.get<boolean>('appBackgrounded') ?? false)) return;
   const text: string = last === null ? '' : toText(last).slice(0, 50).trim();
   ports.notifyGenerationDone(ctx.seed.runtime.assistant.name, text);
 };

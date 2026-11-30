@@ -697,3 +697,39 @@ test('same-ID mirrored reaction events use their declared target ledger when no 
   await h.session.refreshConfigAndStart();
   assert.deepEqual(h.messages().map(m => m.reactions?.agent?.emoji), ['🎉', '❤️']);
 });
+
+test('proactive_message prefers server createdAtMs and Specialist Bot sessions stay local without altering main cloud host', async () => {
+  const serverMs = 1795800000000;
+  const events = [{
+    seq: 1,
+    id: 'proactive:morning-1',
+    conversationId: 'c1',
+    originLedgerId: 'cloud-main',
+    kind: 'proactive_message',
+    role: 'assistant',
+    text: '早报：今日天气晴',
+    createdAtMs: serverMs,
+  }];
+  const h = dialogueHarness(events);
+  h.session.ports.isSpecialistBotConversation = (id) => id === 'c2';
+  await h.session.refreshConfigAndStart();
+
+  // Historical proactive message uses server createdAtMs
+  assert.equal(h.messages('c1').length, 1);
+  assert.equal(h.messages('c1')[0].createdAt, new Date(serverMs).toISOString());
+  assert.equal(h.session.isActiveMode(), true);
+  assert.equal(h.session.activeExecutionTarget(), 'cloud');
+
+  // Switching to Specialist Bot forces local execution while preserving main enabled=true
+  h.owner = 'c2';
+  assert.equal(h.session.isCurrentConversationSpecialistBot(), true);
+  assert.equal(h.session.isActiveMode(), false);
+  assert.equal(h.session.activeExecutionTarget(), 'local');
+  assert.equal(h.session.enabled, true);
+
+  // Switching back to main conversation restores Cloud host
+  h.owner = 'c1';
+  assert.equal(h.session.isCurrentConversationSpecialistBot(), false);
+  assert.equal(h.session.isActiveMode(), true);
+  assert.equal(h.session.activeExecutionTarget(), 'cloud');
+});

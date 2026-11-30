@@ -244,6 +244,10 @@ const humanToolNameFallback = (toolName: string, inputObj: JsonObject | null): s
   }
   if (lower === 'agent_soul_get') return '正在查看形象设定';
   if (lower === 'agent_soul_update') return '正在更新形象设定';
+  if (lower === 'bot_create') return '正在创建专职小助手';
+  if (lower === 'bot_list') return '正在查看专职小助手';
+  if (lower === 'bot_send_message') return '正在转交专职小助手处理';
+  if (lower === 'react_to_message') return '正在回应表情';
   if (lower.startsWith('agent_task_') || lower.startsWith('task_') || lower.startsWith('cron_')) {
     return '正在安排任务';
   }
