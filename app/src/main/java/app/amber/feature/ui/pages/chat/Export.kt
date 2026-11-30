@@ -257,7 +257,12 @@ internal fun buildMarkdownExport(
         message.parts.forEach { part ->
             when (part) {
                 is UIMessagePart.Text -> {
-                    append(part.text)
+                    val cleanText = if (message.role == MessageRole.ASSISTANT) {
+                        app.amber.core.ai.stripAssistantBubbleSplitMarkers(part.text)
+                    } else {
+                        part.text
+                    }
+                    append(cleanText)
                     appendLine()
                 }
 
@@ -613,6 +618,7 @@ private fun ExportedChatMessage(
                                                 )
                                             }
                                         } else {
+                                            val cleanExportText = app.amber.core.ai.stripAssistantBubbleSplitMarkers(part.text)
                                             if (settings.displaySetting.showAssistantBubble) {
                                                 Card(
                                                     shape = MaterialTheme.shapes.medium,
@@ -621,13 +627,13 @@ private fun ExportedChatMessage(
                                                     )
                                                 ) {
                                                     MarkdownBlock(
-                                                        content = part.text,
+                                                        content = cleanExportText,
                                                         modifier = Modifier.padding(8.dp)
                                                     )
                                                 }
                                             } else {
                                                 MarkdownBlock(
-                                                    content = part.text,
+                                                    content = cleanExportText,
                                                 )
                                             }
                                         }

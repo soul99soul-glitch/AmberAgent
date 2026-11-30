@@ -131,7 +131,9 @@ class ChatRunPresenter(
             notificationId = generationDoneNotificationId(conversationId, runId),
         ) {
             title = senderName
-            content = messages.lastOrNull()?.toText()?.take(50)?.trim() ?: ""
+            content = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                messages.lastOrNull()?.toText().orEmpty(),
+            ).take(50).trim()
             autoCancel = true
             useDefaults = true
             category = NotificationCompat.CATEGORY_MESSAGE

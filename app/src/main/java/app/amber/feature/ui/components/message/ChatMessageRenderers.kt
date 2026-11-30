@@ -110,7 +110,7 @@ internal fun VirtualizedAssistantText(
                 val bubbleSegments = if (isPersonalAgentStage) {
                     remember(visualText) { splitConversationalAssistantBubbles(visualText) }
                 } else {
-                    listOf(visualText)
+                    listOf(app.amber.core.ai.stripAssistantBubbleSplitMarkers(visualText))
                 }
                 Column(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
@@ -139,10 +139,12 @@ internal fun VirtualizedAssistantText(
                 }
             } else {
                 AssistantMarkdownBlockOrWidgets(
-                    content = MessageRenderCache.visualRegexText(
-                        text = part.text,
-                        regexes = regexes,
-                        scope = AssistantAffectScope.ASSISTANT,
+                    content = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                        MessageRenderCache.visualRegexText(
+                            text = part.text,
+                            regexes = regexes,
+                            scope = AssistantAffectScope.ASSISTANT,
+                        ),
                     ),
                     streaming = false,
                     onClickCitation = handleClickCitation,

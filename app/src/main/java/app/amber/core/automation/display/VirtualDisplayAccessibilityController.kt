@@ -120,6 +120,25 @@ class VirtualDisplayAccessibilityController(
         return dispatchMotion(downTime, uptimeMillisProvider(), MotionEvent.ACTION_UP, x, y)
     }
 
+    private class SwipeMotionState(
+        val fromX: Float,
+        val fromY: Float,
+        val toX: Float,
+        val toY: Float,
+        val steps: Int,
+        val stepDelay: Long,
+        val downTime: Long,
+    ) {
+        var lastX: Float = fromX
+        var lastY: Float = fromY
+
+        fun advanceTo(step: Int) {
+            val fraction = step.toFloat() / steps.toFloat()
+            lastX = fromX + (toX - fromX) * fraction
+            lastY = fromY + (toY - fromY) * fraction
+        }
+    }
+
     override suspend fun swipe(
         fromX: Float,
         fromY: Float,
@@ -131,32 +150,42 @@ class VirtualDisplayAccessibilityController(
         val totalMs = durationMillis.coerceIn(80L, 2_000L)
         val steps = (totalMs / SWIPE_STEP_MS).toInt().coerceIn(4, 30)
         val stepDelay = (totalMs / steps).coerceAtLeast(8L)
-        val downTime = uptimeMillisProvider()
-        if (!dispatchMotion(downTime, downTime, MotionEvent.ACTION_DOWN, fromX, fromY)) {
+        val state = SwipeMotionState(
+            fromX = fromX,
+            fromY = fromY,
+            toX = toX,
+            toY = toY,
+            steps = steps,
+            stepDelay = stepDelay,
+            downTime = uptimeMillisProvider(),
+        )
+        if (!dispatchMotion(state.downTime, state.downTime, MotionEvent.ACTION_DOWN, state.fromX, state.fromY)) {
             return false
         }
-        var lastX = fromX
-        var lastY = fromY
-        try {
-            for (step in 1..steps) {
-                delay(stepDelay)
-                val fraction = step.toFloat() / steps.toFloat()
-                lastX = fromX + (toX - fromX) * fraction
-                lastY = fromY + (toY - fromY) * fraction
-                if (!canDispatch() || !dispatchMotion(downTime, uptimeMillisProvider(), MotionEvent.ACTION_MOVE, lastX, lastY)) {
-                    dispatchCancelQuietly(downTime, lastX, lastY)
-                    return false
-                }
-            }
+        val moved = try {
+            runSwipeMoveSteps(state)
         } catch (ce: CancellationException) {
-            dispatchCancelQuietly(downTime, lastX, lastY)
+            dispatchCancelQuietly(state.downTime, state.lastX, state.lastY)
             throw ce
         }
-        if (!canDispatch()) {
-            dispatchCancelQuietly(downTime, lastX, lastY)
+        if (!moved || !canDispatch()) {
+            dispatchCancelQuietly(state.downTime, state.lastX, state.lastY)
             return false
         }
-        return dispatchMotion(downTime, uptimeMillisProvider(), MotionEvent.ACTION_UP, toX, toY)
+        return dispatchMotion(state.downTime, uptimeMillisProvider(), MotionEvent.ACTION_UP, state.toX, state.toY)
+    }
+
+    private suspend fun runSwipeMoveSteps(state: SwipeMotionState): Boolean {
+        for (step in 1..state.steps) {
+            delay(state.stepDelay)
+            state.advanceTo(step)
+            if (!canDispatch() ||
+                !dispatchMotion(state.downTime, uptimeMillisProvider(), MotionEvent.ACTION_MOVE, state.lastX, state.lastY)
+            ) {
+                return false
+            }
+        }
+        return true
     }
 
     override fun setFocusedText(text: String): Boolean {

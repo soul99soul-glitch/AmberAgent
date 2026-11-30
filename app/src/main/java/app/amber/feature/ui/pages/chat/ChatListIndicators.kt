@@ -388,9 +388,9 @@ internal val InlineStatusLineHeightStyle = LineHeightStyle(
 /**
  * Minimum dwell duration for each single-line inline status message before transitioning
  * to a newly arrived status. Keeps rapid tool/phase/living-status bursts calm and readable
- * (at least 1s visible, with ~240ms reserved for the fade-out/fade-in handoff).
+ * (at least 3s visible before switching to the latest coalesced status).
  */
-internal const val InlineStatusMinUpdateIntervalMs = 1_200L
+internal const val InlineStatusMinUpdateIntervalMs = 3_000L
 
 /**
  * Pure leading+trailing throttle state machine for the single-line inline status label:

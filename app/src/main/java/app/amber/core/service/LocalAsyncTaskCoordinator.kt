@@ -1227,7 +1227,10 @@ class LocalAsyncTaskCoordinator(
         }
         task.executionJob?.cancel()
         runCatching { task.executionJob?.join() }
-        if (task.backgroundScreen) app.amber.feature.tools.SharedScreenDisplays.finish(task.taskId, "run_cancelled")
+        app.amber.feature.tools.SharedScreenDisplays.finish(task.taskId, "run_cancelled")
+        task.runId?.takeIf { it != task.taskId }?.let { activeRunId ->
+            app.amber.feature.tools.SharedScreenDisplays.finish(activeRunId, "run_cancelled")
+        }
         settleTaskMessagesInConversation(task, reason = "user_cancelled")
         finishConversationKeepAliveIfIdle(task.conversationId)
         refreshConversationSessionJob(task.conversationId)
@@ -1385,6 +1388,11 @@ class LocalAsyncTaskCoordinator(
             selectedFollowupByConversation.remove(task.conversationId.toString())
         }
         if (task.status.isTerminal) {
+            val finishReason = "task_${task.status.name.lowercase()}"
+            app.amber.feature.tools.SharedScreenDisplays.finish(task.taskId, finishReason)
+            task.runId?.takeIf { it != task.taskId }?.let { activeRunId ->
+                app.amber.feature.tools.SharedScreenDisplays.finish(activeRunId, finishReason)
+            }
             synchronized(slotLock) { pruneExcessTerminalTasksLocked(excludeTaskId = task.taskId) }
         }
         persistRecoverySnapshot()

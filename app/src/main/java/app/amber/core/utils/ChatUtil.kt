@@ -33,7 +33,7 @@ fun navigateToChatPage(
 }
 
 fun Context.copyMessageToClipboard(message: UIMessage) {
-    this.writeClipboardText(message.toText())
+    this.writeClipboardText(app.amber.core.ai.stripAssistantBubbleSplitMarkers(message.toText()))
 }
 
 /**
@@ -41,7 +41,7 @@ fun Context.copyMessageToClipboard(message: UIMessage) {
  * 总长超过 [maxLength] 时截断并加省略号. 无文本内容时返回空串.
  */
 fun UIMessage.toQuoteBlock(maxLength: Int = 200): String {
-    val text = toText().trim()
+    val text = app.amber.core.ai.stripAssistantBubbleSplitMarkers(toText()).trim()
     if (text.isEmpty()) return ""
     val truncated = if (text.length > maxLength) text.take(maxLength).trimEnd() + "…" else text
     return truncated.lineSequence().joinToString("\n") { "> $it" }

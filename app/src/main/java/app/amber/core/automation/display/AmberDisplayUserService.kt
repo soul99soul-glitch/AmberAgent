@@ -234,6 +234,10 @@ class AmberDisplayUserService internal constructor(
     private fun releaseActiveLocked(reason: String) {
         val active = activeDisplay ?: return
         activeDisplay = null
+        if (active.displayId > Display.DEFAULT_DISPLAY) {
+            runCatching { backend.removeTasksOnDisplay(active.displayId) }
+                .onFailure { Log.w(TAG, "Failed removing tasks on virtual display ${active.displayId} ($reason)", it) }
+        }
         runCatching { active.handle.release() }
             .onFailure { Log.w(TAG, "Failed releasing virtual display ${active.displayId} ($reason)", it) }
     }
@@ -333,6 +337,7 @@ internal interface DisplayServiceBackend {
     ): CreateDisplayBackendResult
 
     fun launchPackageOnDisplay(displayId: Int, target: String): Boolean
+    fun removeTasksOnDisplay(displayId: Int) {}
     fun setAndReadBackDisplayId(event: InputEvent, displayId: Int): Int?
     fun injectInputEvent(event: InputEvent): Boolean
 }
@@ -424,16 +429,18 @@ internal class AndroidDisplayServiceBackend(
             Log.w(TAG, "launchPackageOnDisplay aborted: resolvedContext is null for target=$target display=$displayId")
             return false
         }
+        val launchFlags = buildVirtualDisplayLaunchFlags()
         val intent = if (target.endsWith(AmberDisplayUserService.PROBE_TARGET_SUFFIX)) {
             val appPkg = target.removeSuffix(AmberDisplayUserService.PROBE_TARGET_SUFFIX)
             Intent().apply {
                 component = ComponentName(appPkg, IsolationProbeTargetActivity::class.java.name)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                addFlags(launchFlags)
             }
         } else {
             ctx.packageManager.getLaunchIntentForPackage(target)?.apply {
                 // Reusing a background task can move it off the main display and destroy it on release.
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                // Exclude the virtual-display task from Recents so it never leaves duplicate app cards.
+                addFlags(launchFlags)
             } ?: run {
                 Log.w(TAG, "launchPackageOnDisplay aborted: no launch intent for target=$target display=$displayId")
                 return false
@@ -544,6 +551,52 @@ internal class AndroidDisplayServiceBackend(
         }.getOrDefault(false)
     }
 
+    override fun removeTasksOnDisplay(displayId: Int) {
+        if (displayId <= Display.DEFAULT_DISPLAY || uid() != AmberDisplayUserService.SHELL_UID) return
+        val atm = runCatching {
+            Class.forName("android.app.ActivityTaskManager")
+                .getMethod("getService")
+                .invoke(null)
+        }.onFailure {
+            Log.w(TAG, "ActivityTaskManager.getService lookup failed during task cleanup", it)
+        }.getOrNull() ?: return
+
+        val atmClass = runCatching { Class.forName("android.app.IActivityTaskManager") }.getOrNull() ?: return
+        val removeTaskMethod = runCatching {
+            atmClass.getMethod("removeTask", Int::class.javaPrimitiveType)
+        }.onFailure {
+            Log.w(TAG, "IActivityTaskManager.removeTask lookup failed", it)
+        }.getOrNull() ?: return
+
+        val taskInfos = runCatching {
+            val byDisplay = atmClass.getMethod("getAllRootTaskInfosOnDisplay", Int::class.javaPrimitiveType)
+            @Suppress("UNCHECKED_CAST")
+            byDisplay.invoke(atm, displayId) as? List<*>
+        }.recoverCatching {
+            val all = atmClass.getMethod("getAllRootTaskInfos")
+            @Suppress("UNCHECKED_CAST")
+            all.invoke(atm) as? List<*>
+        }.getOrNull().orEmpty()
+
+        val taskIds = linkedSetOf<Int>()
+        for (info in taskInfos) {
+            if (info == null) continue
+            val infoDisplayId = runCatching { info.javaClass.getField("displayId").getInt(info) }.getOrNull()
+            if (infoDisplayId != null && infoDisplayId != displayId) continue
+            runCatching { info.javaClass.getField("childTaskIds").get(info) as? IntArray }
+                .getOrNull()
+                ?.forEach { childId -> if (childId > 0) taskIds += childId }
+            val rootTaskId = runCatching { info.javaClass.getField("taskId").getInt(info) }.getOrNull()
+            if (rootTaskId != null && rootTaskId > 0) {
+                taskIds += rootTaskId
+            }
+        }
+        for (taskId in taskIds) {
+            runCatching { removeTaskMethod.invoke(atm, taskId) }
+                .onFailure { Log.w(TAG, "removeTask($taskId) failed on virtual display $displayId", it) }
+        }
+    }
+
     override fun setAndReadBackDisplayId(event: InputEvent, displayId: Int): Int? = runCatching {
         val setMethod = InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
         val getMethod = InputEvent::class.java.getMethod("getDisplayId")
@@ -597,6 +650,11 @@ internal class AndroidDisplayServiceBackend(
         private const val TAG = "AmberDisplayUserService"
         internal const val SHELL_PACKAGE = "com.android.shell"
         private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1
+
+        internal fun buildVirtualDisplayLaunchFlags(): Int =
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
 
         /**
          * Ensures a UID 2000 process never uses `ActivityThread.getSystemContext()` (`opPackageName == "android"`)

@@ -36,7 +36,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -560,7 +559,10 @@ internal fun MessagePartsBlock(
                                                 {
                                                     presentationLifetime.MarkPresented()
                                                     StreamingSingleTextMarkdown(
-                                                        text = part.text,
+                                                        text = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                                                            part.text,
+                                                            stripIncompleteStreamingTail = isStreamingText,
+                                                        ),
                                                         regexes = regexes,
                                                         streaming = isStreamingText,
                                                         onSettled = presentationLifetime.onDrained,
@@ -700,10 +702,128 @@ internal fun MessagePartsBlock(
                                                         }
                                                     }
                                                 }
+                                            } else if (isPersonalAgentStage) {
+                                                val liveBubbleSegments = remember(visibleAssistantText) {
+                                                    app.amber.core.ai.splitExplicitAssistantBubbles(
+                                                        visibleAssistantText,
+                                                        stripIncompleteStreamingTail = true,
+                                                    )
+                                                }
+                                                SideEffect {
+                                                    liveStreamingSurfaceMounted[0] = true
+                                                }
+                                                if (liveBubbleSegments.size > 1) {
+                                                    Column(
+                                                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                                                        horizontalAlignment = Alignment.Start,
+                                                    ) {
+                                                        liveBubbleSegments.fastForEachIndexed { bubbleIndex, segmentText ->
+                                                            val isTailSegment = bubbleIndex == liveBubbleSegments.lastIndex
+                                                            key(bubbleIndex) {
+                                                                Surface(
+                                                                    modifier = Modifier
+                                                                        .chatBubbleWidth(assistantWidthFraction)
+                                                                        .assistantBubbleEntrance(
+                                                                            animate = appearedDuringLiveTurn && bubbleIndex > 0,
+                                                                        ),
+                                                                    shape = assistantBubbleShape,
+                                                                    color = amberTokens.surface,
+                                                                    contentColor = amberTokens.ink,
+                                                                    tonalElevation = 0.dp,
+                                                                    shadowElevation = 0.dp,
+                                                                    border = bubbleBorder,
+                                                                ) {
+                                                                    Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)) {
+                                                                        if (isTailSegment) {
+                                                                            val tailStreamingContent: (@Composable () -> Unit)? =
+                                                                                if (!deferStreamingParse) {
+                                                                                    {
+                                                                                        presentationLifetime.MarkPresented()
+                                                                                        StreamingSingleTextMarkdown(
+                                                                                            text = segmentText,
+                                                                                            regexes = regexes,
+                                                                                            streaming = isStreamingText,
+                                                                                            onSettled = presentationLifetime.onDrained,
+                                                                                        )
+                                                                                    }
+                                                                                } else {
+                                                                                    null
+                                                                                }
+                                                                            AssistantMarkdownBlockOrWidgets(
+                                                                                content = segmentText,
+                                                                                streaming = true,
+                                                                                deferStreamingParse = deferStreamingParse,
+                                                                                segmentedBlockEntranceScope = null,
+                                                                                streamingMarkdownContent = tailStreamingContent,
+                                                                                onClickCitation = handleClickCitation,
+                                                                                onGenerativeWidgetAction = onGenerativeWidgetAction,
+                                                                                onStreamingVisibleFrame = visibleFrameCallback,
+                                                                                onStreamingVisualActiveChange = onStreamingVisualActiveChange,
+                                                                            )
+                                                                        } else {
+                                                                            AssistantMarkdownBlockOrWidgets(
+                                                                                content = segmentText,
+                                                                                streaming = false,
+                                                                                deferStreamingParse = false,
+                                                                                segmentedBlockEntranceScope = null,
+                                                                                streamingMarkdownContent = null,
+                                                                                onClickCitation = handleClickCitation,
+                                                                                onGenerativeWidgetAction = onGenerativeWidgetAction,
+                                                                                onStreamingVisibleFrame = null,
+                                                                                onStreamingVisualActiveChange = null,
+                                                                            )
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    val cleanVisibleText = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                                                        visibleAssistantText,
+                                                        stripIncompleteStreamingTail = true,
+                                                    )
+                                                    Surface(
+                                                        modifier = Modifier
+                                                            .chatBubbleWidth(assistantWidthFraction)
+                                                            .assistantBubbleEntrance(animate = appearedDuringLiveTurn)
+                                                            .then(segmentedBubbleSizeModifier),
+                                                        shape = assistantBubbleShape,
+                                                        color = amberTokens.surface,
+                                                        contentColor = amberTokens.ink,
+                                                        tonalElevation = 0.dp,
+                                                        shadowElevation = 0.dp,
+                                                        border = bubbleBorder,
+                                                    ) {
+                                                        Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)) {
+                                                            AssistantMarkdownBlockOrWidgets(
+                                                                content = cleanVisibleText,
+                                                                streaming = effectiveStreaming,
+                                                                deferStreamingParse = deferStreamingParse && effectiveStreaming,
+                                                                segmentedBlockEntranceScope = segmentedEntranceScope,
+                                                                streamingMarkdownContent = streamingMarkdownContent,
+                                                                onClickCitation = handleClickCitation,
+                                                                onGenerativeWidgetAction = onGenerativeWidgetAction,
+                                                                onStreamingVisibleFrame = visibleFrameCallback,
+                                                                onStreamingVisualActiveChange = if (
+                                                                    effectiveStreaming || onStreamingVisibleFrame != null
+                                                                ) {
+                                                                    onStreamingVisualActiveChange
+                                                                } else {
+                                                                    null
+                                                                },
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             } else {
                                                 SideEffect {
                                                     liveStreamingSurfaceMounted[0] = true
                                                 }
+                                                val cleanVisibleText = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                                                    visibleAssistantText,
+                                                    stripIncompleteStreamingTail = effectiveStreaming,
+                                                )
                                                 Surface(
                                                     modifier = Modifier
                                                         .chatBubbleWidth(assistantWidthFraction)
@@ -718,7 +838,7 @@ internal fun MessagePartsBlock(
                                                 ) {
                                                     Column(modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)) {
                                                         AssistantMarkdownBlockOrWidgets(
-                                                            content = visibleAssistantText,
+                                                            content = cleanVisibleText,
                                                             streaming = effectiveStreaming,
                                                             deferStreamingParse = deferStreamingParse && effectiveStreaming,
                                                             segmentedBlockEntranceScope = segmentedEntranceScope,
@@ -739,7 +859,10 @@ internal fun MessagePartsBlock(
                                             }
                                         } else {
                                             AssistantMarkdownBlockOrWidgets(
-                                                content = visibleAssistantText,
+                                                content = app.amber.core.ai.stripAssistantBubbleSplitMarkers(
+                                                    visibleAssistantText,
+                                                    stripIncompleteStreamingTail = effectiveStreaming,
+                                                ),
                                                 onClickCitation = handleClickCitation,
                                                 streaming = effectiveStreaming,
                                                 deferStreamingParse = deferStreamingParse && effectiveStreaming,
@@ -1038,115 +1161,19 @@ internal fun Modifier.assistantBubbleEntrance(
     }
 }
 
-private val ConversationalParagraphSplitRegex = Regex("""\r?\n\s*\r?\n+""")
-private val MarkdownHeadingLineRegex = Regex("""^#{1,6}\s+""")
-private val MarkdownListLineRegex = Regex("""^(?:[-*+•]|\d+[.)])\s+""")
-private val MarkdownRuleLineRegex = Regex("""^(?:-{3,}|\*{3,}|_{3,})$""")
-private val MarkdownCodeFenceRegex = Regex("""(?m)^\s*(?:```|~~~)""")
-private val HtmlOrWidgetTagRegex = Regex("""</?[a-zA-Z][\w-]*[\s>]""")
-
 @Composable
-internal fun rememberConversationalAssistantBubbles(text: String): List<String> {
-    // A keyed lazy row can leave composition while later paragraphs are arriving.
-    val split = rememberSaveable { booleanArrayOf(false) }
-    val segments = remember(text) { splitConversationalAssistantBubbles(text, preserveExistingSplit = split[0]) }
-    if (segments.size > 1 && !split[0]) {
-        SideEffect { split[0] = true }
-    }
-    return segments
-}
+internal fun rememberConversationalAssistantBubbles(text: String): List<String> =
+    remember(text) { splitConversationalAssistantBubbles(text) }
 
 /**
- * Splits short, natural multi-paragraph conversational assistant replies (2–4 blank-line-separated
- * prose paragraphs) into separate chat bubbles when assistant bubbles are enabled.
- *
- * Strictly conservative: any structured Markdown (code fences, headings, lists, blockquotes,
- * tables, horizontal rules, math blocks, multi-line paragraphs, HTML/widget tags) or long-form
- * prose stays in a single unified bubble.
+ * Splits an assistant reply into separate bubbles only on explicit `<amber-split/>` markers
+ * emitted by the model outside fenced code/math blocks. Blank-line-separated paragraphs,
+ * headings, lists, and horizontal rules stay together in a single unified bubble.
  */
 internal fun splitConversationalAssistantBubbles(
     text: String,
-    preserveExistingSplit: Boolean = false,
-): List<String> {
-    val trimmed = text.trim()
-    if (trimmed.isEmpty()) return emptyList()
-    if (preserveExistingSplit) {
-        val blocks = splitMarkdownBlocksOutsideFences(trimmed)
-        return if (blocks.size > 1) blocks else listOf(trimmed)
-    }
-    if (trimmed.length > 880) return listOf(trimmed)
-    if (MarkdownCodeFenceRegex.containsMatchIn(trimmed) || trimmed.contains("$$")) {
-        return listOf(trimmed)
-    }
-    val paragraphs = trimmed
-        .split(ConversationalParagraphSplitRegex)
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-    if (paragraphs.size !in 2..4) return listOf(trimmed)
-    val isNaturalConversational = paragraphs.all { paragraph ->
-        paragraph.length <= 300 &&
-            !paragraph.contains('\n') &&
-            !paragraph.contains('\r') &&
-            !MarkdownHeadingLineRegex.containsMatchIn(paragraph) &&
-            !MarkdownListLineRegex.containsMatchIn(paragraph) &&
-            !MarkdownRuleLineRegex.matches(paragraph) &&
-            !paragraph.startsWith(">") &&
-            !(paragraph.startsWith("|") || paragraph.endsWith("|") || paragraph.contains(" | ")) &&
-            !HtmlOrWidgetTagRegex.containsMatchIn(paragraph)
-    }
-    return if (isNaturalConversational) paragraphs else listOf(trimmed)
-}
-
-/**
- * Splits text on blank lines while keeping fenced code blocks (` ``` ` / `~~~`) and `$$` math
- * blocks intact. Used to keep already-rendered multi-bubble replies monotonically split instead
- * of snapping back into one merged bubble when a later paragraph arrives.
- */
-private fun splitMarkdownBlocksOutsideFences(text: String): List<String> {
-    val blocks = ArrayList<String>()
-    val current = StringBuilder()
-    var fenceChar: Char? = null
-    var fenceLen = 0
-    var insideMath = false
-
-    fun flush() {
-        val block = current.toString().trim()
-        if (block.isNotEmpty()) blocks.add(block)
-        current.setLength(0)
-    }
-
-    text.lineSequence().forEach { rawLine ->
-        val lineTrimmed = rawLine.trim()
-        if (!insideMath && fenceChar == null) {
-            if (lineTrimmed.isEmpty()) {
-                flush()
-                return@forEach
-            }
-            val fc = lineTrimmed.firstOrNull()
-            if ((fc == '`' || fc == '~')) {
-                val run = lineTrimmed.takeWhile { it == fc }.length
-                if (run >= 3) {
-                    fenceChar = fc
-                    fenceLen = run
-                }
-            } else if (lineTrimmed == "$$" || (lineTrimmed.startsWith("$$") && !lineTrimmed.removePrefix("$$").contains("$$"))) {
-                insideMath = true
-            }
-        } else if (fenceChar != null) {
-            val fc = fenceChar!!
-            if (lineTrimmed.length >= fenceLen && lineTrimmed.all { it == fc }) {
-                fenceChar = null
-                fenceLen = 0
-            }
-        } else if (insideMath && lineTrimmed.contains("$$")) {
-            insideMath = false
-        }
-        if (current.isNotEmpty()) current.append('\n')
-        current.append(rawLine)
-    }
-    flush()
-    return blocks
-}
+    @Suppress("UNUSED_PARAMETER") preserveExistingSplit: Boolean = false,
+): List<String> = app.amber.core.ai.splitExplicitAssistantBubbles(text)
 
 /**
  * Segmented reply commit policy matching iOS `ChatSegmentedMarkdownCommitPolicy`:
@@ -1234,6 +1261,14 @@ internal fun committedSegmentedReplyPrefix(
         if (insideMathBlock) {
             lastNonBlankContentEnd = lineContentEnd
             hasUncommittedBlockContent = true
+            lineStart = lineEnd
+            continue
+        }
+
+        if (app.amber.core.ai.isStandaloneAssistantBubbleSplitLine(trimmed)) {
+            committedEnd = lineContentEnd
+            lastNonBlankContentEnd = lineContentEnd
+            hasUncommittedBlockContent = false
             lineStart = lineEnd
             continue
         }

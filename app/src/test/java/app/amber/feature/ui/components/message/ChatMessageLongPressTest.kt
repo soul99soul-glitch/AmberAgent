@@ -68,10 +68,10 @@ class ChatMessageLongPressTest {
     }
 
     @Test
-    fun splitConversationalRowKeepsBubblesAfterLeavingComposition() {
+    fun explicitSplitRowStaysConsistentAcrossRemountAndWithoutMarkerStaysSingleBubble() {
         var mounted by mutableStateOf(true)
         var messageId by mutableStateOf("first")
-        var text by mutableStateOf("one\n\ntwo")
+        var text by mutableStateOf("one\n<amber-split/>\ntwo")
         compose.setContent {
             val rows = rememberSaveableStateHolder()
             if (mounted) rows.SaveableStateProvider(messageId) {
@@ -82,11 +82,14 @@ class ChatMessageLongPressTest {
         compose.runOnIdle { mounted = false }
         compose.waitForIdle()
         compose.runOnIdle {
-            text = "one\n\ntwo\n\nthree\n\nfour\n\nfive"
+            text = "one\n<amber-split/>\ntwo\n\n### Heading\n\nbody\n<amber-split/>\nthree"
             mounted = true
         }
-        compose.onNodeWithText("5").assertExists()
-        compose.runOnIdle { messageId = "fresh" }
+        compose.onNodeWithText("3").assertExists()
+        compose.runOnIdle {
+            messageId = "fresh"
+            text = "one\n\ntwo\n\n### Heading\n\n---"
+        }
         compose.onNodeWithText("1").assertExists()
     }
 

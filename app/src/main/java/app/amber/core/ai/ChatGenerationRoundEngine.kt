@@ -348,6 +348,7 @@ class ChatGenerationRoundEngine(
             settings.systemPrompt,
             settings.specialistBotPrompt.orEmpty(),
             "可播放的 HTTP(S) 视频直链（mp4、mov、m4v、m3u8）可单独成段，用 [视频说明](视频直链) 展示播放卡片。视频网页保留普通链接，遵守用户要求的输出格式。",
+            ASSISTANT_BUBBLE_SPLIT_PROMPT,
         ).filter { it.isNotBlank() }.joinToString("\n\n")
 
         val dynamicPrompt = buildList {

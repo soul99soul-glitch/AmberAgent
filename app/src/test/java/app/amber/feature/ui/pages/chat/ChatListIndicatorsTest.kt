@@ -400,49 +400,65 @@ class ChatListIndicatorsTest {
     }
 
     @Test
-    fun `conversational assistant bubble splitter splits natural multi-paragraph chat and preserves structured markdown`() {
-        val naturalTwoTurns = """
-            宝宝，羊肉俺可稀罕！刚才说的是大饼卷啥，不是给肉排座次。真让赵大哥点一道，俺就点葱爆羊肉。
+    fun `conversational assistant bubble splitter splits only on explicit amber-split markers and preserves structured markdown`() {
+        // Multi-paragraph prose without explicit marker stays in a single unified bubble.
+        val plainMultiParagraph = """
+            无障碍服务开了之后还可能被系统杀掉。
 
-            哎，下回干脆拿大饼卷葱爆羊肉，葱和肉都齐了。恁可别光顾着吃，卷到第三张也得告诉俺一声嘞。
+            所以要顺手把电池策略选成无限制。
+
+            ### 开好之后
+
+            你再跟我说一声，我立刻打开虚拟屏进 Telegram。
+
+            ---
+
+            宝宝，话说回来，这会儿五点五十了，别耽误交样片。
+        """.trimIndent()
+        assertEquals(listOf(plainMultiParagraph), splitConversationalAssistantBubbles(plainMultiParagraph))
+        assertEquals(
+            listOf(plainMultiParagraph),
+            splitConversationalAssistantBubbles(plainMultiParagraph, preserveExistingSplit = true),
+        )
+
+        // Explicit <amber-split/> separates coherent topic 1 (with heading) from casual follow-up bubble 2.
+        val naturalTwoBubbles = """
+            无障碍服务开了之后顺手把电池选成无限制。
+
+            ### 开好之后
+
+            你再跟我说一声，我立刻打开虚拟屏进 Telegram。
+            <amber-split/>
+            宝宝，话说回来，这会儿五点五十了，先处理样片吧，Telegram 回头再弄。
         """.trimIndent()
         assertEquals(
             listOf(
-                "宝宝，羊肉俺可稀罕！刚才说的是大饼卷啥，不是给肉排座次。真让赵大哥点一道，俺就点葱爆羊肉。",
-                "哎，下回干脆拿大饼卷葱爆羊肉，葱和肉都齐了。恁可别光顾着吃，卷到第三张也得告诉俺一声嘞。",
+                "无障碍服务开了之后顺手把电池选成无限制。\n\n### 开好之后\n\n你再跟我说一声，我立刻打开虚拟屏进 Telegram。",
+                "宝宝，话说回来，这会儿五点五十了，先处理样片吧，Telegram 回头再弄。",
             ),
-            splitConversationalAssistantBubbles(naturalTwoTurns),
+            splitConversationalAssistantBubbles(naturalTwoBubbles),
         )
 
-        val singleParagraph = "中嘞，宝宝！到时候恁就发俩字：「卷俩。」"
-        assertEquals(listOf(singleParagraph), splitConversationalAssistantBubbles(singleParagraph))
+        // Marker inside fenced code block or display math is never treated as a bubble split.
+        val insideCodeFence = "示例标签：\n\n```xml\n<amber-split/>\n```"
+        assertEquals(listOf(insideCodeFence), splitConversationalAssistantBubbles(insideCodeFence))
 
-        val withCodeFence = "先看这段代码：\n\n```kotlin\nprintln(\"hi\")\n```"
-        assertEquals(listOf(withCodeFence), splitConversationalAssistantBubbles(withCodeFence))
-
-        val withHeading = "## 今日推荐\n\n葱爆羊肉配大饼最香。"
-        assertEquals(listOf(withHeading), splitConversationalAssistantBubbles(withHeading))
-
-        val withList = "给你挑了两道：\n\n- 葱爆羊肉\n- 酱牛肉"
-        assertEquals(listOf(withList), splitConversationalAssistantBubbles(withList))
-
-        val withQuote = "古人说得好：\n\n> 民以食为天。"
-        assertEquals(listOf(withQuote), splitConversationalAssistantBubbles(withQuote))
-
-        val withTable = "对比如下：\n\n| 菜名 | 口味 |\n| --- | --- |"
-        assertEquals(listOf(withTable), splitConversationalAssistantBubbles(withTable))
-
-        val tooManyParagraphs = (1..5).joinToString("\n\n") { "第${it}段自然口语。" }
-        assertEquals(listOf(tooManyParagraphs), splitConversationalAssistantBubbles(tooManyParagraphs))
-
-        // Once a live segmented reply has already split into multiple bubbles, appending a 5th
-        // paragraph or trailing block must never snap the already-rendered bubbles back into one.
+        // Standalone horizontal rule or orphan heading around explicit split never becomes an isolated bubble.
+        val withDegenerateFragments = "第一段\n<amber-split/>\n---\n<amber-split/>\n### 开好之后\n<amber-split/>\n你再跟我说一声。"
         assertEquals(
-            (1..5).map { "第${it}段自然口语。" },
-            splitConversationalAssistantBubbles(tooManyParagraphs, preserveExistingSplit = true),
+            listOf("第一段", "### 开好之后\n\n你再跟我说一声。"),
+            splitConversationalAssistantBubbles(withDegenerateFragments),
         )
-        val mediumFourParagraphs = (1..4).joinToString("\n\n") { "第${it}段：" + "你好呀".repeat(55) }
-        assertEquals(4, splitConversationalAssistantBubbles(mediumFourParagraphs).size)
+
+        // Incomplete streaming tag prefix is hidden while streaming and strip helper cleans for copy/export.
+        assertEquals(
+            listOf("第一段"),
+            app.amber.core.ai.splitExplicitAssistantBubbles("第一段\n<amber-sp", stripIncompleteStreamingTail = true),
+        )
+        assertEquals(
+            "第一段\n\n第二段",
+            app.amber.core.ai.stripAssistantBubbleSplitMarkers("第一段\n<amber-split/>\n第二段"),
+        )
     }
 
     @Test
@@ -522,10 +538,10 @@ class ChatListIndicatorsTest {
     @Test
     fun `inline status pacer enforces minimum dwell interval and coalesces rapid bursts to latest status`() {
         assertTrue(
-            "Minimum inline status interval must be at least 1 second",
-            InlineStatusMinUpdateIntervalMs >= 1_000L,
+            "Minimum inline status interval must be at least 3 seconds",
+            InlineStatusMinUpdateIntervalMs >= 3_000L,
         )
-        assertEquals(1_200L, InlineStatusMinUpdateIntervalMs)
+        assertEquals(3_000L, InlineStatusMinUpdateIntervalMs)
 
         val fallback = "正在准备回复…"
         var state = InlineStatusPacerState()
@@ -541,37 +557,37 @@ class ChatListIndicatorsTest {
         state = state.reduceInput(active = true, rawStatus = "正在思考…", fallbackStatus = fallback, nowMs = 10_150L)
         assertEquals(fallback, state.displayedText)
         assertEquals("正在思考…", state.pendingText)
-        assertEquals(1_050L, state.nextUpdateDelayMs(nowMs = 10_150L))
+        assertEquals(2_850L, state.nextUpdateDelayMs(nowMs = 10_150L))
 
         state = state.reduceInput(active = true, rawStatus = "先帮你捋一捋", fallbackStatus = fallback, nowMs = 10_420L)
         assertEquals(fallback, state.displayedText)
         assertEquals("先帮你捋一捋", state.pendingText)
-        assertEquals(780L, state.nextUpdateDelayMs(nowMs = 10_420L))
+        assertEquals(2_580L, state.nextUpdateDelayMs(nowMs = 10_420L))
 
         state = state.reduceInput(active = true, rawStatus = "正在帮你查资料", fallbackStatus = fallback, nowMs = 10_800L)
         assertEquals(fallback, state.displayedText)
         assertEquals("正在帮你查资料", state.pendingText)
-        assertEquals(400L, state.nextUpdateDelayMs(nowMs = 10_800L))
+        assertEquals(2_200L, state.nextUpdateDelayMs(nowMs = 10_800L))
 
-        // 3. Early wake before the full 1200ms dwell window stays held.
-        val earlyWake = state.reduceTimerElapsed(nowMs = 11_199L)
+        // 3. Early wake before the full 3000ms dwell window stays held.
+        val earlyWake = state.reduceTimerElapsed(nowMs = 12_999L)
         assertEquals(fallback, earlyWake.displayedText)
         assertEquals("正在帮你查资料", earlyWake.pendingText)
-        assertEquals(1L, earlyWake.nextUpdateDelayMs(nowMs = 11_199L))
+        assertEquals(1L, earlyWake.nextUpdateDelayMs(nowMs = 12_999L))
 
-        // 4. At t = 11_200L (exact 1200ms elapsed), commits directly to the latest coalesced status.
-        state = state.reduceTimerElapsed(nowMs = 11_200L)
+        // 4. At t = 13_000L (exact 3000ms elapsed), commits directly to the latest coalesced status.
+        state = state.reduceTimerElapsed(nowMs = 13_000L)
         assertEquals("正在帮你查资料", state.displayedText)
-        assertEquals(11_200L, state.lastDisplayedAtMs)
-        assertNull(state.pendingText)
-        assertNull(state.nextUpdateDelayMs(nowMs = 11_200L))
-
-        // 5. After another >= 1200ms of quiet time, the next update applies immediately without delay.
-        state = state.reduceInput(active = true, rawStatus = "正在整理回复", fallbackStatus = fallback, nowMs = 13_000L)
-        assertEquals("正在整理回复", state.displayedText)
         assertEquals(13_000L, state.lastDisplayedAtMs)
         assertNull(state.pendingText)
         assertNull(state.nextUpdateDelayMs(nowMs = 13_000L))
+
+        // 5. After another >= 3000ms of quiet time, the next update applies immediately without delay.
+        state = state.reduceInput(active = true, rawStatus = "正在整理回复", fallbackStatus = fallback, nowMs = 16_200L)
+        assertEquals("正在整理回复", state.displayedText)
+        assertEquals(16_200L, state.lastDisplayedAtMs)
+        assertNull(state.pendingText)
+        assertNull(state.nextUpdateDelayMs(nowMs = 16_200L))
     }
 
     @Test
@@ -593,20 +609,20 @@ class ChatListIndicatorsTest {
         assertNull(state.nextUpdateDelayMs(nowMs = 450L))
 
         // Timer firing later must NOT revive the stale tool status.
-        state = state.reduceTimerElapsed(nowMs = 1_500L)
+        state = state.reduceTimerElapsed(nowMs = 3_500L)
         assertEquals("正在思考…", state.displayedText)
         assertNull(state.pendingText)
 
         // Mid-turn null/blank status holds current text and clears any pending update instead of reverting to fallback.
-        state = state.reduceInput(active = true, rawStatus = "正在帮你查资料", fallbackStatus = fallback, nowMs = 1_600L)
+        state = state.reduceInput(active = true, rawStatus = "正在帮你查资料", fallbackStatus = fallback, nowMs = 3_600L)
         assertEquals("正在帮你查资料", state.displayedText)
-        state = state.reduceInput(active = true, rawStatus = "正在整理回复", fallbackStatus = fallback, nowMs = 1_800L)
+        state = state.reduceInput(active = true, rawStatus = "正在整理回复", fallbackStatus = fallback, nowMs = 3_800L)
         assertEquals("正在整理回复", state.pendingText)
 
-        state = state.reduceInput(active = true, rawStatus = "   ", fallbackStatus = fallback, nowMs = 1_900L)
+        state = state.reduceInput(active = true, rawStatus = "   ", fallbackStatus = fallback, nowMs = 3_900L)
         assertEquals("正在帮你查资料", state.displayedText)
         assertNull(state.pendingText)
-        assertNull(state.nextUpdateDelayMs(nowMs = 1_900L))
+        assertNull(state.nextUpdateDelayMs(nowMs = 3_900L))
     }
 
     @Test
@@ -651,8 +667,8 @@ class ChatListIndicatorsTest {
         negState = negState.reduceInput(active = true, rawStatus = "状态B", fallbackStatus = fallback, nowMs = -4_400L)
         assertEquals("状态A", negState.displayedText)
         assertEquals("状态B", negState.pendingText)
-        assertEquals(600L, negState.nextUpdateDelayMs(nowMs = -4_400L))
-        negState = negState.reduceTimerElapsed(nowMs = -3_800L)
+        assertEquals(2_400L, negState.nextUpdateDelayMs(nowMs = -4_400L))
+        negState = negState.reduceTimerElapsed(nowMs = -2_000L)
         assertEquals("状态B", negState.displayedText)
         assertNull(negState.pendingText)
 

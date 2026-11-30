@@ -118,7 +118,7 @@ fun ChatMessageCopySheet(
                     ) {
                         textParts.fastForEach { textPart ->
                             Text(
-                                text = textPart.text,
+                                text = app.amber.core.ai.stripAssistantBubbleSplitMarkers(textPart.text),
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                         }

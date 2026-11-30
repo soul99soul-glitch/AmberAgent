@@ -299,10 +299,15 @@ internal fun buildChatMessageVirtualItems(
                         }
                         val isConversationalMultiBubble = showAssistantBubble &&
                             splitConversationalAssistantBubbles(content).size > 1
+                        val singleBubbleContent = if (isConversationalMultiBubble) {
+                            content
+                        } else {
+                            app.amber.core.ai.stripAssistantBubbleSplitMarkers(content)
+                        }
                         val shouldVirtualize = !isConversationalMultiBubble &&
-                            shouldVirtualizeMarkdownContent(content)
+                            shouldVirtualizeMarkdownContent(singleBubbleContent)
                         val parseResult = if (shouldVirtualize) {
-                            parseMarkdown(content)
+                            parseMarkdown(singleBubbleContent)
                         } else {
                             null
                         }

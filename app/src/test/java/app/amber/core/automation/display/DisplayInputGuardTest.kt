@@ -349,6 +349,30 @@ class DisplayInputGuardTest {
         assertEquals(systemContext, untouched)
     }
 
+    @Test
+    fun `virtual display launch flags exclude recents and release removes display tasks before releasing display`() {
+        val flags = AndroidDisplayServiceBackend.buildVirtualDisplayLaunchFlags()
+        assertTrue((flags and android.content.Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+        assertTrue((flags and android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK) != 0)
+        assertTrue((flags and android.content.Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS) != 0)
+
+        val events = mutableListOf<String>()
+        val backend = FakeDisplayServiceBackend(onEvent = { events += it })
+        val service = AmberDisplayUserService(backend, onDestroyProcess = {})
+        val texture = SurfaceTexture(12)
+        val surface = Surface(texture)
+        try {
+            val displayId = service.createDisplay("run-clean", "com.example.target", 5L, 720, 1280, 320, surface)
+            assertEquals(12, displayId)
+
+            service.release(5L, "run_finished")
+            assertEquals(listOf("removeTasks:12", "release:12"), events)
+        } finally {
+            surface.release()
+            texture.release()
+        }
+    }
+
     private class FakeDisplayServiceBackend(
         private val uidValue: Int = AmberDisplayUserService.SHELL_UID,
         private val apiLevel: Int = 34,
@@ -357,6 +381,7 @@ class DisplayInputGuardTest {
         private val rejectTrustedFlag: Boolean = false,
         private val rejectAllFlags: Boolean = false,
         var readBackDisplayIdOverride: (Int) -> Int? = { it },
+        private val onEvent: (String) -> Unit = {},
     ) : DisplayServiceBackend {
         val requestedFlags = mutableListOf<Int>()
         val injectedEvents = mutableListOf<InputEvent>()
@@ -399,6 +424,7 @@ class DisplayInputGuardTest {
                     override val displayId: Int = 12
                     override fun release() {
                         releaseCount++
+                        onEvent("release:12")
                     }
                 },
             )
@@ -407,6 +433,10 @@ class DisplayInputGuardTest {
         override fun launchPackageOnDisplay(displayId: Int, target: String): Boolean {
             launchedPackages += target
             return true
+        }
+
+        override fun removeTasksOnDisplay(displayId: Int) {
+            onEvent("removeTasks:$displayId")
         }
 
         override fun setAndReadBackDisplayId(event: InputEvent, displayId: Int): Int? =

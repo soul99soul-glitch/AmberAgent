@@ -71,12 +71,20 @@ class InlineStatusPacerComposeTest {
         compose.mainClock.advanceTimeBy(300L)
         applyStateAndCompose { rawStatus = "正在帮你查资料" }
 
-        // Still inside 1200ms dwell window (~800ms elapsed): none of the burst updates should have flashed.
+        // Still inside 3000ms dwell window (~800ms elapsed): none of the burst updates should have flashed.
         assertEquals(listOf("正在准备回复…"), observed)
         compose.onNodeWithText("正在准备回复…").assertIsDisplayed()
 
-        // Advance past the 1200ms boundary: timer commits directly to the latest coalesced status.
-        compose.mainClock.advanceTimeBy(600L)
+        // Still held at ~2000ms elapsed (must not switch early at old 1200ms threshold).
+        compose.mainClock.advanceTimeBy(1_200L)
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        assertEquals(listOf("正在准备回复…"), observed)
+        compose.onNodeWithText("正在准备回复…").assertIsDisplayed()
+
+        // Advance past the 3000ms boundary: timer commits directly to the latest coalesced status.
+        compose.mainClock.advanceTimeBy(1_200L)
         compose.waitForIdle()
         compose.mainClock.advanceTimeByFrame()
         compose.waitForIdle()
@@ -119,8 +127,8 @@ class InlineStatusPacerComposeTest {
         compose.mainClock.advanceTimeBy(200L)
         applyStateAndCompose { rawStatus = "正在思考…" }
 
-        // Advancing well past 1200ms must never show the cancelled tool status.
-        compose.mainClock.advanceTimeBy(2_000L)
+        // Advancing well past 3000ms must never show the cancelled tool status.
+        compose.mainClock.advanceTimeBy(3_500L)
         compose.waitForIdle()
         compose.mainClock.advanceTimeByFrame()
         compose.waitForIdle()
