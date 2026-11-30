@@ -328,11 +328,6 @@ fun PersonalAgentPage(
             PersonalAgentModeSheetOverlay(
                 activeTab = activeTab,
                 onSelectTab = { activeTab = it },
-                onOpenTaskSettings = {
-                    navController.navigate(Screen.SettingAgentRuntimeTasks) {
-                        launchSingleTop = true
-                    }
-                },
                 mainConversationId = mainId,
                 onOpenConversation = { targetConvId ->
                     if (runCatching { Uuid.parse(targetConvId) }.isSuccess) {

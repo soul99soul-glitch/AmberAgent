@@ -502,11 +502,12 @@ class PersonalAgentShellOverlayTest {
         assertTrue(ModeSheetExitSlideDurationMs >= ModeSheetExitFadeDurationMs)
 
         var activeTab by mutableStateOf(PersonalAgentModeTab.TASKS)
+        var openedProactiveSettings = 0
         compose.setContent {
             PersonalAgentModeSheetOverlay(
                 activeTab = activeTab,
                 onSelectTab = { activeTab = it },
-                onOpenTaskSettings = {},
+                onOpenProactiveSettings = { openedProactiveSettings++ },
                 bottomBar = {
                     PersonalAgentBottomBar(
                         selectedTab = activeTab,
@@ -530,6 +531,24 @@ class PersonalAgentShellOverlayTest {
             )
         }
 
+        compose.waitForIdle()
+        compose.onNodeWithText("panel-TASKS").assertIsDisplayed()
+        // Tasks header exposes only the close button (zero runtime-task developer settings entry).
+        compose.onNodeWithTag("personal-agent-tasks-settings").assertDoesNotExist()
+        compose.onNodeWithTag("personal-agent-notes-settings").assertDoesNotExist()
+        compose.onNodeWithTag("personal-agent-mode-sheet-close").assertIsDisplayed()
+
+        // Switching to Activity/Notes ("动态") tab still exposes the proactive settings gear.
+        compose.runOnIdle { activeTab = PersonalAgentModeTab.CENTER }
+        compose.waitForIdle()
+        compose.onNodeWithTag("personal-agent-tasks-settings").assertDoesNotExist()
+        compose.onNodeWithTag("personal-agent-notes-settings").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertEquals(1, openedProactiveSettings)
+        assertEquals(PersonalAgentModeTab.CHAT, activeTab)
+
+        // Reopen Tasks tab for stationary bottom-dock exit verification.
+        compose.runOnIdle { activeTab = PersonalAgentModeTab.TASKS }
         compose.waitForIdle()
         compose.onNodeWithText("panel-TASKS").assertIsDisplayed()
         val openSheetBounds = compose.onNodeWithTag("personal-agent-mode-sheet").getUnclippedBoundsInRoot()

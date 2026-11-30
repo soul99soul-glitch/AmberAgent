@@ -70,9 +70,10 @@ import app.amber.feature.ui.theme.LocalAmberType
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronUp
+import com.composables.icons.lucide.Lightbulb
+import com.composables.icons.lucide.ListChecks
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Pin
-import com.composables.icons.lucide.Sparkles
 import com.composables.icons.lucide.Trash2
 import java.time.Instant
 import java.time.ZoneId
@@ -569,7 +570,7 @@ internal fun PersonalTasksInboxContent(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Lucide.Sparkles,
+                        imageVector = Lucide.ListChecks,
                         contentDescription = null,
                         tint = tokens.accent,
                         modifier = Modifier.size(20.dp),
@@ -638,7 +639,7 @@ internal fun PersonalTasksInboxContent(
                 TasksSectionHeader(
                     title = stringResource(R.string.personal_agent_tasks_suggested_section),
                     count = projection.suggestedItems.size,
-                    leadingSparkle = true,
+                    leadingDiscoveryIcon = true,
                     topPadding = if (projection.activeItems.isNotEmpty()) 10.dp else 2.dp,
                     modifier = Modifier.testTag("tasks-section-suggested"),
                 )
@@ -721,7 +722,7 @@ private fun TasksSectionHeader(
     title: String,
     count: Int,
     modifier: Modifier = Modifier,
-    leadingSparkle: Boolean = false,
+    leadingDiscoveryIcon: Boolean = false,
     topPadding: androidx.compose.ui.unit.Dp = 2.dp,
     trailingActionLabel: String? = null,
     trailingActionTag: String? = null,
@@ -740,9 +741,9 @@ private fun TasksSectionHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            if (leadingSparkle) {
+            if (leadingDiscoveryIcon) {
                 Icon(
-                    imageVector = Lucide.Sparkles,
+                    imageVector = Lucide.Lightbulb,
                     contentDescription = null,
                     tint = tokens.accent,
                     modifier = Modifier.size(13.dp),

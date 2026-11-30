@@ -89,7 +89,6 @@ import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Settings
-import com.composables.icons.lucide.SlidersHorizontal
 import com.composables.icons.lucide.X
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -124,7 +123,6 @@ internal fun resolveModeSheetRenderedTab(
 internal fun PersonalAgentModeSheetOverlay(
     activeTab: PersonalAgentModeTab,
     onSelectTab: (PersonalAgentModeTab) -> Unit,
-    onOpenTaskSettings: () -> Unit,
     bottomBar: @Composable () -> Unit,
     modifier: Modifier = Modifier,
     mainConversationId: String = "",
@@ -258,10 +256,6 @@ internal fun PersonalAgentModeSheetOverlay(
                             Spacer(Modifier.height(10.dp))
                             ModeSheetHeaderRow(
                                 activeTab = renderedTab,
-                                onOpenTaskSettings = {
-                                    onSelectTab(PersonalAgentModeTab.CHAT)
-                                    onOpenTaskSettings()
-                                },
                                 onOpenProactiveSettings = {
                                     onSelectTab(PersonalAgentModeTab.CHAT)
                                     onOpenProactiveSettings()
@@ -377,7 +371,6 @@ internal fun PersonalAgentModeSheetOverlay(
 @Composable
 private fun ModeSheetHeaderRow(
     activeTab: PersonalAgentModeTab,
-    onOpenTaskSettings: () -> Unit,
     onOpenProactiveSettings: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -420,24 +413,7 @@ private fun ModeSheetHeaderRow(
             )
         }
 
-        if (activeTab == PersonalAgentModeTab.TASKS) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .testTag("personal-agent-tasks-settings")
-                    .clickable(role = Role.Button, onClick = onOpenTaskSettings)
-                    .semantics { contentDescription = "任务设置" },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.SlidersHorizontal,
-                    contentDescription = null,
-                    tint = tokens.ink2,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-        } else if (activeTab == PersonalAgentModeTab.CENTER) {
+        if (activeTab == PersonalAgentModeTab.CENTER) {
             Box(
                 modifier = Modifier
                     .size(40.dp)

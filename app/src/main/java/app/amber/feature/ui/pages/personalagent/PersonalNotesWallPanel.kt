@@ -26,11 +26,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,9 +45,16 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -56,13 +65,14 @@ import app.amber.feature.macgateway.ProactiveCard
 import app.amber.feature.notes.AgentNoteSourceKind
 import app.amber.feature.notes.AgentNotesState
 import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.ui.components.richtext.MarkdownBlock
 import app.amber.feature.ui.theme.AmberTokens
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.MessageCircle
+import com.composables.icons.lucide.NotebookPen
 import com.composables.icons.lucide.Pin
-import com.composables.icons.lucide.Sparkles
 import kotlin.math.abs
 import kotlin.uuid.Uuid
 
@@ -102,11 +112,344 @@ internal data class NotesWallProjection(
 private val NOTE_UUID_INLINE = Regex(
     "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
 )
+private val NOTE_FENCE_LINE = Regex("^\\s*(```|~~~).*$")
+private val NOTE_HORIZONTAL_RULE = Regex("^\\s*([-*_])\\s*(?:\\1\\s*){2,}$")
+private val NOTE_HEADING_PREFIX = Regex("^\\s*#{1,6}\\s+")
+private val NOTE_HEADING_SUFFIX = Regex("\\s+#+\\s*$")
+private val NOTE_BLOCKQUOTE_PREFIX = Regex("^\\s*(?:>\\s?)+")
+private val NOTE_TASK_LIST_PREFIX = Regex("^\\s*[-*+]\\s+\\[([ xX])]\\s+")
+private val NOTE_BULLET_LIST_PREFIX = Regex("^\\s*[-*+]\\s+")
+private const val NOTE_MARKDOWN_ESCAPABLE_CHARS = "\\*`_[]()~#>"
 
 private fun sanitizeNoteBody(raw: String): String = raw
     .replace(NOTE_UUID_INLINE, "")
     .replace(Regex("[ \\t]{2,}"), " ")
     .trim()
+
+/**
+ * Strips raw Markdown syntax into a clean single-line string for titles and equality checks.
+ */
+internal fun stripNoteMarkdownSyntax(raw: String): String = formatNotePreviewMarkdown(raw)
+    .text
+    .replace('\n', ' ')
+    .replace(Regex("\\s{2,}"), " ")
+    .trim()
+
+/**
+ * Converts Markdown note content into a clean, compact [AnnotatedString] preview suitable for
+ * postcard & staggered sticky-note cards (bold, italic, inline code, links, headings, lists)
+ * without leaking raw `**`, `###`, `` ` ``, or `[label](url)` markers.
+ */
+internal fun formatNotePreviewMarkdown(
+    raw: String,
+    boldColor: Color = Color.Unspecified,
+    codeBackground: Color = Color.Unspecified,
+): AnnotatedString {
+    if (raw.isBlank()) return AnnotatedString("")
+    val boldStyle = SpanStyle(fontWeight = FontWeight.SemiBold, color = boldColor)
+    val italicStyle = SpanStyle(fontStyle = FontStyle.Italic)
+    val boldItalicStyle = SpanStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontStyle = FontStyle.Italic,
+        color = boldColor,
+    )
+    val strikeStyle = SpanStyle(textDecoration = TextDecoration.LineThrough)
+    val codeStyle = SpanStyle(
+        fontFamily = FontFamily.Monospace,
+        background = codeBackground,
+    )
+
+    val cleanedLines = mutableListOf<Pair<String, Boolean>>() // (line, isCodeFenceContent)
+    var inCodeFence = false
+    raw.replace("\r\n", "\n").replace('\r', '\n').lineSequence().forEach { line ->
+        if (NOTE_FENCE_LINE.matches(line)) {
+            inCodeFence = !inCodeFence
+            return@forEach
+        }
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return@forEach
+        if (inCodeFence) {
+            cleanedLines += trimmed to true
+            return@forEach
+        }
+        if (NOTE_HORIZONTAL_RULE.matches(trimmed)) return@forEach
+
+        var normalized = trimmed
+        normalized = NOTE_BLOCKQUOTE_PREFIX.replace(normalized, "").trimStart()
+        if (NOTE_HEADING_PREFIX.containsMatchIn(normalized)) {
+            normalized = NOTE_HEADING_PREFIX.replace(normalized, "")
+            normalized = NOTE_HEADING_SUFFIX.replace(normalized, "").trim()
+        } else {
+            val taskMatch = NOTE_TASK_LIST_PREFIX.find(normalized)
+            if (taskMatch != null) {
+                val checked = taskMatch.groupValues[1].equals("x", ignoreCase = true)
+                val prefix = if (checked) "✓ " else "○ "
+                normalized = prefix + normalized.substring(taskMatch.range.last + 1).trimStart()
+            } else if (NOTE_BULLET_LIST_PREFIX.containsMatchIn(normalized)) {
+                normalized = "• " + NOTE_BULLET_LIST_PREFIX.replace(normalized, "").trimStart()
+            }
+        }
+        if (normalized.isNotEmpty()) {
+            cleanedLines += normalized to false
+        }
+    }
+
+    return buildAnnotatedString {
+        cleanedLines.forEachIndexed { index, (line, isCode) ->
+            if (index > 0) append('\n')
+            if (isCode) {
+                withStyle(codeStyle) { append(line) }
+            } else {
+                appendInlineNoteMarkdown(
+                    text = line,
+                    boldStyle = boldStyle,
+                    italicStyle = italicStyle,
+                    boldItalicStyle = boldItalicStyle,
+                    strikeStyle = strikeStyle,
+                    codeStyle = codeStyle,
+                )
+            }
+        }
+    }
+}
+
+private fun AnnotatedString.Builder.appendInlineNoteMarkdown(
+    text: String,
+    boldStyle: SpanStyle,
+    italicStyle: SpanStyle,
+    boldItalicStyle: SpanStyle,
+    strikeStyle: SpanStyle,
+    codeStyle: SpanStyle,
+) {
+    val len = text.length
+    var i = 0
+    while (i < len) {
+        val ch = text[i]
+        // 1. Escaped punctuation
+        if (ch == '\\' && i + 1 < len && text[i + 1] in NOTE_MARKDOWN_ESCAPABLE_CHARS) {
+            append(text[i + 1])
+            i += 2
+            continue
+        }
+        // 2. Inline code (`...` or ``...``)
+        if (ch == '`') {
+            var tickCount = 1
+            while (i + tickCount < len && text[i + tickCount] == '`') tickCount++
+            val closingDelim = "`".repeat(tickCount)
+            val close = text.indexOf(closingDelim, startIndex = i + tickCount)
+            if (close > i + tickCount) {
+                withStyle(codeStyle) {
+                    append(text.substring(i + tickCount, close).trim())
+                }
+                i = close + tickCount
+            } else {
+                append(closingDelim)
+                i += tickCount
+            }
+            continue
+        }
+        // 3. Image ![alt](url) -> alt text
+        if (ch == '!' && i + 1 < len && text[i + 1] == '[') {
+            val bounds = findNoteMarkdownLinkBounds(text, i + 1)
+            if (bounds != null) {
+                val alt = text.substring(i + 2, bounds.first).trim()
+                if (alt.isNotEmpty()) append(alt)
+                i = bounds.second + 1
+                continue
+            }
+        }
+        // 4. Link [label](url) -> styled label
+        if (ch == '[') {
+            val bounds = findNoteMarkdownLinkBounds(text, i)
+            if (bounds != null) {
+                appendInlineNoteMarkdown(
+                    text = text.substring(i + 1, bounds.first),
+                    boldStyle = boldStyle,
+                    italicStyle = italicStyle,
+                    boldItalicStyle = boldItalicStyle,
+                    strikeStyle = strikeStyle,
+                    codeStyle = codeStyle,
+                )
+                i = bounds.second + 1
+                continue
+            }
+        }
+        // 5. Bold + italic (***...*** / ___...___)
+        if ((text.startsWith("***", i) || (text.startsWith("___", i) && isNoteUnderscoreBoundaryStart(text, i))) &&
+            i + 3 < len && !text[i + 3].isWhitespace()
+        ) {
+            val delim = text.substring(i, i + 3)
+            val close = findNoteClosingDelimiter(text, delim, i + 3, checkUnderscoreBoundary = delim[0] == '_')
+            if (close > i + 3) {
+                withStyle(boldItalicStyle) {
+                    appendInlineNoteMarkdown(
+                        text = text.substring(i + 3, close),
+                        boldStyle = boldStyle,
+                        italicStyle = italicStyle,
+                        boldItalicStyle = boldItalicStyle,
+                        strikeStyle = strikeStyle,
+                        codeStyle = codeStyle,
+                    )
+                }
+                i = close + 3
+                continue
+            }
+        }
+        // 6. Bold (**...** / __...__)
+        if ((text.startsWith("**", i) || (text.startsWith("__", i) && isNoteUnderscoreBoundaryStart(text, i))) &&
+            i + 2 < len && !text[i + 2].isWhitespace()
+        ) {
+            val delim = text.substring(i, i + 2)
+            val close = findNoteClosingDelimiter(text, delim, i + 2, checkUnderscoreBoundary = delim[0] == '_')
+            if (close > i + 2) {
+                withStyle(boldStyle) {
+                    appendInlineNoteMarkdown(
+                        text = text.substring(i + 2, close),
+                        boldStyle = boldStyle,
+                        italicStyle = italicStyle,
+                        boldItalicStyle = boldItalicStyle,
+                        strikeStyle = strikeStyle,
+                        codeStyle = codeStyle,
+                    )
+                }
+                i = close + 2
+                continue
+            }
+        }
+        // 7. Strikethrough (~~...~~)
+        if (text.startsWith("~~", i) && i + 2 < len && !text[i + 2].isWhitespace()) {
+            val close = findNoteClosingDelimiter(text, "~~", i + 2, checkUnderscoreBoundary = false)
+            if (close > i + 2) {
+                withStyle(strikeStyle) {
+                    appendInlineNoteMarkdown(
+                        text = text.substring(i + 2, close),
+                        boldStyle = boldStyle,
+                        italicStyle = italicStyle,
+                        boldItalicStyle = boldItalicStyle,
+                        strikeStyle = strikeStyle,
+                        codeStyle = codeStyle,
+                    )
+                }
+                i = close + 2
+                continue
+            }
+        }
+        // 8. Italic (*...* / _..._)
+        if (((ch == '*' && i + 1 < len && text[i + 1] != '*') ||
+                (ch == '_' && isNoteUnderscoreBoundaryStart(text, i) && i + 1 < len && text[i + 1] != '_')) &&
+            !text[i + 1].isWhitespace()
+        ) {
+            val close = findNoteClosingSingleMarker(text, ch, i + 1, checkUnderscoreBoundary = ch == '_')
+            if (close > i + 1) {
+                withStyle(italicStyle) {
+                    appendInlineNoteMarkdown(
+                        text = text.substring(i + 1, close),
+                        boldStyle = boldStyle,
+                        italicStyle = italicStyle,
+                        boldItalicStyle = boldItalicStyle,
+                        strikeStyle = strikeStyle,
+                        codeStyle = codeStyle,
+                    )
+                }
+                i = close + 1
+                continue
+            }
+        }
+        append(ch)
+        i++
+    }
+}
+
+private fun isNoteUnderscoreBoundaryStart(text: String, index: Int): Boolean =
+    index == 0 || !text[index - 1].isLetterOrDigit()
+
+private fun isNoteUnderscoreBoundaryEnd(text: String, endExclusive: Int): Boolean =
+    endExclusive >= text.length || !text[endExclusive].isLetterOrDigit()
+
+private fun findNoteClosingDelimiter(
+    text: String,
+    delim: String,
+    startIndex: Int,
+    checkUnderscoreBoundary: Boolean,
+): Int {
+    var cursor = startIndex
+    while (cursor < text.length) {
+        val candidate = text.indexOf(delim, startIndex = cursor)
+        if (candidate < 0) return -1
+        val precededByEscape = candidate > 0 && text[candidate - 1] == '\\'
+        val precededBySpace = candidate > startIndex && text[candidate - 1].isWhitespace()
+        val boundaryOk = !checkUnderscoreBoundary || isNoteUnderscoreBoundaryEnd(text, candidate + delim.length)
+        if (!precededByEscape && !precededBySpace && boundaryOk) {
+            return candidate
+        }
+        cursor = candidate + 1
+    }
+    return -1
+}
+
+private fun findNoteClosingSingleMarker(
+    text: String,
+    marker: Char,
+    startIndex: Int,
+    checkUnderscoreBoundary: Boolean,
+): Int {
+    var cursor = startIndex
+    while (cursor < text.length) {
+        val candidate = text.indexOf(marker, startIndex = cursor)
+        if (candidate < 0) return -1
+        val isDouble = (candidate + 1 < text.length && text[candidate + 1] == marker) ||
+            (candidate > startIndex && text[candidate - 1] == marker)
+        val precededByEscape = candidate > 0 && text[candidate - 1] == '\\'
+        val precededBySpace = candidate > startIndex && text[candidate - 1].isWhitespace()
+        val boundaryOk = !checkUnderscoreBoundary || isNoteUnderscoreBoundaryEnd(text, candidate + 1)
+        if (!isDouble && !precededByEscape && !precededBySpace && boundaryOk) {
+            return candidate
+        }
+        cursor = candidate + 1
+    }
+    return -1
+}
+
+private fun findNoteMarkdownLinkBounds(text: String, openBracketIndex: Int): Pair<Int, Int>? {
+    val len = text.length
+    var i = openBracketIndex + 1
+    var bracketDepth = 1
+    while (i < len && bracketDepth > 0) {
+        when (text[i]) {
+            '\\' -> i += 2
+            '[' -> {
+                bracketDepth++
+                i++
+            }
+            ']' -> {
+                bracketDepth--
+                if (bracketDepth == 0) break
+                i++
+            }
+            else -> i++
+        }
+    }
+    if (bracketDepth != 0 || i + 1 >= len || text[i + 1] != '(') return null
+    val closeBracketIndex = i
+    var j = closeBracketIndex + 2
+    var parenDepth = 1
+    while (j < len && parenDepth > 0) {
+        when (text[j]) {
+            '\\' -> j += 2
+            '(' -> {
+                parenDepth++
+                j++
+            }
+            ')' -> {
+                parenDepth--
+                if (parenDepth == 0) return closeBracketIndex to j
+                j++
+            }
+            else -> j++
+        }
+    }
+    return null
+}
 
 private fun String?.validNoteConvId(): String? {
     val clean = this?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -135,7 +478,8 @@ internal fun buildNotesWallProjection(
     notesState.notes.forEach { note ->
         if (note.archived) return@forEach
         val cleanBody = sanitizeNoteBody(note.body)
-        val cleanTitle = sanitizeNoteBody(note.title).ifEmpty { cleanBody.lineSequence().firstOrNull().orEmpty() }
+        val cleanTitle = stripNoteMarkdownSyntax(sanitizeNoteBody(note.title))
+            .ifEmpty { stripNoteMarkdownSyntax(cleanBody.lineSequence().firstOrNull().orEmpty()) }
         if (cleanTitle.isEmpty() && cleanBody.isEmpty()) return@forEach
 
         val liveBot = note.authorBotId?.let(botsById::get)
@@ -176,7 +520,7 @@ internal fun buildNotesWallProjection(
         if (card.signalId in notesState.archivedCloudSignalIds) return@forEach
 
         val cleanBody = sanitizeNoteBody(card.text)
-        val cleanTitle = sanitizeNoteBody(card.meta.title).ifEmpty { "主动发现" }
+        val cleanTitle = stripNoteMarkdownSyntax(sanitizeNoteBody(card.meta.title)).ifEmpty { "主动发现" }
         if (cleanTitle.isEmpty() && cleanBody.isEmpty()) return@forEach
 
         val isRead = feedback != null || card.signalId in notesState.readCloudSignalIds
@@ -268,7 +612,7 @@ internal fun PersonalNotesWallContent(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Lucide.Sparkles,
+                        imageVector = Lucide.NotebookPen,
                         contentDescription = null,
                         tint = tokens.accent,
                         modifier = Modifier.size(21.dp),
@@ -468,14 +812,23 @@ private fun FocusPostcardNote(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (entry.body.isNotBlank() && entry.body != entry.title) {
-                Text(
-                    text = entry.body,
-                    style = type.body.copy(fontSize = 13.sp, lineHeight = 19.sp),
-                    color = tokens.ink2,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            if (entry.body.isNotBlank() && stripNoteMarkdownSyntax(entry.body) != entry.title) {
+                val previewBody = remember(entry.body, tokens) {
+                    formatNotePreviewMarkdown(
+                        raw = entry.body,
+                        boldColor = tokens.ink,
+                        codeBackground = tokens.ink.copy(alpha = if (tokens.isDark) 0.14f else 0.08f),
+                    )
+                }
+                if (previewBody.text.isNotBlank()) {
+                    Text(
+                        text = previewBody,
+                        style = type.body.copy(fontSize = 13.sp, lineHeight = 19.sp),
+                        color = tokens.ink2,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -566,14 +919,23 @@ private fun StickyGridNoteCard(
                 )
             }
 
-            if (entry.body.isNotBlank() && entry.body != entry.title) {
-                Text(
-                    text = entry.body,
-                    style = type.meta.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
-                    color = tokens.ink2,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            if (entry.body.isNotBlank() && stripNoteMarkdownSyntax(entry.body) != entry.title) {
+                val previewBody = remember(entry.body, tokens) {
+                    formatNotePreviewMarkdown(
+                        raw = entry.body,
+                        boldColor = tokens.ink,
+                        codeBackground = tokens.ink.copy(alpha = if (tokens.isDark) 0.14f else 0.08f),
+                    )
+                }
+                if (previewBody.text.isNotBlank()) {
+                    Text(
+                        text = previewBody,
+                        style = type.meta.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+                        color = tokens.ink2,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             if (relTime.isNotEmpty()) {
@@ -663,12 +1025,20 @@ private fun NoteDetailSheetBody(
                     color = tokens.ink,
                 )
             }
-            if (entry.body.isNotBlank() && entry.body != entry.title) {
-                Text(
-                    text = entry.body,
-                    style = type.body.copy(fontSize = 14.5.sp, lineHeight = 22.sp),
-                    color = tokens.ink2,
-                )
+            if (entry.body.isNotBlank() && stripNoteMarkdownSyntax(entry.body) != entry.title) {
+                CompositionLocalProvider(LocalContentColor provides tokens.ink2) {
+                    MarkdownBlock(
+                        content = entry.body,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("note-detail-markdown-body"),
+                        style = type.body.copy(
+                            fontSize = 14.5.sp,
+                            lineHeight = 22.sp,
+                            color = tokens.ink2,
+                        ),
+                    )
+                }
             }
         }
 
