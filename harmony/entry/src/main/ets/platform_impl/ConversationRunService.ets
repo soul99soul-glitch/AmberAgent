@@ -14,7 +14,7 @@ import {
   patchConversation, applyStopGeneration, streamContentLength, shouldCheckpoint,
   checkpointConversationTail, checkpointRegenerateConversation,
   extractRelayHopFromParts, preserveExistingReactionsOnConversation, preserveLocalProactiveResults,
-  runChatTurnWithTools, runRegenerateAtWithTools, runToolLoopContinuation,
+  runChatTurnWithTools, runVoiceDelegationWithTools, runRegenerateAtWithTools, runToolLoopContinuation,
   runAppendUserMessage, runAssistantReply, editMessage, applyToolApprovalToConversation,
   conversationHasPendingTools, isToolExecuted, isToolPending,
   resolveIdleToolBlocker, createChatKernelHost, ContextCompactionFailedError,
@@ -60,9 +60,13 @@ export interface ConversationEditCommand { kind: 'edit'; nodeId: string; message
 export interface ConversationVerdictCommand {
   kind: 'verdict'; toolCallId: string; verdict: ToolApprovalVerdict; locator?: ToolApprovalPartLocator;
 }
+export interface ConversationVoiceDelegationCommand {
+  kind: 'voice_delegation'; prompt: string; delegationItemId: string;
+}
 interface ConversationWakeupCommand { kind: 'wakeup'; internalRequest: string; }
 export type ConversationRunCommand = ConversationSendCommand | ConversationRegenerateCommand
-  | ConversationResumeCommand | ConversationEditCommand | ConversationVerdictCommand | DebugVisualReplayCommand;
+  | ConversationResumeCommand | ConversationEditCommand | ConversationVerdictCommand
+  | ConversationVoiceDelegationCommand | DebugVisualReplayCommand;
 type ActiveConversationCommand = ConversationRunCommand | ConversationWakeupCommand;
 export interface DebugVisualReplayCommand {
   kind: 'debug_visual'; frames: UIMessage[]; finalConversation: Conversation; stepMs: number;
@@ -128,12 +132,13 @@ export class DetachedConversationContext {
   sealSubAgentBatch: (() => void) | null = null;
   readonly allowAsyncDispatch: boolean;
   readonly isWakeupSynthesis: boolean;
+  readonly isHiddenTrigger: boolean;
   private readonly service: ConversationRunService;
   private readonly hooks: DetachedTaskHooks | null;
 
   constructor(service: ConversationRunService, runId: string, conversation: Conversation,
     seed: PreparedConversationSeed, signal: AbortSignalLike, hooks: DetachedTaskHooks | null = null,
-    isWakeupSynthesis: boolean = false) {
+    isWakeupSynthesis: boolean = false, isHiddenTrigger: boolean = false) {
     this.service = service;
     this.runId = runId;
     this.conversationId = conversation.id;
@@ -142,6 +147,7 @@ export class DetachedConversationContext {
     this.signal = signal;
     this.hooks = hooks;
     this.isWakeupSynthesis = isWakeupSynthesis;
+    this.isHiddenTrigger = isWakeupSynthesis || isHiddenTrigger;
     this.allowAsyncDispatch = !isWakeupSynthesis;
   }
   save(conversation: Conversation): Promise<void> {
@@ -195,6 +201,7 @@ export class DetachedConversationContext {
 
 interface ActiveRun {
   id: string;
+  done: Promise<void>;
   controller: EntryAbortController;
   kernel: ChatKernelHost | null;
   context: DetachedConversationContext | null;
@@ -628,10 +635,10 @@ export class ConversationRunService {
     const release: () => void = beginConversationRun(session.id);
     const id: string = newId();
     const record: ActiveRun = {
-      id: id, controller: new EntryAbortController(), kernel: null, context: null,
+      id: id, done: Promise.resolve(), controller: new EntryAbortController(), kernel: null, context: null,
       tracker: new GenerationProgressTracker(), personaStatus: null, raw: [],
       checkpointAt: 0, checkpointLen: 0, historyCount: 0, regenerateNodeId: '', visualNodeId: '', branchBase: null,
-      resumeMode: command.kind !== 'send' && command.kind !== 'wakeup', writeError: null, inputCommitted: false, cancelQueue: null,
+      resumeMode: command.kind !== 'send' && command.kind !== 'wakeup' && command.kind !== 'voice_delegation', writeError: null, inputCommitted: false, cancelQueue: null,
       startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [],
       release: release, unsubscribeActivity: null,
     };
@@ -647,8 +654,8 @@ export class ConversationRunService {
     session.state.liveActivity = null; session.state.compactActiveCount = 0;
     session.state.jsSandboxNeeded = false; session.state.historyNodeCount = 0;
     this.aggregate(); this.emit(session);
-    const done: Promise<void> = this.perform(session, record, command);
-    return { conversationId: session.id, runId: id, done: done };
+    record.done = this.perform(session, record, command);
+    return { conversationId: session.id, runId: id, done: record.done };
   }
 
   publishContext(context: DetachedConversationContext, patch: Partial<ConversationRunSnapshot>): void {
@@ -729,6 +736,16 @@ export class ConversationRunService {
     // must not retain a private tail after an idle session has been released.
     return this.mutateStoredConversation(context.conversationId, update);
   }
+  // Engine checkpoints replace the message list. Order independent voice transcript writes after them.
+  async mutateVoiceTranscript(conversationId: string,
+    update: (latest: Conversation) => Conversation | null): Promise<Conversation | null> {
+    const active: ActiveRun | null = this.sessions.get(conversationId)?.record ?? null;
+    if (active !== null) {
+      await active.done.catch((): void => {});
+      return this.mutateVoiceTranscript(conversationId, update);
+    }
+    return this.mutateStoredConversation(conversationId, update);
+  }
   mutateStoredConversation(conversationId: string,
     update: (latest: Conversation) => Conversation | null | Promise<Conversation | null>): Promise<Conversation | null> {
     const release: () => void = beginConversationRun(conversationId);
@@ -787,7 +804,7 @@ export class ConversationRunService {
       session.state.regenNodeId = record.visualNodeId;
       session.state.regenTail = targetIndex < 0 ? null : (messages[targetIndex] ?? null);
       session.state.streamingTail = targetIndex < 0 ? [] : messages.slice(targetIndex + 1);
-    } else session.state.streamingTail = messages.slice(record.historyCount + (record.context?.isWakeupSynthesis !== true
+    } else session.state.streamingTail = messages.slice(record.historyCount + (record.context?.isHiddenTrigger !== true
       && record.regenerateNodeId.length === 0 ? 1 : 0));
     this.emit(session);
   }
@@ -877,11 +894,12 @@ export class ConversationRunService {
       // Auxiliary field mutations may have completed while provider/seed hydration awaited.
       const hydrated: Conversation = session.latest ?? loaded;
       const context: DetachedConversationContext = new DetachedConversationContext(
-        this, record.id, hydrated, seed, record.controller.signal, null, command.kind === 'wakeup');
+        this, record.id, hydrated, seed, record.controller.signal, null,
+        command.kind === 'wakeup', command.kind === 'voice_delegation');
       record.context = context; record.historyCount = currentMessages(hydrated).length;
       // 启动历史基线:已有内容不计为本租期接收(含再生命运目标;新分支消息以新 ID 计入)
       record.tracker.seedBaseline(currentMessages(hydrated));
-      session.state.historyNodeCount = loaded.messageNodes.length;
+      session.state.historyNodeCount = hydrated.messageNodes.length;
       session.state.visualConversation = hydrated;
       this.applyConversation(session, hydrated);
       session.state.contextWindowTokens = seed.runtime.modelContextWindowTokens;
@@ -976,14 +994,21 @@ export class ConversationRunService {
       this.emit(session);
       if (record.controller.signal.aborted) throw new Error('会话运行已取消');
       if (finalized === null) {
-        if (command.kind === 'send' && !record.resumeMode) {
-          context.openingRelayHop = extractRelayHopFromParts(userParts);
+        if ((command.kind === 'send' || command.kind === 'voice_delegation') && !record.resumeMode) {
+          const triggerParts: UIMessagePart[] = command.kind === 'send'
+            ? command.parts
+            : [{ type: 'text', text: command.prompt, metadata: null }];
+          if (command.kind === 'send') {
+            context.openingRelayHop = extractRelayHopFromParts(userParts);
+          } else {
+            record.inputCommitted = true;
+          }
           record.personaStatus = this.execution.createPersonaStatus?.(seed, (): void => { this.emit(session); }) ?? null;
           const pending: PendingUserMessage | undefined = session.queue.filter(
             (message: PendingUserMessage): boolean => message.mode === 'STEER').pop();
           const recent: UIMessage[] = currentMessages(context.conversation);
-          if (pending !== undefined) recent.push(makeUIMessage('user', command.parts));
-          refreshPersonaStatus(record.personaStatus, seed, recent, pending?.parts ?? command.parts, pending !== undefined);
+          if (pending !== undefined) recent.push(makeUIMessage('user', triggerParts));
+          refreshPersonaStatus(record.personaStatus, seed, recent, pending?.parts ?? triggerParts, pending !== undefined);
           this.emit(session);
         }
         const deps: ChatTurnDeps = this.execution.buildTurnDeps(context);
@@ -1004,6 +1029,8 @@ export class ConversationRunService {
             if (command.kind === 'wakeup') return await runAssistantReply(
               context.conversation, runtimeDeps, command.internalRequest);
             if (loop === null) throw new Error('会话命令没有工具循环');
+            if (command.kind === 'voice_delegation') return await runVoiceDelegationWithTools(
+              context.conversation, command.prompt, runtimeDeps, loop);
             if (record.regenerateNodeId.length > 0) return await runRegenerateAtWithTools(
               context.conversation, record.regenerateNodeId, runtimeDeps, loop);
             if (record.resumeMode) return await runToolLoopContinuation(

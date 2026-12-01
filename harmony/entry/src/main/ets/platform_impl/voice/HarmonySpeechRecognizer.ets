@@ -25,20 +25,24 @@ const selfTokenId = (): number => {
   return info.appInfo.accessTokenId;
 };
 
-export const ensureMicrophonePermission = async (): Promise<boolean> => {
-  const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
-  const perm: Permissions = 'ohos.permission.MICROPHONE';
-  try {
-    const status: abilityAccessCtrl.GrantStatus = atManager.checkAccessTokenSync(selfTokenId(), perm);
-    if (status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) return true;
-  } catch (_e) {
-    // Fall through to prompt
-  }
+const MICROPHONE_PERMISSION: Permissions = 'ohos.permission.MICROPHONE';
 
+export const hasMicrophonePermission = (): boolean => {
+  try {
+    return abilityAccessCtrl.createAtManager().checkAccessTokenSync(selfTokenId(), MICROPHONE_PERMISSION)
+      === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+  } catch (_e) {
+    return false;
+  }
+};
+
+export const ensureMicrophonePermission = async (): Promise<boolean> => {
+  if (hasMicrophonePermission()) return true;
   const ctx: common.UIAbilityContext | undefined = AppStorage.get<common.UIAbilityContext>('abilityContext');
   if (ctx === undefined) return false;
   try {
-    const result: PermissionRequestResult = await atManager.requestPermissionsFromUser(ctx, [perm]);
+    const result: PermissionRequestResult = await abilityAccessCtrl.createAtManager()
+      .requestPermissionsFromUser(ctx, [MICROPHONE_PERMISSION]);
     return result.authResults.length > 0 && result.authResults[0] === 0;
   } catch (e) {
     const err: BusinessError = e as BusinessError;

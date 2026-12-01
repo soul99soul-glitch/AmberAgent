@@ -104,6 +104,12 @@ const stringField = (obj: JsonObject, key: string): string | null => {
 
 /** 工具名(+ 输入)→ 静态中文标签;无映射 → null。不读 display_title。 */
 export const toolStaticLabel = (toolName: string, input?: JsonObject): string | null => {
+  if (toolName === 'voice_call') {
+    const action: string | null = input !== undefined ? stringField(input, 'action') : null;
+    if (action === 'start') return '发起语音通话';
+    if (action === 'end') return '结束语音通话';
+    return '查看通话状态';
+  }
   if (toolName === 'settings_set_model_slot') {
     return modelSlotActionTitle(input !== undefined ? stringField(input, 'slot') : null);
   }

@@ -50,15 +50,28 @@ export struct VoiceCallTalkBar {
 
   build(): void {
     Column({ space: 8 }) {
-      if (this.controller.fallbackNotice.length > 0) {
-        Text(this.controller.fallbackNotice)
-          .fontSize(11.5)
-          .fontFamily(FONT_SANS)
-          .fontColor(STATUS_AMBER)
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-          .padding({ left: 12, right: 12 })
+      if (this.controller.fallbackNotice.length > 0 && this.controller.phase !== 'failed') {
+        Row({ space: 7 }) {
+          Column()
+            .width(7)
+            .height(7)
+            .borderRadius(999)
+            .backgroundColor(STATUS_AMBER)
+          Text(this.controller.fallbackNotice)
+            .fontSize(12)
+            .fontFamily(FONT_SANS)
+            .fontColor(STATUS_AMBER)
+            .lineHeight(17)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+        .borderRadius(14)
+        .backgroundColor(SURFACE2)
+        .border({ width: 0.75, color: LINE })
+        .alignItems(VerticalAlign.Center)
       }
 
       if (this.controller.phase === 'failed') {
@@ -155,7 +168,8 @@ export struct VoiceCallTalkBar {
           Row({ space: 8 }) {
             // Left: live state dot + phase title + mode badge + duration
             Row({ space: 7 }) {
-              if (this.controller.phase === 'connecting' || this.controller.phase === 'thinking' || this.controller.phase === 'acting') {
+              if ((this.controller.phase === 'connecting' || this.controller.phase === 'thinking' || this.controller.phase === 'acting')
+                && this.controller.fallbackNotice.length === 0) {
                 LoadingProgress()
                   .width(14)
                   .height(14)

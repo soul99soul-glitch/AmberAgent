@@ -247,7 +247,7 @@ export type { ToolLoopOptions, ToolLoopExecutionStage } from './chat/tool_loop.t
 export {
   MIN_AGENT_TOOL_LOOP_STEPS, MAX_AGENT_TOOL_LOOP_STEPS, DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS,
   AGENT_TOOL_LOOP_STEP_OPTIONS, normalizeAgentToolLoopSteps,
-  runAgenticToolLoop, runChatTurnWithTools, runToolLoopContinuation, runRegenerateAtWithTools,
+  runAgenticToolLoop, runChatTurnWithTools, runVoiceDelegationWithTools, runToolLoopContinuation, runRegenerateAtWithTools,
 } from './chat/tool_loop.ts';
 export type { RegenerateSeed } from './chat/regenerate.ts';
 export { prepareRegenerateSeed } from './chat/regenerate.ts';
@@ -1774,11 +1774,14 @@ export {
   isHeadwornAudioRoute, voiceCallPhaseTitle,
   VOICE_REGULAR_SILENCE_MS, VOICE_INCOMPLETE_CLAUSE_SILENCE_MS, recommendedEndpointSilenceMs,
   VOICE_SUSTAINED_SPEECH_MS, VOICE_INTERRUPT_FADE_OUT_MS, VOICE_INTERRUPTED_BANNER_MS,
+  VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS,
   shouldTriggerAutomaticBargeIn, isLightweightBackchannel, isExplicitStopCommand,
   classifySpokenDirective, VOICE_CALL_SPOKEN_STYLE_PROMPT,
   VoiceCallPromptRegistry, sharedVoiceCallPromptRegistry,
   VoiceCallStateMachine, formatCallDuration, formatCallTimelineSummary,
 } from './voice/voice_call_state.ts';
+
+export { VoiceCallHangup } from './voice/voice_call_hangup.ts';
 export type {
   VoiceCallPhase, VoiceAudioRoute, SpokenDirectiveKind, VoiceCallStateSnapshot,
 } from './voice/voice_call_state.ts';
@@ -1795,12 +1798,14 @@ export {
   makeCodexRealtimeSidebandUrl, buildCodexRealtimeSidebandRequest,
   parseCodexRealtimeServerEvent, makeDelegationContextAppendPayloads,
   makeSessionContextAppendPayloads, makeSessionClosePayload,
+  localizeCodexRealtimeServerError,
   buildCodexRealtimeInstructions, buildCodexRealtimeInitialItems,
 } from './voice/codex_realtime_protocol.ts';
 export type {
   CodexRealtimeErrorCode, CodexRealtimeCredentials, CodexRealtimeInitialItem,
   CodexRealtimeCreateCallRequestSpec, CodexRealtimeSidebandRequestSpec,
-  CodexRealtimeCallCreationResult, CodexRealtimeTurnRole, CodexRealtimeServerEvent,
+  CodexRealtimeCallCreationResult, CodexRealtimeTurnRole, CodexRealtimeContextAppendChannel,
+  CodexRealtimeServerEvent,
   BuildCreateCallRequestInput, CodexRealtimeHttpResponse, CodexRealtimeHttpTransport,
   CodexRealtimeWebSocketCallbacks, CodexRealtimeWebSocketConnection,
   CodexRealtimeWebSocketConnector, CodexRealtimeCredentialProvider,

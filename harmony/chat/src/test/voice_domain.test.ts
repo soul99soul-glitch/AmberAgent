@@ -64,6 +64,8 @@ import {
   makeDelegationContextAppendPayloads,
   makeSessionContextAppendPayloads,
   makeSessionClosePayload,
+  localizeCodexRealtimeServerError,
+  buildCodexRealtimeInstructions,
   buildCodexRealtimeInitialItems,
 } from '../main/ets/voice/codex_realtime_protocol.ts';
 import type {
@@ -77,7 +79,14 @@ import type {
 } from '../main/ets/voice/codex_realtime_protocol.ts';
 
 import type { KeyValueStore } from '../main/ets/chat/kv_store.ts';
-import type { UIMessage } from '../main/ets/chat/message.ts';
+import type { MessageChunk, UIMessage } from '../main/ets/chat/message.ts';
+import { makeUIMessage, toText } from '../main/ets/chat/message.ts';
+import { currentMessages, makeConversation, toMessageNode } from '../main/ets/chat/conversation.ts';
+import { makeAssistant } from '../main/ets/chat/assistant.ts';
+import { createMemoryConversationStore } from '../main/ets/chat/chat_turn.ts';
+import type { ChatStreamProvider, ChatTurnDeps } from '../main/ets/chat/chat_turn.ts';
+import { runVoiceDelegationWithTools } from '../main/ets/chat/tool_loop.ts';
+import { makeAgentTool } from '../main/ets/chat/tool.ts';
 
 const makeMemoryKv = (): KeyValueStore => {
   const map: Map<string, string> = new Map<string, string>();
@@ -92,7 +101,7 @@ const makeMemoryKv = (): KeyValueStore => {
 const makeTextMsg = (role: 'user' | 'assistant', text: string): UIMessage => ({
   id: `msg_${role}`,
   role: role,
-  parts: [{ type: 'text', text: text }],
+  parts: [{ type: 'text', text: text, metadata: null }],
   annotations: [],
   createdAt: '2026-12-01T00:00:00.000Z',
   modelId: null,
@@ -256,6 +265,7 @@ describe('VoiceCallStateMachine, Endpointing & Barge-In Policy', () => {
     assert.equal(formatCallDuration(65), '01:05');
     assert.equal(formatCallTimelineSummary(65), '📞 语音通话 · 01:05');
     assert.equal(sm.onFailed('网络断开').phase, 'failed');
+    assert.equal(sm.markConnected().phase, 'failed');
     assert.equal(sm.endCall().phase, 'ended');
 
     const reg = new VoiceCallPromptRegistry();
@@ -424,16 +434,207 @@ describe('Codex Realtime v3 Protocol & Signaling Client', () => {
       assert.ok(c.length > 0);
     }
 
+    const oversizedCluster = 'a' + '\u0301'.repeat(310);
+    const splitCluster = chunkUtf8Safe(oversizedCluster);
+    assert.equal(splitCluster.join(''), oversizedCluster);
+    assert.ok(splitCluster.every(chunk => codexUtf8ByteLength(chunk) <= 500));
+
     const delPayloads = makeDelegationContextAppendPayloads('del_1', longChinese);
     assert.equal(delPayloads.length, chunks.length);
-    const firstPayload = JSON.parse(delPayloads[0]) as Record<string, string>;
-    assert.equal(firstPayload['type'], 'delegation.context_append');
+    const firstPayload = JSON.parse(delPayloads[0]) as Record<string, Object>;
+    assert.equal(firstPayload['type'], 'delegation.context.append');
     assert.equal(firstPayload['delegation_item_id'], 'del_1');
+    assert.equal('text' in firstPayload, false);
+    const firstContent = firstPayload['content'] as Array<Record<string, string>>;
+    assert.ok(Array.isArray(firstContent));
+    assert.equal(firstContent.length, 1);
+    assert.equal(firstContent[0]['type'], 'input_text');
+    assert.equal(firstContent[0]['text'], chunks[0]);
 
+    const delWithChannel = JSON.parse(
+      makeDelegationContextAppendPayloads('del_2', '结果', 'speakable')[0],
+    ) as Record<string, Object>;
+    assert.equal(delWithChannel['type'], 'delegation.context.append');
+    assert.equal(delWithChannel['channel'], 'speakable');
+    assert.deepEqual(delWithChannel['content'], [{ type: 'input_text', text: '结果' }]);
+
+    for (const frames of [
+      makeDelegationContextAppendPayloads('del_3', '甲乙', 3),
+      makeSessionContextAppendPayloads('甲乙', 3),
+    ]) {
+      assert.equal(frames.length, 2);
+      assert.deepEqual(JSON.parse(frames[0]).content, [{ type: 'input_text', text: '甲' }]);
+      assert.equal(JSON.parse(frames[0]).channel, undefined);
+    }
     const sessPayloads = makeSessionContextAppendPayloads('hello');
     assert.equal(sessPayloads.length, 1);
-    assert.equal((JSON.parse(sessPayloads[0]) as Record<string, string>)['type'], 'session.context_append');
+    const sessObj = JSON.parse(sessPayloads[0]) as Record<string, Object>;
+    assert.equal(sessObj['type'], 'session.context.append');
+    assert.equal('text' in sessObj, false);
+    assert.deepEqual(sessObj['content'], [{ type: 'input_text', text: 'hello' }]);
     assert.equal(makeSessionClosePayload(), '{"type":"session.close"}');
+  });
+
+  it('localizes English Codex Realtime server errors to friendly Chinese and strengthens delegation instructions', () => {
+    assert.equal(
+      localizeCodexRealtimeServerError('invalid_request_error', "Invalid value: 'delegation.context_append'. Supported values are: 'delegation.context.append'."),
+      '实时语音协议同步异常，请重新发起通话。',
+    );
+    assert.equal(
+      localizeCodexRealtimeServerError('rate_limit_exceeded', 'Too many requests'),
+      '实时语音请求过于频繁，请稍后再试。',
+    );
+    assert.equal(
+      localizeCodexRealtimeServerError('insufficient_quota', 'Quota exceeded'),
+      '当前账号实时语音额度不足，请稍后重试或切回全能模式。',
+    );
+    assert.equal(
+      localizeCodexRealtimeServerError(null, 'Unauthorized token'),
+      'ChatGPT 语音通道登录已失效，请前往设置重新登录。',
+    );
+    assert.equal(
+      localizeCodexRealtimeServerError(null, 'Session expired'),
+      '当前语音会话已失效，请挂断后重新拨打。',
+    );
+    assert.equal(
+      localizeCodexRealtimeServerError(null, 'Request timed out'),
+      '实时语音响应超时，请稍后再试。',
+    );
+    assert.equal(
+      localizeCodexRealtimeServerError(null, '自定义中文提示'),
+      '自定义中文提示',
+    );
+    assert.equal(
+      localizeCodexRealtimeServerError(null, 'Unhandled upstream internal failure'),
+      '实时语音服务暂时异常，请稍后再试。',
+    );
+
+    const instructions = buildCodexRealtimeInstructions('Amber');
+    assert.ok(!instructions.includes('delegation.context_append'));
+    assert.ok(instructions.includes('不要编造进度'));
+    assert.ok(instructions.includes('权限未开启'));
+  });
+
+  it('keeps acting phase through delegation ack-filler and settles cleanly back to listening', () => {
+    const sm = new VoiceCallStateMachine('codex_realtime');
+    sm.beginConnect('codex_realtime');
+    sm.markConnected();
+    sm.onAssistantActing('正在由 Amber 主脑处理任务…');
+
+    assert.equal(sm.markConnected().phase, 'acting');
+
+    // Ack-filler spoken during delegation keeps acting phase
+    assert.equal(sm.onAssistantSpeakingDelta('好的，我来帮你查', true).phase, 'acting');
+    assert.equal(sm.onDelegationAckCompleted().phase, 'acting');
+    assert.equal(sm.snapshot().assistantTranscript, '');
+    assert.equal(sm.snapshot().statusLine, '正在由 Amber 主脑处理任务…');
+
+    // Late user turn.done during acting does not break acting phase
+    assert.equal(sm.onUserTurnSubmitted('帮我查下天气').phase, 'acting');
+
+    // Delegation completes or cancels -> settles cleanly to listening with cleared statusLine
+    const settled = sm.settleToListening();
+    assert.equal(settled.phase, 'listening');
+    assert.equal(settled.statusLine, '');
+  });
+
+  it('executes hidden-trigger voice delegation with full tool loop without inserting a synthetic user bubble', async () => {
+    const baseConv = makeConversation('conv_voice_del', [
+      toMessageNode(makeTextMsg('user', '帮我查一下明天天气')),
+      toMessageNode(makeTextMsg('assistant', '之前的历史回复')),
+    ]);
+    const store = createMemoryConversationStore();
+    const seenInputs: UIMessage[][] = [];
+    let step = 0;
+
+    const makeStepProvider = (): ChatStreamProvider => ({
+      streamText: async (messages: UIMessage[], onChunk: (chunk: MessageChunk) => void): Promise<void> => {
+        seenInputs.push(messages);
+        step++;
+        if (step === 1) {
+          onChunk({
+            id: 'c1',
+            model: 'm1',
+            usage: null,
+            choices: [{
+              index: 0,
+              delta: makeUIMessage('assistant', [{
+                type: 'tool',
+                toolCallId: 'call_weather_1',
+                toolName: 'check_weather',
+                input: '{"city":"上海"}',
+                output: [],
+                approvalState: { type: 'auto' },
+                metadata: null,
+              }]),
+              message: null,
+              finishReason: 'tool_calls',
+            }],
+          });
+        } else {
+          onChunk({
+            id: 'c2',
+            model: 'm1',
+            usage: null,
+            choices: [{
+              index: 0,
+              delta: makeUIMessage('assistant', [{ type: 'text', text: '明天上海多云转晴，22度。', metadata: null }]),
+              message: null,
+              finishReason: 'stop',
+            }],
+          });
+        }
+      },
+    });
+
+    const weatherTool = makeAgentTool({
+      name: 'check_weather',
+      description: 'Check weather',
+      execute: async () => [{ type: 'text', text: '{"forecast":"多云转晴 22C"}', metadata: null }],
+    });
+
+    const deps: ChatTurnDeps = {
+      assistant: makeAssistant({ streamOutput: true }),
+      inputTransformers: [],
+      outputTransformers: [],
+      provider: makeStepProvider(),
+      store: store,
+    };
+
+    const unexecuted = makeUIMessage('assistant', [{
+      type: 'tool', toolCallId: 'previous', toolName: 'check_weather', input: '{}',
+      output: [], approvalState: { type: 'approved' }, metadata: null,
+    }]);
+    await assert.rejects(runVoiceDelegationWithTools(
+      makeConversation('unfinished', [toMessageNode(unexecuted)]), '新问题', deps,
+      { tools: [weatherTool], makeProviderForStep: () => makeStepProvider() },
+    ), /上一项工具操作/);
+    assert.equal(step, 0);
+
+    const resultConv = await runVoiceDelegationWithTools(
+      baseConv,
+      '请调用天气工具查询上海明天天气并汇报结果',
+      deps,
+      {
+        tools: [weatherTool],
+        autoApproveTools: true,
+        makeProviderForStep: () => makeStepProvider(),
+      },
+    );
+
+    const msgs = currentMessages(resultConv);
+    // Original 2 nodes + 1 new authoritative assistant node (NO synthetic delegation user bubble!)
+    assert.equal(msgs.length, 3);
+    assert.equal(msgs[0].role, 'user');
+    assert.equal(msgs[1].role, 'assistant');
+    assert.equal(toText(msgs[1]), '之前的历史回复');
+    assert.equal(msgs[2].role, 'assistant');
+    assert.ok(toText(msgs[2]).includes('明天上海多云转晴'));
+    assert.ok(msgs[2].parts.some((p) => p.type === 'tool' && p.toolName === 'check_weather'));
+    // Provider saw the hidden delegation prompt before the assistant tool call on both steps
+    assert.equal(seenInputs.length, 2);
+    assert.ok(seenInputs[0].some((m) => m.role === 'user' && toText(m).includes('请调用天气工具')));
+    assert.ok(seenInputs[1].some((m) => m.role === 'user' && toText(m).includes('请调用天气工具')));
   });
 
   it('retries Step 1 on 401 refresh and Step 2 Sideband on 404 with [100, 300, 800]ms backoff and sends session.close', async () => {
@@ -443,6 +644,7 @@ describe('Codex Realtime v3 Protocol & Signaling Client', () => {
     let wsAttempts = 0;
     const sentFrames: string[] = [];
     let socketClosed = false;
+    let holdFrame: Promise<void> | null = null;
     let wsCallbacks: CodexRealtimeWebSocketCallbacks | null = null;
     const receivedEvents: CodexRealtimeServerEvent[] = [];
 
@@ -484,7 +686,10 @@ describe('Codex Realtime v3 Protocol & Signaling Client', () => {
           }
           wsCallbacks = callbacks;
           return {
-            sendText: async (text: string): Promise<void> => { sentFrames.push(text); },
+            sendText: async (text: string): Promise<void> => {
+              sentFrames.push(text);
+              if (holdFrame !== null) await holdFrame;
+            },
             close: (): void => { socketClosed = true; },
           };
         },
@@ -514,6 +719,16 @@ describe('Codex Realtime v3 Protocol & Signaling Client', () => {
 
     await client.sendDelegationContextAppend('del_9', '完成结果');
     assert.equal(sentFrames.length, 1);
+
+    let releaseFrame: () => void = () => {};
+    holdFrame = new Promise<void>(resolve => { releaseFrame = resolve; });
+    const pendingSend = client.sendDelegationContextAppend('old', 'x'.repeat(600));
+    const beforeReplacement = sentFrames.length;
+    await client.attachSideband(created.callId, 'replacement', created.credentials, () => {}, () => {});
+    holdFrame = null;
+    releaseFrame();
+    await assert.rejects(pendingSend, /原语音控制通道已关闭/);
+    assert.equal(sentFrames.length, beforeReplacement);
 
     await client.closeGracefully();
     assert.equal(sentFrames[sentFrames.length - 1], '{"type":"session.close"}');

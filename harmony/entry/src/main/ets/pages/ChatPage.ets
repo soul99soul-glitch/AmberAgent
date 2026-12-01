@@ -219,6 +219,7 @@ import {
   APP_STORAGE_AGENT_NOTES_EPOCH, getAgentNotesStore, hydrateAgentNotesStore,
 } from '../platform_impl/AgentNotesRuntime.ets';
 import { VoiceCallController } from '../platform_impl/voice/VoiceCallController.ets';
+import { setVoiceCallPageVisible, startVisibleVoiceCall, voiceCallOwnedByAnotherPage } from '../platform_impl/voice/VoiceCallTools.ets';
 import { VoiceWebRtcBridgeHost } from '../platform_impl/voice/WebRtcAudioBridge.ets';
 import { sharedUnifiedTtsEngine } from '../platform_impl/voice/UnifiedStreamingTtsEngine.ets';
 
@@ -314,6 +315,8 @@ struct ChatPage {
   @State @Watch('syncTopBarMood') timeline: ChatTimelineSession = new ChatTimelineSession();
   @State smartUi: ChatSmartUiSession = new ChatSmartUiSession();
   @State voiceCall: VoiceCallController = new VoiceCallController();
+  private pendingVoiceCallConversationId: string = '';
+  private pendingVoiceCallAllowsPermissionPrompt: boolean = false;
   // D-087:任务模型选择快照(compress/title/suggestion;aboutToAppear 异步加载,
   //   与 ocrSeed/searchSettings 同档;null = 未解析或无可用模型 → 回退 chat 运行态)
   private compressChoice: ChatProviderChoice | null = null;
@@ -388,7 +391,27 @@ struct ChatPage {
       this.markBotConversationViewed(conversationId);
     }
     if (this.appBackgrounded) this.resetTopBarMood();
-    else this.syncTopBarMood();
+    else {
+      this.syncTopBarMood();
+      this.tryAutoStartVoiceCall();
+    }
+  }
+
+  private tryAutoStartVoiceCall(): void {
+    const id: string = this.pendingVoiceCallConversationId;
+    if (id.length === 0 || !this.pageAlive || !this.pageVisible || this.appBackgrounded
+      || this.presentation.conversation?.id !== id) return;
+    this.pendingVoiceCallConversationId = '';
+    startVisibleVoiceCall(id, this.pendingVoiceCallAllowsPermissionPrompt).then((status: string): void => {
+      if (!this.pageAlive || !this.pageVisible) return;
+      if (status === 'busy_in_other_conversation') {
+        promptAction.showToast({ message: '另一个对话正在通话，请先结束那通电话。' });
+      } else if (status === 'permission_required') {
+        promptAction.showToast({ message: '请允许 Amber 使用麦克风后再发起通话。' });
+      }
+    }).catch((error: Error): void => {
+      hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'auto start voice call failed: %{public}s', error.message);
+    });
   }
 
   private markBotConversationViewed(conversationId: string): void {
@@ -414,6 +437,7 @@ struct ChatPage {
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageAlive = false;
     this.pageVisible = false;
+    setVoiceCallPageVisible(this.voiceCall, false);
     this.syncMacTaskPolling();
     this.clearBotConversationViewed();
     this.resetTopBarMood();
@@ -426,7 +450,7 @@ struct ChatPage {
     this.drawer.dispose();
     this.artifacts.dispose();
     this.voiceCall.dispose();
-    if (sharedUnifiedTtsEngine.isSpeaking()) sharedUnifiedTtsEngine.stop();
+    if (!voiceCallOwnedByAnotherPage(this.voiceCall) && sharedUnifiedTtsEngine.isSpeaking()) sharedUnifiedTtsEngine.stop();
     this.timeline.dispose();
     this.smartUi.dispose();
     if (this.unsubEpisodeLedger !== null) {
@@ -469,6 +493,7 @@ struct ChatPage {
     this.smartUi.show();
     this.timeline.enableKeyboardAvoidance();
     this.pageVisible = true;
+    setVoiceCallPageVisible(this.voiceCall, true);
     this.syncMacTaskPolling();
     this.homePaneVisible = true;
     markWantRoutingReady(this.getUIContext().getRouter());
@@ -526,6 +551,7 @@ struct ChatPage {
     this.clearComposerSuggestions();
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageVisible = false;
+    setVoiceCallPageVisible(this.voiceCall, false);
     this.syncMacTaskPolling();
     this.clearBotConversationViewed();
     this.resetTopBarMood();
@@ -597,6 +623,7 @@ struct ChatPage {
           this.timeline.setRows(buildRowsFromNodes(next.messageNodes.slice(start), this.timeline.rows));
           this.timeline.timelineLoadState = applyTailWindow(this.timeline.timelineLoadState, start, next.messageNodes.length - start, next.messageNodes.length);
         } else this.timeline.refreshRowsAfterConversationChange(previous, next);
+        this.tryAutoStartVoiceCall();
       },
       resetTimeline: (conversation: Conversation): void => {
         this.timeline.setRows(buildRows(conversation, this.timeline.rows));
@@ -968,6 +995,11 @@ struct ChatPage {
     this.composer.refreshMentionRoles();
     const params = router.getParams() as Record<string, string>;
     const convId: string = params ? (params['conversationId'] ?? '') : '';
+    const voiceCallRoute: string = params ? (params['voiceCallRoute'] ?? '') : '';
+    if (voiceCallRoute === 'invite' || voiceCallRoute === 'agent') {
+      this.pendingVoiceCallConversationId = convId;
+      this.pendingVoiceCallAllowsPermissionPrompt = voiceCallRoute === 'invite';
+    }
     this.suspendedMainFollowupId = params ? (params['mainFollowupId'] ?? '') : '';
     if (convId.length > 0 && convId === getMainConversationIdSync() && this.suspendedMainFollowupId.length > 0) {
       this.cloudDialogue.toggleFollowupTarget(this.suspendedMainFollowupId);
@@ -1041,6 +1073,7 @@ struct ChatPage {
             }
           }
           this.presentation.conversation = full;
+          this.tryAutoStartVoiceCall();
           this.smartUi.reconcileSmartUiSources(full);
           this.presentation.conversationArrivedTick++;
           this.composer.restoreInputDraft(`chat_input_draft/${full.id}`);

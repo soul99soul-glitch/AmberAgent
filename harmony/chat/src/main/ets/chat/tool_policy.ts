@@ -265,6 +265,7 @@ const hasMutatingNameHint = (name: string): boolean => {
 };
 
 export const toolMutatesState = (name: string): boolean => {
+  if (name === 'voice_call') return true;
   if (name === 'provider_configure' || name === 'settings_set_model_slot') return true;
   if (['reminder_complete', 'notification_schedule', 'notification_cancel', 'alarm_schedule', 'alarm_cancel'].includes(name)) return true;
   if (name === 'memory_tool') return true;
@@ -305,6 +306,7 @@ const OFFICEPRO_HIGH_RISK: string[] = [
 ];
 
 export const toolRiskProfile = (name: string): RiskProfile => {
+  if (name === 'voice_call') return { risk: 'normal', explicit: true };
   if (['provider_configure', 'provider_models'].includes(name)) return { risk: 'sensitive', explicit: true };
   if (name === 'provider_list') return { risk: 'normal', explicit: true };
   if (name === 'settings_set_model_slot') return { risk: 'normal', explicit: true };
@@ -761,7 +763,7 @@ export const withDisplayTitleHint = (
   toolName: string,
 ): InputSchemaObj | null => {
   if (schema === null) return null;
-  if (toolName === 'subagent_start') return schema;
+  if (toolName === 'subagent_start' || toolName === 'voice_call') return schema;
   const properties: JsonObject = { ...schema.properties };
   properties['display_title'] = {
     type: 'string',

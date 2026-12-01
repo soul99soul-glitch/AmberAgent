@@ -3,21 +3,27 @@
 // 方案 B 纯 ArkTS Codex Realtime v3 信令 + ArkWeb 音频桥、以及 delegation.created → Amber 主脑委派闭环。
 
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import type { Context } from '@kit.AbilityKit';
 import type {
-  Conversation, UIMessage, UIMessagePart, VoiceSettings, VoiceCallEngineMode,
-  VoiceCallPhase, VoiceCallStateSnapshot, CodexRealtimeServerEvent,
-  CodexRealtimeInitialItem, SpokenDirectiveKind,
+  Conversation, MessageNode, UIMessage, UIMessagePart, UIMessagePartTool,
+  VoiceSettings, VoiceCallEngineMode, VoiceCallPhase, VoiceCallStateSnapshot,
+  CodexRealtimeServerEvent, CodexRealtimeInitialItem, SpokenDirectiveKind,
 } from '@amber/chat-domain';
 import {
-  newId, nowIso, currentMessages, toText, makeUIMessage, toMessageNode, patchConversation,
-  stripAssistantBubbleSplitMarkers, VoiceCallStateMachine, isVoiceCallPhaseActive,
+  newId, nowIso, currentMessages, toText, makeUIMessage, cloneUIMessageWithParts,
+  makeMessageNode, toMessageNode, nodeCurrentMessage, patchConversation,
+  stripAssistantBubbleSplitMarkers, isToolPending, isLocalProactiveResult, toolActivityStatus, toolOutputJson,
+  VoiceCallHangup, VoiceCallStateMachine, isVoiceCallPhaseActive,
   keepsVoiceCallSurfaceVisible, recommendedEndpointSilenceMs, shouldTriggerAutomaticBargeIn,
-  classifySpokenDirective, VOICE_INTERRUPTED_BANNER_MS, sharedVoiceCallPromptRegistry,
+  classifySpokenDirective, VOICE_INTERRUPTED_BANNER_MS, VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS,
+  sharedVoiceCallPromptRegistry,
   CodexRealtimeSignalingClient, buildCodexRealtimeInstructions, buildCodexRealtimeInitialItems,
+  localizeCodexRealtimeServerError,
   makeVoiceSettings, formatCallTimelineSummary,
 } from '@amber/chat-domain';
 import type {
-  ConversationRunService, ConversationRunSnapshot, ConversationRunHandle, ConversationSendCommand,
+  ConversationRunService, ConversationRunSnapshot, ConversationRunHandle,
+  ConversationSendCommand, ConversationVoiceDelegationCommand,
 } from '../ConversationRunService.ets';
 import { readVoiceSettings } from './VoiceSettingsStore.ets';
 import { sharedUnifiedTtsEngine, UnifiedStreamingTtsEngine } from './UnifiedStreamingTtsEngine.ets';
@@ -28,6 +34,12 @@ import {
   HarmonyCodexRealtimeWebSocketConnector,
 } from './HarmonyCodexRealtimeAdapters.ets';
 import { WebRtcAudioBridgeController } from './WebRtcAudioBridge.ets';
+import {
+  type VoiceCallKeepAliveOptions, acquireVoiceCallKeepAlive, voiceCallKeepAliveActive,
+  releaseVoiceCallKeepAlive,
+  updateVoiceCallKeepAliveMuted,
+} from './VoiceCallKeepAlive.ets';
+import { claimVoiceCall, releaseVoiceCall, voiceCallOwnedByAnotherPage } from './VoiceCallTools.ets';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.VoiceCall';
@@ -39,6 +51,13 @@ export interface VoiceCallHostPorts {
   agentSoulMarkdown: () => string;
   onSyncTimeline?: () => void;
 }
+
+interface DelegationRunExtraction {
+  text: string;
+  producedVisibleTimelineReply: boolean;
+}
+
+const CODEX_REALTIME_MODEL_ID: string = 'gpt-live-1.1-codex';
 
 @Observed
 export class VoiceCallController {
@@ -70,10 +89,17 @@ export class VoiceCallController {
   private ports: VoiceCallHostPorts | null = null;
   private activeConversationId: string = '';
   private settings: VoiceSettings = makeVoiceSettings();
+  private keepAliveOwner: VoiceCallKeepAliveOptions | null = null;
   private callEpoch: number = 0;
+  private readonly scheduledHangup: VoiceCallHangup = new VoiceCallHangup(
+    (action: () => void, delayMs: number): number => setTimeout(action, delayMs),
+    (timer: number): void => clearTimeout(timer),
+    (epoch: number): void => { if (this.callEpoch === epoch) this.finishToolHangUp(); },
+  );
   private durationTimer: number = -1;
   private endpointTimer: number = -1;
   private interruptBannerTimer: number = -1;
+  private fallbackNoticeTimer: number = -1;
   private pendingPartialText: string = '';
 
   // Cascaded run tracking
@@ -81,11 +107,26 @@ export class VoiceCallController {
   private unsubCascadedRun: (() => void) | null = null;
   private cascadedStreamedLen: number = 0;
   private cascadedTurnSettled: boolean = false;
+  private cascadedTurn: number = 0;
+  private cascadedTurnAnchor: string = '';
 
-  // Scheme B delegation tracking
+  // Scheme B delegation & voice-timeline isolation tracking
   private activeDelegationItemId: string = '';
   private activeDelegationRunId: string = '';
   private unsubDelegationRun: (() => void) | null = null;
+  private realtimeUserBuffer: string = '';
+  private realtimeAssistantBuffer: string = '';
+  private realtimePlaybackFinishedAt: number = 0;
+  private activeRealtimeUserMessageId: string = '';
+  private realtimeUserFinalized: boolean = false;
+  private pendingUserAnchor: string | null = null;
+  private assistantTurnIsAck: boolean = false;
+  private outputItemId: string | null = null;
+  private readonly ackItemIds: Set<string> = new Set<string>();
+  private delegationDone: Promise<void> | null = null;
+  private readonly seenDelegationIds: Set<string> = new Set<string>();
+  private isDelegationInFlight: boolean = false;
+  private suppressNextDelegationVoiceBubble: boolean = false;
 
   bind(ports: VoiceCallHostPorts): void {
     this.ports = ports;
@@ -103,6 +144,40 @@ export class VoiceCallController {
     return isVoiceCallPhaseActive(this.phase);
   }
 
+  callConversationId(): string {
+    return this.activeConversationId;
+  }
+
+  callGeneration(): number {
+    return this.callEpoch;
+  }
+
+  isShowingConversation(conversationId: string): boolean {
+    return this.ports?.currentConversation()?.id === conversationId;
+  }
+
+  requestHangUp(immediate: boolean): string {
+    if (immediate) {
+      this.finishToolHangUp();
+      return 'ended';
+    }
+    const epoch: number = this.callEpoch;
+    this.scheduledHangup.request(epoch, this.engineMode);
+    if (this.engineMode === 'codex_realtime' && this.realtimePlaybackFinishedAt > 0) {
+      this.scheduledHangup.playbackFinished(epoch, Math.max(0, 1000 - (Date.now() - this.realtimePlaybackFinishedAt)));
+    } else if (this.engineMode === 'cascaded' && this.activeCascadedRunId.length === 0 && !this.tts.isSpeaking()) {
+      this.scheduledHangup.playbackFinished(epoch, 800);
+    }
+    return 'ending';
+  }
+
+  private finishToolHangUp(): void {
+    // Keep the tool's run alive so it can persist the result of its own hang-up.
+    this.cancelActiveCascadedRun(false);
+    this.cancelActiveDelegation(false, false);
+    this.hangUp();
+  }
+
   private syncFromStateMachine(): void {
     const snap: VoiceCallStateSnapshot = this.stateMachine.snapshot();
     this.phase = snap.phase;
@@ -117,25 +192,38 @@ export class VoiceCallController {
     this.uiTick++;
   }
 
-  async startCall(overrideMode?: VoiceCallEngineMode): Promise<void> {
-    if (this.ports === null) return;
+  async startCall(overrideMode?: VoiceCallEngineMode): Promise<boolean> {
+    if (this.ports === null) return false;
+    if (voiceCallOwnedByAnotherPage(this)) {
+      this.failCall(this.callEpoch, '另一个对话正在通话，请先结束那通电话。');
+      return false;
+    }
     const conv: Conversation | null = this.ports.currentConversation();
     if (conv === null) {
-      this.stateMachine.onFailed('当前会话尚未加载完成，请稍后重试。');
-      this.syncFromStateMachine();
-      return;
+      this.failCall(this.callEpoch, '当前会话尚未加载完成，请稍后重试。');
+      return false;
     }
+    if (!claimVoiceCall(this)) return false;
 
     this.teardownActiveTransports();
-    this.tts.stop();
+    if (this.activeConversationId.length > 0) sharedVoiceCallPromptRegistry.deactivate(this.activeConversationId);
 
-    const loaded: VoiceSettings = await readVoiceSettings();
+    const epoch: number = ++this.callEpoch;
+    this.activeConversationId = conv.id;
+    this.stateMachine.beginConnect(overrideMode ?? this.settings.callEngineMode);
+    this.syncFromStateMachine();
+    let loaded: VoiceSettings;
+    try {
+      loaded = await readVoiceSettings();
+    } catch (err) {
+      this.failCall(epoch, err instanceof Error ? err.message : String(err));
+      return false;
+    }
+    if (this.callEpoch !== epoch) return false;
     this.settings = loaded;
     this.showLiveTranscript = loaded.showLiveTranscriptInCall;
     const targetMode: VoiceCallEngineMode = overrideMode ?? loaded.callEngineMode;
 
-    const epoch: number = ++this.callEpoch;
-    this.activeConversationId = conv.id;
     this.pushToTalkArmed = loaded.callInterruptMode !== 'push_to_talk';
     this.stateMachine.beginConnect(targetMode);
     this.syncFromStateMachine();
@@ -147,6 +235,36 @@ export class VoiceCallController {
     } else {
       await this.startCascadedCall(epoch);
     }
+    return this.callEpoch === epoch && this.isCallActive();
+  }
+
+  private acquireCallKeepAlive(epoch: number): void {
+    if (this.ports === null || this.callEpoch !== epoch) return;
+    const displayName: string = this.ports.agentDisplayName().trim();
+    const keepAliveTitle: string = displayName.length > 0 ? `${displayName} 语音通话` : 'Amber 语音通话';
+    const owner: VoiceCallKeepAliveOptions = {
+      title: keepAliveTitle,
+      conversationId: this.activeConversationId,
+      muted: this.muted,
+      onHangUp: (): void => {
+        if (this.callEpoch === epoch) {
+          this.hangUp();
+        }
+      },
+      onToggleMute: (): void => {
+        if (this.callEpoch === epoch) {
+          this.toggleMute();
+        }
+      },
+    };
+    this.keepAliveOwner = owner;
+    acquireVoiceCallKeepAlive(AppStorage.get<Context>('abilityContext'), owner).then((): void => {
+      if (this.callEpoch === epoch && !voiceCallKeepAliveActive(owner)) {
+        this.showTransientFallbackNotice(epoch, '未能开启后台通话，锁屏可能中断语音。');
+      }
+    }).catch((err: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'acquire voice keep-alive failed: %{public}s', err.message);
+    });
   }
 
   async switchToCascadedMode(): Promise<void> {
@@ -161,13 +279,17 @@ export class VoiceCallController {
     const nextMuted: boolean = !this.muted;
     this.stateMachine.setMuted(nextMuted);
     this.syncFromStateMachine();
+    if (this.keepAliveOwner !== null) {
+      updateVoiceCallKeepAliveMuted(nextMuted, this.keepAliveOwner).catch((): void => {});
+    }
     if (this.engineMode === 'codex_realtime') {
       this.webRtcBridge.setMuted(nextMuted);
     } else if (nextMuted) {
       this.asr.stop();
     } else if (isVoiceCallPhaseActive(this.phase)) {
-      this.startCascadedAsr(this.callEpoch).catch((err: Error): void => {
-        this.failCall(this.callEpoch, err.message);
+      const epoch: number = this.callEpoch;
+      this.startCascadedAsr(epoch).catch((err: Error): void => {
+        this.failCall(epoch, err.message);
       });
     }
   }
@@ -183,8 +305,9 @@ export class VoiceCallController {
       this.stateMachine.setStatusLine('请说话…', false);
       this.syncFromStateMachine();
       if (this.engineMode === 'cascaded' && !this.muted) {
-        this.startCascadedAsr(this.callEpoch).catch((err: Error): void => {
-          this.failCall(this.callEpoch, err.message);
+        const epoch: number = this.callEpoch;
+        this.startCascadedAsr(epoch).catch((err: Error): void => {
+          this.failCall(epoch, err.message);
         });
       }
     }
@@ -196,6 +319,7 @@ export class VoiceCallController {
     const wasConnected: boolean = duration > 0 && this.phase !== 'idle' && this.phase !== 'ended';
     this.callEpoch++;
     this.teardownActiveTransports();
+    releaseVoiceCall(this);
     if (convId.length > 0) {
       sharedVoiceCallPromptRegistry.deactivate(convId);
       this.activeConversationId = '';
@@ -219,6 +343,7 @@ export class VoiceCallController {
   dispose(): void {
     this.callEpoch++;
     this.teardownActiveTransports();
+    releaseVoiceCall(this);
     if (this.activeConversationId.length > 0) {
       sharedVoiceCallPromptRegistry.deactivate(this.activeConversationId);
       this.activeConversationId = '';
@@ -234,6 +359,7 @@ export class VoiceCallController {
     try {
       await this.startCascadedAsr(epoch);
       if (this.callEpoch !== epoch) return;
+      this.acquireCallKeepAlive(epoch);
       this.stateMachine.markConnected();
       this.syncFromStateMachine();
       this.startDurationClock(epoch);
@@ -305,15 +431,20 @@ export class VoiceCallController {
       if (this.settings.callInterruptMode === 'push_to_talk') {
         this.pushToTalkArmed = false;
       }
-      this.submitCascadedUtterance(epoch, toCommit);
+      this.submitCascadedUtterance(epoch, toCommit).catch((err: Error): void => this.failCall(epoch, err.message));
     }, silenceMs);
   }
 
   private performBargeIn(reasonLine: string): void {
     this.clearEndpointTimer();
+    this.clearFallbackNotice();
     this.pendingPartialText = '';
+    this.suppressNextDelegationVoiceBubble = false;
+    this.scheduledHangup.playbackResumed();
+    this.realtimePlaybackFinishedAt = 0;
     this.tts.stop();
     this.cancelActiveCascadedRun();
+    this.cancelActiveDelegation(false);
     this.stateMachine.onInterrupted(reasonLine);
     this.syncFromStateMachine();
     this.clearInterruptBannerTimer();
@@ -327,7 +458,7 @@ export class VoiceCallController {
     }, VOICE_INTERRUPTED_BANNER_MS);
   }
 
-  private submitCascadedUtterance(epoch: number, utterance: string): void {
+  private async submitCascadedUtterance(epoch: number, utterance: string): Promise<void> {
     if (this.ports === null || this.activeConversationId.length === 0) return;
     const directive: SpokenDirectiveKind = classifySpokenDirective(utterance);
     if (directive === 'stop') {
@@ -336,11 +467,19 @@ export class VoiceCallController {
     }
 
     this.cancelActiveCascadedRun();
+    const turn: number = this.cascadedTurn;
+    const isCurrent = (): boolean => this.callEpoch === epoch && this.cascadedTurn === turn;
+    this.scheduledHangup.playbackResumed();
+    this.clearFallbackNotice();
     this.tts.stop();
     this.stateMachine.onUserTurnSubmitted(utterance);
     this.syncFromStateMachine();
 
     const convId: string = this.activeConversationId;
+    const conversation: Conversation | null = this.ports.runService.snapshot(convId)?.conversation
+      ?? this.ports.currentConversation();
+    const nodes: MessageNode[] = conversation?.messageNodes ?? [];
+    this.cascadedTurnAnchor = nodes.length > 0 ? nodes[nodes.length - 1].id : '';
     const msgId: string = newId();
     const parts: UIMessagePart[] = [{ type: 'text', text: utterance, metadata: null }];
     const cmd: ConversationSendCommand = {
@@ -351,33 +490,35 @@ export class VoiceCallController {
 
     this.cascadedStreamedLen = 0;
     this.cascadedTurnSettled = false;
+    let playedSpeech: boolean = false;
 
-    this.tts.beginStream({
+    await this.tts.beginStream({
       onStart: (): void => {
-        if (this.callEpoch !== epoch) return;
+        if (!isCurrent()) return;
+        playedSpeech = true;
         this.stateMachine.onAssistantSpeakingStarted();
         this.syncFromStateMachine();
       },
       onFallbackToSystem: (reason: string): void => {
-        if (this.callEpoch !== epoch) return;
-        this.stateMachine.setFallbackNotice(`云端语音暂不可用，已无感切回系统语音（${reason}）`);
-        this.syncFromStateMachine();
+        if (!isCurrent()) return;
+        this.showTransientFallbackNotice(epoch, `云端语音暂不可用，已无感切回系统语音（${reason}）`);
       },
       onComplete: (): void => {
-        if (this.callEpoch !== epoch) return;
+        if (!isCurrent()) return;
         if (this.cascadedTurnSettled) {
           this.stateMachine.onAssistantTurnCompleted();
           this.syncFromStateMachine();
+          this.scheduledHangup.playbackFinished(epoch, playedSpeech ? 0 : 800);
         }
       },
       onError: (msg: string): void => {
-        if (this.callEpoch !== epoch) return;
-        this.stateMachine.setFallbackNotice(`语音播报提示：${msg}`);
-        this.syncFromStateMachine();
+        if (!isCurrent()) return;
+        this.showTransientFallbackNotice(epoch, `语音播报提示：${msg}`);
       },
-    }).catch((err: Error): void => {
+    }, isCurrent).catch((err: Error): void => {
       hilog.warn(DOMAIN, TAG, 'TTS beginStream failed: %{public}s', err.message);
     });
+    if (!isCurrent() || this.ports === null) return;
 
     try {
       const handle: ConversationRunHandle = this.ports.runService.start(convId, cmd);
@@ -393,6 +534,7 @@ export class VoiceCallController {
         this.stateMachine.setStatusLine(`回复失败：${err.message}`, false);
         this.stateMachine.onAssistantTurnCompleted();
         this.syncFromStateMachine();
+        if (!this.tts.isSpeaking()) this.scheduledHangup.playbackFinished(epoch, 800);
       });
     } catch (err) {
       const msg: string = err instanceof Error ? err.message : String(err);
@@ -403,7 +545,7 @@ export class VoiceCallController {
   }
 
   private handleCascadedSnapshot(epoch: number, snap: ConversationRunSnapshot): void {
-    const assistantText: string = this.extractLatestAssistantText(snap);
+    const assistantText: string = this.extractCascadedReplyText(snap);
     if (assistantText.length > this.cascadedStreamedLen) {
       const delta: string = assistantText.substring(this.cascadedStreamedLen);
       this.cascadedStreamedLen = assistantText.length;
@@ -433,32 +575,29 @@ export class VoiceCallController {
       if (!this.tts.isSpeaking()) {
         this.stateMachine.onAssistantTurnCompleted(assistantText);
         this.syncFromStateMachine();
+        this.scheduledHangup.playbackFinished(epoch, 800);
       }
     }
   }
 
-  private extractLatestAssistantText(snap: ConversationRunSnapshot): string {
-    for (let i: number = snap.streamingTail.length - 1; i >= 0; i--) {
-      if (snap.streamingTail[i].role === 'assistant') {
-        return stripAssistantBubbleSplitMarkers(toText(snap.streamingTail[i]), true);
-      }
-    }
+  private extractCascadedReplyText(snap: ConversationRunSnapshot): string {
+    let messages: UIMessage[] = snap.streamingTail;
     if (!snap.sending && snap.conversation !== null) {
-      const msgs: UIMessage[] = currentMessages(snap.conversation);
-      for (let i: number = msgs.length - 1; i >= 0; i--) {
-        if (msgs[i].role === 'assistant') {
-          return stripAssistantBubbleSplitMarkers(toText(msgs[i]), false);
-        }
-      }
+      const nodes: MessageNode[] = snap.conversation.messageNodes;
+      const anchor: number = nodes.findIndex((node: MessageNode): boolean => node.id === this.cascadedTurnAnchor);
+      if (anchor >= 0 || this.cascadedTurnAnchor.length === 0) messages = currentMessages(snap.conversation).slice(anchor + 1);
     }
-    return '';
+    return messages.filter((message: UIMessage): boolean => message.role === 'assistant')
+      .map((message: UIMessage): string => stripAssistantBubbleSplitMarkers(toText(message), snap.sending))
+      .filter((text: string): boolean => text.length > 0).join('\n');
   }
 
-  private cancelActiveCascadedRun(): void {
+  private cancelActiveCascadedRun(cancelRun: boolean = true): void {
+    this.cascadedTurn++;
     this.unsubCascadedRun?.();
     this.unsubCascadedRun = null;
     if (this.activeCascadedRunId.length > 0 && this.activeConversationId.length > 0 && this.ports !== null) {
-      this.ports.runService.cancel(this.activeConversationId, this.activeCascadedRunId);
+      if (cancelRun) this.ports.runService.cancel(this.activeConversationId, this.activeCascadedRunId);
       this.activeCascadedRunId = '';
     }
   }
@@ -479,6 +618,7 @@ export class VoiceCallController {
       this.syncFromStateMachine();
       const offerSDP: string = await this.webRtcBridge.createOffer();
       if (this.callEpoch !== epoch) return;
+      this.acquireCallKeepAlive(epoch);
 
       this.stateMachine.setStatusLine('正在连接 ChatGPT 极速语音…', false);
       this.syncFromStateMachine();
@@ -525,7 +665,7 @@ export class VoiceCallController {
 
   private handleCodexServerEvent(epoch: number, event: CodexRealtimeServerEvent): void {
     if (event.type === 'session.started' || event.type === 'session.updated') {
-      if (this.activeDelegationItemId.length === 0) {
+      if (this.activeDelegationItemId.length === 0 && !this.isDelegationInFlight) {
         this.stateMachine.markConnected();
         this.syncFromStateMachine();
       }
@@ -534,9 +674,14 @@ export class VoiceCallController {
 
     if (event.type === 'input_transcript.added') {
       if (event.text.length > 0) {
-        const nextText: string = this.userTranscript.length > 0
-          ? `${this.userTranscript}${event.text}` : event.text;
-        this.stateMachine.onUserSpeechPartial(nextText);
+        this.realtimePlaybackFinishedAt = 0;
+        this.clearFallbackNotice();
+        if (this.realtimeUserBuffer.length === 0 && this.pendingUserAnchor === null
+          && this.activeRealtimeUserMessageId.length === 0) this.suppressNextDelegationVoiceBubble = false;
+        this.realtimeUserFinalized = false;
+        this.realtimeUserBuffer += event.text;
+        if (this.suppressNextDelegationVoiceBubble) this.stateMachine.onUserTurnSubmitted(this.realtimeUserBuffer, true);
+        else this.stateMachine.onUserSpeechPartial(this.realtimeUserBuffer);
         this.syncFromStateMachine();
       }
       return;
@@ -544,7 +689,22 @@ export class VoiceCallController {
 
     if (event.type === 'output_transcript.added') {
       if (event.text.length > 0) {
-        this.stateMachine.onAssistantSpeakingDelta(event.text);
+        this.clearFallbackNotice();
+        if (event.itemId !== null && this.ackItemIds.has(event.itemId) && this.outputItemId !== event.itemId) return;
+        const isFreshTurn: boolean = this.realtimeAssistantBuffer.length === 0 ||
+          (event.itemId !== null && this.outputItemId !== null && event.itemId !== this.outputItemId);
+        if (isFreshTurn) {
+          this.realtimePlaybackFinishedAt = 0;
+          this.scheduledHangup.playbackResumed();
+          this.realtimeAssistantBuffer = '';
+          this.assistantTurnIsAck = this.isDelegationInFlight;
+        }
+        if (event.itemId !== null) {
+          this.outputItemId = event.itemId;
+          if (this.assistantTurnIsAck) this.ackItemIds.add(event.itemId);
+        }
+        this.realtimeAssistantBuffer += event.text;
+        this.stateMachine.onAssistantSpeakingDelta(event.text, isFreshTurn);
         this.syncFromStateMachine();
       }
       return;
@@ -553,24 +713,60 @@ export class VoiceCallController {
     if (event.type === 'turn.done') {
       const transcript: string = event.transcript.trim();
       if (event.role === 'user') {
-        if (transcript.length > 0) {
-          this.stateMachine.onUserTurnSubmitted(transcript);
-          this.syncFromStateMachine();
-          this.appendRealtimeTurnToTimeline('user', transcript);
+        this.clearFallbackNotice();
+        const text: string = transcript.length > 0 ? transcript : this.realtimeUserBuffer.trim();
+        const delegatedTurn: boolean = this.activeRealtimeUserMessageId.length > 0 || this.pendingUserAnchor !== null;
+        if (!delegatedTurn && this.realtimeUserBuffer.length === 0 && this.outputItemId === null) {
+          this.realtimePlaybackFinishedAt = 0;
         }
-      } else if (event.role === 'assistant') {
-        const finalText: string = transcript.length > 0 ? transcript : this.assistantTranscript.trim();
-        this.stateMachine.onAssistantTurnCompleted(finalText);
+        this.realtimeUserBuffer = '';
+        if (!delegatedTurn) this.suppressNextDelegationVoiceBubble = false;
+        this.realtimeUserFinalized = true;
+        this.stateMachine.onUserTurnSubmitted(text, delegatedTurn && !this.isDelegationInFlight);
         this.syncFromStateMachine();
-        if (finalText.length > 0) {
-          this.appendRealtimeTurnToTimeline('assistant', finalText);
+        const existingUserMsgId: string = this.activeRealtimeUserMessageId;
+        this.activeRealtimeUserMessageId = '';
+        if (text.length > 0) {
+          this.saveRealtimeTurn('user', text, this.pendingUserAnchor, existingUserMsgId);
+        }
+        this.pendingUserAnchor = null;
+      } else if (event.role === 'assistant') {
+        if (event.itemId !== null && this.ackItemIds.delete(event.itemId) && event.itemId !== this.outputItemId) return;
+        this.realtimePlaybackFinishedAt = Date.now();
+        this.scheduledHangup.playbackFinished(epoch, 1000);
+        if (this.outputItemId !== null) this.ackItemIds.delete(this.outputItemId);
+        this.outputItemId = null;
+        const finalText: string = transcript.length > 0 ? transcript : this.realtimeAssistantBuffer.trim();
+        this.realtimeAssistantBuffer = '';
+        const ack: boolean = this.assistantTurnIsAck || this.isDelegationInFlight;
+        this.assistantTurnIsAck = false;
+        if (ack) {
+          // Ack-filler spoken while Amber main brain is working: keep it in live subtitle only
+          // so the chat timeline stays clean and delegation stays in acting phase.
+          this.stateMachine.onDelegationAckCompleted();
+          if (!this.isDelegationInFlight) this.stateMachine.settleToListening();
+          this.syncFromStateMachine();
+        } else if (this.suppressNextDelegationVoiceBubble && finalText.length > 0) {
+          // Main brain already wrote the authoritative reply to the timeline; let Realtime speak
+          // the concise spoken summary without appending a duplicate second assistant bubble.
+          this.suppressNextDelegationVoiceBubble = false;
+          this.stateMachine.onAssistantTurnCompleted(finalText);
+          this.syncFromStateMachine();
+        } else {
+          this.stateMachine.onAssistantTurnCompleted(finalText);
+          this.syncFromStateMachine();
+          if (finalText.length > 0) {
+            this.saveRealtimeTurn('assistant', finalText);
+          }
         }
       }
       return;
     }
 
     if (event.type === 'delegation.created') {
-      if (event.target !== 'client' || event.prompt.trim().length === 0) return;
+      if (event.target !== 'client' || event.prompt.trim().length === 0 || this.seenDelegationIds.has(event.itemId)) return;
+      this.seenDelegationIds.add(event.itemId);
+      this.clearFallbackNotice();
       this.executeSchemeBDelegation(epoch, event.itemId, event.prompt.trim()).catch((err: Error): void => {
         hilog.warn(DOMAIN, TAG, 'Delegation error: %{public}s', err.message);
       });
@@ -578,38 +774,74 @@ export class VoiceCallController {
     }
 
     if (event.type === 'error') {
-      this.stateMachine.setStatusLine(event.message, false);
-      this.syncFromStateMachine();
+      const localized: string = localizeCodexRealtimeServerError(event.code, event.message);
+      if (!this.isDelegationInFlight && this.phase === 'thinking') {
+        this.stateMachine.settleToListening();
+      }
+      this.showTransientFallbackNotice(epoch, localized);
     }
   }
 
   // Scheme B main-brain delegation loop:
-  // delegation.created -> Amber Harmony main brain (ConversationRunService) -> 500B UTF-8 delegation.context_append
+  // delegation.created -> hidden-trigger Amber main brain (ConversationRunService) -> 500B UTF-8 delegation.context.append
   private async executeSchemeBDelegation(epoch: number, itemId: string, prompt: string): Promise<void> {
     if (this.ports === null || this.activeConversationId.length === 0) return;
-    this.cancelActiveDelegation();
+    const previousRun: Promise<void> | null = this.delegationDone;
+    this.cancelActiveDelegation(false);
     this.activeDelegationItemId = itemId;
+    if (this.realtimeAssistantBuffer.length > 0) {
+      this.assistantTurnIsAck = true;
+      if (this.outputItemId !== null) this.ackItemIds.add(this.outputItemId);
+    }
+    this.isDelegationInFlight = true;
+    this.suppressNextDelegationVoiceBubble = false;
+
+    // Flush pending spoken user transcript BEFORE starting main brain so timeline order
+    // stays strictly user -> authoritative main-brain reply without a synthetic delegation user bubble.
+    const pendingUserText: string = this.realtimeUserBuffer.trim();
+    if (!this.realtimeUserFinalized && this.activeRealtimeUserMessageId.length === 0 && this.pendingUserAnchor === null) {
+      const conv = this.ports.runService.snapshot(this.activeConversationId)?.conversation ?? this.ports.currentConversation();
+      const nodes: MessageNode[] = conv?.messageNodes ?? [];
+      this.pendingUserAnchor = nodes.length > 0 ? nodes[nodes.length - 1].id : '';
+      if (pendingUserText.length > 0) {
+        this.activeRealtimeUserMessageId = this.saveRealtimeTurn('user', pendingUserText);
+      }
+    }
+
     this.stateMachine.onAssistantActing('正在由 Amber 主脑处理任务…');
     this.syncFromStateMachine();
 
     const convId: string = this.activeConversationId;
-    const cmd: ConversationSendCommand = {
-      kind: 'send',
-      parts: [{ type: 'text', text: prompt, metadata: null }],
-      dispatchMessageId: newId(),
+    const cmd: ConversationVoiceDelegationCommand = {
+      kind: 'voice_delegation',
+      prompt: prompt,
+      delegationItemId: itemId,
     };
 
     try {
-      let collectedText: string = '';
+      if (previousRun !== null) {
+        await previousRun.catch((): void => {});
+        if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
+      }
+      let terminal: ConversationRunSnapshot | null = null;
       const handle: ConversationRunHandle = this.ports.runService.start(convId, cmd);
+      this.delegationDone = handle.done;
       this.activeDelegationRunId = handle.runId;
 
       this.unsubDelegationRun = this.ports.runService.subscribe(convId, (snap: ConversationRunSnapshot): void => {
         if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId || snap.runId !== handle.runId) return;
-        const latest: string = this.extractLatestAssistantText(snap);
-        if (latest.length > 0) collectedText = latest;
-        if (snap.sending && snap.thinkingHeadline !== undefined && snap.thinkingHeadline.length > 0) {
-          this.stateMachine.onAssistantActing(snap.thinkingHeadline);
+        if (!snap.sending) {
+          terminal = snap;
+          return;
+        }
+        const liveTitle: string = snap.liveActivity !== null && snap.liveActivity.title.trim().length > 0
+          ? snap.liveActivity.title.trim() : '';
+        const headline: string = liveTitle.length > 0
+          ? liveTitle
+          : (snap.thinkingHeadline !== undefined && snap.thinkingHeadline.trim().length > 0
+            ? snap.thinkingHeadline.trim() : '');
+        if (headline.length > 0) {
+          this.stateMachine.onAssistantActing(headline);
           this.syncFromStateMachine();
         }
       });
@@ -617,67 +849,184 @@ export class VoiceCallController {
       await handle.done;
       if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
 
-      const finalSnapshot: ConversationRunSnapshot | null = this.ports.runService.snapshot(convId);
-      if (finalSnapshot !== null) {
-        const finalCandidate: string = this.extractLatestAssistantText(finalSnapshot);
-        if (finalCandidate.length > 0) collectedText = finalCandidate;
+      const extracted: DelegationRunExtraction = this.extractDelegationRunOutcome(terminal);
+      const payload: string = extracted.text.trim().length > 0
+        ? extracted.text.trim() : '主脑已完成执行，但没有返回额外文本。';
+      this.finishActiveDelegation(extracted.producedVisibleTimelineReply);
+      try {
+        await this.signalingClient.sendDelegationContextAppend(itemId, payload);
+      } catch (sendErr) {
+        if (this.callEpoch === epoch && this.activeDelegationItemId.length === 0) {
+          this.suppressNextDelegationVoiceBubble = false;
+          const sendMsg: string = sendErr instanceof Error ? sendErr.message : String(sendErr);
+          this.showTransientFallbackNotice(epoch, localizeCodexRealtimeServerError(null, sendMsg));
+        }
       }
-
-      const payload: string = collectedText.trim().length > 0
-        ? collectedText.trim() : '主脑已完成执行，但没有返回额外文本。';
-      await this.signalingClient.sendDelegationContextAppend(itemId, payload);
-      if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
-
-      this.activeDelegationItemId = '';
-      this.activeDelegationRunId = '';
-      this.unsubDelegationRun?.();
-      this.unsubDelegationRun = null;
-      this.stateMachine.markConnected();
-      this.syncFromStateMachine();
     } catch (err) {
       if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
-      const msg: string = err instanceof Error ? err.message : String(err);
-      const fallbackNote: string = `后台任务未能完成：${msg}。请简短如实告诉用户。`;
-      this.signalingClient.sendDelegationContextAppend(itemId, fallbackNote).catch((): void => {});
-      this.activeDelegationItemId = '';
-      this.activeDelegationRunId = '';
-      this.unsubDelegationRun?.();
-      this.unsubDelegationRun = null;
-      this.stateMachine.markConnected();
-      this.syncFromStateMachine();
+      const rawMsg: string = err instanceof Error ? err.message : String(err);
+      const localizedReason: string = localizeCodexRealtimeServerError(null, rawMsg);
+      const fallbackNote: string = `后台任务未能完成：${localizedReason} 请简短如实告诉用户。`;
+      this.finishActiveDelegation(false);
+      this.showTransientFallbackNotice(epoch, localizedReason);
+      await this.signalingClient.sendDelegationContextAppend(itemId, fallbackNote);
     }
   }
 
-  private cancelActiveDelegation(): void {
+  private finishActiveDelegation(producedVisibleTimelineReply: boolean): void {
     this.unsubDelegationRun?.();
     this.unsubDelegationRun = null;
-    if (this.activeDelegationRunId.length > 0 && this.activeConversationId.length > 0 && this.ports !== null) {
+    this.activeDelegationItemId = '';
+    this.activeDelegationRunId = '';
+    this.delegationDone = null;
+    this.isDelegationInFlight = false;
+    this.suppressNextDelegationVoiceBubble = producedVisibleTimelineReply;
+    this.stateMachine.settleToListening();
+    this.syncFromStateMachine();
+  }
+
+  private extractDelegationRunOutcome(finalSnapshot: ConversationRunSnapshot | null): DelegationRunExtraction {
+    if (finalSnapshot === null || finalSnapshot.phase === 'cancelled') throw new Error('后台任务已中断。');
+    let producedVisible: boolean = false;
+    const textSegments: string[] = [];
+    let hasPendingToolApproval: boolean = false;
+    const blockedReasons: string[] = [];
+
+    if (finalSnapshot.conversation !== null) {
+      const nodes: MessageNode[] = finalSnapshot.conversation.messageNodes;
+      const startIdx: number = finalSnapshot.historyNodeCount;
+      for (let i: number = startIdx; i < nodes.length; i++) {
+        const msg: UIMessage = nodeCurrentMessage(nodes[i]);
+        if (msg.role !== 'assistant' || msg.modelId === CODEX_REALTIME_MODEL_ID || isLocalProactiveResult(msg)) continue;
+        const cleaned: string = stripAssistantBubbleSplitMarkers(toText(msg), false).trim();
+        let hasVisibleToolPart: boolean = false;
+        for (let pIdx: number = 0; pIdx < msg.parts.length; pIdx++) {
+          const part: UIMessagePart = msg.parts[pIdx];
+          if (part.type === 'tool') {
+            hasVisibleToolPart = true;
+            const tp: UIMessagePartTool = part as UIMessagePartTool;
+            if (isToolPending(tp)) {
+              hasPendingToolApproval = true;
+            } else if (tp.approvalState.type === 'denied') {
+              blockedReasons.push(`工具 ${tp.toolName} 未获得授权`);
+            } else {
+              const status = toolActivityStatus(tp, false, toolOutputJson(tp));
+              if (status === 'failed' || status === 'cancelled') blockedReasons.push(`工具 ${tp.toolName} 执行未成功`);
+            }
+          }
+        }
+        if (cleaned.length > 0) {
+          textSegments.push(cleaned);
+          producedVisible = true;
+        } else if (hasVisibleToolPart) {
+          producedVisible = true;
+        }
+      }
+      if (finalSnapshot.phase === 'awaiting_approval' || finalSnapshot.awaitingTools) {
+        hasPendingToolApproval = true;
+      }
+      if (finalSnapshot.phase === 'failed' && finalSnapshot.errorMsg.trim().length > 0) {
+        blockedReasons.push(finalSnapshot.errorMsg.trim());
+      }
+    }
+
+    let finalText: string = textSegments.join('\n\n').trim();
+
+    if (hasPendingToolApproval) {
+      const approvalHint: string = '当前操作需要你在屏幕上确认或授予权限，请查看聊天记录中的工具卡片并确认后继续。';
+      finalText = finalText.length > 0 ? `${finalText}\n${approvalHint}` : approvalHint;
+    }
+    if (blockedReasons.length > 0) {
+      finalText = `${finalText}\n执行记录：${blockedReasons.join('；')}。请如实告知用户。`.trim();
+    }
+
+    return {
+      text: finalText,
+      producedVisibleTimelineReply: producedVisible,
+    };
+  }
+
+  private cancelActiveDelegation(recoverToListening: boolean = false, cancelRun: boolean = true): void {
+    const hadDelegation: boolean = this.activeDelegationItemId.length > 0
+      || this.activeDelegationRunId.length > 0 || this.isDelegationInFlight;
+    this.unsubDelegationRun?.();
+    this.unsubDelegationRun = null;
+    if (cancelRun && this.activeDelegationRunId.length > 0 && this.activeConversationId.length > 0 && this.ports !== null) {
       this.ports.runService.cancel(this.activeConversationId, this.activeDelegationRunId);
     }
     this.activeDelegationRunId = '';
     this.activeDelegationItemId = '';
+    this.isDelegationInFlight = false;
+    this.suppressNextDelegationVoiceBubble = false;
+    if (recoverToListening && hadDelegation && isVoiceCallPhaseActive(this.phase)) {
+      this.stateMachine.settleToListening();
+      this.syncFromStateMachine();
+    }
   }
 
-  private appendRealtimeTurnToTimeline(role: 'user' | 'assistant', text: string): void {
-    if (this.ports === null || this.activeConversationId.length === 0) return;
+  private saveRealtimeTurn(
+    role: 'user' | 'assistant', text: string, afterNodeId: string | null = null, existingId: string = '',
+  ): string {
     const trimmed: string = text.trim();
-    if (trimmed.length === 0) return;
-    const convId: string = this.activeConversationId;
-    const textPart: UIMessagePart = { type: 'text', text: trimmed, metadata: null };
-    const msg: UIMessage = makeUIMessage(
-      role,
-      [textPart],
-      { modelId: role === 'assistant' ? 'gpt-live-1.1-codex' : null },
-    );
-    this.ports.runService.mutateStoredConversation(convId, (latest: Conversation): Conversation => {
-      const nextNodes = latest.messageNodes.concat([toMessageNode(msg)]);
-      return patchConversation(latest, { messageNodes: nextNodes, updateAt: nowIso() });
-    }).then((): void => {
-      this.ports?.onSyncTimeline?.();
-    }).catch((): void => {});
+    if (this.ports === null || this.activeConversationId.length === 0 || trimmed.length === 0) return '';
+    const epoch: number = this.callEpoch;
+    const parts: UIMessagePart[] = [{ type: 'text', text: trimmed, metadata: null }];
+    const message: UIMessage = makeUIMessage(role, parts, {
+      id: existingId || newId(), modelId: role === 'assistant' ? CODEX_REALTIME_MODEL_ID : null,
+    });
+    this.ports.runService.mutateVoiceTranscript(this.activeConversationId, (latest: Conversation): Conversation => {
+      const nodes = latest.messageNodes.slice();
+      const existing = existingId.length === 0 ? -1 : nodes.findIndex((node: MessageNode): boolean =>
+        node.messages.some((msg: UIMessage): boolean => msg.id === existingId));
+      if (existing >= 0) {
+        const node = nodes[existing];
+        const messages = node.messages.map((msg: UIMessage): UIMessage =>
+          msg.id === existingId ? cloneUIMessageWithParts(msg, parts) : msg);
+        nodes[existing] = makeMessageNode(messages, node.selectIndex, node.id);
+      } else {
+        const anchor = nodes.findIndex((node: MessageNode): boolean => node.id === afterNodeId);
+        const index = afterNodeId === '' ? 0 : (anchor >= 0 ? anchor + 1 : nodes.length);
+        nodes.splice(index, 0, toMessageNode(message));
+      }
+      return patchConversation(latest, { messageNodes: nodes, updateAt: nowIso() });
+    }).then((saved: Conversation | null): void => {
+      if (saved === null) throw new Error('会话已不存在');
+      if (this.callEpoch === epoch) this.ports?.onSyncTimeline?.();
+    }).catch((err: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'voice transcript save failed: %{public}s', err.message);
+      this.showTransientFallbackNotice(epoch, '语音转写未能保存到聊天记录。');
+    });
+    return message.id;
   }
 
   // ===== Shared Lifecycle & Timers =====
+
+  private showTransientFallbackNotice(
+    epoch: number,
+    message: string,
+    durationMs: number = VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS,
+  ): void {
+    const trimmed: string = message.trim();
+    if (trimmed.length === 0 || this.callEpoch !== epoch) return;
+    this.clearFallbackNoticeTimer();
+    this.stateMachine.setFallbackNotice(trimmed);
+    this.syncFromStateMachine();
+    this.fallbackNoticeTimer = setTimeout((): void => {
+      this.fallbackNoticeTimer = -1;
+      if (this.callEpoch === epoch && this.fallbackNotice === trimmed) {
+        this.stateMachine.setFallbackNotice('');
+        this.syncFromStateMachine();
+      }
+    }, durationMs);
+  }
+
+  private clearFallbackNotice(): void {
+    this.clearFallbackNoticeTimer();
+    if (this.fallbackNotice.length > 0) {
+      this.stateMachine.setFallbackNotice('');
+      this.syncFromStateMachine();
+    }
+  }
 
   private startDurationClock(epoch: number): void {
     this.clearDurationTimer();
@@ -693,23 +1042,43 @@ export class VoiceCallController {
 
   private failCall(epoch: number, message: string): void {
     if (this.callEpoch !== epoch) return;
+    this.callEpoch++;
     this.teardownActiveTransports();
+    releaseVoiceCall(this);
+    this.webRtcHostMounted = false;
     if (this.activeConversationId.length > 0) {
       sharedVoiceCallPromptRegistry.deactivate(this.activeConversationId);
+      this.activeConversationId = '';
     }
     this.stateMachine.onFailed(message);
     this.syncFromStateMachine();
   }
 
   private teardownActiveTransports(): void {
+    this.scheduledHangup.clear();
+    if (this.keepAliveOwner !== null) {
+      releaseVoiceCallKeepAlive(AppStorage.get<Context>('abilityContext'), this.keepAliveOwner).catch((): void => {});
+      this.keepAliveOwner = null;
+    }
     this.clearDurationTimer();
     this.clearEndpointTimer();
     this.clearInterruptBannerTimer();
+    this.clearFallbackNoticeTimer();
     this.pendingPartialText = '';
+    this.realtimeUserBuffer = '';
+    this.realtimeAssistantBuffer = '';
+    this.realtimePlaybackFinishedAt = 0;
+    this.seenDelegationIds.clear();
+    this.ackItemIds.clear();
+    this.outputItemId = null;
+    this.assistantTurnIsAck = false;
+    this.realtimeUserFinalized = false;
+    this.pendingUserAnchor = null;
+    this.activeRealtimeUserMessageId = '';
     this.asr.stop();
-    this.tts.stop();
+    if (!voiceCallOwnedByAnotherPage(this)) this.tts.stop();
     this.cancelActiveCascadedRun();
-    this.cancelActiveDelegation();
+    this.cancelActiveDelegation(false);
     this.webRtcBridge.setOnConnectionLost(null);
     this.webRtcBridge.close();
     this.signalingClient.closeGracefully().catch((): void => {});
@@ -733,6 +1102,13 @@ export class VoiceCallController {
     if (this.interruptBannerTimer !== -1) {
       clearTimeout(this.interruptBannerTimer);
       this.interruptBannerTimer = -1;
+    }
+  }
+
+  private clearFallbackNoticeTimer(): void {
+    if (this.fallbackNoticeTimer !== -1) {
+      clearTimeout(this.fallbackNoticeTimer);
+      this.fallbackNoticeTimer = -1;
     }
   }
 }

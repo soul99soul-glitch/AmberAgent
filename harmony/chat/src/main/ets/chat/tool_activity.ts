@@ -631,9 +631,10 @@ const packageToolTitle = (name: string): string | null => {
  * 不含模型 display_title 的标题:静态中文标签 → 沙盒标题(终端/文件/网页/MCP…)
  * → recipe/plugin 前缀 → 原始工具名。授权界面用这个(以工具真实身份为准)。
  */
-export const toolStaticDisplayTitle = (tool: UIMessagePartTool, input?: JsonObject): string => {
+export const toolStaticDisplayTitle = (tool: UIMessagePartTool, input?: JsonObject, customTitle: string | null = null): string => {
   const inp: JsonObject = input ?? toolInputAsJson(tool);
   const name: string = tool.toolName;
+  if (customTitle !== null && name !== 'voice_call') return customTitle;
   const label: string | null = toolStaticLabel(name, inp);
   if (label !== null) return label;
   const sandbox: string = toolSandboxTitle(tool, inp).trim();
@@ -647,8 +648,7 @@ export const toolStaticDisplayTitle = (tool: UIMessagePartTool, input?: JsonObje
 export const toolDisplayTitle = (tool: UIMessagePartTool, input?: JsonObject): string => {
   const inp: JsonObject = input ?? toolInputAsJson(tool);
   const fromModel: string | null = toolInputDisplayTitle(inp);
-  if (fromModel !== null) return fromModel;
-  return toolStaticDisplayTitle(tool, inp);
+  return toolStaticDisplayTitle(tool, inp, fromModel);
 };
 
 // inputPreview(:1363-1383):键取不到 → input.toString() 全串 compact 180

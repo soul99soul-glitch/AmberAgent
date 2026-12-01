@@ -42,7 +42,7 @@ const DISCOVERY_UTILITY_TOOLS: string[] = [
 ];
 
 const RESIDENT_EXACT_TOOLS: string[] = [
-  'ask_user', 'get_time_info', 'permissions_status', 'agent_runtime_status',
+  'ask_user', 'get_time_info', 'permissions_status', 'agent_runtime_status', 'voice_call',
   'file_list', 'file_read', 'file_write', 'file_edit', 'file_search', 'file_move',
   'terminal_execute', 'terminal_job_start', 'terminal_job_read',
   'terminal_job_wait', 'terminal_job_stop',

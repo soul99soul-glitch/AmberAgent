@@ -77,6 +77,7 @@ export struct ChatInput {
   // 1:1 原型 .pressable:active scale(.975) .14s ease-out
   @State attachScale: number = 1;
   @State sendScale: number = 1;
+  @State voiceScale: number = 1;
   // D0-7:全屏编辑(AmberTextArea.FullScreenEditor 同款 sheet 模式)
   @State fullScreenOpen: boolean = false;
   @State fullScreenText: string = '';
@@ -90,6 +91,27 @@ export struct ChatInput {
     animateTo({ duration: 140, curve: Curve.EaseOut }, (): void => {
       if (which) this.attachScale = v; else this.sendScale = v;
     });
+  }
+
+  private pressVoiceTouch(e: TouchEvent): void {
+    const down: boolean = e.type === TouchType.Down;
+    const v: number = down ? 0.92 : 1;
+    animateTo({ duration: 140, curve: Curve.EaseOut }, (): void => {
+      this.voiceScale = v;
+    });
+  }
+
+  private showVoiceCallButton(): boolean {
+    return this.voiceCallAvailable && !this.hasDraft() &&
+      !this.sending && !this.editing && !this.disabled && !this.attachExpanded;
+  }
+
+  private showFullScreenButton(): boolean {
+    return this.text.length > 0 && !this.showVoiceCallButton() && !this.attachExpanded && !this.disabled;
+  }
+
+  private hasTrailingAction(): boolean {
+    return this.showVoiceCallButton() || this.showFullScreenButton();
   }
 
   // 斜杠命令可见:text 以 / 开头且非编辑态
@@ -282,8 +304,13 @@ export struct ChatInput {
             .placeholderFont({ size: BODY })
             .backgroundColor(Color.Transparent)
             .borderRadius(this.text.length > 0 ? 24 : 999)
-            // 显式水平内边距(默认 16):托盘展开时收到 4,占位「输入消息…」不再被截成「输…」
-            .padding({ top: 11, bottom: 11, left: this.attachExpanded ? 4 : 16, right: this.attachExpanded ? 4 : 16 })
+            // 显式水平内边距(默认 16):托盘展开时收到 4,胶囊右侧有操作图标时右内边距收到 6 防挤压占位文案
+            .padding({
+              top: 11,
+              bottom: 11,
+              left: this.attachExpanded ? 4 : 16,
+              right: this.attachExpanded ? 4 : (this.hasTrailingAction() ? 6 : 16),
+            })
             .maxLines(this.attachExpanded ? 1 : 4)
             .constraintSize({ minHeight: 44, maxHeight: this.attachExpanded ? 44 : 111 })
             .lineHeight(lineHeightForSize(BODY))
@@ -309,8 +336,23 @@ export struct ChatInput {
                 this.onPasteAsFile(value);
               }
             })
+          // 语音通话独立入口(对齐 iOS / Android: 置入胶囊右侧,不占用右侧独立发送键)
+          if (this.showVoiceCallButton()) {
+            Row() {
+              Icon({ name: 'waveform', iconSize: 19, color: this.accentColorStore })
+            }
+            .width(36).height(36)
+            .borderRadius(999)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .responseRegion({ x: -4, y: -4, width: 44, height: 44 })
+            .scale({ x: this.voiceScale, y: this.voiceScale })
+            .onTouch((e: TouchEvent): void => { this.pressVoiceTouch(e); })
+            .onClick((): void => { this.onStartVoiceCall(); })
+            .accessibilityText('发起语音通话')
+          }
           // D0-7:全屏编辑入口(有内容时胶囊内右侧 ⛶)
-          if (this.text.length > 0 && !this.attachExpanded && !this.disabled) {
+          if (this.showFullScreenButton()) {
             Text('⛶')
               .fontSize(15).fontColor(INK3)
               .padding(6)
@@ -329,12 +371,15 @@ export struct ChatInput {
         .backgroundColor(SURFACE)
         .border({ width: 1, color: LINE })
         .shadow({ radius: 12, color: HOME_GLASS_SHADOW, offsetY: 3 })
-        // 托盘展开时收窄内边距,给占位文字留足宽度(避免「输…」)
-        .padding({ left: this.attachExpanded ? 8 : 18, right: this.attachExpanded ? 8 : 18 })
+        // 托盘展开时收窄内边距;显示尾部图标时右内边距收至 9vp 与 r27 胶囊右弧同心对齐
+        .padding({
+          left: this.attachExpanded ? 8 : 18,
+          right: this.attachExpanded ? 8 : (this.hasTrailingAction() ? 9 : 18),
+        })
         .alignItems(VerticalAlign.Center)
         .margin({ right: 8 })
 
-        // 分离式 54×54vp 圆形发送/停止/语音通话按钮（生成期无草稿显示停止钮，静息空草稿显示语音通话钮，有草稿切回主发送钮）
+        // 分离式 54×54vp 圆形发送/停止按钮（仅负责生成中停止与发送，不复用语音通话入口）
         if (this.sending && !this.hasDraft()) {
           Row() {
             Column().width(14).height(14).backgroundColor(ACCENT_INK).borderRadius(3)
@@ -349,21 +394,6 @@ export struct ChatInput {
           .onTouch((e: TouchEvent): void => { this.pressTouch(false, e); })
           .onClick((): void => { this.onStop(); })
           .accessibilityText('停止生成')
-        } else if (this.voiceCallAvailable && !this.hasDraft() && !this.editing && !this.disabled) {
-          Row() {
-            Icon({ name: 'ph_headphones', iconSize: 21, color: INK })
-          }
-          .width(54).height(54)
-          .borderRadius(999)
-          .backgroundColor(SURFACE)
-          .border({ width: 1, color: LINE })
-          .shadow({ radius: 12, color: HOME_GLASS_SHADOW, offsetY: 3 })
-          .justifyContent(FlexAlign.Center)
-          .alignItems(VerticalAlign.Center)
-          .scale({ x: this.sendScale, y: this.sendScale })
-          .onTouch((e: TouchEvent): void => { this.pressTouch(false, e); })
-          .onClick((): void => { this.onStartVoiceCall(); })
-          .accessibilityText('发起语音通话')
         } else {
           Row() {
             Icon({ name: 'arrow_up', iconSize: 21, color: this.canSend() ? ACCENT_INK : INK2 })

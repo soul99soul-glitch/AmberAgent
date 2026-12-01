@@ -21,6 +21,7 @@ export interface ToolProfileFilterResult {
 export const PROFILE_MINIMAL_TOOLS: readonly string[] = Object.freeze([
   'get_time_info',
   'ask_user',
+  'voice_call',
   'permissions_status',
   'agent_runtime_status',
   'agent_task_list',

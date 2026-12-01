@@ -74,16 +74,16 @@ export const clampSpeechSpeed = (speed: number): number => {
 
 export const ttsProviderDisplayName = (kind: TtsProviderKind): string => {
   if (kind === 'openai_compatible') return 'OpenAI 兼容';
-  if (kind === 'minimax') return 'MiniMax Speech';
+  if (kind === 'minimax') return 'MiniMax';
   if (kind === 'cosyvoice') return 'CosyVoice';
-  return '系统语音';
+  return '系统声音';
 };
 
 export const ttsProviderSubtitle = (kind: TtsProviderKind): string => {
-  if (kind === 'openai_compatible') return '复用 OpenAI / 中转站 /v1/audio/speech';
-  if (kind === 'minimax') return '中文情感与呼吸韵律顶配（T2A v2）';
-  if (kind === 'cosyvoice') return '阿里云 DashScope / 硅基流动高性价比流式';
-  return '离线零延迟兜底，无需网络和 Key';
+  if (kind === 'openai_compatible') return '兼容 OpenAI 语音接口';
+  if (kind === 'minimax') return '自然中文朗读';
+  if (kind === 'cosyvoice') return '轻量云端朗读';
+  return '本机自带';
 };
 
 export const ttsProviderDefaultBaseUrl = (kind: TtsProviderKind): string => {
@@ -158,30 +158,30 @@ export const codexRealtimeVoiceLabel = (voice: CodexRealtimeVoice): string => {
 };
 
 export const voiceCallEngineModeTitle = (mode: VoiceCallEngineMode): string => {
-  if (mode === 'codex_realtime') return 'ChatGPT 极速语音';
-  return '全能模式（任意模型 + 流式 TTS）';
+  if (mode === 'codex_realtime') return '极速语音';
+  return '标准语音';
 };
 
 export const voiceCallEngineModeShortBadge = (mode: VoiceCallEngineMode): string => {
-  return mode === 'codex_realtime' ? '极速' : '全能';
+  return mode === 'codex_realtime' ? '极速' : '标准';
 };
 
 export const voiceCallEngineModeDetail = (mode: VoiceCallEngineMode): string => {
   if (mode === 'codex_realtime') {
-    return 'WebRTC 直连 ChatGPT 语音通道（gpt-live-1.1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑';
+    return '真人感实时对话';
   }
-  return '兼容任意已配置聊天模型与流式 TTS，直接沿用当前对话与完整工具/记忆能力';
+  return '使用当前对话模型与朗读声音';
 };
 
 export const voiceCallInterruptModeTitle = (mode: VoiceCallInterruptMode): string => {
-  if (mode === 'headphones_only') return '仅耳机自动打断';
-  if (mode === 'push_to_talk') return '点按说话';
-  return '自动打断（推荐）';
+  if (mode === 'headphones_only') return '仅耳机';
+  if (mode === 'push_to_talk') return '按住说话';
+  return '自动';
 };
 
 export const makeSystemTtsProfile = (speed: number = 1.0): TtsEngineProfile => ({
   id: SYSTEM_TTS_PROFILE_ID,
-  name: '系统语音',
+  name: '系统声音',
   provider: 'system',
   baseUrl: '',
   apiKeyRef: '',
@@ -402,9 +402,8 @@ export const saveVoiceSettings = async (kv: KeyValueStore, settings: VoiceSettin
 
 export const formatCodexVoiceAccountLabel = (account: CodexVoiceAccountSummary): string => {
   const email: string = account.email.trim();
-  const plan: string = account.planType.trim();
   if (email.length > 0) {
-    return plan.length > 0 ? `${email} · ${plan}` : email;
+    return email;
   }
-  return account.providerName.trim().length > 0 ? account.providerName.trim() : 'ChatGPT 语音通道';
+  return account.providerName.trim().length > 0 ? account.providerName.trim() : '已登录';
 };

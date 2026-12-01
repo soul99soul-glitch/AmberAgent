@@ -21,9 +21,10 @@
         "startWindowIcon": "$media:start_icon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
-        // E13:DATA_TRANSFER 长时任务类型声明(生成中切后台保活;
+        // E13:DATA_TRANSFER 长时任务类型声明(生成中切后台保活) +
+        // 语音通话锁屏/切后台录音与播报保活(audioRecording/audioPlayback;
         //   声明是申请前提,不代表系统已授予/续持)
-        "backgroundModes": ["dataTransfer"],
+        "backgroundModes": ["dataTransfer", "audioRecording", "audioPlayback"],
         "skills": [
           {
             "entities": ["entity.system.home"],

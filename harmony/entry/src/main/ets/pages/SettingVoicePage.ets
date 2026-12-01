@@ -1,34 +1,34 @@
-// SettingVoicePage.ets — 独立的「语音与朗读」设置页
-// 统一管理：
-//   1. 通话引擎模式（全能模式 / ChatGPT 极速语音）
-//   2. ChatGPT 极速语音（内嵌独立槽位 __amber_codex_voice__ 一键设备码授权 + 9 款官方音色，绝不干扰官方 SIWC 聊天服务商）
-//   3. 统一流式 TTS 朗读引擎（系统语音 CoreSpeechKit + OpenAI 兼容 / MiniMax / CosyVoice，支持试听与复选聊天服务商）
-//   4. 通话打断策略与实时字幕开关
+// SettingVoicePage.ets — 「语音与朗读」设置页
+// 三组卡片：语音通话 / 朗读声音 / 通话偏好；次级配置收拢至独立底部面板。
 
 import { promptAction } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import type { common, Want } from '@kit.AbilityKit';
 import type {
   VoiceSettings, TtsEngineProfile, TtsProviderKind, TtsVoicePreset, CodexRealtimeVoice,
-  VoiceCallEngineMode, VoiceCallInterruptMode, CodexVoiceAccountSummary,
+  VoiceCallInterruptMode, CodexVoiceAccountSummary,
 } from '@amber/chat-domain';
 import {
   SYSTEM_TTS_PROFILE_ID, CODEX_VOICE_AUTH_SLOT_ID, CLOUD_TTS_PROVIDER_KINDS,
   CODEX_REALTIME_VOICES, makeVoiceSettings, makeTtsProfile, cloneTtsProfile,
   resolveActiveTtsProfile, clampSpeechSpeed, ttsProviderDisplayName, ttsProviderSubtitle,
   ttsProviderDefaultBaseUrl, ttsProviderDefaultModel, ttsProviderModelPresets,
-  ttsProviderVoicePresets, ttsProviderDefaultVoiceId, codexRealtimeVoiceLabel,
-  voiceCallEngineModeDetail, formatCodexVoiceAccountLabel, newId,
+  ttsProviderVoicePresets, ttsProviderDefaultVoiceId,
+  voiceCallEngineModeTitle, voiceCallEngineModeDetail, voiceCallInterruptModeTitle,
+  formatCodexVoiceAccountLabel, newId,
 } from '@amber/chat-domain';
 import {
   CenteredTitleBar, PlainSection, CardGroup, CardToggleRow, Seg, BtnFill, BtnGhost,
-  StatusChip, FooterNote,
+  PageSpacer,
 } from '../components/PageTemplate.ets';
+import { Icon } from '../components/ui/Icon.ets';
 import {
-  ACCENT, ACCENT_INK, BG, ERROR, GUTTER, INK, INK2, INK3, LINE, SURFACE, SURFACE2,
-  TEXT_STYLES, accentSoftBg,
+  ACCENT, ACCENT_INK, BG, ERROR, GUTTER, INK, INK2, INK3, INK4, LINE, SURFACE2,
+  TEXT_STYLES, lineHeightForSize,
 } from '../design/tokens.ets';
-import { FONT_MONO, FONT_MONO_MEDIUM, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD } from '../design/fonts.ets';
+import {
+  FONT_MONO, FONT_MONO_MEDIUM, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD,
+} from '../design/fonts.ets';
 import {
   readVoiceSettings, writeVoiceSettings, listOpenAICompatibleChatProviders,
   saveVoiceTtsProfileWithSecret, removeVoiceTtsProfileWithSecret,
@@ -41,13 +41,261 @@ import {
   type CodexDeviceAuthorization,
 } from '../platform_impl/CodexOAuthClient.ets';
 
-const SPEED_LABELS: string[] = ['0.75×', '1.0×', '1.25×', '1.5×'];
-const SPEED_VALUES: number[] = [0.75, 1.0, 1.25, 1.5];
-const ENGINE_MODE_LABELS: string[] = ['全能模式', 'ChatGPT 极速语音'];
-const ENGINE_MODE_VALUES: VoiceCallEngineMode[] = ['cascaded', 'codex_realtime'];
-const INTERRUPT_LABELS: string[] = ['自动打断', '仅耳机', '点按说话'];
-const INTERRUPT_VALUES: VoiceCallInterruptMode[] = ['auto', 'headphones_only', 'push_to_talk'];
-const SAMPLE_TEXT: string = '你好，我是 Amber。这是一段统一流式语音引擎试听，支持实时自然断句播报。';
+interface SpeedOption {
+  value: number;
+  label: string;
+  desc: string;
+}
+
+interface InterruptOption {
+  value: VoiceCallInterruptMode;
+  label: string;
+  desc: string;
+}
+
+const SPEED_OPTIONS: SpeedOption[] = [
+  { value: 0.75, label: '0.75×', desc: '较慢' },
+  { value: 1.0, label: '1.0×', desc: '标准' },
+  { value: 1.25, label: '1.25×', desc: '较快' },
+  { value: 1.5, label: '1.5×', desc: '快速' },
+];
+
+const INTERRUPT_OPTIONS: InterruptOption[] = [
+  { value: 'auto', label: '自动', desc: '说话时自动暂停播报' },
+  { value: 'headphones_only', label: '仅耳机', desc: '佩戴耳机时允许说话打断' },
+  { value: 'push_to_talk', label: '按住说话', desc: '手动点击后再开始说话' },
+];
+
+const CLOUD_PROVIDER_LABELS: string[] = CLOUD_TTS_PROVIDER_KINDS.map(
+  (kind: TtsProviderKind): string => ttsProviderDisplayName(kind),
+);
+
+const SAMPLE_TEXT: string = '你好，我是 Amber，很高兴认识你。';
+
+const codexVoiceShortName = (voice: CodexRealtimeVoice): string => {
+  if (voice === 'juniper') return 'Juniper';
+  if (voice === 'maple') return 'Maple';
+  if (voice === 'spruce') return 'Spruce';
+  if (voice === 'ember') return 'Ember';
+  if (voice === 'vale') return 'Vale';
+  if (voice === 'breeze') return 'Breeze';
+  if (voice === 'arbor') return 'Arbor';
+  if (voice === 'sol') return 'Sol';
+  return 'Cove';
+};
+
+const codexVoiceTrait = (voice: CodexRealtimeVoice): string => {
+  if (voice === 'juniper') return '清亮开朗';
+  if (voice === 'maple') return '温暖亲切';
+  if (voice === 'spruce') return '温和低沉';
+  if (voice === 'ember') return '明亮热情';
+  if (voice === 'vale') return '柔和细腻';
+  if (voice === 'breeze') return '轻快灵动';
+  if (voice === 'arbor') return '从容稳重';
+  if (voice === 'sol') return '阳光清晰';
+  return '沉稳自然';
+};
+
+const formatSpeedLabel = (speed: number): string => {
+  const clamped: number = clampSpeechSpeed(speed);
+  if (Math.abs(clamped - Math.round(clamped)) < 0.001) {
+    return `${clamped.toFixed(1)}×`;
+  }
+  return `${clamped}×`;
+};
+
+const formatVoicePresetShortLabel = (profile: TtsEngineProfile): string => {
+  const presets: TtsVoicePreset[] = ttsProviderVoicePresets(profile.provider);
+  for (let i: number = 0; i < presets.length; i++) {
+    if (presets[i].id === profile.voiceId) {
+      const raw: string = presets[i].label;
+      const parenIdx: number = raw.indexOf('（');
+      return parenIdx > 0 ? raw.substring(0, parenIdx) : raw;
+    }
+  }
+  const trimmed: string = profile.voiceId.trim();
+  return trimmed.length > 0 ? trimmed : profile.model;
+};
+
+// ── 统一卡片单选行（左对齐 14vp，右侧轻盈强调色对勾，无方底图标混搭）──
+@Component
+struct VoiceRadioRow {
+  @StorageProp('themeEpoch') themeEpoch: number = 0;
+  @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  @Prop label: string = '';
+  @Prop desc: string = '';
+  @Prop selected: boolean = false;
+  @Prop trailingActionLabel: string = '';
+  @Prop isLast: boolean = false;
+  onSelect: () => void = (): void => {};
+  onTrailingAction: () => void = (): void => {};
+  @State private pressed: boolean = false;
+
+  build(): void {
+    Column() {
+      Row() {
+        Column() {
+          Text(this.label)
+            .fontSize(16)
+            .fontWeight(FontWeight.Medium)
+            .lineHeight(lineHeightForSize(16))
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.desc.length > 0) {
+            Text(this.desc)
+              .fontSize(12)
+              .lineHeight(lineHeightForSize(12))
+              .fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(INK3)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .margin({ top: 3 })
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .onClick((): void => { this.onSelect(); })
+
+        if (this.trailingActionLabel.length > 0) {
+          Row() {
+            Text(this.trailingActionLabel)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .lineHeight(lineHeightForSize(13))
+              .fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(INK3)
+              .maxLines(1)
+          }
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .padding({ left: 8, right: 4 })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .onClick((): void => { this.onTrailingAction(); })
+        }
+
+        Row() {
+          if (this.selected) {
+            Icon({ name: 'check', iconSize: 16, color: this.accentColorStore })
+          }
+        }
+        .width(24)
+        .height(24)
+        .justifyContent(FlexAlign.End)
+        .alignItems(VerticalAlign.Center)
+        .margin({ left: 8 })
+        .onClick((): void => { this.onSelect(); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .constraintSize({ minHeight: 54 })
+      .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+      .backgroundColor(this.pressed ? SURFACE2 : Color.Transparent)
+      .onTouch((e: TouchEvent): void => {
+        const down: boolean = e.type === TouchType.Down;
+        this.getUIContext().animateTo({ duration: 140, curve: Curve.EaseOut }, (): void => {
+          this.pressed = down;
+        });
+      })
+      .onClick((): void => {
+        if (this.trailingActionLabel.length === 0) {
+          this.onSelect();
+        }
+      })
+
+      if (!this.isLast) {
+        Row() {
+          Row()
+            .width('100%')
+            .height(1)
+            .backgroundColor(LINE)
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14 })
+      }
+    }
+    .opacity(this.themeEpoch >= 0 ? 1 : 1)
+    .width('100%')
+  }
+}
+
+// ── 统一卡片值/操作行（左对齐 14vp，右侧严格单行右对齐 + 尾部省略）──
+@Component
+struct VoiceValueRow {
+  @StorageProp('themeEpoch') themeEpoch: number = 0;
+  @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  @Prop label: string = '';
+  @Prop valueText: string = '';
+  @Prop valueMono: boolean = false;
+  @Prop accentLabel: boolean = false;
+  @Prop accentValue: boolean = false;
+  @Prop showChevron: boolean = true;
+  @Prop isLast: boolean = false;
+  onRowClick: () => void = (): void => {};
+  @State private pressed: boolean = false;
+
+  build(): void {
+    Column() {
+      Row() {
+        Text(this.label)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .lineHeight(lineHeightForSize(16))
+          .fontFamily(FONT_SANS_MEDIUM)
+          .fontColor(this.accentLabel ? this.accentColorStore : INK)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(0)
+
+        if (this.valueText.length > 0) {
+          Text(this.valueText)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .lineHeight(lineHeightForSize(14))
+            .fontFamily(this.valueMono ? FONT_MONO_MEDIUM : FONT_SANS_MEDIUM)
+            .fontColor(this.accentValue ? this.accentColorStore : INK3)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .textAlign(TextAlign.End)
+            .layoutWeight(1)
+            .margin({ left: 16, right: this.showChevron ? 6 : 0 })
+        } else {
+          Blank()
+        }
+
+        if (this.showChevron) {
+          Icon({ name: 'chevron_right', iconSize: 16, color: INK4 })
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .constraintSize({ minHeight: 52 })
+      .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+      .backgroundColor(this.pressed ? SURFACE2 : Color.Transparent)
+      .onTouch((e: TouchEvent): void => {
+        const down: boolean = e.type === TouchType.Down;
+        this.getUIContext().animateTo({ duration: 140, curve: Curve.EaseOut }, (): void => {
+          this.pressed = down;
+        });
+      })
+      .onClick((): void => { this.onRowClick(); })
+
+      if (!this.isLast) {
+        Row() {
+          Row()
+            .width('100%')
+            .height(1)
+            .backgroundColor(LINE)
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14 })
+      }
+    }
+    .opacity(this.themeEpoch >= 0 ? 1 : 1)
+    .width('100%')
+  }
+}
 
 @Entry
 @Component
@@ -65,8 +313,14 @@ struct SettingVoicePage {
   @State codexLoginStatus: string = '';
   @State chatProviders: OpenAICompatibleProviderOption[] = [];
 
-  // Cloud TTS Profile editor sheet state
+  // Secondary sheet flags (each mounted on a dedicated invisible host node)
+  @State voicePickerOpen: boolean = false;
+  @State accountSheetOpen: boolean = false;
+  @State speedPickerOpen: boolean = false;
+  @State interruptPickerOpen: boolean = false;
   @State editorOpen: boolean = false;
+
+  // Cloud TTS Profile editor draft state
   @State editingExisting: boolean = false;
   @State draftId: string = '';
   @State draftProvider: TtsProviderKind = 'openai_compatible';
@@ -124,29 +378,6 @@ struct SettingVoicePage {
     });
   }
 
-  private engineModeIndex(): number {
-    const idx: number = ENGINE_MODE_VALUES.indexOf(this.settings.callEngineMode);
-    return idx >= 0 ? idx : 0;
-  }
-
-  private interruptModeIndex(): number {
-    const idx: number = INTERRUPT_VALUES.indexOf(this.settings.callInterruptMode);
-    return idx >= 0 ? idx : 0;
-  }
-
-  private speedIndexOf(speed: number): number {
-    let best: number = 1;
-    let dist: number = Math.abs(speed - SPEED_VALUES[1]);
-    for (let i: number = 0; i < SPEED_VALUES.length; i++) {
-      const d: number = Math.abs(speed - SPEED_VALUES[i]);
-      if (d < dist) {
-        best = i;
-        dist = d;
-      }
-    }
-    return best;
-  }
-
   private updateSettingsField(patch: Partial<VoiceSettings>): void {
     const next: VoiceSettings = makeVoiceSettings({
       activeTtsProfileId: patch.activeTtsProfileId ?? this.settings.activeTtsProfileId,
@@ -160,6 +391,19 @@ struct SettingVoicePage {
     this.persistSettings(next);
   }
 
+  private accountRowValue(): string {
+    if (this.codexAccount === null) return '去登录';
+    return formatCodexVoiceAccountLabel(this.codexAccount);
+  }
+
+  private isSpeedSelected(target: number): boolean {
+    return Math.abs(this.settings.systemSpeechSpeed - target) < 0.05;
+  }
+
+  private profileRowDesc(profile: TtsEngineProfile): string {
+    return `${ttsProviderDisplayName(profile.provider)} · ${formatVoicePresetShortLabel(profile)}`;
+  }
+
   private toggleSamplePlayback(): void {
     if (this.speakingSample) {
       sharedUnifiedTtsEngine.stop();
@@ -167,8 +411,8 @@ struct SettingVoicePage {
     }
     const profile: TtsEngineProfile = resolveActiveTtsProfile(this.settings);
     sharedUnifiedTtsEngine.speakSample(profile, SAMPLE_TEXT, '', {
-      onFallbackToSystem: (reason: string): void => {
-        promptAction.showToast({ message: `云端试听已降级系统语音：${reason}`, duration: 2400 });
+      onFallbackToSystem: (_reason: string): void => {
+        promptAction.showToast({ message: '已改用系统声音试听', duration: 2000 });
       },
       onError: (msg: string): void => {
         promptAction.showToast({ message: `试听失败：${msg}`, duration: 2200 });
@@ -178,20 +422,20 @@ struct SettingVoicePage {
     });
   }
 
-  // ===== Embedded Codex Voice OAuth (Dedicated Slot __amber_codex_voice__) =====
+  // ===== Codex Voice OAuth (Dedicated Slot __amber_codex_voice__) =====
 
   private startCodexVoiceLogin(): void {
     if (this.codexLoginBusy) return;
     this.codexLoginBusy = true;
     this.codexCancelled = false;
-    this.codexLoginStatus = '正在获取设备授权码…';
+    this.codexLoginStatus = '正在获取授权码…';
     this.codexUserCode = '';
 
     requestCodexDeviceCode().then((auth: CodexDeviceAuthorization): void => {
       if (!this.pageAlive || this.codexCancelled) return;
       this.codexUserCode = auth.userCode;
       this.codexVerificationUrl = auth.verificationUrl;
-      this.codexLoginStatus = '请在浏览器中粘贴授权码并完成 ChatGPT 登录…';
+      this.codexLoginStatus = '请在浏览器中粘贴授权码并完成登录';
       this.copyTextQuietly(auth.userCode);
 
       pollCodexDeviceCode(CODEX_VOICE_AUTH_SLOT_ID, auth, (): boolean => !this.pageAlive || this.codexCancelled)
@@ -201,7 +445,8 @@ struct SettingVoicePage {
           this.codexUserCode = '';
           this.codexLoginStatus = '';
           this.codexAccount = await resolveSignedInCodexVoiceAccount();
-          promptAction.showToast({ message: 'ChatGPT 极速语音授权成功', duration: 1800 });
+          this.accountSheetOpen = false;
+          promptAction.showToast({ message: '登录成功', duration: 1800 });
         })
         .catch((err: Error): void => {
           if (!this.pageAlive) return;
@@ -241,7 +486,7 @@ struct SettingVoicePage {
       uri: url,
     };
     ctx.startAbility(want).catch((): void => {
-      promptAction.showToast({ message: '无法拉起系统浏览器，请手动访问授权地址', duration: 2200 });
+      promptAction.showToast({ message: '无法打开浏览器，请手动访问授权页面', duration: 2200 });
     });
   }
 
@@ -249,7 +494,7 @@ struct SettingVoicePage {
     signOutDedicatedCodexVoiceSlot().then(async (): Promise<void> => {
       if (!this.pageAlive) return;
       this.codexAccount = await resolveSignedInCodexVoiceAccount();
-      promptAction.showToast({ message: '已退出语音通道授权', duration: 1600 });
+      promptAction.showToast({ message: '已退出登录', duration: 1600 });
     }).catch((err: Error): void => {
       promptAction.showToast({ message: `退出失败：${err.message}`, duration: 2000 });
     });
@@ -257,20 +502,24 @@ struct SettingVoicePage {
 
   // ===== Cloud TTS Profile Editor =====
 
-  private openAddProfileEditor(kind: TtsProviderKind): void {
-    const draft: TtsEngineProfile = makeTtsProfile(kind, newId());
-    this.editingExisting = false;
-    this.draftId = draft.id;
+  private applyProviderDefaults(kind: TtsProviderKind): void {
+    const draft: TtsEngineProfile = makeTtsProfile(kind, this.draftId.length > 0 ? this.draftId : newId());
     this.draftProvider = draft.provider;
     this.draftName = draft.name;
     this.draftBaseUrl = draft.baseUrl;
-    this.draftApiKey = '';
     this.draftLinkedChatProviderId = '';
     this.draftGroupId = '';
     this.draftModel = draft.model;
     this.draftVoiceId = draft.voiceId;
-    this.draftSpeed = draft.speed;
     this.draftInstructions = '';
+  }
+
+  private openAddProfileEditor(kind: TtsProviderKind): void {
+    this.editingExisting = false;
+    this.draftId = newId();
+    this.draftApiKey = '';
+    this.draftSpeed = 1.0;
+    this.applyProviderDefaults(kind);
     this.editorOpen = true;
   }
 
@@ -291,17 +540,24 @@ struct SettingVoicePage {
     this.editorOpen = true;
   }
 
+  private draftProviderIndex(): number {
+    const idx: number = CLOUD_TTS_PROVIDER_KINDS.indexOf(this.draftProvider);
+    return idx >= 0 ? idx : 0;
+  }
+
   private saveDraftProfile(): void {
     const profile: TtsEngineProfile = {
       id: this.draftId.length > 0 ? this.draftId : newId(),
       name: this.draftName.trim().length > 0 ? this.draftName.trim() : ttsProviderDisplayName(this.draftProvider),
       provider: this.draftProvider,
-      baseUrl: this.draftBaseUrl.trim().length > 0 ? this.draftBaseUrl.trim() : ttsProviderDefaultBaseUrl(this.draftProvider),
+      baseUrl: this.draftBaseUrl.trim().length > 0
+        ? this.draftBaseUrl.trim() : ttsProviderDefaultBaseUrl(this.draftProvider),
       apiKeyRef: '',
       linkedChatProviderId: this.draftProvider === 'openai_compatible' ? this.draftLinkedChatProviderId.trim() : '',
       groupId: this.draftGroupId.trim(),
       model: this.draftModel.trim().length > 0 ? this.draftModel.trim() : ttsProviderDefaultModel(this.draftProvider),
-      voiceId: this.draftVoiceId.trim().length > 0 ? this.draftVoiceId.trim() : ttsProviderDefaultVoiceId(this.draftProvider),
+      voiceId: this.draftVoiceId.trim().length > 0
+        ? this.draftVoiceId.trim() : ttsProviderDefaultVoiceId(this.draftProvider),
       speed: clampSpeechSpeed(this.draftSpeed),
       instructions: this.draftInstructions.trim(),
       streaming: true,
@@ -310,7 +566,7 @@ struct SettingVoicePage {
       if (!this.pageAlive) return;
       this.settings = next;
       this.editorOpen = false;
-      promptAction.showToast({ message: `已保存并启用「${profile.name}」`, duration: 1600 });
+      promptAction.showToast({ message: `已启用「${profile.name}」`, duration: 1600 });
     }).catch((err: Error): void => {
       promptAction.showToast({ message: `保存失败：${err.message}`, duration: 2200 });
     });
@@ -322,67 +578,243 @@ struct SettingVoicePage {
       if (!this.pageAlive) return;
       this.settings = next;
       this.editorOpen = false;
-      promptAction.showToast({ message: '已删除朗读配置', duration: 1500 });
+      promptAction.showToast({ message: '已删除', duration: 1500 });
     }).catch((err: Error): void => {
       promptAction.showToast({ message: `删除失败：${err.message}`, duration: 2000 });
     });
   }
 
-  // ===== Section Cards (@Builder strictly for CardGroup) =====
+  // ===== Main Setting Cards (@Builder strictly for CardGroup) =====
 
   @Builder
-  EngineModeCard(): void {
-    Column({ space: 10 }) {
-      Seg({
-        options: ENGINE_MODE_LABELS,
-        selected: this.engineModeIndex(),
-        onSelect: (idx: number): void => {
-          this.updateSettingsField({ callEngineMode: ENGINE_MODE_VALUES[idx] });
+  VoiceCallCard(): void {
+    Column() {
+      VoiceRadioRow({
+        label: voiceCallEngineModeTitle('codex_realtime'),
+        desc: voiceCallEngineModeDetail('codex_realtime'),
+        selected: this.settings.callEngineMode === 'codex_realtime',
+        isLast: false,
+        onSelect: (): void => {
+          this.updateSettingsField({ callEngineMode: 'codex_realtime' });
         },
       })
-      Text(voiceCallEngineModeDetail(this.settings.callEngineMode))
-        .fontSize(12.5)
-        .lineHeight(18)
-        .fontColor(INK3)
-        .width('100%')
+
+      VoiceRadioRow({
+        label: voiceCallEngineModeTitle('cascaded'),
+        desc: voiceCallEngineModeDetail('cascaded'),
+        selected: this.settings.callEngineMode === 'cascaded',
+        isLast: this.settings.callEngineMode !== 'codex_realtime',
+        onSelect: (): void => {
+          this.updateSettingsField({ callEngineMode: 'cascaded' });
+        },
+      })
+
+      if (this.settings.callEngineMode === 'codex_realtime') {
+        VoiceValueRow({
+          label: '音色',
+          valueText: codexVoiceShortName(this.settings.codexRealtimeVoice),
+          showChevron: true,
+          isLast: false,
+          onRowClick: (): void => { this.voicePickerOpen = true; },
+        })
+
+        VoiceValueRow({
+          label: '账号',
+          valueText: this.accountRowValue(),
+          accentValue: this.codexAccount === null,
+          showChevron: true,
+          isLast: true,
+          onRowClick: (): void => { this.accountSheetOpen = true; },
+        })
+      }
     }
     .width('100%')
-    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
   }
 
   @Builder
-  CodexRealtimeCard(): void {
+  ReadingVoiceCard(): void {
+    Column() {
+      VoiceRadioRow({
+        label: ttsProviderDisplayName('system'),
+        desc: ttsProviderSubtitle('system'),
+        selected: this.settings.activeTtsProfileId === SYSTEM_TTS_PROFILE_ID,
+        isLast: false,
+        onSelect: (): void => {
+          this.updateSettingsField({ activeTtsProfileId: SYSTEM_TTS_PROFILE_ID });
+        },
+      })
+
+      ForEach(this.settings.profiles, (profile: TtsEngineProfile): void => {
+        VoiceRadioRow({
+          label: profile.name,
+          desc: this.profileRowDesc(profile),
+          selected: this.settings.activeTtsProfileId === profile.id,
+          trailingActionLabel: '编辑',
+          isLast: false,
+          onSelect: (): void => {
+            this.updateSettingsField({ activeTtsProfileId: profile.id });
+          },
+          onTrailingAction: (): void => {
+            this.openEditProfileEditor(profile);
+          },
+        })
+      }, (p: TtsEngineProfile): string => `tts-${p.id}-${this.settings.activeTtsProfileId === p.id}-${p.name}-${p.voiceId}`)
+
+      VoiceValueRow({
+        label: '语速',
+        valueText: formatSpeedLabel(this.settings.systemSpeechSpeed),
+        valueMono: true,
+        showChevron: true,
+        isLast: false,
+        onRowClick: (): void => { this.speedPickerOpen = true; },
+      })
+
+      VoiceValueRow({
+        label: this.speakingSample ? '停止试听' : '试听声音',
+        valueText: this.speakingSample ? '播放中' : '',
+        accentValue: this.speakingSample,
+        showChevron: !this.speakingSample,
+        isLast: false,
+        onRowClick: (): void => { this.toggleSamplePlayback(); },
+      })
+
+      VoiceValueRow({
+        label: '+ 添加声音',
+        accentLabel: true,
+        showChevron: false,
+        isLast: true,
+        onRowClick: (): void => { this.openAddProfileEditor('openai_compatible'); },
+      })
+    }
+    .width('100%')
+  }
+
+  @Builder
+  CallPreferenceCard(): void {
+    Column() {
+      VoiceValueRow({
+        label: '打断方式',
+        valueText: voiceCallInterruptModeTitle(this.settings.callInterruptMode),
+        showChevron: true,
+        isLast: false,
+        onRowClick: (): void => { this.interruptPickerOpen = true; },
+      })
+
+      CardToggleRow({
+        label: '实时字幕',
+        desc: '',
+        checked: this.settings.showLiveTranscriptInCall,
+        isLast: true,
+        onToggle: (): void => {
+          this.updateSettingsField({ showLiveTranscriptInCall: !this.settings.showLiveTranscriptInCall });
+        },
+      })
+    }
+    .width('100%')
+  }
+
+  // ===== Secondary Bottom Sheets =====
+
+  @Builder
+  SheetHeader(title: string, onClose: () => void): void {
+    Row() {
+      Text(title)
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .lineHeight(lineHeightForSize(18))
+        .fontFamily(FONT_SANS_SEMIBOLD)
+        .fontColor(INK)
+      Blank()
+      Row() {
+        Text('关闭')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontFamily(FONT_SANS_MEDIUM)
+          .fontColor(INK3)
+      }
+      .constraintSize({ minWidth: 44, minHeight: 44 })
+      .justifyContent(FlexAlign.End)
+      .alignItems(VerticalAlign.Center)
+      .onClick((): void => { onClose(); })
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  CodexVoiceListCard(): void {
+    Column() {
+      ForEach(CODEX_REALTIME_VOICES, (voice: CodexRealtimeVoice, idx: number): void => {
+        VoiceRadioRow({
+          label: codexVoiceShortName(voice),
+          desc: codexVoiceTrait(voice),
+          selected: this.settings.codexRealtimeVoice === voice,
+          isLast: idx === CODEX_REALTIME_VOICES.length - 1,
+          onSelect: (): void => {
+            this.updateSettingsField({ codexRealtimeVoice: voice });
+            this.voicePickerOpen = false;
+          },
+        })
+      }, (voice: CodexRealtimeVoice): string => `pick-voice-${voice}-${this.settings.codexRealtimeVoice === voice}`)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  VoicePickerSheet(): void {
     Column({ space: 12 }) {
-      Row({ space: 8 }) {
-        Column({ space: 2 }) {
-          Text('ChatGPT 极速语音')
+      this.SheetHeader('选择音色', (): void => { this.voicePickerOpen = false; })
+      Scroll() {
+        Column() {
+          CardGroup({ radius: 18, stroke: true, content: (): void => { this.CodexVoiceListCard(); } })
+          Column().height(20)
+        }
+        .width('100%')
+      }
+      .align(Alignment.TopStart)
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 12 })
+    .backgroundColor(BG)
+  }
+
+  @Builder
+  AccountDetailCard(): void {
+    Column({ space: 14 }) {
+      if (this.codexAccount !== null) {
+        Column({ space: 4 }) {
+          Text(formatCodexVoiceAccountLabel(this.codexAccount))
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontFamily(FONT_SANS_MEDIUM)
             .fontColor(INK)
-          Text(this.codexAccount !== null
-            ? formatCodexVoiceAccountLabel(this.codexAccount)
-            : '独立语音通道授权，不影响现有官方 ChatGPT 聊天服务商')
-            .fontSize(12)
-            .fontColor(INK3)
-            .maxLines(2)
+            .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.codexAccount.planType.trim().length > 0
+            ? `已登录 · ${this.codexAccount.planType.trim()}`
+            : '已登录')
+            .fontSize(13)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK3)
         }
+        .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        StatusChip({
-          text: this.codexAccount !== null ? '已授权' : '未登录',
-          tone: this.codexAccount !== null ? 'success' : 'muted',
-        })
+      } else {
+        Text('登录 ChatGPT 账号后即可使用极速语音')
+          .fontSize(14)
+          .lineHeight(20)
+          .fontFamily(FONT_SANS_MEDIUM)
+          .fontColor(INK2)
+          .width('100%')
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
 
       if (this.codexLoginBusy && this.codexUserCode.length > 0) {
         Column({ space: 8 }) {
-          Text('设备授权码（已自动复制）')
+          Text('授权码（已复制）')
             .fontSize(12)
+            .fontFamily(FONT_SANS_MEDIUM)
             .fontColor(INK3)
           Text(this.codexUserCode)
             .fontSize(22)
@@ -393,11 +825,12 @@ struct SettingVoicePage {
           if (this.codexLoginStatus.length > 0) {
             Text(this.codexLoginStatus)
               .fontSize(12)
+              .lineHeight(18)
               .fontColor(INK2)
           }
           Row({ space: 8 }) {
             BtnFill({
-              label: '打开浏览器登录',
+              label: '打开浏览器',
               onTap: (): void => {
                 this.copyTextQuietly(this.codexUserCode);
                 this.openBrowserUrl(this.codexVerificationUrl);
@@ -409,15 +842,18 @@ struct SettingVoicePage {
             })
           }
           .width('100%')
+          .margin({ top: 4 })
         }
         .width('100%')
         .padding(12)
         .borderRadius(12)
         .backgroundColor(SURFACE2)
+        .alignItems(HorizontalAlign.Start)
       } else {
         if (this.codexLoginStatus.length > 0) {
           Text(this.codexLoginStatus)
             .fontSize(12)
+            .lineHeight(18)
             .fontColor(ERROR)
             .width('100%')
         }
@@ -425,7 +861,7 @@ struct SettingVoicePage {
           BtnFill({
             label: this.codexLoginBusy
               ? '正在获取授权码…'
-              : (this.codexAccount !== null ? '重新授权语音通道' : '一键授权 ChatGPT 语音'),
+              : (this.codexAccount !== null ? '重新登录' : '登录账号'),
             onTap: (): void => { this.startCodexVoiceLogin(); },
           })
           if (this.codexAccount !== null && this.codexAccount.isDedicatedSlot) {
@@ -437,256 +873,154 @@ struct SettingVoicePage {
         }
         .width('100%')
       }
-
-      Divider().color(LINE).strokeWidth(0.5)
-
-      Column({ space: 8 }) {
-        Row() {
-          Text('极速语音音色')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(INK)
-          Blank()
-          Text(codexRealtimeVoiceLabel(this.settings.codexRealtimeVoice))
-            .fontSize(12)
-            .fontColor(INK3)
-        }
-        .width('100%')
-
-        Flex({ wrap: FlexWrap.Wrap }) {
-          ForEach(CODEX_REALTIME_VOICES, (voice: CodexRealtimeVoice): void => {
-            Text(voice.toUpperCase())
-              .fontSize(11.5)
-              .fontFamily(FONT_MONO)
-              .fontColor(this.settings.codexRealtimeVoice === voice ? ACCENT_INK : INK2)
-              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-              .margin({ right: 6, bottom: 6 })
-              .borderRadius(999)
-              .backgroundColor(this.settings.codexRealtimeVoice === voice ? this.accentColorStore : SURFACE2)
-              .border({ width: 0.75, color: this.settings.codexRealtimeVoice === voice ? this.accentColorStore : LINE })
-              .onClick((): void => {
-                this.updateSettingsField({ codexRealtimeVoice: voice });
-              })
-          }, (voice: CodexRealtimeVoice): string => `codex-voice-${voice}-${this.settings.codexRealtimeVoice === voice}`)
-        }
-        .width('100%')
-      }
-      .width('100%')
     }
     .width('100%')
-    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+    .padding({ left: 16, right: 16, top: 16, bottom: 16 })
   }
 
   @Builder
-  TtsProfilesCard(): void {
-    Column({ space: 10 }) {
-      // Built-in System TTS row
-      Row({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('系统语音（离线零延迟兜底）')
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(INK)
-          Text(ttsProviderSubtitle('system'))
-            .fontSize(12)
-            .fontColor(INK3)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        StatusChip({
-          text: this.settings.activeTtsProfileId === SYSTEM_TTS_PROFILE_ID ? '当前使用' : '切换',
-          tone: this.settings.activeTtsProfileId === SYSTEM_TTS_PROFILE_ID ? 'accent' : 'muted',
-        })
-      }
-      .width('100%')
-      .padding(10)
-      .borderRadius(12)
-      .backgroundColor(this.settings.activeTtsProfileId === SYSTEM_TTS_PROFILE_ID
-        ? accentSoftBg(this.accentColorStore) : SURFACE2)
-      .onClick((): void => {
-        this.updateSettingsField({ activeTtsProfileId: SYSTEM_TTS_PROFILE_ID });
-      })
-
-      // User cloud TTS profiles
-      ForEach(this.settings.profiles, (profile: TtsEngineProfile): void => {
-        Row({ space: 10 }) {
-          Column({ space: 2 }) {
-            Text(profile.name)
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(INK)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`${ttsProviderDisplayName(profile.provider)} · ${profile.model} · ${profile.voiceId}`)
-              .fontSize(12)
-              .fontFamily(FONT_MONO)
-              .fontColor(INK3)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-          .onClick((): void => {
-            this.updateSettingsField({ activeTtsProfileId: profile.id });
-          })
-
-          Text('编辑')
-            .fontSize(12.5)
-            .fontColor(this.accentColorStore)
-            .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-            .onClick((): void => { this.openEditProfileEditor(profile); })
-
-          StatusChip({
-            text: this.settings.activeTtsProfileId === profile.id ? '当前' : '启用',
-            tone: this.settings.activeTtsProfileId === profile.id ? 'accent' : 'muted',
-          })
-            .onClick((): void => {
-              this.updateSettingsField({ activeTtsProfileId: profile.id });
-            })
-        }
-        .width('100%')
-        .padding(10)
-        .borderRadius(12)
-        .backgroundColor(this.settings.activeTtsProfileId === profile.id
-          ? accentSoftBg(this.accentColorStore) : SURFACE2)
-      }, (p: TtsEngineProfile): string => `tts-prof-${p.id}-${this.settings.activeTtsProfileId === p.id}-${p.model}-${p.voiceId}`)
-
-      // Quick add cloud TTS buttons
-      Row({ space: 6 }) {
-        ForEach(CLOUD_TTS_PROVIDER_KINDS, (kind: TtsProviderKind): void => {
-          Text(`+ ${ttsProviderDisplayName(kind)}`)
-            .fontSize(12)
-            .fontColor(INK2)
-            .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-            .borderRadius(999)
-            .backgroundColor(SURFACE2)
-            .border({ width: 0.75, color: LINE })
-            .onClick((): void => { this.openAddProfileEditor(kind); })
-        }, (kind: TtsProviderKind): string => `add-tts-${kind}`)
-      }
-      .width('100%')
-
-      Divider().color(LINE).strokeWidth(0.5)
-
-      // Speed + sample test
-      Row() {
-        Text('默认朗读语速')
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(INK)
-        Blank()
-        Text(`${this.settings.systemSpeechSpeed}×`)
-          .fontSize(TEXT_STYLES.meta.size)
-          .fontFamily(FONT_MONO_MEDIUM)
-          .fontColor(INK3)
-      }
-      .width('100%')
-
-      Seg({
-        options: SPEED_LABELS,
-        selected: this.speedIndexOf(this.settings.systemSpeechSpeed),
-        onSelect: (idx: number): void => {
-          this.updateSettingsField({ systemSpeechSpeed: SPEED_VALUES[idx] });
-        },
-      })
-
-      Row({ space: 10 }) {
-        Text('使用当前启用引擎试听（云端异常自动无感回退系统语音）')
-          .fontSize(12)
-          .fontColor(INK3)
-          .layoutWeight(1)
-        BtnFill({
-          label: this.speakingSample ? '停止试听' : '试听',
-          onTap: (): void => { this.toggleSamplePlayback(); },
-        })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
+  AccountSheet(): void {
+    Column({ space: 12 }) {
+      this.SheetHeader('语音账号', (): void => { this.accountSheetOpen = false; })
+      CardGroup({ radius: 18, stroke: true, content: (): void => { this.AccountDetailCard(); } })
+      Column().height(20)
     }
     .width('100%')
-    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 16 })
+    .backgroundColor(BG)
   }
 
   @Builder
-  CallInteractionCard(): void {
+  SpeedListCard(): void {
     Column() {
-      Column({ space: 8 }) {
-        Text('通话打断策略')
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(INK)
-          .width('100%')
-        Seg({
-          options: INTERRUPT_LABELS,
-          selected: this.interruptModeIndex(),
-          onSelect: (idx: number): void => {
-            this.updateSettingsField({ callInterruptMode: INTERRUPT_VALUES[idx] });
+      ForEach(SPEED_OPTIONS, (opt: SpeedOption, idx: number): void => {
+        VoiceRadioRow({
+          label: opt.label,
+          desc: opt.desc,
+          selected: this.isSpeedSelected(opt.value),
+          isLast: idx === SPEED_OPTIONS.length - 1,
+          onSelect: (): void => {
+            this.updateSettingsField({ systemSpeechSpeed: opt.value });
+            this.speedPickerOpen = false;
           },
         })
-      }
-      .width('100%')
-      .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-
-      Divider().color(LINE).strokeWidth(0.5).margin({ left: 14, right: 14 })
-
-      CardToggleRow({
-        label: '通话实时字幕',
-        desc: '通话条内实时显示双方语音转写与任务状态',
-        checked: this.settings.showLiveTranscriptInCall,
-        isLast: true,
-        onToggle: (): void => {
-          this.updateSettingsField({ showLiveTranscriptInCall: !this.settings.showLiveTranscriptInCall });
-        },
-      })
+      }, (opt: SpeedOption): string => `speed-${opt.value}-${this.isSpeedSelected(opt.value)}`)
     }
     .width('100%')
+  }
+
+  @Builder
+  SpeedPickerSheet(): void {
+    Column({ space: 12 }) {
+      this.SheetHeader('朗读语速', (): void => { this.speedPickerOpen = false; })
+      CardGroup({ radius: 18, stroke: true, content: (): void => { this.SpeedListCard(); } })
+      Column().height(20)
+    }
+    .width('100%')
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 16 })
+    .backgroundColor(BG)
+  }
+
+  @Builder
+  InterruptListCard(): void {
+    Column() {
+      ForEach(INTERRUPT_OPTIONS, (opt: InterruptOption, idx: number): void => {
+        VoiceRadioRow({
+          label: opt.label,
+          desc: opt.desc,
+          selected: this.settings.callInterruptMode === opt.value,
+          isLast: idx === INTERRUPT_OPTIONS.length - 1,
+          onSelect: (): void => {
+            this.updateSettingsField({ callInterruptMode: opt.value });
+            this.interruptPickerOpen = false;
+          },
+        })
+      }, (opt: InterruptOption): string => `int-${opt.value}-${this.settings.callInterruptMode === opt.value}`)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  InterruptPickerSheet(): void {
+    Column({ space: 12 }) {
+      this.SheetHeader('打断方式', (): void => { this.interruptPickerOpen = false; })
+      CardGroup({ radius: 18, stroke: true, content: (): void => { this.InterruptListCard(); } })
+      Column().height(20)
+    }
+    .width('100%')
+    .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 16 })
+    .backgroundColor(BG)
   }
 
   @Builder
   ProfileEditorSheet(): void {
     Scroll() {
-      Column({ space: 12 }) {
-        Row() {
-          Text(this.editingExisting ? '编辑云端朗读引擎' : `添加 ${ttsProviderDisplayName(this.draftProvider)}`)
-            .fontSize(18)
-            .fontWeight(FontWeight.Bold)
-            .fontFamily(FONT_SANS_SEMIBOLD)
-            .fontColor(INK)
-          Blank()
-          Text('关闭')
-            .fontSize(14)
+      Column({ space: 14 }) {
+        this.SheetHeader(
+          this.editingExisting ? '编辑声音' : '添加声音',
+          (): void => { this.editorOpen = false; },
+        )
+
+        if (!this.editingExisting) {
+          Column({ space: 6 }) {
+            Text('服务商')
+              .fontSize(12)
+              .fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(INK3)
+            Seg({
+              options: CLOUD_PROVIDER_LABELS,
+              selected: this.draftProviderIndex(),
+              onSelect: (idx: number): void => {
+                const nextKind: TtsProviderKind = CLOUD_TTS_PROVIDER_KINDS[idx] ?? 'openai_compatible';
+                if (nextKind !== this.draftProvider) {
+                  this.applyProviderDefaults(nextKind);
+                }
+              },
+            })
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+
+        Column({ space: 6 }) {
+          Text('名称')
+            .fontSize(12)
+            .fontFamily(FONT_SANS_MEDIUM)
             .fontColor(INK3)
-            .onClick((): void => { this.editorOpen = false; })
+          TextInput({ text: this.draftName, placeholder: ttsProviderDisplayName(this.draftProvider) })
+            .backgroundColor(SURFACE2)
+            .borderRadius(10)
+            .padding(12)
+            .fontColor(INK)
+            .onChange((v: string): void => { this.draftName = v; })
         }
         .width('100%')
-
-        Column({ space: 4 }) {
-          Text('配置名称').fontSize(12).fontColor(INK3)
-          TextInput({ text: this.draftName, placeholder: ttsProviderDisplayName(this.draftProvider) })
-            .backgroundColor(SURFACE2).borderRadius(10).padding(12).fontColor(INK)
-            .onChange((v: string): void => { this.draftName = v; })
-        }.width('100%').alignItems(HorizontalAlign.Start)
+        .alignItems(HorizontalAlign.Start)
 
         if (this.draftProvider === 'openai_compatible' && this.chatProviders.length > 0) {
           Column({ space: 6 }) {
-            Text('可选：复用已有 OpenAI 兼容聊天服务商的端点与 Key').fontSize(12).fontColor(INK3)
+            Text('复用聊天服务商')
+              .fontSize(12)
+              .fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(INK3)
             Flex({ wrap: FlexWrap.Wrap }) {
-              Text('独立填写 Key')
+              Text('单独填写')
                 .fontSize(12)
+                .fontFamily(FONT_SANS_MEDIUM)
                 .fontColor(this.draftLinkedChatProviderId.length === 0 ? ACCENT_INK : INK2)
                 .padding({ left: 10, right: 10, top: 6, bottom: 6 })
                 .margin({ right: 6, bottom: 6 })
-                .borderRadius(999)
+                .borderRadius(8)
                 .backgroundColor(this.draftLinkedChatProviderId.length === 0 ? this.accentColorStore : SURFACE2)
                 .onClick((): void => { this.draftLinkedChatProviderId = ''; })
               ForEach(this.chatProviders, (opt: OpenAICompatibleProviderOption): void => {
                 Text(opt.name)
                   .fontSize(12)
+                  .fontFamily(FONT_SANS_MEDIUM)
                   .fontColor(this.draftLinkedChatProviderId === opt.id ? ACCENT_INK : INK2)
                   .padding({ left: 10, right: 10, top: 6, bottom: 6 })
                   .margin({ right: 6, bottom: 6 })
-                  .borderRadius(999)
+                  .borderRadius(8)
                   .backgroundColor(this.draftLinkedChatProviderId === opt.id ? this.accentColorStore : SURFACE2)
                   .onClick((): void => {
                     this.draftLinkedChatProviderId = opt.id;
@@ -694,85 +1028,141 @@ struct SettingVoicePage {
                   })
               }, (opt: OpenAICompatibleProviderOption): string => `link-prov-${opt.id}-${this.draftLinkedChatProviderId === opt.id}`)
             }
-          }.width('100%').alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
         }
 
         if (this.draftLinkedChatProviderId.length === 0) {
-          Column({ space: 4 }) {
-            Text('API Base URL').fontSize(12).fontColor(INK3)
+          Column({ space: 6 }) {
+            Text('接口地址')
+              .fontSize(12)
+              .fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(INK3)
             TextInput({ text: this.draftBaseUrl, placeholder: ttsProviderDefaultBaseUrl(this.draftProvider) })
-              .backgroundColor(SURFACE2).borderRadius(10).padding(12).fontColor(INK)
+              .backgroundColor(SURFACE2)
+              .borderRadius(10)
+              .padding(12)
+              .fontColor(INK)
               .onChange((v: string): void => { this.draftBaseUrl = v; })
-          }.width('100%').alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
 
-          Column({ space: 4 }) {
-            Text(this.editingExisting ? 'API Key（留空则保留已加密存储的 Key）' : 'API Key（加密存储，不进明文设置）')
-              .fontSize(12).fontColor(INK3)
-            TextInput({ text: this.draftApiKey, placeholder: 'sk-...' })
+          Column({ space: 6 }) {
+            Text('API Key')
+              .fontSize(12)
+              .fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(INK3)
+            TextInput({
+              text: this.draftApiKey,
+              placeholder: this.editingExisting ? '留空保持不变' : '输入 API Key',
+            })
               .type(InputType.Password)
-              .backgroundColor(SURFACE2).borderRadius(10).padding(12).fontColor(INK)
+              .backgroundColor(SURFACE2)
+              .borderRadius(10)
+              .padding(12)
+              .fontColor(INK)
               .onChange((v: string): void => { this.draftApiKey = v; })
-          }.width('100%').alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
         }
 
         if (this.draftProvider === 'minimax') {
-          Column({ space: 4 }) {
-            Text('GroupId（可选）').fontSize(12).fontColor(INK3)
+          Column({ space: 6 }) {
+            Text('GroupId（选填）')
+              .fontSize(12)
+              .fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(INK3)
             TextInput({ text: this.draftGroupId, placeholder: 'MiniMax GroupId' })
-              .backgroundColor(SURFACE2).borderRadius(10).padding(12).fontColor(INK)
+              .backgroundColor(SURFACE2)
+              .borderRadius(10)
+              .padding(12)
+              .fontColor(INK)
               .onChange((v: string): void => { this.draftGroupId = v; })
-          }.width('100%').alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
         }
 
         Column({ space: 6 }) {
-          Text('模型').fontSize(12).fontColor(INK3)
+          Text('模型')
+            .fontSize(12)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK3)
           TextInput({ text: this.draftModel, placeholder: ttsProviderDefaultModel(this.draftProvider) })
-            .backgroundColor(SURFACE2).borderRadius(10).padding(12).fontColor(INK)
+            .backgroundColor(SURFACE2)
+            .borderRadius(10)
+            .padding(12)
+            .fontColor(INK)
             .onChange((v: string): void => { this.draftModel = v; })
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(ttsProviderModelPresets(this.draftProvider), (m: string): void => {
               Text(m)
-                .fontSize(11.5).fontFamily(FONT_MONO)
+                .fontSize(11.5)
+                .fontFamily(FONT_MONO)
                 .fontColor(this.draftModel === m ? ACCENT_INK : INK2)
-                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
                 .margin({ right: 6, bottom: 6 })
-                .borderRadius(999)
+                .borderRadius(8)
                 .backgroundColor(this.draftModel === m ? this.accentColorStore : SURFACE2)
                 .onClick((): void => { this.draftModel = m; })
-            }, (m: string): string => `m-${m}-${this.draftModel === m}`)
+            }, (m: string): string => `m-${this.draftProvider}-${m}-${this.draftModel === m}`)
           }
-        }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
 
         Column({ space: 6 }) {
-          Text('音色 ID').fontSize(12).fontColor(INK3)
+          Text('音色')
+            .fontSize(12)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK3)
           TextInput({ text: this.draftVoiceId, placeholder: ttsProviderDefaultVoiceId(this.draftProvider) })
-            .backgroundColor(SURFACE2).borderRadius(10).padding(12).fontColor(INK)
+            .backgroundColor(SURFACE2)
+            .borderRadius(10)
+            .padding(12)
+            .fontColor(INK)
             .onChange((v: string): void => { this.draftVoiceId = v; })
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(ttsProviderVoicePresets(this.draftProvider), (v: TtsVoicePreset): void => {
               Text(v.label)
-                .fontSize(11.5)
+                .fontSize(12)
+                .fontFamily(FONT_SANS_MEDIUM)
                 .fontColor(this.draftVoiceId === v.id ? ACCENT_INK : INK2)
-                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
                 .margin({ right: 6, bottom: 6 })
-                .borderRadius(999)
+                .borderRadius(8)
                 .backgroundColor(this.draftVoiceId === v.id ? this.accentColorStore : SURFACE2)
                 .onClick((): void => { this.draftVoiceId = v.id; })
-            }, (v: TtsVoicePreset): string => `v-${v.id}-${this.draftVoiceId === v.id}`)
+            }, (v: TtsVoicePreset): string => `v-${this.draftProvider}-${v.id}-${this.draftVoiceId === v.id}`)
           }
-        }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
 
-        Column({ space: 4 }) {
-          Text(this.draftProvider === 'minimax' ? '情绪词（可选：happy/neutral 等）' : '风格提示词（可选，适用于 gpt-4o-mini-tts）')
-            .fontSize(12).fontColor(INK3)
-          TextInput({ text: this.draftInstructions, placeholder: '例如：自然亲切、放慢语速' })
-            .backgroundColor(SURFACE2).borderRadius(10).padding(12).fontColor(INK)
+        Column({ space: 6 }) {
+          Text(this.draftProvider === 'minimax' ? '情绪（选填）' : '声音风格（选填）')
+            .fontSize(12)
+            .fontFamily(FONT_SANS_MEDIUM)
+            .fontColor(INK3)
+          TextInput({
+            text: this.draftInstructions,
+            placeholder: this.draftProvider === 'minimax' ? '例如：happy、neutral' : '例如：自然亲切、语速稍慢',
+          })
+            .backgroundColor(SURFACE2)
+            .borderRadius(10)
+            .padding(12)
+            .fontColor(INK)
             .onChange((v: string): void => { this.draftInstructions = v; })
-        }.width('100%').alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
 
         Row({ space: 10 }) {
           BtnFill({
-            label: '保存并启用',
+            label: '保存',
             onTap: (): void => { this.saveDraftProfile(); },
           })
           if (this.editingExisting) {
@@ -783,12 +1173,12 @@ struct SettingVoicePage {
           }
         }
         .width('100%')
-        .margin({ top: 6 })
+        .margin({ top: 4 })
 
         Column().height(24)
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: 14, bottom: 20 })
+      .padding({ left: GUTTER, right: GUTTER, top: 12, bottom: 20 })
     }
     .width('100%')
     .backgroundColor(BG)
@@ -797,7 +1187,69 @@ struct SettingVoicePage {
   build(): void {
     Column() {
       ForEach([this.themeEpoch], (_e: number): void => {
+        // 独立宿主节点注册各次级面板，互不干扰收起状态
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.voicePickerOpen, this.VoicePickerSheet(), {
+            height: SheetSize.MEDIUM,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.voicePickerOpen = false; },
+          })
+
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.accountSheetOpen, this.AccountSheet(), {
+            height: SheetSize.FIT_CONTENT,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.accountSheetOpen = false; },
+          })
+
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.speedPickerOpen, this.SpeedPickerSheet(), {
+            height: SheetSize.FIT_CONTENT,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.speedPickerOpen = false; },
+          })
+
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.interruptPickerOpen, this.InterruptPickerSheet(), {
+            height: SheetSize.FIT_CONTENT,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.interruptPickerOpen = false; },
+          })
+
+        Column() {}
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet(this.editorOpen, this.ProfileEditorSheet(), {
+            height: SheetSize.LARGE,
+            dragBar: true,
+            showClose: false,
+            backgroundColor: BG,
+            onDisappear: (): void => { this.editorOpen = false; },
+          })
+
         CenteredTitleBar({ title: '语音与朗读' })
+
         if (!this.loaded) {
           Text('加载中…')
             .fontSize(TEXT_STYLES.body.size)
@@ -806,24 +1258,19 @@ struct SettingVoicePage {
         } else {
           Scroll() {
             Column() {
-              PlainSection({ label: '语音通话模式' })
-              CardGroup({ radius: 18, stroke: true, content: (): void => { this.EngineModeCard(); } })
+              PlainSection({ label: '语音通话' })
+              CardGroup({ radius: 18, stroke: true, content: (): void => { this.VoiceCallCard(); } })
                 .margin({ left: GUTTER, right: GUTTER })
 
-              PlainSection({ label: 'CHATGPT 极速语音' })
-              CardGroup({ radius: 18, stroke: true, content: (): void => { this.CodexRealtimeCard(); } })
-                .margin({ left: GUTTER, right: GUTTER })
-              FooterNote({ text: '直连 ChatGPT 订阅实时语音通道（Codex Realtime v3），遇工具调用自动委派给 Amber 主脑执行。' })
-
-              PlainSection({ label: '统一流式朗读引擎' })
-              CardGroup({ radius: 18, stroke: true, content: (): void => { this.TtsProfilesCard(); } })
+              PlainSection({ label: '朗读声音' })
+              CardGroup({ radius: 18, stroke: true, content: (): void => { this.ReadingVoiceCard(); } })
                 .margin({ left: GUTTER, right: GUTTER })
 
-              PlainSection({ label: '通话交互' })
-              CardGroup({ radius: 18, stroke: true, content: (): void => { this.CallInteractionCard(); } })
+              PlainSection({ label: '通话偏好' })
+              CardGroup({ radius: 18, stroke: true, content: (): void => { this.CallPreferenceCard(); } })
                 .margin({ left: GUTTER, right: GUTTER })
 
-              Column().height(40)
+              PageSpacer()
             }
             .width('100%')
           }
@@ -836,12 +1283,5 @@ struct SettingVoicePage {
     .width('100%')
     .height('100%')
     .backgroundColor(BG)
-    .bindSheet(this.editorOpen, this.ProfileEditorSheet(), {
-      height: SheetSize.LARGE,
-      dragBar: true,
-      showClose: false,
-      backgroundColor: BG,
-      onDisappear: (): void => { this.editorOpen = false; },
-    })
   }
 }

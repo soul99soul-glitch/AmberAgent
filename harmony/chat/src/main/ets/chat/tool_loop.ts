@@ -23,9 +23,10 @@
 import type { Conversation, MessageNode } from './conversation.ts';
 import { currentMessages, makeMessageNode, nodeCurrentMessage, toMessageNode } from './conversation.ts';
 import type { MessageReplyTo, UIMessage, UIMessagePart, UIMessagePartTool } from './message.ts';
-import { canToolResumeExecution, isToolExecuted, makeUIMessage } from './message.ts';
+import { canToolResumeExecution, isToolExecuted, makeUIMessage, makeUserMessage } from './message.ts';
 import { toolOutputJson } from './tool_activity.ts';
 import { nowIso } from './ids.ts';
+import { conversationHasPendingTools } from './tool_approval.ts';
 import type { ChatStreamProvider, ChatTurnDeps } from './chat_turn.ts';
 import { generateAssistantOnce, runAppendUserMessage, runChatTurn } from './chat_turn.ts';
 import type { RegenerateDeps, RegenerateSeed } from './regenerate.ts';
@@ -354,7 +355,7 @@ const mergeSteerMessages = (conv: Conversation, messages: UIMessage[]): Conversa
 
 const runToolLoopCore = async (
   conversation: Conversation, deps: ChatTurnDeps, loop: ToolLoopOptions,
-  mainClamp: boolean,
+  mainClamp: boolean, internalRequest: string = '',
 ): Promise<Conversation> => {
   let conv: Conversation = conversation;
   const recovered: Conversation = recoverInterruptedSideEffectTools(conv, false);
@@ -362,6 +363,16 @@ const runToolLoopCore = async (
     conv = recovered;
     await deps.store.save(conv);
   }
+  if (internalRequest.length > 0) {
+    const lastNode = conv.messageNodes[conv.messageNodes.length - 1];
+    const unfinishedTail = lastNode !== undefined && nodeCurrentMessage(lastNode).parts.some(
+      part => part.type === 'tool' && !isToolExecuted(part));
+    if (unfinishedTail || conversationHasPendingTools(conv)) {
+      throw new Error('上一项工具操作尚未处理完，请先查看聊天记录中的工具卡片。');
+    }
+  }
+  const hiddenRequest: UIMessage | null = internalRequest.length > 0 ? makeUserMessage(internalRequest) : null;
+  const initialMessageCount: number = hiddenRequest === null ? 0 : currentMessages(conv).length;
   const rawSteps: number = loop.maxSteps ?? DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS;
   // 环路守护状态(本轮 run 级;签名表跨步累积)
   const executedSignatures: Map<string, number> = new Map();
@@ -468,11 +479,14 @@ const runToolLoopCore = async (
       // 生成一步(每步 prepareContext,对齐 Android generateInternal 内部位置)
       // 空 parts 消息不进上下文(分支再生流式尾占位,runRegenerateAt:124-129 同构);
       // 同时规范同角色相邻消息与瞬时 ack，确保发往 provider 的 role 严格交替。
-      const contextInput: UIMessage[] = normalizeProviderMessages(
-        baseMessages.filter((m: UIMessage): boolean => m.parts.length > 0));
-      const preparedMessages: UIMessage[] = deps.prepareContextMessages !== undefined
+      const contextInput: UIMessage[] = hiddenRequest === null ? normalizeProviderMessages(baseMessages)
+        : [...baseMessages.slice(0, initialMessageCount), hiddenRequest, ...baseMessages.slice(initialMessageCount)]
+          .filter((message): boolean => message.parts.length > 0);
+      const prepared: UIMessage[] = deps.prepareContextMessages !== undefined
         ? await deps.prepareContextMessages(contextInput)
         : contextInput;
+      // Preserve episode boundary IDs during preparation, then join adjacent provider roles.
+      const preparedMessages: UIMessage[] = hiddenRequest === null ? prepared : normalizeProviderMessages(prepared);
       // D-077a:tool system prompt 块(每步重算,buildSystemPromptParts:739-741;
       //   工具集 = 本步暴露子集,与发往 provider 的 stepDefs 同口径)
       const toolPrompt: string = loop.toolPromptModel !== undefined
@@ -565,11 +579,17 @@ const runToolLoopCore = async (
           }
         },
       };
-      let finalMessages: UIMessage[] = baseMessages;
+      const needsFreshAssistantSlot: boolean = internalRequest.length > 0
+        && baseMessages.length === initialMessageCount
+        && (baseMessages.length === 0 || baseMessages[baseMessages.length - 1].role === 'assistant');
+      const streamSeed: UIMessage[] = needsFreshAssistantSlot
+        ? baseMessages.concat(makeUIMessage('assistant', []))
+        : baseMessages;
+      let finalMessages: UIMessage[] = streamSeed;
       try {
         if (!preemptedForSteer) {
           finalMessages = await generateAssistantOnce(
-            baseMessages, internalMessages, stepDeps, stepProvider, visionFallback);
+            streamSeed, internalMessages, stepDeps, stepProvider, visionFallback);
         }
       } catch (stepErr) {
         if (!preemptedForSteer || deps.abortSignal?.aborted) {
@@ -600,8 +620,10 @@ const runToolLoopCore = async (
       // Android messages = accumulator.snapshot() 全量覆盖:末条 base 消息
       //   (assistant 工具消息)可能被就地合并进新内容(text/tool 续写同一消息);
       //   引用不等 → 节点写回;新增消息 → 追加入列
-      const lastBase: UIMessage = baseMessages[baseMessages.length - 1];
-      const mergedLast: UIMessage = finalMessages[baseMessages.length - 1];
+      const lastBase: UIMessage | undefined = baseMessages.length > 0
+        ? baseMessages[baseMessages.length - 1] : undefined;
+      const mergedLast: UIMessage | undefined = baseMessages.length > 0
+        ? finalMessages[baseMessages.length - 1] : undefined;
       const redactGeneratedMessage = (msg: UIMessage): UIMessage => {
         let redactedChanged: boolean = false;
         const parts: UIMessagePart[] = msg.parts.map((p: UIMessagePart): UIMessagePart => {
@@ -615,19 +637,25 @@ const runToolLoopCore = async (
         });
         return redactedChanged ? { ...msg, parts } : msg;
       };
-      if (mergedLast !== lastBase) {
+      const replacedLast: boolean = lastBase !== undefined && mergedLast !== undefined && mergedLast !== lastBase;
+      if (replacedLast && mergedLast !== undefined) {
         conv = rewriteLastMessage(conv, redactGeneratedMessage(mergedLast));
       }
       const generated: UIMessage[] = finalMessages.slice(baseMessages.length);
+      let appendedAny: boolean = false;
       for (const msg of generated) {
+        if (internalRequest.length > 0 && msg.parts.length === 0) continue;
         conv = appendNode(conv, redactGeneratedMessage(msg));
+        appendedAny = true;
       }
-      if (mergedLast !== lastBase || generated.length > 0) {
+      if (replacedLast || appendedAny) {
         await deps.store.save(conv);
       }
       if (acknowledgeAsyncDispatch || (deps.abortSignal !== undefined && deps.abortSignal.aborted)) break;
+      if (!replacedLast && !appendedAny) break;
 
       const stepMessages: UIMessage[] = currentMessages(conv);
+      if (stepMessages.length === 0) break;
       const newLast: UIMessage = stepMessages[stepMessages.length - 1];
       const tools: UIMessagePartTool[] = newLast.parts.filter((p: UIMessagePart): boolean =>
         p.type === 'tool' && !isToolExecuted(p as UIMessagePartTool)) as UIMessagePartTool[];
@@ -882,6 +910,18 @@ export const runChatTurnWithTools = async (
     return conversation;
   }
   return runAgenticToolLoop(conv, deps, loop);
+};
+
+// ===== 入口:极速语音主脑委派(隐藏触发,不向可见聊天流插入合成 user 气泡,完整保留工具循环) =====
+export const runVoiceDelegationWithTools = async (
+  conversation: Conversation, delegationPrompt: string,
+  deps: ChatTurnDeps, loop: ToolLoopOptions,
+): Promise<Conversation> => {
+  const trimmed: string = delegationPrompt.trim();
+  if (trimmed.length === 0) {
+    return conversation;
+  }
+  return runToolLoopCore(conversation, deps, loop, loop.invocationContext !== 'subagent', trimmed);
 };
 
 // ===== 入口:审批后续跑(ChatService.handleToolApproval → handleMessageComplete 语义) =====

@@ -90,6 +90,7 @@ export const recommendedEndpointSilenceMs = (partialTranscript: string): number 
 export const VOICE_SUSTAINED_SPEECH_MS: number = 220;
 export const VOICE_INTERRUPT_FADE_OUT_MS: number = 50;
 export const VOICE_INTERRUPTED_BANNER_MS: number = 1400;
+export const VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS: number = 4500;
 
 const BACKCHANNEL_TOKENS: string[] = [
   '嗯', '嗯嗯', '哦', '噢', '啊', '好', '好的', '好嘞', '好哒', '行', '行吧',
@@ -256,7 +257,7 @@ export class VoiceCallStateMachine {
   }
 
   markConnected(): VoiceCallStateSnapshot {
-    if (this.state.phase === 'idle' || this.state.phase === 'ended') return this.snapshot();
+    if (this.state.phase !== 'connecting') return this.snapshot();
     this.state.phase = 'listening';
     this.state.statusLine = '';
     this.state.errorMessage = '';
@@ -303,11 +304,14 @@ export class VoiceCallStateMachine {
     return this.snapshot();
   }
 
-  onUserTurnSubmitted(text: string): VoiceCallStateSnapshot {
+  onUserTurnSubmitted(text: string, transcriptOnly: boolean = false): VoiceCallStateSnapshot {
     this.state.userTranscript = text.trim();
+    if (transcriptOnly) return this.snapshot();
     this.state.assistantTranscript = '';
-    this.state.phase = 'thinking';
-    this.state.statusLine = '';
+    if (this.state.phase !== 'acting') {
+      this.state.phase = 'thinking';
+      this.state.statusLine = '';
+    }
     return this.snapshot();
   }
 
@@ -317,9 +321,14 @@ export class VoiceCallStateMachine {
     return this.snapshot();
   }
 
-  onAssistantSpeakingDelta(delta: string): VoiceCallStateSnapshot {
+  clearAssistantTranscript(): VoiceCallStateSnapshot {
+    this.state.assistantTranscript = '';
+    return this.snapshot();
+  }
+
+  onAssistantSpeakingDelta(delta: string, resetPrevious: boolean = false): VoiceCallStateSnapshot {
     if (delta.length === 0) return this.snapshot();
-    this.state.assistantTranscript += delta;
+    this.state.assistantTranscript = resetPrevious ? delta : (this.state.assistantTranscript + delta);
     if (this.state.phase !== 'acting') {
       this.state.phase = 'speaking';
     }
@@ -337,6 +346,19 @@ export class VoiceCallStateMachine {
     if (finalTranscript !== undefined && finalTranscript.trim().length > 0) {
       this.state.assistantTranscript = finalTranscript.trim();
     }
+    if (isVoiceCallPhaseActive(this.state.phase)) {
+      this.state.phase = 'listening';
+      this.state.statusLine = '';
+    }
+    return this.snapshot();
+  }
+
+  onDelegationAckCompleted(): VoiceCallStateSnapshot {
+    this.state.assistantTranscript = '';
+    return this.snapshot();
+  }
+
+  settleToListening(): VoiceCallStateSnapshot {
     if (isVoiceCallPhaseActive(this.state.phase)) {
       this.state.phase = 'listening';
       this.state.statusLine = '';

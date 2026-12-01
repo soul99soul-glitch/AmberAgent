@@ -76,6 +76,8 @@ export interface CodexRealtimeCallCreationResult {
 
 export type CodexRealtimeTurnRole = 'user' | 'assistant' | 'unknown';
 
+export type CodexRealtimeContextAppendChannel = 'speakable' | 'commentary';
+
 export type CodexRealtimeServerEvent =
   | { type: 'session.started'; sessionId: string | null }
   | { type: 'session.updated'; sessionId: string | null }
@@ -155,7 +157,11 @@ export const chunkUtf8Safe = (
   const limit: number = Math.max(1, maxBytes);
   if (codexUtf8ByteLength(text) <= limit) return [text];
 
-  const units: string[] = splitGraphemeUnits(text);
+  const units: string[] = [];
+  for (const cluster of splitGraphemeUnits(text)) {
+    if (codexUtf8ByteLength(cluster) <= limit) units.push(cluster);
+    else for (const codePoint of cluster) units.push(codePoint);
+  }
   const chunks: string[] = [];
   let current: string = '';
   let currentBytes: number = 0;
@@ -609,16 +615,24 @@ export const parseCodexRealtimeServerEvent = (jsonText: string): CodexRealtimeSe
 export const makeDelegationContextAppendPayloads = (
   delegationItemId: string,
   text: string,
+  channelOrLimit?: CodexRealtimeContextAppendChannel | number,
   maxChunkBytes: number = CODEX_REALTIME_MAX_CONTEXT_CHUNK_BYTES,
 ): string[] => {
-  const chunks: string[] = chunkUtf8Safe(text, maxChunkBytes);
+  const chunks: string[] = chunkUtf8Safe(text, typeof channelOrLimit === 'number' ? channelOrLimit : maxChunkBytes);
   const out: string[] = [];
   for (let i: number = 0; i < chunks.length; i++) {
-    const payload: Record<string, string> = {
-      'delegation_item_id': delegationItemId,
+    const partObj: Record<string, string> = {
+      'type': 'input_text',
       'text': chunks[i],
-      'type': 'delegation.context_append',
     };
+    const payload: Record<string, Object> = {
+      'type': 'delegation.context.append',
+      'delegation_item_id': delegationItemId,
+      'content': [partObj],
+    };
+    if (typeof channelOrLimit === 'string') {
+      payload['channel'] = channelOrLimit;
+    }
     out.push(JSON.stringify(payload));
   }
   return out;
@@ -626,21 +640,76 @@ export const makeDelegationContextAppendPayloads = (
 
 export const makeSessionContextAppendPayloads = (
   text: string,
+  channelOrLimit?: CodexRealtimeContextAppendChannel | number,
   maxChunkBytes: number = CODEX_REALTIME_MAX_CONTEXT_CHUNK_BYTES,
 ): string[] => {
-  const chunks: string[] = chunkUtf8Safe(text, maxChunkBytes);
+  const chunks: string[] = chunkUtf8Safe(text, typeof channelOrLimit === 'number' ? channelOrLimit : maxChunkBytes);
   const out: string[] = [];
   for (let i: number = 0; i < chunks.length; i++) {
-    const payload: Record<string, string> = {
+    const partObj: Record<string, string> = {
+      'type': 'input_text',
       'text': chunks[i],
-      'type': 'session.context_append',
     };
+    const payload: Record<string, Object> = {
+      'type': 'session.context.append',
+      'content': [partObj],
+    };
+    if (typeof channelOrLimit === 'string') {
+      payload['channel'] = channelOrLimit;
+    }
     out.push(JSON.stringify(payload));
   }
   return out;
 };
 
 export const makeSessionClosePayload = (): string => '{"type":"session.close"}';
+
+// ===== Server Error Localization =====
+
+const CJK_CHAR_PATTERN: RegExp = /[\u4E00-\u9FFF]/;
+
+export const localizeCodexRealtimeServerError = (
+  code: string | null | undefined,
+  rawMessage: string | null | undefined,
+): string => {
+  const normalizedCode: string = code !== null && code !== undefined ? code.trim().toLowerCase() : '';
+  const raw: string = rawMessage !== null && rawMessage !== undefined ? rawMessage.trim() : '';
+  const lowered: string = raw.toLowerCase();
+
+  if (normalizedCode.indexOf('rate_limit') >= 0
+    || lowered.indexOf('rate limit') >= 0
+    || lowered.indexOf('too many requests') >= 0) {
+    return '实时语音请求过于频繁，请稍后再试。';
+  }
+  if (normalizedCode.indexOf('quota') >= 0
+    || lowered.indexOf('quota') >= 0
+    || lowered.indexOf('insufficient credit') >= 0) {
+    return '当前账号实时语音额度不足，请稍后重试或切回全能模式。';
+  }
+  if (normalizedCode.indexOf('auth') >= 0
+    || lowered.indexOf('unauthorized') >= 0
+    || lowered.indexOf('authentication') >= 0) {
+    return 'ChatGPT 语音通道登录已失效，请前往设置重新登录。';
+  }
+  if (lowered.indexOf('session') >= 0
+    && (lowered.indexOf('expired') >= 0 || lowered.indexOf('closed') >= 0 || lowered.indexOf('not found') >= 0)) {
+    return '当前语音会话已失效，请挂断后重新拨打。';
+  }
+  if (lowered.indexOf('invalid value') >= 0
+    || lowered.indexOf('supported values') >= 0
+    || lowered.indexOf('unknown_parameter') >= 0
+    || lowered.indexOf('missing required') >= 0
+    || normalizedCode.indexOf('invalid_request') >= 0) {
+    return '实时语音协议同步异常，请重新发起通话。';
+  }
+  if (lowered.indexOf('timeout') >= 0 || lowered.indexOf('timed out') >= 0) {
+    return '实时语音响应超时，请稍后再试。';
+  }
+  if (raw.length > 0 && CJK_CHAR_PATTERN.test(raw) && lowered.indexOf('invalid value') < 0) {
+    return raw.substring(0, 120);
+  }
+  return '实时语音服务暂时异常，请稍后再试。';
+};
 
 // ===== Prompt & Initial Context Builders =====
 
@@ -652,8 +721,10 @@ export const buildCodexRealtimeInstructions = (agentName: string, soulMarkdown: 
     [
       '【主脑委派规则】',
       '- 日常闲聊、快速问答、追问澄清请直接自然口语回答。',
+      '- 用户明确说“挂了吧”“拜拜”“先这样”或“结束通话”时，先简短自然道别，随后立即发起 client 委派，请 Amber 主脑调用 voice_call(action="end")。等待应用挂断，收到这次委派的结果后无需再播报。',
       '- 当用户需要查询联网信息、查看或记录个人记忆、操作日程/待办/工作区文件、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具。',
-      '- 委派执行期间可先用 1 句简短自然的话安抚对方；收到 `delegation.context_append` 核实结果后，用 1–3 句口语提炼重点播报，不要编造未核实的细节。',
+      '- 委派执行期间最多用 1 句简短自然的话安抚对方；在收到主脑回传的核实结果前，绝对不要假装正在看屏幕、不要编造进度或臆测内容。',
+      '- 除结束通话外，收到主脑回传的结果后，立即用 1–3 句自然口语提炼重点播报；如果主脑提示权限未开启、需要屏幕确认或执行失败，必须第一时间据实告诉用户并提醒按文字记录中的步骤处理。',
     ].join('\n'),
   ];
   const soul: string = soulMarkdown.trim();
@@ -865,6 +936,7 @@ export class CodexRealtimeSignalingClient {
     let lastError: Error | null = null;
 
     for (let attempt: number = 0; attempt < totalAttempts; attempt++) {
+      if (this.socketEpoch !== epoch) return;
       try {
         const socket: CodexRealtimeWebSocketConnection = await this.webSocketConnector.connect(request, {
           onMessage: (text: string): void => {
@@ -914,29 +986,31 @@ export class CodexRealtimeSignalingClient {
     );
   }
 
-  async sendDelegationContextAppend(delegationItemId: string, text: string): Promise<void> {
-    if (this.activeSocket === null) {
-      throw new CodexRealtimeError('sideband_not_connected', '实时语音控制通道尚未连接。');
-    }
-    const payloads: string[] = makeDelegationContextAppendPayloads(delegationItemId, text);
-    for (let i: number = 0; i < payloads.length; i++) {
-      if (this.activeSocket === null) {
-        throw new CodexRealtimeError('sideband_not_connected', '实时语音控制通道尚未连接。');
-      }
-      await this.activeSocket.sendText(payloads[i]);
-    }
+  async sendDelegationContextAppend(
+    delegationItemId: string,
+    text: string,
+    channel?: CodexRealtimeContextAppendChannel,
+  ): Promise<void> {
+    await this.sendContextFrames(makeDelegationContextAppendPayloads(delegationItemId, text, channel));
   }
 
-  async sendSessionContextAppend(text: string): Promise<void> {
-    if (this.activeSocket === null) {
+  async sendSessionContextAppend(
+    text: string,
+    channel?: CodexRealtimeContextAppendChannel,
+  ): Promise<void> {
+    await this.sendContextFrames(makeSessionContextAppendPayloads(text, channel));
+  }
+
+  private async sendContextFrames(payloads: string[]): Promise<void> {
+    const socket = this.activeSocket;
+    if (socket === null) {
       throw new CodexRealtimeError('sideband_not_connected', '实时语音控制通道尚未连接。');
     }
-    const payloads: string[] = makeSessionContextAppendPayloads(text);
-    for (let i: number = 0; i < payloads.length; i++) {
-      if (this.activeSocket === null) {
-        throw new CodexRealtimeError('sideband_not_connected', '实时语音控制通道尚未连接。');
+    for (const payload of payloads) {
+      if (socket !== this.activeSocket) {
+        throw new CodexRealtimeError('sideband_not_connected', '原语音控制通道已关闭。');
       }
-      await this.activeSocket.sendText(payloads[i]);
+      await socket.sendText(payload);
     }
   }
 

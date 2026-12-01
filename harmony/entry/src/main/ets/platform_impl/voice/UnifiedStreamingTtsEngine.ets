@@ -219,8 +219,9 @@ export class UnifiedStreamingTtsEngine {
     this.finishStream();
   }
 
-  async beginStream(callbacks?: TtsPlaybackCallbacks): Promise<void> {
+  async beginStream(callbacks?: TtsPlaybackCallbacks, isCurrent?: () => boolean): Promise<void> {
     const resolved: ResolvedTtsCredentials = await resolveActiveVoiceTtsCredentials();
+    if (isCurrent !== undefined && !isCurrent()) return;
     this.startSession(resolved, '__voice_call__', callbacks ?? {});
   }
 

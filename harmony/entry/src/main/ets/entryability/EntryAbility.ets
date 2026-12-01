@@ -28,6 +28,8 @@ import {
   syncMemoryOnForeground,
 } from '../platform_impl/MemorySync.ets';
 import { setGenerationKeepAliveBackground, disposeGenerationKeepAlive } from '../platform_impl/BackgroundGenerationKeepAlive.ets';
+import { disposeVoiceCallKeepAlive } from '../platform_impl/voice/VoiceCallKeepAlive.ets';
+import { bindVoiceCallRoute, consumeVoiceCallInvite, tryAcceptVoiceCallOnCurrentPage } from '../platform_impl/voice/VoiceCallTools.ets';
 import { hydrateWorkspaceCustomDir, activateWorkspaceCustomDir, currentWorkspaceCustomDir } from '../platform_impl/WorkspaceStore.ets';
 import { warmMediaCache } from '../platform_impl/MediaCache.ets';
 import { runNativeTokenCounterFixture } from '../platform_impl/NativeTokenCounterFixture.ets';
@@ -77,11 +79,13 @@ const validatedWantParameter = (value: object | undefined): string => {
 // 旧跳的迟到回调不得清掉新参数;冷启动在根页首次渲染完成前只挂起、不发跳。
 const WANT_ROUTE_SEQ_KEY: string = 'wantRouteSeq';
 const WANT_ROUTE_READY_KEY: string = 'wantRouteReady';
+const WANT_CALL_ROUTE_KEY: string = 'wantVoiceCallRoute';
 let wantRouteInFlight: boolean = false;
 let wantRouteRouter: Router | null = null;
 
 const clearPendingWantRoute = (): void => {
   AppStorage.setOrCreate<string>('wantConversationId', '');
+  AppStorage.setOrCreate<string>(WANT_CALL_ROUTE_KEY, '');
   AppStorage.setOrCreate<number>(WANT_ROUTE_SEQ_KEY, 0);
 };
 
@@ -93,11 +97,18 @@ export const routePendingWant = (): void => {
   const seq: number = AppStorage.get<number>(WANT_ROUTE_SEQ_KEY) ?? 0;
   if (seq <= 0) return;
   const conversationId: string = AppStorage.get<string>('wantConversationId') ?? '';
+  const voiceCallRoute: string = AppStorage.get<string>(WANT_CALL_ROUTE_KEY) ?? '';
+  if (voiceCallRoute.length > 0 && AppStorage.get<boolean>('appBackgrounded') !== false) return;
+  if (voiceCallRoute === 'invite' && tryAcceptVoiceCallOnCurrentPage(conversationId)) {
+    clearPendingWantRoute();
+    return;
+  }
   let targetUrl: string = '';
   const targetParams: Record<string, string> = {};
   if (conversationId.length > 0) {
     targetUrl = 'pages/ChatPage';
     targetParams['conversationId'] = conversationId;
+    if (voiceCallRoute.length > 0) targetParams['voiceCallRoute'] = voiceCallRoute;
   } else {
     clearPendingWantRoute();
     return;
@@ -133,9 +144,10 @@ export const markWantRoutingReady = (pageRouter: Router): void => {
 };
 
 // 普通激活不能清掉尚在等待根页就绪的会话通知。
-export const publishWantRoute = (conversationId: string): void => {
+export const publishWantRoute = (conversationId: string, voiceCallRoute: string = ''): void => {
   if (conversationId.length === 0) return;
   AppStorage.setOrCreate<string>('wantConversationId', conversationId);
+  AppStorage.setOrCreate<string>(WANT_CALL_ROUTE_KEY, voiceCallRoute);
   AppStorage.setOrCreate<number>(WANT_ROUTE_SEQ_KEY,
     (AppStorage.get<number>(WANT_ROUTE_SEQ_KEY) ?? 0) + 1);
   routePendingWant();
@@ -211,6 +223,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<boolean>('systemDarkMode', this.systemDarkMode);
     AppStorage.setOrCreate<string>('accentColor', ACCENT);
     AppStorage.setOrCreate<Context>('abilityContext', this.context);
+    bindVoiceCallRoute((conversationId: string): void => publishWantRoute(conversationId, 'agent'));
     warmMediaCache();
     AppStorage.setOrCreate('productKind', productKindForBundle(this.context.applicationInfo.name));
     this.motionPreferences.start();
@@ -249,11 +262,23 @@ export default class EntryAbility extends UIAbility {
 
   private routeFromWant(want: Want): void {
     // 从 want.parameters 提取内容目标的稳定 id；无效/超长参数忽略。
-    const params: Record<string, object> | undefined = want.parameters as Record<string, object>;
+    const params = want.parameters;
     if (params === undefined || params === null) return;
     // R23:校验后在统一待处理槽落参并触发派发(ready 前只挂起,冷启动由
     // 根页 onPageShow 补跳;前台任意栈顶由 onNewWant 立即派发)。
-    publishWantRoute(validatedWantParameter(params['conversationId']));
+    const conversationId: string = validatedWantParameter(params['conversationId']);
+    if (conversationId.length === 0) return;
+    if (params['autoDialVoiceCall'] === true) {
+      const token: string = validatedWantParameter(params['voiceCallInviteToken']);
+      if (token.length === 0) return;
+      consumeVoiceCallInvite(getChatKvStore(), conversationId, token).then((valid: boolean): void => {
+        if (valid) publishWantRoute(conversationId, 'invite');
+      }).catch((error: Error): void => {
+        hilog.warn(DOMAIN, TAG, 'voice call invite invalid: %{public}s', error.message);
+      });
+      return;
+    }
+    publishWantRoute(conversationId);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -420,6 +445,7 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     hilog.info(DOMAIN, TAG, 'onForeground — 回前台续跑');
     AppStorage.setOrCreate<boolean>('appBackgrounded', false);
+    routePendingWant();
     this.motionPreferences.refresh();
     if (getProductKind() === 'agent') {
       getMemoryTopicCoordinator().foreground();
@@ -451,6 +477,7 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'onDestroy — 清理后台任务与进度发布');
     this.stopSoulNetworkMonitor();
     this.motionPreferences.stop();
+    disposeVoiceCallKeepAlive(this.context).catch((): void => {});
     disposeGenerationKeepAlive(this.context).catch((): void => {});
   }
 }

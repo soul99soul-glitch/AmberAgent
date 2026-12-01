@@ -27,6 +27,7 @@ import { createEntryDeviceSchedulePort } from '../platform_impl/DeviceSchedulePo
 import type { RunToolCatalogSnapshot } from '../platform_impl/RunToolCatalog.ets';
 import { createRunToolCatalog } from '../platform_impl/RunToolCatalog.ets';
 import { createEntryHealthReadPort } from '../platform_impl/HealthReadPort.ets';
+import { createEntryVoiceCallTool } from '../platform_impl/voice/VoiceCallTools.ets';
 import { getMemoryToolDeps } from '../platform_impl/MemoryStore.ets';
 import type { WebMountSession } from '../platform_impl/WebMountSession.ets';
 import { getWebMountSession } from '../platform_impl/WebMountSession.ets';
@@ -335,6 +336,7 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             ...seed.agentTaskTools,
             ports.getPermissionsStatusTool(), ports.createJevStatusTool(), ...seed.agentCronTools,
             createRunPlanUpdateTool(), createHealthSummaryTool(createEntryHealthReadPort()),
+            ...(seed.specialistBot == null ? [createEntryVoiceCallTool(ctx.conversationId, ports.getChatKvStore())] : []),
             ...ports.createSoulTools().filter((t: AgentTool): boolean =>
                 seed.specialistBot === null || seed.specialistBot === undefined || t.name !== 'agent_soul_update'),
             ...(ports.createBotTools !== undefined
