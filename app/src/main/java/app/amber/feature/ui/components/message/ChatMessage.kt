@@ -28,6 +28,9 @@ import app.amber.ai.provider.Model
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEmptyUIMessage
+import app.amber.ai.ui.voiceCallSummary
+import app.amber.feature.voice.LocalVoiceCallCardHost
+import app.amber.feature.voice.VoiceCallSummaryCard
 import app.amber.agent.Screen
 import app.amber.core.model.AssistantRegex
 import app.amber.core.model.MessageNode
@@ -147,6 +150,17 @@ fun ChatMessage(
     deferStreamingParse: Boolean = false,
 ) {
     val message = node.messages[node.selectIndex]
+    val voiceCallSummary = message.voiceCallSummary
+    if (voiceCallSummary != null) {
+        val voiceCardHost = LocalVoiceCallCardHost.current
+        VoiceCallSummaryCard(
+            summary = voiceCallSummary,
+            presentation = voiceCardHost?.cardsByCallId?.get(voiceCallSummary.callId),
+            onClick = { voiceCardHost?.onOpenCallDetail?.invoke(voiceCallSummary.callId) },
+            modifier = modifier,
+        )
+        return
+    }
     val settings = LocalSettings.current.displaySetting
     val textStyle = rememberChatMessageTextStyle()
     var showActionsSheet by remember { mutableStateOf(false) }

@@ -801,6 +801,30 @@ sealed class UIMessageAnnotation {
     data class VoiceDelegation(
         val delegationItemId: String = "",
     ) : UIMessageAnnotation()
+
+    /**
+     * Marks a spoken transcript utterance persisted during a voice call.
+     * Preserved in durable conversation history for main-brain context, while folded
+     * into the call's summary card on the visible timeline instead of flat chat bubbles.
+     */
+    @Serializable
+    @SerialName("voice_call_transcript")
+    data class VoiceCallTranscript(
+        val callId: String,
+    ) : UIMessageAnnotation()
+
+    /**
+     * Marks the single summary card emitted on the timeline when a voice call ends.
+     * Aggregates persisted [VoiceCallTranscript] utterances sharing [callId].
+     */
+    @Serializable
+    @SerialName("voice_call_summary")
+    data class VoiceCallSummary(
+        val callId: String,
+        val durationSeconds: Int = 0,
+        val turnCount: Int = 0,
+        val previewLines: List<String> = emptyList(),
+    ) : UIMessageAnnotation()
 }
 
 /** True when this message is a timeline-only live-interjection auxiliary message. */
@@ -814,6 +838,29 @@ val UIMessage.isVirtualScreenHandoffTrigger: Boolean
 /** True when this message is an internal voice-call main-brain delegation trigger. */
 val UIMessage.isVoiceDelegationTrigger: Boolean
     get() = role == MessageRole.USER && annotations.any { it is UIMessageAnnotation.VoiceDelegation }
+
+/** Call session identifier when this message is a spoken transcript utterance folded into a call card. */
+val UIMessage.voiceCallTranscriptCallId: String?
+    get() = annotations
+        .filterIsInstance<UIMessageAnnotation.VoiceCallTranscript>()
+        .lastOrNull()
+        ?.callId
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+
+/** True when this message is a spoken voice-call transcript utterance folded into a call card. */
+val UIMessage.isVoiceCallTranscript: Boolean
+    get() = voiceCallTranscriptCallId != null
+
+/** Voice-call summary metadata when this message renders as a timeline call card. */
+val UIMessage.voiceCallSummary: UIMessageAnnotation.VoiceCallSummary?
+    get() = annotations
+        .filterIsInstance<UIMessageAnnotation.VoiceCallSummary>()
+        .lastOrNull()
+
+/** True when this message is a voice-call summary card on the timeline. */
+val UIMessage.isVoiceCallSummary: Boolean
+    get() = voiceCallSummary != null
 
 /** Normalized remote dialogue host source ("cloud" or "mac") when present, else null for local. */
 val UIMessage.dialogueHostSource: String?

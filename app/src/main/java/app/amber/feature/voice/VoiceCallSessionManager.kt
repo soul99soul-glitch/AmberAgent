@@ -463,14 +463,8 @@ class VoiceCallSessionManager(
     private var activeConversationId: Uuid? = null
     private var lastStartParams: StartCallParams? = null
     private var speechStartTimestampMs: Long = 0L
-    private val realtimeUserBuffer = StringBuilder()
-    private val realtimeAssistantBuffer = StringBuilder()
-    private var activeRealtimeUserMessageId: Uuid? = null
-    private var pendingTranscriptAnchor: String? = null
-    private var userTurnCompleted = false
-    private var assistantTurnContainsAck = false
-    private var isDelegationInFlight: Boolean = false
-    private var suppressNextDelegationVoiceBubble: Boolean = false
+    private var activeRealtimeSession: RealtimeVoiceCallTranscriptSession? = null
+    private var recoverableRealtimeSession: RealtimeVoiceCallTranscriptSession? = null
 
     private data class StartCallParams(
         val conversationId: Uuid,
@@ -508,6 +502,16 @@ class VoiceCallSessionManager(
 
         val useCodexRealtime = voiceSettings.callEngineMode == VoiceCallEngineMode.CODEX_REALTIME
         val targetLabel = buildTargetLabel(useCodexRealtime, dialogueRole)
+        val resumableSession = recoverableRealtimeSession?.takeIf {
+            useCodexRealtime &&
+                _uiState.value.phase == VoiceCallPhase.FAILED &&
+                it.conversationId == conversationId
+        }
+        if (resumableSession != null) {
+            recoverableRealtimeSession = null
+        } else {
+            finalizeRecoverableRealtimeSessionIfNeeded(agentName)
+        }
 
         cleanupResources()
         activeConversationId = conversationId
@@ -527,6 +531,7 @@ class VoiceCallSessionManager(
             showLiveTranscript = voiceSettings.showLiveTranscriptInCall,
             agentName = agentName,
             executionTargetLabel = targetLabel,
+            durationSeconds = resumableSession?.accumulatedDurationSeconds ?: 0,
         )
         // Start foreground service synchronously while Activity is guaranteed foreground so
         // locking the screen immediately after starting a call keeps mic/audio/network alive.
@@ -534,7 +539,14 @@ class VoiceCallSessionManager(
         if (!_uiState.value.phase.isActive) return
 
         if (useCodexRealtime) {
-            startCodexRealtimeCall(conversationId, dialogueRole, dialogueGeneration, agentName, soulState.soulMarkdown)
+            startCodexRealtimeCall(
+                conversationId = conversationId,
+                dialogueRole = dialogueRole,
+                dialogueGeneration = dialogueGeneration,
+                agentName = agentName,
+                soulMarkdown = soulState.soulMarkdown,
+                resumedSession = resumableSession,
+            )
         } else {
             startCascadedCall(conversationId, dialogueRole, dialogueGeneration)
         }
@@ -564,6 +576,7 @@ class VoiceCallSessionManager(
 
     fun dismissFailedState() {
         if (_uiState.value.phase == VoiceCallPhase.FAILED) {
+            finalizeRecoverableRealtimeSessionIfNeeded(_uiState.value.agentName)
             _uiState.value = VoiceCallUiState()
         }
     }
@@ -649,11 +662,31 @@ class VoiceCallSessionManager(
     fun endCall() = endCall(cancelMainBrainTurn = true)
 
     private fun endCall(cancelMainBrainTurn: Boolean) {
-        val duration = _uiState.value.durationSeconds
-        val convId = activeConversationId
-        val wasRealtime = _uiState.value.isRealtimeFullDuplex
-        if (convId != null && duration >= 2 && wasRealtime) {
-            appendMessageToTimelineSync(convId, MessageRole.ASSISTANT, VoiceCallSummaryFormatter.timelineSummaryText(duration))
+        val state = _uiState.value
+        if (state.phase == VoiceCallPhase.FAILED) {
+            finalizeRecoverableRealtimeSessionIfNeeded(state.agentName)
+            _uiState.value = VoiceCallUiState(phase = VoiceCallPhase.IDLE)
+            return
+        }
+        val duration = state.durationSeconds
+        val realtimeSession = activeRealtimeSession
+        if (realtimeSession != null && state.isRealtimeFullDuplex) {
+            realtimeSession.flushPendingTranscripts(
+                appendTranscript = { role, text, callId, beforeDelegation ->
+                    appendMessageToTimelineSync(
+                        conversationId = realtimeSession.conversationId,
+                        role = role,
+                        text = text,
+                        beforeDelegation = beforeDelegation,
+                        annotations = listOf(UIMessageAnnotation.VoiceCallTranscript(callId)),
+                    )
+                },
+                updateTranscript = { msgId, text ->
+                    updateExistingTimelineMessageSync(realtimeSession.conversationId, msgId, text)
+                },
+            )
+            appendOrUpdateCallSummarySync(realtimeSession, duration, state.agentName)
+            recoverableRealtimeSession = null
         }
         cleanupResources(cancelMainBrainTurn)
         _uiState.value = VoiceCallUiState(phase = VoiceCallPhase.IDLE)
@@ -759,6 +792,7 @@ class VoiceCallSessionManager(
         dialogueGeneration: Long?,
         agentName: String,
         soulMarkdown: String,
+        resumedSession: RealtimeVoiceCallTranscriptSession? = null,
     ) {
         val authStore = OpenAICodexAuthStore(appContext)
         val oauthClient = OpenAICodexOAuthClient(okHttpClient, authStore)
@@ -793,64 +827,52 @@ class VoiceCallSessionManager(
             initialItems = initialItems,
             scope = scope,
         )
+        val realtimeSession = resumedSession ?: RealtimeVoiceCallTranscriptSession(conversationId = conversationId)
         activeTransport = transport
-        realtimeUserBuffer.clear()
-        realtimeAssistantBuffer.clear()
-        activeRealtimeUserMessageId = null
-        pendingTranscriptAnchor = null
-        userTurnCompleted = false
-        isDelegationInFlight = false
-        assistantTurnContainsAck = false
-        suppressNextDelegationVoiceBubble = false
+        activeRealtimeSession = realtimeSession
+
+        val appendTranscript: (MessageRole, String, String, String?) -> Uuid? = { role, text, callId, beforeDelegation ->
+            appendMessageToTimelineSync(
+                conversationId = conversationId,
+                role = role,
+                text = text,
+                beforeDelegation = beforeDelegation,
+                annotations = listOf(UIMessageAnnotation.VoiceCallTranscript(callId)),
+            )
+        }
+        val updateTranscript: (Uuid, String) -> Unit = { messageId, text ->
+            updateExistingTimelineMessageSync(conversationId, messageId, text)
+        }
 
         transport.attach(
             VoiceCallTransportCallbacks(
                 onAssistantTextDelta = { delta ->
                     controls.onRealtimeOutputStarted()
                     clearFallbackNotice()
-                    if (isDelegationInFlight) assistantTurnContainsAck = true
-                    realtimeAssistantBuffer.append(delta)
+                    val caption = realtimeSession.onAssistantTextDelta(delta)
                     _uiState.update {
                         it.copy(
-                            phase = if (isDelegationInFlight) it.phase else VoiceCallPhase.SPEAKING,
-                            liveAgentCaption = realtimeAssistantBuffer.toString().takeLast(240),
+                            phase = if (realtimeSession.isDelegationInFlight) it.phase else VoiceCallPhase.SPEAKING,
+                            liveAgentCaption = caption,
                         )
                     }
                 },
                 onAssistantTurnCompleted = {
-                    val finalText = realtimeAssistantBuffer.toString().trim()
-                    realtimeAssistantBuffer.clear()
+                    val delegationInFlight = realtimeSession.isDelegationInFlight
                     _uiState.update {
                         it.copy(
-                            phase = if (isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.LISTENING,
+                            phase = if (delegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.LISTENING,
                             liveAgentCaption = "",
                         )
                     }
-                    when {
-                        isDelegationInFlight || assistantTurnContainsAck -> {
-                            // Ack-filler spoken while Amber main brain is working: keep it in live caption
-                            // only so the timeline does not mix filler promises with real main-brain output.
-                        }
-                        suppressNextDelegationVoiceBubble && finalText.isNotEmpty() -> {
-                            // Main brain already wrote the authoritative reply (with tool details/steps)
-                            // to the timeline; let Realtime speak the concise summary without duplicating bubbles.
-                            suppressNextDelegationVoiceBubble = false
-                        }
-                        finalText.isNotEmpty() -> {
-                            appendMessageToTimelineSync(conversationId, MessageRole.ASSISTANT, finalText)
-                        }
-                    }
-                    if (!isDelegationInFlight && !assistantTurnContainsAck) userTurnCompleted = false
-                    assistantTurnContainsAck = false
+                    realtimeSession.onAssistantTurnCompleted(appendTranscript)
                 },
                 onRealtimeOutputFinished = {
                     if (activeTransport === transport) controls.onRealtimeOutputFinished()
                 },
                 onAssistantTurnFailed = { message ->
-                    if (!isDelegationInFlight) {
-                        realtimeAssistantBuffer.clear()
-                        assistantTurnContainsAck = false
-                        suppressNextDelegationVoiceBubble = false
+                    realtimeSession.onAssistantTurnFailed()
+                    if (!realtimeSession.isDelegationInFlight) {
                         _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, activeStatusLine = null, liveAgentCaption = "") }
                     }
                     showTransientFallbackNotice(message)
@@ -864,72 +886,37 @@ class VoiceCallSessionManager(
                     }
                 },
                 onUserTranscriptDelta = { delta ->
-                    if (realtimeUserBuffer.isEmpty()) controls.onRealtimeOutputStarted()
+                    if (realtimeSession.isUserBufferEmpty) controls.onRealtimeOutputStarted()
                     clearFallbackNotice()
-                    if (realtimeUserBuffer.isEmpty()) {
-                        userTurnCompleted = false
-                        if (!isDelegationInFlight && pendingTranscriptAnchor == null) suppressNextDelegationVoiceBubble = false
-                    }
-                    realtimeUserBuffer.append(delta)
+                    val liveText = realtimeSession.onUserTranscriptDelta(delta)
                     _uiState.update {
                         it.copy(
-                            phase = if (isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.HEARING,
-                            liveUserTranscript = realtimeUserBuffer.toString().takeLast(200),
+                            phase = if (realtimeSession.isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.HEARING,
+                            liveUserTranscript = liveText,
                         )
                     }
                 },
                 onUserTurnCompleted = { transcript ->
                     clearFallbackNotice()
-                    val text = transcript.ifBlank { realtimeUserBuffer.toString().trim() }
-                    userTurnCompleted = true
-                    val anchor = pendingTranscriptAnchor
-                    pendingTranscriptAnchor = null
-                    if (realtimeUserBuffer.isEmpty() && !isDelegationInFlight && anchor == null) {
-                        suppressNextDelegationVoiceBubble = false
-                    }
-                    realtimeUserBuffer.clear()
                     _uiState.update {
                         it.copy(
                             liveUserTranscript = "",
-                            phase = if (isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.THINKING,
+                            phase = if (realtimeSession.isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.THINKING,
                         )
                     }
-                    val existingUserMsgId = activeRealtimeUserMessageId
-                    activeRealtimeUserMessageId = null
-                    if (text.isNotEmpty()) {
-                        if (existingUserMsgId != null) {
-                            updateExistingTimelineMessageSync(conversationId, existingUserMsgId, text)
-                        } else {
-                            appendMessageToTimelineSync(conversationId, MessageRole.USER, text, beforeDelegation = anchor)
-                        }
-                    }
+                    realtimeSession.onUserTurnCompleted(transcript, appendTranscript, updateTranscript)
                 },
                 onAssistantTranscriptCompleted = { transcript ->
-                    if (transcript.isNotBlank()) {
-                        realtimeAssistantBuffer.clear()
-                        realtimeAssistantBuffer.append(transcript)
-                    }
+                    realtimeSession.onAssistantTranscriptCompleted(transcript)
                 },
                 onDelegationStarted = { itemId ->
                     clearFallbackNotice()
-                    if (!userTurnCompleted && pendingTranscriptAnchor == null) pendingTranscriptAnchor = itemId
-                    if (realtimeAssistantBuffer.isNotEmpty()) assistantTurnContainsAck = true
-                    isDelegationInFlight = true
-                    suppressNextDelegationVoiceBubble = false
                     // Flush pending spoken user transcript synchronously BEFORE main brain appends
-                    // its hidden delegation node so timeline order stays strictly user -> main brain.
-                    val pendingUserText = realtimeUserBuffer.toString().trim()
-                    if (activeRealtimeUserMessageId == null && pendingUserText.isNotEmpty()) {
-                        activeRealtimeUserMessageId = appendMessageToTimelineSync(
-                            conversationId = conversationId,
-                            role = MessageRole.USER,
-                            text = pendingUserText,
-                        )
-                    }
+                    // its hidden delegation node so context order stays strictly user -> main brain.
+                    realtimeSession.onDelegationStarted(itemId, appendTranscript)
                 },
                 onDelegationFinished = { _, producedVisibleTimelineReply ->
-                    isDelegationInFlight = false
-                    suppressNextDelegationVoiceBubble = producedVisibleTimelineReply
+                    realtimeSession.onDelegationFinished(producedVisibleTimelineReply)
                 },
                 onRealtimePhaseChanged = { nextPhase ->
                     _uiState.update { it.copy(phase = nextPhase) }
@@ -955,6 +942,12 @@ class VoiceCallSessionManager(
                     _uiState.update { it.copy(audioRoute = route) }
                 },
                 onConnectionClosed = { reason ->
+                    realtimeSession.recordDisconnectForReconnect(
+                        currentDurationSeconds = _uiState.value.durationSeconds,
+                        appendTranscript = appendTranscript,
+                        updateTranscript = updateTranscript,
+                    )
+                    recoverableRealtimeSession = realtimeSession
                     cleanupResources()
                     _uiState.update {
                         it.copy(
@@ -972,12 +965,15 @@ class VoiceCallSessionManager(
                 transport.start()
                 if (activeTransport === transport) {
                     _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, activeStatusLine = null) }
-                    startDurationTimer()
+                    startDurationTimer(baseDurationSeconds = realtimeSession.accumulatedDurationSeconds)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 if (activeTransport === transport) {
+                    if (realtimeSession.hasPersistedTranscripts || realtimeSession.accumulatedDurationSeconds >= 2) {
+                        recoverableRealtimeSession = realtimeSession
+                    }
                     cleanupResources()
                     _uiState.update {
                         it.copy(
@@ -1151,12 +1147,13 @@ class VoiceCallSessionManager(
         }
     }
 
-    private fun startDurationTimer() {
+    private fun startDurationTimer(baseDurationSeconds: Int = 0) {
         timerJob?.cancel()
+        val base = baseDurationSeconds.coerceAtLeast(0)
         val startedAt = System.currentTimeMillis()
         timerJob = scope.launch {
             while (isActive && _uiState.value.phase.isActive) {
-                val elapsed = ((System.currentTimeMillis() - startedAt) / 1000L).toInt().coerceAtLeast(0)
+                val elapsed = base + ((System.currentTimeMillis() - startedAt) / 1000L).toInt().coerceAtLeast(0)
                 _uiState.update { it.copy(durationSeconds = elapsed) }
                 delay(1_000L)
             }
@@ -1178,14 +1175,7 @@ class VoiceCallSessionManager(
         ttsStateMirrorJob?.cancel()
         ttsStateMirrorJob = null
         speechStartTimestampMs = 0L
-        realtimeUserBuffer.clear()
-        realtimeAssistantBuffer.clear()
-        activeRealtimeUserMessageId = null
-        pendingTranscriptAnchor = null
-        userTurnCompleted = false
-        isDelegationInFlight = false
-        assistantTurnContainsAck = false
-        suppressNextDelegationVoiceBubble = false
+        activeRealtimeSession = null
 
         ttsPlayer.stop()
         speechRecognizer?.stopAndRelease()
@@ -1201,6 +1191,60 @@ class VoiceCallSessionManager(
         }
         activeConversationId = null
         keepAliveSync.stopIfNeeded()
+    }
+
+    private fun finalizeRecoverableRealtimeSessionIfNeeded(agentName: String) {
+        val session = recoverableRealtimeSession ?: return
+        recoverableRealtimeSession = null
+        appendOrUpdateCallSummarySync(session, session.accumulatedDurationSeconds, agentName)
+    }
+
+    private fun appendOrUpdateCallSummarySync(
+        session: RealtimeVoiceCallTranscriptSession,
+        totalDurationSeconds: Int,
+        agentName: String,
+    ) {
+        val currentNodes = chatService.getConversationFlow(session.conversationId).value.messageNodes
+        val summary = session.buildSummaryAnnotation(
+            totalDurationSeconds = totalDurationSeconds,
+            conversationNodes = currentNodes,
+            agentDisplayName = agentName,
+        ) ?: return
+        val summaryText = VoiceCallSummaryFormatter.timelineSummaryText(summary.durationSeconds)
+        chatService.updateConversationState(session.conversationId) { conv ->
+            val existingIdx = conv.messageNodes.indexOfLast { node ->
+                node.currentMessage.annotations.any {
+                    it is UIMessageAnnotation.VoiceCallSummary && it.callId == summary.callId
+                }
+            }
+            if (existingIdx >= 0) {
+                val existingNode = conv.messageNodes[existingIdx]
+                val targetId = existingNode.currentMessage.id
+                val updatedNode = existingNode.copy(
+                    messages = existingNode.messages.map { msg ->
+                        if (msg.id == targetId) {
+                            msg.copy(
+                                parts = listOf(UIMessagePart.Text(summaryText)),
+                                annotations = msg.annotations.filterNot { it is UIMessageAnnotation.VoiceCallSummary } + summary,
+                            )
+                        } else {
+                            msg
+                        }
+                    }
+                )
+                conv.copy(
+                    messageNodes = conv.messageNodes.toMutableList().apply { set(existingIdx, updatedNode) }
+                )
+            } else {
+                val message = UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(UIMessagePart.Text(summaryText)),
+                    annotations = listOf(summary),
+                )
+                conv.copy(messageNodes = conv.messageNodes + message.toMessageNode())
+            }
+        }
+        persistVoiceTimeline(session.conversationId)
     }
 
     internal fun showTransientFallbackNotice(message: String, durationMs: Long = 4_500L) {
@@ -1228,12 +1272,14 @@ class VoiceCallSessionManager(
         role: MessageRole,
         text: String,
         beforeDelegation: String? = null,
+        annotations: List<UIMessageAnnotation> = emptyList(),
     ): Uuid? {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
         val message = UIMessage(
             role = role,
             parts = listOf(UIMessagePart.Text(trimmed)),
+            annotations = annotations,
         )
         val node = message.toMessageNode()
         chatService.updateConversationState(conversationId) { conv ->

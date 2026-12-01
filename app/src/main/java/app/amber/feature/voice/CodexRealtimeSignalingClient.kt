@@ -6,6 +6,7 @@ import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.isVirtualScreenHandoffTrigger
+import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.ai.ui.isVoiceDelegationTrigger
 import app.amber.ai.ui.UIMessagePart
 import app.amber.common.http.await
@@ -1061,7 +1062,7 @@ object CodexRealtimePromptBuilder {
         var usedChars = 0
 
         for (message in messages.asReversed()) {
-            if (message.isVoiceDelegationTrigger || message.isVirtualScreenHandoffTrigger) continue
+            if (message.isVoiceDelegationTrigger || message.isVirtualScreenHandoffTrigger || message.isVoiceCallSummary) continue
             if (collected.size >= maxMessages) break
             val role = when (message.role) {
                 MessageRole.USER -> CodexRealtimeInitialItem.Role.USER

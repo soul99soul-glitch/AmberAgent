@@ -445,6 +445,92 @@ class CodexRealtimeSignalingClientTest {
     }
 
     @Test
+    fun `CodexRealtimeVoiceTransport merges input_transcript deltas across item ids and deduplicates turn_done`() = runBlocking {
+        val fakeSocket = FakeWebSocketConnection()
+        val peerEngine = object : CodexRealtimePeerConnectionEngine {
+            override var onConnectionLost: ((String) -> Unit)? = null
+            override var onRouteChanged: ((VoiceAudioRoute) -> Unit)? = null
+            override suspend fun connect(direct: Boolean, exchangeOffer: suspend (String) -> String) {
+                exchangeOffer(sampleOfferSdp)
+            }
+            override fun setInputMuted(muted: Boolean) = Unit
+            override fun setRemoteVolume(value: Double) = Unit
+            override fun toggleSpeakerRoute() = Unit
+            override fun currentAudioRoute(): VoiceAudioRoute = VoiceAudioRoute.SPEAKER
+            override suspend fun pollAudioLevels(): CodexRealtimeAudioLevels = CodexRealtimeAudioLevels()
+            override fun close() = Unit
+        }
+        val signaling = CodexRealtimeSignalingClient(
+            credentialProvider = FakeCredProvider(testCreds),
+            httpTransport = FakeHttpTransport {
+                CodexRealtimeHttpResponse(
+                    statusCode = 201,
+                    body = """{"sdp":"v=0\r\ns=answer\r\n"}""".toByteArray(),
+                    locationHeader = "/v1/realtime/calls/rtc_transcript_1",
+                )
+            },
+            webSocketConnector = object : CodexRealtimeWebSocketConnector {
+                override suspend fun connect(request: Request): CodexRealtimeWebSocketConnection = fakeSocket
+            },
+            sleepFn = {},
+        )
+        val delegationExecutor = object : CodexRealtimeDelegationExecutor {
+            override suspend fun executeDelegation(prompt: String, onStatus: (String?) -> Unit): String = ""
+            override fun cancelActiveDelegation() = Unit
+        }
+
+        val transport = CodexRealtimeVoiceTransport(
+            signalingClient = signaling,
+            peerEngine = peerEngine,
+            delegationExecutor = delegationExecutor,
+            instructions = "Test",
+            scope = this,
+        )
+
+        val userBuffer = StringBuilder()
+        val persistedUserMessages = CopyOnWriteArrayList<String>()
+        val assistantFinished = CompletableDeferred<Unit>()
+        transport.attach(
+            VoiceCallTransportCallbacks(
+                onAssistantTextDelta = {},
+                onAssistantTurnCompleted = { assistantFinished.complete(Unit) },
+                onAssistantTurnFailed = {},
+                onStatusChanged = { _, _ -> },
+                onUserTranscriptDelta = { delta -> userBuffer.append(delta) },
+                onUserTurnCompleted = { transcript ->
+                    val resolved = transcript.ifBlank { userBuffer.toString().trim() }
+                    userBuffer.clear()
+                    if (resolved.isNotEmpty()) persistedUserMessages.add(resolved)
+                },
+            )
+        )
+
+        transport.start()
+
+        // Simulate Codex Realtime v3 sending 1-char input_transcript.added deltas with distinct/empty item ids
+        val deltas = listOf("我", "到", "家", "了", "进", "屋", "了", "好", "再", "见")
+        deltas.forEachIndexed { idx, ch ->
+            val payload = if (idx % 2 == 0) {
+                """{"type":"input_transcript.added","item":{"id":"in_$idx","text":"$ch"}}"""
+            } else {
+                """{"type":"input_transcript.added","delta":"$ch"}"""
+            }
+            fakeSocket.enqueueIncoming(payload)
+        }
+        // turn.done arrives with a different turn id than the delta item ids
+        fakeSocket.enqueueIncoming("""{"type":"turn.done","turn":{"id":"turn_u1","role":"user","transcript":""}}""")
+        // Duplicate turn.done with same turn id and full transcript must not persist a second user message
+        fakeSocket.enqueueIncoming("""{"type":"turn.done","turn":{"id":"turn_u1","role":"user","transcript":"我到家了进屋了好再见"}}""")
+        // Barrier event to guarantee all previous frames were processed
+        fakeSocket.enqueueIncoming("""{"type":"turn.done","turn":{"id":"turn_a1","role":"assistant","transcript":"好的再见"}}""")
+
+        withTimeout(2_000L) { assistantFinished.await() }
+        assertEquals(listOf("我到家了进屋了好再见"), persistedUserMessages)
+
+        transport.stop()
+    }
+
+    @Test
     fun `outbound context append payloads match OpenAI Frameless Bidi schema`() {
         val delegationPayloads = CodexRealtimeWireProtocol.makeDelegationContextAppendPayloads(
             delegationItemId = "del_1",

@@ -40,16 +40,26 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.core.settings.Settings
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.model.Conversation
 import app.amber.core.service.PendingUserMessage
+import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.voice.LocalVoiceCallCardHost
+import app.amber.feature.voice.VoiceCallCardHostState
+import app.amber.feature.voice.VoiceCallTimelineProjection
+import app.amber.feature.voice.VoiceCallTranscriptSheet
+import app.amber.feature.voice.projectVoiceCallTimeline
+import org.koin.core.context.GlobalContext
 import kotlin.uuid.Uuid
 
 @Composable
@@ -64,17 +74,26 @@ internal fun ChatPageTimelineContent(
     isCompacting: Boolean,
     loading: Boolean,
     settings: Settings,
-    content: @Composable (Conversation, ChatTimelinePlan) -> Unit,
+    content: @Composable (Conversation, ChatTimelinePlan, VoiceCallTimelineProjection, String) -> Unit,
 ) {
     val stored by vm.conversation.collectAsStateWithLifecycle()
-    val conversation = remember(stored) {
-        if (stored.messageNodes.none {
-                it.currentMessage.virtualScreenRunId != null ||
-                    it.currentMessage.isVirtualScreenHandoffTrigger ||
-                    it.currentMessage.isVoiceDelegationTrigger
-            }
-        ) stored
-        else stored.copy(messageNodes = stored.messageNodes.mapNotNull { node ->
+    val agentSoulStore = remember { GlobalContext.getOrNull()?.getOrNull<AgentSoulStore>() }
+    val soulState = agentSoulStore?.state?.collectAsStateWithLifecycle()?.value
+    val agentDisplayName = remember(soulState?.displayName) {
+        soulState?.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: "Amber"
+    }
+    val voiceCallProjection = remember(stored, agentDisplayName) {
+        projectVoiceCallTimeline(stored.messageNodes, agentDisplayName = agentDisplayName)
+    }
+    val conversation = remember(stored, voiceCallProjection) {
+        val projectedNodes = voiceCallProjection.visibleNodes
+        val hasHiddenProjection = projectedNodes !== stored.messageNodes || projectedNodes.any {
+            it.currentMessage.virtualScreenRunId != null ||
+                it.currentMessage.isVirtualScreenHandoffTrigger ||
+                it.currentMessage.isVoiceDelegationTrigger
+        }
+        if (!hasHiddenProjection) stored
+        else stored.copy(messageNodes = projectedNodes.mapNotNull { node ->
             val selected = node.currentMessage
             val visible = selected.mainChatScreenProjection(showPending = true) ?: return@mapNotNull null
             if (visible === selected) node
@@ -124,7 +143,7 @@ internal fun ChatPageTimelineContent(
         }
     }
 
-    content(conversation, chatTimelinePlan)
+    content(conversation, chatTimelinePlan, voiceCallProjection, agentDisplayName)
 }
 
 
@@ -196,7 +215,28 @@ internal fun ChatPageTimelineHost(
         isCompacting = isCompacting,
         loading = loading,
         settings = setting,
-    ) { timelineConversation, chatTimelinePlan ->
+    ) { timelineConversation, chatTimelinePlan, voiceCallProjection, agentDisplayName ->
+        var activeVoiceCallSheetId by remember(conversationId) { mutableStateOf<String?>(null) }
+        var loadingVoiceCallTranscripts by remember(conversationId) { mutableStateOf(false) }
+        val activeVoiceCallCard = activeVoiceCallSheetId?.let { voiceCallProjection.cardsByCallId[it] }
+        LaunchedEffect(activeVoiceCallSheetId, activeVoiceCallCard?.transcriptLines?.size, timelineLoadState.isFullyLoaded) {
+            val card = activeVoiceCallCard ?: return@LaunchedEffect
+            if (card.transcriptLines.isEmpty() && card.turnCount > 0 && !timelineLoadState.isFullyLoaded) {
+                loadingVoiceCallTranscripts = true
+                try {
+                    vm.ensureTimelineLoaded()
+                } finally {
+                    loadingVoiceCallTranscripts = false
+                }
+            }
+        }
+        val voiceCallCardHost = remember(voiceCallProjection.cardsByCallId, agentDisplayName) {
+            VoiceCallCardHostState(
+                cardsByCallId = voiceCallProjection.cardsByCallId,
+                agentDisplayName = agentDisplayName,
+                onOpenCallDetail = { callId -> activeVoiceCallSheetId = callId },
+            )
+        }
         val targetNode = timelineConversation.messageNodes.lastOrNull()
         SideEffect {
             if (timelineReady && timelinePrepared) {
@@ -288,6 +328,7 @@ internal fun ChatPageTimelineHost(
                     }
             ) {
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = timelineFade.value }) {
+                CompositionLocalProvider(LocalVoiceCallCardHost provides voiceCallCardHost) {
                 ChatList(
                     innerPadding = innerPadding,
                     imeController = imeController,
@@ -388,6 +429,15 @@ internal fun ChatPageTimelineHost(
                     },
                     chatTimelinePlan = chatTimelinePlan,
                 )
+                }
+                if (activeVoiceCallCard != null) {
+                    VoiceCallTranscriptSheet(
+                        card = activeVoiceCallCard,
+                        agentDisplayName = agentDisplayName,
+                        isLoadingTranscripts = loadingVoiceCallTranscripts,
+                        onDismiss = { activeVoiceCallSheetId = null },
+                    )
+                }
                 if (!hasMessages) {
                     SideEffect { ChatPerfTrace.onEmptyHeroComposed() }
                     if (loading) {

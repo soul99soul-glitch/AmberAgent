@@ -132,7 +132,9 @@ internal fun MessageAnnotations(
                 it is UIMessageAnnotation.LiveInterjection ||
                 it is UIMessageAnnotation.DialogueHostSource ||
                 it is UIMessageAnnotation.VirtualScreenHandoff ||
-                it is UIMessageAnnotation.VoiceDelegation
+                it is UIMessageAnnotation.VoiceDelegation ||
+                it is UIMessageAnnotation.VoiceCallTranscript ||
+                it is UIMessageAnnotation.VoiceCallSummary
         }
     val visibleAnnotations = if (LocalSearchSources.current?.isNotEmpty == true) {
         citationAnnotations.filterNot { it is UIMessageAnnotation.UrlCitation }
@@ -192,6 +194,8 @@ internal fun MessageAnnotations(
                             is UIMessageAnnotation.DialogueHostSource -> Unit
                             is UIMessageAnnotation.VirtualScreenHandoff -> Unit
                             is UIMessageAnnotation.VoiceDelegation -> Unit
+                            is UIMessageAnnotation.VoiceCallTranscript -> Unit
+                            is UIMessageAnnotation.VoiceCallSummary -> Unit
                         }
                     }
                 }

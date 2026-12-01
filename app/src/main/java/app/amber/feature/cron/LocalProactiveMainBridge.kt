@@ -8,6 +8,7 @@ import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.core.agent.runtime.AgentRunSnapshot
 import app.amber.core.model.Conversation
 import app.amber.core.model.toMessageNode
@@ -53,6 +54,7 @@ internal fun formatMainConversationRecentContext(
         .filter { msg ->
             (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) &&
                 !msg.isEphemeralInterjectionMessage &&
+                !msg.isVoiceCallSummary &&
                 (msg.virtualScreenRunId == null || msg.virtualScreenResult)
         }
         .mapNotNull { msg ->

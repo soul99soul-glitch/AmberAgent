@@ -427,6 +427,7 @@ class CodexRealtimeVoiceTransport(
     private var isStopped = false
     private var didReportDisconnect = false
     private val handledDelegationIds = mutableSetOf<String>()
+    private val finishedTurnKeys = mutableSetOf<String>()
     private var activeDelegationJob: Job? = null
     private var activeDelegationItemId: String? = null
     private var audioLevelPollJob: Job? = null
@@ -439,6 +440,7 @@ class CodexRealtimeVoiceTransport(
         isStopped = false
         didReportDisconnect = false
         handledDelegationIds.clear()
+        finishedTurnKeys.clear()
 
         peerEngine.onRouteChanged = { route ->
             scope.launch { callbacks?.onAudioRouteChanged?.invoke(route) }
@@ -574,6 +576,10 @@ class CodexRealtimeVoiceTransport(
                 }
             }
             is CodexRealtimeServerEvent.TurnDone -> {
+                val dedupId = event.itemId?.trim()?.takeIf { it.isNotEmpty() }
+                if (dedupId != null && !finishedTurnKeys.add("${event.role.name}:$dedupId")) {
+                    return
+                }
                 val trimmed = event.transcript.trim()
                 when (event.role) {
                     CodexRealtimeServerEvent.TurnRole.USER ->

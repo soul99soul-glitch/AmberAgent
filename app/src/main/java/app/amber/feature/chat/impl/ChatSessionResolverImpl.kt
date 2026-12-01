@@ -27,6 +27,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.canResumeToolExecution
 import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.core.model.Conversation
 import app.amber.core.service.BackgroundScreenStatusTransformer
 import app.amber.core.service.ChatRunCoordinator
@@ -163,11 +164,11 @@ class ChatSessionResolverImpl(
             if (start != null && end != null) {
                 val clampedEnd = end.coerceAtMost(all.size)
                 all.subList(start.coerceAtMost(clampedEnd), clampedEnd)
-                    .filterNot { it.isEphemeralInterjectionMessage }
+                    .filterNot { it.isEphemeralInterjectionMessage || it.isVoiceCallSummary }
             } else if (managedTask != null && anchorNodeId != null) {
                 resolveMessagesForAnchoredTask(conversation, anchorNodeId)
             } else {
-                all.filterNot { it.isEphemeralInterjectionMessage }
+                all.filterNot { it.isEphemeralInterjectionMessage || it.isVoiceCallSummary }
             }
         }
 
@@ -317,7 +318,7 @@ internal fun resolveMessagesForAnchoredTask(
     for (idx in 0..endInclusive) {
         val stored = nodes[idx].currentMessage
         val msg = if (idx < anchorIndex) stored.mainChatScreenProjection(showPending = false) ?: continue else stored
-        if (msg.isEphemeralInterjectionMessage) continue
+        if (msg.isEphemeralInterjectionMessage || msg.isVoiceCallSummary) continue
         if (idx < anchorIndex && msg.role == MessageRole.ASSISTANT) {
             // Sanitize in-flight unexecuted tool parts from earlier concurrent tasks
             // so this task's prompt remains valid without mutating ConversationStore.

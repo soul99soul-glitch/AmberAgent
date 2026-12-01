@@ -20,6 +20,7 @@ import app.amber.ai.ui.MessageStreamAccumulator
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.handleMessageChunk
 import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.ai.util.ImageEncodingException
 import app.amber.core.ai.transformers.transforms
 import app.amber.core.ai.transformers.OcrStrings
@@ -540,7 +541,7 @@ internal fun sanitizeMessagesForModelRound(
     if (messages.isEmpty()) return emptyList()
     val result = ArrayList<UIMessage>(messages.size)
     for (message in messages) {
-        if (message.isEphemeralInterjectionMessage) continue
+        if (message.isEphemeralInterjectionMessage || message.isVoiceCallSummary) continue
         val previous = result.lastOrNull()
         if (previous != null && previous.role == MessageRole.USER && message.role == MessageRole.USER) {
             val mergedParts = buildList {

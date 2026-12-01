@@ -24,6 +24,7 @@ import app.amber.ai.provider.Model
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEmptyUIMessage
+import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.core.model.AssistantAffectScope
 import app.amber.core.model.AssistantRegex
 import app.amber.core.model.MessageNode
@@ -191,6 +192,7 @@ internal fun MessageNode.chatMessageTimelinePrewarmTexts(
     lastMessage: Boolean,
 ): List<String> {
     val message = currentMessage
+    if (message.isVoiceCallSummary) return emptyList()
     if (message.role != MessageRole.ASSISTANT && message.role != MessageRole.USER) return emptyList()
     // Only the generating assistant tail is still being rewritten per token.
     // A user tail is settled even while we wait for the assistant to start.
@@ -232,7 +234,7 @@ internal fun buildChatMessageVirtualItems(
     parseMarkdown: (String) -> app.amber.feature.ui.components.richtext.MarkdownParseResult? = MessageRenderCache::markdownParseResult,
 ): List<ChatMessageVirtualItem>? {
     val message = node.currentMessage
-    if (message.role != MessageRole.ASSISTANT || forceSingleItem || (loading && lastMessage)) {
+    if (message.isVoiceCallSummary || message.role != MessageRole.ASSISTANT || forceSingleItem || (loading && lastMessage)) {
         return null
     }
 
