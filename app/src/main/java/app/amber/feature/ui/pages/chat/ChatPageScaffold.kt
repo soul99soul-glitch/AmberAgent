@@ -886,6 +886,8 @@ internal fun ChatPageScaffold(
                             timelinePrepared = timelinePrepared,
                             conversationId = conversation.id,
                             hasMessages = conversation.messageNodes.isNotEmpty(),
+                            activeCallId = voiceCallState.realtimeCallId.takeIf { voiceCallState.phase.isActive },
+                            agentDisplayName = soulState.displayName,
                             inputState = inputState,
                             inputActions = inputActions,
                             loading = loadingJob != null,

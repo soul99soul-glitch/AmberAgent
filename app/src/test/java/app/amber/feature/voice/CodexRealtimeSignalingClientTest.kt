@@ -521,11 +521,13 @@ class CodexRealtimeSignalingClientTest {
         fakeSocket.enqueueIncoming("""{"type":"turn.done","turn":{"id":"turn_u1","role":"user","transcript":""}}""")
         // Duplicate turn.done with same turn id and full transcript must not persist a second user message
         fakeSocket.enqueueIncoming("""{"type":"turn.done","turn":{"id":"turn_u1","role":"user","transcript":"我到家了进屋了好再见"}}""")
+        // A separate turn may repeat the exact same words, even without any deltas.
+        fakeSocket.enqueueIncoming("""{"type":"turn.done","turn":{"id":"turn_u2","role":"user","transcript":"我到家了进屋了好再见"}}""")
         // Barrier event to guarantee all previous frames were processed
         fakeSocket.enqueueIncoming("""{"type":"turn.done","turn":{"id":"turn_a1","role":"assistant","transcript":"好的再见"}}""")
 
         withTimeout(2_000L) { assistantFinished.await() }
-        assertEquals(listOf("我到家了进屋了好再见"), persistedUserMessages)
+        assertEquals(listOf("我到家了进屋了好再见", "我到家了进屋了好再见"), persistedUserMessages)
 
         transport.stop()
     }

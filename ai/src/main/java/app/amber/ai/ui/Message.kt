@@ -841,9 +841,7 @@ val UIMessage.isVoiceDelegationTrigger: Boolean
 
 /** Call session identifier when this message is a spoken transcript utterance folded into a call card. */
 val UIMessage.voiceCallTranscriptCallId: String?
-    get() = annotations
-        .filterIsInstance<UIMessageAnnotation.VoiceCallTranscript>()
-        .lastOrNull()
+    get() = (annotations.lastOrNull { it is UIMessageAnnotation.VoiceCallTranscript } as? UIMessageAnnotation.VoiceCallTranscript)
         ?.callId
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
@@ -854,9 +852,7 @@ val UIMessage.isVoiceCallTranscript: Boolean
 
 /** Voice-call summary metadata when this message renders as a timeline call card. */
 val UIMessage.voiceCallSummary: UIMessageAnnotation.VoiceCallSummary?
-    get() = annotations
-        .filterIsInstance<UIMessageAnnotation.VoiceCallSummary>()
-        .lastOrNull()
+    get() = annotations.lastOrNull { it is UIMessageAnnotation.VoiceCallSummary } as? UIMessageAnnotation.VoiceCallSummary
 
 /** True when this message is a voice-call summary card on the timeline. */
 val UIMessage.isVoiceCallSummary: Boolean

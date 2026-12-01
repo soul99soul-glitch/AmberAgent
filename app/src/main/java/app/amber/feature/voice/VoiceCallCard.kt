@@ -30,7 +30,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,14 +49,7 @@ import com.composables.icons.lucide.Phone
 import kotlinx.datetime.LocalDateTime
 import java.util.Locale
 
-@Immutable
-data class VoiceCallCardHostState(
-    val cardsByCallId: Map<String, VoiceCallCardPresentation>,
-    val agentDisplayName: String,
-    val onOpenCallDetail: (String) -> Unit,
-)
-
-val LocalVoiceCallCardHost = compositionLocalOf<VoiceCallCardHostState?> { null }
+internal val LocalOpenVoiceCallDetail = compositionLocalOf<(UIMessageAnnotation.VoiceCallSummary) -> Unit> { {} }
 
 /**
  * Upgraded timeline call summary card shown once a voice call ends.
@@ -67,14 +59,13 @@ val LocalVoiceCallCardHost = compositionLocalOf<VoiceCallCardHostState?> { null 
 @Composable
 fun VoiceCallSummaryCard(
     summary: UIMessageAnnotation.VoiceCallSummary,
-    presentation: VoiceCallCardPresentation?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalAmberTokens.current
-    val durationSeconds = presentation?.durationSeconds ?: summary.durationSeconds
-    val turnCount = presentation?.turnCount ?: summary.turnCount
-    val previewLines = (presentation?.previewLines ?: summary.previewLines).take(2)
+    val durationSeconds = summary.durationSeconds
+    val turnCount = summary.turnCount
+    val previewLines = summary.previewLines.take(2)
     val metaText = buildString {
         append(VoiceCallSummaryFormatter.formatDuration(durationSeconds))
         if (turnCount > 0) {
@@ -176,9 +167,9 @@ fun VoiceCallSummaryCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VoiceCallTranscriptSheet(
-    card: VoiceCallCardPresentation,
+    summary: UIMessageAnnotation.VoiceCallSummary,
+    transcriptLines: List<VoiceCallTranscriptLine>?,
     agentDisplayName: String,
-    isLoadingTranscripts: Boolean,
     onDismiss: () -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
@@ -186,10 +177,10 @@ fun VoiceCallTranscriptSheet(
     val resolvedAgentName = agentDisplayName.trim().ifEmpty { "Amber" }
     val metaText = buildString {
         append("时长 ")
-        append(VoiceCallSummaryFormatter.formatDuration(card.durationSeconds))
-        if (card.turnCount > 0) {
+        append(VoiceCallSummaryFormatter.formatDuration(summary.durationSeconds))
+        if (summary.turnCount > 0) {
             append(" · ")
-            append("${card.turnCount} 轮对话")
+            append("${summary.turnCount} 轮对话")
         }
     }
 
@@ -249,7 +240,7 @@ fun VoiceCallTranscriptSheet(
             )
 
             when {
-                card.transcriptLines.isEmpty() && isLoadingTranscripts -> {
+                transcriptLines == null -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -263,7 +254,7 @@ fun VoiceCallTranscriptSheet(
                         )
                     }
                 }
-                card.transcriptLines.isEmpty() -> {
+                transcriptLines.isEmpty() -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -287,7 +278,7 @@ fun VoiceCallTranscriptSheet(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             itemsIndexed(
-                                items = card.transcriptLines,
+                                items = transcriptLines,
                                 key = { _, item -> item.messageId.toString() },
                             ) { index, line ->
                                 val isUser = line.role == MessageRole.USER
@@ -337,7 +328,7 @@ fun VoiceCallTranscriptSheet(
                                         )
                                     }
                                 }
-                                if (index == card.transcriptLines.lastIndex) {
+                                if (index == transcriptLines.lastIndex) {
                                     Spacer(Modifier.size(4.dp))
                                 }
                             }

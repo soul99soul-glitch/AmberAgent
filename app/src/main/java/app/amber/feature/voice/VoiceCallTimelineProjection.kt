@@ -4,11 +4,11 @@ import androidx.compose.runtime.Immutable
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
-import app.amber.ai.ui.isVoiceCallSummary
-import app.amber.ai.ui.isVoiceCallTranscript
-import app.amber.ai.ui.voiceCallSummary
 import app.amber.ai.ui.voiceCallTranscriptCallId
+import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDateTime
 import kotlin.uuid.Uuid
 
@@ -18,20 +18,6 @@ data class VoiceCallTranscriptLine(
     val role: MessageRole,
     val text: String,
     val createdAt: LocalDateTime,
-)
-
-@Immutable
-data class VoiceCallCardPresentation(
-    val callId: String,
-    val durationSeconds: Int,
-    val turnCount: Int,
-    val previewLines: List<String>,
-    val transcriptLines: List<VoiceCallTranscriptLine>,
-)
-
-data class VoiceCallTimelineProjection(
-    val visibleNodes: List<MessageNode>,
-    val cardsByCallId: Map<String, VoiceCallCardPresentation>,
 )
 
 internal fun countVoiceCallTurns(lines: List<VoiceCallTranscriptLine>): Int {
@@ -95,74 +81,12 @@ internal fun collectVoiceCallTranscriptLines(
     return result
 }
 
-/**
- * Projects persisted conversation nodes for the visible main chat timeline:
- * - Spoken voice-call transcript messages ([UIMessageAnnotation.VoiceCallTranscript]) are folded
- *   out of the flat bubble stream and grouped chronologically under their `callId`.
- * - Each [UIMessageAnnotation.VoiceCallSummary] node stays on the timeline as one upgraded call
- *   card carrying duration, turn count, up to 2 truncated original preview lines, and all full
- *   transcript lines for its detail sheet.
- * - Main-brain delegation replies and legacy un-annotated messages stay untouched as normal bubbles.
- */
-internal fun projectVoiceCallTimeline(
-    nodes: List<MessageNode>,
-    agentDisplayName: String = "Amber",
-): VoiceCallTimelineProjection {
-    if (nodes.none { it.currentMessage.isVoiceCallTranscript || it.currentMessage.isVoiceCallSummary }) {
-        return VoiceCallTimelineProjection(
-            visibleNodes = nodes,
-            cardsByCallId = emptyMap(),
-        )
-    }
-
-    val transcriptsByCallId = LinkedHashMap<String, MutableList<VoiceCallTranscriptLine>>()
-    val visibleNodes = ArrayList<MessageNode>(nodes.size)
-    val summaries = mutableListOf<UIMessageAnnotation.VoiceCallSummary>()
-
-    for (node in nodes) {
-        val message = node.currentMessage
-        val transcriptCallId = message.voiceCallTranscriptCallId
-        if (transcriptCallId != null) {
-            val text = message.parts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString("\n") { it.text }
-                .trim()
-            if (text.isNotEmpty()) {
-                transcriptsByCallId.getOrPut(transcriptCallId) { mutableListOf() } += VoiceCallTranscriptLine(
-                    messageId = message.id,
-                    role = message.role,
-                    text = text,
-                    createdAt = message.createdAt,
-                )
-            }
-            continue
-        }
-        visibleNodes += node
-        message.voiceCallSummary?.let { summaries += it }
-    }
-
-    val cardsByCallId = LinkedHashMap<String, VoiceCallCardPresentation>(summaries.size)
-    for (summary in summaries) {
-        val lines = transcriptsByCallId[summary.callId].orEmpty()
-        val resolvedTurns = maxOf(countVoiceCallTurns(lines), summary.turnCount)
-        val resolvedPreview = if (lines.isNotEmpty()) {
-            buildVoiceCallPreviewLines(lines, agentDisplayName = agentDisplayName)
-        } else {
-            summary.previewLines.take(2)
-        }
-        cardsByCallId[summary.callId] = VoiceCallCardPresentation(
-            callId = summary.callId,
-            durationSeconds = summary.durationSeconds,
-            turnCount = resolvedTurns,
-            previewLines = resolvedPreview,
-            transcriptLines = lines,
-        )
-    }
-
-    return VoiceCallTimelineProjection(
-        visibleNodes = visibleNodes,
-        cardsByCallId = cardsByCallId,
-    )
+/** Only the opened sheet reads the full conversation, leaving timeline paging intact. */
+internal suspend fun loadVoiceCallTranscript(
+    callId: String,
+    loadFullConversation: suspend () -> Conversation,
+): List<VoiceCallTranscriptLine> = withContext(Dispatchers.Default) {
+    collectVoiceCallTranscriptLines(loadFullConversation().messageNodes, callId)
 }
 
 /**
@@ -188,23 +112,15 @@ internal class RealtimeVoiceCallTranscriptSession(
     private var activeUserMessageId: Uuid? = null
     private var pendingTranscriptAnchor: String? = null
     private var userTurnCompleted: Boolean = false
-    private var assistantTurnContainsAck: Boolean = false
-    private var suppressNextDelegationVoiceBubble: Boolean = false
 
     val isUserBufferEmpty: Boolean
         get() = userBuffer.isEmpty()
-
-    val transcriptAnnotation: UIMessageAnnotation.VoiceCallTranscript
-        get() = UIMessageAnnotation.VoiceCallTranscript(callId = callId)
 
     fun onUserTranscriptDelta(delta: String): String {
         if (delta.isEmpty()) return userBuffer.toString().takeLast(200)
         if (userBuffer.isEmpty()) {
             userTurnCompleted = false
             activeUserMessageId = null
-            if (!isDelegationInFlight && pendingTranscriptAnchor == null) {
-                suppressNextDelegationVoiceBubble = false
-            }
         }
         userBuffer.append(delta)
         return userBuffer.toString().takeLast(200)
@@ -219,9 +135,6 @@ internal class RealtimeVoiceCallTranscriptSession(
         userTurnCompleted = true
         val anchor = pendingTranscriptAnchor
         pendingTranscriptAnchor = null
-        if (userBuffer.isEmpty() && !isDelegationInFlight && anchor == null) {
-            suppressNextDelegationVoiceBubble = false
-        }
         userBuffer.clear()
         val existingUserMsgId = activeUserMessageId
         activeUserMessageId = null
@@ -236,7 +149,6 @@ internal class RealtimeVoiceCallTranscriptSession(
     }
 
     fun onAssistantTextDelta(delta: String): String {
-        if (isDelegationInFlight) assistantTurnContainsAck = true
         assistantBuffer.append(delta)
         return assistantBuffer.toString().takeLast(240)
     }
@@ -254,32 +166,14 @@ internal class RealtimeVoiceCallTranscriptSession(
     ) {
         val finalText = assistantBuffer.toString().trim()
         assistantBuffer.clear()
-        when {
-            isDelegationInFlight || assistantTurnContainsAck -> {
-                // Ack-filler spoken while Amber main brain is working: keep in live caption only.
-            }
-            suppressNextDelegationVoiceBubble && finalText.isNotEmpty() -> {
-                // Main brain already wrote the authoritative reply bubble to the timeline.
-                suppressNextDelegationVoiceBubble = false
-            }
-            finalText.isNotEmpty() -> {
-                if (appendTranscript(MessageRole.ASSISTANT, finalText, callId, null) != null) {
-                    hasPersistedTranscripts = true
-                }
-            }
+        if (finalText.isNotEmpty() && appendTranscript(MessageRole.ASSISTANT, finalText, callId, null) != null) {
+            hasPersistedTranscripts = true
         }
-        if (!isDelegationInFlight && !assistantTurnContainsAck) {
-            userTurnCompleted = false
-        }
-        assistantTurnContainsAck = false
+        if (!isDelegationInFlight) userTurnCompleted = false
     }
 
     fun onAssistantTurnFailed() {
-        if (!isDelegationInFlight) {
-            assistantBuffer.clear()
-            assistantTurnContainsAck = false
-            suppressNextDelegationVoiceBubble = false
-        }
+        if (!isDelegationInFlight) assistantBuffer.clear()
     }
 
     fun onDelegationStarted(
@@ -289,11 +183,7 @@ internal class RealtimeVoiceCallTranscriptSession(
         if (!userTurnCompleted && pendingTranscriptAnchor == null) {
             pendingTranscriptAnchor = itemId
         }
-        if (assistantBuffer.isNotEmpty()) {
-            assistantTurnContainsAck = true
-        }
         isDelegationInFlight = true
-        suppressNextDelegationVoiceBubble = false
         val pendingUserText = userBuffer.toString().trim()
         if (activeUserMessageId == null && pendingUserText.isNotEmpty()) {
             activeUserMessageId = appendTranscript(MessageRole.USER, pendingUserText, callId, null)
@@ -303,9 +193,8 @@ internal class RealtimeVoiceCallTranscriptSession(
         }
     }
 
-    fun onDelegationFinished(producedVisibleTimelineReply: Boolean) {
+    fun onDelegationFinished() {
         isDelegationInFlight = false
-        suppressNextDelegationVoiceBubble = producedVisibleTimelineReply
     }
 
     /**
@@ -316,38 +205,13 @@ internal class RealtimeVoiceCallTranscriptSession(
         appendTranscript: (role: MessageRole, text: String, callId: String, beforeDelegation: String?) -> Uuid?,
         updateTranscript: (messageId: Uuid, text: String) -> Unit,
     ) {
-        val pendingUser = userBuffer.toString().trim()
-        val existingUserMsgId = activeUserMessageId
-        val anchor = pendingTranscriptAnchor
-        userBuffer.clear()
-        activeUserMessageId = null
-        pendingTranscriptAnchor = null
+        onUserTurnCompleted("", appendTranscript, updateTranscript)
+        onAssistantTurnCompleted(appendTranscript)
         userTurnCompleted = false
-
-        if (pendingUser.isNotEmpty()) {
-            if (existingUserMsgId != null) {
-                updateTranscript(existingUserMsgId, pendingUser)
-                hasPersistedTranscripts = true
-            } else if (appendTranscript(MessageRole.USER, pendingUser, callId, anchor) != null) {
-                hasPersistedTranscripts = true
-            }
-        }
-
-        val pendingAssistant = assistantBuffer.toString().trim()
-        val skipAssistant = isDelegationInFlight || assistantTurnContainsAck || suppressNextDelegationVoiceBubble
-        assistantBuffer.clear()
-        assistantTurnContainsAck = false
-        suppressNextDelegationVoiceBubble = false
         isDelegationInFlight = false
-
-        if (pendingAssistant.isNotEmpty() && !skipAssistant) {
-            if (appendTranscript(MessageRole.ASSISTANT, pendingAssistant, callId, null) != null) {
-                hasPersistedTranscripts = true
-            }
-        }
     }
 
-    fun recordDisconnectForReconnect(
+    fun finishSegment(
         currentDurationSeconds: Int,
         appendTranscript: (role: MessageRole, text: String, callId: String, beforeDelegation: String?) -> Uuid?,
         updateTranscript: (messageId: Uuid, text: String) -> Unit,

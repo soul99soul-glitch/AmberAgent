@@ -2,6 +2,9 @@ package app.amber.feature.voice
 
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.MessageChunk
+import app.amber.ai.ui.MessageStreamAccumulator
+import app.amber.ai.ui.UIMessageChoice
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isVoiceCallSummary
@@ -9,7 +12,8 @@ import app.amber.ai.ui.isVoiceCallTranscript
 import app.amber.ai.ui.voiceCallSummary
 import app.amber.ai.ui.voiceCallTranscriptCallId
 import app.amber.core.ai.sanitizeMessagesForModelRound
-import app.amber.core.automation.mainChatScreenProjection
+import app.amber.feature.ui.pages.chat.mainTimelineNode
+import kotlinx.coroutines.runBlocking
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import app.amber.core.model.toMessageNode
@@ -75,7 +79,13 @@ class VoiceCallTranscriptAndCardTest {
         session.onUserTranscriptDelta("好")
         session.onUserTranscriptDelta("再")
         session.onUserTranscriptDelta("见")
+        session.onAssistantTextDelta("路上小心")
         session.flushPendingTranscripts(store::appendTranscript, store::updateTranscript)
+        session.flushPendingTranscripts(store::appendTranscript, store::updateTranscript)
+        assertEquals(
+            listOf("路上小心"),
+            store.nodes.map { it.currentMessage }.filter { it.role == MessageRole.ASSISTANT }.map { it.toText() },
+        )
 
         val userTexts = store.nodes
             .map { it.currentMessage }
@@ -109,7 +119,7 @@ class VoiceCallTranscriptAndCardTest {
                 createdAt = LocalDateTime(2026, 12, 1, 21, 15, 10),
             )
         )
-        // Realtime ack-filler during delegation -> live caption only, not persisted
+        // The spoken acknowledgement belongs in the transcript.
         session.onAssistantTextDelta("好嘞，我帮你查一下")
         session.onAssistantTurnCompleted(store::appendTranscript)
         // Formal Main Brain reply bubble (NOT tagged as VoiceCallTranscript)
@@ -121,8 +131,8 @@ class VoiceCallTranscriptAndCardTest {
             )
         )
         session.onUserTurnCompleted("", store::appendTranscript, store::updateTranscript)
-        session.onDelegationFinished(producedVisibleTimelineReply = true)
-        // Realtime spoken summary suppressed because formal reply is already in timeline
+        session.onDelegationFinished()
+        // The spoken recap and the formal written reply have separate owners.
         session.onAssistantTextDelta("查到了，北京明天多云转晴，不用带伞。")
         session.onAssistantTurnCompleted(store::appendTranscript)
 
@@ -133,8 +143,7 @@ class VoiceCallTranscriptAndCardTest {
         session.onAssistantTurnCompleted(store::appendTranscript)
 
         // While call is still active, timeline shows NO flat spoken transcript bubbles — only the formal delegated reply
-        val activeVisible = projectVoiceCallTimeline(store.nodes, agentDisplayName = "Amber").visibleNodes
-            .mapNotNull { it.currentMessage.mainChatScreenProjection(showPending = true) }
+        val activeVisible = store.nodes.mapNotNull { it.mainTimelineNode()?.currentMessage }
         assertEquals(1, activeVisible.size)
         assertEquals("北京明天多云转晴，气温 2°C ~ 11°C，偏北风 3 级，无需带伞。", activeVisible.single().toText())
 
@@ -154,9 +163,7 @@ class VoiceCallTranscriptAndCardTest {
             )
         )
 
-        val projection = projectVoiceCallTimeline(store.nodes, agentDisplayName = "Amber")
-        val finalVisible = projection.visibleNodes
-            .mapNotNull { it.currentMessage.mainChatScreenProjection(showPending = true) }
+        val finalVisible = store.nodes.mapNotNull { it.mainTimelineNode()?.currentMessage }
 
         // Main timeline has exactly 2 items: formal delegation reply bubble + 1 call card
         assertEquals(2, finalVisible.size)
@@ -164,9 +171,9 @@ class VoiceCallTranscriptAndCardTest {
         assertEquals("北京明天多云转晴，气温 2°C ~ 11°C，偏北风 3 级，无需带伞。", finalVisible[0].toText())
         assertTrue(finalVisible[1].isVoiceCallSummary)
 
-        val card = projection.cardsByCallId["call-n-turns"]
-        assertNotNull(card)
-        assertEquals(95, card!!.durationSeconds)
+        val card = finalVisible.last().voiceCallSummary!!
+        assertEquals("call-n-turns", card.callId)
+        assertEquals(95, card.durationSeconds)
         assertEquals(3, card.turnCount)
         assertEquals(2, card.previewLines.size)
         assertTrue(card.previewLines[0].startsWith("我："))
@@ -174,17 +181,59 @@ class VoiceCallTranscriptAndCardTest {
         assertTrue(card.previewLines[1].startsWith("Amber："))
 
         // Detail sheet contains ALL spoken turns chronologically with full untruncated original text
-        assertEquals(5, card.transcriptLines.size)
+        val lines = collectVoiceCallTranscriptLines(store.nodes, card.callId)
+        assertEquals(7, lines.size)
         assertEquals(
             listOf(
                 MessageRole.USER to longTurn1User,
                 MessageRole.ASSISTANT to "辛苦啦，先喝口热水暖暖身子，明早九点交方案我记住了。",
                 MessageRole.USER to "帮我查一下明天北京的天气",
+                MessageRole.ASSISTANT to "好嘞，我帮你查一下",
+                MessageRole.ASSISTANT to "查到了，北京明天多云转晴，不用带伞。",
                 MessageRole.USER to "太好了，晚安拜拜",
                 MessageRole.ASSISTANT to "晚安，好好休息！",
             ),
-            card.transcriptLines.map { it.role to it.text },
+            lines.map { it.role to it.text },
         )
+    }
+
+    @Test
+    fun `spoken acknowledgement after delegation anchor cannot absorb the formal streaming reply`() {
+        val store = FakeTimelineStore()
+        val session = RealtimeVoiceCallTranscriptSession(Uuid.random())
+        store.appendTranscript(MessageRole.USER, "帮我查天气", session.callId, null)
+        val trigger = UIMessage.user("查天气").copy(annotations = listOf(UIMessageAnnotation.VoiceDelegation("del")))
+        store.appendRaw(trigger)
+        val anchorId = store.nodes.last().id
+        store.appendTranscript(MessageRole.ASSISTANT, "我来查", session.callId, null)
+        val conversation = Conversation(id = session.conversationId, assistantId = Uuid.random(), messageNodes = store.nodes)
+        val input = resolveMessagesForAnchoredTask(conversation, anchorId)
+        val stream = MessageStreamAccumulator(input)
+        stream.append(MessageChunk(
+            id = "chunk", model = "test",
+            choices = listOf(UIMessageChoice(0, UIMessage.assistant("明天晴"), null, null)),
+        ))
+        val reply = stream.snapshot().last()
+        assertFalse(reply.isVoiceCallTranscript)
+        assertEquals("明天晴", reply.toText())
+        assertEquals(listOf("帮我查天气", "查天气"), input.map { it.toText() })
+    }
+
+    @Test
+    fun `partially loaded call uses its original preview and loads every line on open`() = runBlocking {
+        val store = FakeTimelineStore()
+        val session = RealtimeVoiceCallTranscriptSession(Uuid.random())
+        listOf("开头", "第二句", "最后一句").forEach { text ->
+            session.onUserTurnCompleted(text, store::appendTranscript, store::updateTranscript)
+        }
+        val summary = session.buildSummaryAnnotation(8, store.nodes, "Amber")!!
+        store.appendRaw(UIMessage(role = MessageRole.ASSISTANT, annotations = listOf(summary), parts = emptyList()))
+        val card = store.nodes.takeLast(2).mapNotNull { it.mainTimelineNode() }.single().currentMessage.voiceCallSummary!!
+        assertEquals(listOf("我：开头", "我：第二句"), card.previewLines)
+        val lines = loadVoiceCallTranscript(card.callId) {
+            Conversation(id = session.conversationId, assistantId = Uuid.random(), messageNodes = store.nodes)
+        }
+        assertEquals(listOf("开头", "第二句", "最后一句"), lines.map { it.text })
     }
 
     @Test
@@ -201,11 +250,18 @@ class VoiceCallTranscriptAndCardTest {
         session.onUserTranscriptDelta("断线前说了一半")
 
         // Connection drops at 30s
-        session.recordDisconnectForReconnect(
+        session.finishSegment(
             currentDurationSeconds = 30,
             appendTranscript = store::appendTranscript,
             updateTranscript = store::updateTranscript,
         )
+
+        val disconnected = Conversation(id = convId, assistantId = Uuid.random(), messageNodes = store.nodes)
+            .withVoiceCallSummary(session.buildSummaryAnnotation(30, store.nodes, "Amber")!!)
+        val checkpoint = disconnected.messageNodes.last()
+        store.nodes += checkpoint
+        assertEquals(30, checkpoint.currentMessage.voiceCallSummary?.durationSeconds)
+        assertTrue(store.nodes.mapNotNull { it.mainTimelineNode(session.callId) }.isEmpty())
 
         // Reconnect builds initial_items from recent persisted messages (must include transcripts!)
         val initialItems = CodexRealtimePromptBuilder.buildInitialItems(store.nodes.map { it.currentMessage })
@@ -225,23 +281,16 @@ class VoiceCallTranscriptAndCardTest {
             conversationNodes = store.nodes,
             agentDisplayName = "Amber",
         )!!
-        store.appendRaw(
-            UIMessage(
-                role = MessageRole.ASSISTANT,
-                parts = listOf(UIMessagePart.Text(VoiceCallSummaryFormatter.timelineSummaryText(75))),
-                annotations = listOf(summary),
-            )
-        )
-
-        val projection = projectVoiceCallTimeline(store.nodes, agentDisplayName = "Amber")
-        assertEquals(1, projection.visibleNodes.size)
-        assertEquals(1, projection.cardsByCallId.size)
-        val card = projection.cardsByCallId.getValue("call-reconnect-1")
+        val ended = disconnected.copy(messageNodes = store.nodes).withVoiceCallSummary(summary)
+        val visible = ended.messageNodes.mapNotNull { it.mainTimelineNode() }
+        assertEquals(checkpoint.id, visible.single().id)
+        assertEquals(ended.messageNodes.last().id, visible.single().id)
+        val card = visible.single().currentMessage.voiceCallSummary!!
         assertEquals(75, card.durationSeconds)
         assertEquals(3, card.turnCount)
         assertEquals(
             listOf("第一句", "收到第一句", "断线前说了一半", "重连后继续说", "重连成功，我在听"),
-            card.transcriptLines.map { it.text },
+            collectVoiceCallTranscriptLines(ended.messageNodes, card.callId).map { it.text },
         )
     }
 
@@ -299,9 +348,9 @@ class VoiceCallTranscriptAndCardTest {
         val legacyNodes = listOf("我", "到", "家").map { ch ->
             UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(ch))).toMessageNode()
         }
-        val projection = projectVoiceCallTimeline(legacyNodes, agentDisplayName = "Amber")
-        assertEquals(3, projection.visibleNodes.size)
-        assertTrue(projection.cardsByCallId.isEmpty())
+        val visible = legacyNodes.mapNotNull { it.mainTimelineNode() }
+        assertEquals(legacyNodes, visible)
+        assertTrue(visible.none { it.currentMessage.isVoiceCallSummary })
 
         val transcriptMsg = UIMessage(
             role = MessageRole.USER,

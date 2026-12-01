@@ -3,8 +3,10 @@ package app.amber.feature.ui.pages.chat
 import androidx.compose.foundation.layout.PaddingValues
 import app.amber.core.automation.mainChatScreenProjection
 import app.amber.ai.ui.UIMessage
-import app.amber.ai.ui.isVirtualScreenHandoffTrigger
-import app.amber.ai.ui.isVoiceDelegationTrigger
+import app.amber.ai.ui.UIMessageAnnotation
+import app.amber.ai.ui.isVoiceCallTranscript
+import app.amber.ai.ui.voiceCallSummary
+import app.amber.core.model.MessageNode
 import app.amber.core.service.ChatError
 import app.amber.feature.ui.context.Navigator
 import app.amber.core.context.ActiveCompactBoundary
@@ -53,14 +55,19 @@ import app.amber.core.settings.Settings
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.model.Conversation
 import app.amber.core.service.PendingUserMessage
-import app.amber.feature.prompts.AgentSoulStore
-import app.amber.feature.voice.LocalVoiceCallCardHost
-import app.amber.feature.voice.VoiceCallCardHostState
-import app.amber.feature.voice.VoiceCallTimelineProjection
+import app.amber.feature.voice.LocalOpenVoiceCallDetail
+import app.amber.feature.voice.VoiceCallTranscriptLine
 import app.amber.feature.voice.VoiceCallTranscriptSheet
-import app.amber.feature.voice.projectVoiceCallTimeline
-import org.koin.core.context.GlobalContext
+import app.amber.feature.voice.loadVoiceCallTranscript
+import kotlinx.coroutines.CancellationException
 import kotlin.uuid.Uuid
+
+internal fun MessageNode.mainTimelineNode(activeCallId: String? = null): MessageNode? {
+    val selected = currentMessage
+    if (selected.isVoiceCallTranscript || (activeCallId != null && selected.voiceCallSummary?.callId == activeCallId)) return null
+    val visible = selected.mainChatScreenProjection(showPending = true) ?: return null
+    return if (visible === selected) this else copy(messages = messages.map { if (it.id == visible.id) visible else it })
+}
 
 @Composable
 internal fun ChatPageTimelineContent(
@@ -74,31 +81,17 @@ internal fun ChatPageTimelineContent(
     isCompacting: Boolean,
     loading: Boolean,
     settings: Settings,
-    content: @Composable (Conversation, ChatTimelinePlan, VoiceCallTimelineProjection, String) -> Unit,
+    activeCallId: String?,
+    content: @Composable (Conversation, ChatTimelinePlan) -> Unit,
 ) {
     val stored by vm.conversation.collectAsStateWithLifecycle()
-    val agentSoulStore = remember { GlobalContext.getOrNull()?.getOrNull<AgentSoulStore>() }
-    val soulState = agentSoulStore?.state?.collectAsStateWithLifecycle()?.value
-    val agentDisplayName = remember(soulState?.displayName) {
-        soulState?.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: "Amber"
-    }
-    val voiceCallProjection = remember(stored, agentDisplayName) {
-        projectVoiceCallTimeline(stored.messageNodes, agentDisplayName = agentDisplayName)
-    }
-    val conversation = remember(stored, voiceCallProjection) {
-        val projectedNodes = voiceCallProjection.visibleNodes
-        val hasHiddenProjection = projectedNodes !== stored.messageNodes || projectedNodes.any {
-            it.currentMessage.virtualScreenRunId != null ||
-                it.currentMessage.isVirtualScreenHandoffTrigger ||
-                it.currentMessage.isVoiceDelegationTrigger
-        }
-        if (!hasHiddenProjection) stored
-        else stored.copy(messageNodes = projectedNodes.mapNotNull { node ->
-            val selected = node.currentMessage
-            val visible = selected.mainChatScreenProjection(showPending = true) ?: return@mapNotNull null
-            if (visible === selected) node
-            else node.copy(messages = node.messages.map { if (it.id == visible.id) visible else it })
-        })
+    val nodes = stored.messageNodes
+    // Streaming replaces the last node. Reuse the projected history until a history node changes.
+    val history = remember(nodes) { nodes.subList(0, nodes.lastIndex.coerceAtLeast(0)) }
+    val visibleHistory = remember(history, activeCallId) { history.mapNotNull { it.mainTimelineNode(activeCallId) } }
+    val conversation = remember(stored, visibleHistory, activeCallId) {
+        val last = nodes.lastOrNull()?.mainTimelineNode(activeCallId)
+        stored.copy(messageNodes = JoinedTimelineList(visibleHistory, listOfNotNull(last)))
     }
     // Initialization publishes the conversation and its load state separately. While the
     // spinner is visible, or the route is still sliding in, do not parse and plan history
@@ -143,7 +136,7 @@ internal fun ChatPageTimelineContent(
         }
     }
 
-    content(conversation, chatTimelinePlan, voiceCallProjection, agentDisplayName)
+    content(conversation, chatTimelinePlan)
 }
 
 
@@ -153,6 +146,8 @@ internal fun ChatPageTimelineHost(
     timelinePrepared: Boolean,
     conversationId: Uuid,
     hasMessages: Boolean,
+    activeCallId: String?,
+    agentDisplayName: String,
     inputState: ChatInputState,
     inputActions: ChatPageInputActions,
     loading: Boolean,
@@ -215,28 +210,9 @@ internal fun ChatPageTimelineHost(
         isCompacting = isCompacting,
         loading = loading,
         settings = setting,
-    ) { timelineConversation, chatTimelinePlan, voiceCallProjection, agentDisplayName ->
-        var activeVoiceCallSheetId by remember(conversationId) { mutableStateOf<String?>(null) }
-        var loadingVoiceCallTranscripts by remember(conversationId) { mutableStateOf(false) }
-        val activeVoiceCallCard = activeVoiceCallSheetId?.let { voiceCallProjection.cardsByCallId[it] }
-        LaunchedEffect(activeVoiceCallSheetId, activeVoiceCallCard?.transcriptLines?.size, timelineLoadState.isFullyLoaded) {
-            val card = activeVoiceCallCard ?: return@LaunchedEffect
-            if (card.transcriptLines.isEmpty() && card.turnCount > 0 && !timelineLoadState.isFullyLoaded) {
-                loadingVoiceCallTranscripts = true
-                try {
-                    vm.ensureTimelineLoaded()
-                } finally {
-                    loadingVoiceCallTranscripts = false
-                }
-            }
-        }
-        val voiceCallCardHost = remember(voiceCallProjection.cardsByCallId, agentDisplayName) {
-            VoiceCallCardHostState(
-                cardsByCallId = voiceCallProjection.cardsByCallId,
-                agentDisplayName = agentDisplayName,
-                onOpenCallDetail = { callId -> activeVoiceCallSheetId = callId },
-            )
-        }
+        activeCallId = activeCallId,
+    ) { timelineConversation, chatTimelinePlan ->
+        var selectedCall by remember(conversationId) { mutableStateOf<UIMessageAnnotation.VoiceCallSummary?>(null) }
         val targetNode = timelineConversation.messageNodes.lastOrNull()
         SideEffect {
             if (timelineReady && timelinePrepared) {
@@ -328,7 +304,7 @@ internal fun ChatPageTimelineHost(
                     }
             ) {
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = timelineFade.value }) {
-                CompositionLocalProvider(LocalVoiceCallCardHost provides voiceCallCardHost) {
+                CompositionLocalProvider(LocalOpenVoiceCallDetail provides { selectedCall = it }) {
                 ChatList(
                     innerPadding = innerPadding,
                     imeController = imeController,
@@ -430,12 +406,23 @@ internal fun ChatPageTimelineHost(
                     chatTimelinePlan = chatTimelinePlan,
                 )
                 }
-                if (activeVoiceCallCard != null) {
+                selectedCall?.let { summary ->
+                    var lines by remember(conversationId, summary) { mutableStateOf<List<VoiceCallTranscriptLine>?>(null) }
+                    LaunchedEffect(conversationId, summary) {
+                        try {
+                            lines = loadVoiceCallTranscript(summary.callId, vm::loadFullConversation)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            selectedCall = null
+                            toaster.show("无法读取通话记录", type = ToastType.Error)
+                        }
+                    }
                     VoiceCallTranscriptSheet(
-                        card = activeVoiceCallCard,
+                        summary = summary,
+                        transcriptLines = lines,
                         agentDisplayName = agentDisplayName,
-                        isLoadingTranscripts = loadingVoiceCallTranscripts,
-                        onDismiss = { activeVoiceCallSheetId = null },
+                        onDismiss = { selectedCall = null },
                     )
                 }
                 if (!hasMessages) {

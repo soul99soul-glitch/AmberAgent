@@ -27,6 +27,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.canResumeToolExecution
 import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVoiceCallTranscript
 import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.core.model.Conversation
 import app.amber.core.service.BackgroundScreenStatusTransformer
@@ -307,7 +308,9 @@ internal fun resolveMessagesForAnchoredTask(
 
     var endInclusive = anchorIndex
     for (idx in (anchorIndex + 1) until nodes.size) {
-        if (nodes[idx].currentMessage.role == MessageRole.ASSISTANT) {
+        val message = nodes[idx].currentMessage
+        if (message.isVoiceCallTranscript) continue
+        if (message.role == MessageRole.ASSISTANT) {
             endInclusive = idx
         } else {
             break
@@ -317,6 +320,9 @@ internal fun resolveMessagesForAnchoredTask(
     val result = ArrayList<UIMessage>(endInclusive + 1)
     for (idx in 0..endInclusive) {
         val stored = nodes[idx].currentMessage
+        // Realtime speech after this anchor belongs to the call. A streaming reply
+        // would otherwise continue the spoken assistant node and inherit its annotation.
+        if (idx > anchorIndex && stored.isVoiceCallTranscript) continue
         val msg = if (idx < anchorIndex) stored.mainChatScreenProjection(showPending = false) ?: continue else stored
         if (msg.isEphemeralInterjectionMessage || msg.isVoiceCallSummary) continue
         if (idx < anchorIndex && msg.role == MessageRole.ASSISTANT) {
