@@ -7,6 +7,10 @@ import { MessageRowViewState } from '../../components/MessageRowViewState.ets';
 
 export type ChatTimelineItemKind = 'message' | 'compact' | 'episode' | 'voice_call';
 
+interface MessageViewStateSlot {
+  value: MessageRowViewState | null;
+}
+
 @Observed
 export class ChatTimelineItem {
   readonly key: string;
@@ -38,11 +42,15 @@ export class ChatTimelineItem {
   standaloneToolIds: string[] = [];
   isNewEntrance: boolean = false;
   voiceCallCard: VoiceCallCardModel | null = null;
-  readonly viewState: MessageRowViewState;
+  private readonly stateSlot: MessageViewStateSlot;
+
+  get viewState(): MessageRowViewState {
+    return this.stateSlot.value ??= new MessageRowViewState();
+  }
 
   constructor(key: string, kind: ChatTimelineItemKind, row: ChatTimelineRow,
     message: UIMessage, streaming: boolean, compactCount: number, rowIndex: number,
-    viewState: MessageRowViewState, isNewEntrance: boolean = false) {
+    stateSlot: MessageViewStateSlot, isNewEntrance: boolean = false) {
     this.key = key;
     this.kind = kind;
     this.row = row;
@@ -51,7 +59,7 @@ export class ChatTimelineItem {
     this.compactCount = compactCount;
     this.rowIndex = rowIndex;
     this.isNewEntrance = isNewEntrance;
-    this.viewState = viewState;
+    this.stateSlot = stateSlot;
   }
 
   update(row: ChatTimelineRow, message: UIMessage, streaming: boolean,
@@ -159,7 +167,7 @@ export class ChatTimelineDataSource implements IDataSource {
   private items: ChatTimelineItem[] = [];
   private standaloneTurn: StandaloneStreamingTurn | null = null;
   private byKey: Map<string, ChatTimelineItem> = new Map<string, ChatTimelineItem>();
-  private viewStates: Map<string, MessageRowViewState> = new Map<string, MessageRowViewState>();
+  private readonly viewStates: Map<string, MessageViewStateSlot> = new Map<string, MessageViewStateSlot>();
   private listeners: DataChangeListener[] = [];
 
   totalCount(): number { return this.items.length; }
@@ -189,15 +197,6 @@ export class ChatTimelineDataSource implements IDataSource {
       (item.kind === 'message' || item.kind === 'voice_call') && item.row.nodeId === nodeId);
   }
 
-  private stateFor(messageId: string): MessageRowViewState {
-    let state: MessageRowViewState | undefined = this.viewStates.get(messageId);
-    if (state === undefined) {
-      state = new MessageRowViewState();
-      this.viewStates.set(messageId, state);
-    }
-    return state;
-  }
-
   private itemFor(key: string, kind: ChatTimelineItemKind, row: ChatTimelineRow,
     message: UIMessage, streaming: boolean, compactCount: number, rowIndex: number,
     animateNew: boolean = false): ChatTimelineItem {
@@ -206,8 +205,13 @@ export class ChatTimelineDataSource implements IDataSource {
       previous.update(row, message, streaming, compactCount, rowIndex);
       return previous;
     }
+    let slot: MessageViewStateSlot | undefined = this.viewStates.get(message.id);
+    if (slot === undefined) {
+      slot = { value: null };
+      this.viewStates.set(message.id, slot);
+    }
     return new ChatTimelineItem(key, kind, row, message, streaming, compactCount,
-      rowIndex, this.stateFor(message.id), animateNew);
+      rowIndex, slot, animateNew);
   }
 
   sync(rows: ChatTimelineRow[], streamingTail: UIMessage[], regenTail: UIMessage | null,

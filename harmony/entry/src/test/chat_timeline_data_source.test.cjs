@@ -246,3 +246,17 @@ test('an independent live turn updates in place and rechecks compact, episode an
   assert.equal(source.totalCount(), 3);
   assert.ok(!observed.keys.includes('message:reply'));
 });
+
+test('only rendered messages acquire view state and a conversation switch isolates retained slots', () => {
+  const source = productionSource();
+  const rows = Array.from({ length: 500 }, (_, i) => row('n' + i, message('m' + i, 'body')));
+  source.sync(rows, [], null, '', noCompact);
+  assert.ok([...source.viewStates.values()].every(slot => slot.value === null));
+  const oldItem = source.getData(499);
+  oldItem.viewState.codeExpanded.set('code', { block: true });
+  assert.equal([...source.viewStates.values()].filter(slot => slot.value !== null).length, 1);
+  source.clear();
+  source.sync(rows, [], null, '', noCompact);
+  assert.equal(source.getData(499).viewState.codeExpanded.size, 0);
+  assert.equal(oldItem.viewState.codeExpanded.get('code').block, true);
+});

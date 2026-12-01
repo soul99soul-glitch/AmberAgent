@@ -7,12 +7,35 @@ export class MessageRowViewState {
   sawStream: boolean = false;
   lastMiniAppStreamText: string = '';
   lastMiniAppStreamMessageId: string = '';
-  toolOutputExpanded: Map<string, boolean> = new Map<string, boolean>();
-  councilObjectiveExpanded: Map<string, boolean> = new Map<string, boolean>();
-  subAgentResultExpanded: Map<string, boolean> = new Map<string, boolean>();
-  codeExpanded: Map<string, Record<string, boolean>> = new Map<string, Record<string, boolean>>();
-  miniAppShowCode: Map<string, boolean> = new Map<string, boolean>();
-  miniAppModifyRequest: Map<string, string> = new Map<string, string>();
+  private toolOutputExpandedValues?: Map<string, boolean>;
+  get toolOutputExpanded(): Map<string, boolean> {
+    return this.toolOutputExpandedValues ??= new Map<string, boolean>();
+  }
+
+  private councilObjectiveExpandedValues?: Map<string, boolean>;
+  get councilObjectiveExpanded(): Map<string, boolean> {
+    return this.councilObjectiveExpandedValues ??= new Map<string, boolean>();
+  }
+
+  private subAgentResultExpandedValues?: Map<string, boolean>;
+  get subAgentResultExpanded(): Map<string, boolean> {
+    return this.subAgentResultExpandedValues ??= new Map<string, boolean>();
+  }
+
+  private codeExpandedValues?: Map<string, Record<string, boolean>>;
+  get codeExpanded(): Map<string, Record<string, boolean>> {
+    return this.codeExpandedValues ??= new Map<string, Record<string, boolean>>();
+  }
+
+  private miniAppShowCodeValues?: Map<string, boolean>;
+  get miniAppShowCode(): Map<string, boolean> {
+    return this.miniAppShowCodeValues ??= new Map<string, boolean>();
+  }
+
+  private miniAppModifyRequestValues?: Map<string, string>;
+  get miniAppModifyRequest(): Map<string, string> {
+    return this.miniAppModifyRequestValues ??= new Map<string, string>();
+  }
 
   static copyTextValues(values: Record<string, string>): Record<string, string> {
     const copy: Record<string, string> = {};
