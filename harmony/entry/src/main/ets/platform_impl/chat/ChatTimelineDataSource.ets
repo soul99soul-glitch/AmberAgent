@@ -1,5 +1,5 @@
 import type {
-  ChatTimelineRow, UIMessage, UIMessagePartTool, ChatEpisodeLedger, ChatEpisodeRecord,
+  ChatTimelineRow, UIMessage, UIMessagePartTool, ChatEpisodeLedger, ChatEpisodeRecord, ConversationCompact,
   MessageTurnProjection, AssistantTurnRole, TurnProgressSummary,
   VoiceCallCardModel, VoiceCallTimelineProjection, VoiceCallTranscriptEntry,
 } from '@amber/chat-domain';
@@ -142,8 +142,22 @@ export class ChatTimelineItem {
 
 // A source item owns its identity independently of the native row's lifetime.
 // Text frames update ObjectLink fields; only topology changes notify LazyForEach.
+interface StandaloneStreamingTurn {
+  rows: ChatTimelineRow[];
+  compacts: ConversationCompact[];
+  episodes: ChatEpisodeRecord[];
+  item: ChatTimelineItem;
+}
+
+const streamingRow = (message: UIMessage): ChatTimelineRow => ({
+  nodeId: '', message, branchCount: 1, selectIndex: 0,
+  isAssistant: message.role === 'assistant', isLastAssistant: true,
+  displayRevision: 0, displaySignature: '',
+});
+
 export class ChatTimelineDataSource implements IDataSource {
   private items: ChatTimelineItem[] = [];
+  private standaloneTurn: StandaloneStreamingTurn | null = null;
   private byKey: Map<string, ChatTimelineItem> = new Map<string, ChatTimelineItem>();
   private viewStates: Map<string, MessageRowViewState> = new Map<string, MessageRowViewState>();
   private listeners: DataChangeListener[] = [];
@@ -201,7 +215,27 @@ export class ChatTimelineDataSource implements IDataSource {
     episodeLedger?: ChatEpisodeLedger | null,
     projectTurns?: (messages: UIMessage[], streamingIds: ReadonlySet<string>, boundaryIds: ReadonlySet<string>) => MessageTurnProjection[],
     activeStreamingMessageIds?: ReadonlySet<string>,
-    projectVoiceCalls?: (messages: UIMessage[]) => VoiceCallTimelineProjection): void {
+    projectVoiceCalls?: (messages: UIMessage[]) => VoiceCallTimelineProjection,
+    compactSnapshot?: ConversationCompact[]): void {
+    const episodes: ChatEpisodeRecord[] = episodeLedger?.episodes ?? [];
+    const singleTail: UIMessage | undefined = streamingTail.length === 1 && regenTail === null &&
+      (activeStreamingMessageIds?.size ?? 0) === 0 ? streamingTail[0] : undefined;
+    const saved: StandaloneStreamingTurn | null = this.standaloneTurn;
+    // An appended one-message turn cannot contribute to a previous turn. Only reuse that
+    // boundary while the immutable history, compact markers and episode anchors still match.
+    if (saved !== null && singleTail !== undefined && singleTail.role === 'assistant' &&
+      singleTail.id === saved.item.message.id && rows === saved.rows && compactSnapshot === saved.compacts &&
+      saved.episodes.length === episodes.length && episodes.every((ep, index) => ep === saved.episodes[index]) &&
+      projectTurns !== undefined && projectVoiceCalls !== undefined &&
+      projectVoiceCalls(streamingTail).hiddenIndices.size === 0) {
+      const projection = projectTurns(streamingTail, new Set<string>([singleTail.id]), new Set<string>())[0];
+      if (projection.turnRole === 'head') {
+        saved.item.update(streamingRow(singleTail), singleTail, true, 0, saved.item.rowIndex);
+        saved.item.updateTurn(projection);
+        return;
+      }
+    }
+    this.standaloneTurn = null;
     const hadItems: boolean = this.items.length > 0;
     const episodesByAfterId: Map<string, ChatEpisodeRecord[]> = new Map<string, ChatEpisodeRecord[]>();
     const boundaryIds: Set<string> = new Set<string>();
@@ -288,11 +322,7 @@ export class ChatTimelineDataSource implements IDataSource {
         existing.update(existing.row, message, true, existing.compactCount, existing.rowIndex);
         continue;
       }
-      const row: ChatTimelineRow = {
-        nodeId: '', message, branchCount: 1, selectIndex: 0,
-        isAssistant: message.role === 'assistant', isLastAssistant: true,
-        displayRevision: 0, displaySignature: '',
-      };
+      const row: ChatTimelineRow = streamingRow(message);
       positions.set(message.id, next.length);
       const streamKey: string = `message:${message.id}`;
       const isNewStream: boolean = hadItems && !this.byKey.has(streamKey);
@@ -341,9 +371,16 @@ export class ChatTimelineDataSource implements IDataSource {
       this.notifyAdd(index);
     }
     this.byKey = nextByKey;
+    const tail: ChatTimelineItem | undefined = next[next.length - 1];
+    if (singleTail !== undefined && compactSnapshot !== undefined && voiceProjection?.hiddenIndices.size === 0 &&
+      tail !== undefined && tail.streaming && tail.rowIndex === rows.length && tail.message.id === singleTail.id &&
+      tail.turnRole === 'head' && tail.isTurnTail && projectTurns !== undefined) {
+      this.standaloneTurn = { rows, compacts: compactSnapshot, episodes, item: tail };
+    }
   }
 
   clear(): void {
+    this.standaloneTurn = null;
     for (let index: number = this.items.length - 1; index >= 0; index--) {
       this.items.splice(index, 1);
       this.notifyDelete(index);

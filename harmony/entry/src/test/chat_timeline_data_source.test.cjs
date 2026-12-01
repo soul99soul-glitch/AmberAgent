@@ -211,3 +211,38 @@ test('projectVoiceCalls collapses spoken transcripts into one voice_call item wh
   assert.equal(source.getData(1).kind, 'voice_call');
   assert.strictEqual(source.getData(1).voiceCallCard, card);
 });
+
+test('an independent live turn updates in place and rechecks compact, episode and voice boundaries', () => {
+  const source = productionSource(), observed = observe(source), visits = [];
+  const history = [row('n', message('question', 'hi', 'user'))];
+  const compacts = [], episodes = [], active = new Set();
+  const turns = messages => {
+    visits.push(messages.length);
+    return messages.map(m => ({ turnRole: m.role === 'assistant' ? 'head' : 'none',
+      isTurnTail: true, isAssistantContinuation: false, turnProgress: null, standaloneToolIds: [] }));
+  };
+  const voice = messages => ({
+    hiddenIndices: new Set(messages.flatMap((m, i) => m.spoken ? [i] : [])), cardsByIndex: new Map(),
+  });
+  const sync = (tail, compactRecords = compacts, sealed = episodes) => {
+    source.sync(history, [tail], null, '', () => compactRecords.length, { episodes: sealed },
+      turns, active, voice, compactRecords);
+  };
+  sync(message('reply', 'one'));
+  const slot = source.getData(1);
+  sync(message('reply', 'two'));
+  assert.deepEqual(visits, [2, 1]);
+  assert.strictEqual(source.getData(1), slot);
+  assert.equal(slot.row.message.parts[0].text, 'two');
+  const newCompacts = [{}];
+  sync(message('reply', 'three'), newCompacts);
+  assert.equal(visits.at(-1), 2);
+  assert.deepEqual(observed.keys, ['message:question', 'compact:question', 'message:reply']);
+  const sealed = [{ id: 'ep', afterMessageId: 'question', title: 'Topic', summary: '', reason: 'manual_new_topic' }];
+  sync(message('reply', 'four'), newCompacts, sealed);
+  assert.equal(visits.at(-1), 2);
+  assert.equal(source.getData(2).key, 'episode:ep');
+  sync({ ...message('reply', 'spoken'), spoken: true }, newCompacts, sealed);
+  assert.equal(source.totalCount(), 3);
+  assert.ok(!observed.keys.includes('message:reply'));
+});

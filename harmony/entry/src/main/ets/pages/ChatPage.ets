@@ -869,6 +869,7 @@ struct ChatPage {
       statusBarHeight: (): number => this.statusBarHeight,
       activeArtifactInteraction: (): string => this.activeArtifactInteraction,
       compactBoundaryCount: (id: string): number => this.modelContext.compactBoundaryCount(id),
+      currentCompacts: (): ConversationCompact[] => this.modelContext.contextCompacts,
       activeVoiceCallId: (): string => this.voiceCall.activeCallId(),
       agentDisplayName: (): string => this.activeAgentDisplayName(),
     };

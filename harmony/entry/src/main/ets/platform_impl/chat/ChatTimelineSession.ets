@@ -1,7 +1,7 @@
 import { window, KeyboardAvoidMode, LengthMetrics } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { Conversation, ConversationRepository, MessageNode, UIMessage, ChatTimelineRow, ConversationTimelineLoadState, FollowMode, ChatEpisodeLedger, MessageTurnProjection, VoiceCallTimelineProjection, VoiceCallCardModel } from '@amber/chat-domain';
+import type { Conversation, ConversationCompact, ConversationRepository, MessageNode, UIMessage, ChatTimelineRow, ConversationTimelineLoadState, FollowMode, ChatEpisodeLedger, MessageTurnProjection, VoiceCallTimelineProjection, VoiceCallCardModel } from '@amber/chat-domain';
 import { buildChatTimelineRows, createInitialTimelineLoadState, applyTailWindow, beginLoadOlder, applyOlderPage, canLoadOlder, coversIndex, nextOlderPageOffset, mergeOlderNodes, isCloseEnoughToBottom, FOLLOW_BOTTOM_TOLERANCE_VP, transitionOnUserScroll, transitionOnStreamUpdate, transitionOnGenerateEnd, transitionOnJumpToBottom, shouldScrollOnStreamUpdate, shouldScrollOnAppend, projectAssistantTurns, projectVoiceCallTimeline, currentMessages } from '@amber/chat-domain';
 import { NativeTimelineFollow } from '../../components/NativeTimelineFollow.ets';
 import { ChatTimelineDataSource } from './ChatTimelineDataSource.ets';
@@ -25,6 +25,7 @@ export interface ChatTimelineCallbacks {
   statusBarHeight: () => number;
   activeArtifactInteraction: () => string;
   compactBoundaryCount: (messageId: string) => number;
+  currentCompacts?: () => ConversationCompact[];
   episodeLedger?: () => ChatEpisodeLedger | null;
   activeStreamingMessageIds?: () => ReadonlySet<string>;
   personaHeadlines?: () => Map<string, string>;
@@ -130,7 +131,8 @@ export class ChatTimelineSession {
         projectAssistantTurns(messages, streamingIds, boundaryIds, this.callbacks?.personaHeadlines?.()),
       activeStreamingIds,
       (messages: UIMessage[]): VoiceCallTimelineProjection =>
-        this.projectVoiceCalls(messages, activeVoiceCallId, agentName));
+        this.projectVoiceCalls(messages, activeVoiceCallId, agentName),
+      this.callbacks?.currentCompacts?.());
   }
 
   private projectVoiceCalls(messages: UIMessage[], activeCallId: string, agentName: string): VoiceCallTimelineProjection {
