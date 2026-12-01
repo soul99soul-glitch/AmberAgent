@@ -109,8 +109,10 @@ if (!process.argv.includes('--probe')) test('full history and scroll pages prese
   const node = (id, index, messages, select) => ({
     id, node_index: index, messages: JSON.stringify(messages), select_index: select, conversation_id: 'c',
   });
-  const text = { id: 'm', role: 'user', parts: [{ type: 'text', text: 'hello', metadata: null }] };
-  const rows = [node('one', 5, [text], 0), node('two', 7, [text, { id: 'image', role: 'assistant', parts: [tool] }], 1)];
+  const createdAt = '2026-01-01T00:00:00.000Z';
+  const text = { id: 'm', role: 'user', createdAt, parts: [{ type: 'text', text: 'hello', metadata: null }] };
+  const image = { id: 'image', role: 'assistant', createdAt, parts: [tool] };
+  const rows = [node('one', 5, [text], 0), node('two', 7, [text, image], 1)];
   repository.store = {
     querySql: async () => resultSet([[rows.length]], closed),
     query: async (predicates, columns) => {

@@ -1,0 +1,460 @@
+{
+  "revisions": {
+    "before": "1cb56672cfee6aaa62cb21bd5ecaae63a949d344",
+    "after": "07ac5a6c053dd1d2e091612fa13a4a25c25e5fad"
+  },
+  "node": "v26.8.1",
+  "arch": "arm64",
+  "runs": [
+    {
+      "round": 0,
+      "scenario": "window",
+      "version": "before",
+      "loadContentMs": 10.130875000000003,
+      "maxConcurrent": 2
+    },
+    {
+      "round": 0,
+      "scenario": "window",
+      "version": "after",
+      "loadContentMs": 2.566459000000009,
+      "maxConcurrent": 5
+    },
+    {
+      "round": 0,
+      "scenario": "timeline50",
+      "version": "before",
+      "retainedBytes": 211728,
+      "msPerFrame": 0.018699645833333278
+    },
+    {
+      "round": 0,
+      "scenario": "timeline50",
+      "version": "after",
+      "retainedBytes": 50848,
+      "msPerFrame": 0.0017343750000000657
+    },
+    {
+      "round": 0,
+      "scenario": "timeline2000",
+      "version": "before",
+      "retainedBytes": 4661568,
+      "msPerFrame": 0.482275166666667
+    },
+    {
+      "round": 0,
+      "scenario": "timeline2000",
+      "version": "after",
+      "retainedBytes": 1949176,
+      "msPerFrame": 0.0012352291666667032
+    },
+    {
+      "round": 0,
+      "scenario": "emptySweep",
+      "version": "before",
+      "ms": 92.995334,
+      "rows": 12000,
+      "peakRssKiB": 117984
+    },
+    {
+      "round": 0,
+      "scenario": "emptySweep",
+      "version": "after",
+      "ms": 0.04941699999999827,
+      "rows": 0,
+      "peakRssKiB": 49984
+    },
+    {
+      "round": 0,
+      "scenario": "mixedSweep",
+      "version": "before",
+      "ms": 94.582708,
+      "rows": 12000,
+      "peakRssKiB": 117712
+    },
+    {
+      "round": 0,
+      "scenario": "mixedSweep",
+      "version": "after",
+      "ms": 90.48691699999999,
+      "rows": 12000,
+      "peakRssKiB": 59536
+    },
+    {
+      "round": 0,
+      "scenario": "history",
+      "version": "before",
+      "openMs": 82.214,
+      "peakOpenRssKiB": 126432,
+      "pageMs": 0.6268083375
+    },
+    {
+      "round": 0,
+      "scenario": "history",
+      "version": "after",
+      "openMs": 63.452749999999995,
+      "peakOpenRssKiB": 83120,
+      "pageMs": 0.5621635500000004
+    },
+    {
+      "round": 1,
+      "scenario": "window",
+      "version": "after",
+      "loadContentMs": 2.572374999999994,
+      "maxConcurrent": 5
+    },
+    {
+      "round": 1,
+      "scenario": "window",
+      "version": "before",
+      "loadContentMs": 10.138500000000022,
+      "maxConcurrent": 2
+    },
+    {
+      "round": 1,
+      "scenario": "timeline50",
+      "version": "after",
+      "retainedBytes": 153696,
+      "msPerFrame": 0.001624145833333331
+    },
+    {
+      "round": 1,
+      "scenario": "timeline50",
+      "version": "before",
+      "retainedBytes": 211728,
+      "msPerFrame": 0.018227437499999926
+    },
+    {
+      "round": 1,
+      "scenario": "timeline2000",
+      "version": "after",
+      "retainedBytes": 1949128,
+      "msPerFrame": 0.0010512291666667413
+    },
+    {
+      "round": 1,
+      "scenario": "timeline2000",
+      "version": "before",
+      "retainedBytes": 4661144,
+      "msPerFrame": 0.48537845833333293
+    },
+    {
+      "round": 1,
+      "scenario": "emptySweep",
+      "version": "after",
+      "ms": 0.06050000000000111,
+      "rows": 0,
+      "peakRssKiB": 50304
+    },
+    {
+      "round": 1,
+      "scenario": "emptySweep",
+      "version": "before",
+      "ms": 99.548125,
+      "rows": 12000,
+      "peakRssKiB": 117648
+    },
+    {
+      "round": 1,
+      "scenario": "mixedSweep",
+      "version": "after",
+      "ms": 85.877291,
+      "rows": 12000,
+      "peakRssKiB": 59552
+    },
+    {
+      "round": 1,
+      "scenario": "mixedSweep",
+      "version": "before",
+      "ms": 97.003333,
+      "rows": 12000,
+      "peakRssKiB": 118064
+    },
+    {
+      "round": 1,
+      "scenario": "history",
+      "version": "after",
+      "openMs": 65.189083,
+      "peakOpenRssKiB": 83200,
+      "pageMs": 0.574246875
+    },
+    {
+      "round": 1,
+      "scenario": "history",
+      "version": "before",
+      "openMs": 78.402833,
+      "peakOpenRssKiB": 126336,
+      "pageMs": 0.5732802125000003
+    },
+    {
+      "round": 2,
+      "scenario": "window",
+      "version": "before",
+      "loadContentMs": 10.3245,
+      "maxConcurrent": 2
+    },
+    {
+      "round": 2,
+      "scenario": "window",
+      "version": "after",
+      "loadContentMs": 2.5537499999999795,
+      "maxConcurrent": 5
+    },
+    {
+      "round": 2,
+      "scenario": "timeline50",
+      "version": "before",
+      "retainedBytes": 108448,
+      "msPerFrame": 0.0186927083333334
+    },
+    {
+      "round": 2,
+      "scenario": "timeline50",
+      "version": "after",
+      "retainedBytes": 153648,
+      "msPerFrame": 0.0016753541666666798
+    },
+    {
+      "round": 2,
+      "scenario": "timeline2000",
+      "version": "before",
+      "retainedBytes": 4669792,
+      "msPerFrame": 0.5008975833333338
+    },
+    {
+      "round": 2,
+      "scenario": "timeline2000",
+      "version": "after",
+      "retainedBytes": 1957240,
+      "msPerFrame": 0.001050354166666582
+    },
+    {
+      "round": 2,
+      "scenario": "emptySweep",
+      "version": "before",
+      "ms": 100.90350000000001,
+      "rows": 12000,
+      "peakRssKiB": 118160
+    },
+    {
+      "round": 2,
+      "scenario": "emptySweep",
+      "version": "after",
+      "ms": 0.05229099999999676,
+      "rows": 0,
+      "peakRssKiB": 50128
+    },
+    {
+      "round": 2,
+      "scenario": "mixedSweep",
+      "version": "before",
+      "ms": 105.52175,
+      "rows": 12000,
+      "peakRssKiB": 118336
+    },
+    {
+      "round": 2,
+      "scenario": "mixedSweep",
+      "version": "after",
+      "ms": 90.68475000000001,
+      "rows": 12000,
+      "peakRssKiB": 59424
+    },
+    {
+      "round": 2,
+      "scenario": "history",
+      "version": "before",
+      "openMs": 84.718875,
+      "peakOpenRssKiB": 126224,
+      "pageMs": 0.5479713500000003
+    },
+    {
+      "round": 2,
+      "scenario": "history",
+      "version": "after",
+      "openMs": 63.485208,
+      "peakOpenRssKiB": 83152,
+      "pageMs": 0.5674364625000002
+    },
+    {
+      "round": 3,
+      "scenario": "window",
+      "version": "after",
+      "loadContentMs": 2.555499999999995,
+      "maxConcurrent": 5
+    },
+    {
+      "round": 3,
+      "scenario": "window",
+      "version": "before",
+      "loadContentMs": 10.184000000000026,
+      "maxConcurrent": 2
+    },
+    {
+      "round": 3,
+      "scenario": "timeline50",
+      "version": "after",
+      "retainedBytes": 153696,
+      "msPerFrame": 0.0018237916666667224
+    },
+    {
+      "round": 3,
+      "scenario": "timeline50",
+      "version": "before",
+      "retainedBytes": 211808,
+      "msPerFrame": 0.018412333333333402
+    },
+    {
+      "round": 3,
+      "scenario": "timeline2000",
+      "version": "after",
+      "retainedBytes": 1948648,
+      "msPerFrame": 0.0010607500000000176
+    },
+    {
+      "round": 3,
+      "scenario": "timeline2000",
+      "version": "before",
+      "retainedBytes": 4668048,
+      "msPerFrame": 0.4767126666666665
+    },
+    {
+      "round": 3,
+      "scenario": "emptySweep",
+      "version": "after",
+      "ms": 0.049166999999997074,
+      "rows": 0,
+      "peakRssKiB": 49888
+    },
+    {
+      "round": 3,
+      "scenario": "emptySweep",
+      "version": "before",
+      "ms": 97.34975,
+      "rows": 12000,
+      "peakRssKiB": 118512
+    },
+    {
+      "round": 3,
+      "scenario": "mixedSweep",
+      "version": "after",
+      "ms": 88.619292,
+      "rows": 12000,
+      "peakRssKiB": 59328
+    },
+    {
+      "round": 3,
+      "scenario": "mixedSweep",
+      "version": "before",
+      "ms": 93.43245800000001,
+      "rows": 12000,
+      "peakRssKiB": 117840
+    },
+    {
+      "round": 3,
+      "scenario": "history",
+      "version": "after",
+      "openMs": 66.31929199999999,
+      "peakOpenRssKiB": 83248,
+      "pageMs": 0.5874343750000002
+    },
+    {
+      "round": 3,
+      "scenario": "history",
+      "version": "before",
+      "openMs": 77.928,
+      "peakOpenRssKiB": 126432,
+      "pageMs": 0.5768994875000001
+    },
+    {
+      "round": 4,
+      "scenario": "window",
+      "version": "before",
+      "loadContentMs": 10.127792,
+      "maxConcurrent": 2
+    },
+    {
+      "round": 4,
+      "scenario": "window",
+      "version": "after",
+      "loadContentMs": 2.5585410000000195,
+      "maxConcurrent": 5
+    },
+    {
+      "round": 4,
+      "scenario": "timeline50",
+      "version": "before",
+      "retainedBytes": 89712,
+      "msPerFrame": 0.01859027083333335
+    },
+    {
+      "round": 4,
+      "scenario": "timeline50",
+      "version": "after",
+      "retainedBytes": 31784,
+      "msPerFrame": 0.0016996458333333002
+    },
+    {
+      "round": 4,
+      "scenario": "timeline2000",
+      "version": "before",
+      "retainedBytes": 4661536,
+      "msPerFrame": 0.47696875000000044
+    },
+    {
+      "round": 4,
+      "scenario": "timeline2000",
+      "version": "after",
+      "retainedBytes": 1957008,
+      "msPerFrame": 0.001097208333333377
+    },
+    {
+      "round": 4,
+      "scenario": "emptySweep",
+      "version": "before",
+      "ms": 93.581166,
+      "rows": 12000,
+      "peakRssKiB": 117936
+    },
+    {
+      "round": 4,
+      "scenario": "emptySweep",
+      "version": "after",
+      "ms": 0.04629199999999756,
+      "rows": 0,
+      "peakRssKiB": 50064
+    },
+    {
+      "round": 4,
+      "scenario": "mixedSweep",
+      "version": "before",
+      "ms": 100.402333,
+      "rows": 12000,
+      "peakRssKiB": 118160
+    },
+    {
+      "round": 4,
+      "scenario": "mixedSweep",
+      "version": "after",
+      "ms": 98.890292,
+      "rows": 12000,
+      "peakRssKiB": 59392
+    },
+    {
+      "round": 4,
+      "scenario": "history",
+      "version": "before",
+      "openMs": 103.92920800000002,
+      "peakOpenRssKiB": 126816,
+      "pageMs": 0.5598583375000004
+    },
+    {
+      "round": 4,
+      "scenario": "history",
+      "version": "after",
+      "openMs": 67.276666,
+      "peakOpenRssKiB": 83216,
+      "pageMs": 0.5747203124999999
+    }
+  ]
+}
