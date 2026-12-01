@@ -158,9 +158,14 @@ export const externalizeConversation = async (
   };
 };
 
+const isStoredBlobUrl = (url: string): boolean => isBlobUrl(url) && url !== CHAT_BLOB_MISSING_URL;
+
+export const hasStoredBlob = (part: UIMessagePart): boolean =>
+  part.type === 'image' ? isStoredBlobUrl(part.url) : part.type === 'tool' && part.output.some(hasStoredBlob);
+
 const resolvePart = async (part: UIMessagePart, port: ChatBlobPort): Promise<UIMessagePart> => {
   if (part.type === 'image') {
-    if (!isBlobUrl(part.url) || part.url === CHAT_BLOB_MISSING_URL) return part;
+    if (!isStoredBlobUrl(part.url)) return part;
     const hash: string = blobHashOf(part.url);
     const data: string | null = await port.read(hash);
     if (data === null) {

@@ -43,7 +43,9 @@ class Predicates {
   like(key, value) { this.likeValue = value; return this; }
   in(key, values) { this.ids = values; return this; }
   orderByDesc() { return this; }
-  orderByAsc() { return this; }
+  orderByAsc(key) { this.ascending = key; return this; }
+  limitAs(count) { this.limit = count; return this; }
+  offsetAs(count) { this.offset = count; return this; }
 }
 function resultSet(rows, closed) {
   let index = -1;
@@ -94,6 +96,45 @@ if (!process.argv.includes('--probe')) test('blob sweep reads only while unaccou
   rows.pop();
   await repository.sweepOrphanBlobs(store);
   assert.deepEqual([...blobFiles.keys()], [kept]);
+});
+
+if (!process.argv.includes('--probe')) test('full history and scroll pages preserve branches, nested image reads and the stored anchor index', async () => {
+  const domain = await import('../main/ets/index.ts');
+  const { exports, blobFiles } = loadAdapter('ChatRdbRepository.ets', { RdbPredicates: Predicates }, domain);
+  const repository = exports.createChatRdbRepository(), closed = [];
+  const hash = 'c'.repeat(64), data = 'data:image/png;base64,aGVsbG8=';
+  blobFiles.set(hash, data);
+  const tool = { type: 'tool', toolCallId: 't', toolName: 'image', input: '{}', approvalState: { type: 'auto' },
+    output: [{ type: 'image', url: 'blob://' + hash, metadata: null }] };
+  const node = (id, index, messages, select) => ({
+    id, node_index: index, messages: JSON.stringify(messages), select_index: select, conversation_id: 'c',
+  });
+  const text = { id: 'm', role: 'user', parts: [{ type: 'text', text: 'hello', metadata: null }] };
+  const rows = [node('one', 5, [text], 0), node('two', 7, [text, { id: 'image', role: 'assistant', parts: [tool] }], 1)];
+  repository.store = {
+    querySql: async () => resultSet([[rows.length]], closed),
+    query: async (predicates, columns) => {
+      if (predicates.table === 'conversation') return resultSet([conversationRow('c')], closed);
+      assert.equal(predicates.ascending, 'node_index');
+      const start = predicates.offset || 0;
+      const selected = rows.slice(start, start + (predicates.limit || rows.length));
+      return resultSet(selected.map(row => columns.map(column => row[column])), closed);
+    },
+  };
+  const full = await repository.getById('c');
+  const tail = await repository.getConversationTailWindow('c', 1);
+  const page = await repository.getConversationNodePage('c', 1, 1);
+  assert.deepEqual(Array.from(full.messageNodes, n => n.id), ['one', 'two']);
+  for (const result of [tail, page]) {
+    assert.equal(result.oldestLoadedIndex, 7);
+    assert.equal(result.totalNodeCount, 2);
+    assert.deepEqual(result.nodes[0], full.messageNodes[1]);
+    assert.equal(result.nodes[0].selectIndex, 1);
+    assert.equal(result.nodes[0].messages[1].parts[0].output[0].url, data);
+  }
+  const beyond = await repository.getConversationNodePage('c', 2, 50);
+  assert.equal(beyond.nodes.length, 0);
+  assert.equal(beyond.oldestLoadedIndex, 2);
 });
 
 if (!process.argv.includes('--probe')) test('message search keeps an older real body hit when latest JSON discriminator is a coarse false positive', async () => {

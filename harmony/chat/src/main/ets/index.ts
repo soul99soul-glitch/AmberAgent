@@ -346,7 +346,7 @@ export {
   CHAT_BLOB_PREFIX, CHAT_BLOB_MISSING_URL, CHAT_BLOB_MISSING_METADATA_KEY,
   CHAT_BLOB_MISSING_DATA_URL, CHAT_BLOB_MIN_CHARS, isMissingBlobImage,
   collectBlobHashes, collectConversationBlobHashes, externalizeConversation,
-  resolveConversation, resolveMessages, pruneOrphanBlobs, removeBlobs,
+  resolveConversation, resolveMessages, hasStoredBlob, pruneOrphanBlobs, removeBlobs,
 } from './chat/conversation_blobs.ts';
 
 export {

@@ -15,9 +15,9 @@ import type {
 } from '@amber/chat-domain';
 import {
   CHAT_SCHEMA_SQL, conversationToRow, rowToConversation,
-  messageNodeToRow, rowToMessageNode, createMemoryConversationRepository,
+  messageNodeToRow, createMemoryConversationRepository,
   messageNodeRowPlainText, snippetAround, externalizeConversation,
-  resolveConversation, resolveMessages, collectBlobHashes,
+  hasStoredBlob, resolveMessages, collectBlobHashes,
   parseMessageList,
 } from '@amber/chat-domain';
 import { enqueueConversationFileMutation } from './ManagedFileStore.ets';
@@ -31,6 +31,12 @@ interface RawMessageHit {
   nodeIndex: number;
 }
 
+interface NodePageRange {
+  offset: number;
+  size: number;
+  total: number;
+}
+
 const DB_NAME: string = 'amber_chat.db';
 // R04:D B 不可用时拒绝一切持久化写入(非静默降级);恢复/保存抛出此非持久化错误。
 const DEGRADED_WRITE_MSG: string = '数据库暂不可用，已取消写入以免数据丢失，请稍后重试';
@@ -40,9 +46,7 @@ const CONV_COLUMNS: string[] = [
   'id', 'assistant_id', 'title', 'create_at', 'update_at',
   'suggestions', 'is_pinned', 'auto_approve_tools',
 ];
-const NODE_COLUMNS: string[] = [
-  'id', 'conversation_id', 'node_index', 'messages', 'select_index',
-];
+const NODE_COLUMNS: string[] = ['id', 'node_index', 'messages', 'select_index'];
 
 const convBucket = (row: ConversationRow): relationalStore.ValuesBucket => {
   const bucket: relationalStore.ValuesBucket = {
@@ -249,49 +253,46 @@ class ChatRdbRepository implements ConversationRepository {
     }
   }
 
-  private async queryNodeRows(
-    store: relationalStore.RdbStore, conversationId: string,
-  ): Promise<MessageNodeRow[]> {
-    const predicates = new relationalStore.RdbPredicates('message_node');
-    predicates.equalTo('conversation_id', conversationId);
-    predicates.orderByAsc('node_index');
-    return this.readNodeRows(store, predicates);
-  }
+  private async readNodeWindow(
+    store: relationalStore.RdbStore, conversationId: string, range?: NodePageRange,
+  ): Promise<ConversationWindow> {
+    const total: number = range?.total ?? 0;
+    const result: ConversationWindow = { conversationId, nodes: [], oldestLoadedIndex: total, totalNodeCount: total };
+    if (range !== undefined && !(range.size > 0 && range.offset < total)) return result;
 
-  // Phase 5:node 窗口读取(offset/limit 分页,API 12 offsetAs/limitAs;
-  //   limit<=0 → 不限,等价全量查询)
-  private async queryNodeWindowRows(
-    store: relationalStore.RdbStore, conversationId: string, offset: number, limit: number,
-  ): Promise<MessageNodeRow[]> {
     const predicates = new relationalStore.RdbPredicates('message_node');
     predicates.equalTo('conversation_id', conversationId);
     predicates.orderByAsc('node_index');
-    if (limit > 0) {
-      predicates.limitAs(limit);
-      predicates.offsetAs(offset);
+    if (range !== undefined) {
+      predicates.limitAs(range.size);
+      predicates.offsetAs(range.offset);
     }
-    return this.readNodeRows(store, predicates);
-  }
-
-  private async readNodeRows(
-    store: relationalStore.RdbStore, predicates: relationalStore.RdbPredicates,
-  ): Promise<MessageNodeRow[]> {
+    const withBlobs: MessageNode[] = [];
     const rs = await store.query(predicates, NODE_COLUMNS);
     try {
-      const rows: MessageNodeRow[] = [];
       while (rs.goToNextRow()) {
-        rows.push({
-          id: rs.getString(0),
-          conversation_id: rs.getString(1),
-          node_index: rs.getLong(2),
-          messages: rs.getString(3),
-          select_index: rs.getLong(4),
-        });
+        if (result.nodes.length === 0) result.oldestLoadedIndex = rs.getLong(1);
+        const node: MessageNode = {
+          id: rs.getString(0), messages: parseMessageList(rs.getString(2)), selectIndex: rs.getLong(3),
+        };
+        result.nodes.push(node);
+        if (node.messages.some(message => message.parts.some(hasStoredBlob))) withBlobs.push(node);
       }
-      return rows;
     } finally {
       rs.close();
     }
+    // Release the cursor before file I/O. Text-only history already has its final owned nodes.
+    const hydrate = async (node: MessageNode): Promise<void> => {
+      node.messages = await resolveMessages(node.messages, getChatBlobPort());
+    };
+    if (range === undefined) {
+      result.totalNodeCount = result.nodes.length;
+      await Promise.all(withBlobs.map(hydrate));
+    } else {
+      // As before, a page never loads multiple nodes' image files concurrently.
+      for (const node of withBlobs) await hydrate(node);
+    }
+    return result;
   }
 
   // Phase 5:会话节点总数(窗口 fullyLoaded 判定)
@@ -380,8 +381,9 @@ class ChatRdbRepository implements ConversationRepository {
     predicates.equalTo('id', id);
     const rows: ConversationRow[] = await this.queryConversationRows(store, predicates);
     if (rows.length === 0) return null;
-    const nodeRows: MessageNodeRow[] = await this.queryNodeRows(store, id);
-    return resolveConversation(rowToConversation(rows[0], nodeRows), getChatBlobPort());
+    const conversation: Conversation = rowToConversation(rows[0], []);
+    conversation.messageNodes = (await this.readNodeWindow(store, id)).nodes;
+    return conversation;
   }
 
   // Phase 5:尾部窗口读取(会话打开默认只加载最近 limit 个节点)。
@@ -391,10 +393,7 @@ class ChatRdbRepository implements ConversationRepository {
     if (store === null) return this.memory.getConversationTailWindow(id, limit);
     const totalNodeCount: number = await this.countNodes(store, id);
     const size: number = Math.max(0, Math.floor(limit));
-    const nodeRows: MessageNodeRow[] = size > 0 && totalNodeCount > 0
-      ? await this.queryNodeWindowRows(store, id, Math.max(0, totalNodeCount - size), size)
-      : [];
-    return this.windowOf(id, nodeRows, totalNodeCount);
+    return this.readNodeWindow(store, id, { offset: Math.max(0, totalNodeCount - size), size, total: totalNodeCount });
   }
 
   // Phase 5:历史页读取(offset/limit 绝对索引窗口)。
@@ -407,32 +406,7 @@ class ChatRdbRepository implements ConversationRepository {
     const totalNodeCount: number = await this.countNodes(store, id);
     const from: number = Math.max(0, Math.floor(offset));
     const size: number = Math.max(0, Math.floor(limit));
-    const nodeRows: MessageNodeRow[] = size > 0 && from < totalNodeCount
-      ? await this.queryNodeWindowRows(store, id, from, size)
-      : [];
-    return this.windowOf(id, nodeRows, totalNodeCount);
-  }
-
-  // 节点窗口组装:nodeRows 按 node_index 升序;
-  //   窗口首节点绝对索引 = rows[0].node_index(空窗口回退 totalNodeCount)。
-  private async windowOf(
-    id: string, nodeRows: MessageNodeRow[], totalNodeCount: number,
-  ): Promise<ConversationWindow> {
-    const nodes: MessageNode[] = [];
-    for (let i = 0; i < nodeRows.length; i++) {
-      const node: MessageNode = rowToMessageNode(nodeRows[i]);
-      nodes.push({
-        id: node.id,
-        messages: await resolveMessages(node.messages, getChatBlobPort()),
-        selectIndex: node.selectIndex,
-      });
-    }
-    return {
-      conversationId: id,
-      nodes,
-      oldestLoadedIndex: nodes.length > 0 ? nodeRows[0].node_index : totalNodeCount,
-      totalNodeCount,
-    };
+    return this.readNodeWindow(store, id, { offset: from, size, total: totalNodeCount });
   }
 
   async getSummaryById(id: string): Promise<ConversationSummary | null> {
