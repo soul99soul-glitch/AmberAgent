@@ -56,7 +56,7 @@ const memoryVault = (options = {}) => {
   };
 };
 
-const loadAdapter = (vault) => {
+const loadAdapter = (vault, beforeOpen = async () => {}) => {
   const prefs = new Map();
   const exports = {};
   const chatDomain = loadCodec();
@@ -65,13 +65,16 @@ const loadAdapter = (vault) => {
     AppStorage: { get: () => ({ filesDir: '/stub' }) },
     require: spec => {
       if (spec === '@kit.ArkData') {
-        return { preferences: { getPreferences: async () => ({
-          get: async (key, fallback) => (prefs.has(key) ? prefs.get(key) : fallback),
-          put: async (key, value) => { prefs.set(key, value); },
-          delete: async (key) => { prefs.delete(key); },
-          flush: async () => {},
-          getAll: async () => Object.fromEntries(prefs),
-        }) } };
+        return { preferences: { getPreferences: async () => {
+          await beforeOpen();
+          return {
+            get: async (key, fallback) => (prefs.has(key) ? prefs.get(key) : fallback),
+            put: async (key, value) => { prefs.set(key, value); },
+            delete: async (key) => { prefs.delete(key); },
+            flush: async () => {},
+            getAll: async () => Object.fromEntries(prefs),
+          };
+        } } };
       }
       if (spec === '@amber/chat-domain') return chatDomain;
       // 只用到 KeyedAsyncMutex;用最小的串行实现替身,不复制生产代码
@@ -536,4 +539,16 @@ test('ProviderKeyVault.write rejects oversized id (>256) or field (>64) before t
   await assert.rejects(() => store.write('providers/p1', 'f'.repeat(65), 'sk-bad'), /provider_secret_invalid_size/);
   // Existing vault entry remains readable and uncorrupted
   assert.equal(await store.read('providers/p1', 'apiKey'), 'sk-valid');
+});
+
+test('concurrent preference reads share the cold handle and retry after an open failure', async () => {
+  let opens = 0;
+  const { storage } = loadAdapter(memoryVault(), async () => {
+    if (++opens === 1) throw new Error('open failed');
+  });
+  const read = () => Promise.allSettled(['ui_color_mode', 'theme_pack_id'].map(key => storage.get(key, 'default')));
+  assert.deepEqual((await read()).map(result => result.status), ['rejected', 'rejected']);
+  assert.equal(opens, 1);
+  assert.deepEqual((await read()).map(result => result.value), ['default', 'default']);
+  assert.equal(opens, 2);
 });

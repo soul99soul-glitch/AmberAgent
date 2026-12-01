@@ -453,13 +453,18 @@ export const themePackToJson = (pack: ThemePack): string => {
 class ThemePackStore {
   private currentPack: ThemePack = BUILTIN_PACKS[0];
   private imported: ThemePack[] = [];
-  private hydrated: boolean = false;
+  private hydration: Promise<void> | null = null;
 
-  async hydrate(kv: KeyValueStore): Promise<void> {
-    if (this.hydrated) return;
-    this.hydrated = true;
+  hydrate(kv: KeyValueStore): Promise<void> {
+    if (this.hydration === null) this.hydration = this.readPreferences(kv);
+    return this.hydration;
+  }
+
+  private async readPreferences(kv: KeyValueStore): Promise<void> {
+    const read = (key: string): Promise<string | null> => kv.get(key).catch((): null => null);
+    const values = await Promise.all([read(THEME_CUSTOM_PACKS_KEY), read(THEME_PACK_ID_KEY), read(THEME_AMOLED_KEY)]);
+    const rawCustom: string | null = values[0];
     try {
-      const rawCustom: string | null = await kv.get(THEME_CUSTOM_PACKS_KEY);
       if (rawCustom !== null) {
         const arr = JSON.parse(rawCustom) as ThemePackDoc[];
         for (const doc of arr) {
@@ -470,22 +475,9 @@ class ThemePackStore {
     } catch (_e) {
       // 损坏 → 空导入库(不阻断启动)
     }
-    try {
-      const rawId: string | null = await kv.get(THEME_PACK_ID_KEY);
-      if (rawId !== null) {
-        const hit: ThemePack | undefined = this.all().find(
-          (p: ThemePack): boolean => p.id === rawId);
-        if (hit !== undefined) this.currentPack = hit;
-      }
-    } catch (_e) {
-      // 缺失 → 默认包
-    }
-    try {
-      const rawAmoled: string | null = await kv.get(THEME_AMOLED_KEY);
-      amoledBlack = rawAmoled === 'true';
-    } catch (_e) {
-      // 缺失 → 非纯黑
-    }
+    const selected: ThemePack | undefined = this.all().find((p: ThemePack): boolean => p.id === values[1]);
+    if (selected !== undefined) this.currentPack = selected;
+    amoledBlack = values[2] === 'true';
   }
 
   current(): ThemePack {

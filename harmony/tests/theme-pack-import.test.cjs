@@ -543,3 +543,20 @@ test('textures: canvasScope 未知值回退 homeOnly + 告警;内置导出带 sh
   const notion = JSON.parse(themePackToPortableJson(BUILTIN_PACKS[2]));
   assert.equal(notion.canvasScope, 'homeOnly');
 });
+
+test('concurrent cold callers share all three reads and select the imported palette before returning', async () => {
+  const cold = loadEtsModule('harmony/entry/src/main/ets/design/theme_packs.ets',
+    id => id === './tokens.ets' ? tokens : {}, sandbox);
+  const pending = new Map();
+  const kv = { get: key => new Promise((resolve, reject) => pending.set(key, { resolve, reject })) };
+  const first = cold.themePackStore.hydrate(kv), second = cold.themePackStore.hydrate(kv);
+  assert.strictEqual(first, second);
+  assert.deepEqual([...pending.keys()].sort(), ['theme_amoled_black', 'theme_custom_packs', 'theme_pack_id']);
+  const imported = JSON.parse(cold.themePackToJson(cold.BUILTIN_PACKS[0]));
+  imported.id = 'cold-imported';
+  pending.get('theme_pack_id').resolve(imported.id);
+  pending.get('theme_amoled_black').reject(new Error('unavailable'));
+  pending.get('theme_custom_packs').resolve(JSON.stringify([imported]));
+  await Promise.all([first, second]);
+  assert.equal(cold.themePackStore.current().id, imported.id);
+});

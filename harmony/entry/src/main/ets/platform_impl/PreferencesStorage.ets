@@ -79,7 +79,7 @@ const isUnrecoverableSecretError = (error: Error): boolean => {
 };
 
 class PreferencesStorage implements Storage {
-  private pref: preferences.Preferences | null = null;
+  private pref: Promise<preferences.Preferences> | null = null;
   private secrets: SecretFieldStore;
 
   constructor(secrets: SecretFieldStore) {
@@ -92,7 +92,10 @@ class PreferencesStorage implements Storage {
     }
     // 从 AppStorage 取 EntryAbility 写入的 context
     const ctx: Context = AppStorage.get<Context>('abilityContext') as Context;
-    this.pref = await preferences.getPreferences(ctx, 'deep_read_settings');
+    this.pref = preferences.getPreferences(ctx, 'deep_read_settings').catch((error: Error): never => {
+      this.pref = null;
+      throw error;
+    });
     return this.pref;
   }
 

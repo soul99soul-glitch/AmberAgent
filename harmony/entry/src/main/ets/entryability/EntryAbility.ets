@@ -381,18 +381,20 @@ export default class EntryAbility extends UIAbility {
         }
       });
     };
-    getChatKvStore().get('ui_color_mode').then((mode: string | null): Promise<DisplaySetting> => {
+    const kv = getChatKvStore();
+    const hydrated = themePackStore.hydrate(kv);
+    const colorsReady = kv.get('ui_color_mode').then((mode: string | null): Promise<void> => {
       const resolvedDark: boolean = mode === 'dark' || (mode !== 'light' && this.systemDarkMode);
       // D2-1:自选工作区目录 hydrate + 授权激活;完成后若目录非空,
       //   reset 可能已被竞态(cron 启动)用默认根创建的管理器单例
-      hydrateWorkspaceCustomDir(getChatKvStore())
-        .then((): Promise<void> => activateWorkspaceCustomDir(getChatKvStore()))
+      hydrateWorkspaceCustomDir(kv)
+        .then((): Promise<void> => activateWorkspaceCustomDir(kv))
         .then((): void => {
           if (currentWorkspaceCustomDir().length > 0) resetWorkspaceManager();
         })
         .catch((): void => {});
       // 主题包:先 hydrate(KV 选中包/导入库),再按包应用;applyCurrentTheme 内含 applyTheme 全套
-      const packReady: Promise<void> = themePackStore.hydrate(getChatKvStore()).then((): void => {
+      const packReady: Promise<void> = hydrated.then((): void => {
         const themeDark: boolean = resolveThemeDark(themePackStore.current(), resolvedDark);
         applyCurrentTheme(themeDark);
         AppStorage.setOrCreate<boolean>('darkMode', themeDark);
@@ -403,17 +405,21 @@ export default class EntryAbility extends UIAbility {
       });
       AppStorage.setOrCreate<string>('uiColorMode', mode === 'dark' || mode === 'light' || mode === 'system' ? mode : 'system');
       AppStorage.setOrCreate<boolean>('darkMode', resolvedDark);
-      // accent 恢复排在包 hydrate 之后:accent 即当前包 accent 时沿用包 accentInk 覆写
-      // (否则裸 setAccentColor 会清掉导入包的上墨色,重启后按钮字色退化)
-      return loadDisplaySetting(getChatKvStore())
-        .then((s: DisplaySetting): Promise<DisplaySetting> => packReady.then((): DisplaySetting => s));
-    }).then((s: DisplaySetting): Promise<void> => {
+      return packReady;
+    });
+    const displayReady = loadDisplaySetting(kv).catch((error: Error): null => {
+      hilog.error(DOMAIN, TAG, 'startup display preferences failed: %{public}s', String(error));
+      return null;
+    });
+    // Read display preferences in parallel, but restore the accent after the selected palette.
+    Promise.all([colorsReady, displayReady]).then((values): void => {
+      const s: DisplaySetting | null = values[1];
+      if (s === null) return;
       const currentPack: ThemePack = themePackStore.current();
       const accent: string = s.accentColor.length > 0 ? s.accentColor : ACCENT;
       setAccentColor(accent, accent === currentPack.accent ? currentPack.accentInk : undefined);
       AppStorage.setOrCreate<string>('accentColor', accent);
-      return Promise.resolve();
-    }).then((): void => { start(); }).catch((error: Error): void => {
+    }).then(start, (error: Error): void => {
       hilog.error(DOMAIN, TAG, 'startup preferences failed: %{public}s', String(error));
       start();
     });
