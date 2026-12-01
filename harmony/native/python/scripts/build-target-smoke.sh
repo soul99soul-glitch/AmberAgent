@@ -8,5 +8,5 @@ sdk="${OHOS_BASE_SDK_HOME:-$HOME/Library/Huawei/commandline/command-line-tools/s
   -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -shared -Wl,--no-undefined \
   -I"$cpp" -I"$root/build/ohos/install/include/python3.14" \
   "$cpp/python_core.cpp" "$cpp/python_napi.cpp" "$root/build/ohos/install/lib/libpython3.14.a" \
-  -lace_napi.z -lunwind -ldl -lm -o "$root/build/ohos/libamber_python_smoke.so"
+  -lace_napi.z -lz -lunwind -ldl -lm -o "$root/build/ohos/libamber_python_smoke.so"
 "$sdk/llvm/bin/llvm-readelf" -h -d "$root/build/ohos/libamber_python_smoke.so"

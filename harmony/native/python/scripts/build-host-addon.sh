@@ -22,4 +22,4 @@ ln -sf "$node_home/include/node/node_api.h" "$root/build/host/napi-include/napi/
   -I"$cpp" -I"$root/build/host/napi-include" -I"$node_home/include/node" \
   -I"$root/build/host/install/include/python3.14" "$cpp/python_core.cpp" "$cpp/python_napi.cpp" \
   "$root/tests/host_addon.cpp" "$root/build/host/install/lib/libpython3.14.a" \
-  "$@" -o "$root/build/host/amber_python_host.node"
+  -lz "$@" -o "$root/build/host/amber_python_host.node"

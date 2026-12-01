@@ -37,10 +37,11 @@ cmath cmathmodule.c
 _statistics _statisticsmodule.c
 binascii binascii.c -I.
 unicodedata unicodedata.c
+zlib zlibmodule.c -lz
 _datetime _datetimemodule.c
 *disabled*
 _asyncio _lsprof _pickle _queue _remote_debugging _interpreters _interpchannels _interpqueues
-_zoneinfo _decimal _bz2 _lzma _zstd zlib _dbm _gdbm readline _md5 _sha1 _sha2 _sha3 _blake2 _hmac
+_zoneinfo _decimal _bz2 _lzma _zstd _dbm _gdbm readline _md5 _sha1 _sha2 _sha3 _blake2 _hmac
 pyexpat _elementtree _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _multibytecodec
 fcntl grp mmap _posixsubprocess resource select _socket syslog termios _posixshmem _multiprocessing
 _ctypes _curses _curses_panel _sqlite3 _ssl _hashlib _tkinter _uuid _scproxy _crypt _ctypes_test

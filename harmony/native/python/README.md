@@ -34,8 +34,9 @@ returns success for missing files and breaks Autoconf header generation.
 
 The single vendor patch disables GNU gettext APIs for OHOS API 12 because its
 `libintl.h` is an empty compatibility header. Locale functions themselves remain
-compiled. Static `binascii` uses its own CRC implementation, and the stdlib ZIP is
-uncompressed, so no zlib dependency is added. Python/PSF notices are preserved in
+compiled. CPython zipimport reads deflated stdlib entries through its built-in zlib
+module using the same system libz as the app. The Agent import allowlist is unchanged.
+Python/PSF notices are preserved in
 `licenses/Python-3.14.7.txt`; the deterministic stdlib ZIP includes the same
 `LICENSE.txt` as well as upstream source files.
 
@@ -44,7 +45,7 @@ uncompressed, so no zlib dependency is added. Python/PSF notices are preserved i
 Root adds `python_core.cpp` / `python_napi.cpp`, the target include/archive above,
 and calls `RegisterPython(env, exports)` from the existing NAPI registration.
 The resulting target smoke ELF passes `--no-undefined`; direct NEEDED libraries
-are `libace_napi.z.so`, `libc++_shared.so`, `libc.so`.
+include `libace_napi.z.so`, `libz.so`, `libc++_shared.so` and `libc.so`.
 
 Only these rawfiles are deployed into a fixed app-private directory:
 

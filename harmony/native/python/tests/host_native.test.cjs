@@ -31,7 +31,7 @@ test('exceptions retain user-facing error text and next execution succeeds', asy
 test('syntax errors return bounded execution result', async () => {
   const result = await execute('def :'); assert.equal(result.errorCode, 'python_exception'); assert.match(result.stderr, /SyntaxError/);
 });
-for (const source of ['open("/tmp/unavailable")', 'import os', 'import pathlib', 'import socket', 'import subprocess', 'import ctypes', 'import pprint\npprint.sys.exit(0)', 'print((1).__class__)']) {
+for (const source of ['open("/tmp/unavailable")', 'import os', 'import pathlib', 'import zlib', 'import socket', 'import subprocess', 'import ctypes', 'import pprint\npprint.sys.exit(0)', 'print((1).__class__)']) {
   test('restricted access: ' + source.split('\n')[0], async () => {
     const result = await execute(source); assert.equal(result.status, 'failed'); assert.equal(result.errorCode, 'python_exception');
     assert.match(result.stderr, /unavailable/);
