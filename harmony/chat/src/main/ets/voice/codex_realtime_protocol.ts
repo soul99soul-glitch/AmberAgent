@@ -7,6 +7,7 @@
 import type { UIMessage } from '../chat/message.ts';
 import { stripAssistantBubbleSplitMarkers } from '../chat/assistant_bubble_split.ts';
 import { VOICE_CALL_SPOKEN_STYLE_PROMPT } from './voice_call_state.ts';
+import { isVoiceCallSummaryMessage } from './voice_call_record.ts';
 
 export const CODEX_REALTIME_DEFAULT_BASE_URL: string = 'https://chatgpt.com/backend-api/codex';
 export const CODEX_REALTIME_DEFAULT_MODEL: string = 'gpt-live-1.1-codex';
@@ -746,6 +747,7 @@ export const buildCodexRealtimeInitialItems = (
     if (collected.length >= maxMessages) break;
     const msg: UIMessage = messages[i];
     if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+    if (isVoiceCallSummaryMessage(msg)) continue;
     const role: 'user' | 'assistant' = msg.role === 'user' ? 'user' : 'assistant';
     const textParts: string[] = [];
     for (let j: number = 0; j < msg.parts.length; j++) {

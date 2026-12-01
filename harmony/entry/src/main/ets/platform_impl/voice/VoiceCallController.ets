@@ -20,6 +20,8 @@ import {
   CodexRealtimeSignalingClient, buildCodexRealtimeInstructions, buildCodexRealtimeInitialItems,
   localizeCodexRealtimeServerError,
   makeVoiceSettings, formatCallTimelineSummary,
+  makeVoiceCallTranscriptMetadata, makeVoiceCallSummaryMetadata, makeVoiceCallSummaryText,
+  tagVoiceCallTranscriptParts, readVoiceCallMeta, isVoiceCallMessage, isVoiceCallPureSpokenAssistantMessage,
 } from '@amber/chat-domain';
 import type {
   ConversationRunService, ConversationRunSnapshot, ConversationRunHandle,
@@ -88,6 +90,15 @@ export class VoiceCallController {
 
   private ports: VoiceCallHostPorts | null = null;
   private activeConversationId: string = '';
+  private activeVoiceCallId: string = '';
+  private activeCallStartedAt: string = '';
+  private accumulatedDurationSeconds: number = 0;
+  private activeCallHadTranscripts: boolean = false;
+  private reconnectVoiceCallId: string = '';
+  private reconnectConversationId: string = '';
+  private reconnectStartedAt: string = '';
+  private reconnectAccumulatedDurationSeconds: number = 0;
+  private reconnectHadTranscripts: boolean = false;
   private settings: VoiceSettings = makeVoiceSettings();
   private keepAliveOwner: VoiceCallKeepAliveOptions | null = null;
   private callEpoch: number = 0;
@@ -148,6 +159,10 @@ export class VoiceCallController {
     return this.activeConversationId;
   }
 
+  activeCallId(): string {
+    return this.activeVoiceCallId;
+  }
+
   callGeneration(): number {
     return this.callEpoch;
   }
@@ -183,7 +198,7 @@ export class VoiceCallController {
     this.phase = snap.phase;
     this.engineMode = snap.engineMode;
     this.muted = snap.muted;
-    this.durationSeconds = snap.durationSeconds;
+    this.durationSeconds = this.accumulatedDurationSeconds + snap.durationSeconds;
     this.userTranscript = snap.userTranscript;
     this.assistantTranscript = snap.assistantTranscript;
     this.statusLine = snap.statusLine;
@@ -208,10 +223,25 @@ export class VoiceCallController {
     this.teardownActiveTransports();
     if (this.activeConversationId.length > 0) sharedVoiceCallPromptRegistry.deactivate(this.activeConversationId);
 
+    const isReconnect: boolean = this.reconnectVoiceCallId.length > 0 && this.reconnectConversationId === conv.id;
+    if (isReconnect) {
+      this.activeVoiceCallId = this.reconnectVoiceCallId;
+      this.activeCallStartedAt = this.reconnectStartedAt;
+      this.accumulatedDurationSeconds = this.reconnectAccumulatedDurationSeconds;
+      this.activeCallHadTranscripts = this.reconnectHadTranscripts;
+    } else {
+      this.activeVoiceCallId = newId();
+      this.activeCallStartedAt = nowIso();
+      this.accumulatedDurationSeconds = 0;
+      this.activeCallHadTranscripts = false;
+    }
+    this.clearReconnectState();
+
     const epoch: number = ++this.callEpoch;
     this.activeConversationId = conv.id;
     this.stateMachine.beginConnect(overrideMode ?? this.settings.callEngineMode);
     this.syncFromStateMachine();
+    this.ports.onSyncTimeline?.();
     let loaded: VoiceSettings;
     try {
       loaded = await readVoiceSettings();
@@ -314,9 +344,25 @@ export class VoiceCallController {
   }
 
   hangUp(): void {
-    const duration: number = this.durationSeconds;
-    const convId: string = this.activeConversationId;
-    const wasConnected: boolean = duration > 0 && this.phase !== 'idle' && this.phase !== 'ended';
+    const convId: string = this.activeConversationId.length > 0
+      ? this.activeConversationId : this.reconnectConversationId;
+    const callId: string = this.activeVoiceCallId.length > 0
+      ? this.activeVoiceCallId : this.reconnectVoiceCallId;
+    const startedAt: string = this.activeCallStartedAt.length > 0
+      ? this.activeCallStartedAt : this.reconnectStartedAt;
+    const mode: VoiceCallEngineMode = this.engineMode;
+    const isFailedState: boolean = this.phase === 'failed';
+    const totalDuration: number = isFailedState
+      ? this.reconnectAccumulatedDurationSeconds
+      : (this.accumulatedDurationSeconds + this.stateMachine.snapshot().durationSeconds);
+
+    if (convId.length > 0 && callId.length > 0) {
+      this.flushPendingRealtimeUserBuffer(convId, callId);
+    }
+    const hadTranscripts: boolean = this.activeCallHadTranscripts || this.reconnectHadTranscripts;
+    const shouldRecordCard: boolean = (totalDuration > 0 || hadTranscripts)
+      && this.phase !== 'idle' && this.phase !== 'ended';
+
     this.callEpoch++;
     this.teardownActiveTransports();
     releaseVoiceCall(this);
@@ -324,13 +370,22 @@ export class VoiceCallController {
       sharedVoiceCallPromptRegistry.deactivate(convId);
       this.activeConversationId = '';
     }
+    this.activeVoiceCallId = '';
+    this.activeCallStartedAt = '';
+    this.accumulatedDurationSeconds = 0;
+    this.activeCallHadTranscripts = false;
+    this.clearReconnectState();
+
     this.webRtcHostMounted = false;
     this.stateMachine.endCall();
     this.stateMachine.resetIdle();
     this.syncFromStateMachine();
 
-    if (wasConnected && convId.length > 0 && this.ports !== null) {
-      hilog.info(DOMAIN, TAG, '%{public}s', formatCallTimelineSummary(duration));
+    if (shouldRecordCard && callId.length > 0 && convId.length > 0 && this.ports !== null) {
+      hilog.info(DOMAIN, TAG, '%{public}s', formatCallTimelineSummary(totalDuration));
+      this.saveVoiceCallSummary(convId, callId, totalDuration, mode, startedAt, nowIso());
+    } else {
+      this.ports?.onSyncTimeline?.();
     }
   }
 
@@ -341,6 +396,23 @@ export class VoiceCallController {
   }
 
   dispose(): void {
+    const convId: string = this.activeConversationId.length > 0
+      ? this.activeConversationId : this.reconnectConversationId;
+    const callId: string = this.activeVoiceCallId.length > 0
+      ? this.activeVoiceCallId : this.reconnectVoiceCallId;
+    const startedAt: string = this.activeCallStartedAt.length > 0
+      ? this.activeCallStartedAt : this.reconnectStartedAt;
+    const mode: VoiceCallEngineMode = this.engineMode;
+    const totalDuration: number = this.phase === 'failed'
+      ? this.reconnectAccumulatedDurationSeconds
+      : (this.accumulatedDurationSeconds + this.stateMachine.snapshot().durationSeconds);
+    if (convId.length > 0 && callId.length > 0) {
+      this.flushPendingRealtimeUserBuffer(convId, callId);
+    }
+    const hadTranscripts: boolean = this.activeCallHadTranscripts || this.reconnectHadTranscripts;
+    const shouldRecordCard: boolean = (totalDuration > 0 || hadTranscripts)
+      && this.phase !== 'idle' && this.phase !== 'ended';
+
     this.callEpoch++;
     this.teardownActiveTransports();
     releaseVoiceCall(this);
@@ -348,8 +420,17 @@ export class VoiceCallController {
       sharedVoiceCallPromptRegistry.deactivate(this.activeConversationId);
       this.activeConversationId = '';
     }
+    this.activeVoiceCallId = '';
+    this.activeCallStartedAt = '';
+    this.accumulatedDurationSeconds = 0;
+    this.activeCallHadTranscripts = false;
+    this.clearReconnectState();
     this.webRtcHostMounted = false;
     this.asr.dispose();
+
+    if (shouldRecordCard && callId.length > 0 && convId.length > 0 && this.ports !== null) {
+      this.saveVoiceCallSummary(convId, callId, totalDuration, mode, startedAt, nowIso());
+    }
   }
 
   // ===== Phase 2: Cascaded Full-Duplex Call =====
@@ -481,7 +562,13 @@ export class VoiceCallController {
     const nodes: MessageNode[] = conversation?.messageNodes ?? [];
     this.cascadedTurnAnchor = nodes.length > 0 ? nodes[nodes.length - 1].id : '';
     const msgId: string = newId();
-    const parts: UIMessagePart[] = [{ type: 'text', text: utterance, metadata: null }];
+    const callId: string = this.activeVoiceCallId;
+    const parts: UIMessagePart[] = [{
+      type: 'text',
+      text: utterance,
+      metadata: callId.length > 0 ? makeVoiceCallTranscriptMetadata(callId, 'cascaded') : null,
+    }];
+    if (callId.length > 0) this.activeCallHadTranscripts = true;
     const cmd: ConversationSendCommand = {
       kind: 'send',
       parts: parts,
@@ -571,6 +658,9 @@ export class VoiceCallController {
       this.unsubCascadedRun?.();
       this.unsubCascadedRun = null;
       this.activeCascadedRunId = '';
+      if (this.activeVoiceCallId.length > 0 && this.activeConversationId.length > 0) {
+        this.tagCascadedAssistantReplies(this.activeConversationId, this.activeVoiceCallId, this.cascadedTurnAnchor);
+      }
       this.tts.finishStream();
       if (!this.tts.isSpeaking()) {
         this.stateMachine.onAssistantTurnCompleted(assistantText);
@@ -692,7 +782,7 @@ export class VoiceCallController {
         this.clearFallbackNotice();
         if (event.itemId !== null && this.ackItemIds.has(event.itemId) && this.outputItemId !== event.itemId) return;
         const isFreshTurn: boolean = this.realtimeAssistantBuffer.length === 0 ||
-          (event.itemId !== null && this.outputItemId !== null && event.itemId !== this.outputItemId);
+          (this.assistantTurnIsAck && event.itemId !== null && this.outputItemId !== null && event.itemId !== this.outputItemId);
         if (isFreshTurn) {
           this.realtimePlaybackFinishedAt = 0;
           this.scheduledHangup.playbackResumed();
@@ -753,12 +843,16 @@ export class VoiceCallController {
           this.stateMachine.onAssistantTurnCompleted(finalText);
           this.syncFromStateMachine();
         } else {
+          this.flushPendingRealtimeUserBuffer();
           this.stateMachine.onAssistantTurnCompleted(finalText);
           this.syncFromStateMachine();
           if (finalText.length > 0) {
             this.saveRealtimeTurn('assistant', finalText);
           }
         }
+      } else if (!this.realtimeUserFinalized && this.realtimeUserBuffer.trim().length > 0
+        && this.realtimeAssistantBuffer.length === 0) {
+        this.flushPendingRealtimeUserBuffer();
       }
       return;
     }
@@ -897,7 +991,8 @@ export class VoiceCallController {
       const startIdx: number = finalSnapshot.historyNodeCount;
       for (let i: number = startIdx; i < nodes.length; i++) {
         const msg: UIMessage = nodeCurrentMessage(nodes[i]);
-        if (msg.role !== 'assistant' || msg.modelId === CODEX_REALTIME_MODEL_ID || isLocalProactiveResult(msg)) continue;
+        if (msg.role !== 'assistant' || msg.modelId === CODEX_REALTIME_MODEL_ID
+          || isLocalProactiveResult(msg) || isVoiceCallMessage(msg)) continue;
         const cleaned: string = stripAssistantBubbleSplitMarkers(toText(msg), false).trim();
         let hasVisibleToolPart: boolean = false;
         for (let pIdx: number = 0; pIdx < msg.parts.length; pIdx++) {
@@ -964,17 +1059,43 @@ export class VoiceCallController {
     }
   }
 
+  private flushPendingRealtimeUserBuffer(convIdOverride?: string, callIdOverride?: string): void {
+    const pending: string = this.realtimeUserBuffer.trim();
+    if (this.realtimeUserFinalized || pending.length === 0) return;
+    const existingId: string = this.activeRealtimeUserMessageId;
+    const anchor: string | null = this.pendingUserAnchor;
+    this.realtimeUserBuffer = '';
+    this.activeRealtimeUserMessageId = '';
+    this.pendingUserAnchor = null;
+    this.realtimeUserFinalized = true;
+    this.saveRealtimeTurn('user', pending, anchor, existingId, convIdOverride, callIdOverride);
+  }
+
   private saveRealtimeTurn(
-    role: 'user' | 'assistant', text: string, afterNodeId: string | null = null, existingId: string = '',
+    role: 'user' | 'assistant',
+    text: string,
+    afterNodeId: string | null = null,
+    existingId: string = '',
+    convIdOverride?: string,
+    callIdOverride?: string,
   ): string {
     const trimmed: string = text.trim();
-    if (this.ports === null || this.activeConversationId.length === 0 || trimmed.length === 0) return '';
+    const convId: string = convIdOverride !== undefined && convIdOverride.length > 0
+      ? convIdOverride : this.activeConversationId;
+    if (this.ports === null || convId.length === 0 || trimmed.length === 0) return '';
     const epoch: number = this.callEpoch;
-    const parts: UIMessagePart[] = [{ type: 'text', text: trimmed, metadata: null }];
+    const callId: string = callIdOverride !== undefined && callIdOverride.length > 0
+      ? callIdOverride : this.activeVoiceCallId;
+    const parts: UIMessagePart[] = [{
+      type: 'text',
+      text: trimmed,
+      metadata: callId.length > 0 ? makeVoiceCallTranscriptMetadata(callId, 'codex_realtime') : null,
+    }];
+    if (callId.length > 0) this.activeCallHadTranscripts = true;
     const message: UIMessage = makeUIMessage(role, parts, {
       id: existingId || newId(), modelId: role === 'assistant' ? CODEX_REALTIME_MODEL_ID : null,
     });
-    this.ports.runService.mutateVoiceTranscript(this.activeConversationId, (latest: Conversation): Conversation => {
+    this.ports.runService.mutateVoiceTranscript(convId, (latest: Conversation): Conversation => {
       const nodes = latest.messageNodes.slice();
       const existing = existingId.length === 0 ? -1 : nodes.findIndex((node: MessageNode): boolean =>
         node.messages.some((msg: UIMessage): boolean => msg.id === existingId));
@@ -997,6 +1118,89 @@ export class VoiceCallController {
       this.showTransientFallbackNotice(epoch, '语音转写未能保存到聊天记录。');
     });
     return message.id;
+  }
+
+  private tagCascadedAssistantReplies(convId: string, callId: string, anchorNodeId: string): void {
+    if (this.ports === null || convId.length === 0 || callId.length === 0) return;
+    this.ports.runService.mutateVoiceTranscript(convId, (latest: Conversation): Conversation | null => {
+      const nodes: MessageNode[] = latest.messageNodes.slice();
+      const anchorIdx: number = anchorNodeId.length > 0
+        ? nodes.findIndex((node: MessageNode): boolean => node.id === anchorNodeId) : -1;
+      const startIdx: number = anchorIdx >= 0 ? anchorIdx + 1 : 0;
+      let changed: boolean = false;
+      for (let i: number = startIdx; i < nodes.length; i++) {
+        const node: MessageNode = nodes[i];
+        const cur: UIMessage = nodeCurrentMessage(node);
+        if (!isVoiceCallPureSpokenAssistantMessage(cur) || isVoiceCallMessage(cur)) continue;
+        const taggedParts: UIMessagePart[] = tagVoiceCallTranscriptParts(cur.parts, callId, 'cascaded');
+        const updatedMsgs: UIMessage[] = node.messages.map((m: UIMessage, idx: number): UIMessage =>
+          idx === node.selectIndex ? cloneUIMessageWithParts(m, taggedParts) : m);
+        nodes[i] = makeMessageNode(updatedMsgs, node.selectIndex, node.id);
+        changed = true;
+      }
+      if (!changed) return null;
+      return patchConversation(latest, { messageNodes: nodes, updateAt: nowIso() });
+    }).then((saved: Conversation | null): void => {
+      if (saved !== null) this.ports?.onSyncTimeline?.();
+    }).catch((err: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'tag cascaded voice reply failed: %{public}s', err.message);
+    });
+  }
+
+  private saveVoiceCallSummary(
+    convId: string,
+    callId: string,
+    durationSeconds: number,
+    engineMode: VoiceCallEngineMode,
+    startedAt: string,
+    endedAt: string,
+  ): void {
+    if (this.ports === null || convId.length === 0 || callId.length === 0) return;
+    const summaryText: string = makeVoiceCallSummaryText(durationSeconds);
+    const summaryMeta = makeVoiceCallSummaryMetadata({
+      callId: callId,
+      durationSeconds: durationSeconds,
+      engineMode: engineMode,
+      startedAt: startedAt,
+      endedAt: endedAt,
+    });
+    const parts: UIMessagePart[] = [{ type: 'text', text: summaryText, metadata: summaryMeta }];
+    const summaryMessage: UIMessage = makeUIMessage('assistant', parts, {
+      createdAt: endedAt,
+      finishedAt: endedAt,
+    });
+    this.ports.runService.mutateVoiceTranscript(convId, (latest: Conversation): Conversation => {
+      const nodes: MessageNode[] = latest.messageNodes.slice();
+      let existingIdx: number = -1;
+      for (let i: number = nodes.length - 1; i >= 0; i--) {
+        const meta = readVoiceCallMeta(nodeCurrentMessage(nodes[i]));
+        if (meta !== null && meta.callId === callId && meta.kind === 'summary') {
+          existingIdx = i;
+          break;
+        }
+      }
+      if (existingIdx >= 0) {
+        const node: MessageNode = nodes[existingIdx];
+        const updatedMsgs: UIMessage[] = node.messages.map((m: UIMessage, idx: number): UIMessage =>
+          idx === node.selectIndex ? cloneUIMessageWithParts(m, parts) : m);
+        nodes[existingIdx] = makeMessageNode(updatedMsgs, node.selectIndex, node.id);
+      } else {
+        nodes.push(toMessageNode(summaryMessage));
+      }
+      return patchConversation(latest, { messageNodes: nodes, updateAt: nowIso() });
+    }).then((saved: Conversation | null): void => {
+      if (saved !== null) this.ports?.onSyncTimeline?.();
+    }).catch((err: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'voice call summary save failed: %{public}s', err.message);
+    });
+  }
+
+  private clearReconnectState(): void {
+    this.reconnectVoiceCallId = '';
+    this.reconnectConversationId = '';
+    this.reconnectStartedAt = '';
+    this.reconnectAccumulatedDurationSeconds = 0;
+    this.reconnectHadTranscripts = false;
   }
 
   // ===== Shared Lifecycle & Timers =====
@@ -1042,6 +1246,17 @@ export class VoiceCallController {
 
   private failCall(epoch: number, message: string): void {
     if (this.callEpoch !== epoch) return;
+    const convId: string = this.activeConversationId;
+    const callId: string = this.activeVoiceCallId;
+    if (convId.length > 0 && callId.length > 0) {
+      this.flushPendingRealtimeUserBuffer(convId, callId);
+      this.reconnectVoiceCallId = callId;
+      this.reconnectConversationId = convId;
+      this.reconnectStartedAt = this.activeCallStartedAt;
+      this.reconnectAccumulatedDurationSeconds = this.accumulatedDurationSeconds
+        + this.stateMachine.snapshot().durationSeconds;
+      this.reconnectHadTranscripts = this.activeCallHadTranscripts;
+    }
     this.callEpoch++;
     this.teardownActiveTransports();
     releaseVoiceCall(this);

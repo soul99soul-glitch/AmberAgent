@@ -174,3 +174,40 @@ test('activeStreamingMessageIds marks unfinished local-task history rows as stre
   assert.equal(source.getData(1).streaming, false);
   assert.deepEqual(seenStreamingSets[1], []);
 });
+
+test('projectVoiceCalls collapses spoken transcripts into one voice_call item while keeping main-brain delegation replies as message items', () => {
+  const source = productionSource();
+  const observed = observe(source);
+  const u1 = row('n1', message('u1', '帮我查上海天气', 'user'));
+  const del = row('n2', message('a_del', '明天上海多云转晴，22度。', 'assistant'));
+  const u2 = row('n3', message('u2', '谢谢', 'user'));
+  const a2 = row('n4', message('a2', '不客气', 'assistant'));
+  const sum = row('n5', message('s1', '📞 语音通话 · 00:45', 'assistant'));
+
+  const card = {
+    callId: 'call_42',
+    durationSeconds: 45,
+    engineMode: 'codex_realtime',
+    startedAt: '2026-12-01T12:00:00Z',
+    endedAt: '2026-12-01T12:00:45Z',
+    turnCount: 2,
+    previewLines: ['我：帮我查上海天气', '我：谢谢'],
+    entries: [
+      { messageId: 'u1', role: 'user', text: '帮我查上海天气', createdAt: '2026-12-01T12:00:01Z' },
+      { messageId: 'u2', role: 'user', text: '谢谢', createdAt: '2026-12-01T12:00:20Z' },
+      { messageId: 'a2', role: 'assistant', text: '不客气', createdAt: '2026-12-01T12:00:25Z' },
+    ],
+    signature: 'sig_1',
+  };
+
+  source.sync([u1, del, u2, a2, sum], [], null, '', noCompact, null, undefined, undefined, () => ({
+    hiddenIndices: new Set([0, 2, 3, 4]),
+    cardsByIndex: new Map([[4, card]]),
+  }));
+
+  assert.equal(source.totalCount(), 2);
+  assert.deepEqual(observed.keys, ['message:a_del', 'voice_call:call_42']);
+  assert.equal(source.getData(0).kind, 'message');
+  assert.equal(source.getData(1).kind, 'voice_call');
+  assert.strictEqual(source.getData(1).voiceCallCard, card);
+});

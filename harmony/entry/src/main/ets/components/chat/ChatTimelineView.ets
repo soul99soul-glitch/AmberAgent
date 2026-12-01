@@ -9,7 +9,7 @@ import { ChatTimelineItem } from '../../platform_impl/chat/ChatTimelineDataSourc
 import { InteractiveMessageTimeline } from '../InteractiveMessageTimeline.ets';
 import { Icon } from '../ui/Icon.ets';
 import { ACCENT, INK, INK2, INK3, SURFACE2, LINE, MOTION_OVERLAY } from '../../design/tokens.ets';
-import type { ToolOutcomeResolution, CloudDialogueCardModel } from '@amber/chat-domain';
+import type { ToolOutcomeResolution, CloudDialogueCardModel, VoiceCallCardModel } from '@amber/chat-domain';
 type MsgRow = ChatTimelineRow;
 const accentAlpha = (hex: string, alpha: number): string => {
   const value: string = hex.replace('#', '');
@@ -80,6 +80,7 @@ export struct ChatTimelineView {
   onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
   onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
   onReactionAnimationConsumed: (messageId: string) => void = (_id: string): void => {};
+  onOpenVoiceCall: (card: VoiceCallCardModel) => void = (_card: VoiceCallCardModel): void => {};
 
   private previewScrollChanged(scrolling: boolean): void {
     if (AppStorage.get<boolean>('threePreviewScrolling') !== scrolling) {
@@ -125,6 +126,7 @@ export struct ChatTimelineView {
           onLocateReplyTarget: this.onLocateReplyTarget,
           onToggleUserReaction: this.onToggleUserReaction,
           onReactionAnimationConsumed: this.onReactionAnimationConsumed,
+          onOpenVoiceCall: this.onOpenVoiceCall,
         })
       }
     }, (item: ChatTimelineItem): string => item.key)

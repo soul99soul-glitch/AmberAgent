@@ -1,0 +1,453 @@
+// Minimal reproduction & regression tests for VoiceCallController Codex Realtime v3
+// transcript accumulation, call card persistence, delegation isolation, and reconnect continuity.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const ts = require('typescript');
+
+const VOICE_DIR = path.resolve(__dirname, '../../../entry/src/main/ets/platform_impl/voice');
+const CHAT_DOMAIN_DIR = path.resolve(__dirname, '../main/ets');
+
+const transpile = (source, filename) => ts.transpileModule(source, {
+  fileName: filename,
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+    experimentalDecorators: true,
+  },
+}).outputText;
+
+const createVoiceControllerFixture = () => {
+  const storage = new Map();
+  const AppStorage = {
+    get: (k) => storage.get(k),
+    setOrCreate: (k, v) => storage.set(k, v),
+  };
+
+  let idSeq = 0;
+  let clockMs = Date.parse('2026-12-01T12:00:00.000Z');
+  const nextId = () => `id_${++idSeq}`;
+  const nowIso = () => new Date(clockMs).toISOString();
+  const advanceClockMs = (ms) => { clockMs += ms; };
+
+  let currentConv = {
+    id: 'conv_1',
+    assistantId: 'asst_1',
+    title: 'Test',
+    messageNodes: [],
+    chatSuggestions: [],
+    isPinned: false,
+    autoApproveToolCalls: false,
+    createAt: nowIso(),
+    updateAt: nowIso(),
+  };
+
+  let syncCount = 0;
+  const delegationRuns = [];
+  let sidebandOnEvent = null;
+  let sidebandOnClose = null;
+  let createCallCount = 0;
+  let delegationContextAppends = [];
+
+  const chatDomain = {
+    newId: nextId,
+    nowIso,
+    currentMessages: (conv) => conv.messageNodes.map((n) => n.messages[n.selectIndex]),
+    toText: (msg) => msg.parts.map((p) => (p.type === 'text' ? p.text : '')).join('\n'),
+    makeUIMessage: (role, parts = [], opts = {}) => ({
+      id: opts.id ?? nextId(),
+      role,
+      parts,
+      annotations: opts.annotations ?? [],
+      createdAt: opts.createdAt ?? nowIso(),
+      finishedAt: opts.finishedAt ?? null,
+      modelId: opts.modelId ?? null,
+      usage: opts.usage ?? null,
+      translation: opts.translation ?? null,
+    }),
+    cloneUIMessageWithParts: (source, parts) => ({ ...source, parts }),
+    makeMessageNode: (messages, selectIndex = 0, id) => ({ id: id ?? nextId(), messages, selectIndex }),
+    toMessageNode: (msg) => ({ id: nextId(), messages: [msg], selectIndex: 0 }),
+    nodeCurrentMessage: (node) => node.messages[node.selectIndex],
+    patchConversation: (base, patch) => ({ ...base, ...patch }),
+    stripAssistantBubbleSplitMarkers: (s) => s,
+    isToolPending: () => false,
+    isLocalProactiveResult: () => false,
+    toolActivityStatus: () => 'succeeded',
+    toolOutputJson: () => null,
+    VOICE_INTERRUPTED_BANNER_MS: 1400,
+    VOICE_FALLBACK_NOTICE_AUTO_CLEAR_MS: 4500,
+    isVoiceCallPhaseActive: (p) => ['connecting', 'listening', 'hearing', 'thinking', 'acting', 'speaking', 'interrupted'].includes(p),
+    keepsVoiceCallSurfaceVisible: (p) => p !== 'idle' && p !== 'ended',
+    recommendedEndpointSilenceMs: () => 800,
+    shouldTriggerAutomaticBargeIn: () => true,
+    classifySpokenDirective: () => 'utterance',
+    sharedVoiceCallPromptRegistry: { activate: () => {}, deactivate: () => {} },
+    buildCodexRealtimeInstructions: () => 'sys',
+    buildCodexRealtimeInitialItems: () => [],
+    localizeCodexRealtimeServerError: (_c, m) => m || 'err',
+    makeVoiceSettings: () => ({ callEngineMode: 'codex_realtime', showLiveTranscriptInCall: true, callInterruptMode: 'auto' }),
+    formatCallTimelineSummary: (s) => `📞 语音通话 · ${s}`,
+    VoiceCallHangup: class {
+      request() {}
+      playbackFinished() {}
+      playbackResumed() {}
+      clear() {}
+    },
+    VoiceCallStateMachine: class {
+      constructor(mode = 'cascaded') {
+        this.s = {
+          phase: 'idle', engineMode: mode, muted: false, audioRoute: 'speaker',
+          durationSeconds: 0, userTranscript: '', assistantTranscript: '',
+          statusLine: '', errorMessage: '', fallbackNotice: '',
+        };
+      }
+      snapshot() { return { ...this.s }; }
+      beginConnect(mode) { this.s.phase = 'connecting'; this.s.engineMode = mode; this.s.durationSeconds = 0; this.s.userTranscript = ''; this.s.assistantTranscript = ''; return this.snapshot(); }
+      markConnected() { if (this.s.phase === 'connecting') this.s.phase = 'listening'; return this.snapshot(); }
+      setMuted(m) { this.s.muted = m; return this.snapshot(); }
+      tickSecond() { this.s.durationSeconds += 1; return this.snapshot(); }
+      setStatusLine(l) { this.s.statusLine = l; return this.snapshot(); }
+      setFallbackNotice(n) { this.s.fallbackNotice = n; return this.snapshot(); }
+      onUserSpeechPartial(t) { this.s.userTranscript = t.trim(); this.s.phase = 'hearing'; return this.snapshot(); }
+      onUserTurnSubmitted(t, only = false) { this.s.userTranscript = t.trim(); if (!only && this.s.phase !== 'acting') this.s.phase = 'thinking'; return this.snapshot(); }
+      onAssistantActing(l) { this.s.phase = 'acting'; this.s.statusLine = l; return this.snapshot(); }
+      onAssistantSpeakingDelta(d, reset = false) { this.s.assistantTranscript = reset ? d : this.s.assistantTranscript + d; if (this.s.phase !== 'acting') this.s.phase = 'speaking'; return this.snapshot(); }
+      onAssistantSpeakingStarted() { this.s.phase = 'speaking'; return this.snapshot(); }
+      onAssistantTurnCompleted(t) { if (t) this.s.assistantTranscript = t; this.s.phase = 'listening'; return this.snapshot(); }
+      onDelegationAckCompleted() { this.s.assistantTranscript = ''; return this.snapshot(); }
+      settleToListening() { this.s.phase = 'listening'; this.s.statusLine = ''; return this.snapshot(); }
+      onInterrupted(l) { this.s.phase = 'interrupted'; this.s.statusLine = l; return this.snapshot(); }
+      settleInterruptedToListening() { this.s.phase = 'listening'; return this.snapshot(); }
+      onFailed(m) { this.s.phase = 'failed'; this.s.errorMessage = m; return this.snapshot(); }
+      endCall() { this.s.phase = 'ended'; return this.snapshot(); }
+      resetIdle() { this.s.phase = 'idle'; this.s.durationSeconds = 0; this.s.userTranscript = ''; this.s.assistantTranscript = ''; return this.snapshot(); }
+    },
+    CodexRealtimeSignalingClient: class {
+      async createCall() {
+        createCallCount++;
+        return {
+          callId: `rtc_${createCallCount}`,
+          answerSDP: 'v=0\r\n',
+          sessionId: `sess_${createCallCount}`,
+          credentials: { accessToken: 'tok', accountId: 'acct', providerId: 'p' },
+        };
+      }
+      async attachSideband(_callId, _sid, _creds, onEvent, onClose) {
+        sidebandOnEvent = onEvent;
+        sidebandOnClose = onClose;
+      }
+      async sendDelegationContextAppend(itemId, payload) {
+        delegationContextAppends.push({ itemId, payload });
+      }
+      async closeGracefully() {}
+    },
+  };
+
+  // Load real voice_call_record.ts if present so we test exact metadata helpers
+  const voiceRecordPath = path.join(CHAT_DOMAIN_DIR, 'voice/voice_call_record.ts');
+  if (fs.existsSync(voiceRecordPath)) {
+    const recMod = { exports: {} };
+    vm.runInNewContext(
+      transpile(fs.readFileSync(voiceRecordPath, 'utf8'), voiceRecordPath),
+      {
+        exports: recMod.exports,
+        module: recMod,
+        require: (spec) => {
+          if (spec.endsWith('voice_call_state.ts')) {
+            return { formatCallTimelineSummary: chatDomain.formatCallTimelineSummary };
+          }
+          if (spec.endsWith('message.ts')) {
+            return { toText: chatDomain.toText };
+          }
+          throw new Error(`Unexpected voice_call_record require: ${spec}`);
+        },
+      },
+      { filename: voiceRecordPath },
+    );
+    Object.assign(chatDomain, recMod.exports);
+  }
+
+  let owner = null;
+  const imports = {
+    '@kit.PerformanceAnalysisKit': { hilog: { info: () => {}, warn: () => {}, error: () => {} } },
+    '@amber/chat-domain': chatDomain,
+    './VoiceSettingsStore.ets': {
+      readVoiceSettings: async () => ({
+        callEngineMode: 'codex_realtime',
+        showLiveTranscriptInCall: true,
+        callInterruptMode: 'auto',
+      }),
+    },
+    './UnifiedStreamingTtsEngine.ets': {
+      sharedUnifiedTtsEngine: { isSpeaking: () => false, stop: () => {}, beginStream: async () => {}, pushStreamDelta: () => {}, finishStream: () => {} },
+      UnifiedStreamingTtsEngine: class {},
+    },
+    './HarmonySpeechRecognizer.ets': {
+      HarmonySpeechRecognizer: class {
+        async start() {}
+        stop() {}
+        dispose() {}
+      },
+    },
+    './HarmonyCodexRealtimeAdapters.ets': {
+      HarmonyCodexRealtimeCredentialProvider: class {},
+      HarmonyCodexRealtimeHttpTransport: class {},
+      HarmonyCodexRealtimeWebSocketConnector: class {},
+    },
+    './WebRtcAudioBridge.ets': {
+      WebRtcAudioBridgeController: class {
+        setOnConnectionLost(cb) { this.onLost = cb; }
+        async createOffer() { return 'v=0\r\n'; }
+        async setRemoteAnswerAndWaitConnected() {}
+        setMuted() {}
+        close() {}
+      },
+    },
+    './VoiceCallKeepAlive.ets': {
+      acquireVoiceCallKeepAlive: async () => {},
+      voiceCallKeepAliveActive: () => true,
+      releaseVoiceCallKeepAlive: async () => {},
+      updateVoiceCallKeepAliveMuted: async () => {},
+    },
+    './VoiceCallTools.ets': {
+      claimVoiceCall: (c) => { owner = c; return true; },
+      releaseVoiceCall: (c) => { if (owner === c) owner = null; },
+      voiceCallOwnedByAnotherPage: (c) => owner !== null && owner !== c,
+    },
+  };
+
+  const controllerPath = path.join(VOICE_DIR, 'VoiceCallController.ets');
+  const mod = { exports: {} };
+  vm.runInNewContext(
+    transpile(fs.readFileSync(controllerPath, 'utf8'), controllerPath),
+    {
+      exports: mod.exports,
+      module: mod,
+      require: (spec) => {
+        if (spec in imports) return imports[spec];
+        throw new Error(`Unexpected VoiceCallController import: ${spec}`);
+      },
+      Observed: (v) => v,
+      AppStorage,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      Date,
+      Promise,
+      Set,
+      Map,
+      Error,
+      Math,
+    },
+    { filename: controllerPath },
+  );
+
+  let mutateQueue = Promise.resolve();
+  const subscribers = new Set();
+
+  const runService = {
+    snapshot: () => ({ conversation: currentConv }),
+    mutateVoiceTranscript: (_convId, update) => {
+      const p = mutateQueue.then(() => {
+        currentConv = update(currentConv);
+        return currentConv;
+      });
+      mutateQueue = p.catch(() => {});
+      return p;
+    },
+    start: (_convId, cmd) => {
+      const runId = nextId();
+      const historyNodeCount = currentConv.messageNodes.length;
+      let resolveDone;
+      const done = new Promise((r) => { resolveDone = r; });
+      const runRec = {
+        runId,
+        cmd,
+        historyNodeCount,
+        completeWithAssistantText: (text) => {
+          const msg = chatDomain.makeUIMessage('assistant', [{ type: 'text', text, metadata: null }], { modelId: 'claude-main' });
+          currentConv = {
+            ...currentConv,
+            messageNodes: [...currentConv.messageNodes, chatDomain.toMessageNode(msg)],
+          };
+          const snap = {
+            runId,
+            sending: false,
+            phase: 'completed',
+            conversation: currentConv,
+            historyNodeCount,
+            streamingTail: [],
+            liveActivity: null,
+            awaitingTools: false,
+            errorMsg: '',
+          };
+          for (const sub of subscribers) sub(snap);
+          resolveDone();
+        },
+      };
+      delegationRuns.push(runRec);
+      return { runId, done };
+    },
+    subscribe: (_convId, cb) => {
+      subscribers.add(cb);
+      return () => { subscribers.delete(cb); };
+    },
+    cancel: () => {},
+  };
+
+  const controller = new mod.exports.VoiceCallController();
+  controller.bind({
+    runService,
+    currentConversation: () => currentConv,
+    agentDisplayName: () => 'Amber',
+    agentSoulMarkdown: () => '',
+    onSyncTimeline: () => { syncCount++; },
+  });
+
+  return {
+    controller,
+    getConversation: () => currentConv,
+    flushWrites: async () => { await mutateQueue; },
+    emitServerEvent: (ev) => {
+      assert.ok(sidebandOnEvent, 'sideband must be attached');
+      sidebandOnEvent(ev);
+    },
+    triggerSidebandClose: (reason) => {
+      assert.ok(sidebandOnClose, 'sideband must be attached');
+      sidebandOnClose(reason);
+    },
+    delegationRuns,
+    delegationContextAppends,
+    advanceClockMs,
+    getSyncCount: () => syncCount,
+  };
+};
+
+test('Task 1 repro: stream of input_transcript.added deltas with varying/null itemIds + turn.done persists strictly 1 user message', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+
+    const deltas = [
+      { itemId: 'u_1', text: '我' },
+      { itemId: 'u_2', text: '到' },
+      { itemId: null, text: '家' },
+      { itemId: 'u_4', text: '了' },
+      { itemId: '', text: '进' },
+      { itemId: 'u_6', text: '屋了' },
+    ];
+    for (const d of deltas) {
+      fx.emitServerEvent({ type: 'input_transcript.added', itemId: d.itemId, text: d.text });
+    }
+    fx.emitServerEvent({ type: 'turn.done', role: 'user', transcript: '', itemId: 'turn_mismatch_99' });
+    await fx.flushWrites();
+
+    const userMsgs = fx.getConversation().messageNodes
+      .map((n) => n.messages[n.selectIndex])
+      .filter((m) => m.role === 'user');
+    assert.equal(userMsgs.length, 1);
+    assert.equal(userMsgs[0].parts[0].text, '我到家了进屋了');
+  } finally {
+    fx.controller.dispose();
+  }
+});
+
+test('Task 1 repro: output_transcript.added deltas with per-delta varying itemIds + turn.done(empty transcript) keep full assistant sentence', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+
+    fx.emitServerEvent({ type: 'output_transcript.added', itemId: 'o_1', text: '欢' });
+    fx.emitServerEvent({ type: 'output_transcript.added', itemId: 'o_2', text: '迎' });
+    fx.emitServerEvent({ type: 'output_transcript.added', itemId: 'o_3', text: '回家' });
+    fx.emitServerEvent({ type: 'turn.done', role: 'assistant', transcript: '', itemId: 'turn_a_99' });
+    await fx.flushWrites();
+
+    const assistantMsgs = fx.getConversation().messageNodes
+      .map((n) => n.messages[n.selectIndex])
+      .filter((m) => m.role === 'assistant');
+    assert.equal(assistantMsgs.length, 1);
+    assert.equal(assistantMsgs[0].parts[0].text, '欢迎回家');
+  } finally {
+    fx.controller.dispose();
+  }
+});
+
+test('Task 1 repro: unfinalized input_transcript.added deltas before assistant turn.done do not get dropped or glued to next turn', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+
+    // Turn 1: server sends input deltas but skips user turn.done and goes straight to assistant reply
+    fx.emitServerEvent({ type: 'input_transcript.added', itemId: 'u_1', text: '我到' });
+    fx.emitServerEvent({ type: 'input_transcript.added', itemId: 'u_2', text: '家了' });
+    fx.emitServerEvent({ type: 'output_transcript.added', itemId: 'a_1', text: '欢迎回家' });
+    fx.emitServerEvent({ type: 'turn.done', role: 'assistant', transcript: '欢迎回家', itemId: 'a_1' });
+
+    // Turn 2: next user utterance must not inherit Turn 1 buffer
+    fx.emitServerEvent({ type: 'input_transcript.added', itemId: 'u_3', text: '晚安' });
+    fx.emitServerEvent({ type: 'turn.done', role: 'user', transcript: '', itemId: 'u_3' });
+    await fx.flushWrites();
+
+    const userMsgs = fx.getConversation().messageNodes
+      .map((n) => n.messages[n.selectIndex])
+      .filter((m) => m.role === 'user');
+    assert.deepEqual(userMsgs.map((m) => m.parts[0].text), ['我到家了', '晚安']);
+  } finally {
+    fx.controller.dispose();
+  }
+});
+
+test('Task 2 controller: reconnect keeps same callId, accumulates turns, and hangUp emits 1 call summary while leaving delegation reply as normal bubble', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+    const firstCallId = fx.controller.activeCallId();
+    assert.ok(firstCallId.length > 0);
+
+    // Round 1: user asks -> triggers main-brain delegation
+    fx.emitServerEvent({ type: 'input_transcript.added', itemId: 'u1', text: '帮我查上海天气' });
+    fx.emitServerEvent({ type: 'delegation.created', itemId: 'del_1', target: 'client', prompt: '查上海天气' });
+    await fx.flushWrites();
+    assert.equal(fx.delegationRuns.length, 1);
+    fx.delegationRuns[0].completeWithAssistantText('明天上海多云转晴，最高 22 度。');
+    fx.emitServerEvent({ type: 'turn.done', role: 'user', transcript: '帮我查上海天气', itemId: 'u1' });
+    await fx.flushWrites();
+
+    // Simulate network drop and user tapping Retry (reconnect)
+    fx.triggerSidebandClose('network dropped');
+    assert.equal(fx.controller.phase, 'failed');
+    await fx.controller.retryCall();
+    assert.equal(fx.controller.activeCallId(), firstCallId, 'reconnect must reuse same callId');
+
+    // Round 2 after reconnect: casual spoken exchange
+    fx.emitServerEvent({ type: 'input_transcript.added', itemId: 'u2', text: '需要带伞吗' });
+    fx.emitServerEvent({ type: 'turn.done', role: 'user', transcript: '需要带伞吗', itemId: 'u2' });
+    fx.emitServerEvent({ type: 'output_transcript.added', itemId: 'a2', text: '不用带伞，降水概率很低。' });
+    fx.emitServerEvent({ type: 'turn.done', role: 'assistant', transcript: '不用带伞，降水概率很低。', itemId: 'a2' });
+    await fx.flushWrites();
+
+    // Hang up -> writes 1 summary card
+    fx.controller.hangUp();
+    await fx.flushWrites();
+    assert.equal(fx.controller.activeCallId(), '');
+
+    const msgs = fx.getConversation().messageNodes.map((n) => n.messages[n.selectIndex]);
+    const summaries = msgs.filter((m) => m.parts[0]?.metadata?.voice_call_kind === 'summary');
+    const transcripts = msgs.filter((m) => m.parts[0]?.metadata?.voice_call_kind === 'transcript');
+    const delegationReplies = msgs.filter((m) => m.role === 'assistant' && !m.parts[0]?.metadata?.voice_call_id);
+
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].parts[0].metadata.voice_call_id, firstCallId);
+    assert.equal(transcripts.length, 3);
+    assert.ok(transcripts.every((m) => m.parts[0].metadata.voice_call_id === firstCallId));
+    assert.equal(delegationReplies.length, 1);
+    assert.equal(delegationReplies[0].parts[0].text, '明天上海多云转晴，最高 22 度。');
+  } finally {
+    fx.controller.dispose();
+  }
+});

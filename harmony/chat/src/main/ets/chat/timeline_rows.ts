@@ -1,6 +1,7 @@
 import type { MessageNode } from './conversation.ts';
 import { nodeCurrentMessage, nodeRole } from './conversation.ts';
 import type { UIMessage, UIMessagePart } from './message.ts';
+import { isVoiceCallMessage } from '../voice/voice_call_record.ts';
 
 export interface ChatTimelineRow {
   nodeId: string;
@@ -31,7 +32,7 @@ const jsonSignature = (value: unknown): string => {
 
 const partSignature = (part: UIMessagePart): string => {
   switch (part.type) {
-    case 'text': return `t:${part.text}`;
+    case 'text': return part.metadata !== null ? `t:${part.text}:${jsonSignature(part.metadata)}` : `t:${part.text}`;
     case 'reasoning': return `r:${part.reasoning}:${part.finishedAt ?? ''}`;
     case 'image': return `i:${bounded(part.url)}:${jsonSignature(part.metadata)}`;
     case 'video': return `v:${bounded(part.url)}:${part.mime}`;
@@ -60,7 +61,10 @@ export const buildChatTimelineRows = (
   for (const row of previousRows) previous.set(row.nodeId, row);
   let lastAssistantIndex: number = -1;
   for (let index: number = nodes.length - 1; index >= 0; index--) {
-    if (nodeRole(nodes[index]) === 'assistant') { lastAssistantIndex = index; break; }
+    if (nodeRole(nodes[index]) === 'assistant' && !isVoiceCallMessage(nodeCurrentMessage(nodes[index]))) {
+      lastAssistantIndex = index;
+      break;
+    }
   }
   return nodes.map((node: MessageNode, index: number): ChatTimelineRow => {
     const old: ChatTimelineRow | undefined = previous.get(node.id);

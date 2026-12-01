@@ -6,9 +6,10 @@ import { ChatSmartUiSession } from '../../platform_impl/chat/ChatSmartUiSession.
 import { AgentMessageRow } from '../AgentMessageRow.ets';
 import type { AgentMessageRowHostCapabilities } from '../AgentMessageRow.ets';
 import { ChatEpisodeDivider } from './ChatEpisodeDivider.ets';
+import { VoiceCallSummaryCard } from '../voice/VoiceCallSummaryCard.ets';
 import { FONT_SANS } from '../../design/fonts.ets';
 import { ACCENT, INK3, META } from '../../design/tokens.ets';
-import type { ToolOutcomeResolution, CloudDialogueCardModel } from '@amber/chat-domain';
+import type { ToolOutcomeResolution, CloudDialogueCardModel, VoiceCallCardModel } from '@amber/chat-domain';
 type MsgRow = ChatTimelineRow;
 
 const CHAT_MESSAGE_ROW_CAPABILITIES: AgentMessageRowHostCapabilities = {
@@ -70,6 +71,7 @@ export struct ChatTimelineMessageItem {
   onLocateReplyTarget: (reply: MessageReplyTo) => boolean = (_r: MessageReplyTo): boolean => false;
   onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
   onReactionAnimationConsumed: (messageId: string) => void = (_id: string): void => {};
+  onOpenVoiceCall: (card: VoiceCallCardModel) => void = (_card: VoiceCallCardModel): void => {};
 
   @Builder
   private CompactMarker(): void {
@@ -94,6 +96,15 @@ export struct ChatTimelineMessageItem {
         title: this.item.episodeTitle,
         summary: this.item.episodeSummary,
         reason: this.item.episodeReason,
+      })
+    } else if (this.item.kind === 'voice_call' && this.item.voiceCallCard !== null) {
+      VoiceCallSummaryCard({
+        card: this.item.voiceCallCard,
+        onOpen: (): void => {
+          if (this.item.voiceCallCard !== null) {
+            this.onOpenVoiceCall(this.item.voiceCallCard);
+          }
+        },
       })
     } else {
       AgentMessageRow({

@@ -1,10 +1,11 @@
 import type {
   ChatTimelineRow, UIMessage, UIMessagePartTool, ChatEpisodeLedger, ChatEpisodeRecord,
   MessageTurnProjection, AssistantTurnRole, TurnProgressSummary,
+  VoiceCallCardModel, VoiceCallTimelineProjection,
 } from '@amber/chat-domain';
 import { MessageRowViewState } from '../../components/MessageRowViewState.ets';
 
-export type ChatTimelineItemKind = 'message' | 'compact' | 'episode';
+export type ChatTimelineItemKind = 'message' | 'compact' | 'episode' | 'voice_call';
 
 @Observed
 export class ChatTimelineItem {
@@ -36,6 +37,7 @@ export class ChatTimelineItem {
   tailTurnReasoning: string[] = [];
   standaloneToolIds: string[] = [];
   isNewEntrance: boolean = false;
+  voiceCallCard: VoiceCallCardModel | null = null;
   readonly viewState: MessageRowViewState;
 
   constructor(key: string, kind: ChatTimelineItemKind, row: ChatTimelineRow,
@@ -70,6 +72,12 @@ export class ChatTimelineItem {
     if (this.episodeTitle !== ep.title) this.episodeTitle = ep.title;
     if (this.episodeSummary !== ep.summary) this.episodeSummary = ep.summary;
     if (this.episodeReason !== ep.reason) this.episodeReason = ep.reason;
+  }
+
+  updateVoiceCallCard(card: VoiceCallCardModel): void {
+    if (this.voiceCallCard === null || this.voiceCallCard.signature !== card.signature) {
+      this.voiceCallCard = card;
+    }
   }
 
   updateTurn(proj: MessageTurnProjection): void {
@@ -184,7 +192,8 @@ export class ChatTimelineDataSource implements IDataSource {
     regenNodeId: string, compactCount: (messageId: string) => number,
     episodeLedger?: ChatEpisodeLedger | null,
     projectTurns?: (messages: UIMessage[], streamingIds: ReadonlySet<string>, boundaryIds: ReadonlySet<string>) => MessageTurnProjection[],
-    activeStreamingMessageIds?: ReadonlySet<string>): void {
+    activeStreamingMessageIds?: ReadonlySet<string>,
+    projectVoiceCalls?: (messages: UIMessage[]) => VoiceCallTimelineProjection): void {
     const hadItems: boolean = this.items.length > 0;
     const episodesByAfterId: Map<string, ChatEpisodeRecord[]> = new Map<string, ChatEpisodeRecord[]>();
     const boundaryIds: Set<string> = new Set<string>();
@@ -196,6 +205,11 @@ export class ChatTimelineDataSource implements IDataSource {
         episodesByAfterId.set(ep.afterMessageId, list);
       }
     }
+
+    const rowMessages: UIMessage[] = rows.map((row: ChatTimelineRow): UIMessage =>
+      regenTail !== null && row.nodeId === regenNodeId ? regenTail as UIMessage : row.message);
+    const voiceProjection: VoiceCallTimelineProjection | null = projectVoiceCalls !== undefined
+      ? projectVoiceCalls(rowMessages) : null;
 
     const next: ChatTimelineItem[] = [];
     const positions: Map<string, number> = new Map<string, number>();
@@ -213,16 +227,28 @@ export class ChatTimelineDataSource implements IDataSource {
     for (let index: number = 0; index < rows.length; index++) {
       const row: ChatTimelineRow = rows[index];
       const regenerating: boolean = regenTail !== null && row.nodeId === regenNodeId;
-      const message: UIMessage = regenerating ? regenTail as UIMessage : row.message;
-      const isUnfinished: boolean = message.finishedAt === null || message.finishedAt === undefined || message.finishedAt.length === 0;
-      const rowStreaming: boolean = regenerating ||
-        (activeStreamingMessageIds !== undefined && activeStreamingMessageIds.has(message.id) && isUnfinished);
-      if (rowStreaming) streamingIds.add(message.id);
+      const message: UIMessage = rowMessages[index];
+      const isHiddenVoiceRow: boolean = voiceProjection !== null && voiceProjection.hiddenIndices.has(index);
       const count: number = compactCount(row.message.id);
-      positions.set(message.id, next.length);
-      const msgKey: string = `message:${message.id}`;
-      const isTailNew: boolean = hadItems && lastKnownRowIndex >= 0 && index > lastKnownRowIndex && !this.byKey.has(msgKey);
-      next.push(this.itemFor(msgKey, 'message', row, message, rowStreaming, count, index, isTailNew));
+
+      if (!isHiddenVoiceRow) {
+        const isUnfinished: boolean = message.finishedAt === null || message.finishedAt === undefined || message.finishedAt.length === 0;
+        const rowStreaming: boolean = regenerating ||
+          (activeStreamingMessageIds !== undefined && activeStreamingMessageIds.has(message.id) && isUnfinished);
+        if (rowStreaming) streamingIds.add(message.id);
+        positions.set(message.id, next.length);
+        const msgKey: string = `message:${message.id}`;
+        const isTailNew: boolean = hadItems && lastKnownRowIndex >= 0 && index > lastKnownRowIndex && !this.byKey.has(msgKey);
+        next.push(this.itemFor(msgKey, 'message', row, message, rowStreaming, count, index, isTailNew));
+      } else {
+        const voiceCard: VoiceCallCardModel | undefined = voiceProjection?.cardsByIndex.get(index);
+        if (voiceCard !== undefined) {
+          const cardItem: ChatTimelineItem = this.itemFor(
+            `voice_call:${voiceCard.callId}`, 'voice_call', row, message, false, 0, index);
+          cardItem.updateVoiceCallCard(voiceCard);
+          next.push(cardItem);
+        }
+      }
       if (count > 0) {
         next.push(this.itemFor(`compact:${row.message.id}`, 'compact', row,
           row.message, false, count, index));
@@ -239,6 +265,9 @@ export class ChatTimelineDataSource implements IDataSource {
     if (regenTail !== null) streamingIds.add(regenTail.id);
     for (let index: number = 0; index < streamingTail.length; index++) {
       const message: UIMessage = streamingTail[index];
+      if (projectVoiceCalls !== undefined && projectVoiceCalls([message]).hiddenIndices.size > 0) {
+        continue;
+      }
       streamingIds.add(message.id);
       const existingIndex: number | undefined = positions.get(message.id);
       if (existingIndex !== undefined) {

@@ -1811,3 +1811,19 @@ export type {
   CodexRealtimeWebSocketConnector, CodexRealtimeCredentialProvider,
   CodexRealtimeSignalingClientDeps,
 } from './voice/codex_realtime_protocol.ts';
+
+export {
+  VOICE_CALL_ID_METADATA_KEY, VOICE_CALL_KIND_METADATA_KEY,
+  VOICE_CALL_DURATION_SEC_METADATA_KEY, VOICE_CALL_ENGINE_MODE_METADATA_KEY,
+  VOICE_CALL_STARTED_AT_METADATA_KEY, VOICE_CALL_ENDED_AT_METADATA_KEY,
+  makeVoiceCallTranscriptMetadata, makeVoiceCallSummaryMetadata, makeVoiceCallSummaryText,
+  tagVoiceCallTranscriptParts, readVoiceCallMeta,
+  isVoiceCallTranscriptMessage, isVoiceCallSummaryMessage, isVoiceCallMessage,
+  isVoiceCallPureSpokenAssistantMessage,
+  computeVoiceCallTurnCount, buildVoiceCallPreviewLines, formatVoiceCallEntryTime,
+  buildVoiceCallTranscriptEntriesForCall, projectVoiceCallTimeline,
+} from './voice/voice_call_record.ts';
+export type {
+  VoiceCallMessageKind, VoiceCallMessageMeta, VoiceCallSummaryMetaInput,
+  VoiceCallTranscriptEntry, VoiceCallCardModel, VoiceCallTimelineProjection,
+} from './voice/voice_call_record.ts';

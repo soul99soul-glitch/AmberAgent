@@ -33,6 +33,7 @@ import type {
   VisionModelHealth, VisionProbeDeps, ProviderModel, ProviderSetting, SandboxActivityUiState,
   InteractiveTurnRunResult, ChatTimelineRow, SmartUiDocument, SmartUiDraftSource, SmartUiScalar,
   SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft, SpecialistBot,
+  VoiceCallCardModel, VoiceCallTranscriptEntry,
 } from '@amber/chat-domain';
 import {
   currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
@@ -50,6 +51,7 @@ import {
   appendSmartUiDraft, appendSmartUiContinuation, isExplicitSmartUiContinuation,
   buildCloudSuggestionContext, runContextAwareSuggestions,
   buildComposerReplyDraft, findLoadedMessageIndexByReplyTo,
+  buildVoiceCallTranscriptEntriesForCall, computeVoiceCallTurnCount,
 } from '@amber/chat-domain';
 import type { MiniAppSetting } from '@amber/chat-domain';
 import type { ConversationRecap, ConversationRecapNode, RecapState } from '@amber/chat-domain';
@@ -221,6 +223,7 @@ import {
 import { VoiceCallController } from '../platform_impl/voice/VoiceCallController.ets';
 import { setVoiceCallPageVisible, startVisibleVoiceCall, voiceCallOwnedByAnotherPage } from '../platform_impl/voice/VoiceCallTools.ets';
 import { VoiceWebRtcBridgeHost } from '../platform_impl/voice/WebRtcAudioBridge.ets';
+import { VoiceCallTranscriptSheet } from '../components/voice/VoiceCallTranscriptSheet.ets';
 import { sharedUnifiedTtsEngine } from '../platform_impl/voice/UnifiedStreamingTtsEngine.ets';
 
 // D-122:沙盒 sheet 代码块底色(设置面 ROW 惯例同值)
@@ -315,6 +318,8 @@ struct ChatPage {
   @State @Watch('syncTopBarMood') timeline: ChatTimelineSession = new ChatTimelineSession();
   @State smartUi: ChatSmartUiSession = new ChatSmartUiSession();
   @State voiceCall: VoiceCallController = new VoiceCallController();
+  @State voiceCallSheetOpen: boolean = false;
+  @State selectedVoiceCallCard: VoiceCallCardModel | null = null;
   private pendingVoiceCallConversationId: string = '';
   private pendingVoiceCallAllowsPermissionPrompt: boolean = false;
   // D-087:任务模型选择快照(compress/title/suggestion;aboutToAppear 异步加载,
@@ -865,6 +870,8 @@ struct ChatPage {
       statusBarHeight: (): number => this.statusBarHeight,
       activeArtifactInteraction: (): string => this.activeArtifactInteraction,
       compactBoundaryCount: (id: string): number => this.modelContext.compactBoundaryCount(id),
+      activeVoiceCallId: (): string => this.voiceCall.activeCallId(),
+      agentDisplayName: (): string => this.activeAgentDisplayName(),
     };
     this.timeline.start(this.getUIContext(), getChatRepository(), timelinePorts);
     this.timeline.setActiveStreamingMessageIdsProvider((): ReadonlySet<string> => {
@@ -1447,7 +1454,7 @@ struct ChatPage {
 
   private hasOverlaySheetOpen(): boolean {
     return !this.pageVisible || this.embodimentSheetOpen || this.botEditorOpen
-      || this.turnStepsSheetOpen
+      || this.turnStepsSheetOpen || this.voiceCallSheetOpen
       || this.presentation.recapOpen
       || this.modelContext.modelMenuOpen || this.modelContext.compactSummaryOpen
       || this.drawer.drawerOpen
@@ -1792,6 +1799,44 @@ struct ChatPage {
     .backgroundColor(BG)
   }
 
+  private openVoiceCallSheet(card: VoiceCallCardModel): void {
+    let resolvedCard: VoiceCallCardModel = card;
+    const conv: Conversation | null = this.presentation.conversation;
+    if (conv !== null) {
+      const fullEntries: VoiceCallTranscriptEntry[] = buildVoiceCallTranscriptEntriesForCall(
+        currentMessages(conv), card.callId);
+      if (fullEntries.length > card.entries.length) {
+        resolvedCard = {
+          callId: card.callId,
+          durationSeconds: card.durationSeconds,
+          engineMode: card.engineMode,
+          startedAt: card.startedAt,
+          endedAt: card.endedAt,
+          turnCount: computeVoiceCallTurnCount(fullEntries),
+          previewLines: card.previewLines,
+          entries: fullEntries,
+          signature: card.signature,
+        };
+      }
+    }
+    this.selectedVoiceCallCard = resolvedCard;
+    this.voiceCallSheetOpen = true;
+  }
+
+  @Builder
+  VoiceCallDetailSheet(): void {
+    if (this.selectedVoiceCallCard !== null) {
+      VoiceCallTranscriptSheet({
+        card: this.selectedVoiceCallCard,
+        agentDisplayName: this.activeAgentDisplayName(),
+        onClose: (): void => {
+          this.voiceCallSheetOpen = false;
+          this.selectedVoiceCallCard = null;
+        },
+      })
+    }
+  }
+
   // SandboxActivitySheet(:1113+;web 预览路径 = webview 子系统未移植 P1)
   //   头部 :796-870 + 工具内容 :873-899 + 代码块 :1070-1110
   private currentSmartUiMessages(): UIMessage[] {
@@ -2112,6 +2157,20 @@ struct ChatPage {
         },
       })
 
+    Column() {}
+      .width(0).height(0)
+      .hitTestBehavior(HitTestMode.None)
+      .bindSheet(this.voiceCallSheetOpen, this.VoiceCallDetailSheet(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: BG,
+        onDisappear: (): void => {
+          this.voiceCallSheetOpen = false;
+          this.selectedVoiceCallCard = null;
+        },
+      })
+
   }
 
   @Builder
@@ -2212,6 +2271,7 @@ struct ChatPage {
         onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.handleLocateReplyTarget(reply),
         onToggleUserReaction: (row: MsgRow, emoji: string | null): void => { this.handleToggleMessageReaction(row, emoji); },
         onReactionAnimationConsumed: (messageId: string): void => { this.cloudDialogue.clearAnimatedReaction(messageId); },
+        onOpenVoiceCall: (card: VoiceCallCardModel): void => { this.openVoiceCallSheet(card); },
       })
 
       // 空状态 hero：居中于消息舞台上，顶栏已展示形象徽章，此处不再重复渲染第二枚头像

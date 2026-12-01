@@ -4,6 +4,7 @@
 import type { JsonObject } from './json.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartText } from './message.ts';
 import { makeUIMessage } from './message.ts';
+import { isVoiceCallSummaryMessage } from '../voice/voice_call_record.ts';
 
 export type InboundTurnRoute = 'stop' | 'status' | 'steer' | 'independent';
 
@@ -444,7 +445,8 @@ const mergePlainMessageParts = (left: UIMessagePart[], right: UIMessagePart[]): 
 // 规范发往 provider 的消息序列，避免即时插话/思考期抢占/即时确认气泡导致同角色连续消息破坏协议交替。
 // 绝不改写含工具调用的消息，以保持 tool_call / tool_result 严格配对。
 export const normalizeProviderMessages = (messages: UIMessage[]): UIMessage[] => {
-  const nonEmpty: UIMessage[] = messages.filter((m: UIMessage): boolean => m.parts.length > 0);
+  const nonEmpty: UIMessage[] = messages.filter((m: UIMessage): boolean =>
+    m.parts.length > 0 && !isVoiceCallSummaryMessage(m));
   const filtered: UIMessage[] = [];
   for (let i: number = 0; i < nonEmpty.length; i++) {
     const current: UIMessage = nonEmpty[i];

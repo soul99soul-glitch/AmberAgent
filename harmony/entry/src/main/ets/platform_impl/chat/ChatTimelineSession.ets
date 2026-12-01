@@ -1,8 +1,8 @@
 import { window, KeyboardAvoidMode, LengthMetrics } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { Conversation, ConversationRepository, MessageNode, UIMessage, ChatTimelineRow, ConversationTimelineLoadState, FollowMode, ChatEpisodeLedger, MessageTurnProjection } from '@amber/chat-domain';
-import { buildChatTimelineRows, createInitialTimelineLoadState, applyTailWindow, beginLoadOlder, applyOlderPage, canLoadOlder, coversIndex, nextOlderPageOffset, mergeOlderNodes, isCloseEnoughToBottom, FOLLOW_BOTTOM_TOLERANCE_VP, transitionOnUserScroll, transitionOnStreamUpdate, transitionOnGenerateEnd, transitionOnJumpToBottom, shouldScrollOnStreamUpdate, shouldScrollOnAppend, projectAssistantTurns } from '@amber/chat-domain';
+import type { Conversation, ConversationRepository, MessageNode, UIMessage, ChatTimelineRow, ConversationTimelineLoadState, FollowMode, ChatEpisodeLedger, MessageTurnProjection, VoiceCallTimelineProjection } from '@amber/chat-domain';
+import { buildChatTimelineRows, createInitialTimelineLoadState, applyTailWindow, beginLoadOlder, applyOlderPage, canLoadOlder, coversIndex, nextOlderPageOffset, mergeOlderNodes, isCloseEnoughToBottom, FOLLOW_BOTTOM_TOLERANCE_VP, transitionOnUserScroll, transitionOnStreamUpdate, transitionOnGenerateEnd, transitionOnJumpToBottom, shouldScrollOnStreamUpdate, shouldScrollOnAppend, projectAssistantTurns, projectVoiceCallTimeline } from '@amber/chat-domain';
 import { NativeTimelineFollow } from '../../components/NativeTimelineFollow.ets';
 import { ChatTimelineDataSource } from './ChatTimelineDataSource.ets';
 const HILOG_DOMAIN: number = 0x0001;
@@ -29,6 +29,8 @@ export interface ChatTimelineCallbacks {
   activeStreamingMessageIds?: () => ReadonlySet<string>;
   personaHeadlines?: () => Map<string, string>;
   waitingHeadline?: () => string;
+  activeVoiceCallId?: () => string;
+  agentDisplayName?: () => string;
 }
 
 interface TimelinePrependAnchor {
@@ -111,13 +113,19 @@ export class ChatTimelineSession {
     const activeStreamingIds: ReadonlySet<string> | undefined = this.activeStreamingIdsProvider !== null
       ? this.activeStreamingIdsProvider()
       : (this.callbacks?.activeStreamingMessageIds !== undefined ? this.callbacks.activeStreamingMessageIds() : undefined);
+    const activeVoiceCallId: string = this.callbacks?.activeVoiceCallId !== undefined
+      ? this.callbacks.activeVoiceCallId() : '';
+    const agentName: string = this.callbacks?.agentDisplayName !== undefined
+      ? this.callbacks.agentDisplayName() : 'Amber';
     this.dataSource.sync(this.rows, this.streamingTail, this.regenTail,
       this.callbacks?.currentRegenNodeId?.() ?? '',
       (messageId: string): number => this.compactBoundaryCount(messageId),
       ledger, (messages: UIMessage[], streamingIds: ReadonlySet<string>,
         boundaryIds: ReadonlySet<string>): MessageTurnProjection[] =>
         projectAssistantTurns(messages, streamingIds, boundaryIds, this.callbacks?.personaHeadlines?.()),
-      activeStreamingIds);
+      activeStreamingIds,
+      (messages: UIMessage[]): VoiceCallTimelineProjection =>
+        projectVoiceCallTimeline(messages, activeVoiceCallId, agentName));
   }
 
   private loaderItemCount(): number {
