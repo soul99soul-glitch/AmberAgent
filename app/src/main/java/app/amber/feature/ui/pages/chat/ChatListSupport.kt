@@ -58,6 +58,7 @@ private fun List<UIMessageAnnotation>.compactRenderToken(): String {
             is UIMessageAnnotation.LiveInterjection -> "interjection:${annotation.kind}:${annotation.targetTaskId}"
             is UIMessageAnnotation.DialogueHostSource -> "host:${annotation.host}"
             is UIMessageAnnotation.VirtualScreenHandoff -> "screen_handoff:${annotation.sourceRunId}:${annotation.outcome}"
+            is UIMessageAnnotation.VoiceDelegation -> "voice_delegation:${annotation.delegationItemId}"
         }
     }.hashCode()
     return "$size:$annotationToken"

@@ -750,7 +750,13 @@ internal fun ChatPageScaffold(
                     override fun calculateBottomPadding() = innerPadding.calculateBottomPadding()
                 }
             }
-            val composerBackdropColor = app.amber.feature.ui.theme.LocalAmberTokens.current.bg
+            val voiceCallActiveOnConversation = voiceCallState.phase.keepsCallSurfaceVisible &&
+                (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
+            val composerBackdropColor = if (voiceCallActiveOnConversation) {
+                Color.Transparent
+            } else {
+                app.amber.feature.ui.theme.LocalAmberTokens.current.bg
+            }
             ChatImeStageLayout(
                 imeController = imeController,
                 backdropColor = composerBackdropColor,
@@ -911,15 +917,11 @@ internal fun ChatPageScaffold(
                             onJumpTargetConsumed = { jumpTarget = null },
                             timelineHighlight = timelineHighlight,
                         )
-                        if (voiceCallState.phase.keepsCallSurfaceVisible &&
-                            (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
-                        ) {
+                        if (voiceCallActiveOnConversation) {
                             app.amber.feature.voice.VoiceCallTimelineBottomGlow(
                                 phase = voiceCallState.phase,
                                 isMuted = voiceCallState.isMuted,
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = innerPadding.calculateBottomPadding()),
+                                modifier = Modifier.align(Alignment.BottomCenter),
                             )
                         }
                     }

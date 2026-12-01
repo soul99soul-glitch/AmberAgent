@@ -5,6 +5,8 @@ import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.isVirtualScreenHandoffTrigger
+import app.amber.ai.ui.isVoiceDelegationTrigger
 import app.amber.ai.ui.UIMessagePart
 import app.amber.common.http.await
 import app.amber.core.ai.stripAssistantBubbleSplitMarkers
@@ -148,6 +150,11 @@ data class CodexRealtimeCallCreationResult(
     val credentials: CodexRealtimeCredentials,
 )
 
+enum class CodexRealtimeContextAppendChannel(val wireValue: String) {
+    SPEAKABLE("speakable"),
+    COMMENTARY("commentary"),
+}
+
 sealed class CodexRealtimeServerEvent {
     enum class TurnRole { USER, ASSISTANT, UNKNOWN }
 
@@ -156,6 +163,7 @@ sealed class CodexRealtimeServerEvent {
     data class InputTranscriptAdded(val itemId: String?, val text: String) : CodexRealtimeServerEvent()
     data class OutputTranscriptAdded(val itemId: String?, val text: String) : CodexRealtimeServerEvent()
     data class TurnDone(val role: TurnRole, val transcript: String, val itemId: String?) : CodexRealtimeServerEvent()
+    data object ResponseDone : CodexRealtimeServerEvent()
     data class DelegationCreated(val itemId: String, val target: String, val prompt: String) : CodexRealtimeServerEvent()
     data class Error(val code: String?, val message: String) : CodexRealtimeServerEvent()
     data class Unknown(val type: String) : CodexRealtimeServerEvent()
@@ -482,13 +490,14 @@ object CodexRealtimeWireProtocol {
                     ?: obj["item_id"]?.jsonPrimitive?.contentOrNull
                 CodexRealtimeServerEvent.TurnDone(role, transcript, itemId)
             }
+            "response.done" -> CodexRealtimeServerEvent.ResponseDone
             "delegation.created" -> {
                 val item = (obj["item"] as? JsonObject) ?: obj
                 val itemType = item["type"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.ROOT)
                 val target = (item["target"]?.jsonPrimitive?.contentOrNull
                     ?: obj["target"]?.jsonPrimitive?.contentOrNull
                     ?: "").lowercase(Locale.ROOT)
-                if ((itemType != null && itemType != "delegation") || target != "client") {
+                if ((item !== obj && itemType != null && itemType != "delegation") || target != "client") {
                     return CodexRealtimeServerEvent.Unknown(type)
                 }
                 val itemId = (item["id"]?.jsonPrimitive?.contentOrNull
@@ -528,27 +537,86 @@ object CodexRealtimeWireProtocol {
     fun makeDelegationContextAppendPayloads(
         delegationItemId: String,
         text: String,
+        channel: CodexRealtimeContextAppendChannel? = null,
         maxChunkBytes: Int = CodexRealtimeConstants.MAX_CONTEXT_CHUNK_BYTES,
     ): List<String> = CodexRealtimeTextChunker.chunkUtf8(text, maxChunkBytes).map { chunk ->
         buildJsonObject {
-            put("type", "delegation.context_append")
+            put("type", "delegation.context.append")
             put("delegation_item_id", delegationItemId)
-            put("text", chunk)
+            if (channel != null) {
+                put("channel", channel.wireValue)
+            }
+            put(
+                "content",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("type", "input_text")
+                            put("text", chunk)
+                        }
+                    )
+                },
+            )
         }.toString()
     }
 
     fun makeSessionContextAppendPayloads(
         text: String,
+        channel: CodexRealtimeContextAppendChannel? = null,
         maxChunkBytes: Int = CodexRealtimeConstants.MAX_CONTEXT_CHUNK_BYTES,
     ): List<String> = CodexRealtimeTextChunker.chunkUtf8(text, maxChunkBytes).map { chunk ->
         buildJsonObject {
-            put("type", "session.context_append")
-            put("text", chunk)
+            put("type", "session.context.append")
+            if (channel != null) {
+                put("channel", channel.wireValue)
+            }
+            put(
+                "content",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("type", "input_text")
+                            put("text", chunk)
+                        }
+                    )
+                },
+            )
         }.toString()
     }
 
     fun makeSessionClosePayload(): String =
         buildJsonObject { put("type", "session.close") }.toString()
+}
+
+object CodexRealtimeErrorLocalizer {
+    private val cjkRegex = Regex("[\\u4E00-\\u9FFF]")
+
+    fun localizeServerError(code: String?, rawMessage: String?): String {
+        val normalizedCode = code?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val raw = rawMessage?.trim().orEmpty()
+        val lowered = raw.lowercase(Locale.ROOT)
+
+        return when {
+            normalizedCode.contains("rate_limit") || lowered.contains("rate limit") || lowered.contains("too many requests") ->
+                "实时语音请求过于频繁，请稍后再试。"
+            normalizedCode.contains("quota") || lowered.contains("quota") ->
+                "当前账号实时语音额度不足，请稍后重试或切回全能模式。"
+            normalizedCode.contains("auth") || lowered.contains("unauthorized") || lowered.contains("authentication") ->
+                "ChatGPT 语音通道登录已失效，请前往设置重新登录。"
+            lowered.contains("invalid value") || lowered.contains("supported values") ||
+                lowered.contains("unknown_parameter") || lowered.contains("missing required") ||
+                normalizedCode.contains("invalid_request") ->
+                "实时语音协议同步失败，请重试。"
+            lowered.contains("session") && (lowered.contains("expired") || lowered.contains("closed") || lowered.contains("not found")) ->
+                "当前语音会话已失效，请挂断后重新拨打。"
+            lowered.contains("timeout") || lowered.contains("timed out") ->
+                "实时语音响应超时，请稍后再试。"
+            raw.isNotEmpty() && cjkRegex.containsMatchIn(raw) && !lowered.contains("invalid value") ->
+                raw.take(120)
+            else ->
+                "实时语音服务暂时异常，请稍后再试。"
+        }
+    }
 }
 
 // ---- Testable Seams ----
@@ -846,17 +914,31 @@ class CodexRealtimeSignalingClient(
         )
     }
 
-    suspend fun sendDelegationContextAppend(delegationItemId: String, text: String) {
+    suspend fun sendDelegationContextAppend(
+        delegationItemId: String,
+        text: String,
+        channel: CodexRealtimeContextAppendChannel? = null,
+    ) {
         val socket = mutex.withLock { activeSocket } ?: throw CodexRealtimeException.SidebandNotConnected()
-        val payloads = CodexRealtimeWireProtocol.makeDelegationContextAppendPayloads(delegationItemId, text)
+        val payloads = CodexRealtimeWireProtocol.makeDelegationContextAppendPayloads(
+            delegationItemId = delegationItemId,
+            text = text,
+            channel = channel,
+        )
         for (payload in payloads) {
             socket.sendText(payload)
         }
     }
 
-    suspend fun sendSessionContextAppend(text: String) {
+    suspend fun sendSessionContextAppend(
+        text: String,
+        channel: CodexRealtimeContextAppendChannel? = null,
+    ) {
         val socket = mutex.withLock { activeSocket } ?: throw CodexRealtimeException.SidebandNotConnected()
-        val payloads = CodexRealtimeWireProtocol.makeSessionContextAppendPayloads(text)
+        val payloads = CodexRealtimeWireProtocol.makeSessionContextAppendPayloads(
+            text = text,
+            channel = channel,
+        )
         for (payload in payloads) {
             socket.sendText(payload)
         }
@@ -936,6 +1018,18 @@ class CodexRealtimeSignalingClient(
 }
 
 object CodexRealtimePromptBuilder {
+    private const val END_CALL_DELEGATION = "voice_call(action=\"end\")"
+    private const val STATUS_CALL_DELEGATION = "voice_call(action=\"status\")"
+    private const val START_CALL_DELEGATION = "voice_call(action=\"start\")"
+
+    internal fun localVoiceControlPrompt(prompt: String): String? = when (prompt.trim()) {
+        END_CALL_DELEGATION ->
+            "用户明确要结束这次通话，极速语音已在道别。立即调用 voice_call 的 end 动作，保持默认等待播放，只反馈执行结果。"
+        STATUS_CALL_DELEGATION -> "请用 voice_call 的 status 动作检查本机语音通话状态。"
+        START_CALL_DELEGATION -> "用户明确要求语音通话，请用 voice_call 的 start 动作检查或发起本机通话。"
+        else -> null
+    }
+
     fun buildInstructions(agentName: String, soulMarkdown: String? = null): String {
         val name = agentName.trim().ifEmpty { "Amber" }
         val sections = mutableListOf(
@@ -944,8 +1038,11 @@ object CodexRealtimePromptBuilder {
             """
             【主脑委派规则】
             - 日常闲聊、快速问答、追问澄清请直接自然口语回答。
-            - 当用户需要查询联网信息、查看或记录个人记忆、操作日程/待办/工作区文件、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具。
-            - 委派执行期间可先用 1 句简短自然的话安抚对方；收到 `delegation.context_append` 核实结果后，用 1–3 句口语提炼重点播报，不要编造未核实的细节。
+            - 用户明确说“挂了吧”“拜拜”“先这样”或“结束通话”时，先简短自然地道别，并立即发起 client 委派，内容只写 ${END_CALL_DELEGATION}，由 Amber 主脑在播完后挂断。不要声称已经挂断，也无需再播报挂断委派的结果。
+            - 用户问通话状态时委派 ${STATUS_CALL_DELEGATION}。只有用户明确要求或同意语音通话时才委派 ${START_CALL_DELEGATION}。
+            - 当用户需要查询联网信息、查看或记录个人记忆、操作虚拟屏/手机应用/日程/待办/工作区文件、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具。
+            - 委派执行期间最多用 1 句简短自然的话安抚对方；在收到主脑回传的核实结果前，绝对不要假装正在看屏幕、不要编造进度或臆测内容。
+            - 收到主脑回传的结果后，立即用 1–3 句自然口语提炼重点播报；如果主脑提示权限未开启（如无障碍未打开）、需要屏幕确认或执行失败，必须第一时间据实告诉用户并提醒按文字记录中的步骤处理。
             """.trimIndent(),
         )
         val soul = soulMarkdown?.trim().orEmpty()
@@ -964,6 +1061,7 @@ object CodexRealtimePromptBuilder {
         var usedChars = 0
 
         for (message in messages.asReversed()) {
+            if (message.isVoiceDelegationTrigger || message.isVirtualScreenHandoffTrigger) continue
             if (collected.size >= maxMessages) break
             val role = when (message.role) {
                 MessageRole.USER -> CodexRealtimeInitialItem.Role.USER

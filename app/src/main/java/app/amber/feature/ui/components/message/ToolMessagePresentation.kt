@@ -27,6 +27,8 @@ import com.composables.icons.lucide.Wrench
 import app.amber.agent.R
 import app.amber.core.ai.mcp.McpToolNamespace
 import app.amber.core.utils.jsonPrimitiveOrNull
+import app.amber.feature.runtime.voiceCallTitleResource
+import app.amber.feature.tools.VOICE_CALL_TOOL_NAME
 
 internal object ToolNames {
     const val MEMORY = "memory_tool"
@@ -370,6 +372,7 @@ internal fun toolDisplayTitle(
     val fileLabel = stringResource(R.string.chat_message_tool_kind_file)
 
     return when (toolName) {
+    VOICE_CALL_TOOL_NAME -> stringResource(voiceCallTitleResource(arguments.getStringContent("action")))
     // P2-06: the approval capsule shows the target memory id, scope and
     // revision the write is bound to (来源/目标 scope/版本), reusing the
     // existing approval card with the minimal title change.

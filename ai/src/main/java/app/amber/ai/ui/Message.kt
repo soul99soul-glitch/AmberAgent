@@ -790,6 +790,17 @@ sealed class UIMessageAnnotation {
         val title: String = "",
         val outcome: String = "completed",
     ) : UIMessageAnnotation()
+
+    /**
+     * Marks an internal user trigger created when Codex Realtime delegates a tool/reasoning
+     * task to Amber's local main brain. Hidden from the visible chat timeline so the user's
+     * spoken bubble is not duplicated by a synthetic delegation prompt bubble.
+     */
+    @Serializable
+    @SerialName("voice_delegation")
+    data class VoiceDelegation(
+        val delegationItemId: String = "",
+    ) : UIMessageAnnotation()
 }
 
 /** True when this message is a timeline-only live-interjection auxiliary message. */
@@ -799,6 +810,10 @@ val UIMessage.isEphemeralInterjectionMessage: Boolean
 /** True when this message is an internal virtual-screen completion handoff trigger. */
 val UIMessage.isVirtualScreenHandoffTrigger: Boolean
     get() = role == MessageRole.USER && annotations.any { it is UIMessageAnnotation.VirtualScreenHandoff }
+
+/** True when this message is an internal voice-call main-brain delegation trigger. */
+val UIMessage.isVoiceDelegationTrigger: Boolean
+    get() = role == MessageRole.USER && annotations.any { it is UIMessageAnnotation.VoiceDelegation }
 
 /** Normalized remote dialogue host source ("cloud" or "mac") when present, else null for local. */
 val UIMessage.dialogueHostSource: String?

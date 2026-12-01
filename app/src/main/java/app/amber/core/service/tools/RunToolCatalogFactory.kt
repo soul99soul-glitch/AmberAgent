@@ -59,9 +59,11 @@ import app.amber.feature.tools.SSH_PROFILE_WRITE_TOOL_NAMES
 import app.amber.feature.tools.SubAgentTools
 import app.amber.feature.tools.ToolProfileFilter
 import app.amber.feature.tools.ToolRegistry
+import app.amber.feature.tools.VOICE_CALL_TOOL_NAME
 import app.amber.feature.tools.createToolSearchTool
 import app.amber.feature.ui.subagent.AppSubAgentDisplayLocalizer
 import app.amber.feature.ui.theme.ThemePackageManager
+import app.amber.feature.voice.VoiceCallSessionManager
 import app.amber.feature.workspace.WorkspaceManager
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.Json
@@ -102,6 +104,7 @@ class RunToolCatalogFactory(
     private val themePackageManager: ThemePackageManager? = null,
     private val jevToolSemanticSearch: JevToolSemanticSearch? = null,
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
+    private val voiceCallManager: () -> VoiceCallSessionManager,
 ) {
     fun createDebugRunTools(settings: Settings): List<Tool> =
         createRunTools(settings, null, casAuditEnabled = false)
@@ -322,6 +325,7 @@ class RunToolCatalogFactory(
                     ).tools()
                 )
                 addAll(conversationQueueTools)
+                add(voiceCallManager().toolForConversation(conversationId))
             }
             // P4-03: persistent JS cells (default OFF; first-version scope is
             // debug/advanced users). The tools are only exposed when the
@@ -348,7 +352,8 @@ class RunToolCatalogFactory(
             REACT_TO_MESSAGE_TOOL_NAME +
             BOT_COLLABORATION_TOOL_NAMES +
             PERSONAL_TODO_TOOL_NAMES +
-            LEAVE_NOTE_TOOL_NAME
+            LEAVE_NOTE_TOOL_NAME +
+            VOICE_CALL_TOOL_NAME
         val subAgentCatalogTools = profiledRawTools.filterNot { it.name in subAgentExcludedTools }
         val subAgentParentTools = baseTools.filterNot { it.name in subAgentExcludedTools }
         val subAgentRawTools = if (conversationId != null && settings.agentRuntime.subAgent.enabled) {

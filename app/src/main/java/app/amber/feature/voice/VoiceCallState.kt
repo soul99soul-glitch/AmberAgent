@@ -224,6 +224,9 @@ data class VoiceCallTransportCallbacks(
     val onAudioLevelsChanged: ((inputLevel: Float, outputLevel: Float) -> Unit)? = null,
     val onAudioRouteChanged: ((VoiceAudioRoute) -> Unit)? = null,
     val onConnectionClosed: ((String) -> Unit)? = null,
+    val onDelegationStarted: ((itemId: String) -> Unit)? = null,
+    val onDelegationFinished: ((itemId: String, producedVisibleTimelineReply: Boolean) -> Unit)? = null,
+    val onRealtimeOutputFinished: (() -> Unit)? = null,
 )
 
 interface VoiceCallTransport {
@@ -237,7 +240,7 @@ interface VoiceCallTransport {
     fun setRemoteVolume(value: Double) {}
     fun toggleSpeakerRoute() {}
     fun cancelCurrentTurn()
-    fun stop()
+    fun stop(cancelMainBrainTurn: Boolean = true)
 }
 
 object VoiceCallSummaryFormatter {

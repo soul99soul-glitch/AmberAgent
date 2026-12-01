@@ -1,5 +1,6 @@
 package app.amber.feature.voice
 
+import android.content.pm.ServiceInfo
 import app.amber.ai.provider.OpenAIAuthMode
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthTokens
@@ -224,5 +225,101 @@ class VoiceTtsAndCallPolicyTest {
         assertFalse(VoiceCallRuntimeRegistry.isActive("conv-2"))
         VoiceCallRuntimeRegistry.deactivate("conv-1")
         assertFalse(VoiceCallRuntimeRegistry.isActive("conv-1"))
+    }
+
+    @Test
+    fun `VoiceCallForegroundPolicy and VoiceCallKeepAliveStateSync manage FGS types, coalescing, mute, and release`() {
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            VoiceCallForegroundPolicy.resolveForegroundServiceTypeMask(sdkInt = 37, hasRecordAudioPermission = true),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            VoiceCallForegroundPolicy.resolveForegroundServiceTypeMask(sdkInt = 37, hasRecordAudioPermission = false),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            VoiceCallForegroundPolicy.resolveForegroundServiceTypeMask(sdkInt = 29, hasRecordAudioPermission = true),
+        )
+        assertEquals(
+            0,
+            VoiceCallForegroundPolicy.resolveForegroundServiceTypeMask(sdkInt = 28, hasRecordAudioPermission = true),
+        )
+
+        assertEquals("与 Amber 通话中", VoiceCallForegroundPolicy.formatNotificationTitle("  "))
+        assertEquals("与 小琥珀 通话中", VoiceCallForegroundPolicy.formatNotificationTitle("小琥珀"))
+        assertEquals(
+            "正在聆听 · 极速",
+            VoiceCallForegroundPolicy.formatNotificationContent(VoiceCallPhase.LISTENING, isMuted = false, executionTargetLabel = "极速"),
+        )
+        assertEquals(
+            "已静音 · 极速",
+            VoiceCallForegroundPolicy.formatNotificationContent(VoiceCallPhase.LISTENING, isMuted = true, executionTargetLabel = "极速"),
+        )
+        assertEquals("静音", VoiceCallForegroundPolicy.muteActionLabel(false))
+        assertEquals("取消静音", VoiceCallForegroundPolicy.muteActionLabel(true))
+
+        val published = mutableListOf<VoiceCallKeepAliveNotificationState>()
+        var stopCount = 0
+        var fakeClock = 10_000L
+        val sync = VoiceCallKeepAliveStateSync(
+            controller = object : VoiceCallKeepAliveController {
+                override fun startOrUpdate(state: VoiceCallKeepAliveNotificationState): Boolean {
+                    published += state
+                    return true
+                }
+
+                override fun stop() {
+                    stopCount += 1
+                }
+            },
+            nowMillis = { fakeClock },
+        )
+
+        // Idle at startup does nothing.
+        sync.onUiStateChanged(VoiceCallUiState(phase = VoiceCallPhase.IDLE))
+        assertTrue(published.isEmpty())
+        assertEquals(0, stopCount)
+
+        // Call starts -> starts FGS with callStartedAtMillis = 10_000L.
+        val convId = Uuid.random()
+        val connecting = VoiceCallUiState(
+            conversationId = convId,
+            phase = VoiceCallPhase.CONNECTING,
+            agentName = "Amber",
+            executionTargetLabel = "极速",
+        )
+        sync.onUiStateChanged(connecting)
+        assertEquals(1, published.size)
+        assertEquals(10_000L, published.last().callStartedAtMillis)
+
+        // Timer & audio-level ticks must NOT spam notification updates.
+        fakeClock = 15_000L
+        sync.onUiStateChanged(connecting.copy(durationSeconds = 5, inputLevel = 0.7f, outputLevel = 0.3f))
+        assertEquals(1, published.size)
+
+        // Phase change & mute toggle update notification while keeping original call start time.
+        val listening = connecting.copy(phase = VoiceCallPhase.LISTENING)
+        sync.onUiStateChanged(listening)
+        assertEquals(2, published.size)
+        assertEquals(VoiceCallPhase.LISTENING, published.last().phase)
+        assertEquals(10_000L, published.last().callStartedAtMillis)
+
+        sync.onUiStateChanged(listening.copy(isMuted = true))
+        assertEquals(3, published.size)
+        assertTrue(published.last().isMuted)
+        assertEquals(10_000L, published.last().callStartedAtMillis)
+
+        // Terminal phase (FAILED / IDLE) stops keep-alive cleanly and idempotently.
+        sync.onUiStateChanged(listening.copy(phase = VoiceCallPhase.FAILED, errorMessage = "network"))
+        sync.onUiStateChanged(VoiceCallUiState(phase = VoiceCallPhase.IDLE))
+        sync.stopIfNeeded()
+        assertEquals(1, stopCount)
+
+        // Next call starts with fresh timestamp.
+        fakeClock = 90_000L
+        sync.onUiStateChanged(connecting.copy(phase = VoiceCallPhase.CONNECTING))
+        assertEquals(4, published.size)
+        assertEquals(90_000L, published.last().callStartedAtMillis)
     }
 }

@@ -42,6 +42,7 @@ class PhoneDisplaySessionFactory internal constructor(
     private val frameSourceCreator: (Int, Int) -> VirtualDisplayFrameSource,
     private val displayWatcherFactory: (displayId: Int, width: Int, height: Int, onInvalidated: (String) -> Unit) -> Closeable?,
     private val deviceReadyForInput: () -> Boolean = { true },
+    private val screenOffWakeLockFactory: (onTimeout: () -> Unit) -> Closeable? = { null },
 ) {
 
     constructor(
@@ -71,13 +72,12 @@ class PhoneDisplaySessionFactory internal constructor(
         },
         accessibilityServiceAvailableProvider = { AmberAccessibilityService.getActiveService() != null },
         frameSourceCreator = { width, height -> VirtualDisplayFrameSource(width, height) },
-        deviceReadyForInput = {
-            val keyguard = context.getSystemService(KeyguardManager::class.java)
-            val power = context.getSystemService(PowerManager::class.java)
-            power?.isInteractive == true && keyguard != null && !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked
-        },
+        deviceReadyForInput = { isPhoneDisplayInputReady(context) },
         displayWatcherFactory = { displayId, expectedW, expectedH, onInvalidated ->
             PhoneDisplaySessionFactory.registerDisplayChangeWatcher(context, displayId, expectedW, expectedH, onInvalidated)
+        },
+        screenOffWakeLockFactory = { onTimeout ->
+            PhoneDisplaySessionFactory.acquireScreenOffKeepAwakeLock(context, onTimeout)
         },
     )
 
@@ -259,6 +259,7 @@ class PhoneDisplaySessionFactory internal constructor(
             windowsProvider = virtualWindowsProvider,
             displayWatcherCloser = watcher,
             deviceReadyForInput = deviceReadyForInput,
+            screenOffWakeLockFactory = screenOffWakeLockFactory,
         )
         sessionRef.set(session)
         invalidationReason.get()?.let { reason ->
@@ -272,6 +273,38 @@ class PhoneDisplaySessionFactory internal constructor(
     }
 
     companion object {
+        private const val SCREEN_OFF_WAKE_LOCK_TAG = "AmberAgent:VirtualDisplayScreenOff"
+        private const val SCREEN_OFF_WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L
+
+        @Suppress("DEPRECATION")
+        private fun acquireScreenOffKeepAwakeLock(context: Context, onTimeout: () -> Unit): Closeable? {
+            val powerManager = context.applicationContext.getSystemService(PowerManager::class.java) ?: return null
+            val handler = Handler(Looper.getMainLooper())
+            val timeout = Runnable(onTimeout)
+            // Restore hardware power before the platform's timed release can let the device sleep.
+            if (!handler.postDelayed(timeout, SCREEN_OFF_WAKE_LOCK_TIMEOUT_MS)) return null
+            val wakeLock = try {
+                powerManager.newWakeLock(
+                    PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+                    SCREEN_OFF_WAKE_LOCK_TAG,
+                ).apply {
+                    setReferenceCounted(false)
+                    acquire(SCREEN_OFF_WAKE_LOCK_TIMEOUT_MS)
+                }
+            } catch (e: RuntimeException) {
+                handler.removeCallbacks(timeout)
+                return null
+            }
+            return Closeable {
+                handler.removeCallbacks(timeout)
+                runCatching {
+                    if (wakeLock.isHeld) {
+                        wakeLock.release()
+                    }
+                }
+            }
+        }
+
         private fun registerDisplayChangeWatcher(
             context: Context,
             targetDisplayId: Int,
@@ -333,4 +366,11 @@ class PhoneDisplaySessionFactory internal constructor(
             }
         }
     }
+}
+
+internal fun isPhoneDisplayInputReady(context: Context): Boolean {
+    val keyguard = context.getSystemService(KeyguardManager::class.java)
+    val power = context.getSystemService(PowerManager::class.java)
+    return power?.isInteractive == true &&
+        keyguard != null && !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked
 }

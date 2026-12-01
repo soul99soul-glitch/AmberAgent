@@ -49,6 +49,8 @@ interface ConnectedDisplayBridge {
     fun launchOnDisplay(generation: Long, displayId: Int, packageName: String): Int
     fun injectMotion(generation: Long, displayId: Int, observedPackageName: String, event: MotionEvent): Boolean
     fun injectKey(generation: Long, displayId: Int, observedPackageName: String, event: KeyEvent): Boolean
+    fun setMainDisplayPowerOff(generation: Long, powerOff: Boolean, callerToken: IBinder? = null): Int =
+        AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED
     fun release(generation: Long, reason: String)
     fun disconnect()
 }
@@ -248,6 +250,13 @@ internal abstract class BinderDisplayConnection(
 
     override fun injectKey(generation: Long, displayId: Int, observedPackageName: String, event: KeyEvent): Boolean =
         service.injectKey(generation, displayId, observedPackageName, event)
+
+    override fun setMainDisplayPowerOff(generation: Long, powerOff: Boolean, callerToken: IBinder?): Int =
+        runCatching { service.setMainDisplayPowerOff(generation, powerOff, callerToken) }
+            .getOrElse {
+                Log.w("DisplayBridge", "setMainDisplayPowerOff($powerOff) IPC failed", it)
+                AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED
+            }
 
     override fun release(generation: Long, reason: String) {
         runCatching { service.release(generation, reason) }

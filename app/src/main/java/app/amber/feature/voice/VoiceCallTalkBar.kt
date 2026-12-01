@@ -105,13 +105,13 @@ fun VoiceCallTalkBar(
             },
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        val caption = floatingCaptionLine(uiState)
+        val caption = floatingCaption(uiState)
         AnimatedVisibility(
-            visible = !caption.isNullOrBlank() && uiState.phase != VoiceCallPhase.FAILED,
+            visible = caption != null && uiState.phase != VoiceCallPhase.FAILED,
             enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
             exit = fadeOut(tween(140)) + slideOutVertically { it / 2 },
         ) {
-            if (!caption.isNullOrBlank()) {
+            if (caption != null) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -120,7 +120,16 @@ fun VoiceCallTalkBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (uiState.phase == VoiceCallPhase.ACTING || uiState.phase == VoiceCallPhase.THINKING) {
+                    if (caption.isNotice) {
+                        Icon(
+                            imageVector = Lucide.TriangleAlert,
+                            contentDescription = null,
+                            tint = tokens.accent,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    } else if (caption.isStatus &&
+                        (uiState.phase == VoiceCallPhase.ACTING || uiState.phase == VoiceCallPhase.THINKING)
+                    ) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(13.dp),
                             strokeWidth = 1.8.dp,
@@ -128,9 +137,13 @@ fun VoiceCallTalkBar(
                         )
                     }
                     Text(
-                        text = caption,
+                        text = caption.text,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (uiState.phase == VoiceCallPhase.ACTING) tokens.accent else tokens.ink2,
+                        color = if (caption.isStatus && uiState.phase == VoiceCallPhase.ACTING) {
+                            tokens.accent
+                        } else {
+                            tokens.ink2
+                        },
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -438,8 +451,9 @@ private fun FailedTalkBarRow(
 }
 
 /**
- * Subtle ambient bottom glow layered over the main chat timeline during an active call.
- * Does not intercept touches.
+ * Fixed bottom-edge ambient glow anchored to the bottom of the screen during an active call.
+ * Sits behind the floating TalkBar & bottom navigation glass pills without shifting with captions
+ * or intercepting touches.
  */
 @Composable
 fun VoiceCallTimelineBottomGlow(
@@ -450,10 +464,10 @@ fun VoiceCallTimelineBottomGlow(
     val tokens = LocalAmberTokens.current
     val targetAlpha = when {
         !phase.keepsCallSurfaceVisible -> 0f
-        isMuted -> 0.06f
-        phase == VoiceCallPhase.CONNECTING -> 0.10f
-        phase == VoiceCallPhase.LISTENING -> 0.14f
-        phase == VoiceCallPhase.HEARING -> 0.28f
+        isMuted -> 0.08f
+        phase == VoiceCallPhase.CONNECTING -> 0.12f
+        phase == VoiceCallPhase.LISTENING -> 0.16f
+        phase == VoiceCallPhase.HEARING -> 0.26f
         phase == VoiceCallPhase.THINKING || phase == VoiceCallPhase.ACTING -> 0.22f
         phase == VoiceCallPhase.SPEAKING -> 0.30f
         phase == VoiceCallPhase.INTERRUPTED -> 0.24f
@@ -474,14 +488,22 @@ fun VoiceCallTimelineBottomGlow(
         Box(
             modifier = modifier
                 .fillMaxWidth()
-                .height(104.dp)
+                .height(172.dp)
                 .background(
                     Brush.verticalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            glowColor.copy(alpha = glowIntensity * 0.45f),
-                            glowColor.copy(alpha = glowIntensity),
-                        )
+                        0.0f to Color.Transparent,
+                        0.32f to tokens.bg.copy(alpha = 0.28f),
+                        0.68f to tokens.bg.copy(alpha = 0.72f),
+                        1.0f to tokens.bg.copy(alpha = 0.90f),
+                    )
+                )
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color.Transparent,
+                        0.26f to glowColor.copy(alpha = glowIntensity * 0.12f),
+                        0.54f to glowColor.copy(alpha = glowIntensity * 0.40f),
+                        0.80f to glowColor.copy(alpha = glowIntensity * 0.78f),
+                        1.0f to glowColor.copy(alpha = glowIntensity),
                     )
                 ),
         )
@@ -754,18 +776,30 @@ private fun VoiceTalkBarFiveBars(
     }
 }
 
-private fun floatingCaptionLine(uiState: VoiceCallUiState): String? {
-    uiState.activeStatusLine?.takeIf { it.isNotBlank() }?.let { return it }
-    uiState.fallbackNotice?.takeIf { it.isNotBlank() }?.let { return it }
+private data class FloatingCaption(
+    val text: String,
+    val isStatus: Boolean = false,
+    val isNotice: Boolean = false,
+)
+
+private fun floatingCaption(uiState: VoiceCallUiState): FloatingCaption? {
+    uiState.fallbackNotice?.takeIf { it.isNotBlank() }?.let {
+        return FloatingCaption(text = it, isNotice = true)
+    }
+    uiState.activeStatusLine?.takeIf { it.isNotBlank() }?.let {
+        return FloatingCaption(text = it, isStatus = true)
+    }
     if (!uiState.showLiveTranscript) return null
     if (uiState.phase == VoiceCallPhase.SPEAKING && uiState.liveAgentCaption.isNotBlank()) {
-        return uiState.liveAgentCaption
+        return FloatingCaption(text = uiState.liveAgentCaption)
     }
     if (uiState.liveUserTranscript.isNotBlank()) {
-        return uiState.liveUserTranscript
+        return FloatingCaption(text = uiState.liveUserTranscript)
     }
     return null
 }
+
+private fun floatingCaptionLine(uiState: VoiceCallUiState): String? = floatingCaption(uiState)?.text
 
 private fun phaseAccentColor(
     phase: VoiceCallPhase,

@@ -63,3 +63,16 @@
 # WebRTC invokes org.webrtc Java classes and callbacks over JNI.
 -keep class org.webrtc.** { *; }
 -dontwarn org.webrtc.**
+
+# WebRTC's libjingle_peerconnection_so.so JNI_OnLoad resolves org.jni_zero.JniZero
+# by name. Without this the class is stripped, FindClass returns null and the
+# call aborts inside GetStaticMethodID (SIGABRT at library load).
+-keep class org.jni_zero.** { *; }
+-keep @interface org.jni_zero.**
+-keepclasseswithmembers class * {
+    @org.jni_zero.CalledByNative <methods>;
+}
+-keepclasseswithmembers class * {
+    @org.jni_zero.CalledByNativeForTesting <methods>;
+}
+-dontwarn org.jni_zero.**

@@ -328,6 +328,15 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     var concurrencySafe = concurrencySafe()
 
     when (name) {
+        VOICE_CALL_TOOL_NAME -> {
+            mutates = input.stringValue("action") != "status"
+            risk = ToolRisk.Normal
+            riskExplicit = true
+            needsApproval = false
+            autoApprovable = true
+            concurrencySafe = !mutates
+        }
+
         // Image generation has a remote, non-idempotent side effect, but keep
         // the existing approval UX. It must not share the read-only parallel
         // fast path with ordinary utility tools.
@@ -757,6 +766,7 @@ private fun Tool.hasMutatingNameHint(): Boolean {
 }
 
 private fun Tool.riskProfile(): RiskProfile = when {
+    name == VOICE_CALL_TOOL_NAME -> RiskProfile(ToolRisk.Normal, explicit = true)
     name == "http_request" -> RiskProfile(ToolRisk.High, explicit = true)
     name == "memory_tool" -> RiskProfile(ToolRisk.High, explicit = true)
     name == "mcp_call_tool" -> RiskProfile(ToolRisk.Sensitive, explicit = true)
@@ -972,6 +982,11 @@ private const val SUB_AGENT_TOOL_OUTPUT_BUDGET_CHARS =
  *    that cannot be safely retried. This is the safety default.
  */
 fun Tool.effectClass(input: String? = null): ToolEffectClass = when {
+    name == VOICE_CALL_TOOL_NAME -> if (input != null && !invocationPolicy(input).mutates) {
+        ToolEffectClass.READ_ONLY
+    } else {
+        ToolEffectClass.NON_IDEMPOTENT_WRITE
+    }
     // The tool writes generated output and may charge/consume a remote
     // provider request. Its existing approval UX is independent from ledger
     // recovery semantics, so classify it explicitly without changing

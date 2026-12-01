@@ -16,6 +16,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -41,9 +42,11 @@ import app.amber.feature.ui.pages.chat.ChatPage
 import app.amber.feature.ui.pages.chat.PersonalAgentStage
 import app.amber.feature.ui.pages.chat.PersonalAgentTopBarState
 import app.amber.feature.ui.pages.chat.stageDialogueRole
+import app.amber.feature.ui.pages.phoneuse.MiniWindowVoiceCallExtraBottomSafePadding
 import app.amber.feature.ui.pages.phoneuse.VirtualDisplayMiniWindowOverlay
 import app.amber.feature.ui.pages.proactive.LocalProactiveCardDetailOpener
 import app.amber.feature.ui.pages.proactive.ProactiveDetailSheet
+import app.amber.feature.voice.VoiceCallSessionManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -77,12 +80,16 @@ fun PersonalAgentPage(
     val proactiveDeepLinkInbox: ProactiveDeepLinkInbox = koinInject()
     val localAsyncTaskCoordinator: LocalAsyncTaskCoordinator = koinInject()
     val subAgentDockState: SubAgentDockState = koinInject()
+    val voiceCallManager: VoiceCallSessionManager = koinInject()
     val macSlot = remember(macGatewayRepository) { macGatewayRepository.slot(GatewayEndpointRole.MAC) }
     val gatewayState by macGatewayRepository.state.collectAsStateWithLifecycle()
     val macState by macSlot.state.collectAsStateWithLifecycle()
     val dialogueRole by macGatewayRepository.selectedDialogueRole.collectAsStateWithLifecycle()
     val pendingDetail by proactiveDeepLinkInbox.pending.collectAsStateWithLifecycle()
     val specialistBots by specialistBotStore.bots.collectAsStateWithLifecycle()
+    val voiceCallActive by remember(voiceCallManager) {
+        voiceCallManager.uiState.map { it.phase.isActive }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = voiceCallManager.uiState.value.phase.isActive)
     val scope = rememberCoroutineScope()
 
     val gatewayReady = gatewayState.loaded && macState.loaded
@@ -524,7 +531,9 @@ fun PersonalAgentPage(
                     }
                 },
                 windowMode = currentSettings.agentRuntime.virtualDisplayWindowMode,
-                dockToPreviewOnMinimize = true,
+                dockToPreviewOnMinimize = !voiceCallActive,
+                forceFloating = voiceCallActive,
+                extraBottomSafePadding = if (voiceCallActive) MiniWindowVoiceCallExtraBottomSafePadding else 0.dp,
             )
         }
 

@@ -535,7 +535,16 @@ class ConversationStore(
             if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) {
                 return@withConversationWrite DialogueNodeAppendResult.Rejected
             }
-            updateConversation(conversationId, updated)
+            updateConversationState(conversationId) { latest ->
+                if (latest === current) updated else latest.copy(
+                    title = latest.title.ifBlank { title },
+                    messageNodes = if (latest.messageNodes.any { it.id == node.id }) latest.messageNodes else latest.messageNodes + node,
+                    updateAt = maxOf(latest.updateAt, updated.updateAt),
+                )
+            }
+            if (window.state.value !== updated) {
+                persistConversationWindowInternal(conversationId, snapshot = null, indexFts = true)
+            }
             DialogueNodeAppendResult.Inserted
         }
     }
@@ -595,7 +604,17 @@ class ConversationStore(
                 val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
                 val written = persistConversationWindowInternal(conversationId, updated, indexFts = false)
                 if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) return@withTimelineLock false
-                updateConversation(conversationId, updated)
+                updateConversationState(conversationId) { latest ->
+                    if (latest === current) updated else latest.copy(
+                        messageNodes = latest.messageNodes.map { entry ->
+                            if (entry.id == node.id) entry.copy(messages = entry.messages.map(::bind)) else entry
+                        },
+                        updateAt = maxOf(latest.updateAt, updated.updateAt),
+                    )
+                }
+                if (window.state.value !== updated) {
+                    persistConversationWindowInternal(conversationId, snapshot = null, indexFts = true)
+                }
                 true
             }
         }
@@ -897,14 +916,21 @@ class ConversationStore(
         }
     }
 
+    // Voice callbacks project changes synchronously. Read the window under the same write
+    // lock as task checkpoints so a delayed transcript save cannot replay an older snapshot.
+    internal suspend fun persistCurrentWindow(conversationId: Uuid) = withConversationWrite {
+        persistConversationWindowInternal(conversationId, snapshot = null, indexFts = true)
+    }
+
     private suspend fun persistConversationWindowInternal(
         conversationId: Uuid,
-        conversation: Conversation,
+        snapshot: Conversation?,
         indexFts: Boolean,
         titleOverride: String? = null,
     ): Boolean {
         val mutex = persistMutexes.computeIfAbsent(conversationId) { Mutex() }
         return mutex.withLock {
+            val conversation = snapshot ?: sessionOrNull(conversationId)?.state?.value ?: return@withLock false
             if (conversationId in deletedConversationIds || isSuperseded(conversation)) return@withLock false
             val exists = conversationRepo.existsConversationById(conversation.id)
             if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {

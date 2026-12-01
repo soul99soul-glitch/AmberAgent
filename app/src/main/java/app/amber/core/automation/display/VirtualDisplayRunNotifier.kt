@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.update
 import java.util.UUID
 
 const val PHONE_USE_VIRTUAL_DISPLAY_ENABLED_PREF = "phone_use_virtual_display_enabled"
+const val PHONE_USE_VIRTUAL_DISPLAY_SCREEN_OFF_PREF = "phone_use_virtual_display_screen_off"
 private const val AMBER_PREFS_NAME = "amber_agent.preferences"
 
 fun isPhoneUseVirtualDisplayEnabled(context: Context): Boolean {
@@ -32,6 +33,19 @@ fun setPhoneUseVirtualDisplayEnabled(context: Context, enabled: Boolean) {
         .getSharedPreferences(AMBER_PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .putBoolean(PHONE_USE_VIRTUAL_DISPLAY_ENABLED_PREF, enabled)
+        .apply()
+}
+
+fun isPhoneUseVirtualDisplayScreenOffEnabled(context: Context): Boolean =
+    context.applicationContext
+        .getSharedPreferences(AMBER_PREFS_NAME, Context.MODE_PRIVATE)
+        .getBoolean(PHONE_USE_VIRTUAL_DISPLAY_SCREEN_OFF_PREF, false)
+
+fun setPhoneUseVirtualDisplayScreenOffEnabled(context: Context, enabled: Boolean) {
+    context.applicationContext
+        .getSharedPreferences(AMBER_PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putBoolean(PHONE_USE_VIRTUAL_DISPLAY_SCREEN_OFF_PREF, enabled)
         .apply()
 }
 
@@ -76,7 +90,15 @@ class ActiveVirtualDisplayRun(
     val sessionState: StateFlow<VirtualDisplaySessionState>?
         get() = (session as? VirtualDisplaySession)?.state
 
+    val mainDisplayPoweredOff: StateFlow<Boolean>?
+        get() = (session as? VirtualDisplaySession)?.mainDisplayPoweredOff
+
+    fun restoreMainDisplayPower(reason: String = "run_control") {
+        (session as? VirtualDisplaySession)?.restoreMainDisplayPower(reason)
+    }
+
     fun pause() {
+        restoreMainDisplayPower("user_pause")
         if (_controlState.value == VirtualDisplayRunControlState.STOPPED ||
             _controlState.value == VirtualDisplayRunControlState.TAKEN_OVER
         ) {
@@ -87,12 +109,14 @@ class ActiveVirtualDisplayRun(
     }
 
     fun resume() {
+        restoreMainDisplayPower("user_resume")
         if (_controlState.value != VirtualDisplayRunControlState.PAUSED) return
         _controlState.value = VirtualDisplayRunControlState.RUNNING
         onResumeRequested(this)
     }
 
     suspend fun takeover() {
+        restoreMainDisplayPower("user_takeover")
         if (_controlState.value == VirtualDisplayRunControlState.STOPPED ||
             _controlState.value == VirtualDisplayRunControlState.TAKEN_OVER
         ) {
@@ -103,6 +127,7 @@ class ActiveVirtualDisplayRun(
     }
 
     suspend fun emergencyStop() {
+        restoreMainDisplayPower("emergency_stop")
         if (_controlState.value == VirtualDisplayRunControlState.STOPPED) return
         _controlState.value = VirtualDisplayRunControlState.STOPPED
         onEmergencyStopRequested(this)

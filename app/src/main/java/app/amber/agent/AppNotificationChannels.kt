@@ -6,6 +6,8 @@ import androidx.core.app.NotificationManagerCompat
 
 const val CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID = "chat_completed"
 const val CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID = "chat_live_update_v3"
+const val VOICE_CALL_NOTIFICATION_CHANNEL_ID = "voice_call_ongoing"
+const val VOICE_CALL_INVITATION_CHANNEL_ID = "voice_call_invitation"
 const val SCREEN_CAPTURE_NOTIFICATION_CHANNEL_ID = "screen_capture"
 const val MEMORY_NOTIFICATION_CHANNEL_ID = "memory_tasks"
 // Must match `channel_id` sent by amber-gateway's FCM sender.
@@ -37,6 +39,25 @@ internal fun Application.createNotificationChannel() {
         .setVibrationEnabled(false)
         .build()
     notificationManager.createNotificationChannel(chatLiveUpdateChannel)
+
+    val voiceCallChannel = NotificationChannelCompat
+        .Builder(
+            VOICE_CALL_NOTIFICATION_CHANNEL_ID,
+            NotificationManagerCompat.IMPORTANCE_LOW
+        )
+        .setName(getString(R.string.notification_channel_voice_call))
+        .setVibrationEnabled(false)
+        .setSound(null, null)
+        .setShowBadge(false)
+        .build()
+    notificationManager.createNotificationChannel(voiceCallChannel)
+
+    val voiceCallInvitationChannel = NotificationChannelCompat
+        .Builder(VOICE_CALL_INVITATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
+        .setName(getString(R.string.notification_channel_voice_call_invitation))
+        .setVibrationEnabled(true)
+        .build()
+    notificationManager.createNotificationChannel(voiceCallInvitationChannel)
 
     val screenCaptureChannel = NotificationChannelCompat
         .Builder(SCREEN_CAPTURE_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_LOW)

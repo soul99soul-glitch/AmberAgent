@@ -31,20 +31,23 @@ class AndroidSpeechRecognizerService(
     private var paused = false
     private var lastPartialText = ""
 
-    fun startListening() {
+    private val restartRecognition = Runnable { startRecognitionInternal() }
+
+    fun startListening(initiallyPaused: Boolean = false) {
         mainHandler.post {
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
                 onError("当前设备不支持系统语音识别服务。", true)
                 return@post
             }
             listening = true
-            paused = false
+            paused = initiallyPaused
             startRecognitionInternal()
         }
     }
 
     fun pauseListening() {
         mainHandler.post {
+            mainHandler.removeCallbacks(restartRecognition)
             paused = true
             lastPartialText = ""
             runCatching { recognizer?.cancel() }
@@ -54,7 +57,7 @@ class AndroidSpeechRecognizerService(
 
     fun resumeListening() {
         mainHandler.post {
-            if (!listening) return@post
+            if (!listening || !paused) return@post
             paused = false
             startRecognitionInternal()
         }
@@ -62,6 +65,7 @@ class AndroidSpeechRecognizerService(
 
     fun stopAndRelease() {
         mainHandler.post {
+            mainHandler.removeCallbacks(restartRecognition)
             listening = false
             paused = false
             lastPartialText = ""
@@ -103,11 +107,8 @@ class AndroidSpeechRecognizerService(
     }
 
     private fun scheduleRestart(delayMs: Long = 260L) {
-        mainHandler.postDelayed({
-            if (listening && !paused) {
-                startRecognitionInternal()
-            }
-        }, delayMs)
+        mainHandler.removeCallbacks(restartRecognition)
+        mainHandler.postDelayed(restartRecognition, delayMs)
     }
 
     private val listener = object : RecognitionListener {
@@ -143,8 +144,11 @@ class AndroidSpeechRecognizerService(
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
                     onError("需要麦克风权限才能继续语音通话。", true)
                 SpeechRecognizer.ERROR_NETWORK,
-                SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                    onError("语音识别网络连接中断，请检查网络后重试。", false)
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
+                    lastPartialText = ""
+                    onError("语音识别网络连接中断，正在自动重连…", false)
+                    scheduleRestart(1_200L)
+                }
                 else -> scheduleRestart(500L)
             }
         }

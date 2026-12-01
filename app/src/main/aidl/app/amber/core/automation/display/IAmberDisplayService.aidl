@@ -13,5 +13,6 @@ interface IAmberDisplayService {
     boolean injectMotion(long generation, int displayId, String observedPackageName, in MotionEvent event) = 5;
     boolean injectKey(long generation, int displayId, String observedPackageName, in KeyEvent event) = 6;
     void release(long generation, String reason) = 7;
+    int setMainDisplayPowerOff(long generation, boolean powerOff, IBinder callerToken) = 8;
     void destroy() = 16777114;
 }

@@ -66,6 +66,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.lerp
@@ -105,6 +106,8 @@ private val MiniWindowWidth = 132.dp
 private val MiniWindowEdgeMargin = 12.dp
 private val MiniWindowCornerRadius = 12.dp
 private val MiniWindowHeaderHeight = 28.dp
+internal val MiniWindowDefaultBottomSafePadding = 132.dp
+internal val MiniWindowVoiceCallExtraBottomSafePadding = 64.dp
 
 internal fun resolveVirtualDisplayAppLabel(
     context: Context,
@@ -149,12 +152,21 @@ internal fun shouldShowFloatingVirtualDisplayWindow(
     activeRun: ActiveVirtualDisplayRun?,
     windowMode: VirtualDisplayWindowMode,
     dockedRunIds: Set<String>,
+    forceFloating: Boolean = false,
+    mainDisplayPoweredOff: Boolean = false,
 ): Boolean {
     if (activeRun == null) return false
+    if (mainDisplayPoweredOff) return false
+    if (forceFloating) return true
     if (windowMode == VirtualDisplayWindowMode.DOCKED) return false
     if (activeRun.runId in dockedRunIds) return false
     return true
 }
+
+internal fun resolveMiniWindowBottomSafePadding(
+    navBottom: Dp,
+    extraBottomSafePadding: Dp = 0.dp,
+): Dp = navBottom + MiniWindowDefaultBottomSafePadding + extraBottomSafePadding.coerceAtLeast(0.dp)
 
 /**
  * In-app draggable Android freeform / picture-in-picture style live preview window for an active
@@ -168,17 +180,22 @@ fun VirtualDisplayMiniWindowOverlay(
     activeRunOverride: ActiveVirtualDisplayRun? = null,
     windowMode: VirtualDisplayWindowMode = VirtualDisplayWindowMode.FLOATING,
     dockToPreviewOnMinimize: Boolean = false,
+    forceFloating: Boolean = false,
+    extraBottomSafePadding: Dp = 0.dp,
 ) {
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val dockedRunIds by VirtualDisplayRunRegistry.dockedRunIds.collectAsStateWithLifecycle()
     val activeRun = activeRunOverride ?: remember(activeRuns) {
         activeRuns.values.lastOrNull()
     }
+    val mainDisplayPoweredOff = activeRun?.mainDisplayPoweredOff?.collectAsStateWithLifecycle()?.value == true
     val visibleRun = activeRun?.takeIf {
         shouldShowFloatingVirtualDisplayWindow(
             activeRun = it,
             windowMode = windowMode,
             dockedRunIds = dockedRunIds,
+            forceFloating = forceFloating,
+            mainDisplayPoweredOff = mainDisplayPoweredOff,
         )
     }
 
@@ -190,7 +207,12 @@ fun VirtualDisplayMiniWindowOverlay(
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val edgeMarginPx = with(density) { MiniWindowEdgeMargin.toPx() }
         val topSafePx = with(density) { (statusTop + PersonalAgentTopChromeHeight + 10.dp).toPx() }
-        val bottomSafePx = with(density) { (navBottom + 132.dp).toPx() }
+        val bottomSafePx = with(density) {
+            resolveMiniWindowBottomSafePadding(
+                navBottom = navBottom,
+                extraBottomSafePadding = extraBottomSafePadding,
+            ).toPx()
+        }
 
         AnimatedVisibility(
             visible = visibleRun != null,
@@ -234,7 +256,7 @@ private fun VirtualDisplayMiniWindowFloatingHost(
     val appLabel = remember(activeRun.packageName, context) {
         resolveVirtualDisplayAppLabel(context, activeRun.packageName)
     }
-    var minimized by remember(activeRun.runId) { mutableStateOf(false) }
+    var minimized by remember(activeRun.runId, dockToPreviewOnMinimize) { mutableStateOf(false) }
     var previewImage by remember(activeRun.runId) { mutableStateOf<ImageBitmap?>(null) }
     var windowSize by remember { mutableStateOf(IntSize.Zero) }
 

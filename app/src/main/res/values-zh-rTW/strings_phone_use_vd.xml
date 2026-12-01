@@ -92,6 +92,9 @@
     <string name="setting_phone_use_vd_toggle_title">優先使用虛擬螢幕</string>
     <string name="setting_phone_use_vd_toggle_desc_ready">在獨立虛擬螢幕背景執行。關閉後使用主螢幕操控。</string>
     <string name="setting_phone_use_vd_toggle_desc_locked">目前使用主螢幕。通過雙螢幕隔離自測後，可使用虛擬螢幕。</string>
+    <string name="setting_phone_use_vd_screen_off_title">熄屏執行（實驗性）</string>
+    <string name="setting_phone_use_vd_screen_off_desc">虛擬螢幕執行時熄滅主螢幕，方便放口袋用語音指揮；結束任務或按電源鍵可恢復亮屏</string>
+    <string name="phone_use_vd_screen_off_fallback_toast">目前裝置暫不支援熄屏執行，已維持亮屏繼續執行</string>
 
     <string name="setting_phone_use_vd_active_run_section">活躍虛擬螢幕工作</string>
     <string name="setting_phone_use_vd_active_run_open">查看即時預覽（%1$s）</string>

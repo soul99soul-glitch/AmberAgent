@@ -12,6 +12,9 @@ import app.amber.ai.ui.finishReasoning
 import app.amber.ai.ui.isEmptyInputMessage
 import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.ai.ui.isVirtualScreenHandoffTrigger
+import app.amber.ai.ui.isVoiceDelegationTrigger
+import app.amber.core.ai.stripAssistantBubbleSplitMarkers
+import app.amber.core.automation.mainChatScreenProjection
 import app.amber.core.agent.runtime.AgentEventStore
 import app.amber.core.agent.runtime.AgentRunId
 import app.amber.core.agent.runtime.AgentRunner
@@ -62,6 +65,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -128,6 +132,22 @@ internal data class BotTaskDispatch(
     val queued: Boolean,
     val completion: Deferred<ChatTurnArtifact?>,
 )
+
+data class VoiceDelegationResult(
+    val text: String,
+    val producedVisibleTimelineReply: Boolean,
+    val blockedOrFailed: Boolean = false,
+)
+
+class VoiceDelegationTaskHandle(
+    val taskId: String,
+    val anchorUserNodeId: Uuid,
+    private val awaitBlock: suspend () -> VoiceDelegationResult,
+    private val cancelBlock: suspend () -> Unit,
+) {
+    suspend fun awaitResult(): VoiceDelegationResult = awaitBlock()
+    suspend fun cancel() = cancelBlock()
+}
 
 internal class ManagedLocalTask(
     val taskId: String,
@@ -328,6 +348,167 @@ class LocalAsyncTaskCoordinator(
             )
         }
         return true
+    }
+
+    /**
+     * Submits a hidden-trigger main-brain task for Codex Realtime voice delegation.
+     *
+     * Bypasses live-interjection triage and binds directly to the spawned [ManagedLocalTask]
+     * so voice transcript bubbles appended by Realtime can never hijack or pollute the
+     * main-brain outcome extraction (including tool failures, missing accessibility, or approvals).
+     */
+    fun submitVoiceDelegation(
+        conversationId: Uuid,
+        prompt: String,
+        delegationItemId: String,
+        onStatus: (String?) -> Unit = {},
+    ): VoiceDelegationTaskHandle? {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) return null
+
+        val processed = userInputPreprocessor.process(listOf(UIMessagePart.Text(trimmed)))
+        val userMessage = UIMessage(
+            role = MessageRole.USER,
+            parts = processed,
+            annotations = listOf(UIMessageAnnotation.VoiceDelegation(delegationItemId = delegationItemId)),
+        )
+        val userNode = userMessage.toMessageNode()
+        val title = trimmed
+            .lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?.take(48)
+            ?.ifBlank { "语音任务" }
+            ?: "语音任务"
+
+        val userNodePersisted = appendUserNodeImmediately(conversationId, userNode)
+        val task = startManagedTask(
+            conversationId = conversationId,
+            userNode = userNode,
+            title = title,
+            userNodePersisted = userNodePersisted,
+        )
+
+        val statusObserverJob = appScope.launch {
+            var lastReported: String? = null
+            while (task.status.isActiveOrQueued) {
+                val status = sanitizeSingleLineStatusText(task.processingStatus.value)
+                    ?: sanitizeSingleLineStatusText(task.progressText)
+                if (status != lastReported) {
+                    lastReported = status
+                    onStatus(status)
+                }
+                delay(350L)
+            }
+        }
+
+        return VoiceDelegationTaskHandle(
+            taskId = task.taskId,
+            anchorUserNodeId = task.anchorUserNodeId,
+            awaitBlock = {
+                try {
+                    task.settled.await()
+                    extractVoiceDelegationResult(task)
+                } finally {
+                    statusObserverJob.cancel()
+                }
+            },
+            cancelBlock = {
+                statusObserverJob.cancel()
+                stopTask(conversationId, task.taskId)
+            },
+        )
+    }
+
+    private fun extractVoiceDelegationResult(task: ManagedLocalTask): VoiceDelegationResult {
+        val conversation = conversationStore.getConversationFlow(task.conversationId).value
+        val ownedAssistants = conversation.messageNodes
+            .asSequence()
+            .map { it.currentMessage }
+            .filter { msg ->
+                msg.role == MessageRole.ASSISTANT &&
+                    (msg.id in task.streamedMessageIds || msg.virtualScreenRunId == task.taskId)
+            }
+            .toList()
+
+        val lastAssistant = ownedAssistants.lastOrNull()
+        val extractedProse = lastAssistant?.parts.orEmpty()
+            .drop(lastAssistant?.parts.orEmpty().indexOfLast { it is UIMessagePart.Tool } + 1)
+            .filterIsInstance<UIMessagePart.Text>()
+            .joinToString("\n") { it.text }
+            .let { stripAssistantBubbleSplitMarkers(it).trim() }
+
+        val pendingTools = lastAssistant?.parts
+            ?.filterIsInstance<UIMessagePart.Tool>()
+            ?.filter { it.isPending }
+            .orEmpty()
+
+        val visibleResult = lastAssistant?.mainChatScreenProjection(showPending = true)
+        val producedVisibleReply = visibleResult != null && (
+            (extractedProse.isNotEmpty() && visibleResult.parts.any { it is UIMessagePart.Text }) ||
+                visibleResult.getTools().any { it.isPending }
+            )
+
+        val toolSummaryFallback = if (extractedProse.isBlank() && lastAssistant != null) {
+            lastAssistant.parts
+                .filterIsInstance<UIMessagePart.Tool>()
+                .lastOrNull { it.output.isNotEmpty() }
+                ?.let { tool ->
+                    val outText = tool.output
+                        .filterIsInstance<UIMessagePart.Text>()
+                        .joinToString(" ") { it.text }
+                        .trim()
+                        .take(360)
+                    if (outText.isNotEmpty()) "工具 ${tool.toolName} 返回：$outText" else ""
+                }
+                .orEmpty()
+        } else {
+            ""
+        }
+
+        val waitingForApproval = task.status == LocalTaskStatus.COMPLETED && pendingTools.isNotEmpty()
+        return when (if (waitingForApproval) LocalTaskStatus.PAUSED else task.status) {
+            LocalTaskStatus.PAUSED -> {
+                val toolDesc = pendingTools.firstOrNull()?.let {
+                    describeToolActivityNaturally(it.toolName, it.input, isPendingApproval = false)
+                } ?: "需要确认的操作"
+                VoiceDelegationResult(
+                    text = "主脑执行「$toolDesc」时已暂停，需要用户在手机屏幕上点击确认才能继续。请简短提醒用户看一眼屏幕并确认。",
+                    producedVisibleTimelineReply = producedVisibleReply,
+                    blockedOrFailed = true,
+                )
+            }
+            LocalTaskStatus.FAILED -> {
+                val detail = extractedProse.ifBlank { toolSummaryFallback }
+                val message = if (detail.isNotBlank()) {
+                    "主脑执行受阻或失败：$detail"
+                } else {
+                    "主脑执行该任务失败，未能完成操作。请简短如实告诉用户，不要说仍在处理。"
+                }
+                VoiceDelegationResult(
+                    text = message,
+                    producedVisibleTimelineReply = producedVisibleReply,
+                    blockedOrFailed = true,
+                )
+            }
+            LocalTaskStatus.CANCELLED,
+            LocalTaskStatus.INTERRUPTED -> {
+                VoiceDelegationResult(
+                    text = "该后台任务已取消或中断，并未继续执行。请简短如实告知用户。",
+                    producedVisibleTimelineReply = producedVisibleReply,
+                    blockedOrFailed = true,
+                )
+            }
+            else -> {
+                val body = extractedProse.ifBlank { toolSummaryFallback }
+                    .ifBlank { "主脑已完成执行，但没有返回额外文字。" }
+                VoiceDelegationResult(
+                    text = body,
+                    producedVisibleTimelineReply = producedVisibleReply,
+                    blockedOrFailed = false,
+                )
+            }
+        }
     }
 
     /** A relay owns a new user anchor and can never be classified as a steer for another run. */
@@ -1307,7 +1488,8 @@ class LocalAsyncTaskCoordinator(
                     endSnapshot.status == RunStatus.COMPLETED && it.producedInNode == input.messageNodeId &&
                         task.streamedMessageIds.any { ownedId -> ownedId.toString() == it.assistantMessageId }
                 }
-                val botAwaitingApproval = task.botCompletion != null && artifact != null &&
+                val awaitingApproval = (task.botCompletion != null || task.anchorUserNode.currentMessage.isVoiceDelegationTrigger) &&
+                    artifact != null &&
                     conversationStore.getConversationFlow(task.conversationId).value.currentMessages.any { message ->
                         message.id.toString() == artifact.assistantMessageId && message.getTools().any { it.isPending }
                     }
@@ -1319,7 +1501,7 @@ class LocalAsyncTaskCoordinator(
                         LocalTaskStatus.INTERRUPTED
                     endSnapshot.status == RunStatus.FAILED ->
                         LocalTaskStatus.FAILED
-                    endSnapshot.status.isPause || botAwaitingApproval ->
+                    endSnapshot.status.isPause || awaitingApproval ->
                         LocalTaskStatus.PAUSED
                     else ->
                         LocalTaskStatus.COMPLETED
@@ -1464,7 +1646,8 @@ class LocalAsyncTaskCoordinator(
             msg.id !in task.streamedMessageIds &&
                 msg.virtualScreenRunId != task.taskId &&
                 !msg.isEphemeralInterjectionMessage &&
-                !msg.isVirtualScreenHandoffTrigger
+                !msg.isVirtualScreenHandoffTrigger &&
+                !msg.isVoiceDelegationTrigger
         }
         val rawResultText = nodes
             .asReversed()

@@ -107,6 +107,7 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
         requestId: String,
         originRef: MessageOriginRef? = null,
         replyTo: MessageReplyTo? = null,
+        voiceDelegationItemId: String? = null,
     ): String
 
     suspend fun appendAssistantReplyWithMeta(
@@ -222,6 +223,7 @@ class ConversationStoreCloudDialogueSink(
         requestId: String,
         originRef: MessageOriginRef?,
         replyTo: MessageReplyTo?,
+        voiceDelegationItemId: String?,
     ): String {
         val messageId = runCatching { Uuid.parse(requestId) }.getOrElse {
             deterministicEventMessageId("local-user", requestId.ifBlank { eventId }, originRef?.originLedgerId)
@@ -233,6 +235,7 @@ class ConversationStoreCloudDialogueSink(
                 text = text,
                 messageId = messageId,
                 originRef = originRef,
+                voiceDelegationItemId = voiceDelegationItemId,
                 replyTo = replyTo,
             ),
         ) {
@@ -248,12 +251,13 @@ class ConversationStoreCloudDialogueSink(
         originRef: MessageOriginRef? = null,
         replyTo: MessageReplyTo? = null,
         initialReactions: Map<String, MessageReactionState> = emptyMap(),
+        voiceDelegationItemId: String? = null,
     ): Boolean {
         val node = UIMessage(
             id = messageId,
             role = MessageRole.USER,
             parts = listOf(UIMessagePart.Text(text)),
-            annotations = hostSourceAnnotations,
+            annotations = hostSourceAnnotations + listOfNotNull(voiceDelegationItemId?.let { UIMessageAnnotation.VoiceDelegation(it) }),
             originGatewayId = gatewayId,
             originRef = originRef,
             replyTo = replyTo,

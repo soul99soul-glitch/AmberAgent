@@ -4,6 +4,9 @@ import android.app.Application
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
+import android.os.Binder
+import android.os.IBinder
+import android.os.RemoteException
 import android.view.Display
 import android.view.InputEvent
 import android.view.KeyEvent
@@ -373,6 +376,95 @@ class DisplayInputGuardTest {
         }
     }
 
+    @Test
+    fun `main display power off requires shell uid and generation and always restores on release or destroy`() {
+        val powerEvents = mutableListOf<Boolean>()
+        var restoreFailures = 0
+        val backend = FakeDisplayServiceBackend(
+            displayPowerSupported = true,
+            onPowerModeChanged = { powerOff ->
+                if (!powerOff && restoreFailures > 0) {
+                    restoreFailures--
+                    error("restore failed")
+                }
+                powerEvents += powerOff
+            },
+        )
+        val service = AmberDisplayUserService(backend, onDestroyProcess = {})
+        val caller = object : Binder() {
+            val recipients = mutableListOf<IBinder.DeathRecipient>()
+            var rejectsLinks = false
+
+            override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
+                if (rejectsLinks) throw RemoteException()
+                recipients += recipient
+            }
+
+            override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean =
+                recipients.remove(recipient)
+        }
+        val texture = SurfaceTexture(13)
+        val surface = Surface(texture)
+        try {
+            // No active display -> rejected.
+            assertEquals(
+                AmberDisplayUserService.ERR_STALE_GENERATION,
+                service.setMainDisplayPowerOff(1L, true, null),
+            )
+            assertTrue(powerEvents.isEmpty())
+
+            val displayId = service.createDisplay("run-p1", "com.example.target", 1L, 720, 1280, 320, surface)
+            assertEquals(12, displayId)
+
+            val nonShellService = AmberDisplayUserService(FakeDisplayServiceBackend(uidValue = 1000), onDestroyProcess = {})
+            assertEquals(AmberDisplayUserService.ERR_INVALID_UID, nonShellService.setMainDisplayPowerOff(1L, true, caller))
+            assertEquals(
+                AmberDisplayUserService.ERR_STALE_GENERATION,
+                service.setMainDisplayPowerOff(99L, true, caller),
+            )
+            assertEquals(AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED, service.setMainDisplayPowerOff(1L, true, null))
+            caller.rejectsLinks = true
+            assertEquals(AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED, service.setMainDisplayPowerOff(1L, true, caller))
+            assertTrue(powerEvents.isEmpty())
+            caller.rejectsLinks = false
+            assertEquals(0, service.setMainDisplayPowerOff(1L, true, caller))
+            val firstRecipient = caller.recipients.single()
+            assertEquals(listOf(true), powerEvents)
+
+            restoreFailures = 2
+            assertEquals(AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED, service.setMainDisplayPowerOff(1L, false, null))
+            assertEquals(firstRecipient, caller.recipients.single())
+            service.release(1L, "done")
+            assertEquals(listOf(true, false), powerEvents)
+            assertTrue(caller.recipients.isEmpty())
+
+            assertEquals(12, service.createDisplay("run-p2", "com.example.target", 2L, 720, 1280, 320, surface))
+            assertEquals(0, service.setMainDisplayPowerOff(2L, true, caller))
+            firstRecipient.binderDied()
+            assertEquals(listOf(true, false, true), powerEvents)
+            caller.recipients.single().binderDied()
+            assertEquals(listOf(true, false, true, false), powerEvents)
+            assertTrue(caller.recipients.isEmpty())
+            assertEquals(0, service.setMainDisplayPowerOff(2L, true, caller))
+            service.destroy()
+            assertEquals(listOf(true, false, true, false, true, false), powerEvents)
+            assertTrue(caller.recipients.isEmpty())
+
+            // Unsupported backend degrades cleanly.
+            val unsupportedBackend = FakeDisplayServiceBackend(displayPowerSupported = false)
+            val unsupportedService = AmberDisplayUserService(unsupportedBackend, onDestroyProcess = {})
+            assertEquals(12, unsupportedService.createDisplay("run-p3", "com.example.target", 3L, 720, 1280, 320, surface))
+            assertEquals(
+                AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED,
+                unsupportedService.setMainDisplayPowerOff(3L, true, caller),
+            )
+            assertTrue(caller.recipients.isEmpty())
+        } finally {
+            surface.release()
+            texture.release()
+        }
+    }
+
     private class FakeDisplayServiceBackend(
         private val uidValue: Int = AmberDisplayUserService.SHELL_UID,
         private val apiLevel: Int = 34,
@@ -382,6 +474,8 @@ class DisplayInputGuardTest {
         private val rejectAllFlags: Boolean = false,
         var readBackDisplayIdOverride: (Int) -> Int? = { it },
         private val onEvent: (String) -> Unit = {},
+        private val displayPowerSupported: Boolean = false,
+        private val onPowerModeChanged: (Boolean) -> Unit = {},
     ) : DisplayServiceBackend {
         val requestedFlags = mutableListOf<Int>()
         val injectedEvents = mutableListOf<InputEvent>()
@@ -444,6 +538,12 @@ class DisplayInputGuardTest {
 
         override fun injectInputEvent(event: InputEvent): Boolean {
             injectedEvents += event
+            return true
+        }
+
+        override fun setPrimaryPhysicalDisplayPowerMode(powerOff: Boolean): Boolean {
+            if (!displayPowerSupported) return false
+            onPowerModeChanged(powerOff)
             return true
         }
 

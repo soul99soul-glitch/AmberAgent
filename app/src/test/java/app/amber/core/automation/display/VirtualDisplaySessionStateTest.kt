@@ -19,6 +19,7 @@ import app.amber.core.automation.ScreenSnapshot
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -311,6 +312,94 @@ class VirtualDisplaySessionStateTest {
         assertTrue(session.controller.back())
     }
 
+    @Test
+    fun screenOffSettingDefaultsFalseAndPersists() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        assertFalse(isPhoneUseVirtualDisplayScreenOffEnabled(context))
+        setPhoneUseVirtualDisplayScreenOffEnabled(context, true)
+        assertTrue(isPhoneUseVirtualDisplayScreenOffEnabled(context))
+        setPhoneUseVirtualDisplayScreenOffEnabled(context, false)
+        assertFalse(isPhoneUseVirtualDisplayScreenOffEnabled(context))
+    }
+
+    @Test
+    fun hardwareScreenOffRestoresDisplayPowerAndReleasesWakeLockOnPauseInvalidateCloseAndFallback() = runTest {
+        var wakeLockAcquires = 0
+        var wakeLockReleases = 0
+        lateinit var onWakeLockTimeout: () -> Unit
+        val bridge = FakeConnectedBridge(displayPowerResultCode = 0)
+        val factory = createFactory(
+            bridge = FakeBridgeConnector(bridge),
+            screenOffWakeLockFactory = { onTimeout ->
+                onWakeLockTimeout = onTimeout
+                wakeLockAcquires++
+                Closeable { wakeLockReleases++ }
+            },
+        )
+
+        val session = (factory.open("run-off", "com.example.target", PhoneDisplayMode.VIRTUAL) as DisplaySessionOutcome.Ready)
+            .session as VirtualDisplaySession
+        assertFalse(session.mainDisplayPoweredOff.value)
+        assertEquals(true, session.enableMainDisplayPowerOff())
+        assertTrue(session.mainDisplayPoweredOff.value)
+        assertEquals(listOf(true), bridge.powerOffCalls)
+        assertEquals(1, wakeLockAcquires)
+        assertEquals(0, wakeLockReleases)
+
+        // Pause restores immediately and releases wake lock.
+        val activeRun = ActiveVirtualDisplayRun(
+            runId = "run-off",
+            packageName = "com.example.target",
+            goal = "test",
+            session = session,
+        )
+        activeRun.pause()
+        assertFalse(session.mainDisplayPoweredOff.value)
+        assertEquals(listOf(true, false), bridge.powerOffCalls)
+        assertEquals(1, wakeLockReleases)
+
+        // A delayed enable must not undo an explicit pause or view.
+        assertNull(session.enableMainDisplayPowerOff())
+        session.close("done")
+
+        val timeoutSession = (factory.open("run-timeout", "com.example.target", PhoneDisplayMode.VIRTUAL) as DisplaySessionOutcome.Ready)
+            .session as VirtualDisplaySession
+        assertEquals(true, timeoutSession.enableMainDisplayPowerOff())
+        assertEquals(2, wakeLockAcquires)
+        onWakeLockTimeout()
+        assertFalse(timeoutSession.mainDisplayPoweredOff.value)
+        assertEquals(listOf(true, false, true, false), bridge.powerOffCalls)
+        assertEquals(2, wakeLockReleases)
+        timeoutSession.invalidate("binder_dead")
+
+        // Unsupported bridge degrades gracefully without crashing or leaking wake lock.
+        val unsupportedBridge = FakeConnectedBridge(
+            displayPowerResultCode = AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED,
+        )
+        val unsupportedFactory = createFactory(
+            bridge = FakeBridgeConnector(unsupportedBridge),
+            screenOffWakeLockFactory = {
+                wakeLockAcquires++
+                Closeable { wakeLockReleases++ }
+            },
+        )
+        val fallbackSession = (unsupportedFactory.open("run-fallback", "com.example.target", PhoneDisplayMode.VIRTUAL)
+            as DisplaySessionOutcome.Ready).session as VirtualDisplaySession
+        assertEquals(false, fallbackSession.enableMainDisplayPowerOff())
+        assertFalse(fallbackSession.mainDisplayPoweredOff.value)
+        assertTrue(fallbackSession.isGenerationValid)
+        assertEquals(3, wakeLockAcquires)
+        assertEquals(3, wakeLockReleases)
+        fallbackSession.close("done")
+
+        val noWakeLock = createFactory(bridge = FakeBridgeConnector(bridge))
+        val litSession = (noWakeLock.open("run-lit", "com.example.target", PhoneDisplayMode.VIRTUAL)
+            as DisplaySessionOutcome.Ready).session as VirtualDisplaySession
+        assertEquals(false, litSession.enableMainDisplayPowerOff())
+        assertEquals(listOf(true, false, true, false), bridge.powerOffCalls)
+        litSession.close("done")
+    }
+
     private fun validCaps() = DisplayCapabilities(
         apiLevel = 34,
         uid = AmberDisplayUserService.SHELL_UID,
@@ -331,6 +420,7 @@ class VirtualDisplaySessionStateTest {
         mainWindows: () -> List<AccessibilityWindowInfo> = { listOf(appWindow(Display.DEFAULT_DISPLAY, "com.example.host")) },
         deviceReadyForInput: () -> Boolean = { true },
         watcherFactory: (Int, Int, Int, (String) -> Unit) -> Closeable? = { _, _, _, _ -> Closeable {} },
+        screenOffWakeLockFactory: (onTimeout: () -> Unit) -> Closeable? = { null },
 
     ): PhoneDisplaySessionFactory {
         val kv = InMemoryProbeKvStore()
@@ -372,6 +462,7 @@ class VirtualDisplaySessionStateTest {
             frameSourceCreator = { w, h -> VirtualDisplayFrameSource(w, h, framePortFactory(), ownWorkerThread = false) },
             displayWatcherFactory = watcherFactory,
             deviceReadyForInput = deviceReadyForInput,
+            screenOffWakeLockFactory = screenOffWakeLockFactory,
         )
     }
 
@@ -397,6 +488,7 @@ class VirtualDisplaySessionStateTest {
         ),
         private val displayIdToReturn: Int = 3,
         private val onMotionSideEffect: () -> Unit = {},
+        private val displayPowerResultCode: Int = AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED,
     ) : ConnectedDisplayBridge {
         var launchCount = 0
         var authorizedPackage: String? = null
@@ -405,6 +497,7 @@ class VirtualDisplaySessionStateTest {
         var keyCount = 0
         var releaseCount = 0
         var disconnected = false
+        val powerOffCalls = mutableListOf<Boolean>()
 
         override fun uid(): Int = uidValue
         override fun capabilities(): DisplayCapabilities = caps
@@ -436,6 +529,11 @@ class VirtualDisplaySessionStateTest {
         override fun injectKey(generation: Long, displayId: Int, observedPackageName: String, event: KeyEvent): Boolean {
             keyCount++
             return true
+        }
+
+        override fun setMainDisplayPowerOff(generation: Long, powerOff: Boolean, callerToken: android.os.IBinder?): Int {
+            powerOffCalls += powerOff
+            return if (powerOff) displayPowerResultCode else 0
         }
 
         override fun release(generation: Long, reason: String) {

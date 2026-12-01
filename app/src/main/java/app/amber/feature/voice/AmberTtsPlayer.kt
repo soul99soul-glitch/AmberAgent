@@ -203,21 +203,23 @@ class AmberTtsPlayer(
         }
     }
 
-    fun appendStreamingDelta(delta: String) {
-        val channel = sentenceChannel ?: return
+    fun appendStreamingDelta(delta: String): Boolean {
+        val channel = sentenceChannel ?: return false
         val ready = streamingChunker.append(delta)
         for (sentence in ready) {
             channel.trySend(sentence)
         }
+        return ready.isNotEmpty()
     }
 
-    fun finishStreamingSession() {
-        val channel = sentenceChannel ?: return
+    fun finishStreamingSession(): Boolean {
+        val channel = sentenceChannel ?: return false
         val remaining = streamingChunker.finish()
         for (sentence in remaining) {
             channel.trySend(sentence)
         }
         channel.close()
+        return remaining.isNotEmpty()
     }
 
     fun stop() {

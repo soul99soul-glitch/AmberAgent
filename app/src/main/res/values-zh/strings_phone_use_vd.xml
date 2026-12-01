@@ -92,6 +92,9 @@
     <string name="setting_phone_use_vd_toggle_title">优先使用虚拟屏</string>
     <string name="setting_phone_use_vd_toggle_desc_ready">在独立虚拟屏后台运行。关闭后使用主屏操控。</string>
     <string name="setting_phone_use_vd_toggle_desc_locked">当前使用主屏。通过双屏隔离自测后，可使用虚拟屏。</string>
+    <string name="setting_phone_use_vd_screen_off_title">息屏运行（实验性）</string>
+    <string name="setting_phone_use_vd_screen_off_desc">虚拟屏运行时熄灭主屏，方便放兜里语音指挥；结束任务或按电源键可恢复亮屏</string>
+    <string name="phone_use_vd_screen_off_fallback_toast">当前设备暂不支持息屏运行，已保持亮屏继续执行</string>
 
     <string name="setting_phone_use_vd_active_run_section">活跃虚拟屏任务</string>
     <string name="setting_phone_use_vd_active_run_open">查看实时预览（%1$s）</string>

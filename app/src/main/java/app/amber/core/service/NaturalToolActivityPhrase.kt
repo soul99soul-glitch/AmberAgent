@@ -167,6 +167,11 @@ internal fun describeToolActivityNaturally(
         "clipboard_tool" -> "正在查看剪贴板"
         "get_time_info" -> "正在核对时间"
         "react_to_message" -> "正在回应消息"
+        "voice_call" -> when (arguments.stringField("action")) {
+            "start" -> "正在发起语音通话"
+            "end" -> "正在结束语音通话"
+            else -> "正在查看通话状态"
+        }
         "todo_add" -> "正在记入待办"
         "todo_complete" -> "正在更新待办状态"
         "todo_list" -> "正在查看待办清单"

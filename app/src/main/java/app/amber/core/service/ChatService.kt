@@ -255,6 +255,18 @@ class ChatService(
         return runCoordinator.sendMessage(conversationId, content, answer, queueMode, messageId, replyTo)
     }
 
+    fun submitVoiceDelegation(
+        conversationId: Uuid,
+        prompt: String,
+        delegationItemId: String,
+        onStatus: (String?) -> Unit = {},
+    ): VoiceDelegationTaskHandle? = localAsyncTaskCoordinator?.submitVoiceDelegation(
+        conversationId = conversationId,
+        prompt = prompt,
+        delegationItemId = delegationItemId,
+        onStatus = onStatus,
+    )
+
     internal suspend fun startTaskMessage(conversationId: Uuid, content: List<UIMessagePart>): ChatTaskRun =
         runCoordinator.startTaskMessage(conversationId, content)
 
@@ -372,6 +384,9 @@ class ChatService(
 
     override fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation) =
         conversationStore.updateConversationState(conversationId, update)
+
+    internal suspend fun persistCurrentWindow(conversationId: Uuid) =
+        conversationStore.persistCurrentWindow(conversationId)
 
     override suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) =
         conversationStore.saveConversation(conversationId, conversation)

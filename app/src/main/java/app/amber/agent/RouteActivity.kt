@@ -1,5 +1,6 @@
 package app.amber.agent
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Color
@@ -10,6 +11,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewTreeObserver
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNot
@@ -21,7 +23,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import app.amber.feature.ui.components.ds.enableAmberHdrWindow
 import androidx.compose.animation.AnimatedContentTransitionScope
@@ -48,6 +52,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -104,6 +109,8 @@ import app.amber.feature.ui.pages.live.LiveCompanionDeepLink
 import app.amber.core.utils.openUrl
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
 import app.amber.feature.runtime.RunTerminalStore
+import app.amber.feature.voice.VoiceCallInvitation
+import app.amber.feature.voice.VoiceCallSessionManager
 import app.amber.feature.ui.theme.LocalDarkMode
 import app.amber.feature.ui.theme.AmberAgentTheme
 import app.amber.feature.ui.adaptive.rememberAdaptiveSceneStrategies
@@ -142,6 +149,7 @@ class RouteActivity : FragmentActivity() {
     private val settingsStore by inject<SettingsAggregator>()
     private val oauthCallbackDispatcher by inject<app.amber.feature.webmount.oauth.OAuthCallbackDispatcher>()
     private val runTerminalStore by inject<RunTerminalStore>()
+    private val voiceCallManager by inject<VoiceCallSessionManager>()
     private val conversationRepository by inject<app.amber.core.repository.ConversationRepository>()
     private val proactiveDeepLinkInbox by inject<ProactiveDeepLinkInbox>()
     private var navStack: MutableList<NavKey>? = null
@@ -154,6 +162,9 @@ class RouteActivity : FragmentActivity() {
     internal val volumeKeyListeners = mutableListOf<(isVolumeUp: Boolean) -> Boolean>()
 
     companion object {
+        private var resumedRoutes = 0
+        internal val isResumed get() = resumedRoutes > 0
+
         const val EXTRA_OPEN_CHAT_PROMPT = "openChatPrompt"
         const val EXTRA_OPEN_LIVE_COMPANION = "openLiveCompanion"
         private const val STATE_SHARE_INTENT_CONSUMED = "shareIntentConsumed"
@@ -162,6 +173,16 @@ class RouteActivity : FragmentActivity() {
         private const val STATE_DETAIL_DEVICE = "pendingProactiveDevice"
         private const val STATE_DETAIL_CONVERSATION = "pendingProactiveConversation"
         private const val STATE_PROACTIVE_DEEP_LINK_CONSUMED = "proactiveDeepLinkConsumed"
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumedRoutes++
+    }
+
+    override fun onPause() {
+        resumedRoutes--
+        super.onPause()
     }
 
     @SuppressLint("RestrictedApi")
@@ -463,6 +484,37 @@ class RouteActivity : FragmentActivity() {
         navStack?.let { applyExternalChatToBackStack(it, chat, readLaunchStartMode()) }
     }
 
+    @Composable
+    private fun DeliverVoiceCallInvitation(currentIntent: Intent) {
+        var awaitingPermissionFor by rememberSaveable { mutableStateOf<String?>(null) }
+        val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            val conversationId = awaitingPermissionFor?.let(Uuid::parseOrNull)
+            awaitingPermissionFor = null
+            if (conversationId != null) lifecycleScope.launch {
+                lifecycle.withResumed {
+                    if (VoiceCallInvitation.isForeground(this@RouteActivity)) {
+                        voiceCallManager.startCall(conversationId)
+                    }
+                }
+            }
+        }
+        LaunchedEffect(currentIntent) {
+            lifecycle.withResumed {
+                if (!VoiceCallInvitation.isForeground(this@RouteActivity)) return@withResumed
+                val conversationId = VoiceCallInvitation.consume(this@RouteActivity, currentIntent)
+                    ?: return@withResumed
+                openExternalChat(Screen.Chat(conversationId.toString()))
+                if (voiceCallManager.uiState.value.phase.isActive) return@withResumed
+                if (voiceCallManager.hasMicrophonePermission()) {
+                    voiceCallManager.startCall(conversationId)
+                } else {
+                    awaitingPermissionFor = conversationId.toString()
+                    microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+        }
+    }
+
     private fun readLaunchStartMode(): LaunchStartMode = migrateLaunchStartMode(
         storedMode = readStringPreference(LAUNCH_START_MODE_PREF),
         legacyCreateNewConversationOnStart = if (containsPreference(LEGACY_CREATE_NEW_CONVERSATION_ON_START_PREF)) {
@@ -626,6 +678,7 @@ class RouteActivity : FragmentActivity() {
             this@RouteActivity.navStack = backStack
             this@RouteActivity.newIntentHandler = { currentIntent = it }
         }
+        DeliverVoiceCallInvitation(currentIntent)
         RouteShareDelivery(
             currentIntent = currentIntent,
             isConsumed = { shareIntentConsumed },

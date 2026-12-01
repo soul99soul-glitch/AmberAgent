@@ -76,6 +76,10 @@ fun PhoneUseLivePage(runId: String) {
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val activeRun = activeRuns[runId]
 
+    LaunchedEffect(activeRun) {
+        activeRun?.restoreMainDisplayPower("user_viewed_live")
+    }
+
     var previewImage by remember(activeRun) { mutableStateOf<ImageBitmap?>(null) }
     var takeoverPromptPackage by remember(runId) { mutableStateOf<String?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle

@@ -359,6 +359,7 @@ data class CloudDialogueSubmission(
     val localMessageId: String? = null,
     val originRef: MessageOriginRef? = null,
     val replyTo: MessageReplyTo? = null,
+    val finalReplyRef: MessageOriginRef? = null,
 )
 
 /**
@@ -671,6 +672,7 @@ class CloudDialogueCoordinator(
         requestId: String,
         expectedConnectionGeneration: Long? = null,
         replyTo: MessageReplyTo? = null,
+        voiceDelegationItemId: String? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         if (replyTo != null) {
@@ -712,6 +714,7 @@ class CloudDialogueCoordinator(
                     text = text,
                     eventId = sub.eventId,
                     requestId = requestId,
+                    voiceDelegationItemId = voiceDelegationItemId,
                     replyTo = effectiveReplyTo,
                 ) ?: run {
                     timelineSink.appendLocalUserMessage(conversationId, text, sub.eventId, requestId)
@@ -1558,8 +1561,12 @@ class CloudDialogueCoordinator(
             "assistant_reply" -> {
                 // The daemon also emits assistant_reply for an early acknowledgement.
                 if (!event.id.startsWith("ack:")) {
-                    submission?.takeIf { it.state == CloudInputDisposition.RECEIVED }?.let { sub ->
-                        submissionsByRequestId[sub.requestId] = sub.copy(state = CloudInputDisposition.CONSUMED, updatedAtMs = now)
+                    submission?.let { sub ->
+                        submissionsByRequestId[sub.requestId] = sub.copy(
+                            state = if (sub.state == CloudInputDisposition.RECEIVED) CloudInputDisposition.CONSUMED else sub.state,
+                            finalReplyRef = MessageOriginRef(sub.conversationId, resolvedLedger, event.id),
+                            updatedAtMs = now,
+                        )
                     }
                 }
                 if (resolvedConvId != null && event.text.isNotBlank()) {

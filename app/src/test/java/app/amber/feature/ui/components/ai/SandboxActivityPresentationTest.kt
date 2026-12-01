@@ -308,6 +308,37 @@ class SandboxActivityPresentationTest {
     }
 
     @Test
+    fun forceFloatingOverridesDockedModeAndDockedRunIdDuringVoiceCall() {
+        val run = ActiveVirtualDisplayRun(
+            runId = "vd-voice-1",
+            packageName = "com.xingin.xhs",
+            goal = "查一下天气",
+            session = object : PhoneDisplaySession {
+                override val mode: PhoneDisplayMode = PhoneDisplayMode.VIRTUAL
+                override val displayId: Int = 11
+                override val generation: Long = 1L
+                override val controller: AccessibilityController get() = error("unused")
+                override suspend fun launchTarget(): Boolean = true
+                override suspend fun close(reason: String) = Unit
+            },
+            frameSource = null,
+            onPauseRequested = {},
+            onResumeRequested = {},
+            onEmergencyStopRequested = {},
+        )
+
+        // Voice call active (forceFloating = true): DOCKED mode and previously docked runId still show floating window.
+        assertTrue(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.DOCKED, emptySet(), forceFloating = true))
+        assertTrue(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.FLOATING, setOf("vd-voice-1"), forceFloating = true))
+        assertTrue(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.DOCKED, setOf("vd-voice-1"), forceFloating = true))
+        assertFalse(shouldShowFloatingVirtualDisplayWindow(null, VirtualDisplayWindowMode.DOCKED, emptySet(), forceFloating = true))
+
+        // Voice call ended (forceFloating = false): restores DOCKED / dockedRunIds suppression without mutating settings.
+        assertFalse(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.DOCKED, emptySet(), forceFloating = false))
+        assertFalse(shouldShowFloatingVirtualDisplayWindow(run, VirtualDisplayWindowMode.FLOATING, setOf("vd-voice-1"), forceFloating = false))
+    }
+
+    @Test
     fun formatDockedVirtualDisplayAppLabelHandlesCjkEnglishSuffixesAndPackageFallback() {
         // Short Chinese app names remain intact.
         assertEquals("小红书", formatDockedVirtualDisplayAppLabel("小红书"))

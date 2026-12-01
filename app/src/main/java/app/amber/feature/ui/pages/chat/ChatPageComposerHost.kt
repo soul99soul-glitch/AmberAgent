@@ -330,6 +330,7 @@ internal fun ChatPageComposerHost(
         !loading && (inputState.isEditing() || !inputActions.canSendWithoutChatModel())
     }
     val visibleSandboxActivity = sandboxActivity?.takeUnless {
+        voiceCallState.phase.isActive ||
         (it.toolName == "agent_idle") ||
             (it.runtime == "WebMount" && conversationWebMountSessions.isNotEmpty())
     }
@@ -413,38 +414,46 @@ internal fun ChatPageComposerHost(
             )
         }
         if (showVoiceTalkBar) {
-            val tokens = app.amber.feature.ui.theme.LocalAmberTokens.current
-            Surface(color = tokens.bg) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    app.amber.feature.voice.VoiceCallTalkBar(
-                        uiState = voiceCallState,
-                        onExpandOrb = {
-                            voiceCallManager.setPresentationMode(
-                                app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB
-                            )
-                        },
-                        onInterrupt = voiceCallManager::interruptAndListen,
-                        onToggleMute = voiceCallManager::toggleMute,
-                        onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
-                        onTogglePushToTalk = voiceCallManager::togglePushToTalk,
-                        onEndCall = voiceCallManager::endCall,
-                        onRetry = voiceCallManager::retryLastCall,
-                        onOpenSettings = {
-                            val intent = Intent(
-                                AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.fromParts("package", context.packageName, null),
-                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            runCatching { context.startActivity(intent) }
-                        },
-                        onDismissFailed = voiceCallManager::dismissFailedState,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (visibleSandboxActivity != null && !voiceCallState.phase.isActive) {
+                    app.amber.feature.ui.components.ai.SandboxPeekBar(
+                        activity = visibleSandboxActivity,
+                        onOpen = onOpenSandbox,
+                        onCancel = onCancelSandbox,
+                        onPrevious = onPreviousSandbox,
+                        onNext = onNextSandbox,
+                        virtualDisplayWindowMode = setting.agentRuntime.virtualDisplayWindowMode,
+                        onOpenVirtualDisplayLive = onOpenVirtualDisplayLive,
                     )
-                    stage.bottomChrome()
                 }
+                app.amber.feature.voice.VoiceCallTalkBar(
+                    uiState = voiceCallState,
+                    onExpandOrb = {
+                        voiceCallManager.setPresentationMode(
+                            app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB
+                        )
+                    },
+                    onInterrupt = voiceCallManager::interruptAndListen,
+                    onToggleMute = voiceCallManager::toggleMute,
+                    onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
+                    onTogglePushToTalk = voiceCallManager::togglePushToTalk,
+                    onEndCall = voiceCallManager::endCall,
+                    onRetry = voiceCallManager::retryLastCall,
+                    onOpenSettings = {
+                        val intent = Intent(
+                            AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { context.startActivity(intent) }
+                    },
+                    onDismissFailed = voiceCallManager::dismissFailedState,
+                )
+                stage.bottomChrome()
             }
         } else {
             ChatInput(

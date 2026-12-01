@@ -31,6 +31,21 @@ class CodexRealtimeSignalingClientTest {
     private val sampleOfferSdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
 
     @Test
+    fun farewellDelegatesHangupToTheLocalMainBrain() {
+        val instructions = CodexRealtimePromptBuilder.buildInstructions("Amber")
+        val endCommand = "voice_call(action=\"end\")"
+        assertTrue(instructions.contains("先简短自然地道别"))
+        assertTrue(instructions.contains("立即发起 client 委派，内容只写 $endCommand"))
+        assertTrue(instructions.contains("不要声称已经挂断"))
+        assertTrue(CodexRealtimePromptBuilder.localVoiceControlPrompt(endCommand)!!.contains("保持默认等待播放"))
+        assertNull(CodexRealtimePromptBuilder.localVoiceControlPrompt("查询今天的天气"))
+        assertEquals(
+            CodexRealtimeServerEvent.ResponseDone,
+            CodexRealtimeWireProtocol.parseServerEvent("""{"type":"response.done"}"""),
+        )
+    }
+
+    @Test
     fun `Step 1 create call request has exact URL, mandatory headers, and Frameless Bidi body`() {
         val req = CodexRealtimeWireProtocol.makeCreateCallRequest(
             offerSdp = sampleOfferSdp,
@@ -260,6 +275,12 @@ class CodexRealtimeSignalingClientTest {
             CodexRealtimeServerEvent.Error("rate_limit", "Too many requests"),
             CodexRealtimeWireProtocol.parseServerEvent("""{"type":"error","error":{"code":"rate_limit","message":"Too many requests"}}"""),
         )
+        assertEquals(
+            CodexRealtimeServerEvent.DelegationCreated("flat", "client", "查看日程"),
+            CodexRealtimeWireProtocol.parseServerEvent(
+                """{"type":"delegation.created","item_id":"flat","target":"client","text":"查看日程"}"""
+            ),
+        )
         // Non-client delegation target is ignored as Unknown
         assertEquals(
             CodexRealtimeServerEvent.Unknown("delegation.created"),
@@ -334,6 +355,15 @@ class CodexRealtimeSignalingClientTest {
                 return "明天上午10点有项目评审会。"
             }
 
+            override suspend fun executeDelegationWithOutcome(
+                itemId: String,
+                prompt: String,
+                onStatus: (String?) -> Unit,
+            ): CodexRealtimeDelegationOutcome = CodexRealtimeDelegationOutcome(
+                text = executeDelegation(prompt, onStatus),
+                producedVisibleTimelineReply = true,
+            )
+
             override fun cancelActiveDelegation() = Unit
         }
 
@@ -345,12 +375,18 @@ class CodexRealtimeSignalingClientTest {
             scope = this,
         )
         val statuses = CopyOnWriteArrayList<String?>()
+        val phases = CopyOnWriteArrayList<VoiceCallPhase>()
+        val failedNotices = CopyOnWriteArrayList<String>()
+        val delegationEvents = CopyOnWriteArrayList<String>()
         transport.attach(
             VoiceCallTransportCallbacks(
                 onAssistantTextDelta = {},
                 onAssistantTurnCompleted = {},
-                onAssistantTurnFailed = {},
+                onAssistantTurnFailed = { failedNotices.add(it) },
                 onStatusChanged = { line, _ -> statuses.add(line) },
+                onRealtimePhaseChanged = { phases.add(it) },
+                onDelegationStarted = { delegationEvents.add("start:$it") },
+                onDelegationFinished = { id, visible -> delegationEvents.add("finish:$id:$visible") },
             )
         )
 
@@ -365,16 +401,90 @@ class CodexRealtimeSignalingClientTest {
         assertEquals("查一下明天日程", prompt)
 
         withTimeout(2_000L) {
-            while (fakeSocket.sentMessages.none { it.contains("delegation.context_append") }) {
+            while (fakeSocket.sentMessages.none { it.contains("delegation.context.append") }) {
                 delay(20L)
             }
         }
-        val sentDelegation = fakeSocket.sentMessages.first { it.contains("delegation.context_append") }
-        assertTrue(sentDelegation.contains("del_77"))
-        assertTrue(sentDelegation.contains("明天上午10点有项目评审会"))
+        val sentDelegation = fakeSocket.sentMessages.first { it.contains("delegation.context.append") }
+        val sentObj = Json.parseToJsonElement(sentDelegation).jsonObject
+        assertEquals("delegation.context.append", sentObj["type"]?.jsonPrimitive?.content)
+        assertEquals("del_77", sentObj["delegation_item_id"]?.jsonPrimitive?.content)
+        val contentArr = sentObj["content"]!!.jsonArray
+        assertEquals(1, contentArr.size)
+        assertEquals("input_text", contentArr[0].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("明天上午10点有项目评审会。", contentArr[0].jsonObject["text"]?.jsonPrimitive?.content)
+
+        withTimeout(2_000L) {
+            while (delegationEvents.none { it.startsWith("finish:del_77:") }) {
+                delay(20L)
+            }
+        }
+        assertEquals(listOf("start:del_77", "finish:del_77:true"), delegationEvents)
+        assertEquals(VoiceCallPhase.LISTENING, phases.last())
+
+        // A replayed item must not start a second tool run. The next error is our
+        // barrier: sideband events are dispatched in socket order.
+        fakeSocket.enqueueIncoming(
+            """{"type":"delegation.created","item_id":"del_77","target":"client","text":"查一下明天日程"}"""
+        )
+        // Server protocol error is localized to Chinese before reaching TalkBar notice
+        fakeSocket.enqueueIncoming(
+            """{"type":"error","error":{"code":"invalid_request_error","message":"Invalid value: 'delegation.context_append'. Supported values are: 'session.update', 'output_audio.playback.play', 'session.context.append'."}}"""
+        )
+        withTimeout(2_000L) {
+            while (failedNotices.isEmpty()) {
+                delay(20L)
+            }
+        }
+        assertEquals(listOf("start:del_77", "finish:del_77:true"), delegationEvents)
+        assertFalse(failedNotices.first().contains("Invalid value"))
+        assertTrue(failedNotices.first().contains("实时语音"))
 
         transport.stop()
         assertTrue(peerEngine.closed)
+    }
+
+    @Test
+    fun `outbound context append payloads match OpenAI Frameless Bidi schema`() {
+        val delegationPayloads = CodexRealtimeWireProtocol.makeDelegationContextAppendPayloads(
+            delegationItemId = "del_1",
+            text = "无障碍服务尚未开启",
+            channel = CodexRealtimeContextAppendChannel.SPEAKABLE,
+        )
+        assertEquals(1, delegationPayloads.size)
+        val delJson = Json.parseToJsonElement(delegationPayloads.first()).jsonObject
+        assertEquals("delegation.context.append", delJson["type"]?.jsonPrimitive?.content)
+        assertEquals("del_1", delJson["delegation_item_id"]?.jsonPrimitive?.content)
+        assertEquals("speakable", delJson["channel"]?.jsonPrimitive?.content)
+        assertEquals("input_text", delJson["content"]!!.jsonArray[0].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("无障碍服务尚未开启", delJson["content"]!!.jsonArray[0].jsonObject["text"]?.jsonPrimitive?.content)
+        assertNull("top-level text field must not be sent", delJson["text"])
+
+        val sessionPayloads = CodexRealtimeWireProtocol.makeSessionContextAppendPayloads(
+            text = "用户补充说明",
+        )
+        assertEquals(1, sessionPayloads.size)
+        val sessJson = Json.parseToJsonElement(sessionPayloads.first()).jsonObject
+        assertEquals("session.context.append", sessJson["type"]?.jsonPrimitive?.content)
+        assertNull(sessJson["channel"])
+        assertEquals("input_text", sessJson["content"]!!.jsonArray[0].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("用户补充说明", sessJson["content"]!!.jsonArray[0].jsonObject["text"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `CodexRealtimeErrorLocalizer maps raw English server errors to friendly Chinese`() {
+        val protocolErr = CodexRealtimeErrorLocalizer.localizeServerError(
+            code = "invalid_request_error",
+            rawMessage = "Invalid value: 'delegation.context_append'. Supported values are: 'session.update', 'output_audio.playback.play'",
+        )
+        assertFalse(protocolErr.contains("Invalid value"))
+        assertTrue(protocolErr.contains("实时语音"))
+
+        val rateLimitErr = CodexRealtimeErrorLocalizer.localizeServerError("rate_limit", "Too many requests")
+        assertTrue(rateLimitErr.contains("频繁"))
+
+        val chineseErr = CodexRealtimeErrorLocalizer.localizeServerError(null, "网络连接不稳定，请稍后再试")
+        assertEquals("网络连接不稳定，请稍后再试", chineseErr)
     }
 
     private class FakeCredProvider(private val creds: CodexRealtimeCredentials) : CodexRealtimeCredentialProvider {

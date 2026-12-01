@@ -791,6 +791,7 @@ class MacGatewayRepository(
         requestId: String = Uuid.random().toString(),
         replyTo: MessageReplyTo? = null,
         expectedConnectionGeneration: Long? = null,
+        voiceDelegationItemId: String? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         ready.await()
@@ -801,6 +802,7 @@ class MacGatewayRepository(
             requestId = requestId,
             replyTo = replyTo,
             expectedConnectionGeneration = expectedConnectionGeneration,
+            voiceDelegationItemId = voiceDelegationItemId,
             onLocalEcho = onLocalEcho,
         )
         reconcileCloudPolling()

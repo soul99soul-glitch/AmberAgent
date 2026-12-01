@@ -198,6 +198,7 @@ class CloudProactiveEventProjectionTest {
             // and topicToConversation does NOT contain proactive topic.
             val taskA = latestUi.tasks.single { it.workItemId == "work-a" }
             assertTrue(taskA.active)
+            assertEquals("reply:in-a:1", latestUi.submissions.single { it.requestId == "req-a" }.finalReplyRef?.eventId)
             assertEquals(CloudInputDisposition.CONSUMED, latestUi.submissions.single { it.requestId == "req-a" }.state)
             assertFalse(persistedStates.last().topicToConversation.containsKey("proactive:wt_release_1"))
             assertEquals("conv-a", persistedStates.last().topicToConversation["topic-a"])

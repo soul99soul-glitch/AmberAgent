@@ -1,34 +1,43 @@
 package app.amber.feature.ui.pages.setting
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -43,14 +52,26 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.shadow.Shadow
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.amber.agent.R
 import app.amber.ai.provider.providers.openai.OpenAIChatGptSiwcAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
@@ -60,12 +81,13 @@ import app.amber.core.utils.plus
 import app.amber.core.utils.writeClipboardText
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.nav.BackButton
-import app.amber.feature.ui.components.ui.WorkspaceStatusPill
-import app.amber.feature.ui.components.ui.WorkspaceTone
+import app.amber.feature.ui.components.ui.Switch
 import app.amber.feature.ui.components.ui.WorkspaceTopBar
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalToaster
+import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
+import app.amber.feature.ui.theme.LocalThemeDesign
 import app.amber.feature.voice.AmberTtsPlayer
 import app.amber.feature.voice.CODEX_VOICE_AUTH_SLOT_ID
 import app.amber.feature.voice.CodexRealtimeVoice
@@ -78,14 +100,11 @@ import app.amber.feature.voice.VoiceAsrMode
 import app.amber.feature.voice.VoiceCallEngineMode
 import app.amber.feature.voice.VoiceCallInterruptMode
 import app.amber.feature.voice.VoiceSettingsStore
-import com.composables.icons.lucide.AudioLines
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronRight
-import com.composables.icons.lucide.KeyRound
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Pencil
 import com.composables.icons.lucide.Plus
-import com.composables.icons.lucide.Trash2
 import com.composables.icons.lucide.Volume2
 import com.composables.icons.lucide.VolumeX
 import com.dokar.sonner.ToastType
@@ -95,23 +114,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 
-/**
- * 语音与朗读设置页（对齐 iOS TTSSettingsView）：
- * - 顶部「通话模式」分区（全能模式 / ChatGPT 极速语音 + 独立 `__amber_codex_voice__` 登录弹窗）
- * - 当前激活引擎（系统语音 + 语速）
- * - 试听当前引擎（走统一流式 [AmberTtsPlayer]，云端失败无感降级系统语音）
- * - 云端流式 TTS 引擎管理（OpenAI 兼容 / MiniMax Speech / CosyVoice，API Key 仅存 SecretStore）
- * - 通话偏好（打断策略 / 识别方式 / 实时字幕）
- */
+private val SpeechSpeedOptions = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+
+private enum class VoiceOptionSheetKind {
+    CODEX_VOICE,
+    SPEECH_SPEED,
+    INTERRUPT_MODE,
+    ASR_MODE,
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingTtsPage() {
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    val scope = rememberCoroutineScope()
     val colors = workspaceColors()
+    val type = LocalAmberType.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     val settingsStore: SettingsAggregator = koinInject()
@@ -132,7 +154,7 @@ fun SettingTtsPage() {
     var showCodexVoiceLoginSheet by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<TtsEngineProfile?>(null) }
     var creatingProfile by remember { mutableStateOf(false) }
-    var showVoiceMenu by remember { mutableStateOf(false) }
+    var activePickerSheet by remember { mutableStateOf<VoiceOptionSheetKind?>(null) }
 
     LaunchedEffect(appSettings.providers, authRefreshNonce) {
         val (codex, siwc) = withContext(Dispatchers.IO) {
@@ -151,25 +173,16 @@ fun SettingTtsPage() {
     val openAIProviders = remember(appSettings.providers) {
         voiceSettingsStore.availableOpenAICompatibleProviders(appSettings.providers)
     }
-    val speeds = remember { listOf(0.5 to "0.5×", 1.0 to "1×", 1.25 to "1.25×", 1.5 to "1.5×", 2.0 to "2×") }
-    val selectedSpeedIdx = remember(voiceSettings.systemSpeechSpeed) {
-        speeds.indices.minByOrNull { kotlin.math.abs(speeds[it].first - voiceSettings.systemSpeechSpeed) } ?: 1
+    val selectedSpeed = remember(voiceSettings.systemSpeechSpeed) {
+        SpeechSpeedOptions.minByOrNull { abs(it - voiceSettings.systemSpeechSpeed) } ?: 1.0
     }
+    val previewSampleText = stringResource(R.string.voice_settings_preview_sample)
 
     Scaffold(
         topBar = {
             WorkspaceTopBar(
-                title = "语音与朗读",
+                title = stringResource(R.string.setting_page_tts),
                 navigationIcon = { BackButton() },
-                actions = {
-                    IconButton(onClick = { creatingProfile = true }) {
-                        Icon(
-                            imageVector = Lucide.Plus,
-                            contentDescription = "新增云端语音引擎",
-                            tint = colors.ink,
-                        )
-                    }
-                },
                 scrollBehavior = scrollBehavior,
             )
         },
@@ -180,196 +193,158 @@ fun SettingTtsPage() {
     ) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = padding + PaddingValues(horizontal = SettingPageHorizontalInset, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = padding + PaddingValues(
+                start = SettingPageHorizontalInset,
+                end = SettingPageHorizontalInset,
+                top = 8.dp,
+                bottom = 32.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            // Intro
-            item {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = colors.paper,
-                    border = BorderStroke(1.dp, colors.hairline),
-                ) {
-                    Text(
-                        text = "统一管理聊天朗读与「给 Agent 打电话」的语音引擎。云端 TTS 异常或离线时会自动无感降级到系统语音，API Key 仅保存在本机加密存储。",
-                        modifier = Modifier.padding(14.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.muted,
-                    )
+            // Section 1: 语音通话
+            item(key = "voice_call") {
+                val isRealtime = voiceSettings.callEngineMode == VoiceCallEngineMode.CODEX_REALTIME
+                val codexAccount = signedInCodexAccount
+                val accountValue = codexAccount?.shortAccountLabel()
+                    ?: stringResource(R.string.voice_settings_account_sign_in)
+                val accountValueColor = if (codexAccount == null) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    colors.muted
+                }
+
+                VoiceSettingGroup(title = stringResource(R.string.voice_settings_section_call)) {
+                    Column(modifier = Modifier.selectableGroup()) {
+                        VoiceChoiceRow(
+                            title = stringResource(R.string.voice_settings_mode_realtime_title),
+                            subtitle = stringResource(R.string.voice_settings_mode_realtime_subtitle),
+                            selected = isRealtime,
+                            onClick = {
+                                voiceSettingsStore.update { it.copy(callEngineMode = VoiceCallEngineMode.CODEX_REALTIME) }
+                            },
+                        )
+                        VoiceRowDivider()
+                        VoiceChoiceRow(
+                            title = stringResource(R.string.voice_settings_mode_standard_title),
+                            subtitle = stringResource(R.string.voice_settings_mode_standard_subtitle),
+                            selected = !isRealtime,
+                            onClick = {
+                                voiceSettingsStore.update { it.copy(callEngineMode = VoiceCallEngineMode.CASCADED) }
+                            },
+                        )
+                    }
+
+                    if (isRealtime) {
+                        VoiceRowDivider()
+                        VoiceValueRow(
+                            title = stringResource(R.string.voice_settings_voice_label),
+                            value = voiceSettings.codexRealtimeVoice.shortName(),
+                            onClick = { activePickerSheet = VoiceOptionSheetKind.CODEX_VOICE },
+                        )
+                        VoiceRowDivider()
+                        VoiceValueRow(
+                            title = stringResource(R.string.voice_settings_account_label),
+                            value = accountValue,
+                            valueColor = accountValueColor,
+                            onClick = { showCodexVoiceLoginSheet = true },
+                        )
+                    }
                 }
             }
 
-            // Section 1: 通话模式
-            item {
-                val isCodexSelected = voiceSettings.callEngineMode == VoiceCallEngineMode.CODEX_REALTIME
-                val codexAccount = signedInCodexAccount
-                SettingCardGroup(title = "通话模式") {
-                    item(
-                        modifier = Modifier.clickable {
-                            voiceSettingsStore.update { it.copy(callEngineMode = VoiceCallEngineMode.CASCADED) }
-                        },
-                        headlineContent = { Text(VoiceCallEngineMode.CASCADED.title) },
-                        supportingContent = {
-                            Text("兼容任意已配置模型与下方流式 TTS，直接沿用当前对话与完整工具链")
-                        },
-                        trailingContent = {
-                            if (!isCodexSelected) {
-                                WorkspaceStatusPill(text = "使用中", tone = WorkspaceTone.Success)
-                            }
-                        },
-                    )
+            // Section 2: 朗读声音
+            item(key = "reading_voice") {
+                val isSystemActive = activeProfile.provider == TtsProviderKind.SYSTEM
+                val editCd = stringResource(R.string.voice_settings_edit_voice_cd)
 
-                    item(
-                        modifier = Modifier.clickable {
-                            voiceSettingsStore.update { it.copy(callEngineMode = VoiceCallEngineMode.CODEX_REALTIME) }
-                        },
-                        headlineContent = {
-                            Text(
-                                text = VoiceCallEngineMode.CODEX_REALTIME.title,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        supportingContent = {
-                            Text(
-                                codexAccount?.let {
-                                    "已连接（${it.displayLabel}）· WebRTC 直连 gpt-live-1.1-codex，低延迟全双工，遇工具自动委派 Amber 主脑"
-                                } ?: "WebRTC 直连 gpt-live-1.1-codex，低延迟全双工；在下方授权 ChatGPT 语音通道即可使用"
-                            )
-                        },
-                        trailingContent = {
-                            WorkspaceStatusPill(
-                                text = when {
-                                    isCodexSelected -> "使用中"
-                                    codexAccount != null -> "已就绪"
-                                    else -> "未登录"
-                                },
-                                tone = when {
-                                    isCodexSelected && codexAccount != null -> WorkspaceTone.Success
-                                    codexAccount != null -> WorkspaceTone.Neutral
-                                    else -> WorkspaceTone.Warning
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VoiceSettingGroup(title = stringResource(R.string.voice_settings_section_reading)) {
+                        Column(modifier = Modifier.selectableGroup()) {
+                            VoiceChoiceRow(
+                                title = stringResource(R.string.voice_settings_system_voice_title),
+                                subtitle = stringResource(R.string.voice_settings_system_voice_subtitle),
+                                selected = isSystemActive,
+                                onClick = {
+                                    voiceSettingsStore.selectActiveTtsProfile(TtsEngineProfile.SYSTEM_PROFILE_ID)
                                 },
                             )
-                        },
-                    )
 
-                    if (isCodexSelected || codexAccount != null) {
-                        item(
-                            modifier = Modifier.clickable { showVoiceMenu = true },
-                            headlineContent = { Text("ChatGPT 极速音色") },
-                            supportingContent = { Text(voiceSettings.codexRealtimeVoice.displayName) },
-                            trailingContent = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Lucide.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.muted)
-                                    DropdownMenu(
-                                        expanded = showVoiceMenu,
-                                        onDismissRequest = { showVoiceMenu = false },
-                                    ) {
-                                        CodexRealtimeVoice.entries.forEach { voice ->
-                                            DropdownMenuItem(
-                                                text = { Text(voice.displayName) },
-                                                trailingIcon = if (voice == voiceSettings.codexRealtimeVoice) {
-                                                    { Icon(Lucide.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                                                } else null,
-                                                onClick = {
-                                                    showVoiceMenu = false
-                                                    voiceSettingsStore.update { it.copy(codexRealtimeVoice = voice) }
-                                                },
+                            voiceSettings.profiles.forEach { profile ->
+                                val isSelected = voiceSettings.activeTtsProfileId == profile.id
+                                val hasKey = voiceSettingsStore.hasStoredTtsApiKey(profile, appSettings.providers)
+                                val providerLabel = stringResource(profile.provider.shortLabelRes())
+                                val shortVoice = profile.voiceId
+                                    .ifBlank { profile.provider.defaultVoiceId }
+                                    .substringAfterLast(':')
+                                val subtitleText = if (!hasKey) {
+                                    stringResource(R.string.voice_settings_cloud_voice_missing_key)
+                                } else if (shortVoice.isNotBlank()) {
+                                    "$providerLabel · $shortVoice"
+                                } else {
+                                    providerLabel
+                                }
+
+                                VoiceRowDivider()
+                                VoiceChoiceRow(
+                                    title = profile.name.ifBlank { providerLabel },
+                                    subtitle = subtitleText,
+                                    subtitleColor = if (hasKey) colors.muted else colors.amber,
+                                    selected = isSelected,
+                                    onClick = { voiceSettingsStore.selectActiveTtsProfile(profile.id) },
+                                    secondaryAction = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .clickable(role = Role.Button) { editingProfile = profile }
+                                                .semantics { contentDescription = editCd },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Lucide.Pencil,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                                tint = colors.muted,
                                             )
                                         }
-                                    }
-                                }
-                            },
-                        )
-                    }
-
-                    if (codexAccount == null) {
-                        item(
-                            modifier = Modifier.clickable { showCodexVoiceLoginSheet = true },
-                            leadingContent = { SettingTileIcon(Lucide.KeyRound) },
-                            headlineContent = {
-                                Text(
-                                    text = "登录 ChatGPT 语音通道 (Codex)",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold,
+                                    },
                                 )
-                            },
-                            trailingContent = {
-                                Icon(Lucide.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.muted)
-                            },
-                        )
-                    } else if (codexAccount.isDedicatedVoiceSlot) {
-                        item(
-                            modifier = Modifier.clickable { showCodexVoiceLoginSheet = true },
-                            leadingContent = { SettingTileIcon(Lucide.KeyRound) },
-                            headlineContent = { Text("管理语音账号") },
-                            supportingContent = { Text(codexAccount.displayLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            trailingContent = {
-                                Icon(Lucide.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.muted)
-                            },
-                        )
-                    }
-                }
-
-                if (isCodexSelected && codexAccount == null) {
-                    val noteText = if (!signedInSiwcEmail.isNullOrBlank()) {
-                        "已检测到官方 SIWC 聊天登录（$signedInSiwcEmail），极速语音走 Codex 实时通道，点上方按钮单独授权即可（不影响现有 SIWC 聊天）。"
-                    } else {
-                        "尚未授权 Codex 语音通道；点上方按钮登录或随时切回全能模式。"
-                    }
-                    Text(
-                        text = noteText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (!signedInSiwcEmail.isNullOrBlank()) Color(0xFFD97706) else colors.red,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
-                    )
-                }
-            }
-
-            // Section 2: 当前激活引擎
-            item {
-                val isSystemActive = activeProfile.provider == TtsProviderKind.SYSTEM
-                SettingCardGroup(title = "当前激活引擎") {
-                    item(
-                        modifier = Modifier.clickable {
-                            voiceSettingsStore.selectActiveTtsProfile(TtsEngineProfile.SYSTEM_PROFILE_ID)
-                        },
-                        headlineContent = { Text("系统语音（离线兜底）") },
-                        supportingContent = { Text("Android TextToSpeech · 零延迟零费用") },
-                        trailingContent = {
-                            if (isSystemActive) {
-                                WorkspaceStatusPill(text = "使用中", tone = WorkspaceTone.Success)
                             }
-                        },
-                    )
-                    item(
-                        headlineContent = { Text("系统语速") },
-                        supportingContent = { Text("调整本机朗读倍率") },
-                        trailingContent = {
-                            SettingSegmentedChoice(
-                                options = speeds.indices.toList(),
-                                selected = selectedSpeedIdx,
-                                onSelected = { idx -> voiceSettingsStore.setSystemSpeechSpeed(speeds[idx].first) },
-                                equalWeight = false,
-                                label = { idx ->
-                                    Text(speeds[idx].second, style = LocalAmberType.current.meta)
-                                },
-                            )
-                        },
-                    )
-                }
-            }
+                        }
 
-            // Section 3: 试听当前引擎
-            item {
-                val engineLabel = if (activeProfile.provider == TtsProviderKind.SYSTEM) {
-                    "系统语音"
-                } else {
-                    "${activeProfile.name} · ${activeProfile.model.ifBlank { activeProfile.provider.defaultModel }}"
-                }
-                SettingCardGroup(title = "试听当前引擎") {
-                    rawItem {
-                        Button(
+                        VoiceRowDivider()
+                        VoiceValueRow(
+                            title = stringResource(R.string.voice_settings_speed_label),
+                            value = formatSpeechSpeed(selectedSpeed),
+                            valueStyle = type.meta,
+                            onClick = { activePickerSheet = VoiceOptionSheetKind.SPEECH_SPEED },
+                        )
+
+                        VoiceRowDivider()
+                        VoiceActionRow(
+                            title = stringResource(
+                                if (playbackState.isSpeaking) {
+                                    R.string.voice_settings_preview_stop
+                                } else {
+                                    R.string.voice_settings_preview_start
+                                },
+                            ),
+                            titleColor = if (playbackState.isSpeaking) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                colors.ink
+                            },
+                            trailingLabel = if (playbackState.isSpeaking) {
+                                stringResource(R.string.voice_settings_preview_playing)
+                            } else {
+                                null
+                            },
+                            trailingIcon = if (playbackState.isSpeaking) Lucide.VolumeX else Lucide.Volume2,
+                            trailingIconTint = if (playbackState.isSpeaking) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                colors.muted
+                            },
                             onClick = {
                                 if (playbackState.isSpeaking) {
                                     ttsPlayer.stop()
@@ -378,155 +353,59 @@ fun SettingTtsPage() {
                                     val key = voiceSettingsStore.resolvedTtsApiKey(profile, appSettings.providers)
                                     val baseUrl = voiceSettingsStore.resolvedTtsBaseUrl(profile, appSettings.providers)
                                     ttsPlayer.speak(
-                                        text = "你好，这是 Amber 的语音试听。现在聊天朗读和语音通话都会使用这套流式引擎。",
+                                        text = previewSampleText,
                                         profile = profile,
                                         apiKey = key,
                                         baseUrl = baseUrl,
                                     )
                                 }
                             },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(
-                                imageVector = if (playbackState.isSpeaking) Lucide.VolumeX else Lucide.Volume2,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.size(8.dp))
-                            Text(if (playbackState.isSpeaking) "停止试听（$engineLabel）" else "试听：$engineLabel")
-                        }
-                    }
-                }
-                val notice = playbackState.fallbackNotice ?: playbackState.lastError
-                if (!notice.isNullOrBlank()) {
-                    Text(
-                        text = notice,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.red,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-                    )
-                }
-            }
-
-            // Section 4: 云端流式 TTS
-            item {
-                SettingCardGroup(
-                    title = "云端流式 TTS",
-                    headerTrailing = {
-                        TextButton(onClick = { creatingProfile = true }) {
-                            Text("添加")
-                        }
-                    },
-                ) {
-                    if (voiceSettings.profiles.isEmpty()) {
-                        item(
-                            modifier = Modifier.clickable { creatingProfile = true },
-                            leadingContent = { SettingTileIcon(Lucide.AudioLines) },
-                            headlineContent = { Text("添加云端语音引擎") },
-                            supportingContent = {
-                                Text("支持 OpenAI 兼容（可复用聊天 Key）、MiniMax Speech 与 CosyVoice")
-                            },
-                            trailingContent = {
-                                Icon(Lucide.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.muted)
-                            },
                         )
-                    } else {
-                        voiceSettings.profiles.forEach { profile ->
-                            val isSelected = voiceSettings.activeTtsProfileId == profile.id
-                            val hasKey = voiceSettingsStore.hasStoredTtsApiKey(profile, appSettings.providers)
-                            item(
-                                modifier = Modifier.clickable {
-                                    voiceSettingsStore.selectActiveTtsProfile(profile.id)
-                                },
-                                headlineContent = {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Text(profile.name.ifBlank { profile.provider.displayName })
-                                        if (isSelected) {
-                                            WorkspaceStatusPill(text = "使用中", tone = WorkspaceTone.Success)
-                                        }
-                                    }
-                                },
-                                supportingContent = {
-                                    val keyNote = if (hasKey) "Key 已就绪" else "未配置 Key（将降级系统语音）"
-                                    Text("${profile.provider.displayName} · ${profile.model.ifBlank { profile.provider.defaultModel }} · $keyNote")
-                                },
-                                trailingContent = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        IconButton(onClick = { editingProfile = profile }) {
-                                            Icon(Lucide.Pencil, contentDescription = "编辑", modifier = Modifier.size(16.dp))
-                                        }
-                                        IconButton(onClick = { voiceSettingsStore.deleteTtsProfile(profile.id) }) {
-                                            Icon(Lucide.Trash2, contentDescription = "删除", modifier = Modifier.size(16.dp), tint = colors.red)
-                                        }
-                                    }
-                                },
-                            )
-                        }
+
+                        VoiceRowDivider()
+                        VoiceActionRow(
+                            title = stringResource(R.string.voice_settings_add_voice),
+                            titleColor = MaterialTheme.colorScheme.primary,
+                            trailingIcon = Lucide.Plus,
+                            trailingIconTint = MaterialTheme.colorScheme.primary,
+                            onClick = { creatingProfile = true },
+                        )
+                    }
+
+                    val playbackNotice = playbackState.fallbackNotice ?: playbackState.lastError
+                    if (!playbackNotice.isNullOrBlank()) {
+                        Text(
+                            text = playbackNotice,
+                            style = type.secondary,
+                            color = colors.red,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
                     }
                 }
             }
 
-            // Section 5: 通话偏好
-            item {
-                val interruptOptions = VoiceCallInterruptMode.entries
-                val asrOptions = VoiceAsrMode.entries
-                SettingCardGroup(title = "通话偏好") {
-                    item(
-                        headlineContent = { Text("打断策略") },
-                        supportingContent = { Text(voiceSettings.callInterruptMode.detail) },
-                        trailingContent = {
-                            SettingSegmentedChoice(
-                                options = interruptOptions,
-                                selected = voiceSettings.callInterruptMode,
-                                onSelected = { mode ->
-                                    voiceSettingsStore.update { it.copy(callInterruptMode = mode) }
-                                },
-                                equalWeight = false,
-                                label = { mode ->
-                                    val short = when (mode) {
-                                        VoiceCallInterruptMode.AUTO -> "自动"
-                                        VoiceCallInterruptMode.HEADPHONES_ONLY -> "仅耳机"
-                                        VoiceCallInterruptMode.PUSH_TO_TALK -> "点按"
-                                    }
-                                    Text(short, style = LocalAmberType.current.meta)
-                                },
-                            )
-                        },
+            // Section 3: 通话偏好
+            item(key = "call_preferences") {
+                VoiceSettingGroup(title = stringResource(R.string.voice_settings_section_preferences)) {
+                    VoiceValueRow(
+                        title = stringResource(R.string.voice_settings_interrupt_label),
+                        value = stringResource(voiceSettings.callInterruptMode.shortLabelRes()),
+                        onClick = { activePickerSheet = VoiceOptionSheetKind.INTERRUPT_MODE },
                     )
-                    item(
-                        headlineContent = { Text("语音识别") },
-                        supportingContent = { Text(voiceSettings.asrMode.detail) },
-                        trailingContent = {
-                            SettingSegmentedChoice(
-                                options = asrOptions,
-                                selected = voiceSettings.asrMode,
-                                onSelected = { mode ->
-                                    voiceSettingsStore.update { it.copy(asrMode = mode) }
-                                },
-                                equalWeight = false,
-                                label = { mode ->
-                                    val short = when (mode) {
-                                        VoiceAsrMode.ON_DEVICE_PREFERRED -> "系统"
-                                        VoiceAsrMode.CLOUD_OPENAI -> "云端"
-                                    }
-                                    Text(short, style = LocalAmberType.current.meta)
-                                },
-                            )
-                        },
+                    VoiceRowDivider()
+                    VoiceValueRow(
+                        title = stringResource(R.string.voice_settings_asr_label),
+                        value = stringResource(voiceSettings.asrMode.shortLabelRes()),
+                        onClick = { activePickerSheet = VoiceOptionSheetKind.ASR_MODE },
                     )
-                    item(
-                        headlineContent = { Text("通话时显示实时字幕") },
-                        supportingContent = { Text("在 TalkBar 上方显示你说的话与 Agent 实时播报文字") },
-                        trailingContent = {
-                            Switch(
-                                checked = voiceSettings.showLiveTranscriptInCall,
-                                onCheckedChange = { enabled ->
-                                    voiceSettingsStore.update { it.copy(showLiveTranscriptInCall = enabled) }
-                                },
-                            )
+                    VoiceRowDivider()
+                    VoiceSwitchRow(
+                        title = stringResource(R.string.voice_settings_live_captions),
+                        checked = voiceSettings.showLiveTranscriptInCall,
+                        onCheckedChange = { enabled ->
+                            voiceSettingsStore.update { it.copy(showLiveTranscriptInCall = enabled) }
                         },
                     )
                 }
@@ -534,10 +413,78 @@ fun SettingTtsPage() {
         }
     }
 
+    when (activePickerSheet) {
+        VoiceOptionSheetKind.CODEX_VOICE -> {
+            VoiceOptionPickerSheet(
+                title = stringResource(R.string.voice_settings_voice_picker_title),
+                options = CodexRealtimeVoice.entries,
+                selected = voiceSettings.codexRealtimeVoice,
+                optionTitle = { it.shortName() },
+                optionSubtitle = { stringResource(it.descriptionRes()) },
+                onSelect = { voice ->
+                    voiceSettingsStore.update { it.copy(codexRealtimeVoice = voice) }
+                    activePickerSheet = null
+                },
+                onDismiss = { activePickerSheet = null },
+            )
+        }
+
+        VoiceOptionSheetKind.SPEECH_SPEED -> {
+            val normalLabel = stringResource(R.string.voice_settings_speed_normal)
+            VoiceOptionPickerSheet(
+                title = stringResource(R.string.voice_settings_speed_picker_title),
+                options = SpeechSpeedOptions,
+                selected = selectedSpeed,
+                optionTitle = { formatSpeechSpeed(it) },
+                optionTitleStyle = type.meta,
+                optionSubtitle = { speed -> if (speed == 1.0) normalLabel else null },
+                onSelect = { speed ->
+                    voiceSettingsStore.setSystemSpeechSpeed(speed)
+                    activePickerSheet = null
+                },
+                onDismiss = { activePickerSheet = null },
+            )
+        }
+
+        VoiceOptionSheetKind.INTERRUPT_MODE -> {
+            VoiceOptionPickerSheet(
+                title = stringResource(R.string.voice_settings_interrupt_picker_title),
+                options = VoiceCallInterruptMode.entries,
+                selected = voiceSettings.callInterruptMode,
+                optionTitle = { stringResource(it.shortLabelRes()) },
+                optionSubtitle = { stringResource(it.descriptionRes()) },
+                onSelect = { mode ->
+                    voiceSettingsStore.update { it.copy(callInterruptMode = mode) }
+                    activePickerSheet = null
+                },
+                onDismiss = { activePickerSheet = null },
+            )
+        }
+
+        VoiceOptionSheetKind.ASR_MODE -> {
+            VoiceOptionPickerSheet(
+                title = stringResource(R.string.voice_settings_asr_picker_title),
+                options = VoiceAsrMode.entries,
+                selected = voiceSettings.asrMode,
+                optionTitle = { stringResource(it.shortLabelRes()) },
+                optionSubtitle = { stringResource(it.descriptionRes()) },
+                onSelect = { mode ->
+                    voiceSettingsStore.update { it.copy(asrMode = mode) }
+                    activePickerSheet = null
+                },
+                onDismiss = { activePickerSheet = null },
+            )
+        }
+
+        null -> Unit
+    }
+
     if (showCodexVoiceLoginSheet) {
         CodexVoiceLoginSheet(
             okHttpClient = okHttpClient,
             authStore = codexAuthStore,
+            currentAccount = signedInCodexAccount,
+            signedInSiwcEmail = signedInSiwcEmail,
             onDismiss = {
                 showCodexVoiceLoginSheet = false
                 authRefreshNonce += 1
@@ -554,6 +501,17 @@ fun SettingTtsPage() {
                 creatingProfile = false
                 editingProfile = null
             },
+            onDelete = editingProfile?.let { target ->
+                {
+                    voiceSettingsStore.deleteTtsProfile(target.id)
+                    creatingProfile = false
+                    editingProfile = null
+                    toaster.show(
+                        context.getString(R.string.voice_settings_editor_deleted_toast),
+                        type = ToastType.Info,
+                    )
+                }
+            },
             onSave = { profile, apiKey ->
                 val saved = voiceSettingsStore.upsertTtsProfile(
                     profile = profile,
@@ -562,26 +520,356 @@ fun SettingTtsPage() {
                     providers = appSettings.providers,
                 )
                 if (saved == null) {
-                    toaster.show("请确认所选服务商或 API Key 有效", type = ToastType.Error)
+                    toaster.show(
+                        context.getString(R.string.voice_settings_editor_invalid_toast),
+                        type = ToastType.Error,
+                    )
                 } else {
                     creatingProfile = false
                     editingProfile = null
-                    toaster.show("已保存语音引擎：${saved.name}", type = ToastType.Success)
+                    toaster.show(
+                        context.getString(R.string.voice_settings_editor_saved_toast, saved.name),
+                        type = ToastType.Success,
+                    )
                 }
             },
         )
     }
 }
 
+@Composable
+private fun VoiceSettingGroup(
+    title: String,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = workspaceColors()
+    val components = LocalThemeDesign.current?.components
+    val cardShape = RoundedCornerShape(components?.cardRadius?.toFloat()?.dp ?: 16.dp)
+    val borderWidth = components?.borderWidth?.toFloat()?.dp ?: 1.dp
+    val shadowRadius = components?.shadowRadius?.toFloat()?.dp ?: 0.dp
+    val shadowOpacity = components?.shadowOpacity?.toFloat() ?: 0f
+    val shadowModifier = if (shadowOpacity > 0f) {
+        Modifier.dropShadow(
+            cardShape,
+            Shadow(
+                radius = shadowRadius,
+                color = Color.Black.copy(alpha = shadowOpacity),
+                offset = DpOffset(0.dp, shadowRadius * 0.5f),
+            ),
+        )
+    } else {
+        Modifier
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SettingSectionTitle(text = title)
+        Surface(
+            modifier = shadowModifier.fillMaxWidth(),
+            shape = cardShape,
+            color = colors.paper,
+            contentColor = colors.ink,
+            border = borderWidth.takeIf { it > 0.dp }?.let { BorderStroke(it, colors.hairline) },
+        ) {
+            Column(content = content)
+        }
+    }
+}
+
+@Composable
+private fun VoiceRowDivider() {
+    val colors = workspaceColors()
+    HorizontalDivider(
+        modifier = Modifier.padding(start = 16.dp),
+        thickness = 0.5.dp,
+        color = colors.hairline.copy(alpha = 0.36f),
+    )
+}
+
+@Composable
+private fun VoiceChoiceRow(
+    title: String,
+    subtitle: String? = null,
+    subtitleColor: Color? = null,
+    titleStyle: TextStyle? = null,
+    selected: Boolean,
+    onClick: () -> Unit,
+    secondaryAction: (@Composable () -> Unit)? = null,
+) {
+    val colors = workspaceColors()
+    val type = LocalAmberType.current
+    val resolvedSubtitleColor = subtitleColor ?: colors.muted
+    val resolvedTitleStyle = titleStyle ?: type.body.copy(fontWeight = FontWeight.Medium)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = if (subtitle != null) 56.dp else 48.dp)
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = resolvedTitleStyle,
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = type.secondary,
+                    color = resolvedSubtitleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (secondaryAction != null) {
+            secondaryAction()
+        }
+        Box(
+            modifier = Modifier.size(20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Lucide.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceValueRow(
+    title: String,
+    value: String,
+    valueColor: Color? = null,
+    valueStyle: TextStyle? = null,
+    onClick: () -> Unit,
+) {
+    val colors = workspaceColors()
+    val type = LocalAmberType.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = type.body.copy(fontWeight = FontWeight.Medium),
+            color = colors.ink,
+            maxLines = 1,
+        )
+        Text(
+            text = value,
+            modifier = Modifier.weight(1f),
+            style = valueStyle ?: type.secondary,
+            color = valueColor ?: colors.muted,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Box(
+            modifier = Modifier.size(20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Lucide.ChevronRight,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = colors.muted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun VoiceActionRow(
+    title: String,
+    titleColor: Color,
+    trailingLabel: String? = null,
+    trailingIcon: ImageVector,
+    trailingIconTint: Color,
+    onClick: () -> Unit,
+) {
+    val type = LocalAmberType.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            modifier = Modifier.weight(1f),
+            style = type.body.copy(fontWeight = FontWeight.Medium),
+            color = titleColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (!trailingLabel.isNullOrBlank()) {
+            Text(
+                text = trailingLabel,
+                style = type.secondary,
+                color = trailingIconTint,
+                maxLines = 1,
+            )
+        }
+        Box(
+            modifier = Modifier.size(20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = trailingIcon,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = trailingIconTint,
+            )
+        }
+    }
+}
+
+@Composable
+private fun VoiceSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val colors = workspaceColors()
+    val type = LocalAmberType.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            modifier = Modifier.weight(1f),
+            style = type.body.copy(fontWeight = FontWeight.Medium),
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun <T> VoiceOptionPickerSheet(
+    title: String,
+    options: List<T>,
+    selected: T,
+    optionTitle: @Composable (T) -> String,
+    optionTitleStyle: TextStyle? = null,
+    optionSubtitle: @Composable (T) -> String? = { null },
+    onSelect: (T) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
+    val cardShape = RoundedCornerShape(LocalThemeDesign.current?.components?.cardRadius?.toFloat()?.dp ?: 16.dp)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = tokens.raised,
+        contentColor = colors.ink,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                text = title,
+                style = type.screenTitle,
+                color = colors.ink,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = cardShape,
+                color = colors.paper,
+                contentColor = colors.ink,
+                border = BorderStroke(1.dp, colors.hairline),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .selectableGroup()
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    options.forEachIndexed { index, option ->
+                        if (index > 0) VoiceRowDivider()
+                        VoiceChoiceRow(
+                            title = optionTitle(option),
+                            titleStyle = optionTitleStyle,
+                            subtitle = optionSubtitle(option),
+                            selected = option == selected,
+                            onClick = { onSelect(option) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
- * Dedicated Codex voice channel login sheet (`__amber_codex_voice__`),
- * reusing [OpenAICodexOAuthClient] without interfering with any SIWC chat provider.
+ * Dedicated voice account login sheet (`__amber_codex_voice__`),
+ * reusing [OpenAICodexOAuthClient] without interfering with any chat provider.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CodexVoiceLoginSheet(
     okHttpClient: OkHttpClient,
     authStore: OpenAICodexAuthStore,
+    currentAccount: CodexVoiceAccountSummary?,
+    signedInSiwcEmail: String?,
     onDismiss: () -> Unit,
     onAuthChanged: () -> Unit,
 ) {
@@ -589,52 +877,93 @@ private fun CodexVoiceLoginSheet(
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     val colors = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
     val oauthClient = remember(okHttpClient, authStore) { OpenAICodexOAuthClient(okHttpClient, authStore) }
 
-    var tokens by remember { mutableStateOf(authStore.get(CODEX_VOICE_AUTH_SLOT_ID)) }
+    var tokensState by remember { mutableStateOf(authStore.get(CODEX_VOICE_AUTH_SLOT_ID)) }
     var busy by remember { mutableStateOf(false) }
     var deviceCode by remember { mutableStateOf<String?>(null) }
     var verificationUrl by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
+    val cardShape = RoundedCornerShape(LocalThemeDesign.current?.components?.cardRadius?.toFloat()?.dp ?: 14.dp)
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = tokens.raised,
+        contentColor = colors.ink,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "登录 ChatGPT 语音通道 (Codex)",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                text = stringResource(R.string.voice_settings_account_sheet_title),
+                style = type.screenTitle,
                 color = colors.ink,
             )
             Text(
-                text = "独立授权极速实时语音通道（WebRTC · gpt-live-1.1-codex），凭据保存在独立语音槽位，不影响你现有的官方 SIWC 或其他聊天服务商配置。",
-                style = MaterialTheme.typography.bodySmall,
+                text = stringResource(R.string.voice_settings_account_sheet_desc),
+                style = type.secondary,
                 color = colors.muted,
             )
 
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = cardShape,
                 color = colors.paper,
                 border = BorderStroke(1.dp, colors.hairline),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                val statusText = tokens?.let { t ->
-                    val label = listOfNotNull(t.email, t.planType).filter { it.isNotBlank() }.joinToString(" · ")
-                    if (label.isNotEmpty()) "已登录：$label" else "已登录 ChatGPT 语音通道"
-                } ?: "尚未登录独立语音通道"
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.ink,
-                    modifier = Modifier.padding(14.dp),
-                )
+                val primaryStatus = when {
+                    tokensState != null -> {
+                        val email = tokensState?.email?.trim().orEmpty()
+                        if (email.isNotEmpty()) email else stringResource(R.string.voice_settings_account_status_signed_in)
+                    }
+
+                    currentAccount != null -> {
+                        currentAccount.shortAccountLabel()
+                    }
+
+                    else -> stringResource(R.string.voice_settings_account_status_signed_out)
+                }
+                val secondaryStatus = when {
+                    tokensState != null -> tokensState?.planType?.trim()?.takeIf { it.isNotEmpty() }
+                    currentAccount != null -> stringResource(
+                        R.string.voice_settings_account_status_shared,
+                        currentAccount.providerName,
+                    )
+                    !signedInSiwcEmail.isNullOrBlank() -> stringResource(R.string.voice_settings_account_separate_hint)
+                    else -> null
+                }
+
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = primaryStatus,
+                        style = type.body.copy(fontWeight = FontWeight.Medium),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!secondaryStatus.isNullOrBlank()) {
+                        Text(
+                            text = secondaryStatus,
+                            style = type.secondary,
+                            color = colors.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
 
             if (deviceCode != null) {
@@ -642,28 +971,39 @@ private fun CodexVoiceLoginSheet(
                     value = deviceCode.orEmpty(),
                     onValueChange = {},
                     readOnly = true,
-                    label = { Text("设备验证码（已自动复制）") },
+                    label = { Text(stringResource(R.string.voice_settings_account_code_label)) },
+                    singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     OutlinedButton(
                         onClick = {
                             context.writeClipboardText(deviceCode.orEmpty())
-                            toaster.show("已重新复制验证码", type = ToastType.Success)
+                            toaster.show(
+                                context.getString(R.string.voice_settings_account_code_copied),
+                                type = ToastType.Success,
+                            )
                         },
                         modifier = Modifier.weight(1f),
-                    ) { Text("复制验证码") }
+                    ) {
+                        Text(stringResource(R.string.voice_settings_account_copy_code), maxLines = 1)
+                    }
                     OutlinedButton(
                         onClick = { verificationUrl?.let(context::openUrl) },
                         modifier = Modifier.weight(1f),
-                    ) { Text("打开授权页") }
+                    ) {
+                        Text(stringResource(R.string.voice_settings_account_open_browser), maxLines = 1)
+                    }
                 }
             }
 
             if (!errorMessage.isNullOrBlank()) {
                 Text(
                     text = errorMessage.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
+                    style = type.secondary,
                     color = colors.red,
                 )
             }
@@ -680,32 +1020,56 @@ private fun CodexVoiceLoginSheet(
                             verificationUrl = auth.verificationUrl
                             context.writeClipboardText(auth.userCode)
                             context.openUrl(auth.verificationUrl)
-                            toaster.show("已复制验证码 ${auth.userCode}，请在浏览器完成授权", type = ToastType.Info)
+                            toaster.show(
+                                context.getString(
+                                    R.string.voice_settings_account_code_copied_browser,
+                                    auth.userCode,
+                                ),
+                                type = ToastType.Info,
+                            )
                             val result = withContext(Dispatchers.IO) {
                                 oauthClient.pollDeviceCode(CODEX_VOICE_AUTH_SLOT_ID, auth)
                             }
-                            tokens = result
+                            tokensState = result
                             deviceCode = null
                             verificationUrl = null
                             onAuthChanged()
-                            toaster.show("ChatGPT 语音通道登录成功", type = ToastType.Success)
+                            toaster.show(
+                                context.getString(R.string.voice_settings_account_sign_in_success),
+                                type = ToastType.Success,
+                            )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Throwable) {
-                            errorMessage = e.message ?: "登录失败，请稍后重试"
+                            errorMessage = e.message?.takeIf { it.isNotBlank() }
+                                ?: context.getString(R.string.voice_settings_account_sign_in_failed)
                         } finally {
                             busy = false
                         }
                     }
                 },
                 enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
             ) {
-                Text(if (busy) "等待浏览器完成授权…" else if (tokens == null) "开始登录 ChatGPT 语音通道" else "重新登录")
+                Text(
+                    text = stringResource(
+                        when {
+                            busy -> R.string.voice_settings_account_waiting
+                            tokensState == null -> R.string.voice_settings_account_sign_in_action
+                            else -> R.string.voice_settings_account_re_sign_in_action
+                        },
+                    ),
+                    maxLines = 1,
+                )
             }
 
-            if (tokens != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            if (tokensState != null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     OutlinedButton(
                         onClick = {
                             if (busy) return@OutlinedButton
@@ -716,13 +1080,17 @@ private fun CodexVoiceLoginSheet(
                                     val refreshed = withContext(Dispatchers.IO) {
                                         oauthClient.refresh(CODEX_VOICE_AUTH_SLOT_ID)
                                     }
-                                    tokens = refreshed
+                                    tokensState = refreshed
                                     onAuthChanged()
-                                    toaster.show("语音凭据已刷新", type = ToastType.Success)
+                                    toaster.show(
+                                        context.getString(R.string.voice_settings_account_refreshed),
+                                        type = ToastType.Success,
+                                    )
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Throwable) {
-                                    errorMessage = e.message ?: "刷新失败"
+                                    errorMessage = e.message?.takeIf { it.isNotBlank() }
+                                        ?: context.getString(R.string.voice_settings_account_refresh_failed)
                                 } finally {
                                     busy = false
                                 }
@@ -730,19 +1098,30 @@ private fun CodexVoiceLoginSheet(
                         },
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
-                    ) { Text("刷新凭据") }
+                    ) {
+                        Text(stringResource(R.string.voice_settings_account_refresh), maxLines = 1)
+                    }
 
                     OutlinedButton(
                         onClick = {
                             oauthClient.logout(CODEX_VOICE_AUTH_SLOT_ID)
-                            tokens = null
+                            tokensState = null
                             deviceCode = null
                             verificationUrl = null
                             onAuthChanged()
-                            toaster.show("已退出独立语音通道", type = ToastType.Info)
+                            toaster.show(
+                                context.getString(R.string.voice_settings_account_signed_out),
+                                type = ToastType.Info,
+                            )
                         },
                         modifier = Modifier.weight(1f),
-                    ) { Text("退出语音通道") }
+                    ) {
+                        Text(
+                            text = stringResource(R.string.voice_settings_account_sign_out),
+                            color = colors.red,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -755,15 +1134,25 @@ private fun TtsEngineEditorSheet(
     initialProfile: TtsEngineProfile?,
     openAIProviders: List<OpenAICompatibleProviderSummary>,
     onDismiss: () -> Unit,
+    onDelete: (() -> Unit)?,
     onSave: (TtsEngineProfile, String?) -> Unit,
 ) {
+    val context = LocalContext.current
+    val colors = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
     val cloudKinds = remember {
         listOf(TtsProviderKind.OPENAI_COMPATIBLE, TtsProviderKind.MINIMAX, TtsProviderKind.COSYVOICE)
     }
     var kind by remember(initialProfile) {
-        mutableStateOf(initialProfile?.provider?.takeIf { it != TtsProviderKind.SYSTEM } ?: TtsProviderKind.OPENAI_COMPATIBLE)
+        mutableStateOf(
+            initialProfile?.provider?.takeIf { it != TtsProviderKind.SYSTEM }
+                ?: TtsProviderKind.OPENAI_COMPATIBLE,
+        )
     }
-    var name by remember(initialProfile) { mutableStateOf(initialProfile?.name ?: kind.displayName) }
+    var name by remember(initialProfile) {
+        mutableStateOf(initialProfile?.name ?: context.getString(kind.shortLabelRes()))
+    }
     var baseUrl by remember(initialProfile) { mutableStateOf(initialProfile?.baseUrl ?: kind.defaultBaseUrl) }
     var model by remember(initialProfile) { mutableStateOf(initialProfile?.model ?: kind.defaultModel) }
     var voiceId by remember(initialProfile) { mutableStateOf(initialProfile?.voiceId ?: kind.defaultVoiceId) }
@@ -775,18 +1164,30 @@ private fun TtsEngineEditorSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = tokens.raised,
+        contentColor = colors.ink,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = if (initialProfile == null) "新增云端语音引擎" else "编辑云端语音引擎",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                text = stringResource(
+                    if (initialProfile == null) {
+                        R.string.voice_settings_editor_add_title
+                    } else {
+                        R.string.voice_settings_editor_edit_title
+                    },
+                ),
+                style = type.screenTitle,
+                color = colors.ink,
             )
 
             SettingSegmentedChoice(
@@ -795,7 +1196,7 @@ private fun TtsEngineEditorSheet(
                 onSelected = { next ->
                     kind = next
                     if (initialProfile == null) {
-                        name = next.displayName
+                        name = context.getString(next.shortLabelRes())
                         baseUrl = next.defaultBaseUrl
                         model = next.defaultModel
                         voiceId = next.defaultVoiceId
@@ -803,41 +1204,53 @@ private fun TtsEngineEditorSheet(
                     }
                 },
                 label = { item ->
-                    val short = when (item) {
-                        TtsProviderKind.OPENAI_COMPATIBLE -> "OpenAI"
-                        TtsProviderKind.MINIMAX -> "MiniMax"
-                        TtsProviderKind.COSYVOICE -> "CosyVoice"
-                        TtsProviderKind.SYSTEM -> "系统"
-                    }
-                    Text(short, style = LocalAmberType.current.meta)
+                    Text(
+                        text = stringResource(item.shortLabelRes()),
+                        modifier = Modifier.padding(vertical = 6.dp),
+                        style = type.secondary,
+                        maxLines = 1,
+                    )
                 },
             )
 
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
-                label = { Text("名称") },
+                label = { Text(stringResource(R.string.voice_settings_editor_name)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
 
             if (kind == TtsProviderKind.OPENAI_COMPATIBLE && openAIProviders.isNotEmpty()) {
-                Text("复用已有 OpenAI 兼容服务商（可选）", style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { linkedProviderId = null },
-                    ) { Text(if (linkedProviderId == null) "✓ 自定义" else "自定义") }
-                    openAIProviders.take(2).forEach { prov ->
-                        OutlinedButton(
-                            onClick = {
-                                linkedProviderId = prov.id
-                                baseUrl = prov.baseUrl
-                                if (name.isBlank() || name == kind.displayName) {
-                                    name = "${prov.name} TTS"
-                                }
-                            },
-                        ) {
-                            Text(if (linkedProviderId == prov.id) "✓ ${prov.name}" else prov.name, maxLines = 1)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.voice_settings_editor_reuse_provider),
+                        style = type.secondary,
+                        color = colors.muted,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ProviderChoiceChip(
+                            label = stringResource(R.string.voice_settings_editor_custom),
+                            selected = linkedProviderId == null,
+                            onClick = { linkedProviderId = null },
+                        )
+                        openAIProviders.forEach { prov ->
+                            ProviderChoiceChip(
+                                label = prov.name,
+                                selected = linkedProviderId == prov.id,
+                                onClick = {
+                                    linkedProviderId = prov.id
+                                    baseUrl = prov.baseUrl
+                                    if (name.isBlank() || name == context.getString(kind.shortLabelRes())) {
+                                        name = prov.name
+                                    }
+                                },
+                            )
                         }
                     }
                 }
@@ -847,7 +1260,7 @@ private fun TtsEngineEditorSheet(
                 OutlinedTextField(
                     value = baseUrl,
                     onValueChange = { baseUrl = it },
-                    label = { Text("Base URL") },
+                    label = { Text(stringResource(R.string.voice_settings_editor_base_url)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -855,7 +1268,15 @@ private fun TtsEngineEditorSheet(
                     value = apiKey,
                     onValueChange = { apiKey = it },
                     label = {
-                        Text(if (initialProfile?.apiKeyRef != null) "API Key（留空保持现有加密凭据）" else "API Key")
+                        Text(
+                            stringResource(
+                                if (initialProfile?.apiKeyRef != null) {
+                                    R.string.voice_settings_editor_api_key_keep
+                                } else {
+                                    R.string.voice_settings_editor_api_key
+                                },
+                            ),
+                        )
                     },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
@@ -866,7 +1287,8 @@ private fun TtsEngineEditorSheet(
             OutlinedTextField(
                 value = model,
                 onValueChange = { model = it },
-                label = { Text("模型（如 ${kind.defaultModel}）") },
+                label = { Text(stringResource(R.string.voice_settings_editor_model)) },
+                placeholder = { Text(kind.defaultModel, color = colors.faint) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -874,7 +1296,8 @@ private fun TtsEngineEditorSheet(
             OutlinedTextField(
                 value = voiceId,
                 onValueChange = { voiceId = it },
-                label = { Text("音色 ID（如 ${kind.defaultVoiceId}）") },
+                label = { Text(stringResource(R.string.voice_settings_editor_voice_id)) },
+                placeholder = { Text(kind.defaultVoiceId.substringAfterLast(':'), color = colors.faint) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -883,7 +1306,7 @@ private fun TtsEngineEditorSheet(
                 OutlinedTextField(
                     value = groupId,
                     onValueChange = { groupId = it },
-                    label = { Text("GroupId（可选）") },
+                    label = { Text(stringResource(R.string.voice_settings_editor_group_id)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -892,9 +1315,7 @@ private fun TtsEngineEditorSheet(
             OutlinedTextField(
                 value = instructions,
                 onValueChange = { instructions = it },
-                label = {
-                    Text(if (kind == TtsProviderKind.MINIMAX) "情绪标签（可选，如 happy / neutral）" else "风格指令（可选，gpt-4o-mini-tts）")
-                },
+                label = { Text(stringResource(R.string.voice_settings_editor_style)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -902,9 +1323,10 @@ private fun TtsEngineEditorSheet(
             Spacer(Modifier.height(4.dp))
             Button(
                 onClick = {
+                    val fallbackName = context.getString(kind.shortLabelRes())
                     val profile = TtsEngineProfile(
                         id = initialProfile?.id ?: UUID.randomUUID().toString(),
-                        name = name.trim().ifEmpty { kind.displayName },
+                        name = name.trim().ifEmpty { fallbackName },
                         provider = kind,
                         baseUrl = baseUrl.trim(),
                         apiKeyRef = initialProfile?.apiKeyRef,
@@ -918,10 +1340,146 @@ private fun TtsEngineEditorSheet(
                     )
                     onSave(profile, apiKey.trim().takeIf { it.isNotEmpty() })
                 },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
             ) {
-                Text("保存语音引擎")
+                Text(stringResource(R.string.voice_settings_editor_save))
+            }
+
+            if (onDelete != null) {
+                TextButton(
+                    onClick = onDelete,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.voice_settings_editor_delete),
+                        color = colors.red,
+                    )
+                }
             }
         }
     }
+}
+
+@Composable
+private fun ProviderChoiceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = workspaceColors()
+    val type = LocalAmberType.current
+    val scheme = MaterialTheme.colorScheme
+    val container = if (selected) scheme.primaryContainer else colors.paper
+    val content = if (selected) scheme.primary else colors.muted
+    val border = if (selected) scheme.primary.copy(alpha = 0.28f) else colors.hairline
+
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick,
+            ),
+        shape = RoundedCornerShape(10.dp),
+        color = container,
+        contentColor = content,
+        border = BorderStroke(1.dp, border),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Lucide.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Text(
+                text = label,
+                style = type.secondary.copy(fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private fun CodexVoiceAccountSummary.shortAccountLabel(): String =
+    email?.trim()?.takeIf { it.isNotEmpty() } ?: providerName
+
+private fun CodexRealtimeVoice.shortName(): String = when (this) {
+    CodexRealtimeVoice.COVE -> "Cove"
+    CodexRealtimeVoice.JUNIPER -> "Juniper"
+    CodexRealtimeVoice.MAPLE -> "Maple"
+    CodexRealtimeVoice.SPRUCE -> "Spruce"
+    CodexRealtimeVoice.EMBER -> "Ember"
+    CodexRealtimeVoice.VALE -> "Vale"
+    CodexRealtimeVoice.BREEZE -> "Breeze"
+    CodexRealtimeVoice.ARBOR -> "Arbor"
+    CodexRealtimeVoice.SOL -> "Sol"
+}
+
+@StringRes
+private fun CodexRealtimeVoice.descriptionRes(): Int = when (this) {
+    CodexRealtimeVoice.COVE -> R.string.voice_settings_codex_voice_cove_desc
+    CodexRealtimeVoice.JUNIPER -> R.string.voice_settings_codex_voice_juniper_desc
+    CodexRealtimeVoice.MAPLE -> R.string.voice_settings_codex_voice_maple_desc
+    CodexRealtimeVoice.SPRUCE -> R.string.voice_settings_codex_voice_spruce_desc
+    CodexRealtimeVoice.EMBER -> R.string.voice_settings_codex_voice_ember_desc
+    CodexRealtimeVoice.VALE -> R.string.voice_settings_codex_voice_vale_desc
+    CodexRealtimeVoice.BREEZE -> R.string.voice_settings_codex_voice_breeze_desc
+    CodexRealtimeVoice.ARBOR -> R.string.voice_settings_codex_voice_arbor_desc
+    CodexRealtimeVoice.SOL -> R.string.voice_settings_codex_voice_sol_desc
+}
+
+@StringRes
+private fun TtsProviderKind.shortLabelRes(): Int = when (this) {
+    TtsProviderKind.OPENAI_COMPATIBLE -> R.string.voice_settings_provider_openai
+    TtsProviderKind.MINIMAX -> R.string.voice_settings_provider_minimax
+    TtsProviderKind.COSYVOICE -> R.string.voice_settings_provider_cosyvoice
+    TtsProviderKind.SYSTEM -> R.string.voice_settings_system_voice_title
+}
+
+@StringRes
+private fun VoiceCallInterruptMode.shortLabelRes(): Int = when (this) {
+    VoiceCallInterruptMode.AUTO -> R.string.voice_settings_interrupt_auto
+    VoiceCallInterruptMode.HEADPHONES_ONLY -> R.string.voice_settings_interrupt_headphones
+    VoiceCallInterruptMode.PUSH_TO_TALK -> R.string.voice_settings_interrupt_ptt
+}
+
+@StringRes
+private fun VoiceCallInterruptMode.descriptionRes(): Int = when (this) {
+    VoiceCallInterruptMode.AUTO -> R.string.voice_settings_interrupt_auto_desc
+    VoiceCallInterruptMode.HEADPHONES_ONLY -> R.string.voice_settings_interrupt_headphones_desc
+    VoiceCallInterruptMode.PUSH_TO_TALK -> R.string.voice_settings_interrupt_ptt_desc
+}
+
+@StringRes
+private fun VoiceAsrMode.shortLabelRes(): Int = when (this) {
+    VoiceAsrMode.ON_DEVICE_PREFERRED -> R.string.voice_settings_asr_system
+    VoiceAsrMode.CLOUD_OPENAI -> R.string.voice_settings_asr_cloud
+}
+
+@StringRes
+private fun VoiceAsrMode.descriptionRes(): Int = when (this) {
+    VoiceAsrMode.ON_DEVICE_PREFERRED -> R.string.voice_settings_asr_system_desc
+    VoiceAsrMode.CLOUD_OPENAI -> R.string.voice_settings_asr_cloud_desc
+}
+
+private fun formatSpeechSpeed(speed: Double): String = when {
+    abs(speed - 0.5) < 0.01 -> "0.5×"
+    abs(speed - 0.75) < 0.01 -> "0.75×"
+    abs(speed - 1.0) < 0.01 -> "1.0×"
+    abs(speed - 1.25) < 0.01 -> "1.25×"
+    abs(speed - 1.5) < 0.01 -> "1.5×"
+    abs(speed - 2.0) < 0.01 -> "2.0×"
+    else -> String.format(Locale.US, "%.2f×", speed).replace(".00×", ".0×")
 }

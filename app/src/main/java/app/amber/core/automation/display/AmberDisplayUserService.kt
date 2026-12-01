@@ -10,6 +10,7 @@ import android.hardware.display.VirtualDisplay
 import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import android.system.Os
 import android.util.Log
 import android.view.Display
@@ -56,6 +57,13 @@ class AmberDisplayUserService internal constructor(
     private val lock = Any()
     private var activeDisplay: ActiveVirtualDisplay? = null
     private var destroyed: Boolean = false
+    private var screenOffLease: ScreenOffLease? = null
+
+    private data class ScreenOffLease(
+        val generation: Long,
+        val token: IBinder,
+        val recipient: IBinder.DeathRecipient,
+    )
 
     private data class ActiveVirtualDisplay(
         val runId: String,
@@ -127,6 +135,7 @@ class AmberDisplayUserService internal constructor(
         }
 
         releaseActiveLocked("replaced_by_new_display")
+        if (screenOffLease != null) return ERR_DISPLAY_POWER_UNSUPPORTED
 
         // Android strips OWN_FOCUS from an untrusted display.
         val created = backend.createVirtualDisplay("amber_vd_${generation}", width, height, dpi, surface, requiredFlags)
@@ -214,11 +223,47 @@ class AmberDisplayUserService internal constructor(
         return backend.injectInputEvent(event)
     }
 
+    override fun setMainDisplayPowerOff(generation: Long, powerOff: Boolean, callerToken: IBinder?): Int = synchronized(lock) {
+        if (backend.uid() != SHELL_UID) return ERR_INVALID_UID
+        if (destroyed) return ERR_DESTROYED
+        val active = activeDisplay
+        val lease = screenOffLease
+        if (lease != null && lease.generation != generation) return ERR_STALE_GENERATION
+        if (active != null && active.generation != generation) return ERR_STALE_GENERATION
+        if (!powerOff) {
+            return if (restoreMainDisplayPowerLocked("explicit_restore")) 0 else ERR_DISPLAY_POWER_UNSUPPORTED
+        }
+        if (active == null) return ERR_STALE_GENERATION
+        if (callerToken == null || lease != null) return ERR_DISPLAY_POWER_UNSUPPORTED
+
+        val recipient = object : IBinder.DeathRecipient {
+            override fun binderDied() {
+                synchronized(lock) {
+                    if (screenOffLease?.recipient === this) {
+                        restoreMainDisplayPowerLocked("caller_binder_died")
+                    }
+                }
+            }
+        }
+        try {
+            callerToken.linkToDeath(recipient, 0)
+        } catch (e: Exception) {
+            Log.w(TAG, "Display power caller unavailable", e)
+            return ERR_DISPLAY_POWER_UNSUPPORTED
+        }
+        screenOffLease = ScreenOffLease(generation, callerToken, recipient)
+        if (setPhysicalPowerMode(true, "enable")) return 0
+        clearScreenOffLeaseLocked()
+        return ERR_DISPLAY_POWER_UNSUPPORTED
+    }
+
     override fun release(generation: Long, reason: String?) {
         synchronized(lock) {
-            val active = activeDisplay ?: return
-            if (active.generation == generation) {
+            val active = activeDisplay
+            if (active != null && active.generation == generation) {
                 releaseActiveLocked(reason.orEmpty())
+            } else if (active == null && screenOffLease?.generation == generation) {
+                restoreMainDisplayPowerLocked(reason.orEmpty())
             }
         }
     }
@@ -232,6 +277,7 @@ class AmberDisplayUserService internal constructor(
     }
 
     private fun releaseActiveLocked(reason: String) {
+        restoreMainDisplayPowerLocked(reason)
         val active = activeDisplay ?: return
         activeDisplay = null
         if (active.displayId > Display.DEFAULT_DISPLAY) {
@@ -241,6 +287,28 @@ class AmberDisplayUserService internal constructor(
         runCatching { active.handle.release() }
             .onFailure { Log.w(TAG, "Failed releasing virtual display ${active.displayId} ($reason)", it) }
     }
+
+    private fun clearScreenOffLeaseLocked() {
+        val lease = screenOffLease ?: return
+        screenOffLease = null
+        runCatching { lease.token.unlinkToDeath(lease.recipient, 0) }
+    }
+
+    private fun restoreMainDisplayPowerLocked(reason: String): Boolean {
+        if (screenOffLease == null) return true
+        repeat(2) {
+            if (setPhysicalPowerMode(false, reason)) {
+                clearScreenOffLeaseLocked()
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun setPhysicalPowerMode(powerOff: Boolean, reason: String): Boolean =
+        runCatching { backend.setPrimaryPhysicalDisplayPowerMode(powerOff) }
+            .onFailure { Log.w(TAG, "Setting main display powerOff=$powerOff failed ($reason)", it) }
+            .getOrDefault(false)
 
     companion object {
         private const val TAG = "AmberDisplayUserService"
@@ -273,6 +341,7 @@ class AmberDisplayUserService internal constructor(
         const val ERR_LAUNCH_FAILED = -12
         const val ERR_PACKAGE_MISMATCH = -13
         const val ERR_DESTROYED = -14
+        const val ERR_DISPLAY_POWER_UNSUPPORTED = -15
 
         private const val FORBIDDEN_FLAGS_MASK =
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR or DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE
@@ -300,6 +369,7 @@ class AmberDisplayUserService internal constructor(
             ERR_LAUNCH_FAILED -> "launch_on_display_failed"
             ERR_PACKAGE_MISMATCH -> "package_mismatch_for_generation"
             ERR_DESTROYED -> "user_service_destroyed"
+            ERR_DISPLAY_POWER_UNSUPPORTED -> "display_power_mode_unsupported"
             else -> "unknown_error_$code"
         }
     }
@@ -340,6 +410,7 @@ internal interface DisplayServiceBackend {
     fun removeTasksOnDisplay(displayId: Int) {}
     fun setAndReadBackDisplayId(event: InputEvent, displayId: Int): Int?
     fun injectInputEvent(event: InputEvent): Boolean
+    fun setPrimaryPhysicalDisplayPowerMode(powerOff: Boolean): Boolean = false
 }
 
 /**
@@ -646,10 +717,118 @@ internal class AndroidDisplayServiceBackend(
         activityThreadClass.getMethod("getSystemContext").invoke(current) as Context
     }.onFailure { Log.w(TAG, "ActivityThread system context lookup failed on SDK ${Build.VERSION.SDK_INT}", it) }.getOrNull()
 
+    private val displayPowerLock = Any()
+    private var displayControlLoaded = false
+    private var cachedDisplayControlClass: Class<*>? = null
+    private var poweredOffDisplayToken: IBinder? = null
+
+    override fun setPrimaryPhysicalDisplayPowerMode(powerOff: Boolean): Boolean = synchronized(displayPowerLock) {
+        if (uid() != AmberDisplayUserService.SHELL_UID) return false
+        val mode = if (powerOff) POWER_MODE_OFF else POWER_MODE_NORMAL
+        runCatching {
+            val token = (if (powerOff) resolvePrimaryPhysicalDisplayToken() else poweredOffDisplayToken)
+                ?: return@runCatching !powerOff
+            val surfaceControlClass = Class.forName("android.view.SurfaceControl")
+            val setPowerMode = surfaceControlClass.getMethod(
+                "setDisplayPowerMode",
+                IBinder::class.java,
+                Int::class.javaPrimitiveType,
+            )
+            if (powerOff && resolvedContext?.let(::isPhoneDisplayInputReady) != true) return@runCatching false
+            setPowerMode.invoke(null, token, mode)
+            // A fold or display change can change the default display during the run.
+            poweredOffDisplayToken = if (powerOff) token else null
+            true
+        }.onFailure {
+            Log.w(TAG, "SurfaceControl.setDisplayPowerMode($mode) failed", it)
+        }.getOrDefault(false)
+    }
+
+    private fun resolvePrimaryPhysicalDisplayToken(): IBinder? {
+        loadDisplayControlClassIfNeeded()?.let { dcClass ->
+            runCatching {
+                val ids = dcClass.getMethod("getPhysicalDisplayIds").invoke(null) as? LongArray
+                val primaryId = ids?.firstOrNull() ?: return@runCatching null
+                dcClass.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
+                    .invoke(null, primaryId) as? IBinder
+            }.onFailure {
+                Log.w(TAG, "DisplayControl primary physical display token lookup failed", it)
+            }.getOrNull()?.let { return it }
+        }
+        return runCatching {
+            val scClass = Class.forName("android.view.SurfaceControl")
+            val ids = scClass.getMethod("getPhysicalDisplayIds").invoke(null) as? LongArray
+            val primaryId = ids?.firstOrNull() ?: return@runCatching null
+            scClass.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
+                .invoke(null, primaryId) as? IBinder
+        }.onFailure {
+            Log.w(TAG, "SurfaceControl primary physical display token lookup failed", it)
+        }.getOrNull()
+    }
+
+    private fun loadDisplayControlClassIfNeeded(): Class<*>? {
+        if (displayControlLoaded) return cachedDisplayControlClass
+        displayControlLoaded = true
+        cachedDisplayControlClass = runCatching {
+            val clfClass = Class.forName("com.android.internal.os.ClassLoaderFactory")
+            val createClassLoader = clfClass.getDeclaredMethod(
+                "createClassLoader",
+                String::class.java,
+                String::class.java,
+                String::class.java,
+                ClassLoader::class.java,
+                Int::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+            )
+            val classLoader = createClassLoader.invoke(
+                null,
+                "/system/framework/services.jar",
+                null,
+                null,
+                ClassLoader.getSystemClassLoader(),
+                0,
+                true,
+                null,
+            ) as ClassLoader
+            val dcClass = classLoader.loadClass("com.android.server.display.DisplayControl")
+            loadAndroidServersNative(classLoader, dcClass)
+            dcClass
+        }.onFailure {
+            Log.w(TAG, "Failed loading com.android.server.display.DisplayControl", it)
+        }.getOrNull()
+        return cachedDisplayControlClass
+    }
+
+    private fun loadAndroidServersNative(classLoader: ClassLoader, targetClass: Class<*>) {
+        val runtime = Runtime.getRuntime()
+        val loadedViaTwoArg = runCatching {
+            val loadLib = Runtime::class.java.getDeclaredMethod(
+                "loadLibrary0",
+                Class::class.java,
+                String::class.java,
+            )
+            loadLib.isAccessible = true
+            loadLib.invoke(runtime, targetClass, "android_servers")
+            true
+        }.getOrDefault(false)
+        if (loadedViaTwoArg) return
+        val loadLibThreeArg = Runtime::class.java.getDeclaredMethod(
+            "loadLibrary0",
+            ClassLoader::class.java,
+            Class::class.java,
+            String::class.java,
+        )
+        loadLibThreeArg.isAccessible = true
+        loadLibThreeArg.invoke(runtime, classLoader, targetClass, "android_servers")
+    }
+
     companion object {
         private const val TAG = "AmberDisplayUserService"
         internal const val SHELL_PACKAGE = "com.android.shell"
         private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1
+        private const val POWER_MODE_OFF = 0
+        private const val POWER_MODE_NORMAL = 2
 
         internal fun buildVirtualDisplayLaunchFlags(): Int =
             Intent.FLAG_ACTIVITY_NEW_TASK or

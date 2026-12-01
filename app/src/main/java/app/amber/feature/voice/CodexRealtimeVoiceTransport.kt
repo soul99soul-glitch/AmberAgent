@@ -11,7 +11,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
@@ -49,11 +48,25 @@ interface CodexRealtimePeerConnectionEngine {
     fun close()
 }
 
+data class CodexRealtimeDelegationOutcome(
+    val text: String,
+    val producedVisibleTimelineReply: Boolean = false,
+)
+
 interface CodexRealtimeDelegationExecutor {
     suspend fun executeDelegation(
         prompt: String,
         onStatus: (String?) -> Unit,
     ): String
+
+    suspend fun executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: (String?) -> Unit,
+    ): CodexRealtimeDelegationOutcome = CodexRealtimeDelegationOutcome(
+        text = executeDelegation(prompt, onStatus),
+        producedVisibleTimelineReply = false,
+    )
 
     fun cancelActiveDelegation()
 }
@@ -413,6 +426,7 @@ class CodexRealtimeVoiceTransport(
     private var callbacks: VoiceCallTransportCallbacks? = null
     private var isStopped = false
     private var didReportDisconnect = false
+    private val handledDelegationIds = mutableSetOf<String>()
     private var activeDelegationJob: Job? = null
     private var activeDelegationItemId: String? = null
     private var audioLevelPollJob: Job? = null
@@ -424,6 +438,7 @@ class CodexRealtimeVoiceTransport(
     override suspend fun start() {
         isStopped = false
         didReportDisconnect = false
+        handledDelegationIds.clear()
 
         peerEngine.onRouteChanged = { route ->
             scope.launch { callbacks?.onAudioRouteChanged?.invoke(route) }
@@ -481,19 +496,26 @@ class CodexRealtimeVoiceTransport(
     }
 
     override fun cancelCurrentTurn() {
+        val cancelledItemId = activeDelegationItemId
         activeDelegationJob?.cancel()
         activeDelegationJob = null
         activeDelegationItemId = null
         delegationExecutor.cancelActiveDelegation()
+        if (cancelledItemId != null) {
+            callbacks?.onDelegationFinished?.invoke(cancelledItemId, false)
+        }
         callbacks?.onStatusChanged(null, false)
+        if (!isStopped && cancelledItemId != null) {
+            callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.LISTENING)
+        }
     }
 
-    override fun stop() {
+    override fun stop(cancelMainBrainTurn: Boolean) {
         if (isStopped) return
         isStopped = true
         audioLevelPollJob?.cancel()
         audioLevelPollJob = null
-        cancelCurrentTurn()
+        if (cancelMainBrainTurn) cancelCurrentTurn()
         peerEngine.onConnectionLost = null
         peerEngine.onRouteChanged = null
         peerEngine.close()
@@ -536,8 +558,8 @@ class CodexRealtimeVoiceTransport(
         when (event) {
             is CodexRealtimeServerEvent.SessionStarted,
             is CodexRealtimeServerEvent.SessionUpdated -> {
-                callbacks?.onStatusChanged(null, false)
-                if (activeDelegationJob == null) {
+                if (activeDelegationItemId == null) {
+                    callbacks?.onStatusChanged(null, false)
                     callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.LISTENING)
                 }
             }
@@ -559,17 +581,20 @@ class CodexRealtimeVoiceTransport(
                     CodexRealtimeServerEvent.TurnRole.ASSISTANT -> {
                         callbacks?.onAssistantTranscriptCompleted?.invoke(trimmed)
                         callbacks?.onAssistantTurnCompleted?.invoke()
+                        callbacks?.onRealtimeOutputFinished?.invoke()
                     }
                     CodexRealtimeServerEvent.TurnRole.UNKNOWN -> Unit
                 }
             }
+            CodexRealtimeServerEvent.ResponseDone -> callbacks?.onRealtimeOutputFinished?.invoke()
             is CodexRealtimeServerEvent.DelegationCreated -> {
                 if (event.target == "client") {
                     handleDelegationCreated(event.itemId, event.prompt)
                 }
             }
             is CodexRealtimeServerEvent.Error -> {
-                callbacks?.onAssistantTurnFailed?.invoke(event.message)
+                val localized = CodexRealtimeErrorLocalizer.localizeServerError(event.code, event.message)
+                callbacks?.onAssistantTurnFailed?.invoke(localized)
             }
             is CodexRealtimeServerEvent.Unknown -> Unit
         }
@@ -577,48 +602,60 @@ class CodexRealtimeVoiceTransport(
 
     private fun handleDelegationCreated(itemId: String, prompt: String) {
         val trimmedPrompt = prompt.trim()
-        if (trimmedPrompt.isEmpty()) return
+        if (trimmedPrompt.isEmpty() || !handledDelegationIds.add(itemId)) return
 
+        val previousItemId = activeDelegationItemId
         activeDelegationJob?.cancel()
         delegationExecutor.cancelActiveDelegation()
+        if (previousItemId != null) {
+            callbacks?.onDelegationFinished?.invoke(previousItemId, false)
+        }
         activeDelegationItemId = itemId
 
+        callbacks?.onDelegationStarted?.invoke(itemId)
         callbacks?.onStatusChanged("正在由 Amber 主脑处理任务…", true)
         callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.ACTING)
 
         activeDelegationJob = scope.launch {
             try {
-                val result = delegationExecutor.executeDelegation(trimmedPrompt) { status ->
+                val outcome = delegationExecutor.executeDelegationWithOutcome(itemId, trimmedPrompt) { status ->
                     if (!isStopped && activeDelegationItemId == itemId) {
                         callbacks?.onStatusChanged(status ?: "正在由 Amber 主脑处理任务…", true)
                     }
                 }
                 if (isStopped || activeDelegationItemId != itemId) return@launch
-                val payload = result.trim().ifEmpty { "主脑已完成执行，但没有返回额外文本。" }
-                withContext(Dispatchers.IO) {
-                    signalingClient.sendDelegationContextAppend(itemId, payload)
-                }
-                if (!isStopped && activeDelegationItemId == itemId) {
-                    activeDelegationItemId = null
-                    activeDelegationJob = null
-                    callbacks?.onStatusChanged(null, false)
-                }
+                val payload = outcome.text.trim().ifEmpty { "主脑已完成执行，但没有返回额外文本。" }
+                finishDelegation(itemId, payload, outcome.producedVisibleTimelineReply)
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
                 if (!isStopped && activeDelegationItemId == itemId) {
-                    val fallback = "后台任务未能完成：${e.message ?: "未知错误"}。请简短如实告诉用户。"
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            signalingClient.sendDelegationContextAppend(itemId, fallback)
-                        }
-                    }
-                    activeDelegationItemId = null
-                    activeDelegationJob = null
-                    callbacks?.onStatusChanged(null, false)
+                    val reason = CodexRealtimeErrorLocalizer.localizeServerError(null, e.message)
+                    finishDelegation(itemId, "后台任务未能完成：$reason", false)
                 }
             }
         }
+    }
+
+    private suspend fun finishDelegation(itemId: String, text: String, visibleReply: Boolean) {
+        // OkHttp enqueues WebSocket sends. Keep enqueue and callback ordering on the
+        // event dispatcher so incoming summary audio cannot overtake local completion.
+        val delivered = try {
+            signalingClient.sendDelegationContextAppend(itemId, text)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isStopped || activeDelegationItemId != itemId) return
+            callbacks?.onAssistantTurnFailed?.invoke(CodexRealtimeErrorLocalizer.localizeServerError(null, e.message))
+            false
+        }
+        if (isStopped || activeDelegationItemId != itemId) return
+        activeDelegationItemId = null
+        activeDelegationJob = null
+        callbacks?.onDelegationFinished?.invoke(itemId, delivered && visibleReply)
+        callbacks?.onStatusChanged(null, false)
+        callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.LISTENING)
     }
 
     private fun handleUnexpectedDisconnect(reason: String) {

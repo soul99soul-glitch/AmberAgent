@@ -11,6 +11,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.isEphemeralInterjectionMessage
 import app.amber.ai.ui.isVirtualScreenHandoffTrigger
+import app.amber.ai.ui.isVoiceDelegationTrigger
 import app.amber.core.ai.RunExecutionPhase
 import app.amber.core.model.Conversation
 import app.amber.core.settings.Settings
@@ -400,6 +401,7 @@ internal fun buildPersonaLivingStatusRequest(
         .filter { it.id != excludeMessageId }
         .filter { !it.isEphemeralInterjectionMessage }
         .filter { !it.isVirtualScreenHandoffTrigger }
+        .filter { !it.isVoiceDelegationTrigger }
         .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
         .mapNotNull { message ->
             val text = message.toText().trim()

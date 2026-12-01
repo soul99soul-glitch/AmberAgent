@@ -1,6 +1,8 @@
 package app.amber.core.automation.display
 
 import android.graphics.Rect
+import android.os.Binder
+import android.util.Log
 import android.view.Display
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -39,6 +41,7 @@ class VirtualDisplaySession internal constructor(
     },
     private val displayWatcherCloser: Closeable? = null,
     private val deviceReadyForInput: () -> Boolean = { true },
+    private val screenOffWakeLockFactory: (onTimeout: () -> Unit) -> Closeable? = { null },
 ) : PhoneDisplaySession {
 
     init {
@@ -60,7 +63,19 @@ class VirtualDisplaySession internal constructor(
     private val _state = MutableStateFlow(VirtualDisplaySessionState.OPEN)
     val state: StateFlow<VirtualDisplaySessionState> = _state.asStateFlow()
 
+    private val displayPowerLock = Any()
+    private var keepMainDisplayOn = false
+    private var screenOffWakeLock: Closeable? = null
+    private val _mainDisplayPoweredOff = MutableStateFlow(false)
+    val mainDisplayPoweredOff: StateFlow<Boolean> = _mainDisplayPoweredOff.asStateFlow()
+
     @Volatile internal var userPaused = false
+        set(value) {
+            field = value
+            if (value) {
+                restoreMainDisplayPower("user_paused")
+            }
+        }
 
     val isGenerationValid: Boolean
         get() {
@@ -147,6 +162,57 @@ class VirtualDisplaySession internal constructor(
     }
 
     /**
+     * Turns off the primary physical display hardware (`POWER_MODE_OFF`) while keeping the
+     * virtual display logically active. Never bypasses a locked Keyguard and degrades gracefully
+     * (keeping the main screen on) if unsupported or rejected.
+     */
+    fun enableMainDisplayPowerOff(): Boolean? {
+        if (!isGenerationValid) return null
+        synchronized(displayPowerLock) {
+            if (keepMainDisplayOn || userPaused || !generationValid.get() || closed.get()) return null
+            if (_mainDisplayPoweredOff.value) return true
+            val callerToken = Binder()
+            val wakeLock = runCatching {
+                screenOffWakeLockFactory { restoreMainDisplayPower("wake_lock_timeout") }
+            }.getOrNull() ?: return false
+            screenOffWakeLock = wakeLock
+            val result = runCatching {
+                bridge.setMainDisplayPowerOff(generation, powerOff = true, callerToken = callerToken)
+            }.getOrDefault(AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED)
+            if (result != 0) {
+                releaseScreenOffWakeLockLocked()
+                return false
+            }
+            _mainDisplayPoweredOff.value = true
+        }
+        return if (isGenerationValid && _mainDisplayPoweredOff.value) true else null
+    }
+
+    /**
+     * Restores display power before releasing the wake lock and keeps this session in lit mode.
+     */
+    fun restoreMainDisplayPower(reason: String = "restore") = synchronized(displayPowerLock) {
+        keepMainDisplayOn = true
+        if (_mainDisplayPoweredOff.value) {
+            val result = runCatching {
+                bridge.setMainDisplayPowerOff(generation, powerOff = false, callerToken = null)
+            }.getOrDefault(AmberDisplayUserService.ERR_DISPLAY_POWER_UNSUPPORTED)
+            if (result == 0 || result == AmberDisplayUserService.ERR_STALE_GENERATION) {
+                _mainDisplayPoweredOff.value = false
+            } else {
+                Log.w(TAG, "Unable to restore main display ($reason): $result")
+            }
+        }
+        releaseScreenOffWakeLockLocked()
+    }
+
+    private fun releaseScreenOffWakeLockLocked() {
+        val wakeLock = screenOffWakeLock ?: return
+        screenOffWakeLock = null
+        runCatching { wakeLock.close() }
+    }
+
+    /**
      * Called when the display transport disconnects, the virtual display is removed, or its dimensions/rotation change.
      * Immediately invalidates `generation`; never replays or hot-downgrades to physical.
      */
@@ -184,6 +250,7 @@ class VirtualDisplaySession internal constructor(
 
     private fun teardownResources(reason: String) {
         if (!closed.compareAndSet(false, true)) return
+        restoreMainDisplayPower(reason)
         runCatching { displayWatcherCloser?.close() }
         runCatching { bridge.release(generation, reason) }
         runCatching { frameSource.close() }
@@ -212,5 +279,9 @@ class VirtualDisplaySession internal constructor(
         } finally {
             inFlightDispatch.set(false)
         }
+    }
+
+    private companion object {
+        const val TAG = "VirtualDisplaySession"
     }
 }

@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -24,6 +25,7 @@ import app.amber.core.automation.display.PhoneDisplayMode
 import app.amber.core.automation.display.PhoneDisplaySession
 import app.amber.core.automation.display.VirtualDisplayRunControlState
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
+import app.amber.core.settings.VirtualDisplayWindowMode
 import app.amber.feature.ui.theme.AmberLight
 import app.amber.feature.ui.theme.LocalAmberTokens
 import org.junit.After
@@ -195,5 +197,84 @@ class VirtualDisplayMiniWindowOverlayTest {
         VirtualDisplayRunRegistry.unregister(run.runId, run)
         compose.waitForIdle()
         compose.onNodeWithTag("vd-mini-window").assertDoesNotExist()
+    }
+
+    @Test
+    fun voiceCallForceFloatingShowsDockedRun_minimizesToFloatingPill_andRaisesBottomSafePadding() {
+        assertEquals(156.dp, resolveMiniWindowBottomSafePadding(navBottom = 24.dp))
+        assertEquals(
+            220.dp,
+            resolveMiniWindowBottomSafePadding(
+                navBottom = 24.dp,
+                extraBottomSafePadding = MiniWindowVoiceCallExtraBottomSafePadding,
+            ),
+        )
+
+        VirtualDisplayRunRegistry.clearForTest()
+        val run = ActiveVirtualDisplayRun(
+            runId = "vd-run-voice",
+            packageName = "com.xingin.xhs",
+            goal = "查一下实时路况",
+            session = fakeSession(),
+            frameSource = null,
+            onPauseRequested = {},
+            onResumeRequested = {},
+            onEmergencyStopRequested = {},
+        )
+        VirtualDisplayRunRegistry.register(run)
+        VirtualDisplayRunRegistry.dockToPreview(run.runId)
+
+        compose.setContent {
+            CompositionLocalProvider(LocalAmberTokens provides AmberLight) {
+                MaterialTheme {
+                    VirtualDisplayMiniWindowOverlay(
+                        onOpenLive = {},
+                        windowMode = VirtualDisplayWindowMode.DOCKED,
+                        dockToPreviewOnMinimize = false,
+                        forceFloating = true,
+                        extraBottomSafePadding = MiniWindowVoiceCallExtraBottomSafePadding,
+                    )
+                }
+            }
+        }
+
+        compose.waitForIdle()
+        compose.onNodeWithTag("vd-mini-window").assertIsDisplayed()
+
+        // Minimizing during voice call collapses into floating pill rather than vanishing into hidden dock.
+        compose.onNodeWithTag("vd-mini-window-minimize").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("vd-mini-window").assertDoesNotExist()
+        compose.onNodeWithTag("vd-mini-window-pill").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("vd-mini-window").assertIsDisplayed()
+    }
+
+    @Test
+    fun floatingMiniWindowHidesDuringHardwareScreenOffAndRestoresWhenScreenTurnsOn() {
+        val run = ActiveVirtualDisplayRun(
+            runId = "vd-run-screen-off",
+            packageName = "com.xingin.xhs",
+            goal = "息屏运行测试",
+            session = fakeSession(),
+        )
+        assertTrue(
+            shouldShowFloatingVirtualDisplayWindow(
+                activeRun = run,
+                windowMode = VirtualDisplayWindowMode.FLOATING,
+                dockedRunIds = emptySet(),
+                forceFloating = true,
+                mainDisplayPoweredOff = false,
+            ),
+        )
+        assertTrue(
+            !shouldShowFloatingVirtualDisplayWindow(
+                activeRun = run,
+                windowMode = VirtualDisplayWindowMode.FLOATING,
+                dockedRunIds = emptySet(),
+                forceFloating = true,
+                mainDisplayPoweredOff = true,
+            ),
+        )
     }
 }

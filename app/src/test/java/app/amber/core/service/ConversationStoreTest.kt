@@ -428,6 +428,25 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun `delayed voice checkpoint keeps both the final transcript and following task reply`() = runBlocking {
+        val fixture = fixture()
+        val original = conversation(100)
+        fixture.repo.insertConversation(original)
+        fixture.store.ensureInitialized(original.id)
+        val user = MessageNode.of(UIMessage.user("明天"))
+        val taskReply = MessageNode.of(UIMessage.assistant("上午十点开会"))
+        fixture.store.updateConversationState(original.id) { it.copy(messageNodes = it.messageNodes + user) }
+        val pendingSave = async(start = CoroutineStart.LAZY) { fixture.store.persistCurrentWindow(original.id) }
+        val finalUser = user.copy(messages = listOf(user.currentMessage.copy(parts = listOf(UIMessagePart.Text("明天几点开会")))))
+        fixture.store.updateConversationState(original.id) {
+            it.copy(messageNodes = it.messageNodes.dropLast(1) + finalUser + taskReply)
+        }
+        assertTrue(pendingSave.await())
+        assertEquals(original.messageNodes + finalUser + taskReply, fixture.repo.getConversationById(original.id)!!.messageNodes)
+        assertEquals(listOf(finalUser, taskReply), fixture.store.getConversationFlow(original.id).value.messageNodes.takeLast(2))
+    }
+
+    @Test
     fun `reopened session indexes checkpointed messages on the next indexed write`() = runBlocking {
         val initial = fixture()
         val original = conversation(2)

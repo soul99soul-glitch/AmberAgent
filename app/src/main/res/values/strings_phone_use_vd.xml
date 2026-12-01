@@ -92,6 +92,9 @@
     <string name="setting_phone_use_vd_toggle_title">Prefer virtual display</string>
     <string name="setting_phone_use_vd_toggle_desc_ready">Uses the isolated display in the background. Turn off to use the main screen.</string>
     <string name="setting_phone_use_vd_toggle_desc_locked">Using the main screen. Passing the isolation test makes the virtual display available.</string>
+    <string name="setting_phone_use_vd_screen_off_title">Run with screen off (Experimental)</string>
+    <string name="setting_phone_use_vd_screen_off_desc">Turn off the main screen while the virtual screen runs for pocket voice control; finish the task or press the power button to wake it</string>
+    <string name="phone_use_vd_screen_off_fallback_toast">Screen-off mode is unavailable on this device; continuing with the screen on</string>
 
     <string name="setting_phone_use_vd_active_run_section">Active Virtual Run</string>
     <string name="setting_phone_use_vd_active_run_open">Open live preview (%1$s)</string>

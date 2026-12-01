@@ -603,6 +603,7 @@ class ToolExposureState private constructor(
             "jev_status",
             "agent_soul_get",
             "agent_soul_update",
+            VOICE_CALL_TOOL_NAME,
             "react_to_message",
             "bot_create",
             "bot_list",

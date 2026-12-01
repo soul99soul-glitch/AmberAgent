@@ -3,6 +3,8 @@ package app.amber.feature.tools
 import app.amber.ai.core.Tool
 import app.amber.core.model.MainAgentToolProfile
 
+const val VOICE_CALL_TOOL_NAME = "voice_call"
+
 /**
  * SSH profile writers change the credentials behind every remote shell, so only
  * the main conversation may call them. A subagent inherits its parent catalog,
@@ -77,6 +79,7 @@ object ToolProfileFilter {
         "jev_status",
         "agent_soul_get",
         "agent_soul_update",
+        VOICE_CALL_TOOL_NAME,
         "react_to_message",
         "bot_create",
         "bot_list",

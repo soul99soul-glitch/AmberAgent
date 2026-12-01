@@ -5,7 +5,11 @@ import app.amber.core.automation.ScreenProcessCaptures
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import app.amber.agent.BuildConfig
+import app.amber.agent.R
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
@@ -26,6 +30,7 @@ import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.VirtualDisplaySession
 import app.amber.core.automation.display.VirtualDisplaySessionState
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled
+import app.amber.core.automation.display.isPhoneUseVirtualDisplayScreenOffEnabled
 import app.amber.core.jev.JevLimits
 import app.amber.core.jev.JevImageAsset
 import app.amber.core.jev.JevScreenGoalRunner
@@ -65,6 +70,7 @@ internal class ScreenAppScopeTools(
     private val virtualDisplayRunNotifier: VirtualDisplayRunNotifier? = null,
     private val virtualDisplayAllowedProvider: () -> Boolean = { BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED },
     private val virtualDisplayEnabledProvider: () -> Boolean = { isPhoneUseVirtualDisplayEnabled(context) },
+    private val virtualDisplayScreenOffEnabledProvider: () -> Boolean = { isPhoneUseVirtualDisplayScreenOffEnabled(context) },
     private val probeCompatibilityProvider: () -> VirtualDisplayCompatibility = {
         probeStore?.compatibility() ?: VirtualDisplayCompatibility.UNSUPPORTED
     },
@@ -81,6 +87,22 @@ internal class ScreenAppScopeTools(
     private val onVirtualRunStarted: (String) -> Unit = {},
 ) {
     private val directGuidance = "Use screen_open_app with display_mode=virtual, then screen_read_ui or screen_screenshot, screen_tap_text, screen_input_text and screen_swipe. Finish with screen_stop. Jev is optional."
+
+    private fun tryEnableMainDisplayPowerOff(session: PhoneDisplaySession): Boolean? {
+        if (!virtualDisplayScreenOffEnabledProvider()) return null
+        val vd = session as? VirtualDisplaySession ?: return false
+        val applied = runCatching { vd.enableMainDisplayPowerOff() }.getOrDefault(false) ?: return null
+        if (!applied) {
+            runCatching {
+                val appContext = context.applicationContext
+                val message = appContext.getString(R.string.phone_use_vd_screen_off_fallback_toast)
+                Handler(Looper.getMainLooper()).post {
+                    runCatching { Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show() }
+                }
+            }
+        }
+        return applied
+    }
 
     private fun resolveMode(raw: String, runId: String?): PhoneDisplayMode? = when (raw) {
         "auto" -> if (SharedScreenDisplays.expectsVirtual(runId) || (virtualDisplayAllowedProvider() &&
@@ -405,6 +427,7 @@ internal class ScreenAppScopeTools(
             if (operations.isStopped(id)) return screenFault("SAFE_PAUSED", "screen_stop")
             onVirtualRunStarted(id)
             virtualDisplayRunNotifier?.showRunning(live)
+            val screenOffOutcome = tryEnableMainDisplayPowerOff(session)
             published = true
             return textJson {
                 put("status", "opened")
@@ -414,6 +437,12 @@ internal class ScreenAppScopeTools(
                 put("display_id", session.displayId)
                 put("display_width", session.width)
                 put("display_height", session.height)
+                if (screenOffOutcome != null) {
+                    put("screen_off_active", screenOffOutcome)
+                    if (!screenOffOutcome) {
+                        put("screen_off_notice", context.getString(R.string.phone_use_vd_screen_off_fallback_toast))
+                    }
+                }
                 put("next", "screen_read_ui or screen_screenshot")
             }
         } finally {
@@ -665,6 +694,7 @@ internal class ScreenAppScopeTools(
                     return virtualFaultJson(status, packageName, session, reason)
                 }
                 onVirtualRunStarted(ownerRun)
+                tryEnableMainDisplayPowerOff(session)
             }
 
             virtualSessionFault(session)?.let { (faultStatus, faultReason) ->

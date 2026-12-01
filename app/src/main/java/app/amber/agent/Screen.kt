@@ -121,6 +121,7 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingAgentExecution : Screen
+    @Serializable
     data object SettingTts : Screen
 
     @Serializable

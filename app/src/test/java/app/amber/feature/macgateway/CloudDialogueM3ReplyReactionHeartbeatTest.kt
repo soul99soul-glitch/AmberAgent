@@ -897,6 +897,7 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             requestId: String,
             originRef: MessageOriginRef?,
             replyTo: MessageReplyTo?,
+            voiceDelegationItemId: String?,
         ): String {
             val id = runCatching { Uuid.parse(requestId) }.getOrElse { Uuid.random() }
             messages += UIMessage(

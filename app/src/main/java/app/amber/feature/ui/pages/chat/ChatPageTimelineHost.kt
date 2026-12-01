@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import app.amber.core.automation.mainChatScreenProjection
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.isVirtualScreenHandoffTrigger
+import app.amber.ai.ui.isVoiceDelegationTrigger
 import app.amber.core.service.ChatError
 import app.amber.feature.ui.context.Navigator
 import app.amber.core.context.ActiveCompactBoundary
@@ -68,7 +69,9 @@ internal fun ChatPageTimelineContent(
     val stored by vm.conversation.collectAsStateWithLifecycle()
     val conversation = remember(stored) {
         if (stored.messageNodes.none {
-                it.currentMessage.virtualScreenRunId != null || it.currentMessage.isVirtualScreenHandoffTrigger
+                it.currentMessage.virtualScreenRunId != null ||
+                    it.currentMessage.isVirtualScreenHandoffTrigger ||
+                    it.currentMessage.isVoiceDelegationTrigger
             }
         ) stored
         else stored.copy(messageNodes = stored.messageNodes.mapNotNull { node ->

@@ -2,7 +2,14 @@ package app.amber.feature.runtime
 
 import android.content.Context
 import app.amber.agent.R
+import app.amber.feature.tools.VOICE_CALL_TOOL_NAME
 import org.json.JSONObject
+
+internal fun voiceCallTitleResource(action: String?): Int = when (action) {
+    "start" -> R.string.tool_activity_voice_call_start
+    "end" -> R.string.tool_activity_voice_call_end
+    else -> R.string.tool_activity_voice_call_status
+}
 
 /**
  * App-layer presentation mapping for sandbox activity titles. Producers keep
@@ -21,6 +28,7 @@ class ToolActivityTitleLocalizer(
             "apps_installed_list" -> title(R.string.tool_activity_apps_installed_list, input.value("query"))
             "app_info" -> title(R.string.tool_activity_app_info, input.value("package_name"))
             "audio_record_once" -> title(R.string.tool_activity_audio_record_once)
+            VOICE_CALL_TOOL_NAME -> title(voiceCallTitleResource(input.value("action")))
             "calendar_list" -> title(R.string.tool_activity_calendar_list)
             "calendar_create" -> title(R.string.tool_activity_calendar_create)
             "contacts_search" -> title(R.string.tool_activity_contacts_search, input.value("query"))

@@ -63,7 +63,9 @@ import app.amber.core.automation.display.AmberDisplayUserService
 import app.amber.core.automation.display.EmbeddedAdbDisplayBridge
 import app.amber.core.automation.display.IsolationProbeMainActivity
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled
+import app.amber.core.automation.display.isPhoneUseVirtualDisplayScreenOffEnabled
 import app.amber.core.automation.display.setPhoneUseVirtualDisplayEnabled
+import app.amber.core.automation.display.setPhoneUseVirtualDisplayScreenOffEnabled
 import app.amber.core.automation.display.ShizukuDisplayBridge
 import app.amber.core.automation.display.VirtualDisplayCompatibility
 import app.amber.core.automation.display.VirtualDisplayProbeStore
@@ -116,6 +118,7 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
     val shizukuRunning = remember(refreshTick) { shizukuBridge.isShizukuRunning() }
     val shizukuAuthorized = remember(refreshTick) { shizukuBridge.hasShizukuPermission() }
     val virtualDisplayEnabled = remember(refreshTick) { isPhoneUseVirtualDisplayEnabled(context) }
+    val virtualDisplayScreenOffEnabled = remember(refreshTick) { isPhoneUseVirtualDisplayScreenOffEnabled(context) }
     val canEnableVirtualDisplay = BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED &&
         compatibility == VirtualDisplayCompatibility.VERIFIED
 
@@ -332,6 +335,36 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
                                 onCheckedChange = { checked ->
                                     if (!checked || canEnableVirtualDisplay) {
                                         setPhoneUseVirtualDisplayEnabled(context, checked)
+                                        refreshTick++
+                                    }
+                                },
+                            )
+                        },
+                    )
+                    val canEnableScreenOff = canEnableVirtualDisplay && virtualDisplayEnabled
+                    item(
+                        modifier = Modifier.settingTwoLine(),
+                        headlineContent = { Text(stringResource(R.string.setting_phone_use_vd_screen_off_title)) },
+                        supportingContent = {
+                            Text(
+                                text = stringResource(R.string.setting_phone_use_vd_screen_off_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = workspaceColors().muted,
+                            )
+                        },
+                        trailingContent = {
+                            Switch(
+                                modifier = Modifier.testTag("vd-screen-off-switch"),
+                                checked = virtualDisplayScreenOffEnabled && canEnableScreenOff,
+                                enabled = canEnableScreenOff,
+                                onCheckedChange = { checked ->
+                                    if (!checked || canEnableScreenOff) {
+                                        setPhoneUseVirtualDisplayScreenOffEnabled(context, checked)
+                                        if (!checked) {
+                                            VirtualDisplayRunRegistry.activeRuns.value.values.forEach {
+                                                it.restoreMainDisplayPower("setting_disabled")
+                                            }
+                                        }
                                         refreshTick++
                                     }
                                 },
