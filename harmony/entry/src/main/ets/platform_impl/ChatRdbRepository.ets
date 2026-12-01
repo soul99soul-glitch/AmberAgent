@@ -18,7 +18,7 @@ import {
   messageNodeToRow, rowToMessageNode, createMemoryConversationRepository,
   messageNodeRowPlainText, snippetAround, externalizeConversation,
   resolveConversation, resolveMessages, collectBlobHashes,
-  pruneOrphanBlobs,
+  parseMessageList,
 } from '@amber/chat-domain';
 import { enqueueConversationFileMutation } from './ManagedFileStore.ets';
 import { getChatBlobPort } from './ConversationBlobStore.ets';
@@ -560,14 +560,20 @@ class ChatRdbRepository implements ConversationRepository {
   }
 
   private async sweepOrphanBlobs(store: relationalStore.RdbStore): Promise<void> {
-    const rows: MessageNodeRow[] = await this.readNodeRows(
-      store, new relationalStore.RdbPredicates('message_node'));
-    const referenced: Set<string> = new Set<string>();
-    for (const row of rows) {
-      const node: MessageNode = rowToMessageNode(row);
-      for (const hash of collectBlobHashes(node.messages)) referenced.add(hash);
+    // The file-mutation queue keeps this directory snapshot stable until deletion.
+    const port = getChatBlobPort();
+    const candidates: Set<string> = new Set<string>(await port.list());
+    if (candidates.size === 0) return;
+    const rs = await store.query(new relationalStore.RdbPredicates('message_node'), ['messages']);
+    try {
+      while (candidates.size > 0 && rs.goToNextRow()) {
+        for (const hash of collectBlobHashes(parseMessageList(rs.getString(0)))) candidates.delete(hash);
+      }
+    } finally {
+      rs.close();
     }
-    await pruneOrphanBlobs(referenced, getChatBlobPort());
+    // A failed read or parse exits before removing any files.
+    for (const hash of candidates) await port.remove(hash);
   }
 
   async delete(id: string): Promise<void> {

@@ -34,7 +34,7 @@ function loadAdapter(filename, relationalStore, domain = {}) {
     return imports[name];
   }, AppStorage: { get: key => values.get(key), setOrCreate: (key, value) => values.set(key, value) },
   Promise, Error, Date, Map, Set, Math, Number, JSON, String });
-  return { exports, values };
+  return { exports, values, blobFiles };
 }
 
 class Predicates {
@@ -69,6 +69,32 @@ async function searchFixture(nodes, conversations) {
 }
 const conversationRow = (id, updated = 2) => [id, 'assistant', id + ' title', 1, updated, '[]', 0, 0];
 const messageJson = text => JSON.stringify([{ id: 'm', role: 'assistant', parts: [{ type: 'text', text }], createdAt: '2026-01-01T00:00:00.000Z' }]);
+
+if (!process.argv.includes('--probe')) test('blob sweep reads only while unaccounted files remain and deletes only after a successful scan', async () => {
+  const domain = await import('../main/ets/index.ts');
+  const { exports, blobFiles } = loadAdapter('ChatRdbRepository.ets', { RdbPredicates: Predicates }, domain);
+  const repository = exports.createChatRdbRepository();
+  const closed = [], kept = 'a'.repeat(64), orphan = 'b'.repeat(64);
+  const parts = [{ type: 'image', url: 'blob://' + kept, metadata: null }];
+  const rows = [[JSON.stringify([{ role: 'assistant', parts }])], ['invalid JSON']];
+  const store = { query: async (p, cols) => {
+    assert.equal(p.table, 'message_node');
+    assert.deepEqual(Array.from(cols), ['messages']);
+    return resultSet(rows, closed);
+  } };
+  await repository.sweepOrphanBlobs(store);
+  assert.equal(closed.length, 0);
+  blobFiles.set(kept, 'image');
+  await repository.sweepOrphanBlobs(store);
+  assert.equal(closed.length, 1);
+  blobFiles.set(orphan, 'orphan');
+  await assert.rejects(repository.sweepOrphanBlobs(store));
+  assert.equal(closed.length, 2);
+  assert.equal(blobFiles.size, 2);
+  rows.pop();
+  await repository.sweepOrphanBlobs(store);
+  assert.deepEqual([...blobFiles.keys()], [kept]);
+});
 
 if (!process.argv.includes('--probe')) test('message search keeps an older real body hit when latest JSON discriminator is a coarse false positive', async () => {
   const fixture = await searchFixture([
