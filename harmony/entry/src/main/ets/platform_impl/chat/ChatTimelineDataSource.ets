@@ -1,7 +1,7 @@
 import type {
   ChatTimelineRow, UIMessage, UIMessagePartTool, ChatEpisodeLedger, ChatEpisodeRecord,
   MessageTurnProjection, AssistantTurnRole, TurnProgressSummary,
-  VoiceCallCardModel, VoiceCallTimelineProjection,
+  VoiceCallCardModel, VoiceCallTimelineProjection, VoiceCallTranscriptEntry,
 } from '@amber/chat-domain';
 import { MessageRowViewState } from '../../components/MessageRowViewState.ets';
 
@@ -75,7 +75,15 @@ export class ChatTimelineItem {
   }
 
   updateVoiceCallCard(card: VoiceCallCardModel): void {
-    if (this.voiceCallCard === null || this.voiceCallCard.signature !== card.signature) {
+    const previous = this.voiceCallCard;
+    if (previous === card) return;
+    if (previous === null || previous.signature !== card.signature || previous.startedAt !== card.startedAt
+      || previous.endedAt !== card.endedAt || previous.entries.length !== card.entries.length
+      || card.entries.some((entry: VoiceCallTranscriptEntry, index: number): boolean => {
+        const old = previous.entries[index];
+        return entry.messageId !== old.messageId || entry.text !== old.text || entry.role !== old.role
+          || entry.createdAt !== old.createdAt;
+      })) {
       this.voiceCallCard = card;
     }
   }
@@ -158,13 +166,13 @@ export class ChatTimelineDataSource implements IDataSource {
 
   dataIndexForRow(rowIndex: number): number {
     return this.items.findIndex((item: ChatTimelineItem): boolean =>
-      item.kind === 'message' && item.rowIndex === rowIndex);
+      (item.kind === 'message' || item.kind === 'voice_call') && item.rowIndex === rowIndex);
   }
 
   dataIndexForNode(nodeId: string): number {
     if (nodeId.length === 0) return -1;
     return this.items.findIndex((item: ChatTimelineItem): boolean =>
-      item.kind === 'message' && item.row.nodeId === nodeId);
+      (item.kind === 'message' || item.kind === 'voice_call') && item.row.nodeId === nodeId);
   }
 
   private stateFor(messageId: string): MessageRowViewState {
@@ -224,6 +232,7 @@ export class ChatTimelineDataSource implements IDataSource {
         }
       }
     }
+    let previousMessageId: string = '';
     for (let index: number = 0; index < rows.length; index++) {
       const row: ChatTimelineRow = rows[index];
       const regenerating: boolean = regenTail !== null && row.nodeId === regenNodeId;
@@ -237,11 +246,15 @@ export class ChatTimelineDataSource implements IDataSource {
           (activeStreamingMessageIds !== undefined && activeStreamingMessageIds.has(message.id) && isUnfinished);
         if (rowStreaming) streamingIds.add(message.id);
         positions.set(message.id, next.length);
+        previousMessageId = message.id;
         const msgKey: string = `message:${message.id}`;
         const isTailNew: boolean = hadItems && lastKnownRowIndex >= 0 && index > lastKnownRowIndex && !this.byKey.has(msgKey);
         next.push(this.itemFor(msgKey, 'message', row, message, rowStreaming, count, index, isTailNew));
       } else {
         const voiceCard: VoiceCallCardModel | undefined = voiceProjection?.cardsByIndex.get(index);
+        if ((message.role === 'user' || voiceCard !== undefined) && previousMessageId.length > 0) {
+          boundaryIds.add(previousMessageId);
+        }
         if (voiceCard !== undefined) {
           const cardItem: ChatTimelineItem = this.itemFor(
             `voice_call:${voiceCard.callId}`, 'voice_call', row, message, false, 0, index);

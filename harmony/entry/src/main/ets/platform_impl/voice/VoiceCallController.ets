@@ -21,7 +21,7 @@ import {
   localizeCodexRealtimeServerError,
   makeVoiceSettings, formatCallTimelineSummary,
   makeVoiceCallTranscriptMetadata, makeVoiceCallSummaryMetadata, makeVoiceCallSummaryText,
-  tagVoiceCallTranscriptParts, readVoiceCallMeta, isVoiceCallMessage, isVoiceCallPureSpokenAssistantMessage,
+  readVoiceCallMeta, isVoiceCallMessage,
 } from '@amber/chat-domain';
 import type {
   ConversationRunService, ConversationRunSnapshot, ConversationRunHandle,
@@ -54,9 +54,15 @@ export interface VoiceCallHostPorts {
   onSyncTimeline?: () => void;
 }
 
-interface DelegationRunExtraction {
+// A provider can change item IDs between deltas, or finalize an earlier speaker after a reply begins.
+interface RealtimeSpokenTurn {
+  role: 'user' | 'assistant';
   text: string;
-  producedVisibleTimelineReply: boolean;
+  itemIds: Set<string>;
+  messageId: string;
+  savedText: string;
+  afterNodeId: string | null;
+  acknowledgement: boolean;
 }
 
 const CODEX_REALTIME_MODEL_ID: string = 'gpt-live-1.1-codex';
@@ -119,25 +125,19 @@ export class VoiceCallController {
   private cascadedStreamedLen: number = 0;
   private cascadedTurnSettled: boolean = false;
   private cascadedTurn: number = 0;
-  private cascadedTurnAnchor: string = '';
 
   // Scheme B delegation & voice-timeline isolation tracking
   private activeDelegationItemId: string = '';
   private activeDelegationRunId: string = '';
   private unsubDelegationRun: (() => void) | null = null;
-  private realtimeUserBuffer: string = '';
-  private realtimeAssistantBuffer: string = '';
-  private realtimePlaybackFinishedAt: number = 0;
-  private activeRealtimeUserMessageId: string = '';
+  private readonly realtimeTurns: RealtimeSpokenTurn[] = [];
+  private liveRealtimeTurn: RealtimeSpokenTurn | null = null;
   private realtimeUserFinalized: boolean = false;
-  private pendingUserAnchor: string | null = null;
-  private assistantTurnIsAck: boolean = false;
-  private outputItemId: string | null = null;
-  private readonly ackItemIds: Set<string> = new Set<string>();
+  private realtimePlaybackFinishedAt: number = 0;
+  private readonly completedRealtimeTurns: Set<string> = new Set<string>();
   private delegationDone: Promise<void> | null = null;
   private readonly seenDelegationIds: Set<string> = new Set<string>();
   private isDelegationInFlight: boolean = false;
-  private suppressNextDelegationVoiceBubble: boolean = false;
 
   bind(ports: VoiceCallHostPorts): void {
     this.ports = ports;
@@ -357,7 +357,7 @@ export class VoiceCallController {
       : (this.accumulatedDurationSeconds + this.stateMachine.snapshot().durationSeconds);
 
     if (convId.length > 0 && callId.length > 0) {
-      this.flushPendingRealtimeUserBuffer(convId, callId);
+      this.flushCallTranscripts();
     }
     const hadTranscripts: boolean = this.activeCallHadTranscripts || this.reconnectHadTranscripts;
     const shouldRecordCard: boolean = (totalDuration > 0 || hadTranscripts)
@@ -407,7 +407,7 @@ export class VoiceCallController {
       ? this.reconnectAccumulatedDurationSeconds
       : (this.accumulatedDurationSeconds + this.stateMachine.snapshot().durationSeconds);
     if (convId.length > 0 && callId.length > 0) {
-      this.flushPendingRealtimeUserBuffer(convId, callId);
+      this.flushCallTranscripts();
     }
     const hadTranscripts: boolean = this.activeCallHadTranscripts || this.reconnectHadTranscripts;
     const shouldRecordCard: boolean = (totalDuration > 0 || hadTranscripts)
@@ -520,7 +520,6 @@ export class VoiceCallController {
     this.clearEndpointTimer();
     this.clearFallbackNotice();
     this.pendingPartialText = '';
-    this.suppressNextDelegationVoiceBubble = false;
     this.scheduledHangup.playbackResumed();
     this.realtimePlaybackFinishedAt = 0;
     this.tts.stop();
@@ -557,10 +556,6 @@ export class VoiceCallController {
     this.syncFromStateMachine();
 
     const convId: string = this.activeConversationId;
-    const conversation: Conversation | null = this.ports.runService.snapshot(convId)?.conversation
-      ?? this.ports.currentConversation();
-    const nodes: MessageNode[] = conversation?.messageNodes ?? [];
-    this.cascadedTurnAnchor = nodes.length > 0 ? nodes[nodes.length - 1].id : '';
     const msgId: string = newId();
     const callId: string = this.activeVoiceCallId;
     const parts: UIMessagePart[] = [{
@@ -573,6 +568,7 @@ export class VoiceCallController {
       kind: 'send',
       parts: parts,
       dispatchMessageId: msgId,
+      cascadedVoiceCallId: callId,
     };
 
     this.cascadedStreamedLen = 0;
@@ -658,9 +654,6 @@ export class VoiceCallController {
       this.unsubCascadedRun?.();
       this.unsubCascadedRun = null;
       this.activeCascadedRunId = '';
-      if (this.activeVoiceCallId.length > 0 && this.activeConversationId.length > 0) {
-        this.tagCascadedAssistantReplies(this.activeConversationId, this.activeVoiceCallId, this.cascadedTurnAnchor);
-      }
       this.tts.finishStream();
       if (!this.tts.isSpeaking()) {
         this.stateMachine.onAssistantTurnCompleted(assistantText);
@@ -673,11 +666,9 @@ export class VoiceCallController {
   private extractCascadedReplyText(snap: ConversationRunSnapshot): string {
     let messages: UIMessage[] = snap.streamingTail;
     if (!snap.sending && snap.conversation !== null) {
-      const nodes: MessageNode[] = snap.conversation.messageNodes;
-      const anchor: number = nodes.findIndex((node: MessageNode): boolean => node.id === this.cascadedTurnAnchor);
-      if (anchor >= 0 || this.cascadedTurnAnchor.length === 0) messages = currentMessages(snap.conversation).slice(anchor + 1);
+      messages = currentMessages(snap.conversation).slice(snap.historyNodeCount);
     }
-    return messages.filter((message: UIMessage): boolean => message.role === 'assistant')
+    return messages.filter((message: UIMessage): boolean => message.role === 'assistant' && !isLocalProactiveResult(message))
       .map((message: UIMessage): string => stripAssistantBubbleSplitMarkers(toText(message), snap.sending))
       .filter((text: string): boolean => text.length > 0).join('\n');
   }
@@ -762,98 +753,80 @@ export class VoiceCallController {
       return;
     }
 
-    if (event.type === 'input_transcript.added') {
-      if (event.text.length > 0) {
+    if (event.type === 'input_transcript.added' || event.type === 'output_transcript.added') {
+      if (event.text.length === 0) return;
+      const role = event.type === 'input_transcript.added' ? 'user' : 'assistant';
+      const previous = this.liveRealtimeTurn;
+      const known = this.findRealtimeTurn(role, event.itemId);
+      const turn = known ?? (previous?.role === role ? previous : this.newRealtimeTurn(role));
+      if (event.itemId) turn.itemIds.add(event.itemId);
+      turn.text += event.text;
+      // A late delta for an earlier item belongs in its transcript, not the current subtitle.
+      if (turn !== this.realtimeTurns[this.realtimeTurns.length - 1]) return;
+      this.liveRealtimeTurn = turn;
+      this.clearFallbackNotice();
+      if (role === 'user') {
         this.realtimePlaybackFinishedAt = 0;
-        this.clearFallbackNotice();
-        if (this.realtimeUserBuffer.length === 0 && this.pendingUserAnchor === null
-          && this.activeRealtimeUserMessageId.length === 0) this.suppressNextDelegationVoiceBubble = false;
         this.realtimeUserFinalized = false;
-        this.realtimeUserBuffer += event.text;
-        if (this.suppressNextDelegationVoiceBubble) this.stateMachine.onUserTurnSubmitted(this.realtimeUserBuffer, true);
-        else this.stateMachine.onUserSpeechPartial(this.realtimeUserBuffer);
-        this.syncFromStateMachine();
-      }
-      return;
-    }
-
-    if (event.type === 'output_transcript.added') {
-      if (event.text.length > 0) {
-        this.clearFallbackNotice();
-        if (event.itemId !== null && this.ackItemIds.has(event.itemId) && this.outputItemId !== event.itemId) return;
-        const isFreshTurn: boolean = this.realtimeAssistantBuffer.length === 0 ||
-          (this.assistantTurnIsAck && event.itemId !== null && this.outputItemId !== null && event.itemId !== this.outputItemId);
-        if (isFreshTurn) {
+        this.stateMachine.onUserSpeechPartial(turn.text);
+      } else {
+        const fresh = previous !== turn;
+        if (fresh) {
           this.realtimePlaybackFinishedAt = 0;
           this.scheduledHangup.playbackResumed();
-          this.realtimeAssistantBuffer = '';
-          this.assistantTurnIsAck = this.isDelegationInFlight;
         }
-        if (event.itemId !== null) {
-          this.outputItemId = event.itemId;
-          if (this.assistantTurnIsAck) this.ackItemIds.add(event.itemId);
-        }
-        this.realtimeAssistantBuffer += event.text;
-        this.stateMachine.onAssistantSpeakingDelta(event.text, isFreshTurn);
-        this.syncFromStateMachine();
+        this.stateMachine.onAssistantSpeakingDelta(event.text, fresh);
       }
+      this.syncFromStateMachine();
       return;
     }
 
     if (event.type === 'turn.done') {
       const transcript: string = event.transcript.trim();
-      if (event.role === 'user') {
-        this.clearFallbackNotice();
-        const text: string = transcript.length > 0 ? transcript : this.realtimeUserBuffer.trim();
-        const delegatedTurn: boolean = this.activeRealtimeUserMessageId.length > 0 || this.pendingUserAnchor !== null;
-        if (!delegatedTurn && this.realtimeUserBuffer.length === 0 && this.outputItemId === null) {
+      const known = this.findRealtimeTurn(event.role, event.itemId);
+      const role = event.role === 'unknown' ? (known ?? this.liveRealtimeTurn)?.role : event.role;
+      if (role === undefined) return;
+      const turnKey = event.itemId ? role + ':' + event.itemId : '';
+      if (turnKey.length > 0) {
+        if (this.completedRealtimeTurns.has(turnKey)) return;
+        this.completedRealtimeTurns.add(turnKey);
+      }
+      let turn = known;
+      if (turn === null) {
+        for (let i = this.realtimeTurns.length - 1; i >= 0; i--) {
+          if (this.realtimeTurns[i].role === role) { turn = this.realtimeTurns[i]; break; }
+        }
+      }
+      if (turn === null) {
+        if (transcript.length === 0) return;
+        turn = this.newRealtimeTurn(role);
+      }
+      const index = this.realtimeTurns.indexOf(turn);
+      const isLatest = index === this.realtimeTurns.length - 1;
+      const liveUserTurn = isLatest && turn.messageId.length === 0;
+      if (transcript.length > 0) turn.text = transcript;
+      this.flushRealtimeBuffers(index);
+      this.realtimeTurns.splice(index, 1);
+      if (this.liveRealtimeTurn === turn) this.liveRealtimeTurn = null;
+      if (role === 'user') {
+        if (!this.realtimeTurns.some((other: RealtimeSpokenTurn): boolean => other.role === 'user' && !other.messageId)) {
+          this.realtimeUserFinalized = true;
+        }
+        if (liveUserTurn) {
           this.realtimePlaybackFinishedAt = 0;
+          this.stateMachine.onUserTurnSubmitted(turn.text, turn.afterNodeId !== null && !this.isDelegationInFlight);
         }
-        this.realtimeUserBuffer = '';
-        if (!delegatedTurn) this.suppressNextDelegationVoiceBubble = false;
-        this.realtimeUserFinalized = true;
-        this.stateMachine.onUserTurnSubmitted(text, delegatedTurn && !this.isDelegationInFlight);
-        this.syncFromStateMachine();
-        const existingUserMsgId: string = this.activeRealtimeUserMessageId;
-        this.activeRealtimeUserMessageId = '';
-        if (text.length > 0) {
-          this.saveRealtimeTurn('user', text, this.pendingUserAnchor, existingUserMsgId);
-        }
-        this.pendingUserAnchor = null;
-      } else if (event.role === 'assistant') {
-        if (event.itemId !== null && this.ackItemIds.delete(event.itemId) && event.itemId !== this.outputItemId) return;
+      } else if (isLatest) {
         this.realtimePlaybackFinishedAt = Date.now();
         this.scheduledHangup.playbackFinished(epoch, 1000);
-        if (this.outputItemId !== null) this.ackItemIds.delete(this.outputItemId);
-        this.outputItemId = null;
-        const finalText: string = transcript.length > 0 ? transcript : this.realtimeAssistantBuffer.trim();
-        this.realtimeAssistantBuffer = '';
-        const ack: boolean = this.assistantTurnIsAck || this.isDelegationInFlight;
-        this.assistantTurnIsAck = false;
-        if (ack) {
-          // Ack-filler spoken while Amber main brain is working: keep it in live subtitle only
-          // so the chat timeline stays clean and delegation stays in acting phase.
+        if (turn.acknowledgement || this.isDelegationInFlight) {
           this.stateMachine.onDelegationAckCompleted();
           if (!this.isDelegationInFlight) this.stateMachine.settleToListening();
-          this.syncFromStateMachine();
-        } else if (this.suppressNextDelegationVoiceBubble && finalText.length > 0) {
-          // Main brain already wrote the authoritative reply to the timeline; let Realtime speak
-          // the concise spoken summary without appending a duplicate second assistant bubble.
-          this.suppressNextDelegationVoiceBubble = false;
-          this.stateMachine.onAssistantTurnCompleted(finalText);
-          this.syncFromStateMachine();
         } else {
-          this.flushPendingRealtimeUserBuffer();
-          this.stateMachine.onAssistantTurnCompleted(finalText);
-          this.syncFromStateMachine();
-          if (finalText.length > 0) {
-            this.saveRealtimeTurn('assistant', finalText);
-          }
+          this.stateMachine.onAssistantTurnCompleted(turn.text);
         }
-      } else if (!this.realtimeUserFinalized && this.realtimeUserBuffer.trim().length > 0
-        && this.realtimeAssistantBuffer.length === 0) {
-        this.flushPendingRealtimeUserBuffer();
       }
+      this.syncFromStateMachine();
       return;
     }
 
@@ -883,24 +856,16 @@ export class VoiceCallController {
     const previousRun: Promise<void> | null = this.delegationDone;
     this.cancelActiveDelegation(false);
     this.activeDelegationItemId = itemId;
-    if (this.realtimeAssistantBuffer.length > 0) {
-      this.assistantTurnIsAck = true;
-      if (this.outputItemId !== null) this.ackItemIds.add(this.outputItemId);
-    }
     this.isDelegationInFlight = true;
-    this.suppressNextDelegationVoiceBubble = false;
-
-    // Flush pending spoken user transcript BEFORE starting main brain so timeline order
-    // stays strictly user -> authoritative main-brain reply without a synthetic delegation user bubble.
-    const pendingUserText: string = this.realtimeUserBuffer.trim();
-    if (!this.realtimeUserFinalized && this.activeRealtimeUserMessageId.length === 0 && this.pendingUserAnchor === null) {
+    if (this.liveRealtimeTurn?.role === 'assistant') this.liveRealtimeTurn.acknowledgement = true;
+    if (!this.realtimeUserFinalized && !this.realtimeTurns.some((turn: RealtimeSpokenTurn): boolean => turn.role === 'user')) {
+      // The user's transcript can arrive after the formal delegation reply was appended.
       const conv = this.ports.runService.snapshot(this.activeConversationId)?.conversation ?? this.ports.currentConversation();
       const nodes: MessageNode[] = conv?.messageNodes ?? [];
-      this.pendingUserAnchor = nodes.length > 0 ? nodes[nodes.length - 1].id : '';
-      if (pendingUserText.length > 0) {
-        this.activeRealtimeUserMessageId = this.saveRealtimeTurn('user', pendingUserText);
-      }
+      this.newRealtimeTurn('user').afterNodeId = nodes.length > 0 ? nodes[nodes.length - 1].id : '';
     }
+    this.flushRealtimeBuffers();
+    this.liveRealtimeTurn = null;
 
     this.stateMachine.onAssistantActing('正在由 Amber 主脑处理任务…');
     this.syncFromStateMachine();
@@ -943,15 +908,14 @@ export class VoiceCallController {
       await handle.done;
       if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
 
-      const extracted: DelegationRunExtraction = this.extractDelegationRunOutcome(terminal);
-      const payload: string = extracted.text.trim().length > 0
-        ? extracted.text.trim() : '主脑已完成执行，但没有返回额外文本。';
-      this.finishActiveDelegation(extracted.producedVisibleTimelineReply);
+      const extracted: string = this.extractDelegationRunOutcome(terminal);
+      const payload: string = extracted.trim().length > 0
+        ? extracted.trim() : '主脑已完成执行，但没有返回额外文本。';
+      this.finishActiveDelegation();
       try {
         await this.signalingClient.sendDelegationContextAppend(itemId, payload);
       } catch (sendErr) {
         if (this.callEpoch === epoch && this.activeDelegationItemId.length === 0) {
-          this.suppressNextDelegationVoiceBubble = false;
           const sendMsg: string = sendErr instanceof Error ? sendErr.message : String(sendErr);
           this.showTransientFallbackNotice(epoch, localizeCodexRealtimeServerError(null, sendMsg));
         }
@@ -961,27 +925,26 @@ export class VoiceCallController {
       const rawMsg: string = err instanceof Error ? err.message : String(err);
       const localizedReason: string = localizeCodexRealtimeServerError(null, rawMsg);
       const fallbackNote: string = `后台任务未能完成：${localizedReason} 请简短如实告诉用户。`;
-      this.finishActiveDelegation(false);
+      this.finishActiveDelegation();
       this.showTransientFallbackNotice(epoch, localizedReason);
       await this.signalingClient.sendDelegationContextAppend(itemId, fallbackNote);
     }
   }
 
-  private finishActiveDelegation(producedVisibleTimelineReply: boolean): void {
+  private finishActiveDelegation(): void {
+    if (this.liveRealtimeTurn?.acknowledgement) this.liveRealtimeTurn = null;
     this.unsubDelegationRun?.();
     this.unsubDelegationRun = null;
     this.activeDelegationItemId = '';
     this.activeDelegationRunId = '';
     this.delegationDone = null;
     this.isDelegationInFlight = false;
-    this.suppressNextDelegationVoiceBubble = producedVisibleTimelineReply;
     this.stateMachine.settleToListening();
     this.syncFromStateMachine();
   }
 
-  private extractDelegationRunOutcome(finalSnapshot: ConversationRunSnapshot | null): DelegationRunExtraction {
+  private extractDelegationRunOutcome(finalSnapshot: ConversationRunSnapshot | null): string {
     if (finalSnapshot === null || finalSnapshot.phase === 'cancelled') throw new Error('后台任务已中断。');
-    let producedVisible: boolean = false;
     const textSegments: string[] = [];
     let hasPendingToolApproval: boolean = false;
     const blockedReasons: string[] = [];
@@ -994,11 +957,9 @@ export class VoiceCallController {
         if (msg.role !== 'assistant' || msg.modelId === CODEX_REALTIME_MODEL_ID
           || isLocalProactiveResult(msg) || isVoiceCallMessage(msg)) continue;
         const cleaned: string = stripAssistantBubbleSplitMarkers(toText(msg), false).trim();
-        let hasVisibleToolPart: boolean = false;
         for (let pIdx: number = 0; pIdx < msg.parts.length; pIdx++) {
           const part: UIMessagePart = msg.parts[pIdx];
           if (part.type === 'tool') {
-            hasVisibleToolPart = true;
             const tp: UIMessagePartTool = part as UIMessagePartTool;
             if (isToolPending(tp)) {
               hasPendingToolApproval = true;
@@ -1012,9 +973,6 @@ export class VoiceCallController {
         }
         if (cleaned.length > 0) {
           textSegments.push(cleaned);
-          producedVisible = true;
-        } else if (hasVisibleToolPart) {
-          producedVisible = true;
         }
       }
       if (finalSnapshot.phase === 'awaiting_approval' || finalSnapshot.awaitingTools) {
@@ -1035,10 +993,7 @@ export class VoiceCallController {
       finalText = `${finalText}\n执行记录：${blockedReasons.join('；')}。请如实告知用户。`.trim();
     }
 
-    return {
-      text: finalText,
-      producedVisibleTimelineReply: producedVisible,
-    };
+    return finalText;
   }
 
   private cancelActiveDelegation(recoverToListening: boolean = false, cancelRun: boolean = true): void {
@@ -1052,48 +1007,67 @@ export class VoiceCallController {
     this.activeDelegationRunId = '';
     this.activeDelegationItemId = '';
     this.isDelegationInFlight = false;
-    this.suppressNextDelegationVoiceBubble = false;
     if (recoverToListening && hadDelegation && isVoiceCallPhaseActive(this.phase)) {
       this.stateMachine.settleToListening();
       this.syncFromStateMachine();
     }
   }
 
-  private flushPendingRealtimeUserBuffer(convIdOverride?: string, callIdOverride?: string): void {
-    const pending: string = this.realtimeUserBuffer.trim();
-    if (this.realtimeUserFinalized || pending.length === 0) return;
-    const existingId: string = this.activeRealtimeUserMessageId;
-    const anchor: string | null = this.pendingUserAnchor;
-    this.realtimeUserBuffer = '';
-    this.activeRealtimeUserMessageId = '';
-    this.pendingUserAnchor = null;
-    this.realtimeUserFinalized = true;
-    this.saveRealtimeTurn('user', pending, anchor, existingId, convIdOverride, callIdOverride);
+  private flushCallTranscripts(): void {
+    if (this.engineMode === 'cascaded') {
+      this.saveSpokenTurn('user', this.pendingPartialText);
+      this.pendingPartialText = '';
+    } else {
+      this.flushRealtimeBuffers();
+    }
   }
 
-  private saveRealtimeTurn(
+  private newRealtimeTurn(role: 'user' | 'assistant'): RealtimeSpokenTurn {
+    const turn: RealtimeSpokenTurn = { role, text: '', itemIds: new Set<string>(), messageId: '',
+      savedText: '', afterNodeId: null, acknowledgement: role === 'assistant' && this.isDelegationInFlight };
+    this.realtimeTurns.push(turn);
+    return turn;
+  }
+
+  private findRealtimeTurn(role: 'user' | 'assistant' | 'unknown', itemId: string | null): RealtimeSpokenTurn | null {
+    for (let i = this.realtimeTurns.length - 1; i >= 0; i--) {
+      const turn = this.realtimeTurns[i];
+      if (role !== 'unknown' && role !== turn.role) continue;
+      if (itemId && turn.itemIds.has(itemId)) return turn;
+      if (role === 'user' && turn.afterNodeId !== null && turn.text.length === 0) return turn;
+    }
+    return null;
+  }
+
+  private flushRealtimeBuffers(lastIndex: number = this.realtimeTurns.length - 1): void {
+    for (let i = 0; i <= lastIndex; i++) {
+      const turn = this.realtimeTurns[i];
+      const text = turn.text.trim();
+      if (text.length === 0 || text === turn.savedText) continue;
+      turn.messageId = this.saveSpokenTurn(turn.role, text, turn.afterNodeId, turn.messageId);
+      turn.savedText = text;
+    }
+  }
+
+  private saveSpokenTurn(
     role: 'user' | 'assistant',
     text: string,
     afterNodeId: string | null = null,
     existingId: string = '',
-    convIdOverride?: string,
-    callIdOverride?: string,
   ): string {
     const trimmed: string = text.trim();
-    const convId: string = convIdOverride !== undefined && convIdOverride.length > 0
-      ? convIdOverride : this.activeConversationId;
+    const convId: string = this.activeConversationId;
     if (this.ports === null || convId.length === 0 || trimmed.length === 0) return '';
     const epoch: number = this.callEpoch;
-    const callId: string = callIdOverride !== undefined && callIdOverride.length > 0
-      ? callIdOverride : this.activeVoiceCallId;
+    const callId: string = this.activeVoiceCallId;
     const parts: UIMessagePart[] = [{
       type: 'text',
       text: trimmed,
-      metadata: callId.length > 0 ? makeVoiceCallTranscriptMetadata(callId, 'codex_realtime') : null,
+      metadata: callId.length > 0 ? makeVoiceCallTranscriptMetadata(callId, this.engineMode) : null,
     }];
     if (callId.length > 0) this.activeCallHadTranscripts = true;
     const message: UIMessage = makeUIMessage(role, parts, {
-      id: existingId || newId(), modelId: role === 'assistant' ? CODEX_REALTIME_MODEL_ID : null,
+      id: existingId || newId(), modelId: role === 'assistant' && this.engineMode === 'codex_realtime' ? CODEX_REALTIME_MODEL_ID : null,
     });
     this.ports.runService.mutateVoiceTranscript(convId, (latest: Conversation): Conversation => {
       const nodes = latest.messageNodes.slice();
@@ -1118,33 +1092,6 @@ export class VoiceCallController {
       this.showTransientFallbackNotice(epoch, '语音转写未能保存到聊天记录。');
     });
     return message.id;
-  }
-
-  private tagCascadedAssistantReplies(convId: string, callId: string, anchorNodeId: string): void {
-    if (this.ports === null || convId.length === 0 || callId.length === 0) return;
-    this.ports.runService.mutateVoiceTranscript(convId, (latest: Conversation): Conversation | null => {
-      const nodes: MessageNode[] = latest.messageNodes.slice();
-      const anchorIdx: number = anchorNodeId.length > 0
-        ? nodes.findIndex((node: MessageNode): boolean => node.id === anchorNodeId) : -1;
-      const startIdx: number = anchorIdx >= 0 ? anchorIdx + 1 : 0;
-      let changed: boolean = false;
-      for (let i: number = startIdx; i < nodes.length; i++) {
-        const node: MessageNode = nodes[i];
-        const cur: UIMessage = nodeCurrentMessage(node);
-        if (!isVoiceCallPureSpokenAssistantMessage(cur) || isVoiceCallMessage(cur)) continue;
-        const taggedParts: UIMessagePart[] = tagVoiceCallTranscriptParts(cur.parts, callId, 'cascaded');
-        const updatedMsgs: UIMessage[] = node.messages.map((m: UIMessage, idx: number): UIMessage =>
-          idx === node.selectIndex ? cloneUIMessageWithParts(m, taggedParts) : m);
-        nodes[i] = makeMessageNode(updatedMsgs, node.selectIndex, node.id);
-        changed = true;
-      }
-      if (!changed) return null;
-      return patchConversation(latest, { messageNodes: nodes, updateAt: nowIso() });
-    }).then((saved: Conversation | null): void => {
-      if (saved !== null) this.ports?.onSyncTimeline?.();
-    }).catch((err: Error): void => {
-      hilog.warn(DOMAIN, TAG, 'tag cascaded voice reply failed: %{public}s', err.message);
-    });
   }
 
   private saveVoiceCallSummary(
@@ -1249,7 +1196,7 @@ export class VoiceCallController {
     const convId: string = this.activeConversationId;
     const callId: string = this.activeVoiceCallId;
     if (convId.length > 0 && callId.length > 0) {
-      this.flushPendingRealtimeUserBuffer(convId, callId);
+      this.flushCallTranscripts();
       this.reconnectVoiceCallId = callId;
       this.reconnectConversationId = convId;
       this.reconnectStartedAt = this.activeCallStartedAt;
@@ -1280,16 +1227,12 @@ export class VoiceCallController {
     this.clearInterruptBannerTimer();
     this.clearFallbackNoticeTimer();
     this.pendingPartialText = '';
-    this.realtimeUserBuffer = '';
-    this.realtimeAssistantBuffer = '';
+    this.realtimeTurns.length = 0;
+    this.liveRealtimeTurn = null;
     this.realtimePlaybackFinishedAt = 0;
     this.seenDelegationIds.clear();
-    this.ackItemIds.clear();
-    this.outputItemId = null;
-    this.assistantTurnIsAck = false;
+    this.completedRealtimeTurns.clear();
     this.realtimeUserFinalized = false;
-    this.pendingUserAnchor = null;
-    this.activeRealtimeUserMessageId = '';
     this.asr.stop();
     if (!voiceCallOwnedByAnotherPage(this)) this.tts.stop();
     this.cancelActiveCascadedRun();

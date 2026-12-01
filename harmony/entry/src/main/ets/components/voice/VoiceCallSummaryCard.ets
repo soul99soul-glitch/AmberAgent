@@ -88,7 +88,7 @@ export struct VoiceCallSummaryCard {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
-          }, (line: string, index: number): string => `${this.card.callId}-p-${index}-${line.length}`)
+          }, (line: string, index: number): string => `${index}-${line}`)
         }
         .width('100%')
         .padding({ left: 11, right: 11, top: 8, bottom: 8 })

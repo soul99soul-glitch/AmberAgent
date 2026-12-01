@@ -24,6 +24,7 @@ import { makeUserMessage } from './message.ts';
 import type { MessageChunk, MessageReplyTo, UIMessage, UIMessagePart } from './message.ts';
 import { isEmptyInputMessage } from './message.ts';
 import { makeUIMessage, finishAssistantMessage } from './message.ts';
+import { readVoiceCallMeta, isVoiceCallPureSpokenAssistantMessage, tagVoiceCallTranscriptParts } from '../voice/voice_call_record.ts';
 import { MessageStreamAccumulator } from './stream_accumulator.ts';
 import { StreamSnapshotGate } from './stream_snapshot_gate.ts';
 import { ProviderResponseError } from './provider_response_error.ts';
@@ -93,6 +94,7 @@ export const createMemoryConversationStore = (): MemoryConversationStore => {
 
 export interface ChatTurnDeps {
   assistant: Assistant;
+  cascadedVoiceCallId?: string;
   inputTransformers: MessageTransformer[];
   outputTransformers: OutputMessageTransformer[];
   provider: ChatStreamProvider;
@@ -270,6 +272,18 @@ export const generateAssistantOnce = async (
   seedMessages: UIMessage[], internalMessages: UIMessage[], deps: ChatTurnDeps,
   providerOverride?: ChatStreamProvider, visionFallback?: VisionFallbackHook,
 ): Promise<UIMessage[]> => {
+  const prompt = seedMessages[seedMessages.length - 1];
+  const callId = deps.cascadedVoiceCallId;
+  const isSpokenTurn = !!callId && prompt?.role === 'user' && readVoiceCallMeta(prompt)?.callId === callId;
+  const snapshot = (accumulator: MessageStreamAccumulator): UIMessage[] => {
+    const messages = accumulator.snapshot();
+    const index = messages.length - 1;
+    if (isSpokenTurn && callId && index >= seedMessages.length && isVoiceCallPureSpokenAssistantMessage(messages[index])) {
+      const reply = messages[index];
+      messages[index] = { ...reply, parts: tagVoiceCallTranscriptParts(reply.parts, callId, 'cascaded') };
+    }
+    return messages;
+  };
   const baseProvider: ChatStreamProvider = providerOverride ?? deps.provider;
   const provider: ChatStreamProvider = deps.wrapStreamProvider !== undefined
     ? deps.wrapStreamProvider(baseProvider) : baseProvider;
@@ -315,9 +329,9 @@ export const generateAssistantOnce = async (
           });
         };
         const publish = (): void => {
-          const snapshot: UIMessage[] = accumulator.snapshot();
-          deps.onRawFlushSnapshot?.(snapshot);
-          deps.onUpdate?.(applyVisualTransformersStreamingTail(snapshot, deps.outputTransformers, ctx));
+          const messages: UIMessage[] = snapshot(accumulator);
+          deps.onRawFlushSnapshot?.(messages);
+          deps.onUpdate?.(applyVisualTransformersStreamingTail(messages, deps.outputTransformers, ctx));
         };
         try {
           appendResponse(await provider.generateText(msgs, streamOpts));
@@ -331,10 +345,10 @@ export const generateAssistantOnce = async (
         }
       } else {
         const gate: StreamSnapshotGate = new StreamSnapshotGate(flushIntervalMs, nowMs, (): void => {
-          const snapshot: UIMessage[] = accumulator.snapshot();
-          deps.onRawFlushSnapshot?.(snapshot);
+          const messages: UIMessage[] = snapshot(accumulator);
+          deps.onRawFlushSnapshot?.(messages);
           deps.onUpdate?.(applyVisualTransformersStreamingTail(
-            snapshot, deps.outputTransformers, ctx));
+            messages, deps.outputTransformers, ctx));
         });
         try {
           await provider.streamText(msgs, (chunk: MessageChunk): void => {
@@ -345,7 +359,7 @@ export const generateAssistantOnce = async (
           // Success, stop, failure and vision retry drain the latest tail before
           // proceeding; a queued timer cannot publish over the terminal/reset UI.
           const publishedTail: boolean = gate.finish();
-          if (!publishedTail) deps.onRawFlushSnapshot?.(accumulator.snapshot());
+          if (!publishedTail) deps.onRawFlushSnapshot?.(snapshot(accumulator));
         }
       }
     };
@@ -394,7 +408,7 @@ export const generateAssistantOnce = async (
 
   // 终态:onGenerationFinish transforms(入列在调用方)，并关闭 assistant finishedAt
   const finished: UIMessage[] = await applyOnGenerationFinish(
-    lastAccumulator.snapshot(), deps.outputTransformers, ctx,
+    snapshot(lastAccumulator), deps.outputTransformers, ctx,
   );
   if (isAborted() || finished.length === 0) return finished;
   const lastIndex: number = finished.length - 1;

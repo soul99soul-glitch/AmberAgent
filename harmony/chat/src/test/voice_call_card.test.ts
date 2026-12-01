@@ -221,3 +221,41 @@ describe('VoiceCallRecord — Call Card Projection, Detail Entries & Context Pre
     assert.ok(toText(currentMessages(updated)[currentMessages(updated).length - 1]).includes('杭州出差'));
   });
 });
+
+it('tags only the cascaded spoken answer from its first live frame through persistence', async () => {
+  const input = makeUIMessage('user', [{ type: 'text', text: '到了',
+    metadata: makeVoiceCallTranscriptMetadata('call-1', 'cascaded') }]);
+  const visible: UIMessage[] = [];
+  const raw: UIMessage[] = [];
+  const historical = makeUIMessage('assistant', [{ type: 'text', text: '上次的正式结果', metadata: null }]);
+  const deps: ChatTurnDeps = {
+    assistant: makeAssistant({ streamOutput: true }), inputTransformers: [], outputTransformers: [],
+    cascadedVoiceCallId: 'call-1', store: createMemoryConversationStore(),
+    onUpdate: msgs => visible.push(msgs[msgs.length - 1]),
+    onRawFlushSnapshot: msgs => raw.push(msgs[msgs.length - 1]),
+    provider: { streamText: async (_msgs, emit) => {
+      emit({ id: 'spoken', model: 'voice', usage: null, choices: [{ index: 0,
+        delta: makeUIMessage('assistant', [{ type: 'text', text: '欢迎回家', metadata: null }]),
+        message: null, finishReason: 'stop' }] });
+    } },
+  };
+  const next = await runChatTurn(makeConversation('c', [toMessageNode(historical)]), input.parts, deps);
+  const messages = currentMessages(next);
+  assert.ok(visible.length > 0 && raw.length > 0);
+  for (const reply of [...raw, ...visible, messages[2]]) {
+    assert.equal(readVoiceCallMeta(reply)?.callId, 'call-1');
+  }
+  assert.equal(readVoiceCallMeta(messages[0]), null);
+  const regular = await runChatTurn(next, '文字追问', deps);
+  assert.equal(readVoiceCallMeta(currentMessages(regular).at(-1)!), null);
+});
+
+it('counts a spoken delegation acknowledgement and its spoken result as one answer to the question', () => {
+  const entries = buildVoiceCallTranscriptEntriesForCall([
+    transcriptMsg('q', 'user', '查天气', 'c', ''),
+    transcriptMsg('ack', 'assistant', '我看看', 'c', ''),
+    transcriptMsg('result', 'assistant', '明天晴', 'c', ''),
+    transcriptMsg('q2', 'user', '谢谢', 'c', ''),
+  ], 'c');
+  assert.equal(computeVoiceCallTurnCount(entries), 2);
+});

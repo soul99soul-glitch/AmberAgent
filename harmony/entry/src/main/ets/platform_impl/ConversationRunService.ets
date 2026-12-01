@@ -52,6 +52,7 @@ export interface ConversationRunHandle {
   conversationId: string; runId: string; done: Promise<void>;
 }
 export interface ConversationSendCommand {
+  cascadedVoiceCallId?: string;
   kind: 'send'; parts: UIMessagePart[]; dispatchMessageId: string; replyTo?: MessageReplyTo;
 }
 export interface ConversationRegenerateCommand { kind: 'regenerate'; nodeId: string; }
@@ -1012,6 +1013,7 @@ export class ConversationRunService {
           this.emit(session);
         }
         const deps: ChatTurnDeps = this.execution.buildTurnDeps(context);
+        if (command.kind === 'send') deps.cascadedVoiceCallId = command.cascadedVoiceCallId;
         deps.onUpdate = (messages: UIMessage[]): void => this.updateVisual(session, record, messages);
         deps.onRawFlushSnapshot = (messages: UIMessage[]): void => this.captureRaw(session, record, messages);
         const loop: ToolLoopOptions | null = command.kind === 'wakeup' ? null

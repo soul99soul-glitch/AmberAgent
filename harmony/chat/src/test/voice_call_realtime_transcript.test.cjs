@@ -46,6 +46,7 @@ const createVoiceControllerFixture = () => {
 
   let syncCount = 0;
   const delegationRuns = [];
+  let asrCallbacks;
   let sidebandOnEvent = null;
   let sidebandOnClose = null;
   let createCallCount = 0;
@@ -187,7 +188,7 @@ const createVoiceControllerFixture = () => {
     },
     './HarmonySpeechRecognizer.ets': {
       HarmonySpeechRecognizer: class {
-        async start() {}
+        async start(callbacks) { asrCallbacks = callbacks; }
         stop() {}
         dispose() {}
       },
@@ -310,6 +311,7 @@ const createVoiceControllerFixture = () => {
 
   return {
     controller,
+    finalAsr: text => asrCallbacks.onFinalResult(text),
     getConversation: () => currentConv,
     flushWrites: async () => { await mutateQueue; },
     emitServerEvent: (ev) => {
@@ -450,4 +452,117 @@ test('Task 2 controller: reconnect keeps same callId, accumulates turns, and han
   } finally {
     fx.controller.dispose();
   }
+});
+
+const recorded = fx => fx.getConversation().messageNodes.map(n => n.messages[n.selectIndex]);
+const spoken = fx => recorded(fx).filter(m => m.parts[0].metadata?.voice_call_kind === 'transcript')
+  .map(m => [m.role, m.parts[0].text]);
+const delta = (fx, role, text, itemId = null) => fx.emitServerEvent({
+  type: role === 'user' ? 'input_transcript.added' : 'output_transcript.added', text, itemId,
+});
+const done = (fx, role, transcript = '', itemId = null) => fx.emitServerEvent({
+  type: 'turn.done', role, transcript, itemId,
+});
+
+for (const boundary of ['hangUp', 'disconnect', 'dispose', 'roleless done']) {
+  test('partial speech survives ' + boundary + ' once, in speaking order', async () => {
+    const fx = createVoiceControllerFixture();
+    try {
+      await fx.controller.startCall('codex_realtime');
+      delta(fx, 'user', '到了');
+      delta(fx, 'assistant', '欢迎');
+      if (boundary === 'disconnect') fx.triggerSidebandClose('offline');
+      else if (boundary === 'roleless done') done(fx, 'unknown');
+      else fx.controller[boundary]();
+      await fx.flushWrites();
+      assert.deepEqual(spoken(fx), [['user', '到了'], ['assistant', '欢迎']]);
+      fx.controller.hangUp();
+      await fx.flushWrites();
+      assert.equal(recorded(fx).filter(m => m.parts[0].metadata?.voice_call_kind === 'summary').length, 1);
+      assert.equal(spoken(fx).length, 2);
+    } finally { fx.controller.dispose(); }
+  });
+}
+
+test('late user final corrects the implicitly closed turn in place; equal text in a new turn remains separate', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+    delta(fx, 'user', '到家');
+    delta(fx, 'assistant', '欢迎');
+    done(fx, 'assistant');
+    done(fx, 'user', '到家了', 'late');
+    delta(fx, 'user', '到家了');
+    done(fx, 'user', '到家了', 'new');
+    await fx.flushWrites();
+    assert.deepEqual(spoken(fx), [['user', '到家了'], ['assistant', '欢迎'], ['user', '到家了']]);
+  } finally { fx.controller.dispose(); }
+});
+
+test('delegation keeps spoken acknowledgement and spoken result separate from its formal reply and the next user turn', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+    delta(fx, 'user', '查天气');
+    fx.emitServerEvent({ type: 'delegation.created', itemId: 'd1', target: 'client', prompt: '查天气' });
+    delta(fx, 'assistant', '我去', 'a');
+    delta(fx, 'assistant', '看看', 'b');
+    done(fx, 'assistant');
+    await fx.flushWrites();
+    fx.delegationRuns[0].completeWithAssistantText('正式天气预报');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fx.delegationContextAppends.length, 1);
+    delta(fx, 'assistant', '明天晴');
+    done(fx, 'assistant');
+    delta(fx, 'user', '谢谢');
+    done(fx, 'user');
+    await fx.flushWrites();
+    assert.deepEqual(spoken(fx), [['user', '查天气'], ['assistant', '我去看看'], ['assistant', '明天晴'], ['user', '谢谢']]);
+    assert.deepEqual(recorded(fx).filter(m => !m.parts[0].metadata).map(m => m.parts[0].text), ['正式天气预报']);
+  } finally { fx.controller.dispose(); }
+});
+
+test('late acknowledgement final cannot clear the spoken delegation result already in progress', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+    fx.emitServerEvent({ type: 'delegation.created', itemId: 'del', target: 'client', prompt: '查' });
+    delta(fx, 'assistant', '我查查', 'ack');
+    fx.delegationRuns[0].completeWithAssistantText('正式结果');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fx.delegationContextAppends.length, 1);
+    delta(fx, 'assistant', '查到了', 'result');
+    done(fx, 'assistant', '我查一下', 'ack');
+    done(fx, 'assistant', '', 'result');
+    await fx.flushWrites();
+    assert.deepEqual(spoken(fx), [['assistant', '我查一下'], ['assistant', '查到了']]);
+  } finally { fx.controller.dispose(); }
+});
+
+test('user interruption during an assistant sentence stays after the assistant and accepts a late corrected final', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+    delta(fx, 'user', '第一个问', 'first');
+    delta(fx, 'assistant', '第一个回答', 'answer');
+    delta(fx, 'user', '第二个问题', 'second');
+    done(fx, 'assistant', '', 'answer');
+    done(fx, 'user', '第一个问题', 'first');
+    done(fx, 'user', '', 'second');
+    await fx.flushWrites();
+    assert.deepEqual(spoken(fx), [['user', '第一个问题'], ['assistant', '第一个回答'], ['user', '第二个问题']]);
+  } finally { fx.controller.dispose(); }
+});
+
+test('hanging up during cascaded ASR endpointing records the last utterance without starting a model run', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('cascaded');
+    fx.finalAsr('就说到这里');
+    fx.controller.hangUp();
+    await fx.flushWrites();
+    assert.deepEqual(spoken(fx), [['user', '就说到这里']]);
+    assert.equal(recorded(fx)[0].parts[0].metadata.voice_call_engine_mode, 'cascaded');
+    assert.equal(fx.delegationRuns.length, 0);
+  } finally { fx.controller.dispose(); }
 });

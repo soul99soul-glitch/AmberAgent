@@ -1,8 +1,8 @@
 import { window, KeyboardAvoidMode, LengthMetrics } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { Conversation, ConversationRepository, MessageNode, UIMessage, ChatTimelineRow, ConversationTimelineLoadState, FollowMode, ChatEpisodeLedger, MessageTurnProjection, VoiceCallTimelineProjection } from '@amber/chat-domain';
-import { buildChatTimelineRows, createInitialTimelineLoadState, applyTailWindow, beginLoadOlder, applyOlderPage, canLoadOlder, coversIndex, nextOlderPageOffset, mergeOlderNodes, isCloseEnoughToBottom, FOLLOW_BOTTOM_TOLERANCE_VP, transitionOnUserScroll, transitionOnStreamUpdate, transitionOnGenerateEnd, transitionOnJumpToBottom, shouldScrollOnStreamUpdate, shouldScrollOnAppend, projectAssistantTurns, projectVoiceCallTimeline } from '@amber/chat-domain';
+import type { Conversation, ConversationRepository, MessageNode, UIMessage, ChatTimelineRow, ConversationTimelineLoadState, FollowMode, ChatEpisodeLedger, MessageTurnProjection, VoiceCallTimelineProjection, VoiceCallCardModel } from '@amber/chat-domain';
+import { buildChatTimelineRows, createInitialTimelineLoadState, applyTailWindow, beginLoadOlder, applyOlderPage, canLoadOlder, coversIndex, nextOlderPageOffset, mergeOlderNodes, isCloseEnoughToBottom, FOLLOW_BOTTOM_TOLERANCE_VP, transitionOnUserScroll, transitionOnStreamUpdate, transitionOnGenerateEnd, transitionOnJumpToBottom, shouldScrollOnStreamUpdate, shouldScrollOnAppend, projectAssistantTurns, projectVoiceCallTimeline, currentMessages } from '@amber/chat-domain';
 import { NativeTimelineFollow } from '../../components/NativeTimelineFollow.ets';
 import { ChatTimelineDataSource } from './ChatTimelineDataSource.ets';
 const HILOG_DOMAIN: number = 0x0001;
@@ -69,6 +69,9 @@ export class ChatTimelineSession {
     hasBottomSpacer: false,
     bottomSpacerHeight: 0,
   };
+  private voiceCardHistory: MessageNode[] | null = null;
+  private voiceCardAgentName: string = '';
+  private readonly historyCardsByAnchor: Map<string, VoiceCallCardModel> = new Map<string, VoiceCallCardModel>();
   private pendingOlderPage: PendingOlderTimelinePage | null = null;
   private prependLayoutCallback: (() => void) | null = null;
   private userScrollInProgress: boolean = false;
@@ -104,6 +107,8 @@ export class ChatTimelineSession {
         if (this.pendingOlderPage !== null) this.prefetching = false;
         this.pendingOlderPage = null;
         this.dataSource.clear();
+        this.voiceCardHistory = null;
+        this.historyCardsByAnchor.clear();
       }
       this.syncBox.conversationId = conversationId;
     }
@@ -125,7 +130,33 @@ export class ChatTimelineSession {
         projectAssistantTurns(messages, streamingIds, boundaryIds, this.callbacks?.personaHeadlines?.()),
       activeStreamingIds,
       (messages: UIMessage[]): VoiceCallTimelineProjection =>
-        projectVoiceCallTimeline(messages, activeVoiceCallId, agentName));
+        this.projectVoiceCalls(messages, activeVoiceCallId, agentName));
+  }
+
+  private projectVoiceCalls(messages: UIMessage[], activeCallId: string, agentName: string): VoiceCallTimelineProjection {
+    const projection: VoiceCallTimelineProjection = projectVoiceCallTimeline(messages, activeCallId, agentName);
+    const full: Conversation | null = this.conversation;
+    if (projection.cardsByIndex.size === 0 || full === null || full.messageNodes.length <= messages.length) {
+      return projection;
+    }
+    // A native page may start halfway through a call. Only the real anchor gets a card,
+    // and its count and preview come from the same entries as the transcript sheet.
+    if (this.voiceCardHistory !== full.messageNodes || this.voiceCardAgentName !== agentName) {
+      const history: UIMessage[] = currentMessages(full);
+      const all: VoiceCallTimelineProjection = projectVoiceCallTimeline(history, '', agentName);
+      this.historyCardsByAnchor.clear();
+      all.cardsByIndex.forEach((card: VoiceCallCardModel, index: number): void => {
+        this.historyCardsByAnchor.set(history[index].id, card);
+      });
+      this.voiceCardHistory = full.messageNodes;
+      this.voiceCardAgentName = agentName;
+    }
+    projection.cardsByIndex.forEach((_card: VoiceCallCardModel, index: number): void => {
+      const complete: VoiceCallCardModel | undefined = this.historyCardsByAnchor.get(messages[index].id);
+      if (complete !== undefined) projection.cardsByIndex.set(index, complete);
+      else projection.cardsByIndex.delete(index);
+    });
+    return projection;
   }
 
   private loaderItemCount(): number {
@@ -298,7 +329,7 @@ export class ChatTimelineSession {
     const end: number = Math.min(this.dataSource.totalCount() - 1, this.lastVisibleListIndex - loaderCount);
     for (let index: number = start; index <= end; index++) {
       const item = this.dataSource.getData(index);
-      if (item.kind !== 'message' || item.row.nodeId.length === 0) continue;
+      if ((item.kind !== 'message' && item.kind !== 'voice_call') || item.row.nodeId.length === 0) continue;
       try {
         const rect: RectResult = this.scroller.getItemRect(index + loaderCount);
         if (rect.height > 0) return { nodeId: item.row.nodeId, y: rect.y };

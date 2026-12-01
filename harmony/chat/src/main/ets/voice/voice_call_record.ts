@@ -181,14 +181,12 @@ export const isVoiceCallPureSpokenAssistantMessage = (message: UIMessage): boole
 
 export const computeVoiceCallTurnCount = (entries: VoiceCallTranscriptEntry[]): number => {
   let turns: number = 0;
-  let openUserRound: boolean = false;
-  for (let i: number = 0; i < entries.length; i++) {
-    if (entries[i].role === 'user') {
+  let hasUser: boolean = false;
+  for (const entry of entries) {
+    if (entry.role === 'user') {
+      hasUser = true;
       turns++;
-      openUserRound = true;
-    } else if (openUserRound) {
-      openUserRound = false;
-    } else {
+    } else if (!hasUser) {
       turns++;
     }
   }

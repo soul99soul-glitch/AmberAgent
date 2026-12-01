@@ -33,7 +33,7 @@ import type {
   VisionModelHealth, VisionProbeDeps, ProviderModel, ProviderSetting, SandboxActivityUiState,
   InteractiveTurnRunResult, ChatTimelineRow, SmartUiDocument, SmartUiDraftSource, SmartUiScalar,
   SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft, SpecialistBot,
-  VoiceCallCardModel, VoiceCallTranscriptEntry,
+  VoiceCallCardModel,
 } from '@amber/chat-domain';
 import {
   currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
@@ -51,7 +51,6 @@ import {
   appendSmartUiDraft, appendSmartUiContinuation, isExplicitSmartUiContinuation,
   buildCloudSuggestionContext, runContextAwareSuggestions,
   buildComposerReplyDraft, findLoadedMessageIndexByReplyTo,
-  buildVoiceCallTranscriptEntriesForCall, computeVoiceCallTurnCount,
 } from '@amber/chat-domain';
 import type { MiniAppSetting } from '@amber/chat-domain';
 import type { ConversationRecap, ConversationRecapNode, RecapState } from '@amber/chat-domain';
@@ -1800,26 +1799,7 @@ struct ChatPage {
   }
 
   private openVoiceCallSheet(card: VoiceCallCardModel): void {
-    let resolvedCard: VoiceCallCardModel = card;
-    const conv: Conversation | null = this.presentation.conversation;
-    if (conv !== null) {
-      const fullEntries: VoiceCallTranscriptEntry[] = buildVoiceCallTranscriptEntriesForCall(
-        currentMessages(conv), card.callId);
-      if (fullEntries.length > card.entries.length) {
-        resolvedCard = {
-          callId: card.callId,
-          durationSeconds: card.durationSeconds,
-          engineMode: card.engineMode,
-          startedAt: card.startedAt,
-          endedAt: card.endedAt,
-          turnCount: computeVoiceCallTurnCount(fullEntries),
-          previewLines: card.previewLines,
-          entries: fullEntries,
-          signature: card.signature,
-        };
-      }
-    }
-    this.selectedVoiceCallCard = resolvedCard;
+    this.selectedVoiceCallCard = card;
     this.voiceCallSheetOpen = true;
   }
 

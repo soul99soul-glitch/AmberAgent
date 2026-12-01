@@ -79,13 +79,15 @@ function fixture(repository = {}) {
   const timeline = new timelineModule.ChatTimelineSession();
   const presentation = new presentationModule.ChatConversationPresentation();
   const compactCounts = new Map();
-  const page = { timeline, presentation, chatHeaderHeight: 0, statusBarHeight: 0, activeArtifactInteraction: '',
+  const page = { timeline, presentation, tryAutoStartVoiceCall() {}, voiceCall: { activeCallId: () => '' }, activeAgentDisplayName: () => 'Amber',
+    chatHeaderHeight: 0, statusBarHeight: 0, activeArtifactInteraction: '',
     modelContext: { compactBoundaryCount: id => compactCounts.get(id) ?? 0 } };
   const pageSource = read('pages/ChatPage.ets');
   const start = pageSource.indexOf('const timelinePorts:');
   const objectStart = pageSource.indexOf('{', start);
   const objectEnd = pageSource.indexOf('\n    };', objectStart) + '\n    }'.length;
-  const ports = new Function(compile('return (' + pageSource.slice(objectStart, objectEnd) + ');')).call(page);
+  const ports = new Function('getConversationTaskRunner', compile('return (' + pageSource.slice(objectStart, objectEnd) + ');'))
+    .call(page, () => ({ personaHeadlines: () => new Map() }));
   timeline.start({ getUIObserver: () => observer }, repository, ports);
   presentation.start({
     refreshModel() {}, refreshOcr() {}, refreshPendingRows() {}, publishRunDetails() {},
@@ -267,4 +269,46 @@ test('new input, explicit positioning, hiding and switching conversation remove 
     assert.equal(f.timeline.prefetching, false, cancel);
     assert.deepEqual(f.calls, [], 'cancelled restore cannot seek after ' + cancel);
   }
+});
+
+test('a call spanning the 50-node window has its full count, first preview and transcript before loading older rows', async () => {
+  const f = fixture();
+  const callId = 'long-call';
+  const items = Array.from({ length: 60 }, (_, i) => {
+    const metadata = domain.makeVoiceCallTranscriptMetadata(callId);
+    return node('n' + i, domain.makeUIMessage(i % 2 ? 'assistant' : 'user',
+      [{ type: 'text', text: '句' + i, metadata }], { id: 'm' + i }));
+  });
+  items.push(node('summary', domain.makeUIMessage('assistant', [{
+    type: 'text', text: '通话结束', metadata: domain.makeVoiceCallSummaryMetadata({
+      callId, durationSeconds: 60, engineMode: 'codex_realtime', startedAt: '', endedAt: '',
+    }),
+  }])));
+  f.presentation.conversation = conversation(items);
+  f.timeline.setRows(domain.buildChatTimelineRows(items.slice(-50)));
+  f.timeline.syncDataSource();
+  const source = f.timeline.dataSource;
+  assert.equal(source.totalCount(), 1);
+  const card = source.getData(0).voiceCallCard;
+  assert.equal(card.turnCount, 30);
+  assert.deepEqual(card.previewLines, ['我：句0', 'Amber：句1']);
+  assert.equal(card.entries.length, 60);
+});
+
+test('hidden spoken questions separate formal replies into their own turns; a card remains a scroll anchor', () => {
+  const f = fixture();
+  const spoken = id => node(id, domain.makeUIMessage('user', [{ type: 'text', text: '问题',
+    metadata: domain.makeVoiceCallTranscriptMetadata('call') }], { id }));
+  const nodes = [node('before', message('prev', '上一轮回复')), spoken('u1'),
+    node('delegate', message('formal', '正式答复')), spoken('u2'),
+    node('summary', domain.makeUIMessage('assistant', [{ type: 'text', text: '结束',
+      metadata: domain.makeVoiceCallSummaryMetadata({ callId: 'call', durationSeconds: 20,
+        engineMode: 'codex_realtime', startedAt: '', endedAt: '' }) }]))];
+  f.presentation.conversation = conversation(nodes);
+  f.timeline.setRows(domain.buildChatTimelineRows(nodes));
+  f.timeline.syncDataSource();
+  const source = f.timeline.dataSource;
+  assert.equal(source.getData(1).turnRole, 'head');
+  assert.equal(source.dataIndexForNode('summary'), 2);
+  assert.equal(source.dataIndexForRow(4), 2);
 });
