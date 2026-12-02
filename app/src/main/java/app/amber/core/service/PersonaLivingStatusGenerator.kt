@@ -162,6 +162,23 @@ internal fun buildLivingStatusGenerationParams(
     )
 }
 
+// Koin creates the generator while opening chat. Compile ICU patterns on the first status request.
+private object LivingStatusPatterns {
+    val WHITESPACE_REGEX = Regex("\\s+")
+    val XML_TAG_BLOCK_REGEX = Regex("<agents_md>[\\s\\S]*?</agents_md>", RegexOption.IGNORE_CASE)
+    val XML_TAG_REGEX = Regex("</?[a-zA-Z0-9_-]+[^>]*>")
+    val THINK_BLOCK_REGEX = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
+    val TOOL_IDENTIFIER_REGEX = Regex("\\b[a-z]+_[a-z0-9_]+\\b")
+    val LEADING_BULLET_REGEX = Regex("^(?:[-*•·]+|\\d+[.)、])\\s*")
+    val LABEL_PREFIX_REGEX = Regex(
+        "^(?:状态词|当前状态|状态文案|状态|文案|输出|回复|短词|status|phrase|output)\\s*[:：]\\s*",
+        RegexOption.IGNORE_CASE,
+    )
+    val ENGLISH_PHRASE_REGEX = Regex(
+        "^[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*(?: [A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*){0,4}$",
+    )
+}
+
 /**
  * Generates an ultra-short, persona-consistent single-line living status phrase (e.g. "在哄着呢")
  * without blocking or delaying the main reply stream.
@@ -210,12 +227,12 @@ class PersonaLivingStatusGenerator(
         val recent = request.recentMessages
             .takeLast(MAX_LIVING_STATUS_RECENT_MESSAGES)
             .mapNotNull { entry ->
-                val text = entry.text.trim().replace(WHITESPACE_REGEX, " ").take(MAX_LIVING_STATUS_RECENT_MESSAGE_CHARS)
+                val text = entry.text.trim().replace(LivingStatusPatterns.WHITESPACE_REGEX, " ").take(MAX_LIVING_STATUS_RECENT_MESSAGE_CHARS)
                 if (text.isEmpty()) null else "${entry.role}: $text"
             }
         val latest = request.latestUserMessage
             .trim()
-            .replace(WHITESPACE_REGEX, " ")
+            .replace(LivingStatusPatterns.WHITESPACE_REGEX, " ")
             .take(MAX_LIVING_STATUS_USER_MESSAGE_CHARS)
 
         return buildString {
@@ -236,19 +253,6 @@ class PersonaLivingStatusGenerator(
     }
 
     companion object {
-        private val WHITESPACE_REGEX = Regex("\\s+")
-        private val XML_TAG_BLOCK_REGEX = Regex("<agents_md>[\\s\\S]*?</agents_md>", RegexOption.IGNORE_CASE)
-        private val XML_TAG_REGEX = Regex("</?[a-zA-Z0-9_-]+[^>]*>")
-        private val THINK_BLOCK_REGEX = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
-        private val TOOL_IDENTIFIER_REGEX = Regex("\\b[a-z]+_[a-z0-9_]+\\b")
-        private val LEADING_BULLET_REGEX = Regex("^(?:[-*•·]+|\\d+[.)、])\\s*")
-        private val LABEL_PREFIX_REGEX = Regex(
-            "^(?:状态词|当前状态|状态文案|状态|文案|输出|回复|短词|status|phrase|output)\\s*[:：]\\s*",
-            RegexOption.IGNORE_CASE,
-        )
-        private val ENGLISH_PHRASE_REGEX = Regex(
-            "^[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*(?: [A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*){0,4}$",
-        )
         private val SURROUNDING_WRAPPERS = setOf(
             '"', '\'', '`', '「', '」', '『', '』', '“', '”', '‘', '’', '《', '》', '(', ')', '（', '）',
         )
@@ -272,9 +276,9 @@ class PersonaLivingStatusGenerator(
         internal fun extractPersonaCore(rawPersona: String): String {
             if (rawPersona.isBlank()) return ""
             return rawPersona
-                .replace(XML_TAG_BLOCK_REGEX, " ")
-                .replace(XML_TAG_REGEX, " ")
-                .replace(WHITESPACE_REGEX, " ")
+                .replace(LivingStatusPatterns.XML_TAG_BLOCK_REGEX, " ")
+                .replace(LivingStatusPatterns.XML_TAG_REGEX, " ")
+                .replace(LivingStatusPatterns.WHITESPACE_REGEX, " ")
                 .trim()
                 .take(MAX_LIVING_STATUS_PERSONA_CHARS)
         }
@@ -282,7 +286,7 @@ class PersonaLivingStatusGenerator(
         internal fun sanitizeLivingStatus(raw: String?): String? {
             if (raw.isNullOrBlank()) return null
 
-            val withoutThink = raw.replace(THINK_BLOCK_REGEX, "\n").trim()
+            val withoutThink = raw.replace(LivingStatusPatterns.THINK_BLOCK_REGEX, "\n").trim()
             if (withoutThink.isEmpty()) return null
             if (withoutThink.lowercase().contains("<think")) return null
 
@@ -298,12 +302,12 @@ class PersonaLivingStatusGenerator(
                 previous = cleaned
                 cleaned = cleaned
                     .trim()
-                    .replace(LEADING_BULLET_REGEX, "")
-                    .replace(LABEL_PREFIX_REGEX, "")
+                    .replace(LivingStatusPatterns.LEADING_BULLET_REGEX, "")
+                    .replace(LivingStatusPatterns.LABEL_PREFIX_REGEX, "")
                 cleaned = stripEmojiAndSymbols(cleaned)
                     .trim { it.isWhitespace() || it in SURROUNDING_WRAPPERS }
                     .trimEnd { it.isWhitespace() || it in TRAILING_PUNCTUATION }
-                    .replace(WHITESPACE_REGEX, " ")
+                    .replace(LivingStatusPatterns.WHITESPACE_REGEX, " ")
                     .trim()
             } while (cleaned != previous)
 
@@ -313,7 +317,7 @@ class PersonaLivingStatusGenerator(
                 cleaned.contains('}') ||
                 cleaned.contains('[') ||
                 cleaned.contains(']') ||
-                TOOL_IDENTIFIER_REGEX.containsMatchIn(cleaned) ||
+                LivingStatusPatterns.TOOL_IDENTIFIER_REGEX.containsMatchIn(cleaned) ||
                 cleaned.any { it in FORBIDDEN_INTERNAL_PUNCTUATION } ||
                 cleaned.lowercase() in RESERVED_WORDS
             ) {
@@ -340,7 +344,7 @@ class PersonaLivingStatusGenerator(
             if (
                 cleaned.length in 2..24 &&
                 cleaned.any { it in 'A'..'Z' || it in 'a'..'z' } &&
-                ENGLISH_PHRASE_REGEX.matches(cleaned)
+                LivingStatusPatterns.ENGLISH_PHRASE_REGEX.matches(cleaned)
             ) {
                 return cleaned
             }
