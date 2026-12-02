@@ -133,7 +133,7 @@ class MessageStreamAccumulator(
                 lastPart.metadata = deltaPart.metadata ?: lastPart.metadata
             } else {
                 parts += MutablePart.Text(
-                    text = StringBuilder(deltaPart.text),
+                    text = StreamingPartString(deltaPart.text),
                     metadata = deltaPart.metadata
                 )
             }
@@ -161,7 +161,7 @@ class MessageStreamAccumulator(
             } else {
                 val image = deltaPart.asStreamImage()
                 parts += MutablePart.Image(
-                    url = StringBuilder(image.url),
+                    url = StreamingPartString(image.url),
                     metadata = image.metadata,
                 )
             }
@@ -183,7 +183,7 @@ class MessageStreamAccumulator(
                 lastPart.metadata = mergeReasoningMetadata(lastPart.metadata, deltaPart.metadata)
             } else {
                 parts += MutablePart.Reasoning(
-                    reasoning = StringBuilder(deltaPart.reasoning),
+                    reasoning = StreamingPartString(deltaPart.reasoning),
                     createdAt = deltaPart.createdAt,
                     finishedAt = deltaPart.finishedAt,
                     metadata = deltaPart.metadata
@@ -212,41 +212,63 @@ class MessageStreamAccumulator(
 
 }
 
+/** A part can outlive hundreds of UI flushes after its last provider delta. */
+private class StreamingPartString(initial: String) {
+    private var snapshot: String? = initial
+    private var buffer: StringBuilder? = null
+
+    fun append(fragment: String) {
+        if (fragment.isEmpty()) return
+        val builder = buffer ?: StringBuilder(checkNotNull(snapshot)).also { buffer = it }
+        builder.append(fragment)
+        snapshot = null
+    }
+
+    fun snapshot(): String {
+        snapshot?.let {
+            // Two flushes with no append: the immutable string can now own this part.
+            buffer = null
+            return it
+        }
+        return checkNotNull(buffer).toString().also { snapshot = it }
+    }
+}
+
 private sealed interface MutablePart {
     fun snapshot(): UIMessagePart
 
     data class Text(
-        val text: StringBuilder,
+        val text: StreamingPartString,
         var metadata: JsonObject?,
     ) : MutablePart {
         override fun snapshot(): UIMessagePart = UIMessagePart.Text(
-            text = text.toString(),
+            text = text.snapshot(),
             metadata = metadata,
         )
     }
 
     data class Image(
-        val url: StringBuilder,
+        val url: StreamingPartString,
         var metadata: JsonObject?,
     ) : MutablePart {
         fun snapshotImage(): UIMessagePart.Image = UIMessagePart.Image(
-            url = url.toString(),
+            url = url.snapshot(),
             metadata = metadata,
         )
 
-        fun streamIdentity(): String? = snapshotImage().streamIdentity()
+        fun streamIdentity(): String? = metadata.imageStreamIdentity()
 
         override fun snapshot(): UIMessagePart = snapshotImage()
     }
 
     data class Reasoning(
-        val reasoning: StringBuilder,
+        val reasoning: StreamingPartString,
         val createdAt: Instant,
         var finishedAt: Instant?,
         var metadata: JsonObject?,
     ) : MutablePart {
         override fun snapshot(): UIMessagePart = UIMessagePart.Reasoning(
-            reasoning = reasoning.toString(),
+            reasoning = reasoning.snapshot(),
             createdAt = createdAt,
             finishedAt = finishedAt,
             metadata = metadata,
@@ -269,17 +291,17 @@ private sealed interface MutablePart {
 private fun UIMessagePart.toMutablePart(): MutablePart {
     return when (this) {
         is UIMessagePart.Text -> MutablePart.Text(
-            text = StringBuilder(text),
+            text = StreamingPartString(text),
             metadata = metadata,
         )
 
         is UIMessagePart.Image -> MutablePart.Image(
-            url = StringBuilder(url),
+            url = StreamingPartString(url),
             metadata = metadata,
         )
 
         is UIMessagePart.Reasoning -> MutablePart.Reasoning(
-            reasoning = StringBuilder(reasoning),
+            reasoning = StreamingPartString(reasoning),
             createdAt = createdAt,
             finishedAt = finishedAt,
             metadata = metadata,

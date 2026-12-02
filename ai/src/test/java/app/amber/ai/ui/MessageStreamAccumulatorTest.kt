@@ -5,10 +5,25 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MessageStreamAccumulatorTest {
+    @Test
+    fun `stable image snapshots share bytes and remain immutable across later fragments`() {
+        val accumulator = MessageStreamAccumulator(listOf(UIMessage.user("show me")))
+        accumulator.append(chunk(image("img", "AAAA")))
+        accumulator.append(chunk(image("img", "BBBB")))
+        fun imageUrl() = accumulator.snapshot().last().parts.filterIsInstance<UIMessagePart.Image>().single().url
+        val original = imageUrl()
+        accumulator.append(chunk(UIMessagePart.Text("caption")))
+        assertSame(original, imageUrl())
+        accumulator.append(chunk(image("img", "CCCC")))
+        assertEquals("data:image/png;base64,AAAABBBB", original)
+        assertEquals(original + "CCCC", imageUrl())
+    }
+
     @Test(timeout = 4_000)
     fun `20k tiny text and reasoning chunks merge without repeated full string copies`() {
         val accumulator = MessageStreamAccumulator(
