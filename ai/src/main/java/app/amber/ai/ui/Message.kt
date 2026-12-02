@@ -594,8 +594,10 @@ sealed class UIMessagePart {
 
 private const val OPENAI_IMAGE_CALL_ID_METADATA_KEY = "openai_image_call_id"
 
-internal fun UIMessagePart.Image.streamIdentity(): String? =
-    metadata?.get(OPENAI_IMAGE_CALL_ID_METADATA_KEY)?.jsonPrimitive?.contentOrNull
+internal fun UIMessagePart.Image.streamIdentity(): String? = metadata.imageStreamIdentity()
+
+internal fun JsonObject?.imageStreamIdentity(): String? =
+    this?.get(OPENAI_IMAGE_CALL_ID_METADATA_KEY)?.jsonPrimitive?.contentOrNull
 
 internal fun UIMessagePart.Image.isCompleteStreamImage(): Boolean =
     url.startsWith("data:") || url.startsWith("https://", ignoreCase = true) ||
