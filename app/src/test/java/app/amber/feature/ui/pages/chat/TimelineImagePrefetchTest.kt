@@ -106,6 +106,28 @@ class TimelineImagePrefetchTest {
     }
 
     @Test
+    fun overlappingSlicesPrefetchOnceAndAnEditedMessageSuppliesItsNewUrls() {
+        val first = node(UIMessagePart.Image("file:///first.png"))
+        val second = node(UIMessagePart.Image("file:///second.png"))
+        val plan = ChatTimelinePlan(
+            entries = emptyList(),
+            lazyItemMessageIndexes = listOf(1, 1, 1, 0),
+            lazyIndexByMessageIndex = mapOf(1 to 0, 0 to 3),
+            postSendState = PostSendTimelineState(null, null, null, null, false),
+            timelineLoading = false,
+        )
+        val window = TimelineImagePrefetchWindow()
+        assertEquals(listOf("file:///second.png"), window.collectUrls(plan, listOf(first, second), 0, 2))
+        val edited = second.copy(messages = listOf(second.currentMessage.copy(
+            parts = listOf(UIMessagePart.Image("file:///edited.png")),
+        )))
+        assertEquals(
+            listOf("file:///edited.png", "file:///first.png"),
+            window.collectUrls(plan, listOf(first, edited), 1, 3),
+        )
+    }
+
+    @Test
     fun collectImagePrefetchUrlsExcludesGeneratingTailNode() {
         val older = node(UIMessagePart.Image("https://example.com/older.png"))
         val generatingTail = node(UIMessagePart.Image("https://example.com/tail.png"))
@@ -119,7 +141,7 @@ class TimelineImagePrefetchTest {
         val excluded = generatingPrefetchExclusion(plan, listOf(older, generatingTail))
         assertEquals(generatingTail.id, excluded)
 
-        val urls = collectImagePrefetchUrls(
+        val urls = TimelineImagePrefetchWindow().collectUrls(
             plan = plan,
             messageNodes = listOf(older, generatingTail),
             lazyFrom = 0,

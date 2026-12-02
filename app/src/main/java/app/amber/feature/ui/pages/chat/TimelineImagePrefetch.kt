@@ -19,6 +19,7 @@ import app.amber.core.model.MessageNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
+import java.util.IdentityHashMap
 import kotlin.uuid.Uuid
 
 internal const val TIMELINE_IMAGE_PREFETCH_MAX_WIDTH_PX = 1440
@@ -51,6 +52,7 @@ internal fun TimelineImagePrefetch(
     // 已入队过的 URL：滚动抖动会反复触发可见范围变化，重复 enqueue 没有意义。
     val requested = remember { LruCache<String, Boolean>(512) }
     LaunchedEffect(listState, sessionId, messageNodes.size, plan.timelineLoading) {
+        val window = TimelineImagePrefetchWindow()
         // reverseLayout：index 0 是最新一条，可见范围两端直接可用于窗口计算。
         snapshotFlow {
             val info = listState.layoutInfo
@@ -69,7 +71,7 @@ internal fun TimelineImagePrefetch(
                 if (to < from) return@collect
                 val urls = withContext(Dispatchers.Default) {
                     val excludedNodeId = generatingPrefetchExclusion(currentPlan, currentNodes)
-                    collectImagePrefetchUrls(
+                    window.collectUrls(
                         plan = currentPlan,
                         messageNodes = currentNodes,
                         lazyFrom = from,
@@ -103,21 +105,31 @@ internal fun buildTimelinePrefetchImageRequest(
         .build()
 }
 
-internal fun collectImagePrefetchUrls(
-    plan: ChatTimelinePlan,
-    messageNodes: List<MessageNode>,
-    lazyFrom: Int,
-    lazyTo: Int,
-    excludedNodeId: Uuid? = null,
-): List<String> {
-    if (lazyTo < lazyFrom) return emptyList()
-    return buildList {
-        for (lazyIndex in lazyFrom..lazyTo) {
-            val messageIndex = plan.messageIndexAt(lazyIndex) ?: continue
-            val node = messageNodes.getOrNull(messageIndex) ?: continue
-            if (node.id == excludedNodeId) continue
-            addAll(node.prefetchImageUrls())
+/** Reuse the selected messages shared by two consecutive scroll windows. */
+internal class TimelineImagePrefetchWindow {
+    private var previous = IdentityHashMap<MessageNode, List<String>>()
+
+    fun collectUrls(
+        plan: ChatTimelinePlan,
+        messageNodes: List<MessageNode>,
+        lazyFrom: Int,
+        lazyTo: Int,
+        excludedNodeId: Uuid? = null,
+    ): List<String> {
+        val current = IdentityHashMap<MessageNode, List<String>>()
+        val urls = buildList {
+            for (lazyIndex in lazyFrom..lazyTo) {
+                val messageIndex = plan.messageIndexAt(lazyIndex) ?: continue
+                val node = messageNodes.getOrNull(messageIndex) ?: continue
+                if (node.id == excludedNodeId || current.containsKey(node)) continue
+                // A long Markdown message may own hundreds of adjacent lazy items.
+                val images = previous[node] ?: node.prefetchImageUrls()
+                current[node] = images
+                addAll(images)
+            }
         }
+        previous = current
+        return urls
     }
 }
 
