@@ -54,6 +54,20 @@ class MarkdownFunnelGateTest {
     }
 
     @Test
+    fun htmlFlagUsesBlockStructureIncludingNestedQuotes() {
+        MarkdownNativeSwitch.config = MarkdownNativeSwitch.DisabledConfig
+        for ((source, hasHtml) in listOf(
+            "普通 **Markdown**" to false,
+            "inline <b>bold</b> text" to false,
+            "```html\n<div>example</div>\n```" to false,
+            "> <div>nested HTML</div>" to true,
+            "<!-- block comment -->" to true,
+        )) {
+            assertEquals(source, hasHtml, parseMarkdownUncached(source).hasHtmlBlocks)
+        }
+    }
+
+    @Test
     fun flagOnFallsThroughToJvmWhenNativeLibAbsent() {
         // Two content strings with identical structure but different text so the cache never
         // confuses the flag-off result for the flag-on result: each call is a guaranteed miss.

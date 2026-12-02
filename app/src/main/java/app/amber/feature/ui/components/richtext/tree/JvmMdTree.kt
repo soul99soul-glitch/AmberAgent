@@ -51,6 +51,14 @@ internal class JvmMdNode(
         ast.children.map { JvmMdNode(it, source, this) }
     }
 
+    /** Inspect the parser tree without materializing render adapters for offscreen blocks. */
+    fun containsHtmlBlocks(): Boolean {
+        if ('<' !in source) return false
+        fun containsHtml(node: ASTNode): Boolean =
+            node.type == MarkdownElementTypes.HTML_BLOCK || node.children.any(::containsHtml)
+        return containsHtml(ast)
+    }
+
     /**
      * Next sibling under the same parent, mirroring `ASTNode.nextSibling()`
      * (relocated from Markdown.kt:2869-2879). JetBrains compares by reference equality; we
