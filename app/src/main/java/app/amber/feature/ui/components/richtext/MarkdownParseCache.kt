@@ -296,11 +296,6 @@ internal inline fun <T> traceMarkdown(section: String, block: () -> T): T {
     }
 }
 
-private fun MdNode.containsHtmlBlocks(): Boolean {
-    if (type == MdNodeType.HtmlBlock) return true
-    return children.any { it.containsHtmlBlocks() }
-}
-
 internal fun parsePreprocessedMarkdownUncached(preprocessed: String): MarkdownParseResult {
     // TD.Rust.1a Task 13 — parse-funnel switch. When the `markdownAst` flag is on
     // (same flag the retired shadow-compare read: MarkdownNativeSwitch.isAstEnabled()),
@@ -321,7 +316,7 @@ internal fun parsePreprocessedMarkdownUncached(preprocessed: String): MarkdownPa
                     // hasHtmlBlocks comes from the blob header flag (bit 0). The Rust builder
                     // sets it exactly when it emits a block-level HtmlBlock node (Event::Html),
                     // deliberately excluding inline HTML — equivalent to the JVM
-                    // containsHtmlBlocks() which only recurses for MdNodeType.HtmlBlock
+                    // JvmMdNode.containsHtmlBlocks(), which checks for HTML_BLOCK
                     // (JetBrains HTML_BLOCK). Verified parity (tree_builder.rs / packed_ast.rs).
                     return MarkdownParseResult(preprocessed, root, reader.hasHtmlBlocks)
                 }
