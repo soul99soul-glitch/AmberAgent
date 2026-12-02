@@ -133,7 +133,21 @@ plugins {
     // by hand-rolled Exec tasks below.
 }
 
+val androidNdkHome: String =
+    providers.environmentVariable("ANDROID_NDK_HOME").orNull
+        ?: providers.gradleProperty("android.ndkPath").orNull
+        ?: System.getProperty("android.ndk")
+        ?: "${System.getenv("ANDROID_HOME") ?: System.getProperty("user.home") + "/Library/Android/sdk"}/ndk/27.0.12077973"
+
 android {
+    // Strip packaged ELF debug sections with the same NDK used for Rust JNI.
+    val ndkProperties = file("$androidNdkHome/source.properties")
+    if (ndkProperties.isFile) {
+        ndkPath = androidNdkHome
+        ndkVersion = ndkProperties.inputStream().use { input ->
+            Properties().apply { load(input) }.getProperty("Pkg.Revision")
+        }
+    }
     namespace = "app.amber.agent"
     compileSdk = 37
     // Opt-in device verification against the same package/signature as the installed build.
@@ -487,12 +501,6 @@ androidComponents {
 // + `splits.abi.include`). When a future Mozilla-plugin release supports
 // AGP 9 + multiple crates per module, this block can be revisited.
 // ---------------------------------------------------------------------------
-
-val androidNdkHome: String =
-    providers.environmentVariable("ANDROID_NDK_HOME").orNull
-        ?: providers.gradleProperty("android.ndkPath").orNull
-        ?: System.getProperty("android.ndk")
-        ?: "${System.getenv("ANDROID_HOME") ?: System.getProperty("user.home") + "/Library/Android/sdk"}/ndk/27.0.12077973"
 
 /** Build one Rust crate into `app/build/rustJniLibs/android/<abi>/lib<name>.so`. */
 fun registerCargoBuild(taskName: String, crateDir: String, displayName: String) =
