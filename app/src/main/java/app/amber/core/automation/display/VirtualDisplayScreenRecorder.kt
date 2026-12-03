@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.SystemClock
 import app.amber.feature.macgateway.DeviceToolContract
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -115,12 +116,15 @@ object VirtualDisplayScreenRecorder {
         var inputSurface: android.view.Surface? = null
         var posterBytes: ByteArray? = null
         val bufferInfo = MediaCodec.BufferInfo()
-        val startMs = System.currentTimeMillis()
+        val startMs = SystemClock.elapsedRealtime()
         val targetDurationMs = profile.durationSeconds * 1_000L
         val frameIntervalMs = (1_000L / profile.fps).coerceAtLeast(50L)
         val byteBudget = (profile.maxBytes - MP4_CONTAINER_HEADROOM_BYTES).coerceAtLeast(256L * 1024L)
         var writtenBytes = 0L
+        var byteBudgetReached = false
         var framesRendered = 0
+        var firstFrameUs: Long? = null
+        var durationMs = 0L
 
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -128,15 +132,16 @@ object VirtualDisplayScreenRecorder {
             codec.start()
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-            fun drainEncoder(endOfStream: Boolean) {
-                if (endOfStream) {
-                    runCatching { codec.signalEndOfInputStream() }
-                }
+            suspend fun drainEncoder(endOfStream: Boolean) {
+                if (endOfStream) codec.signalEndOfInputStream()
+                val drainDeadlineMs = SystemClock.elapsedRealtime() + 2_000L
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     val outIndex = codec.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
                     when {
                         outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                             if (!endOfStream) break
+                            check(SystemClock.elapsedRealtime() < drainDeadlineMs) { "virtual_screen_record_finalize_timeout" }
                         }
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
@@ -151,10 +156,17 @@ object VirtualDisplayScreenRecorder {
                                 (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
                                 muxerStarted && trackIndex >= 0
                             ) {
-                                encoded.position(bufferInfo.offset)
-                                encoded.limit(bufferInfo.offset + bufferInfo.size)
-                                muxer!!.writeSampleData(trackIndex, encoded, bufferInfo)
-                                writtenBytes += bufferInfo.size
+                                val firstUs = firstFrameUs ?: bufferInfo.presentationTimeUs.also { firstFrameUs = it }
+                                val presentationUs = (bufferInfo.presentationTimeUs - firstUs).coerceAtLeast(0L)
+                                if (writtenBytes + bufferInfo.size > byteBudget) byteBudgetReached = true
+                                if (presentationUs < targetDurationMs * 1_000L && !byteBudgetReached) {
+                                    bufferInfo.presentationTimeUs = presentationUs
+                                    encoded.position(bufferInfo.offset)
+                                    encoded.limit(bufferInfo.offset + bufferInfo.size)
+                                    muxer!!.writeSampleData(trackIndex, encoded, bufferInfo)
+                                    writtenBytes += bufferInfo.size
+                                    durationMs = (presentationUs / 1_000L + frameIntervalMs).coerceAtMost(targetDurationMs)
+                                }
                             }
                             codec.releaseOutputBuffer(outIndex, false)
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
@@ -168,10 +180,10 @@ object VirtualDisplayScreenRecorder {
             try {
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    val elapsedMs = System.currentTimeMillis() - startMs
-                    if (elapsedMs >= targetDurationMs && framesRendered > 0) break
+                    val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                    if (elapsedMs >= targetDurationMs) break
                     if (!isStillActive()) break
-                    if (writtenBytes >= byteBudget && framesRendered > 0) break
+                    if (byteBudgetReached || writtenBytes >= byteBudget) break
 
                     val fresh = frameSource.copyLatestBitmap()
                     val frame = if (fresh != null) {
@@ -186,7 +198,7 @@ object VirtualDisplayScreenRecorder {
                             posterBytes = encodePosterJpeg(frame)
                         }
                         val surface = inputSurface!!
-                        val canvas = surface.lockCanvas(null)
+                        val canvas = surface.lockHardwareCanvas()
                         try {
                             canvas.drawBitmap(frame, null, destRect, null)
                         } finally {
@@ -205,6 +217,9 @@ object VirtualDisplayScreenRecorder {
                 throw IllegalStateException("virtual_screen_no_frames")
             }
             drainEncoder(endOfStream = true)
+            check(durationMs > 0L) { "virtual_screen_record_empty" }
+            muxerStarted = false
+            muxer.stop()
         } catch (error: Throwable) {
             runCatching { outputFile.delete() }
             throw error
@@ -227,11 +242,10 @@ object VirtualDisplayScreenRecorder {
             outputFile.delete()
             throw IllegalStateException("virtual_screen_record_exceeds_limit")
         }
-        val actualDurationMs = (System.currentTimeMillis() - startMs).coerceIn(500L, targetDurationMs + 1_000L)
         VirtualScreenRecordingOutput(
             videoFile = outputFile,
             posterJpegBytes = posterBytes,
-            durationMs = actualDurationMs,
+            durationMs = durationMs,
             sizeBytes = finalSize,
             width = profile.width,
             height = profile.height,

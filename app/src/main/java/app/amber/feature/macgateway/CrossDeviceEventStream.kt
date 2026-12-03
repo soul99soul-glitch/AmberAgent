@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.decodeFromJsonElement
 
 enum class CrossDeviceStreamConnectionState {
     DISCONNECTED,
@@ -197,6 +198,9 @@ class CrossDeviceEventStreamCoordinator(
         transport = nextTransport
         foreground = isForeground
         if (changed) {
+            generation++
+            streamJob?.cancel()
+            streamJob = null
             lastEventSeq = 0L
             _status.value = CrossDeviceStreamStatus(
                 state = CrossDeviceStreamConnectionState.DISCONNECTED,
@@ -272,7 +276,7 @@ class CrossDeviceEventStreamCoordinator(
                     disconnectedSinceMs = current.disconnectedSinceMs ?: nowMs(),
                 )
             }
-            val cursor = synchronized(lock) { lastEventSeq.takeIf { it > 0L } }
+            val cursor = synchronized(lock) { lastEventSeq }
             try {
                 activeTransport.streamEvents(
                     afterSeq = cursor,
@@ -290,10 +294,21 @@ class CrossDeviceEventStreamCoordinator(
                     },
                     onEvent = { envelope ->
                         if (!isCurrent(expectedGen)) return@streamEvents
-                        if (envelope.eventSeq > 0L) {
-                            updateCursor(envelope.eventSeq)
-                        }
+                        if (envelope.type != CrossDeviceEventType.STREAM_RESET &&
+                            envelope.eventSeq > 0L && envelope.eventSeq <= synchronized(lock) { lastEventSeq }
+                        ) return@streamEvents
                         onEvent(activeTransport, envelope)
+                        synchronized(lock) {
+                            if (generation != expectedGen) return@synchronized
+                            if (envelope.type == CrossDeviceEventType.STREAM_RESET) {
+                                val reset = runCatching {
+                                    MacGatewayJson.decodeFromJsonElement(StreamResetEventPayload.serializer(), envelope.payload)
+                                }.getOrNull()
+                                resetCursor(reset?.latestEventSeq ?: envelope.eventSeq)
+                            } else {
+                                updateCursor(envelope.eventSeq)
+                            }
+                        }
                     },
                 )
                 // Clean EOF from server -> reconnect with backoff.

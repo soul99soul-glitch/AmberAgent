@@ -19,21 +19,33 @@ import app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD
 import app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT
 import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
 import com.sun.net.httpserver.HttpServer
+import com.sun.net.httpserver.HttpsConfigurator
+import com.sun.net.httpserver.HttpsServer
 import java.io.File
 import java.net.InetSocketAddress
+import java.security.KeyStore
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
 import kotlin.io.path.createTempDirectory
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -154,7 +166,7 @@ class CrossDevicePhase2Test {
                 isForeground = true,
             )
             delay(250L)
-            assertEquals(listOf(null, 10L), seenAfter.take(2))
+            assertEquals(listOf(0L, 10L), seenAfter.take(2))
             assertEquals(listOf(10L, 11L), received.toList())
             assertTrue(coordinator.status.value.isConnected)
             assertFalse(coordinator.status.value.shouldFallbackPoll(System.currentTimeMillis()))
@@ -223,6 +235,91 @@ class CrossDevicePhase2Test {
             assertEquals(CrossDeviceEventType.HANDOFF_CREATED, events.single().type)
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun cancellingSilentSseClosesTheInFlightRead() = runBlocking {
+        val releaseServer = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/events/stream") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use {
+                it.write(": ping 1\n\n".toByteArray())
+                it.flush()
+                releaseServer.await(10, TimeUnit.SECONDS)
+            }
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(
+                addrs = listOf("127.0.0.1"),
+                port = server.address.port,
+                fingerprint = "unused-for-http",
+                token = "test-token",
+                scheme = "http",
+            )
+            val connected = CompletableDeferred<Unit>()
+            val stream = launch {
+                client.openEventStream(onConnected = { connected.complete(Unit) }, onEvent = {})
+            }
+            withTimeout(2_000L) { connected.await() }
+            delay(50L)
+            withTimeout(2_000L) { stream.cancelAndJoin() }
+        } finally {
+            releaseServer.countDown()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun sseRetriesFailedResetBeforeMovingCursorAndDropsDuplicates() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val cursors = CopyOnWriteArrayList<Long?>()
+        val processed = CopyOnWriteArrayList<Long>()
+        val resetAttempts = AtomicInteger()
+        val delivered = CompletableDeferred<Unit>()
+        val coordinator = CrossDeviceEventStreamCoordinator(
+            scope = scope,
+            backoffProvider = { 10L },
+            onEvent = { _, event ->
+                if (event.type == CrossDeviceEventType.STREAM_RESET && resetAttempts.incrementAndGet() == 1) {
+                    error("inbox snapshot unavailable")
+                }
+                processed += event.eventSeq
+            },
+        )
+        try {
+            coordinator.attach(object : CrossDeviceEventStreamTransport {
+                override suspend fun streamEvents(
+                    afterSeq: Long?,
+                    deviceState: String,
+                    onConnected: suspend () -> Unit,
+                    onEvent: suspend (CrossDeviceEventEnvelope) -> Unit,
+                ) {
+                    cursors += afterSeq
+                    onConnected()
+                    if (afterSeq == 0L) {
+                        onEvent(CrossDeviceEventEnvelope(eventSeq = 100, type = CrossDeviceEventType.RELAY_CREATED))
+                    }
+                    onEvent(CrossDeviceEventEnvelope(
+                        eventSeq = 4,
+                        type = CrossDeviceEventType.STREAM_RESET,
+                        payload = buildJsonObject { put("latestEventSeq", 4) },
+                    ))
+                    val event = CrossDeviceEventEnvelope(eventSeq = 5, type = CrossDeviceEventType.RELAY_CREATED)
+                    onEvent(event)
+                    onEvent(event)
+                    delivered.complete(Unit)
+                    delay(5_000L)
+                }
+            }, isForeground = true)
+            withTimeout(2_000L) { delivered.await() }
+            assertEquals(listOf(0L, 100L), cursors.toList())
+            assertEquals(listOf(100L, 4L, 5L), processed.toList())
+        } finally {
+            scope.cancel()
         }
     }
 
@@ -461,6 +558,65 @@ class CrossDevicePhase2Test {
     }
 
     @Test
+    fun lanSendsTicketOnlyToThePinnedTlsPeer() = runBlocking {
+        val directory = createTempDirectory("amber-lan-tls-test").toFile()
+        val keyFile = File(directory, "peer.p12")
+        val password = "test-only"
+        val receivedTicket = AtomicReference<String?>(null)
+        try {
+            val keygen = ProcessBuilder(
+                File(System.getProperty("java.home"), "bin/keytool").absolutePath,
+                "-genkeypair", "-alias", "peer", "-keyalg", "EC", "-dname", "CN=amber-test-peer",
+                "-keystore", keyFile.absolutePath, "-storetype", "PKCS12",
+                "-storepass", password, "-validity", "1",
+            ).redirectErrorStream(true).start()
+            assertTrue("keytool timed out", keygen.waitFor(15, TimeUnit.SECONDS))
+            assertEquals(keygen.inputStream.bufferedReader().readText(), 0, keygen.exitValue())
+            val store = KeyStore.getInstance("PKCS12").apply {
+                keyFile.inputStream().use { load(it, password.toCharArray()) }
+            }
+            val keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(store, password.toCharArray())
+            }
+            val tls = SSLContext.getInstance("TLS").apply { init(keyManagers.keyManagers, null, null) }
+            val certSpki = store.getCertificate("peer").publicKey.encoded
+            val goodPin = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(certSpki))
+            val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.httpsConfigurator = HttpsConfigurator(tls)
+            server.createContext("/lan/v1/screen/ticket") { exchange ->
+                receivedTicket.set(exchange.requestHeaders.getFirst(LanAccelClient.HEADER_LAN_TICKET))
+                val frame = byteArrayOf(1, 2, 3)
+                exchange.sendResponseHeaders(200, frame.size.toLong())
+                exchange.responseBody.use { it.write(frame) }
+            }
+            server.start()
+            try {
+                val ticket = LanTicketResponse(
+                    ticketId = "ticket",
+                    secret = "test-secret",
+                    lanAccel = LanAccelInfo(
+                        enabled = true,
+                        addresses = listOf("127.0.0.1"),
+                        port = server.address.port,
+                        spkiFingerprint = goodPin,
+                    ),
+                )
+                val wrongPin = Base64.getEncoder().encodeToString(ByteArray(32))
+                val client = LanAccelClient()
+                val wrongTicket = ticket.copy(lanAccel = ticket.lanAccel!!.copy(spkiFingerprint = wrongPin))
+                assertNull(client.fetchScreenFrame(wrongTicket))
+                assertNull(receivedTicket.get())
+                assertEquals(listOf<Byte>(1, 2, 3), client.fetchScreenFrame(ticket)?.toList())
+                assertEquals("ticket.test-secret", receivedTicket.get())
+            } finally {
+                server.stop(0)
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun dLiteToolSpecsAndFLiteScreenRecordConsentBudgetAndToolWork() = runBlocking {
         // 1) F-lite consent & D-lite toolSpecs
         val consentWithRecord = DeviceToolConsentState(enabled = true, virtualScreen = true, screenRecord = true)
@@ -494,7 +650,7 @@ class CrossDevicePhase2Test {
                         DeviceToolContract.STATUS_OK,
                         buildJsonObject {
                             put("relayId", "rly-vid-1")
-                            put("posterRelayId", "rly-poster-1")
+                            put("posterRef", "rly-poster-1")
                             put("durationMs", seconds * 1_000L)
                             put("sizeBytes", 1_024_000L)
                         },
@@ -511,12 +667,19 @@ class CrossDevicePhase2Test {
         ).toByteArray(Charsets.UTF_8).size
         assertTrue("toolSpecs must stay under 16 KiB", specsJsonBytes <= DeviceToolContract.MAX_TOOL_SPECS_BYTES)
 
-        // Clamp seconds > 30 down to 30
-        val execResp = executor.execute(
-            DeviceCallPollItem(callId = "c-rec", tool = DeviceToolContract.TOOL_SCREEN_RECORD, args = buildJsonObject { put("seconds", 99) }),
+        val badCall = DeviceCallPollItem(
+            callId = "c-rec",
+            tool = DeviceToolContract.TOOL_SCREEN_RECORD,
+            args = buildJsonObject { put("seconds", 99); put("targetDeviceId", "source-device") },
         )
+        assertEquals(DeviceToolContract.STATUS_ERROR, executor.execute(badCall).status)
+        assertEquals(0, recordCalled.get())
+        val recordingArgs = buildJsonObject { put("seconds", 30); put("targetDeviceId", "source-device") }
+        val execResp = executor.execute(badCall.copy(args = recordingArgs)) { error("fake delegate returns a relay ID") }
         assertEquals(DeviceToolContract.STATUS_OK, execResp.status)
         assertEquals(30, recordCalled.get())
+        assertEquals("rly-poster-1", execResp.result.jsonObject["posterRef"]?.jsonPrimitive?.content)
+        assertEquals("video", RelayContract.normalizeKind(RelayContract.KIND_VIDEO))
 
         // 2) VirtualDisplayScreenRecorder bitrate budget strictly under 8 MiB
         val profile30 = VirtualDisplayScreenRecorder.computeProfile(1080, 2400, requestedSeconds = 99)

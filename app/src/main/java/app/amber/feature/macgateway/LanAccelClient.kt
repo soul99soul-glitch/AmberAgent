@@ -7,6 +7,7 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import kotlin.time.TimeSource
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.Dispatchers
@@ -31,9 +32,11 @@ class LanAccelClient(
     private val scheme: String = "https",
     private val connectTimeoutMs: Long = LanAccelScope.CONNECT_TIMEOUT_MS,
 ) {
+    private val connectBudgetMs = connectTimeoutMs.coerceIn(100L, LanAccelScope.CONNECT_TIMEOUT_MS)
+
     private fun buildClient(spkiFingerprint: String, readTimeoutSeconds: Long): OkHttpClient {
         val builder = OkHttpClient.Builder()
-            .connectTimeout(connectTimeoutMs.coerceIn(100L, LanAccelScope.CONNECT_TIMEOUT_MS), TimeUnit.MILLISECONDS)
+            .connectTimeout(connectBudgetMs, TimeUnit.MILLISECONDS)
             .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
             .writeTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false)
@@ -81,7 +84,10 @@ class LanAccelClient(
         val ticketHeader = "${ticket.ticketId}.${ticket.secret}"
         val mediaType = mimeType.ifBlank { "application/octet-stream" }.toMediaTypeOrNull()
 
+        val started = TimeSource.Monotonic.markNow()
         for (addr in lan.addresses) {
+            val remainingMs = connectBudgetMs - started.elapsedNow().inWholeMilliseconds
+            if (remainingMs <= 0) break
             val url = runCatching {
                 HttpUrl.Builder()
                     .scheme(scheme)
@@ -97,7 +103,8 @@ class LanAccelClient(
                 .put(file.asRequestBody(mediaType))
                 .build()
             try {
-                http.newCall(request).execute().use { response ->
+                http.newBuilder().connectTimeout(remainingMs, TimeUnit.MILLISECONDS).build()
+                    .newCall(request).execute().use { response ->
                     if (response.isSuccessful) return@withContext true
                     if (response.code == 401 || response.code == 410) return@withContext false
                 }
@@ -124,7 +131,10 @@ class LanAccelClient(
         val http = buildClient(lan.spkiFingerprint, readTimeoutSeconds = 60L)
         val ticketHeader = "${ticket.ticketId}.${ticket.secret}"
 
+        val started = TimeSource.Monotonic.markNow()
         for (addr in lan.addresses) {
+            val remainingMs = connectBudgetMs - started.elapsedNow().inWholeMilliseconds
+            if (remainingMs <= 0) break
             val url = runCatching {
                 HttpUrl.Builder()
                     .scheme(scheme)
@@ -140,7 +150,8 @@ class LanAccelClient(
                 .get()
                 .build()
             try {
-                http.newCall(request).execute().use { response ->
+                http.newBuilder().connectTimeout(remainingMs, TimeUnit.MILLISECONDS).build()
+                    .newCall(request).execute().use { response ->
                     if (response.code == 401 || response.code == 410) return@withContext false
                     if (!response.isSuccessful) return@use
                     val body = response.body
@@ -195,7 +206,10 @@ class LanAccelClient(
         val ticketHeader = "${ticket.ticketId}.${ticket.secret}"
         val clampedEdge = maxEdgePx.coerceIn(256, 2048)
 
+        val started = TimeSource.Monotonic.markNow()
         for (addr in lan.addresses) {
+            val remainingMs = connectBudgetMs - started.elapsedNow().inWholeMilliseconds
+            if (remainingMs <= 0) break
             val url = runCatching {
                 HttpUrl.Builder()
                     .scheme(scheme)
@@ -212,7 +226,8 @@ class LanAccelClient(
                 .get()
                 .build()
             try {
-                http.newCall(request).execute().use { response ->
+                http.newBuilder().callTimeout(remainingMs, TimeUnit.MILLISECONDS).build()
+                    .newCall(request).execute().use { response ->
                     if (response.code == 401 || response.code == 410) return@withContext null
                     if (!response.isSuccessful) return@use
                     val body = response.body

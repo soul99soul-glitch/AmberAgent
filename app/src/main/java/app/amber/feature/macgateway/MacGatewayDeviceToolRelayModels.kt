@@ -100,7 +100,9 @@ object RelayContract {
     const val KIND_IMAGE = "image"
     const val KIND_FILE = "file"
 
-    val ALLOWED_KINDS: Set<String> = setOf(KIND_CLIPBOARD, KIND_IMAGE, KIND_FILE)
+    const val KIND_VIDEO = "video"
+
+    val ALLOWED_KINDS: Set<String> = setOf(KIND_CLIPBOARD, KIND_IMAGE, KIND_FILE, KIND_VIDEO)
     val ALLOWED_PLATFORMS: Set<String> = setOf("ios", "macos", "android", "harmony")
 
     fun normalizeKind(raw: String): String {

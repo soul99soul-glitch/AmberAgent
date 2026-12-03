@@ -206,23 +206,19 @@ class AndroidDeviceToolExecutor(
                         )
                     }
                     DeviceToolContract.TOOL_SCREEN_RECORD -> {
-                        val seconds = (item.args.int("seconds") ?: DeviceToolContract.DEFAULT_SCREEN_RECORD_SECONDS)
-                            .coerceIn(DeviceToolContract.MIN_SCREEN_RECORD_SECONDS, DeviceToolContract.MAX_SCREEN_RECORD_SECONDS)
+                        val seconds = item.args.int("seconds") ?: DeviceToolContract.DEFAULT_SCREEN_RECORD_SECONDS
+                        if (seconds !in DeviceToolContract.MIN_SCREEN_RECORD_SECONDS..DeviceToolContract.MAX_SCREEN_RECORD_SECONDS) {
+                            return@withTimeoutOrNull errorOutcome("invalid_recording_duration")
+                        }
                         val recipient = item.args.string("targetDeviceId")?.takeIf { it.isNotBlank() }
-                        val recordRelayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? =
-                            authorizedUploader?.let { uploader ->
-                                if (recipient != null) {
-                                    { request -> uploader(request.copy(targetDeviceId = recipient)) }
-                                } else {
-                                    uploader
-                                }
-                            }
+                            ?: return@withTimeoutOrNull errorOutcome("recording_destination_missing")
+                        val uploader = authorizedUploader ?: return@withTimeoutOrNull errorOutcome("relay_uploader_unavailable")
                         delegate.virtualScreenRecord(
                             runId = (item.args.string("runId") ?: item.args.string("run_id"))?.trim(),
                             displayId = item.args.int("displayId"),
                             seconds = seconds,
-                            timeoutMs = maxOf(budget, (seconds + 10) * 1_000L).coerceAtMost(45_000L),
-                            relayUploader = recordRelayUploader,
+                            timeoutMs = budget,
+                            relayUploader = { request -> uploader(request.copy(targetDeviceId = recipient)) },
                         )
                     }
                     DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> {
@@ -852,7 +848,7 @@ class SystemAndroidDeviceToolDelegate(
             )
             val videoRelay = uploader(
                 RelayItemCreateRequest(
-                    kind = RelayContract.KIND_FILE,
+                    kind = RelayContract.KIND_VIDEO,
                     mimeType = data.mimeType,
                     filename = data.filename,
                     dataBase64 = Base64.getEncoder().encodeToString(videoBytes),
@@ -874,7 +870,7 @@ class SystemAndroidDeviceToolDelegate(
                 DeviceToolContract.STATUS_OK,
                 buildJsonObject {
                     put("relayId", videoRelay.id)
-                    posterRelay?.let { put("posterRelayId", it.id) }
+                    posterRelay?.let { put("posterRef", it.id) }
                     put("durationMs", data.durationMs)
                     put("sizeBytes", data.sizeBytes)
                     put("width", data.width)

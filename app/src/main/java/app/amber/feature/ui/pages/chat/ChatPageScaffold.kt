@@ -563,14 +563,14 @@ internal fun ChatPageScaffold(
             var firstTick = true
             while (true) {
                 if (firstTick || macGatewayRepository.shouldFallbackInboxPoll()) {
-                    firstTick = false
                     try {
-                        macGatewayRepository.pollAllCrossDeviceInboxes()
+                        macGatewayRepository.pollAllCrossDeviceInboxes(fallbackOnly = !firstTick)
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
                         android.util.Log.w("CrossDeviceInbox", "Could not refresh the chat inbox", error)
                     }
+                    firstTick = false
                 }
                 delay(app.amber.feature.macgateway.CrossDeviceUnifiedContract.FOREGROUND_INBOX_POLL_INTERVAL_MS)
             }
@@ -589,15 +589,6 @@ internal fun ChatPageScaffold(
                 handoffs = crossDeviceHandoffs,
                 relayItems = incomingRelayItems,
             )
-        }
-    }
-    // Phase 2 §4.2: upsert cloud-driven `orchestration.step_updated` SSE cards in-place.
-    LaunchedEffect(macGatewayRepository, conversationStore, conversation.id) {
-        macGatewayRepository.incomingOrchestrationUpdates.collect { (targetConvIdStr, card) ->
-            val targetId = targetConvIdStr?.let { runCatching { kotlin.uuid.Uuid.parse(it) }.getOrNull() }
-                ?.takeIf { conversationStore.existsConversation(it) }
-                ?: conversation.id
-            runCatching { conversationStore.upsertCrossDeviceCard(targetId, card) }
         }
     }
     // Phase 2 §2.2: update materialized approval card status when resolved remotely via SSE.
@@ -967,19 +958,19 @@ internal fun ChatPageScaffold(
                 val downloaded = item.resolvedMessages()
                     .flatMap { it.attachments }
                     .distinctBy { it.relayId }
-                    .mapNotNull { ref ->
-                        runCatching {
-                            val (file, name, mime) = downloadCrossDeviceFile(
-                                ref.relayId, ref.name.orEmpty(), ref.mimeType, destinationId, source, entry.connectionGeneration,
-                            ) ?: return@runCatching null
-                            Triple(android.net.Uri.fromFile(file).toString(), name, mime)
-                        }.getOrNull()
+                    .map { ref ->
+                        val (file, name, mime) = checkNotNull(downloadCrossDeviceFile(
+                            ref.relayId, ref.name.orEmpty(), ref.mimeType, destinationId, source, entry.connectionGeneration,
+                        ))
+                        Triple(android.net.Uri.fromFile(file).toString(), name, mime)
                     }
                 val resultCard = app.amber.feature.macgateway.CrossDeviceInboxCardProjector.returnResultHandoffCard(
                     entry = entry,
                     downloadedAttachments = downloaded,
                 )
-                conversationStore.upsertCrossDeviceCard(destinationId, resultCard)
+                val persisted = conversationStore.upsertCrossDeviceCard(destinationId, resultCard) ||
+                    conversationStore.findCrossDeviceCard(destinationId, resultCard.cardId) == resultCard
+                if (!persisted) return@forEach
                 macGatewayRepository.dismissHandoff(entry)
                 val sourceLabel = item.sourceLabel()
                 if (!targetExists && requestedConvId != null) {

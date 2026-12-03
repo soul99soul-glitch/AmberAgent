@@ -47,11 +47,17 @@ import app.amber.feature.workspace.WorkspaceManager
 import java.io.File
 import java.util.Base64
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -94,6 +100,7 @@ interface CrossDeviceToolGateway {
     fun localCapabilities(): List<String>
 
     fun cachedOnlineDevices(): List<DeviceCapabilitiesSnapshot> = emptyList()
+    fun observeCallApproval(callId: String): Flow<Boolean> = emptyFlow()
     suspend fun requestLanTicket(targetDeviceId: String, request: LanTicketRequest): LanTicketResponse? = null
     suspend fun lanUploadFile(ticket: LanTicketResponse, file: File, mimeType: String): Boolean = false
     suspend fun lanFetchScreenFrame(ticket: LanTicketResponse, maxEdgePx: Int): ByteArray? = null
@@ -118,6 +125,11 @@ internal class MacGatewayCrossDeviceToolGateway(
     private fun primarySlot(): MacGatewayRepository =
         cloudSlot().takeIf { it.state.value.connection != null }
             ?: error("跨设备接力、看屏和快传需要连接 Amber 云端。")
+
+    override fun observeCallApproval(callId: String): Flow<Boolean> =
+        repository.crossDeviceApprovals.map { entries ->
+            entries.any { it.slotRole == GatewayEndpointRole.CLOUD && it.item.toolCallId == callId }
+        }
 
     override fun cachedOnlineDevices(): List<DeviceCapabilitiesSnapshot> =
         cloudSlot().deviceToolLoopState.value.pairedDevices.filter { it.live }
@@ -246,7 +258,13 @@ internal class MacGatewayCrossDeviceToolGateway(
                     targetLabel = targetLabel,
                     summary = body.lineSequence().firstOrNull()?.take(240)?.takeIf { it.isNotBlank() }
                         ?: if (cardStatus == CrossDeviceUnifiedContract.CARD_STATUS_DONE) "${targetLabel}已完成任务" else "已交给${targetLabel}执行",
-                    detailText = body.ifBlank { "${targetLabel}处理状态：${cardStatus}" },
+                    detailText = body.ifBlank {
+                        when (cardStatus) {
+                            CrossDeviceUnifiedContract.CARD_STATUS_DONE -> "${targetLabel}已完成任务"
+                            CrossDeviceUnifiedContract.CARD_STATUS_RUNNING -> "${targetLabel}正在处理"
+                            else -> "${targetLabel}未能完成任务"
+                        }
+                    },
                     hasTimelineResult = false,
                 )
             }
@@ -395,7 +413,7 @@ class CrossDeviceTools(
         val steps: MutableList<OrchestrationStepItem>,
     )
 
-    private val orchestrationStates = ConcurrentHashMap<String, OrchestrationState>()
+    private val unsavedOrchestrationStates = mutableMapOf<String, OrchestrationState>()
 
     private val resolver by lazy {
         workspaceManager?.let { SafeMediaSourceResolver(context, it) }
@@ -536,43 +554,59 @@ class CrossDeviceTools(
 
                 var orchCard: UIMessagePart.CrossDeviceCard? = null
                 val resolvedStepId = stepId ?: "s_${tool}_${nowMs()}"
-                if (orchestrationId != null) {
+                suspend fun showStep(status: String, callId: String? = null, summary: String? = null, relayId: String? = null) {
+                    if (orchestrationId == null) return
                     orchCard = updateOrchestrationStep(
                         conversationId = conversationId,
                         taskId = orchestrationId,
                         orchestrationTitle = orchestrationTitle,
                         plannedStepsRaw = plannedStepsRaw,
                         stepId = resolvedStepId,
-                        stepTitle = stepTitle ?: "$targetDeviceName · $tool",
+                        stepTitle = stepTitle,
                         targetDeviceId = deviceId,
                         targetDeviceName = targetDeviceName,
                         tool = tool,
-                        stepStatus = CrossDeviceUnifiedContract.ORCH_STEP_RUNNING,
-                        callId = null,
-                        outputSummary = null,
-                        relayId = null,
-                        finalSummary = null,
+                        stepStatus = status,
+                        callId = callId,
+                        outputSummary = summary,
+                        relayId = relayId,
+                        finalSummary = finalSummary.takeIf { status == CrossDeviceUnifiedContract.ORCH_STEP_DONE },
                     )
                 }
+                showStep(CrossDeviceUnifiedContract.ORCH_STEP_RUNNING)
 
                 val response = try {
-                    var current = gateway.createDeviceCall(
+                    val created = gateway.createDeviceCall(
                         targetDeviceId = deviceId,
                         request = DeviceCallCreateRequest(
                             tool = tool,
                             arguments = arguments,
-                            waitSeconds = 20,
+                            waitSeconds = if (orchestrationId == null) 20 else 0,
                             conversationId = conversationId?.toString(),
                         ),
                     )
-                    for (attempt in 1..3) {
-                        if (current.status != CrossDeviceUnifiedContract.CALL_STATUS_PENDING || current.callId.isBlank()) {
-                            break
+                    if (orchestrationId == null || created.callId.isBlank() ||
+                        created.status != CrossDeviceUnifiedContract.CALL_STATUS_PENDING
+                    ) {
+                        awaitDeviceCall(created)
+                    } else {
+                        coroutineScope {
+                            val approvalWatcher = launch {
+                                gateway.observeCallApproval(created.callId).collect { waiting ->
+                                    showStep(
+                                        if (waiting) CrossDeviceUnifiedContract.ORCH_STEP_WAITING_APPROVAL
+                                        else CrossDeviceUnifiedContract.ORCH_STEP_RUNNING,
+                                        created.callId,
+                                    )
+                                }
+                            }
+                            try {
+                                awaitDeviceCall(created)
+                            } finally {
+                                approvalWatcher.cancel()
+                            }
                         }
-                        delay(1_500L)
-                        current = gateway.getDeviceCall(current.callId)
                     }
-                    current
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -588,35 +622,17 @@ class CrossDeviceTools(
                     )
                 }
 
-                if (orchestrationId != null) {
-                    val resultObj = response.result as? JsonObject
-                    val outputSummary = resultObj?.get("summary")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                        ?: resultObj?.get("text")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                        ?: response.error?.message?.takeIf { it.isNotBlank() }
-                        ?: if (response.status == CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED) "已完成" else "执行未完成"
-                    val relayId = resultObj?.get("relayId")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                    val nextStepStatus = when (response.status.lowercase()) {
-                        CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED -> CrossDeviceUnifiedContract.ORCH_STEP_DONE
-                        CrossDeviceUnifiedContract.CALL_STATUS_PENDING -> CrossDeviceUnifiedContract.ORCH_STEP_RUNNING
-                        else -> CrossDeviceUnifiedContract.ORCH_STEP_FAILED
-                    }
-                    orchCard = updateOrchestrationStep(
-                        conversationId = conversationId,
-                        taskId = orchestrationId,
-                        orchestrationTitle = orchestrationTitle,
-                        plannedStepsRaw = null,
-                        stepId = resolvedStepId,
-                        stepTitle = stepTitle ?: "$targetDeviceName · $tool",
-                        targetDeviceId = deviceId,
-                        targetDeviceName = targetDeviceName,
-                        tool = tool,
-                        stepStatus = nextStepStatus,
-                        callId = response.callId.takeIf { it.isNotBlank() },
-                        outputSummary = outputSummary.take(240),
-                        relayId = relayId,
-                        finalSummary = finalSummary,
-                    )
-                }
+                val resultObj = response.result as? JsonObject
+                val succeeded = response.status == CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED
+                val outputSummary = resultObj?.get("summary")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                    ?: resultObj?.get("text")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                    ?: if (succeeded) "已完成" else "设备未能完成这一步"
+                showStep(
+                    if (succeeded) CrossDeviceUnifiedContract.ORCH_STEP_DONE else CrossDeviceUnifiedContract.ORCH_STEP_FAILED,
+                    response.callId.takeIf { it.isNotBlank() },
+                    outputSummary.take(240),
+                    (resultObj?.get("relayId") as? JsonPrimitive)?.contentOrNull,
+                )
 
                 val json = buildJsonObject {
                     put("callId", response.callId)
@@ -637,7 +653,7 @@ class CrossDeviceTools(
                 buildList {
                     // Only return inline card when conversationStore didn't persist in-place (e.g. unit tests without store).
                     if (orchCard != null && (conversationId == null || conversationStore == null)) {
-                        add(orchCard)
+                        orchCard?.let { add(it) }
                     }
                     add(UIMessagePart.Text(json.toString()))
                 }
@@ -651,7 +667,7 @@ class CrossDeviceTools(
         orchestrationTitle: String?,
         plannedStepsRaw: JsonArray?,
         stepId: String,
-        stepTitle: String,
+        stepTitle: String?,
         targetDeviceId: String,
         targetDeviceName: String,
         tool: String,
@@ -661,14 +677,24 @@ class CrossDeviceTools(
         relayId: String?,
         finalSummary: String?,
     ): UIMessagePart.CrossDeviceCard {
-        val state = orchestrationStates.computeIfAbsent(taskId) {
-            val initialSteps = parsePlannedSteps(plannedStepsRaw).toMutableList()
-            OrchestrationState(
+        val savedCard = if (conversationId != null && conversationStore != null) {
+            conversationStore.findCrossDeviceCard(conversationId, orchestrationCardId(taskId))
+        } else null
+        val state = if (savedCard != null) {
+            OrchestrationState(taskId, savedCard.title, savedCard.createdAt, parsePlannedSteps(
+                savedCard.payload["steps"] as? JsonArray,
+            ).toMutableList())
+        } else {
+            val initial = OrchestrationState(
                 taskId = taskId,
-                title = orchestrationTitle?.takeIf { it.isNotBlank() } ?: "跨设备编排任务",
+                title = orchestrationTitle?.takeIf { it.isNotBlank() } ?: "跨设备任务",
                 createdAt = nowMs(),
-                steps = initialSteps,
+                steps = parsePlannedSteps(plannedStepsRaw).toMutableList(),
             )
+            if (conversationId != null && conversationStore != null) initial
+            else synchronized(unsavedOrchestrationStates) {
+                unsavedOrchestrationStates.getOrPut(taskId) { initial }
+            }
         }
         val built = synchronized(state) {
             if (plannedStepsRaw != null && state.steps.isEmpty()) {
@@ -678,7 +704,7 @@ class CrossDeviceTools(
             val updatedItem = if (existingIdx >= 0) {
                 val prev = state.steps[existingIdx]
                 prev.copy(
-                    title = stepTitle.ifBlank { prev.title },
+                    title = stepTitle?.takeIf { it.isNotBlank() } ?: prev.title,
                     targetDeviceId = targetDeviceId.ifBlank { prev.targetDeviceId },
                     targetDeviceName = targetDeviceName.ifBlank { prev.targetDeviceName },
                     tool = tool.ifBlank { prev.tool },
@@ -690,7 +716,7 @@ class CrossDeviceTools(
             } else {
                 OrchestrationStepItem(
                     stepId = stepId,
-                    title = stepTitle,
+                    title = stepTitle?.takeIf { it.isNotBlank() } ?: "在 $targetDeviceName 上处理",
                     targetDeviceId = targetDeviceId,
                     targetDeviceName = targetDeviceName,
                     tool = tool,
@@ -701,6 +727,10 @@ class CrossDeviceTools(
                 ).also { state.steps.add(it) }
             }
             val stepIndex = state.steps.indexOfFirst { it.stepId == updatedItem.stepId }.coerceAtLeast(0)
+            val completed = state.steps.all { step ->
+                step.status == CrossDeviceUnifiedContract.ORCH_STEP_DONE ||
+                    step.status == CrossDeviceUnifiedContract.ORCH_STEP_SKIPPED
+            }
             buildOrchestrationCard(
                 taskId = state.taskId,
                 title = orchestrationTitle?.takeIf { it.isNotBlank() } ?: state.title,
@@ -709,13 +739,32 @@ class CrossDeviceTools(
                 createdAt = state.createdAt,
                 currentStepIndex = stepIndex,
                 steps = state.steps.toList(),
-                finalSummary = finalSummary,
+                finalSummary = finalSummary.takeIf { completed },
+                finalAttachments = if (completed) state.steps.mapNotNull { step ->
+                    step.relayId?.let { app.amber.feature.macgateway.HandoffAttachmentRef(it, "application/octet-stream") }
+                }.distinctBy { it.relayId } else emptyList(),
             )
         }
         if (conversationId != null && conversationStore != null) {
             conversationStore.upsertCrossDeviceCard(conversationId, built)
         }
         return built
+    }
+
+    private suspend fun awaitDeviceCall(created: DeviceCallStatusResponse): DeviceCallStatusResponse {
+        var current = created
+        if (current.callId.isBlank() || current.status != CrossDeviceUnifiedContract.CALL_STATUS_PENDING) return current
+        // The cloud mailbox can wait for approval and execution for up to 60 seconds.
+        return withTimeoutOrNull(62_000L) {
+            while (current.status == CrossDeviceUnifiedContract.CALL_STATUS_PENDING) {
+                delay(1_500L)
+                current = gateway.getDeviceCall(created.callId)
+            }
+            current
+        } ?: current.copy(
+            status = CrossDeviceUnifiedContract.CALL_STATUS_FAILED,
+            error = DeviceCallError("device_timeout", "目标设备在规定时间内未返回结果"),
+        )
     }
 
     private fun createDeviceScreenRecordTool(conversationId: Uuid?): Tool = Tool(
@@ -728,6 +777,9 @@ class CrossDeviceTools(
                     put("seconds", buildJsonObject {
                         put("type", "integer")
                         put("description", "Clip duration in seconds (1-30, default 10).")
+                        put("minimum", DeviceToolContract.MIN_SCREEN_RECORD_SECONDS)
+                        put("maximum", DeviceToolContract.MAX_SCREEN_RECORD_SECONDS)
+                        put("default", DeviceToolContract.DEFAULT_SCREEN_RECORD_SECONDS)
                     })
                 },
             )
@@ -738,12 +790,12 @@ class CrossDeviceTools(
         execute = { input ->
             trackTool(TOOL_DEVICE_SCREEN_RECORD, "录制设备屏幕") {
                 val deviceId = input.optString("deviceId")
-                val rawSeconds = (input.jsonObject["seconds"] as? JsonPrimitive)?.intOrNull
-                    ?: DeviceToolContract.DEFAULT_SCREEN_RECORD_SECONDS
-                val seconds = rawSeconds.coerceIn(
-                    DeviceToolContract.MIN_SCREEN_RECORD_SECONDS,
-                    DeviceToolContract.MAX_SCREEN_RECORD_SECONDS,
-                )
+                val rawSeconds = input.jsonObject["seconds"]
+                val seconds = if (rawSeconds == null) DeviceToolContract.DEFAULT_SCREEN_RECORD_SECONDS
+                    else (rawSeconds as? JsonPrimitive)?.intOrNull
+                if (seconds == null || seconds !in DeviceToolContract.MIN_SCREEN_RECORD_SECONDS..DeviceToolContract.MAX_SCREEN_RECORD_SECONDS) {
+                    return@trackTool listOf(UIMessagePart.Text("录屏时长必须为 1–30 秒"))
+                }
                 if (deviceId == null) {
                     recordLocalVirtualScreen(seconds, conversationId)
                 } else {
@@ -850,26 +902,17 @@ class CrossDeviceTools(
         conversationId: Uuid?,
     ): List<UIMessagePart> {
         val response = try {
-            var current = gateway.createDeviceCall(
-                targetDeviceId = deviceId,
-                request = DeviceCallCreateRequest(
-                    tool = DeviceToolContract.TOOL_SCREEN_RECORD,
-                    arguments = buildJsonObject {
-                        put("seconds", seconds)
-                        put("targetDeviceId", gateway.localDeviceId())
-                    },
-                    waitSeconds = CrossDeviceUnifiedContract.MAX_DEVICE_CALL_WAIT_SECONDS,
-                    conversationId = conversationId?.toString(),
+            awaitDeviceCall(
+                gateway.createDeviceCall(
+                    targetDeviceId = deviceId,
+                    request = DeviceCallCreateRequest(
+                        tool = DeviceToolContract.TOOL_SCREEN_RECORD,
+                        arguments = buildJsonObject { put("seconds", seconds) },
+                        waitSeconds = 0,
+                        conversationId = conversationId?.toString(),
+                    ),
                 ),
             )
-            for (attempt in 1..10) {
-                if (current.status != CrossDeviceUnifiedContract.CALL_STATUS_PENDING || current.callId.isBlank()) {
-                    break
-                }
-                delay(2_000L)
-                current = gateway.getDeviceCall(current.callId)
-            }
-            current
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -906,7 +949,8 @@ class CrossDeviceTools(
             mimeType = detail.mimeType.ifBlank { "video/mp4" },
             conversationId = conversationId,
         )
-        val posterRelayId = resultObj["posterRelayId"]?.let { (it as? JsonPrimitive)?.contentOrNull }?.takeIf { it.isNotBlank() }
+        val posterRelayId = ((resultObj["posterRef"] ?: resultObj["posterRelayId"]) as? JsonPrimitive)
+            ?.contentOrNull?.takeIf { it.isNotBlank() }
         val savedPoster = posterRelayId?.let { pId ->
             runCatching {
                 val pDetail = gateway.getRelayItem(pId)
@@ -1329,7 +1373,7 @@ class CrossDeviceTools(
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
-                    put("deviceId", strProp("Optional target deviceId. Omit to auto-pick origin device for return_result or allow any paired device for continue."))
+                    put("deviceId", strProp("Target deviceId from device_list. May be omitted when returning to the origin or when exactly one other device is online."))
                     put("kind", enumProp("Handoff direction: 'continue' (default) or 'return_result'.", listOf(CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE, CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT)))
                     put("targetConversationId", strProp("Optional original conversationId when kind='return_result'."))
                     put("pendingTask", strProp("Optional description of unfinished work or concise result note."))
@@ -1345,7 +1389,12 @@ class CrossDeviceTools(
                     HandoffOriginStore.get(context, conversationId.toString())
                 } else null
                 val deviceId = input.optString("deviceId") ?: origin?.sourceDeviceId
+                    ?: gateway.listDevices().filter { it.live && it.deviceId != gateway.localDeviceId() }.singleOrNull()?.deviceId
+                    ?: return@trackTool listOf(UIMessagePart.Text("请先选择接力目标设备"))
                 val targetConversationId = input.optString("targetConversationId") ?: origin?.sourceConversationId
+                if (kind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT && targetConversationId.isNullOrBlank()) {
+                    return@trackTool listOf(UIMessagePart.Text("找不到这次接力的原会话"))
+                }
                 val pendingTask = input.optString("pendingTask")
                 val conversation = conversationId?.let { conversationStore?.getConversationFlowOrNull(it)?.value }
                 val targetName = origin?.sourceDeviceName?.takeIf { deviceId == origin.sourceDeviceId && it.isNotBlank() }
@@ -1649,9 +1698,15 @@ class CrossDeviceTools(
                     tool = (obj["tool"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
                     status = (obj["status"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                         ?: CrossDeviceUnifiedContract.ORCH_STEP_PENDING,
+                    callId = (obj["callId"] as? JsonPrimitive)?.contentOrNull,
+                    outputSummary = (obj["outputSummary"] as? JsonPrimitive)?.contentOrNull,
+                    relayId = (obj["relayId"] as? JsonPrimitive)?.contentOrNull,
                 )
             }
         }
+
+        private fun orchestrationCardId(taskId: String): String =
+            if (taskId.startsWith("orch:")) taskId else "orch:$taskId"
 
         /**
          * Builds a Contract §4.2 `crossDeviceCard(kind="orchestration")` reflecting all step statuses.
@@ -1726,7 +1781,7 @@ class CrossDeviceTools(
             }
             return UIMessagePart.CrossDeviceCard(
                 kind = CrossDeviceUnifiedContract.CARD_KIND_ORCHESTRATION,
-                cardId = if (taskId.startsWith("orch:")) taskId else "orch:$taskId",
+                cardId = orchestrationCardId(taskId),
                 sourceDeviceId = sourceDeviceId,
                 sourceDeviceName = sourceDeviceName,
                 title = title,

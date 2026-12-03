@@ -36,6 +36,8 @@ internal val GatewayEndpointRole.defaultOriginLedgerId: String
 interface CloudDialogueTimelineSink {
     fun scopedToHost(hostRole: GatewayEndpointRole): CloudDialogueTimelineSink = this
 
+    suspend fun upsertOrchestrationCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) = Unit
+
     suspend fun appendUserMessage(
         conversationId: String,
         text: String,
@@ -251,6 +253,13 @@ class ConversationStoreCloudDialogueSink(
 
     override fun scopedToGateway(gatewayId: String): RichCloudDialogueTimelineSink =
         ConversationStoreCloudDialogueSink(conversationStore, hostRole, gatewayId)
+
+    override suspend fun upsertOrchestrationCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) {
+        val localId = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
+        if (conversationStore.existsConversation(localId)) {
+            conversationStore.upsertCrossDeviceCard(localId, card, hostSource = hostRole.dialogueSourceKey)
+        }
+    }
 
     private val hostSourceAnnotations: List<UIMessageAnnotation>
         get() = listOf(UIMessageAnnotation.DialogueHostSource(hostRole.dialogueSourceKey))

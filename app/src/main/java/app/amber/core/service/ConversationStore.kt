@@ -508,6 +508,20 @@ class ConversationStore(
 
     private val crossDeviceCardWriteMutex = Mutex()
 
+    private fun crossDeviceCardNodeId(cardId: String): Uuid =
+        Uuid.parse(java.util.UUID.nameUUIDFromBytes("crossDeviceCard:$cardId".toByteArray(Charsets.UTF_8)).toString())
+
+    internal suspend fun findCrossDeviceCard(conversationId: Uuid, cardId: String): app.amber.ai.ui.UIMessagePart.CrossDeviceCard? {
+        val nodeId = crossDeviceCardNodeId(cardId)
+        ensureInitialized(conversationId)
+        val node = session(conversationId).state.value.messageNodes.firstOrNull { it.id == nodeId }
+            ?: conversationRepo.getConversationNodeIndex(conversationId, nodeId.toString())?.let { index ->
+                conversationRepo.getConversationNodeRange(conversationId, index, index).singleOrNull()
+            }
+        return node?.currentMessage?.parts?.filterIsInstance<app.amber.ai.ui.UIMessagePart.CrossDeviceCard>()
+            ?.firstOrNull { it.cardId == cardId }
+    }
+
     /**
      * Persists a [app.amber.ai.ui.UIMessagePart.CrossDeviceCard] into [conversationId], deduplicating
      * by `card.cardId`. If a card with the same `cardId` already exists in the conversation, updates
@@ -549,12 +563,20 @@ class ConversationStore(
                 if (!changed) return@withConversationWrite false
                 patched
             } else {
-                val deterministicId = Uuid.parse(
-                    java.util.UUID.nameUUIDFromBytes("crossDeviceCard:${card.cardId}".toByteArray(Charsets.UTF_8)).toString(),
-                )
-                // Inbox events belong to the first timeline that persisted them, even after a restart
-                // or when the original node is outside the loaded history window.
-                if (conversationRepo.getConversationIdOfNode(deterministicId) != null) return@withConversationWrite false
+                val deterministicId = crossDeviceCardNodeId(card.cardId)
+                val owner = conversationRepo.getConversationIdOfNode(deterministicId)
+                if (owner != null) {
+                    if (owner == conversationId.toString() && card.kind == "orchestration") {
+                        return@withConversationWrite conversationRepo.updateStoredMessageMetadata(conversationId, deterministicId) { message ->
+                            message.copy(parts = message.parts.map { part ->
+                                if (part is app.amber.ai.ui.UIMessagePart.CrossDeviceCard && part.cardId == card.cardId) {
+                                    card.copy(createdAt = part.createdAt)
+                                } else part
+                            })
+                        }
+                    }
+                    return@withConversationWrite false
+                }
                 val annotations = hostSource?.trim()?.lowercase()
                     ?.takeIf { it == "cloud" || it == "mac" }
                     ?.let { listOf(app.amber.ai.ui.UIMessageAnnotation.DialogueHostSource(it)) }

@@ -12,9 +12,13 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -1272,7 +1276,7 @@ class MacGatewayClient(
                 .port(port)
                 .addPathSegments("v2/events/stream")
                 .apply {
-                    after?.takeIf { it > 0L }?.let { addQueryParameter("after", it.toString()) }
+                    after?.takeIf { it >= 0L }?.let { addQueryParameter("after", it.toString()) }
                     topics?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
                         ?.let { addQueryParameter("topics", it.joinToString(",")) }
                     addQueryParameter("deviceState", CrossDeviceWave2Contract.normalizeForegroundState(deviceState))
@@ -1285,65 +1289,75 @@ class MacGatewayClient(
                 .header("Cache-Control", "no-cache")
                 .apply {
                     token?.let { header("Authorization", "Bearer $it") }
-                    after?.takeIf { it > 0L }?.let { header("Last-Event-ID", it.toString()) }
+                    after?.takeIf { it >= 0L }?.let { header("Last-Event-ID", it.toString()) }
                 }
                 .build()
             val call = eventStreamHttp.newCall(request)
-            val cancelHandle = currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
-                if (cause != null) call.cancel()
-            }
-            val response = try {
-                suspendCancellableCoroutine<Response> { cont ->
-                    cont.invokeOnCancellation { call.cancel() }
-                    call.enqueue(object : Callback {
-                        override fun onFailure(call: Call, e: IOException) {
-                            if (cont.isActive) cont.resumeWithException(e)
-                        }
-
-                        override fun onResponse(call: Call, response: Response) {
-                            if (cont.isActive) cont.resume(response) else response.close()
-                        }
-                    })
-                }
-            } catch (error: IOException) {
-                cancelHandle?.dispose()
-                if (generateSequence<Throwable>(error) { it.cause }.any { it is PinMismatchException }) sawPinMismatch = true
-                continue
-            } catch (other: Throwable) {
-                cancelHandle?.dispose()
-                throw other
-            }
-            preferredAddress = address
-            try {
-                response.use { resp ->
-                    val code = resp.code
-                    if (code !in 200..299) {
-                        val text = runCatching { resp.body.string() }.getOrDefault("")
-                        val errorJson = runCatching { MacGatewayJson.parseToJsonElement(text).jsonObject }.getOrNull()
-                        val errorMessage = (errorJson?.get("error") as? JsonPrimitive)?.content
-                        when (code) {
-                            401 -> throw MacGatewayException.Unauthorized()
-                            403 -> throw MacGatewayException.Forbidden(errorMessage ?: "HTTP 403")
-                            404 -> throw MacGatewayException.NotFound(errorMessage ?: "HTTP 404")
-                            else -> throw MacGatewayException.Server(errorMessage ?: "HTTP $code", statusCode = code)
-                        }
+            val streamed = coroutineScope {
+                // The blocking read cannot finish its parent job on its own after cancellation.
+                val cancelCall = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        call.cancel()
                     }
-                    onConnected()
-                    val reader = resp.body.charStream().buffered()
-                    SseFrameParser.readStream(
-                        reader = reader,
-                        onEvent = { envelope ->
+                }
+                try {
+                    val response = try {
+                        call.awaitEventStreamResponse()
+                    } catch (error: IOException) {
+                        if (generateSequence<Throwable>(error) { it.cause }.any { it is PinMismatchException }) {
+                            sawPinMismatch = true
+                        }
+                        return@coroutineScope false
+                    }
+                    preferredAddress = address
+                    response.use { resp ->
+                        val code = resp.code
+                        if (code !in 200..299) {
+                            val text = resp.body.string()
+                            val errorJson = runCatching { MacGatewayJson.parseToJsonElement(text).jsonObject }.getOrNull()
+                            val errorMessage = (errorJson?.get("error") as? JsonPrimitive)?.content
+                            when (code) {
+                                401 -> throw MacGatewayException.Unauthorized()
+                                403 -> throw MacGatewayException.Forbidden(errorMessage ?: "HTTP 403")
+                                404 -> throw MacGatewayException.NotFound(errorMessage ?: "HTTP 404")
+                                else -> throw MacGatewayException.Server(errorMessage ?: "HTTP $code", statusCode = code)
+                            }
+                        }
+                        if (resp.body.contentType()?.let { it.type == "text" && it.subtype == "event-stream" } != true) {
+                            throw MacGatewayException.NotFound("event_stream_unavailable")
+                        }
+                        onConnected()
+                        SseFrameParser.readStream(resp.body.charStream().buffered(), onEvent = { envelope ->
                             currentCoroutineContext().ensureActive()
                             onEvent(envelope)
-                        },
-                    )
+                        })
+                    }
+                    true
+                } catch (error: IOException) {
+                    currentCoroutineContext().ensureActive()
+                    throw error
+                } finally {
+                    cancelCall.cancel()
                 }
-            } finally {
-                cancelHandle?.dispose()
             }
+            if (!streamed) continue
             return@withContext
         }
         throw if (sawPinMismatch) MacGatewayException.CertificateMismatch() else MacGatewayException.Unreachable()
+    }
+
+    private suspend fun Call.awaitEventStreamResponse(): Response = suspendCancellableCoroutine { continuation ->
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                continuation.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                continuation.resume(response) { _, undelivered, _ -> undelivered.close() }
+            }
+        })
     }
 
     /** `GET /v2/cross-device/inbox?since=<epochMs>` — single-call cross-device inbox poll (contract §2.4). */

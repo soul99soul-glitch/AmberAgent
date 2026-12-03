@@ -4,10 +4,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -103,8 +108,9 @@ class CloudDeviceToolLoop(
     private var transport: CloudDeviceToolTransport? = null
     private var loopJob: Job? = null
     private val eventStreamLive = MutableStateFlow(false)
-    private var streamBackgroundJob: Job? = null
-    private val streamDispatchLock = Any()
+    private var inFlightPoll: Deferred<List<DeviceCallPollItem>>? = null
+    private var virtualOperation: Job? = null
+    private val callJobs = mutableSetOf<Job>()
 
     fun attach(nextTransport: CloudDeviceToolTransport) = synchronized(lock) {
         if (transport === nextTransport) return@synchronized
@@ -121,65 +127,70 @@ class CloudDeviceToolLoop(
         eventStreamLive.value = false
         loopJob?.cancel()
         loopJob = null
-        synchronized(streamDispatchLock) {
-            streamBackgroundJob?.cancel()
-            streamBackgroundJob = null
-        }
+        cancelCallJobsLocked()
         seenCallIds.clear()
         _state.value = CloudDeviceToolLoopState()
     }
 
     /**
      * Coordinates with Phase 2 §2.2 SSE: while `GET /v2/events/stream` is connected, skip redundant
-     * `GET /v2/devices/self/calls?wait=25` long-polling and accept calls via [onQueuedCallFromStream].
+     * `GET /v2/devices/self/calls?wait=25` long-polling and accept calls via [dispatchCall].
      * When SSE drops or returns 404, long-polling resumes automatically.
      */
-    fun setEventStreamLive(live: Boolean) {
-        val changed = eventStreamLive.value != live
-        eventStreamLive.value = live
-        if (changed && live) {
-            synchronized(lock) {
-                needsAnnouncement.set(true)
-            }
+    fun setEventStreamLive(live: Boolean) = synchronized(lock) {
+        if (eventStreamLive.value == live) return@synchronized
+        if (live) {
+            needsAnnouncement.set(true)
+            inFlightPoll?.cancel()
         }
+        eventStreamLive.value = live
     }
 
-    /** Dispatches an inbound `device_call.queued` frame delivered over SSE `GET /v2/events/stream`. */
-    fun onQueuedCallFromStream(call: DeviceCallPollItem) {
-        val (activeTransport, expectedGen) = synchronized(lock) {
-            val t = transport ?: return
-            if (!consentStore.state.value.enabled) return
-            t to generation.get()
-        }
-        if (!rememberCall(expectedGen, call.callId)) return
-        val toolName = call.tool.trim()
-        val isLongVirtualOp = toolName == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN ||
-            toolName == DeviceToolContract.TOOL_SCREEN_RECORD
-        if (isLongVirtualOp) {
-            synchronized(streamDispatchLock) {
-                if (streamBackgroundJob?.isActive == true) {
-                    scope.launch {
-                        submitCallResult(activeTransport, expectedGen, call, executor.virtualScreenBusy(call))
-                    }
-                    return
-                }
-                streamBackgroundJob = scope.launch {
-                    try {
-                        handleCall(activeTransport, expectedGen, call)
-                    } catch (_: MacGatewayException.Unauthorized) {
-                        handleUnauthorized(activeTransport, expectedGen)
-                    }
-                }
+    private suspend fun pollUntilStreamConnects(activeTransport: CloudDeviceToolTransport): List<DeviceCallPollItem> =
+        coroutineScope {
+            val poll = async(start = CoroutineStart.LAZY) { activeTransport.pollDeviceCalls(pollWaitSeconds) }
+            synchronized(lock) {
+                if (eventStreamLive.value) poll.cancel() else inFlightPoll = poll
             }
-        } else {
-            scope.launch {
-                try {
-                    handleCall(activeTransport, expectedGen, call)
-                } catch (_: MacGatewayException.Unauthorized) {
-                    handleUnauthorized(activeTransport, expectedGen)
+            try {
+                poll.await()
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                emptyList()
+            } finally {
+                synchronized(lock) {
+                    if (inFlightPoll === poll) inFlightPoll = null
                 }
             }
         }
+
+    /** Dispatches a mailbox item delivered by SSE or the fallback poll. */
+    fun dispatchCall(call: DeviceCallPollItem) = synchronized(lock) {
+        val activeTransport = transport ?: return@synchronized
+        val expectedGen = generation.get()
+        if (!consentStore.state.value.enabled || !rememberCall(expectedGen, call.callId)) return@synchronized
+        val tool = call.tool.trim()
+        val isVirtualOperation = tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN ||
+            tool == DeviceToolContract.TOOL_SCREEN_RECORD
+        val busy = isVirtualOperation && virtualOperation?.isActive == true
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (busy) submitCallResult(activeTransport, expectedGen, call, executor.virtualScreenBusy(call))
+                else handleCall(activeTransport, expectedGen, call)
+            } catch (_: MacGatewayException.Unauthorized) {
+                handleUnauthorized(activeTransport, expectedGen)
+            }
+        }
+        if (isVirtualOperation && !busy) virtualOperation = job
+        callJobs += job
+        job.invokeOnCompletion { synchronized(lock) { callJobs.remove(job) } }
+        job.start()
+        Unit
+    }
+
+    private fun cancelCallJobsLocked() {
+        callJobs.toList().forEach { it.cancel() }
+        virtualOperation = null
     }
 
     fun onConsentChanged() = synchronized(lock) {
@@ -189,7 +200,7 @@ class CloudDeviceToolLoop(
 
     fun onForeground() = synchronized(lock) {
         val current = transport ?: return@synchronized
-        if (!eventStreamLive.value && loopJob?.isActive == true &&
+        if (loopJob?.isActive == true &&
             _state.value.connectionState in setOf(CloudDeviceToolConnectionState.CONNECTING, CloudDeviceToolConnectionState.LIVE)
         ) {
             needsAnnouncement.set(true)
@@ -201,6 +212,7 @@ class CloudDeviceToolLoop(
     private fun restartLocked(activeTransport: CloudDeviceToolTransport) {
         val gen = generation.incrementAndGet()
         loopJob?.cancel()
+        cancelCallJobsLocked()
         val enabled = consentStore.state.value.enabled
         needsAnnouncement.set(true)
         _state.update {
@@ -241,7 +253,6 @@ class CloudDeviceToolLoop(
         activeTransport: CloudDeviceToolTransport,
         expectedGen: Long,
     ) = coroutineScope {
-        var virtualRun: Job? = null
         val minimumBackoff = initialBackoffMs.coerceAtLeast(100L)
         var backoffMs = minimumBackoff
         while (isActive && generation.get() == expectedGen) {
@@ -267,7 +278,7 @@ class CloudDeviceToolLoop(
                     continue
                 }
                 val pollStarted = nowMs()
-                val calls = activeTransport.pollDeviceCalls(pollWaitSeconds)
+                val calls = pollUntilStreamConnects(activeTransport)
                 if (generation.get() != expectedGen) break
 
                 backoffMs = minimumBackoff
@@ -277,23 +288,9 @@ class CloudDeviceToolLoop(
 
                 for (call in calls) {
                     if (generation.get() != expectedGen) break
-                    if (!rememberCall(expectedGen, call.callId)) continue
-                    val toolName = call.tool.trim()
-                    if (toolName == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN ||
-                        toolName == DeviceToolContract.TOOL_SCREEN_RECORD
-                    ) {
-                        if (virtualRun?.isActive == true) {
-                            submitCallResult(activeTransport, expectedGen, call, executor.virtualScreenBusy(call))
-                        } else {
-                            virtualRun = launch {
-                                try {
-                                    handleCall(activeTransport, expectedGen, call)
-                                } catch (_: MacGatewayException.Unauthorized) {
-                                    handleUnauthorized(activeTransport, expectedGen)
-                                }
-                            }
-                        }
-                    } else {
+                    if (call.tool.trim() in setOf(DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN, DeviceToolContract.TOOL_SCREEN_RECORD)) {
+                        dispatchCall(call)
+                    } else if (rememberCall(expectedGen, call.callId)) {
                         handleCall(activeTransport, expectedGen, call)
                     }
                 }
@@ -380,6 +377,7 @@ class CloudDeviceToolLoop(
             transport = null
             loopJob?.cancel()
             loopJob = null
+            cancelCallJobsLocked()
             seenCallIds.clear()
             _state.value = CloudDeviceToolLoopState(connectionState = CloudDeviceToolConnectionState.REVOKED)
             true

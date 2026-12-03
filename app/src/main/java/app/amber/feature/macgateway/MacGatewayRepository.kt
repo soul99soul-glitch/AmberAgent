@@ -348,7 +348,7 @@ class AgentSoulCloudSyncCoordinator(
 class MacGatewayRepository(
     private val context: Context,
     private val appScope: CoroutineScope,
-    timelineSink: CloudDialogueTimelineSink = CloudDialogueTimelineSink.NoOp,
+    private val timelineSink: CloudDialogueTimelineSink = CloudDialogueTimelineSink.NoOp,
     private val agentSoulStore: AgentSoulStore? = null,
     private val memoryRepository: MemoryRepository? = null,
     secretStore: SecretStore = createAndroidSecretStore(context),
@@ -573,14 +573,6 @@ class MacGatewayRepository(
         root?._incomingReturnResultHandoffs ?: MutableStateFlow(emptyList())
     val incomingReturnResultHandoffs: StateFlow<List<CrossDeviceHandoffEntry>> =
         _incomingReturnResultHandoffs.asStateFlow()
-
-    private val _incomingOrchestrationUpdates: MutableSharedFlow<Pair<String?, UIMessagePart.CrossDeviceCard>> =
-        root?._incomingOrchestrationUpdates ?: MutableSharedFlow(
-            extraBufferCapacity = 32,
-            onBufferOverflow = BufferOverflow.DROP_OLDEST,
-        )
-    val incomingOrchestrationUpdates: SharedFlow<Pair<String?, UIMessagePart.CrossDeviceCard>> =
-        _incomingOrchestrationUpdates.asSharedFlow()
 
     private val _resolvedApprovalEvents: MutableSharedFlow<ApprovalResolvedEventPayload> =
         root?._resolvedApprovalEvents ?: MutableSharedFlow(
@@ -1369,7 +1361,7 @@ class MacGatewayRepository(
             pairingMutex.withLock { target.requireCurrentApprovalLocked(entry) }
             if (verifyForeground?.invoke() != true) {
                 throw MacGatewayException.Forbidden(
-                    code = "请在手机前台完成生物识别后批准",
+                    code = "foreground_biometric_required",
                     requiresLocalApproval = entry.item.mustApproveLocally,
                     riskLevel = entry.item.riskLevel,
                 )
@@ -1380,7 +1372,7 @@ class MacGatewayRepository(
                 val paired = target.requireCurrentApprovalLocked(entry)
                 if (needsBiometric && !target.isForeground.value) {
                     throw MacGatewayException.Forbidden(
-                        code = "请在手机前台完成生物识别后批准",
+                        code = "foreground_biometric_required",
                         requiresLocalApproval = entry.item.mustApproveLocally,
                         riskLevel = entry.item.riskLevel,
                     )
@@ -1970,7 +1962,10 @@ class MacGatewayRepository(
                 val call = runCatching {
                     MacGatewayJson.decodeFromJsonElement(DeviceCallPollItem.serializer(), envelope.payload)
                 }.getOrNull() ?: return
-                deviceToolLoop?.onQueuedCallFromStream(call)
+                pairingMutex.withLock {
+                    if (client !== sourceClient) return
+                    deviceToolLoop?.dispatchCall(call)
+                }
             }
 
             CrossDeviceEventType.DEVICE_CALL_COMPLETED -> {
@@ -1993,7 +1988,9 @@ class MacGatewayRepository(
                 val dialogueEvent = runCatching {
                     MacGatewayJson.decodeFromJsonElement(CloudDialogueEvent.serializer(), envelope.payload)
                 }.getOrNull() ?: return
-                cloudCoordinator.applyStreamDialogueEvent(sourceClient, dialogueEvent)
+                pollExecutionMutex.withLock {
+                    cloudCoordinator.applyStreamDialogueEvent(sourceClient, dialogueEvent)
+                }
             }
 
             CrossDeviceEventType.DIALOGUE_PROCESS -> {
@@ -2034,20 +2031,25 @@ class MacGatewayRepository(
                 val card = runCatching {
                     MacGatewayJson.decodeFromJsonElement(UIMessagePart.CrossDeviceCard.serializer(), envelope.payload)
                 }.getOrNull() ?: return
-                (root ?: this)._incomingOrchestrationUpdates.tryEmit(envelope.conversationId to card)
+                val conversationId = envelope.conversationId ?: return
+                if (client !== sourceClient || card.kind != CrossDeviceUnifiedContract.CARD_KIND_ORCHESTRATION) return
+                timelineSink.upsertOrchestrationCard(conversationId, card)
             }
 
             CrossDeviceEventType.STREAM_RESET -> {
-                val reset = runCatching {
-                    MacGatewayJson.decodeFromJsonElement(StreamResetEventPayload.serializer(), envelope.payload)
-                }.getOrNull()
-                if (reset != null && reset.latestEventSeq > 0L) {
-                    eventStreamCoordinator?.resetCursor(reset.latestEventSeq)
+                val generation = pairingMutex.withLock {
+                    if (client !== sourceClient) return
+                    _connectionGeneration.value
                 }
-                backgroundScope.launch {
-                    pollCrossDeviceInbox()
-                    if (_state.value.isCloudDialogueActive) {
-                        pollCloudDialogueOnce()
+                // Finish the snapshot before processing newer frames or committing the reset cursor.
+                checkNotNull(pollCrossDeviceInbox(generation, fullSnapshot = true))
+                if (_state.value.isCloudDialogueActive) {
+                    pollExecutionMutex.withLock {
+                        try {
+                            cloudCoordinator.pollOnce(reportFailure = true, expectedConnectionGeneration = generation)
+                        } catch (_: MacGatewayException.NotFound) {
+                            // The inbox snapshot still applies when dialogue is unavailable.
+                        }
                     }
                 }
             }
@@ -2085,9 +2087,14 @@ class MacGatewayRepository(
      * On HTTP 404/501 (older cloud daemon), silently marks `inboxSupported = false` and falls back to
      * existing `/v2/approvals/pending`, `/v2/handoff/latest`, and `/v2/relay/items` endpoints.
      */
-    suspend fun pollCrossDeviceInbox(expectedGeneration: Long? = null): CrossDeviceInboxResponse? {
+    suspend fun pollCrossDeviceInbox(
+        expectedGeneration: Long? = null,
+        fullSnapshot: Boolean = false,
+        fallbackOnly: Boolean = false,
+    ): CrossDeviceInboxResponse? {
         ready.await()
         return inboxPollMutex.withLock {
+            if (fallbackOnly && !shouldFallbackInboxPoll()) return null
             val (source, connection) = pairingMutex.withLock {
                 if (expectedGeneration != null && expectedGeneration != _connectionGeneration.value) return null
                 val paired = client ?: return null
@@ -2096,7 +2103,7 @@ class MacGatewayRepository(
             val tryUnifiedInbox = _crossDeviceFeatures.value.inboxSupported
             if (tryUnifiedInbox) {
                 val response = try {
-                    source.getCrossDeviceInbox(sinceMs = lastInboxSinceMs.takeIf { it > 0L })
+                    source.getCrossDeviceInbox(sinceMs = lastInboxSinceMs.takeIf { !fullSnapshot && it > 0L })
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (auth: MacGatewayException.Unauthorized) {
@@ -2117,9 +2124,9 @@ class MacGatewayRepository(
                     val serverNow = response.now.takeIf { it > 0L } ?: now
                     val dismissed = readHandoffDismissals(prefs, dismissalsKey, serverNow)
                     pairingMutex.withLock {
-                        if (client !== source) return null
+                        if (client !== source || (fallbackOnly && isEventStreamConnected())) return null
                         if (response.now > 0L) {
-                            lastInboxSinceMs = maxOf(lastInboxSinceMs, response.now)
+                            lastInboxSinceMs = if (fullSnapshot) response.now else maxOf(lastInboxSinceMs, response.now)
                             approvalClockOffsetMs = serverNow - now
                             handoffClockOffsetMs = serverNow - now
                         }
@@ -2131,7 +2138,7 @@ class MacGatewayRepository(
                         }
                         _approvalsSupported.value = true
                         _handoffSupported.value = true
-                        val prevHandoffs = _latestHandoffs.value
+                        val prevHandoffs = _latestHandoffs.value.takeUnless { fullSnapshot }.orEmpty()
                             .filterNot { it.isExpiredAt(serverNow) || it.id in dismissed || it.sourceDeviceId == connection.deviceId }
                             .associateBy { it.id }
                         val mergedHandoffs = LinkedHashMap<String, ConversationHandoffItem>(prevHandoffs)
@@ -2140,7 +2147,7 @@ class MacGatewayRepository(
                             .filterNot { it.isExpiredAt(serverNow) || it.id in dismissed || it.sourceDeviceId == connection.deviceId }
                             .forEach { mergedHandoffs[it.id] = it }
 
-                        val prevRelay = _slotRelayItems.value
+                        val prevRelay = _slotRelayItems.value.takeUnless { fullSnapshot }.orEmpty()
                             .filterNot { it.expiresAtMs > 0L && serverNow >= it.expiresAtMs }
                             .associateBy { it.id }
                         val mergedRelay = LinkedHashMap<String, RelayItemMeta>(prevRelay)
@@ -2214,8 +2221,8 @@ class MacGatewayRepository(
     }
 
     /** Unified cross-device inbox is Cloud-owned. Direct Mac dialogue keeps its existing approval inbox. */
-    suspend fun pollAllCrossDeviceInboxes(): CrossDeviceInboxResponse = coroutineScope {
-        val cloud = async { slot(GatewayEndpointRole.CLOUD).pollCrossDeviceInbox() }
+    suspend fun pollAllCrossDeviceInboxes(fallbackOnly: Boolean = false): CrossDeviceInboxResponse = coroutineScope {
+        val cloud = async { slot(GatewayEndpointRole.CLOUD).pollCrossDeviceInbox(fallbackOnly = fallbackOnly) }
         val mac = async { slot(GatewayEndpointRole.MAC).refreshPendingApprovals() }
         cloud.await()
         mac.await()
@@ -2860,7 +2867,9 @@ class MacGatewayRepository(
             if (shouldPollNow) {
                 val pollGen = _connectionGeneration.value
                 pollExecutionMutex.withLock {
-                    if (_connectionGeneration.value != pollGen || _state.value.connection == null) {
+                    if (_connectionGeneration.value != pollGen || _state.value.connection == null ||
+                        (!forceWhenDisabled && eventStreamCoordinator?.status?.value?.isConnected == true)
+                    ) {
                         return@withLock
                     }
                     cloudCoordinator.pollOnce()

@@ -332,12 +332,21 @@ class ProactiveNotificationPresenter internal constructor(
             }
         }
 
+        val (title, body) = when (message.type) {
+            ProactivePushType.APPROVAL -> "Amber 需要确认" to "请在 App 内查看待确认操作"
+            ProactivePushType.HANDOFF -> "Amber 有新接力" to (
+                if (message.handoffKind == "return_result") "点按查看处理结果" else "点按继续对话"
+            )
+            ProactivePushType.RELAY -> "Amber 收到文件" to "点按查看文件"
+            ProactivePushType.CLOUD_REPLY -> "Amber 任务有新进展" to "点按查看最新结果"
+            else -> message.title to message.body
+        }
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.amberagent_live_status_icon)
-            .setContentTitle(message.title)
+            .setContentTitle(title)
             .setOnlyAlertOnce(true)
-            .setContentText(message.body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(message.body))
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(contentIntent)
             .setAutoCancel(true)
             .setPriority(priority)

@@ -1086,10 +1086,7 @@ internal suspend fun FragmentActivity.verifyGatewayApproval(riskLevel: String?, 
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                if (!continuation.isActive) return
-                if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON || errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
-                    errorCode == BiometricPrompt.ERROR_CANCELED) continuation.resume(false)
-                else continuation.resumeWithException(IllegalStateException(errString.toString()))
+                if (continuation.isActive) continuation.resume(false)
             }
         })
         continuation.invokeOnCancellation { prompt.cancelAuthentication() }
@@ -1118,6 +1115,7 @@ internal fun Throwable.describe(context: Context): String = when (this) {
         else -> "状态已变化，请刷新后重试"
     }
     is MacGatewayException.Forbidden -> when {
+        code == "foreground_biometric_required" -> "请在手机前台完成生物识别后批准"
         code == "local_approval_required" -> "请在原设备上确认"
         requiresLocalApproval -> context.getString(R.string.mac_gateway_approval_high_risk_hint)
         else -> "对方设备未允许这项操作"
