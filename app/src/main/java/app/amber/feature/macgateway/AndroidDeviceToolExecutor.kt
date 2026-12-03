@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.feature.tools.MediaSourceKind
 import app.amber.feature.tools.SafeMediaSourceResolver
+import app.amber.feature.tools.VirtualScreenRecordingData
 import app.amber.feature.tools.VirtualScreenRemoteBridge
 import app.amber.feature.tools.VirtualScreenRemoteResult
 import app.amber.feature.tools.VirtualScreenScreenshotData
@@ -67,6 +68,16 @@ interface AndroidDeviceToolDelegate {
         timeoutMs: Long,
         relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
     ): DeviceToolExecutionOutcome
+    suspend fun virtualScreenRecord(
+        runId: String?,
+        displayId: Int?,
+        seconds: Int,
+        timeoutMs: Long,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome = DeviceToolExecutionOutcome(
+        DeviceToolContract.STATUS_UNSUPPORTED,
+        buildJsonObject { put("error", "screen_record_unavailable") },
+    )
     suspend fun virtualScreenRun(
         args: JsonObject,
         timeoutMs: Long,
@@ -94,12 +105,14 @@ class AndroidDeviceToolExecutor(
 ) {
     fun buildCapabilitiesRequest(appVersion: String): DeviceCapabilitiesRequest {
         val consent = consentProvider()
+        val announced = consent.announcedTools()
         return DeviceCapabilitiesRequest(
             protocol = DeviceToolContract.PROTOCOL_VERSION,
             appVersion = appVersion.trim().ifEmpty { "1.0" },
             platform = DeviceToolContract.PLATFORM_ANDROID,
-            tools = consent.announcedTools(),
+            tools = announced,
             consent = consent.toConsentMap(),
+            toolSpecs = buildToolSpecsFor(announced).takeIf { it.isNotEmpty() },
         )
     }
 
@@ -190,6 +203,26 @@ class AndroidDeviceToolExecutor(
                             maxEdgePx = (item.args.int("maxEdgePx") ?: 1280).coerceIn(256, 2048),
                             timeoutMs = budget,
                             relayUploader = screenshotRelayUploader,
+                        )
+                    }
+                    DeviceToolContract.TOOL_SCREEN_RECORD -> {
+                        val seconds = (item.args.int("seconds") ?: DeviceToolContract.DEFAULT_SCREEN_RECORD_SECONDS)
+                            .coerceIn(DeviceToolContract.MIN_SCREEN_RECORD_SECONDS, DeviceToolContract.MAX_SCREEN_RECORD_SECONDS)
+                        val recipient = item.args.string("targetDeviceId")?.takeIf { it.isNotBlank() }
+                        val recordRelayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? =
+                            authorizedUploader?.let { uploader ->
+                                if (recipient != null) {
+                                    { request -> uploader(request.copy(targetDeviceId = recipient)) }
+                                } else {
+                                    uploader
+                                }
+                            }
+                        delegate.virtualScreenRecord(
+                            runId = (item.args.string("runId") ?: item.args.string("run_id"))?.trim(),
+                            displayId = item.args.int("displayId"),
+                            seconds = seconds,
+                            timeoutMs = maxOf(budget, (seconds + 10) * 1_000L).coerceAtMost(45_000L),
+                            relayUploader = recordRelayUploader,
                         )
                     }
                     DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> {
@@ -294,6 +327,131 @@ class AndroidDeviceToolExecutor(
 
     companion object {
         internal const val MAX_INLINE_THUMBNAIL_BYTES = 24 * 1024
+
+        /**
+         * Phase 2 Addendum D-lite: emits concise JSON Schema specs for every announced Android tool,
+         * capped strictly below [DeviceToolContract.MAX_TOOL_SPECS_BYTES] (16 KiB).
+         */
+        fun buildToolSpecsFor(tools: List<String>): List<DeviceToolSpec> {
+            val all = tools.mapNotNull(::specForAndroidTool)
+            val result = mutableListOf<DeviceToolSpec>()
+            var totalBytes = 2 // "[]"
+            for (spec in all) {
+                val encodedSize = MacGatewayWireJson.encodeToString(DeviceToolSpec.serializer(), spec)
+                    .toByteArray(Charsets.UTF_8).size + 1
+                if (totalBytes + encodedSize > DeviceToolContract.MAX_TOOL_SPECS_BYTES) break
+                result.add(spec)
+                totalBytes += encodedSize
+            }
+            return result
+        }
+
+        private fun specForAndroidTool(tool: String): DeviceToolSpec? = when (tool) {
+            DeviceToolContract.TOOL_DEVICE_STATUS -> DeviceToolSpec(
+                name = tool,
+                description = "Read Android battery, network, lock state, and active virtual screen status.",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {})
+                },
+            )
+            DeviceToolContract.TOOL_CLIPBOARD_READ -> DeviceToolSpec(
+                name = tool,
+                description = "Read current Android clipboard text (requires foreground unlocked device).",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("maxChars", buildJsonObject { put("type", "integer"); put("description", "Max chars (1-16000).") })
+                    })
+                },
+            )
+            DeviceToolContract.TOOL_CLIPBOARD_WRITE -> DeviceToolSpec(
+                name = tool,
+                description = "Write plain text to the Android clipboard.",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("text", buildJsonObject { put("type", "string"); put("description", "Text to copy.") })
+                    })
+                    put("required", buildJsonArray { add("text") })
+                },
+            )
+            DeviceToolContract.TOOL_MEDIA_SEARCH -> DeviceToolSpec(
+                name = tool,
+                description = "Search Android gallery photos, screenshots, videos, or audio files.",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("mediaType", buildJsonObject { put("type", "string"); put("description", "images|video|audio|all") })
+                        put("query", buildJsonObject { put("type", "string"); put("description", "Filename keyword.") })
+                        put("limit", buildJsonObject { put("type", "integer") })
+                        put("screenshotsOnly", buildJsonObject { put("type", "boolean") })
+                    })
+                },
+            )
+            DeviceToolContract.TOOL_MEDIA_LATEST -> DeviceToolSpec(
+                name = tool,
+                description = "Fetch the most recent photos or screenshots from Android.",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("mediaType", buildJsonObject { put("type", "string") })
+                        put("limit", buildJsonObject { put("type", "integer") })
+                        put("screenshotsOnly", buildJsonObject { put("type", "boolean") })
+                        put("uploadToRelay", buildJsonObject { put("type", "boolean") })
+                    })
+                },
+            )
+            DeviceToolContract.TOOL_MEDIA_READ -> DeviceToolSpec(
+                name = tool,
+                description = "Read a specific Android media URI or file and upload to relay.",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("uri", buildJsonObject { put("type", "string"); put("description", "MediaStore URI or path.") })
+                        put("maxEdgePx", buildJsonObject { put("type", "integer") })
+                        put("uploadToRelay", buildJsonObject { put("type", "boolean") })
+                    })
+                    put("required", buildJsonArray { add("uri") })
+                },
+            )
+            DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
+            DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
+            -> DeviceToolSpec(
+                name = tool,
+                description = "Capture a JPEG snapshot from the active Android virtual display.",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("maxEdgePx", buildJsonObject { put("type", "integer") })
+                        put("uploadToRelay", buildJsonObject { put("type", "boolean") })
+                    })
+                },
+            )
+            DeviceToolContract.TOOL_SCREEN_RECORD -> DeviceToolSpec(
+                name = tool,
+                description = "Record a 1-30s H.264 MP4 clip (<= 8 MiB) from the active Android virtual display.",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("seconds", buildJsonObject { put("type", "integer"); put("description", "Duration 1-30s, default 10.") })
+                    })
+                },
+            )
+            DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> DeviceToolSpec(
+                name = tool,
+                description = "Open an allowlisted app or run a bounded automation goal in Android virtual display.",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("action", buildJsonObject { put("type", "string"); put("description", "status|open|run|stop") })
+                        put("appPackage", buildJsonObject { put("type", "string") })
+                        put("instruction", buildJsonObject { put("type", "string") })
+                    })
+                },
+            )
+            else -> null
+        }
 
         internal fun enforcePayloadSizeCap(
             status: String,
@@ -646,9 +804,89 @@ class SystemAndroidDeviceToolDelegate(
             is VirtualScreenRemoteResult.Screenshot -> {
                 screenshotOutcome(outcome.data, relayUploader, maxEdgePx)
             }
+            is VirtualScreenRemoteResult.Recording -> {
+                recordingOutcome(outcome.data, relayUploader)
+            }
             is VirtualScreenRemoteResult.JsonOutcome -> {
                 DeviceToolExecutionOutcome(outcome.status, outcome.payload)
             }
+        }
+    }
+
+    override suspend fun virtualScreenRecord(
+        runId: String?,
+        displayId: Int?,
+        seconds: Int,
+        timeoutMs: Long,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome {
+        val bridge = virtualScreenBridge()
+            ?: return DeviceToolExecutionOutcome(
+                DeviceToolContract.STATUS_UNSUPPORTED,
+                buildJsonObject { put("error", "virtual_screen_bridge_unavailable") },
+            )
+        if (isDeviceLocked()) return deviceLocked()
+        return when (val outcome = bridge.recordScreen(runId, displayId, seconds, timeoutMs)) {
+            is VirtualScreenRemoteResult.Recording -> recordingOutcome(outcome.data, relayUploader)
+            is VirtualScreenRemoteResult.Screenshot -> screenshotOutcome(outcome.data, relayUploader)
+            is VirtualScreenRemoteResult.JsonOutcome -> DeviceToolExecutionOutcome(outcome.status, outcome.payload)
+        }
+    }
+
+    private suspend fun recordingOutcome(
+        data: VirtualScreenRecordingData,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome = withContext(Dispatchers.IO) {
+        try {
+            if (isDeviceLocked()) return@withContext deviceLocked()
+            val videoBytes = data.videoFile.readBytes()
+            if (videoBytes.isEmpty() || videoBytes.size > DeviceToolContract.MAX_SCREEN_RECORD_BYTES) {
+                return@withContext DeviceToolExecutionOutcome(
+                    DeviceToolContract.STATUS_ERROR,
+                    buildJsonObject { put("error", "recording_exceeds_limit") },
+                )
+            }
+            val uploader = relayUploader ?: return@withContext DeviceToolExecutionOutcome(
+                DeviceToolContract.STATUS_ERROR,
+                buildJsonObject { put("error", "relay_uploader_unavailable") },
+            )
+            val videoRelay = uploader(
+                RelayItemCreateRequest(
+                    kind = RelayContract.KIND_FILE,
+                    mimeType = data.mimeType,
+                    filename = data.filename,
+                    dataBase64 = Base64.getEncoder().encodeToString(videoBytes),
+                ),
+            )
+            val posterRelay = data.posterJpegBytes?.takeIf { it.isNotEmpty() && it.size <= RelayContract.MAX_DECODED_BYTES }?.let { poster ->
+                runCatching {
+                    uploader(
+                        RelayItemCreateRequest(
+                            kind = RelayContract.KIND_IMAGE,
+                            mimeType = "image/jpeg",
+                            filename = data.filename.substringBeforeLast('.') + ".jpg",
+                            dataBase64 = Base64.getEncoder().encodeToString(poster),
+                        ),
+                    )
+                }.getOrNull()
+            }
+            DeviceToolExecutionOutcome(
+                DeviceToolContract.STATUS_OK,
+                buildJsonObject {
+                    put("relayId", videoRelay.id)
+                    posterRelay?.let { put("posterRelayId", it.id) }
+                    put("durationMs", data.durationMs)
+                    put("sizeBytes", data.sizeBytes)
+                    put("width", data.width)
+                    put("height", data.height)
+                    put("mimeType", data.mimeType)
+                    put("filename", data.filename)
+                    put("runId", data.runId)
+                    if (data.packageName.isNotBlank()) put("packageName", data.packageName)
+                },
+            )
+        } finally {
+            runCatching { data.videoFile.delete() }
         }
     }
 
@@ -667,6 +905,9 @@ class SystemAndroidDeviceToolDelegate(
         return when (val outcome = bridge.runVirtualScreenTask(args, timeoutMs)) {
             is VirtualScreenRemoteResult.Screenshot -> {
                 screenshotOutcome(outcome.data, relayUploader)
+            }
+            is VirtualScreenRemoteResult.Recording -> {
+                recordingOutcome(outcome.data, relayUploader)
             }
             is VirtualScreenRemoteResult.JsonOutcome -> {
                 val merged = if (outcome.screenshot != null) {

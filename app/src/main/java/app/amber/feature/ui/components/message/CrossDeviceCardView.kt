@@ -63,6 +63,8 @@ import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.feature.macgateway.CrossDeviceUnifiedContract
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
+import app.amber.feature.ui.components.media.VideoPlaybackDialog
+import app.amber.feature.ui.components.media.rememberVideoCover
 import app.amber.feature.ui.components.richtext.ZoomableAsyncImage
 import app.amber.feature.ui.components.ui.ImagePreviewDialog
 import app.amber.feature.ui.components.ui.workspaceColors
@@ -74,8 +76,10 @@ import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.FileText
 import com.composables.icons.lucide.Laptop
+import com.composables.icons.lucide.Layers
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.MonitorSmartphone
+import com.composables.icons.lucide.Play
 import com.composables.icons.lucide.ShieldAlert
 import com.composables.icons.lucide.ShieldCheck
 import com.composables.icons.lucide.X
@@ -98,6 +102,7 @@ data class CrossDeviceCardActions(
     val onSendFileToAgent: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
     val onResolveApproval: (card: UIMessagePart.CrossDeviceCard, decision: String, answer: String?) -> Unit = { _, _, _ -> },
     val onContinueHandoff: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
+    val onResolveVideo: (suspend (card: UIMessagePart.CrossDeviceCard) -> String?)? = null,
 )
 
 val LocalCrossDeviceCardActions = compositionLocalOf { CrossDeviceCardActions() }
@@ -125,6 +130,7 @@ fun CrossDeviceCardView(
         CrossDeviceUnifiedContract.CARD_KIND_FILE -> CrossDeviceFileCard(card, modifier)
         CrossDeviceUnifiedContract.CARD_KIND_APPROVAL -> CrossDeviceApprovalCard(card, modifier)
         CrossDeviceUnifiedContract.CARD_KIND_HANDOFF -> CrossDeviceHandoffCard(card, modifier)
+        CrossDeviceUnifiedContract.CARD_KIND_ORCHESTRATION -> CrossDeviceOrchestrationCard(card, modifier)
         else -> CrossDeviceResultCard(card, modifier)
     }
 }
@@ -141,12 +147,17 @@ private fun CrossDeviceScreenCard(
     val scope = rememberCoroutineScope()
     val liveSessionId = card.payload.str("liveSessionId")
     val imageRef = card.payload.str("imageRef")
+    val videoRef = card.payload.str("videoRef")
+    val posterRef = card.payload.str("posterRef")
+    val durationMs = card.payload.long("durationMs")
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val cacheVersion by VirtualDisplayLastFrameCache.version.collectAsStateWithLifecycle()
     val liveRun = liveSessionId?.let { activeRuns[it] }
     var lastLiveBitmap by remember(liveSessionId) { mutableStateOf<ImageBitmap?>(null) }
     var showFrozenFullScreen by remember(card.cardId) { mutableStateOf(false) }
     var showImageRefFullScreen by remember(card.cardId) { mutableStateOf(false) }
+    var playingVideoUrl by remember(card.cardId) { mutableStateOf<String?>(null) }
+    var loadingVideo by remember(card.cardId) { mutableStateOf(false) }
 
     val cachedFrozenBitmap = remember(liveSessionId, cacheVersion, liveRun == null) {
         if (liveRun == null && !liveSessionId.isNullOrBlank()) {
@@ -159,13 +170,38 @@ private fun CrossDeviceScreenCard(
         cachedFrozenBitmap ?: lastLiveBitmap
     } else null
 
+    val isVideoCard = liveRun == null && !videoRef.isNullOrBlank()
+    val displayPosterRef = posterRef?.takeIf { it.startsWith("file://") || it.startsWith("content://") || it.startsWith("http") }
+        ?: imageRef
+    val durationText = remember(durationMs) { formatVideoDuration(durationMs) }
+
     val (statusBadge, badgeTone) = when {
         liveRun != null -> "实时画面" to CardBadgeTone.SUCCESS
+        isVideoCard -> (durationText?.let { "录屏 · $it" } ?: "录屏视频") to CardBadgeTone.ACCENT
         !liveSessionId.isNullOrBlank() -> "已结束 · 最后一帧" to CardBadgeTone.NEUTRAL
         card.status == CrossDeviceUnifiedContract.CARD_STATUS_FAILED -> "获取失败" to CardBadgeTone.DANGER
         else -> "屏幕快照" to CardBadgeTone.ACCENT
     }
-    val hasPreviewableImage = liveRun == null && (frozenBitmap != null || !imageRef.isNullOrBlank())
+    val hasPreviewableImage = liveRun == null && !isVideoCard && (frozenBitmap != null || !displayPosterRef.isNullOrBlank())
+
+    fun startVideoPlayback() {
+        val raw = videoRef ?: return
+        if (raw.startsWith("file://") || raw.startsWith("content://") || raw.startsWith("/")) {
+            playingVideoUrl = if (raw.startsWith("/")) android.net.Uri.fromFile(File(raw)).toString() else raw
+            return
+        }
+        val resolver = actions.onResolveVideo ?: return
+        if (loadingVideo) return
+        loadingVideo = true
+        scope.launch {
+            try {
+                val resolved = resolver(card)
+                if (!resolved.isNullOrBlank()) playingVideoUrl = resolved
+            } finally {
+                loadingVideo = false
+            }
+        }
+    }
 
     CardShell(
         icon = Lucide.MonitorSmartphone,
@@ -223,6 +259,69 @@ private fun CrossDeviceScreenCard(
                     }
                 }
             }
+            isVideoCard -> {
+                val localVideoForCover = videoRef?.takeIf { it.startsWith("file://") || it.startsWith("content://") }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(ScreenViewportShape)
+                        .background(ScreenViewportBg)
+                        .border(0.5.dp, tokens.line2, ScreenViewportShape)
+                        .clickable { startVideoPlayback() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (!displayPosterRef.isNullOrBlank()) {
+                        ZoomableAsyncImage(
+                            model = displayPosterRef,
+                            contentDescription = card.title.ifBlank { "录屏封面" },
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else if (localVideoForCover != null) {
+                        rememberVideoCover(localVideoForCover)?.let { cover ->
+                            Image(
+                                bitmap = cover,
+                                contentDescription = card.title.ifBlank { "录屏封面" },
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.60f),
+                        border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.22f)),
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Lucide.Play,
+                                contentDescription = "播放视频",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                    if (durationText != null) {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(8.dp),
+                            shape = RoundedCornerShape(6.dp),
+                            color = Color.Black.copy(alpha = 0.68f),
+                        ) {
+                            Text(
+                                text = durationText,
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+            }
             frozenBitmap != null -> {
                 Box(
                     modifier = Modifier
@@ -242,7 +341,7 @@ private fun CrossDeviceScreenCard(
                     )
                 }
             }
-            !imageRef.isNullOrBlank() -> {
+            !displayPosterRef.isNullOrBlank() -> {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -253,7 +352,7 @@ private fun CrossDeviceScreenCard(
                     contentAlignment = Alignment.Center,
                 ) {
                     ZoomableAsyncImage(
-                        model = imageRef,
+                        model = displayPosterRef,
                         contentDescription = card.title.ifBlank { "屏幕画面" },
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
@@ -298,6 +397,18 @@ private fun CrossDeviceScreenCard(
                     danger = true,
                     onClick = { scope.launch { liveRun.emergencyStop() } },
                 )
+            } else if (isVideoCard) {
+                CardPillButton(
+                    label = if (loadingVideo) "加载中…" else "播放视频",
+                    primary = true,
+                    enabled = !loadingVideo,
+                    onClick = { startVideoPlayback() },
+                )
+                CardPillButton(
+                    label = "再看一次",
+                    primary = false,
+                    onClick = { actions.onScreenRefresh(card) },
+                )
             } else {
                 if (hasPreviewableImage) {
                     CardPillButton(
@@ -325,10 +436,13 @@ private fun CrossDeviceScreenCard(
             onDismiss = { showFrozenFullScreen = false },
         )
     }
-    if (showImageRefFullScreen && !imageRef.isNullOrBlank()) {
-        ImagePreviewDialog(images = listOf(imageRef)) {
+    if (showImageRefFullScreen && !displayPosterRef.isNullOrBlank()) {
+        ImagePreviewDialog(images = listOf(displayPosterRef)) {
             showImageRefFullScreen = false
         }
+    }
+    playingVideoUrl?.let { url ->
+        VideoPlaybackDialog(url = url, onDismiss = { playingVideoUrl = null })
     }
 }
 
@@ -621,8 +735,9 @@ private fun CrossDeviceApprovalCard(
             lineHeight = 20.sp,
         )
         if (isPending) {
+            val requiresBiometric = highRisk || mustApproveLocally
             when {
-                isAskUser && !mustApproveLocally -> {
+                isAskUser -> {
                     if (options.isNotEmpty()) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -664,35 +779,9 @@ private fun CrossDeviceApprovalCard(
                         )
                     }
                 }
-                mustApproveLocally -> {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = workspace.amberContainer,
-                        border = BorderStroke(0.5.dp, workspace.amber.copy(alpha = 0.28f)),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            Icon(
-                                imageVector = Lucide.Laptop,
-                                contentDescription = null,
-                                tint = workspace.amber,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Text(
-                                text = "请到 $sourceLabel 上处理",
-                                color = workspace.amber,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                    }
-                }
                 else -> {
-                    if (highRisk) {
+                    // Phase 2 D6: allow remote approval for L3 / requiresLocalApproval when foreground + biometric verified.
+                    if (requiresBiometric) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
@@ -721,10 +810,10 @@ private fun CrossDeviceApprovalCard(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CardPillButton(
-                            label = if (highRisk && confirmHighRisk) "确认批准" else "批准",
+                            label = if (requiresBiometric && confirmHighRisk) "确认批准" else "批准",
                             primary = true,
                             onClick = {
-                                if (highRisk && !confirmHighRisk) {
+                                if (requiresBiometric && !confirmHighRisk) {
                                     confirmHighRisk = true
                                 } else {
                                     actions.onResolveApproval(card, CrossDeviceWave2Contract.DECISION_APPROVE, null)
@@ -814,6 +903,214 @@ private fun CrossDeviceHandoffCard(
             )
         }
     }
+}
+
+/**
+ * Contract §4.2 multi-step cross-device orchestration progress card (`kind = "orchestration"`).
+ * Renders each device step's live status and final summary/attachments in-place inside the timeline.
+ */
+@Composable
+private fun CrossDeviceOrchestrationCard(
+    card: UIMessagePart.CrossDeviceCard,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalAmberTokens.current
+    val workspace = workspaceColors()
+    val context = LocalContext.current
+    val steps = (card.payload["steps"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+    val finalResult = card.payload["finalResult"] as? JsonObject
+    val finalSummary = finalResult?.str("summary").orEmpty()
+    val finalAttachments = (finalResult?.get("attachments") as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+    val completedCount = steps.count { it.str("status").equals(CrossDeviceUnifiedContract.ORCH_STEP_DONE, ignoreCase = true) }
+    val hasWaitingApproval = steps.any {
+        it.str("status").equals(CrossDeviceUnifiedContract.ORCH_STEP_WAITING_APPROVAL, ignoreCase = true)
+    }
+
+    val (statusBadge, badgeTone) = when {
+        hasWaitingApproval -> "等你确认" to CardBadgeTone.WARNING
+        card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_RUNNING, ignoreCase = true) ->
+            (if (steps.isNotEmpty()) "进行中 · $completedCount/${steps.size}" else "进行中") to CardBadgeTone.ACCENT
+        card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_DONE, ignoreCase = true) -> "已完成" to CardBadgeTone.SUCCESS
+        card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_FAILED, ignoreCase = true) -> "未完成" to CardBadgeTone.DANGER
+        card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true) -> "已过期" to CardBadgeTone.NEUTRAL
+        else -> "排队中" to CardBadgeTone.NEUTRAL
+    }
+
+    CardShell(
+        icon = Lucide.Layers,
+        title = card.title.ifBlank { "跨设备协同任务" },
+        sourceLabel = if (steps.isNotEmpty()) "${steps.size} 个步骤" else card.sourceDeviceName.ifBlank { "跨设备" },
+        statusBadge = statusBadge,
+        badgeTone = badgeTone,
+        showLiveDot = card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_RUNNING, ignoreCase = true),
+        modifier = modifier.animateContentSize(),
+    ) {
+        if (steps.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                steps.forEachIndexed { idx, step ->
+                    val stStatus = step.str("status")?.lowercase() ?: CrossDeviceUnifiedContract.ORCH_STEP_PENDING
+                    val stTitle = step.str("title") ?: "步骤 ${idx + 1}"
+                    val stDevice = step.str("targetDeviceName")
+                    val stOut = step.str("outputSummary")
+                    val (dotColor, statusText) = when (stStatus) {
+                        CrossDeviceUnifiedContract.ORCH_STEP_DONE -> workspace.green to "完成"
+                        CrossDeviceUnifiedContract.ORCH_STEP_RUNNING -> tokens.accent to "执行中"
+                        CrossDeviceUnifiedContract.ORCH_STEP_WAITING_APPROVAL -> workspace.amber to "待确认"
+                        CrossDeviceUnifiedContract.ORCH_STEP_FAILED -> workspace.red to "失败"
+                        CrossDeviceUnifiedContract.ORCH_STEP_SKIPPED -> tokens.ink3 to "已跳过"
+                        else -> tokens.ink3.copy(alpha = 0.55f) to "排队"
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .size(16.dp)
+                                .clip(CircleShape)
+                                .background(dotColor.copy(alpha = if (tokens.isDark) 0.22f else 0.14f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            when (stStatus) {
+                                CrossDeviceUnifiedContract.ORCH_STEP_DONE -> Icon(
+                                    imageVector = Lucide.Check,
+                                    contentDescription = null,
+                                    tint = dotColor,
+                                    modifier = Modifier.size(10.dp),
+                                )
+                                CrossDeviceUnifiedContract.ORCH_STEP_FAILED -> Icon(
+                                    imageVector = Lucide.X,
+                                    contentDescription = null,
+                                    tint = dotColor,
+                                    modifier = Modifier.size(10.dp),
+                                )
+                                else -> Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = stTitle,
+                                    color = tokens.ink,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (!stDevice.isNullOrBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = tokens.surface2,
+                                    ) {
+                                        Text(
+                                            text = stDevice,
+                                            color = tokens.ink3,
+                                            fontSize = 10.5.sp,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = statusText,
+                                    color = dotColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (!stOut.isNullOrBlank()) {
+                                Text(
+                                    text = stOut,
+                                    color = tokens.ink2,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (finalSummary.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(tokens.line2),
+            )
+            Text(
+                text = finalSummary,
+                color = tokens.ink,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+            )
+        }
+        if (finalAttachments.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                finalAttachments.forEach { att ->
+                    val name = att.str("name") ?: "产出附件"
+                    val mime = att.str("mimeType").orEmpty()
+                    val localPath = att.str("localPath") ?: att.str("url")
+                    if (!localPath.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = tokens.surface2,
+                            border = BorderStroke(0.5.dp, tokens.line2),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { openLocalFileUri(context, localPath, mime) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Lucide.FileText,
+                                    contentDescription = null,
+                                    tint = tokens.accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = name,
+                                    color = tokens.ink,
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatVideoDuration(durationMs: Long?): String? {
+    val ms = durationMs?.takeIf { it > 0L } ?: return null
+    val totalSec = ((ms + 500L) / 1000L).coerceAtLeast(1L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return "%d:%02d".format(min, sec)
 }
 
 @Composable

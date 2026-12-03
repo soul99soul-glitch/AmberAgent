@@ -28,6 +28,7 @@ import app.amber.core.settings.secret.createAndroidSecretStore
 import app.amber.feature.prompts.AgentSoulState
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.todo.PersonalTodoStore
+import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.ContinuationInterceptor
@@ -43,11 +44,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainCoroutineDispatcher
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -564,6 +569,70 @@ class MacGatewayRepository(
         root?._crossDeviceHandoffs ?: MutableStateFlow(emptyList())
     val crossDeviceHandoffs: StateFlow<List<CrossDeviceHandoffEntry>> = _crossDeviceHandoffs.asStateFlow()
 
+    private val _incomingReturnResultHandoffs: MutableStateFlow<List<CrossDeviceHandoffEntry>> =
+        root?._incomingReturnResultHandoffs ?: MutableStateFlow(emptyList())
+    val incomingReturnResultHandoffs: StateFlow<List<CrossDeviceHandoffEntry>> =
+        _incomingReturnResultHandoffs.asStateFlow()
+
+    private val _incomingOrchestrationUpdates: MutableSharedFlow<Pair<String?, UIMessagePart.CrossDeviceCard>> =
+        root?._incomingOrchestrationUpdates ?: MutableSharedFlow(
+            extraBufferCapacity = 32,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+    val incomingOrchestrationUpdates: SharedFlow<Pair<String?, UIMessagePart.CrossDeviceCard>> =
+        _incomingOrchestrationUpdates.asSharedFlow()
+
+    private val _resolvedApprovalEvents: MutableSharedFlow<ApprovalResolvedEventPayload> =
+        root?._resolvedApprovalEvents ?: MutableSharedFlow(
+            extraBufferCapacity = 32,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+    val resolvedApprovalEvents: SharedFlow<ApprovalResolvedEventPayload> =
+        _resolvedApprovalEvents.asSharedFlow()
+
+    private val eventStreamCoordinator: CrossDeviceEventStreamCoordinator? =
+        if (endpointRole == GatewayEndpointRole.CLOUD) {
+            CrossDeviceEventStreamCoordinator(
+                scope = backgroundScope,
+                onEvent = { source, envelope ->
+                    val sourceClient = (source as? MacGatewayClientEventStreamTransport)?.client ?: return@CrossDeviceEventStreamCoordinator
+                    handleStreamEvent(sourceClient, envelope)
+                },
+                onConnected = { source ->
+                    val sourceClient = (source as? MacGatewayClientEventStreamTransport)?.client ?: return@CrossDeviceEventStreamCoordinator
+                    if (client === sourceClient) {
+                        _crossDeviceFeatures.update { it.copy(eventStreamSupported = true) }
+                        deviceToolLoop?.setEventStreamLive(true)
+                        reconcileCloudPolling()
+                    }
+                },
+                onUnsupported = { source ->
+                    val sourceClient = (source as? MacGatewayClientEventStreamTransport)?.client ?: return@CrossDeviceEventStreamCoordinator
+                    if (client === sourceClient) {
+                        _crossDeviceFeatures.update { it.copy(eventStreamSupported = false) }
+                        deviceToolLoop?.setEventStreamLive(false)
+                        reconcileCloudPolling()
+                        reconcileWave2ForegroundWatcher()
+                    }
+                },
+                onUnauthorized = { source ->
+                    val sourceClient = (source as? MacGatewayClientEventStreamTransport)?.client ?: return@CrossDeviceEventStreamCoordinator
+                    forget(sourceClient, MacGatewayException.Unauthorized())
+                },
+                nowMs = nowMs,
+            )
+        } else {
+            null
+        }
+
+    private val disconnectedStreamStatus = MutableStateFlow(CrossDeviceStreamStatus())
+    val eventStreamStatus: StateFlow<CrossDeviceStreamStatus>
+        get() = eventStreamCoordinator?.status ?: root?.eventStreamStatus ?: disconnectedStreamStatus
+
+    fun isEventStreamConnected(): Boolean = eventStreamStatus.value.isConnected
+
+    fun shouldFallbackInboxPoll(): Boolean = eventStreamStatus.value.shouldFallbackPoll(nowMs())
+
     private val inboxPollMutex = Mutex()
     private var lastInboxSinceMs: Long = 0L
     private val _crossDeviceFeatures = MutableStateFlow(CrossDeviceFeatureAvailability())
@@ -698,6 +767,7 @@ class MacGatewayRepository(
             isForeground.collect { foreground ->
                 if (foreground == previousForeground) return@collect
                 previousForeground = foreground
+                eventStreamCoordinator?.setForeground(foreground)
                 if (foreground) {
                     requestImmediatePoll(REASON_FOREGROUND)
                     deviceToolLoop?.onForeground()
@@ -727,12 +797,28 @@ class MacGatewayRepository(
                     }
                     reconcileWave2ForegroundWatcher()
                 } else {
+                    deviceToolLoop?.setEventStreamLive(false)
                     reconcileCloudPolling()
                     reconcileWave2ForegroundWatcher()
                     backgroundScope.launch {
                         ready.await()
                         deviceContextReporter?.reportIfNeeded(stateTransition = true)
                     }
+                }
+            }
+        }
+
+        if (eventStreamCoordinator != null) {
+            backgroundScope.launch {
+                var wasConnected = false
+                eventStreamCoordinator.status.collect { streamStatus ->
+                    val nowConnected = streamStatus.isConnected
+                    if (wasConnected && !nowConnected) {
+                        deviceToolLoop?.setEventStreamLive(false)
+                        reconcileCloudPolling()
+                        reconcileWave2ForegroundWatcher()
+                    }
+                    wasConnected = nowConnected
                 }
             }
         }
@@ -800,6 +886,7 @@ class MacGatewayRepository(
             )
             client?.let { activeClient ->
                 deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(activeClient))
+                eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(activeClient), isForeground.value)
             }
             ready.complete(Unit)
             reconcileCloudPolling()
@@ -901,6 +988,7 @@ class MacGatewayRepository(
                     throw failure
                 }
                 deviceToolLoop?.detach()
+                eventStreamCoordinator?.detach()
                 val enabled = _selectedDialogueRole.value == endpointRole
                 val memorySyncEnabled = memorySyncStateStore.isEnabledFor(connection.gatewayId)
                 cloudCoordinator.restore(enabled = enabled, connection = connection, persisted = null) {
@@ -933,6 +1021,7 @@ class MacGatewayRepository(
                     )
                 }
                 deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(pairedClient))
+                eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(pairedClient), isForeground.value)
                 previousCredential?.let { runCatching { tokenVault.delete(it) } }
             }
         }
@@ -1266,27 +1355,35 @@ class MacGatewayRepository(
         val target = slot(entry.slotRole)
         target.ready.await()
         val normalized = decision.trim().lowercase()
-        if (normalized != CrossDeviceWave2Contract.DECISION_DENY && entry.item.mustApproveLocally) {
-            throw MacGatewayException.Forbidden("local_approval_required", requiresLocalApproval = true, riskLevel = entry.item.riskLevel)
-        }
         require(normalized == CrossDeviceWave2Contract.DECISION_DENY ||
             (normalized == CrossDeviceWave2Contract.DECISION_ANSWER && entry.item.isAskUser) ||
             (normalized == CrossDeviceWave2Contract.DECISION_APPROVE &&
                 entry.item.kind == CrossDeviceWave2Contract.APPROVAL_KIND_TOOL)
         ) { "Invalid decision for this approval" }
 
-        val needsBiometric = normalized == CrossDeviceWave2Contract.DECISION_APPROVE && entry.item.highRisk
+        // Phase 2 D6 decision (2026-12-04): allow approving high-risk / L3 / requiresLocalApproval
+        // Mac actions remotely when paired native app + unlocked foreground + biometric verification
+        // all succeed; reject with Forbidden when any condition is missing.
+        val needsBiometric = normalized == CrossDeviceWave2Contract.DECISION_APPROVE && entry.item.requiresBiometricApproval
         if (needsBiometric) {
             pairingMutex.withLock { target.requireCurrentApprovalLocked(entry) }
             if (verifyForeground?.invoke() != true) {
-                throw MacGatewayException.Forbidden("请在手机前台完成生物识别后批准")
+                throw MacGatewayException.Forbidden(
+                    code = "请在手机前台完成生物识别后批准",
+                    requiresLocalApproval = entry.item.mustApproveLocally,
+                    riskLevel = entry.item.riskLevel,
+                )
             }
         }
         return target.approvalMutex.withLock {
             val (source, deviceId) = pairingMutex.withLock {
                 val paired = target.requireCurrentApprovalLocked(entry)
                 if (needsBiometric && !target.isForeground.value) {
-                    throw MacGatewayException.Forbidden("请在手机前台完成生物识别后批准")
+                    throw MacGatewayException.Forbidden(
+                        code = "请在手机前台完成生物识别后批准",
+                        requiresLocalApproval = entry.item.mustApproveLocally,
+                        riskLevel = entry.item.riskLevel,
+                    )
                 }
                 paired to target._state.value.connection?.deviceId
             }
@@ -1592,13 +1689,15 @@ class MacGatewayRepository(
         }.sortedByDescending { it.item.createdAtMs }
 
         val cloudSlots = slots.filter { it.endpointRole == GatewayEndpointRole.CLOUD }
-        owner._crossDeviceHandoffs.value = cloudSlots.flatMap { slot ->
+        val allHandoffs = cloudSlots.flatMap { slot ->
             val connection = slot._state.value.connection ?: return@flatMap emptyList()
             val now = slot.nowMs() + slot.handoffClockOffsetMs
             slot._latestHandoffs.value
                 .filterNot { it.isExpiredAt(now) }
                 .map { CrossDeviceHandoffEntry(slot.endpointRole, connection.name, it, slot._connectionGeneration.value) }
         }.sortedByDescending { it.item.createdAtMs }
+        owner._crossDeviceHandoffs.value = allHandoffs.filterNot { it.item.isReturnResult }
+        owner._incomingReturnResultHandoffs.value = allHandoffs.filter { it.item.isReturnResult }
 
         owner._incomingRelayItems.value = cloudSlots
             .flatMap { it._slotRelayItems.value }
@@ -1728,6 +1827,232 @@ class MacGatewayRepository(
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
+        }
+    }
+
+    /**
+     * Request a short-lived LAN acceleration ticket (`POST /v2/devices/{targetDeviceId}/lan-ticket`, Phase 2 §3.3).
+     * Returns `null` on HTTP 404/501 (older cloud daemon) or network failure so callers fall back to cloud.
+     */
+    suspend fun requestLanTicket(
+        targetDeviceId: String,
+        request: LanTicketRequest,
+        expectedGeneration: Long? = null,
+    ): LanTicketResponse? {
+        if (!_crossDeviceFeatures.value.lanTicketSupported) return null
+        val activeClient = try {
+            requireClient(expectedGeneration)
+        } catch (_: Exception) {
+            return null
+        }
+        return try {
+            val response = activeClient.requestLanTicket(targetDeviceId, request)
+            _crossDeviceFeatures.update { it.copy(lanTicketSupported = true) }
+            response
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            null
+        } catch (error: Exception) {
+            if (isEndpointNotFound(error)) {
+                _crossDeviceFeatures.update { it.copy(lanTicketSupported = false) }
+            }
+            null
+        }
+    }
+
+    /** Returns an online Mac device visible via Amber Cloud capabilities (Phase 2 §3.4). */
+    fun onlineCloudMacDevice(): DeviceCapabilitiesSnapshot? {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        val selfId = cloud.state.value.connection?.deviceId ?: return null
+        return cloud.deviceToolLoopState.value.pairedDevices.firstOrNull { device ->
+            device.deviceId != selfId &&
+                device.live &&
+                device.platform.trim().lowercase() in setOf("mac", "macos")
+        }
+    }
+
+    /** True when dual-paired users should auto-route Mac actions via Amber Cloud (Phase 2 §3.4). */
+    fun shouldPreferCloudForMac(): Boolean = onlineCloudMacDevice() != null
+
+    /**
+     * Dispatches a single real-time SSE event received from `GET /v2/events/stream` (Phase 2 §2.2).
+     */
+    internal suspend fun handleStreamEvent(
+        sourceClient: MacGatewayClient,
+        envelope: CrossDeviceEventEnvelope,
+    ) {
+        when (envelope.type) {
+            CrossDeviceEventType.APPROVAL_CREATED -> {
+                val item = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(PendingApprovalItem.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                pairingMutex.withLock {
+                    if (client !== sourceClient) return
+                    _pendingApprovals.update { list ->
+                        (list.filterNot { it.id == item.id } + item).sortedByDescending { it.createdAtMs }
+                    }
+                    rebuildAggregatedWave2Inboxes()
+                }
+            }
+
+            CrossDeviceEventType.APPROVAL_RESOLVED -> {
+                val resolved = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(ApprovalResolvedEventPayload.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                if (resolved.id.isNotBlank()) {
+                    pairingMutex.withLock {
+                        if (client !== sourceClient) return
+                        removeApprovalLocked(sourceClient, resolved.id)
+                    }
+                    (root ?: this)._resolvedApprovalEvents.tryEmit(resolved)
+                }
+            }
+
+            CrossDeviceEventType.HANDOFF_CREATED -> {
+                val item = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(ConversationHandoffItem.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                pairingMutex.withLock {
+                    if (client !== sourceClient) return
+                    val connection = _state.value.connection ?: return
+                    if (item.sourceDeviceId == connection.deviceId) return
+                    val now = nowMs() + handoffClockOffsetMs
+                    if (item.isExpiredAt(now)) return
+                    _latestHandoffs.update { list ->
+                        (list.filterNot { it.id == item.id } + item).sortedByDescending { it.createdAtMs }
+                    }
+                    rebuildAggregatedWave2Inboxes()
+                }
+            }
+
+            CrossDeviceEventType.HANDOFF_DELETED -> {
+                val deleted = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(ResourceIdEventPayload.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                if (deleted.id.isNotBlank()) {
+                    pairingMutex.withLock {
+                        if (client !== sourceClient) return
+                        _latestHandoffs.update { list -> list.filterNot { it.id == deleted.id } }
+                        rebuildAggregatedWave2Inboxes()
+                    }
+                }
+            }
+
+            CrossDeviceEventType.RELAY_CREATED -> {
+                val item = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(RelayItemMeta.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                pairingMutex.withLock {
+                    if (client !== sourceClient) return
+                    _slotRelayItems.update { list ->
+                        (list.filterNot { it.id == item.id } + item).sortedByDescending { it.createdAtMs }.take(50)
+                    }
+                    rebuildAggregatedWave2Inboxes()
+                }
+            }
+
+            CrossDeviceEventType.RELAY_DELETED -> {
+                val deleted = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(ResourceIdEventPayload.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                if (deleted.id.isNotBlank()) {
+                    pairingMutex.withLock {
+                        if (client !== sourceClient) return
+                        _slotRelayItems.update { list -> list.filterNot { it.id == deleted.id } }
+                        rebuildAggregatedWave2Inboxes()
+                    }
+                }
+            }
+
+            CrossDeviceEventType.DEVICE_CALL_QUEUED -> {
+                val call = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(DeviceCallPollItem.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                deviceToolLoop?.onQueuedCallFromStream(call)
+            }
+
+            CrossDeviceEventType.DEVICE_CALL_COMPLETED -> {
+                val receipt = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(CrossDeviceCallReceipt.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                pairingMutex.withLock {
+                    if (client !== sourceClient) return
+                    val key = receipt.callId.trim().ifEmpty { "${receipt.tool}:${receipt.createdAtMs}" }
+                    _slotCallReceipts.update { list ->
+                        (list.filterNot { it.callId.trim().ifEmpty { "${it.tool}:${it.createdAtMs}" } == key } + receipt)
+                            .sortedByDescending { it.createdAtMs }
+                            .take(50)
+                    }
+                    rebuildAggregatedWave2Inboxes()
+                }
+            }
+
+            CrossDeviceEventType.DIALOGUE_EVENT -> {
+                val dialogueEvent = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(CloudDialogueEvent.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                cloudCoordinator.applyStreamDialogueEvent(sourceClient, dialogueEvent)
+            }
+
+            CrossDeviceEventType.DIALOGUE_PROCESS -> {
+                val process = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(DialogueProcessEventPayload.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                cloudCoordinator.applyStreamProcessEvent(sourceClient, process)
+            }
+
+            CrossDeviceEventType.DEVICE_PRESENCE -> {
+                val snapshot = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(DeviceCapabilitiesSnapshot.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                if (snapshot.deviceId.isNotBlank()) {
+                    val current = deviceToolLoopState.value.pairedDevices
+                    val updated = (current.filterNot { it.deviceId == snapshot.deviceId } + snapshot)
+                        .sortedByDescending { it.updatedAtMs }
+                    deviceToolLoop?.updatePairedDevices(sourceClient, updated)
+                }
+            }
+
+            CrossDeviceEventType.SYNC_HINT -> {
+                val hint = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(SyncHintEventPayload.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                when (hint.domain.trim().lowercase()) {
+                    "soul" -> soulSyncCoordinator?.onRemoteSoulRevision(hint.revision, sourceClient)
+                    "memory" -> memorySyncCoordinator?.onRemoteMemoryRev(hint.revision, sourceClient)
+                    "todos" -> todoSyncCoordinator?.syncTodos(
+                        trigger = PersonalTodoCloudSyncCoordinator.TRIGGER_MANUAL,
+                        source = MacGatewayClientTodoSyncTransport(sourceClient),
+                    )
+                    else -> Unit
+                }
+            }
+
+            CrossDeviceEventType.ORCHESTRATION_STEP_UPDATED -> {
+                val card = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(UIMessagePart.CrossDeviceCard.serializer(), envelope.payload)
+                }.getOrNull() ?: return
+                (root ?: this)._incomingOrchestrationUpdates.tryEmit(envelope.conversationId to card)
+            }
+
+            CrossDeviceEventType.STREAM_RESET -> {
+                val reset = runCatching {
+                    MacGatewayJson.decodeFromJsonElement(StreamResetEventPayload.serializer(), envelope.payload)
+                }.getOrNull()
+                if (reset != null && reset.latestEventSeq > 0L) {
+                    eventStreamCoordinator?.resetCursor(reset.latestEventSeq)
+                }
+                backgroundScope.launch {
+                    pollCrossDeviceInbox()
+                    if (_state.value.isCloudDialogueActive) {
+                        pollCloudDialogueOnce()
+                    }
+                }
+            }
+
+            else -> Unit
         }
     }
 
@@ -1918,8 +2243,11 @@ class MacGatewayRepository(
                     if (!isForeground.value || _state.value.connection == null) break
                     // Finish an in-flight PUT before a lifecycle transition issues its next PUT.
                     withContext(NonCancellable) { deviceContextReporter?.reportIfNeeded() }
-                    refreshPendingApprovals()
-                    refreshLatestHandoffs()
+                    // Phase 2 §2.2: pause periodic approval/handoff polling while SSE stream is connected.
+                    if (eventStreamCoordinator?.status?.value?.isConnected != true) {
+                        refreshPendingApprovals()
+                        refreshLatestHandoffs()
+                    }
                 }
             }
         }
@@ -2325,18 +2653,45 @@ class MacGatewayRepository(
         }
     }
 
-    suspend fun uploadPushToken(expectedGeneration: Long? = null) {
-        uploadPushToken(requireClient(expectedGeneration))
+    suspend fun uploadPushToken(expectedGeneration: Long? = null): Boolean {
+        return uploadPushToken(requireClient(expectedGeneration))
     }
 
-    private suspend fun uploadPushToken(client: MacGatewayClient) {
-        val pushToken = fetchFcmToken()
+    private suspend fun uploadPushToken(client: MacGatewayClient): Boolean {
+        val pushToken = fetchFcmTokenOrNull() ?: return false
         if (this.client !== client) throw MacGatewayException.Conflict("gateway_pairing_changed")
-        client.registerPushToken(pushToken)
+        client.registerPushToken(
+            pushToken = pushToken,
+            provider = "fcm",
+            appId = runCatching { context.packageName }.getOrNull(),
+        )
         updateStateFor(client) { state ->
             state.copy(status = state.status?.copy(device = state.status.device.copy(pushRegistered = true)))
         }
+        return true
     }
+
+    /** `DELETE /v1/push-token` — explicitly unregister push token (Phase 2 §2.3); ignores 404. */
+    suspend fun unregisterPushToken(expectedGeneration: Long? = null) {
+        val activeClient = requireClient(expectedGeneration)
+        try {
+            activeClient.unregisterPushToken()
+        } catch (_: MacGatewayException.NotFound) {
+            // Older gateway without DELETE /v1/push-token.
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+        updateStateFor(activeClient) { state ->
+            state.copy(status = state.status?.copy(device = state.status.device.copy(pushRegistered = false)))
+        }
+    }
+
+    fun isFirebaseMessagingConfigured(): Boolean = runCatching {
+        val app = FirebaseApp.getApps(context).firstOrNull() ?: return@runCatching false
+        val apiKey = app.options.apiKey.orEmpty().trim()
+        apiKey.isNotEmpty() && apiKey != "local-firebase-disabled"
+    }.getOrDefault(false)
 
     suspend fun testPush(expectedGeneration: Long? = null) {
         requireClient(expectedGeneration).testPush()
@@ -2349,7 +2704,10 @@ class MacGatewayRepository(
             if (expectedGeneration != null && expectedGeneration != _connectionGeneration.value) {
                 throw MacGatewayException.Conflict("gateway_pairing_changed")
             }
-            client.also { deviceToolLoop?.detach() }
+            client.also {
+                deviceToolLoop?.detach()
+                eventStreamCoordinator?.detach()
+            }
         }
         val acknowledged = try {
             client?.unpair()
@@ -2359,6 +2717,7 @@ class MacGatewayRepository(
                 pairingMutex.withLock {
                     if (client != null && this@MacGatewayRepository.client === client) {
                         deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(client))
+                        eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(client), isForeground.value)
                     }
                 }
             }
@@ -2417,6 +2776,8 @@ class MacGatewayRepository(
     private fun computePeriodicDelayMs(): Long? {
         val state = _state.value
         if (state.connection == null || state.cloudDialogueSupported == false) return null
+        // Phase 2 §2.2: pause periodic /v2/dialogue/events polling while SSE stream is live.
+        if (eventStreamCoordinator?.status?.value?.isConnected == true) return null
         val ui = _cloudDialogueState.value
         val hasActive = ui.hasActiveTasks()
         val hasPending = ui.hasPendingSubmissions()
@@ -2473,7 +2834,9 @@ class MacGatewayRepository(
             val ui = _cloudDialogueState.value
             val hasActive = ui.hasActiveTasks()
             val hasPending = ui.hasPendingSubmissions()
-            val periodicEnabled = state.cloudDialogueSupported != false && (state.isCloudDialogueActive || hasActive || hasPending)
+            val periodicEnabled = state.cloudDialogueSupported != false &&
+                eventStreamCoordinator?.status?.value?.isConnected != true &&
+                (state.isCloudDialogueActive || hasActive || hasPending)
             val delayMs = if (periodicEnabled) {
                 cloudPollDelayMs(
                     foreground = isForeground.value,
@@ -2600,6 +2963,7 @@ class MacGatewayRepository(
             pairingMutex.withLock {
                 if (client !== expectedClient) return@withLock
                 deviceToolLoop?.detach()
+                eventStreamCoordinator?.detach()
                 val credential = storedCredential(dataStore.data.first())
                 dataStore.edit { clearPairing(it) }
                 cloudCoordinator.restore(enabled = false, connection = null, persisted = null) {
@@ -2636,12 +3000,22 @@ class MacGatewayRepository(
             Unit
         }
 
-    private suspend fun fetchFcmToken(): String = suspendCancellableCoroutine { continuation ->
-        FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
-            val token = if (task.isSuccessful) task.result else null
-            if (token != null) continuation.resume(token)
-            else continuation.resumeWithException(task.exception ?: IllegalStateException("FCM token unavailable"))
-        }
+    private suspend fun fetchFcmTokenOrNull(): String? {
+        if (!isFirebaseMessagingConfigured()) return null
+        return runCatching {
+            suspendCancellableCoroutine<String?> { continuation ->
+                val messaging = runCatching { FirebaseMessaging.getInstance() }.getOrNull()
+                if (messaging == null) {
+                    if (continuation.isActive) continuation.resume(null)
+                    return@suspendCancellableCoroutine
+                }
+                messaging.token.addOnCompleteListener { task ->
+                    if (!continuation.isActive) return@addOnCompleteListener
+                    val token = if (task.isSuccessful) task.result?.takeIf { it.isNotBlank() } else null
+                    continuation.resume(token)
+                }
+            }
+        }.getOrNull()
     }
 
     private fun CloudDialogueUiState.hasActiveTasks(): Boolean =

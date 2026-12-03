@@ -364,6 +364,7 @@ class CrossDeviceUnifiedP0Test {
                     TOOL_DEVICE_LIST,
                     TOOL_DEVICE_CALL,
                     TOOL_DEVICE_SCREEN_SNAPSHOT,
+                    app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD,
                     TOOL_DEVICE_SEND_FILE,
                     TOOL_HANDOFF_TO_DEVICE,
                     TOOL_DELEGATE_TO,

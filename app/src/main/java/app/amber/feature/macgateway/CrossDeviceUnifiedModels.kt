@@ -25,17 +25,25 @@ object CrossDeviceUnifiedContract {
     const val CARD_KIND_FILE = "file"
     const val CARD_KIND_APPROVAL = "approval"
     const val CARD_KIND_HANDOFF = "handoff"
+    const val CARD_KIND_ORCHESTRATION = "orchestration"
 
     const val CARD_STATUS_PENDING = "pending"
     const val CARD_STATUS_RUNNING = "running"
     const val CARD_STATUS_DONE = "done"
     const val CARD_STATUS_FAILED = "failed"
     const val CARD_STATUS_EXPIRED = "expired"
+
+    const val ORCH_STEP_PENDING = "pending"
+    const val ORCH_STEP_RUNNING = "running"
+    const val ORCH_STEP_WAITING_APPROVAL = "waiting_approval"
+    const val ORCH_STEP_DONE = "done"
+    const val ORCH_STEP_FAILED = "failed"
+    const val ORCH_STEP_SKIPPED = "skipped"
 }
 
 /**
- * Tracks optional P0 cloud endpoints that may return HTTP 404 on older cloud daemons.
- * When false, UI hides the corresponding action buttons without surfacing errors.
+ * Tracks optional cloud endpoints that may return HTTP 404 on older cloud daemons.
+ * When false, UI hides the corresponding action buttons or silently degrades without surfacing errors.
  */
 data class CrossDeviceFeatureAvailability(
     val deviceCallsSupported: Boolean = true,
@@ -44,6 +52,8 @@ data class CrossDeviceFeatureAvailability(
     val handoffsSupported: Boolean = true,
     val relaySupported: Boolean = true,
     val approvalsSupported: Boolean = true,
+    val eventStreamSupported: Boolean = true,
+    val lanTicketSupported: Boolean = true,
 )
 
 // ---------------------------------------------------------------------------
@@ -158,4 +168,132 @@ data class CrossDeviceActivityItem(
     val sourceLabel: String,
     val statusLabel: String,
     val createdAtMs: Long,
+)
+
+// ---------------------------------------------------------------------------
+// Phase 2 §3.3 — Optional LAN direct data-plane acceleration
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class LanAccelInfo(
+    val enabled: Boolean = false,
+    val addresses: List<String> = emptyList(),
+    val port: Int = 47823,
+    val spkiFingerprint: String = "",
+) {
+    fun isUsable(): Boolean = enabled && addresses.isNotEmpty() && port in 1..65535 && spkiFingerprint.isNotBlank()
+}
+
+@Serializable
+data class LanTicketRequest(
+    val scope: String,
+    val sizeBytes: Long? = null,
+    val mimeType: String? = null,
+    val filename: String? = null,
+)
+
+@Serializable
+data class LanTicketResponse(
+    val ticketId: String = "",
+    val secret: String = "",
+    val expiresAtMs: Long = 0L,
+    val lanAccel: LanAccelInfo? = null,
+)
+
+object LanAccelScope {
+    const val FILE_UPLOAD = "file_upload"
+    const val FILE_DOWNLOAD = "file_download"
+    const val SCREEN_PEEK = "screen_peek"
+    const val MAX_LAN_FILE_BYTES = 512L * 1024L * 1024L
+    const val CONNECT_TIMEOUT_MS = 1_500L
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 §2.2 — Real-time SSE event stream (`GET /v2/events/stream`)
+// ---------------------------------------------------------------------------
+
+object CrossDeviceEventType {
+    const val APPROVAL_CREATED = "approval.created"
+    const val APPROVAL_RESOLVED = "approval.resolved"
+    const val HANDOFF_CREATED = "handoff.created"
+    const val HANDOFF_DELETED = "handoff.deleted"
+    const val RELAY_CREATED = "relay.created"
+    const val RELAY_DELETED = "relay.deleted"
+    const val DEVICE_CALL_QUEUED = "device_call.queued"
+    const val DEVICE_CALL_COMPLETED = "device_call.completed"
+    const val LAN_TICKET_ISSUED = "lan_ticket.issued"
+    const val DIALOGUE_EVENT = "dialogue.event"
+    const val DIALOGUE_PROCESS = "dialogue.process"
+    const val DEVICE_PRESENCE = "device.presence"
+    const val SYNC_HINT = "sync.hint"
+    const val ORCHESTRATION_STEP_UPDATED = "orchestration.step_updated"
+    const val STREAM_RESET = "stream.reset"
+}
+
+@Serializable
+data class CrossDeviceEventEnvelope(
+    val eventSeq: Long = 0L,
+    val eventId: String = "",
+    val type: String = "",
+    val occurredAtMs: Long = 0L,
+    val conversationId: String? = null,
+    val payload: JsonElement = JsonObject(emptyMap()),
+)
+
+@Serializable
+data class ApprovalResolvedEventPayload(
+    val id: String = "",
+    val status: String = "",
+    val actorDeviceId: String? = null,
+    val conversationId: String? = null,
+    val toolCallId: String? = null,
+)
+
+@Serializable
+data class ResourceIdEventPayload(
+    val id: String = "",
+)
+
+@Serializable
+data class DialogueProcessEventPayload(
+    val conversationId: String? = null,
+    val workItemId: String? = null,
+    val host: String? = null,
+    val statusText: String = "",
+    val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+data class SyncHintEventPayload(
+    val domain: String = "",
+    val revision: Long = 0L,
+)
+
+@Serializable
+data class StreamResetEventPayload(
+    val reason: String = "",
+    val latestEventSeq: Long = 0L,
+)
+
+// ---------------------------------------------------------------------------
+// Phase 2 §4.2 — Multi-step cross-device orchestration card payload models
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class OrchestrationStepItem(
+    val stepId: String,
+    val title: String,
+    val targetDeviceId: String = "",
+    val targetDeviceName: String = "",
+    val tool: String = "",
+    val status: String = CrossDeviceUnifiedContract.ORCH_STEP_PENDING,
+    val callId: String? = null,
+    val outputSummary: String? = null,
+    val relayId: String? = null,
+)
+
+@Serializable
+data class OrchestrationFinalResult(
+    val summary: String = "",
+    val attachments: List<HandoffAttachmentRef> = emptyList(),
 )

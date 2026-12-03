@@ -1196,6 +1196,77 @@ class CloudDialogueCoordinator(
         return pending
     }
 
+    /**
+     * Applies a single real-time `dialogue.event` pushed over `GET /v2/events/stream` (Phase 2 §2.2),
+     * reusing the exact same deduplication, attachment download, and timeline sink pipeline as polling.
+     */
+    suspend fun applyStreamDialogueEvent(
+        sourceClient: MacGatewayClient,
+        event: CloudDialogueEvent,
+    ) {
+        val gen = mutex.withLock {
+            if (clientProvider() !== sourceClient) return
+            runCatching { captureSendGenerationLocked(null) }.getOrNull() ?: return
+        }
+        val attachments = loadPageAttachments(sourceClient, listOf(event), gen)
+        val pendingPersist = mutex.withLock {
+            if (!isGenerationCurrentLocked(gen) || clientProvider() !== sourceClient) return
+            val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
+            if (key in seenEventIds) {
+                if (event.seq > cursor) cursor = event.seq
+                return
+            }
+            val outcome = applyEventLocked(event, gen, attachments[key].orEmpty())
+            if (outcome == ApplyEventOutcome.Applied ||
+                outcome == ApplyEventOutcome.AppliedProactive ||
+                outcome == ApplyEventOutcome.SkippedMalformedProactive
+            ) {
+                seenEventIds.add(key)
+                if (event.seq > cursor) cursor = event.seq
+                val persist = capturePersistLocked()
+                publishLocked()
+                persist to (isDurableBarrierEvent(event) || outcome == ApplyEventOutcome.AppliedProactive)
+            } else {
+                null
+            }
+        }
+        if (pendingPersist != null) {
+            commitPersist(pendingPersist.first, immediate = pendingPersist.second)
+        }
+    }
+
+    /**
+     * Updates the single-line progress status for an active cloud/Mac task from SSE `dialogue.process`
+     * without creating any persisted timeline message (Phase 2 §2.2).
+     */
+    suspend fun applyStreamProcessEvent(
+        sourceClient: MacGatewayClient,
+        payload: DialogueProcessEventPayload,
+    ) {
+        val workId = payload.workItemId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val statusText = payload.statusText.trim().takeIf { it.isNotEmpty() } ?: return
+        mutex.withLock {
+            if (clientProvider() !== sourceClient) return
+            val gen = runCatching { captureSendGenerationLocked(null) }.getOrNull() ?: return
+            if (!isGenerationCurrentLocked(gen)) return
+            val existing = tasksById[workId]
+            val convId = payload.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: existing?.conversationId.orEmpty()
+            tasksById[workId] = (existing ?: CloudTaskSession(
+                workItemId = workId,
+                topicId = workId,
+                conversationId = convId,
+                title = titleForTopicLocked(workId, workId),
+            )).copy(
+                conversationId = convId,
+                progressText = statusText,
+                processEventCount = (existing?.processEventCount ?: 0) + 1,
+                updatedAtMs = payload.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            )
+            publishLocked()
+        }
+    }
+
     suspend fun pollOnce(reportFailure: Boolean = false, expectedConnectionGeneration: Long? = null) {
         val (currentCursor, boundConversationId, pollGen) = mutex.withLock {
             Triple(cursor, activeConversationId, captureSendGenerationLocked(expectedConnectionGeneration))

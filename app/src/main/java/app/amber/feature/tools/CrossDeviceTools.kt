@@ -9,6 +9,7 @@ import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.automation.display.VirtualDisplayLastFrameCache
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
+import app.amber.core.automation.display.VirtualDisplayScreenRecorder
 import app.amber.core.files.FilesManager
 import app.amber.core.jev.ScreenshotAttempt
 import app.amber.core.model.Conversation
@@ -23,11 +24,20 @@ import app.amber.feature.macgateway.DeviceCallStatusResponse
 import app.amber.feature.macgateway.DeviceCapabilitiesSnapshot
 import app.amber.feature.macgateway.DeviceScreenPeekRequest
 import app.amber.feature.macgateway.DeviceScreenPeekResponse
+import app.amber.feature.macgateway.DeviceToolContract
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.HandoffMessageItem
 import app.amber.feature.macgateway.HandoffMessageSnippet
+import app.amber.feature.macgateway.HandoffOriginStore
+import app.amber.feature.macgateway.LanAccelClient
+import app.amber.feature.macgateway.LanAccelScope
+import app.amber.feature.macgateway.LanTicketRequest
+import app.amber.feature.macgateway.LanTicketResponse
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.macgateway.MacGatewayWireJson
+import app.amber.feature.macgateway.OrchestrationFinalResult
+import app.amber.feature.macgateway.OrchestrationStepItem
 import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
 import app.amber.feature.macgateway.RelayItemDetail
@@ -37,6 +47,7 @@ import app.amber.feature.workspace.WorkspaceManager
 import java.io.File
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -51,19 +62,23 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 const val TOOL_DEVICE_LIST = "device_list"
 const val TOOL_DEVICE_CALL = "device_call"
 const val TOOL_DEVICE_SCREEN_SNAPSHOT = "device_screen_snapshot"
+const val TOOL_DEVICE_SCREEN_RECORD = "device_screen_record"
 const val TOOL_DEVICE_SEND_FILE = "device_send_file"
 const val TOOL_HANDOFF_TO_DEVICE = "handoff_to_device"
 const val TOOL_DELEGATE_TO = "delegate_to"
 
 /**
- * Narrow transport interface for [CrossDeviceTools] so JVM unit tests can exercise all 6 unified
- * tools and 404 degradation deterministically without booting Android or OkHttp.
+ * Narrow transport interface for [CrossDeviceTools] so JVM unit tests can exercise all unified
+ * tools, D-lite toolSpecs, F-lite screen recording, §4 orchestration, LAN acceleration, and 404
+ * degradation deterministically without booting Android or OkHttp.
  */
 interface CrossDeviceToolGateway {
     suspend fun listDevices(): List<DeviceCapabilitiesSnapshot>
@@ -78,6 +93,11 @@ interface CrossDeviceToolGateway {
     fun localDeviceName(): String
     fun localCapabilities(): List<String>
 
+    fun cachedOnlineDevices(): List<DeviceCapabilitiesSnapshot> = emptyList()
+    suspend fun requestLanTicket(targetDeviceId: String, request: LanTicketRequest): LanTicketResponse? = null
+    suspend fun lanUploadFile(ticket: LanTicketResponse, file: File, mimeType: String): Boolean = false
+    suspend fun lanFetchScreenFrame(ticket: LanTicketResponse, maxEdgePx: Int): ByteArray? = null
+
     data class DelegateOutcome(
         val status: String,
         val targetLabel: String,
@@ -91,12 +111,30 @@ interface CrossDeviceToolGateway {
 internal class MacGatewayCrossDeviceToolGateway(
     private val repository: MacGatewayRepository,
     private val conversationStore: ConversationStore,
+    private val lanClient: LanAccelClient = LanAccelClient(),
 ) : CrossDeviceToolGateway {
     private fun cloudSlot(): MacGatewayRepository = repository.slot(GatewayEndpointRole.CLOUD)
 
     private fun primarySlot(): MacGatewayRepository =
         cloudSlot().takeIf { it.state.value.connection != null }
             ?: error("跨设备接力、看屏和快传需要连接 Amber 云端。")
+
+    override fun cachedOnlineDevices(): List<DeviceCapabilitiesSnapshot> =
+        cloudSlot().deviceToolLoopState.value.pairedDevices.filter { it.live }
+
+    override suspend fun requestLanTicket(
+        targetDeviceId: String,
+        request: LanTicketRequest,
+    ): LanTicketResponse? {
+        val slot = cloudSlot().takeIf { it.state.value.connection != null } ?: return null
+        return slot.requestLanTicket(targetDeviceId, request, expectedGeneration = slot.connectionGeneration.value)
+    }
+
+    override suspend fun lanUploadFile(ticket: LanTicketResponse, file: File, mimeType: String): Boolean =
+        lanClient.uploadFile(ticket, file, mimeType)
+
+    override suspend fun lanFetchScreenFrame(ticket: LanTicketResponse, maxEdgePx: Int): ByteArray? =
+        lanClient.fetchScreenFrame(ticket, maxEdgePx)
 
     override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> {
         val slot = cloudSlot().takeIf { it.state.value.connection != null } ?: return emptyList()
@@ -170,6 +208,49 @@ internal class MacGatewayCrossDeviceToolGateway(
         conversationId: String,
         task: String,
     ): CrossDeviceToolGateway.DelegateOutcome {
+        // Phase 2 §3.2 & §3.4: when delegating to Mac and an online Mac is connected via Amber Cloud,
+        // auto-route through Cloud device_call("mac_run_task") without needing the legacy 47821 Mac gateway.
+        if (target == GatewayEndpointRole.MAC) {
+            val cloudMac = repository.onlineCloudMacDevice()
+            if (cloudMac != null && "mac_run_task" in cloudMac.tools && cloudSlot().state.value.connection != null) {
+                val targetLabel = cloudMac.deviceName.ifBlank { "Mac" }
+                var response = createDeviceCall(
+                    targetDeviceId = cloudMac.deviceId,
+                    request = DeviceCallCreateRequest(
+                        tool = "mac_run_task",
+                        arguments = buildJsonObject { put("task", task) },
+                        waitSeconds = CrossDeviceUnifiedContract.MAX_DEVICE_CALL_WAIT_SECONDS,
+                        conversationId = conversationId,
+                    ),
+                )
+                for (attempt in 1..6) {
+                    if (response.status != CrossDeviceUnifiedContract.CALL_STATUS_PENDING || response.callId.isBlank()) {
+                        break
+                    }
+                    delay(1_500L)
+                    response = getDeviceCall(response.callId)
+                }
+                val resultObj = response.result as? JsonObject
+                val body = resultObj?.get("summary")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                    ?: resultObj?.get("text")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                    ?: resultObj?.get("output")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                    ?: response.error?.message
+                    ?: ""
+                val cardStatus = when (response.status.lowercase()) {
+                    CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED -> CrossDeviceUnifiedContract.CARD_STATUS_DONE
+                    CrossDeviceUnifiedContract.CALL_STATUS_PENDING -> CrossDeviceUnifiedContract.CARD_STATUS_RUNNING
+                    else -> CrossDeviceUnifiedContract.CARD_STATUS_FAILED
+                }
+                return CrossDeviceToolGateway.DelegateOutcome(
+                    status = cardStatus,
+                    targetLabel = targetLabel,
+                    summary = body.lineSequence().firstOrNull()?.take(240)?.takeIf { it.isNotBlank() }
+                        ?: if (cardStatus == CrossDeviceUnifiedContract.CARD_STATUS_DONE) "${targetLabel}已完成任务" else "已交给${targetLabel}执行",
+                    detailText = body.ifBlank { "${targetLabel}处理状态：${cardStatus}" },
+                    hasTimelineResult = false,
+                )
+            }
+        }
         val slot = repository.slot(target)
         val conn = slot.state.value.connection
             ?: error("尚未连接${if (target == GatewayEndpointRole.MAC) " Mac" else " Amber 云端"}，请先在「设置 → Amber 多终端」中配对。")
@@ -266,6 +347,7 @@ class CrossDeviceTools(
     private val screenAutomationTools: ScreenAutomationTools?,
     private val activityStore: AgentToolActivityStore,
     private val localVirtualScreenCaptureOverride: (suspend () -> LocalVirtualScreenShot?)? = null,
+    private val localVirtualScreenRecordOverride: (suspend (Int) -> LocalVirtualScreenRecording?)? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
     constructor(
@@ -294,6 +376,27 @@ class CrossDeviceTools(
         val height: Int,
     )
 
+    data class LocalVirtualScreenRecording(
+        val liveSessionId: String,
+        val packageName: String,
+        val videoRef: String,
+        val localPath: String,
+        val posterRef: String?,
+        val durationMs: Long,
+        val sizeBytes: Long,
+        val width: Int,
+        val height: Int,
+    )
+
+    private data class OrchestrationState(
+        val taskId: String,
+        val title: String,
+        val createdAt: Long,
+        val steps: MutableList<OrchestrationStepItem>,
+    )
+
+    private val orchestrationStates = ConcurrentHashMap<String, OrchestrationState>()
+
     private val resolver by lazy {
         workspaceManager?.let { SafeMediaSourceResolver(context, it) }
     }
@@ -302,6 +405,7 @@ class CrossDeviceTools(
         createDeviceListTool(),
         createDeviceCallTool(conversationId),
         createDeviceScreenSnapshotTool(conversationId),
+        createDeviceScreenRecordTool(conversationId),
         createDeviceSendFileTool(conversationId),
         createHandoffToDeviceTool(conversationId),
         createDelegateToTool(conversationId),
@@ -335,10 +439,27 @@ class CrossDeviceTools(
                                 put("online", d.live)
                                 put("lastActiveAt", d.updatedAtMs)
                                 put("capabilities", buildJsonArray { d.tools.forEach(::add) })
+                                if (d.toolSpecs.isNotEmpty()) {
+                                    put(
+                                        "toolSpecs",
+                                        buildJsonArray {
+                                            d.toolSpecs.forEach { spec ->
+                                                add(
+                                                    buildJsonObject {
+                                                        put("name", spec.name)
+                                                        put("description", spec.description)
+                                                        put("parameters", spec.parameters)
+                                                    },
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
                             },
                         )
                     }
                     if (remoteDevices.none { it.deviceId == localId }) {
+                        val localSpecs = app.amber.feature.macgateway.AndroidDeviceToolExecutor.buildToolSpecsFor(localCaps)
                         add(
                             buildJsonObject {
                                 put("deviceId", localId)
@@ -347,6 +468,22 @@ class CrossDeviceTools(
                                 put("online", true)
                                 put("lastActiveAt", nowMs())
                                 put("capabilities", buildJsonArray { localCaps.forEach(::add) })
+                                if (localSpecs.isNotEmpty()) {
+                                    put(
+                                        "toolSpecs",
+                                        buildJsonArray {
+                                            localSpecs.forEach { spec ->
+                                                add(
+                                                    buildJsonObject {
+                                                        put("name", spec.name)
+                                                        put("description", spec.description)
+                                                        put("parameters", spec.parameters)
+                                                    },
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
                             },
                         )
                     }
@@ -358,13 +495,23 @@ class CrossDeviceTools(
 
     private fun createDeviceCallTool(conversationId: Uuid?): Tool = Tool(
         name = TOOL_DEVICE_CALL,
-        description = "Invoke a declared tool on another online paired device via Amber Cloud (contract §2.1 & §3).",
+        description = buildDeviceCallDescription(gateway.cachedOnlineDevices(), gateway.localDeviceId()),
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
                     put("deviceId", strProp("Target paired deviceId from device_list."))
                     put("tool", strProp("Tool name declared in target device capabilities."))
                     put("arguments", objProp("JSON object of tool arguments."))
+                    put("orchestrationId", strProp("Optional shared task id for multi-step cross-device orchestration (updates one orchestration card in-place)."))
+                    put("orchestrationTitle", strProp("Optional overall title for the orchestration progress card."))
+                    put("stepId", strProp("Optional step identifier inside the orchestration card (e.g. 's1', 's2')."))
+                    put("stepTitle", strProp("Optional human-readable title for this orchestration step."))
+                    put("plannedSteps", buildJsonObject {
+                        put("type", "array")
+                        put("description", "Optional upfront list of steps [{stepId, title, targetDeviceId, targetDeviceName, tool}] for the orchestration card.")
+                        put("items", buildJsonObject { put("type", "object") })
+                    })
+                    put("finalSummary", strProp("Optional final conclusion summary when the orchestration completes."))
                 },
                 required = listOf("deviceId", "tool"),
             )
@@ -376,6 +523,38 @@ class CrossDeviceTools(
                 val deviceId = input.reqString("deviceId")
                 val tool = input.reqString("tool")
                 val arguments = (input.jsonObject["arguments"] as? JsonObject) ?: JsonObject(emptyMap())
+                val orchestrationId = input.optString("orchestrationId")
+                val orchestrationTitle = input.optString("orchestrationTitle")
+                val stepId = input.optString("stepId")
+                val stepTitle = input.optString("stepTitle")
+                val finalSummary = input.optString("finalSummary")
+                val plannedStepsRaw = input.jsonObject["plannedSteps"] as? JsonArray
+
+                val targetDeviceName = gateway.cachedOnlineDevices()
+                    .firstOrNull { it.deviceId == deviceId }?.deviceName?.takeIf { it.isNotBlank() }
+                    ?: deviceId
+
+                var orchCard: UIMessagePart.CrossDeviceCard? = null
+                val resolvedStepId = stepId ?: "s_${tool}_${nowMs()}"
+                if (orchestrationId != null) {
+                    orchCard = updateOrchestrationStep(
+                        conversationId = conversationId,
+                        taskId = orchestrationId,
+                        orchestrationTitle = orchestrationTitle,
+                        plannedStepsRaw = plannedStepsRaw,
+                        stepId = resolvedStepId,
+                        stepTitle = stepTitle ?: "$targetDeviceName · $tool",
+                        targetDeviceId = deviceId,
+                        targetDeviceName = targetDeviceName,
+                        tool = tool,
+                        stepStatus = CrossDeviceUnifiedContract.ORCH_STEP_RUNNING,
+                        callId = null,
+                        outputSummary = null,
+                        relayId = null,
+                        finalSummary = null,
+                    )
+                }
+
                 val response = try {
                     var current = gateway.createDeviceCall(
                         targetDeviceId = deviceId,
@@ -408,6 +587,37 @@ class CrossDeviceTools(
                         ),
                     )
                 }
+
+                if (orchestrationId != null) {
+                    val resultObj = response.result as? JsonObject
+                    val outputSummary = resultObj?.get("summary")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                        ?: resultObj?.get("text")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                        ?: response.error?.message?.takeIf { it.isNotBlank() }
+                        ?: if (response.status == CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED) "已完成" else "执行未完成"
+                    val relayId = resultObj?.get("relayId")?.let { (it as? JsonPrimitive)?.contentOrNull }
+                    val nextStepStatus = when (response.status.lowercase()) {
+                        CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED -> CrossDeviceUnifiedContract.ORCH_STEP_DONE
+                        CrossDeviceUnifiedContract.CALL_STATUS_PENDING -> CrossDeviceUnifiedContract.ORCH_STEP_RUNNING
+                        else -> CrossDeviceUnifiedContract.ORCH_STEP_FAILED
+                    }
+                    orchCard = updateOrchestrationStep(
+                        conversationId = conversationId,
+                        taskId = orchestrationId,
+                        orchestrationTitle = orchestrationTitle,
+                        plannedStepsRaw = null,
+                        stepId = resolvedStepId,
+                        stepTitle = stepTitle ?: "$targetDeviceName · $tool",
+                        targetDeviceId = deviceId,
+                        targetDeviceName = targetDeviceName,
+                        tool = tool,
+                        stepStatus = nextStepStatus,
+                        callId = response.callId.takeIf { it.isNotBlank() },
+                        outputSummary = outputSummary.take(240),
+                        relayId = relayId,
+                        finalSummary = finalSummary,
+                    )
+                }
+
                 val json = buildJsonObject {
                     put("callId", response.callId)
                     put("status", response.status)
@@ -424,10 +634,320 @@ class CrossDeviceTools(
                         put("error", JsonNull)
                     }
                 }
-                listOf(UIMessagePart.Text(json.toString()))
+                buildList {
+                    // Only return inline card when conversationStore didn't persist in-place (e.g. unit tests without store).
+                    if (orchCard != null && (conversationId == null || conversationStore == null)) {
+                        add(orchCard)
+                    }
+                    add(UIMessagePart.Text(json.toString()))
+                }
             }
         },
     )
+
+    private suspend fun updateOrchestrationStep(
+        conversationId: Uuid?,
+        taskId: String,
+        orchestrationTitle: String?,
+        plannedStepsRaw: JsonArray?,
+        stepId: String,
+        stepTitle: String,
+        targetDeviceId: String,
+        targetDeviceName: String,
+        tool: String,
+        stepStatus: String,
+        callId: String?,
+        outputSummary: String?,
+        relayId: String?,
+        finalSummary: String?,
+    ): UIMessagePart.CrossDeviceCard {
+        val state = orchestrationStates.computeIfAbsent(taskId) {
+            val initialSteps = parsePlannedSteps(plannedStepsRaw).toMutableList()
+            OrchestrationState(
+                taskId = taskId,
+                title = orchestrationTitle?.takeIf { it.isNotBlank() } ?: "跨设备编排任务",
+                createdAt = nowMs(),
+                steps = initialSteps,
+            )
+        }
+        val built = synchronized(state) {
+            if (plannedStepsRaw != null && state.steps.isEmpty()) {
+                state.steps.addAll(parsePlannedSteps(plannedStepsRaw))
+            }
+            val existingIdx = state.steps.indexOfFirst { it.stepId == stepId }
+            val updatedItem = if (existingIdx >= 0) {
+                val prev = state.steps[existingIdx]
+                prev.copy(
+                    title = stepTitle.ifBlank { prev.title },
+                    targetDeviceId = targetDeviceId.ifBlank { prev.targetDeviceId },
+                    targetDeviceName = targetDeviceName.ifBlank { prev.targetDeviceName },
+                    tool = tool.ifBlank { prev.tool },
+                    status = stepStatus,
+                    callId = callId ?: prev.callId,
+                    outputSummary = outputSummary ?: prev.outputSummary,
+                    relayId = relayId ?: prev.relayId,
+                ).also { state.steps[existingIdx] = it }
+            } else {
+                OrchestrationStepItem(
+                    stepId = stepId,
+                    title = stepTitle,
+                    targetDeviceId = targetDeviceId,
+                    targetDeviceName = targetDeviceName,
+                    tool = tool,
+                    status = stepStatus,
+                    callId = callId,
+                    outputSummary = outputSummary,
+                    relayId = relayId,
+                ).also { state.steps.add(it) }
+            }
+            val stepIndex = state.steps.indexOfFirst { it.stepId == updatedItem.stepId }.coerceAtLeast(0)
+            buildOrchestrationCard(
+                taskId = state.taskId,
+                title = orchestrationTitle?.takeIf { it.isNotBlank() } ?: state.title,
+                sourceDeviceId = gateway.localDeviceId(),
+                sourceDeviceName = gateway.localDeviceName(),
+                createdAt = state.createdAt,
+                currentStepIndex = stepIndex,
+                steps = state.steps.toList(),
+                finalSummary = finalSummary,
+            )
+        }
+        if (conversationId != null && conversationStore != null) {
+            conversationStore.upsertCrossDeviceCard(conversationId, built)
+        }
+        return built
+    }
+
+    private fun createDeviceScreenRecordTool(conversationId: Uuid?): Tool = Tool(
+        name = TOOL_DEVICE_SCREEN_RECORD,
+        description = "Record a short H.264 MP4 video clip (1-30s, <= 8 MiB) from another paired device (by deviceId) or from this Android device's active virtual display when deviceId is empty, and insert a playable video screen card into the conversation.",
+        parameters = {
+            InputSchema.Obj(
+                properties = buildJsonObject {
+                    put("deviceId", strProp("Optional target deviceId. Leave empty to record this Android device's active virtual screen."))
+                    put("seconds", buildJsonObject {
+                        put("type", "integer")
+                        put("description", "Clip duration in seconds (1-30, default 10).")
+                    })
+                },
+            )
+        },
+        needsApproval = true,
+        allowsAutoApproval = false,
+        mandatoryApproval = true,
+        execute = { input ->
+            trackTool(TOOL_DEVICE_SCREEN_RECORD, "录制设备屏幕") {
+                val deviceId = input.optString("deviceId")
+                val rawSeconds = (input.jsonObject["seconds"] as? JsonPrimitive)?.intOrNull
+                    ?: DeviceToolContract.DEFAULT_SCREEN_RECORD_SECONDS
+                val seconds = rawSeconds.coerceIn(
+                    DeviceToolContract.MIN_SCREEN_RECORD_SECONDS,
+                    DeviceToolContract.MAX_SCREEN_RECORD_SECONDS,
+                )
+                if (deviceId == null) {
+                    recordLocalVirtualScreen(seconds, conversationId)
+                } else {
+                    recordRemoteDeviceScreen(deviceId, seconds, conversationId)
+                }
+            }
+        },
+    )
+
+    private suspend fun recordLocalVirtualScreen(
+        seconds: Int,
+        conversationId: Uuid?,
+    ): List<UIMessagePart> {
+        val overrideRec = localVirtualScreenRecordOverride?.invoke(seconds)
+        val rec = if (overrideRec != null) {
+            overrideRec
+        } else {
+            val activeRun = SharedScreenDisplays.firstActive()?.live
+                ?: VirtualDisplayRunRegistry.firstActiveRun()
+                ?: return listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("status", "unavailable")
+                            put("message", "当前没有正在运行的本机虚拟屏，请先打开虚拟屏应用后再试。")
+                        }.toString(),
+                    ),
+                )
+            val frameSource = activeRun.frameSource ?: return listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("status", "unavailable")
+                        put("message", "当前虚拟屏画面暂不可录制。")
+                    }.toString(),
+                ),
+            )
+            SharedScreenDisplays.touch(activeRun.runId)
+            val tempFile = File(context.cacheDir, "local-vd-rec-${UUID.randomUUID()}.mp4")
+            try {
+                val recorded = VirtualDisplayScreenRecorder.record(
+                    frameSource = frameSource,
+                    outputFile = tempFile,
+                    requestedSeconds = seconds,
+                )
+                val videoBytes = recorded.videoFile.readBytes()
+                val savedVideo = saveBytesToChatMedia(
+                    bytes = videoBytes,
+                    filename = "virtual-screen-${activeRun.runId.take(8)}.mp4",
+                    mimeType = "video/mp4",
+                    conversationId = conversationId,
+                )
+                val savedPoster = recorded.posterJpegBytes?.takeIf { it.isNotEmpty() }?.let { poster ->
+                    saveBytesToChatMedia(
+                        bytes = poster,
+                        filename = "virtual-screen-${activeRun.runId.take(8)}-poster.jpg",
+                        mimeType = "image/jpeg",
+                        conversationId = conversationId,
+                    )
+                }
+                LocalVirtualScreenRecording(
+                    liveSessionId = activeRun.runId,
+                    packageName = activeRun.packageName,
+                    videoRef = Uri.fromFile(savedVideo).toString(),
+                    localPath = savedVideo.absolutePath,
+                    posterRef = savedPoster?.let { Uri.fromFile(it).toString() },
+                    durationMs = recorded.durationMs,
+                    sizeBytes = savedVideo.length(),
+                    width = recorded.width,
+                    height = recorded.height,
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
+        }
+        val card = UIMessagePart.CrossDeviceCard(
+            kind = CrossDeviceUnifiedContract.CARD_KIND_SCREEN,
+            cardId = "screen:video:local:${rec.liveSessionId}:${nowMs()}",
+            sourceDeviceId = gateway.localDeviceId(),
+            sourceDeviceName = gateway.localDeviceName(),
+            title = "本机虚拟屏录屏",
+            status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+            createdAt = nowMs(),
+            payload = buildJsonObject {
+                put("videoRef", rec.videoRef)
+                put("durationMs", rec.durationMs)
+                put("sizeBytes", rec.sizeBytes)
+                rec.posterRef?.let { put("posterRef", it) }
+                if (rec.packageName.isNotBlank()) put("packageName", rec.packageName)
+            },
+        )
+        val summaryJson = buildJsonObject {
+            put("status", "ok")
+            put("localPath", rec.localPath)
+            put("videoRef", rec.videoRef)
+            rec.posterRef?.let { put("posterRef", it) }
+            put("durationMs", rec.durationMs)
+            put("sizeBytes", rec.sizeBytes)
+        }
+        return listOf(card, UIMessagePart.Text(summaryJson.toString()))
+    }
+
+    private suspend fun recordRemoteDeviceScreen(
+        deviceId: String,
+        seconds: Int,
+        conversationId: Uuid?,
+    ): List<UIMessagePart> {
+        val response = try {
+            var current = gateway.createDeviceCall(
+                targetDeviceId = deviceId,
+                request = DeviceCallCreateRequest(
+                    tool = DeviceToolContract.TOOL_SCREEN_RECORD,
+                    arguments = buildJsonObject {
+                        put("seconds", seconds)
+                        put("targetDeviceId", gateway.localDeviceId())
+                    },
+                    waitSeconds = CrossDeviceUnifiedContract.MAX_DEVICE_CALL_WAIT_SECONDS,
+                    conversationId = conversationId?.toString(),
+                ),
+            )
+            for (attempt in 1..10) {
+                if (current.status != CrossDeviceUnifiedContract.CALL_STATUS_PENDING || current.callId.isBlank()) {
+                    break
+                }
+                delay(2_000L)
+                current = gateway.getDeviceCall(current.callId)
+            }
+            current
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val unsupported = is404(error)
+            return listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("status", "failed")
+                        put("code", if (unsupported) "unsupported" else "screen_record_failed")
+                        put("message", if (unsupported) "当前云端版本暂不支持远程录屏" else "暂时无法录制对方设备屏幕")
+                    }.toString(),
+                ),
+            )
+        }
+        val resultObj = response.result as? JsonObject
+        val relayId = resultObj?.get("relayId")?.let { (it as? JsonPrimitive)?.contentOrNull }?.takeIf { it.isNotBlank() }
+        if (response.status != CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED || relayId == null) {
+            return listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("status", "failed")
+                        put("code", response.error?.code ?: "screen_record_failed")
+                        put("message", response.error?.message?.ifBlank { null } ?: "对方设备未返回录屏视频")
+                    }.toString(),
+                ),
+            )
+        }
+        val detail = gateway.getRelayItem(relayId)
+        val b64 = detail.dataBase64?.takeIf { it.isNotBlank() } ?: error("远程录屏视频数据为空")
+        val bytes = RelayContract.decodeBase64Capped(b64, DeviceToolContract.MAX_SCREEN_RECORD_BYTES)
+        val savedVideo = saveBytesToChatMedia(
+            bytes = bytes,
+            filename = detail.filename ?: "remote-screen.mp4",
+            mimeType = detail.mimeType.ifBlank { "video/mp4" },
+            conversationId = conversationId,
+        )
+        val posterRelayId = resultObj["posterRelayId"]?.let { (it as? JsonPrimitive)?.contentOrNull }?.takeIf { it.isNotBlank() }
+        val savedPoster = posterRelayId?.let { pId ->
+            runCatching {
+                val pDetail = gateway.getRelayItem(pId)
+                val pBytes = pDetail.dataBase64?.let { RelayContract.decodeBase64Capped(it) } ?: return@runCatching null
+                saveBytesToChatMedia(pBytes, pDetail.filename ?: "remote-screen-poster.jpg", "image/jpeg", conversationId)
+            }.getOrNull()
+        }
+        val videoRef = Uri.fromFile(savedVideo).toString()
+        val posterRef = savedPoster?.let { Uri.fromFile(it).toString() }
+        val durationMs = resultObj["durationMs"]?.let { (it as? JsonPrimitive)?.longOrNull } ?: (seconds * 1_000L)
+        val sizeBytes = resultObj["sizeBytes"]?.let { (it as? JsonPrimitive)?.longOrNull } ?: bytes.size.toLong()
+        val deviceLabel = gateway.cachedOnlineDevices().firstOrNull { it.deviceId == deviceId }
+            ?.deviceName?.takeIf { it.isNotBlank() } ?: deviceId
+
+        val card = UIMessagePart.CrossDeviceCard(
+            kind = CrossDeviceUnifiedContract.CARD_KIND_SCREEN,
+            cardId = "screen:video:$deviceId:${nowMs()}",
+            sourceDeviceId = deviceId,
+            sourceDeviceName = deviceLabel,
+            title = "${deviceLabel}的录屏",
+            status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+            createdAt = nowMs(),
+            payload = buildJsonObject {
+                put("videoRef", videoRef)
+                put("relayId", relayId)
+                put("durationMs", durationMs)
+                put("sizeBytes", sizeBytes)
+                put("deviceId", deviceId)
+                posterRef?.let { put("posterRef", it) }
+            },
+        )
+        val summaryJson = buildJsonObject {
+            put("status", "ok")
+            put("deviceId", deviceId)
+            put("relayId", relayId)
+            put("localPath", savedVideo.absolutePath)
+            put("durationMs", durationMs)
+            put("sizeBytes", sizeBytes)
+        }
+        return listOf(card, UIMessagePart.Text(summaryJson.toString()))
+    }
 
     private fun createDeviceScreenSnapshotTool(conversationId: Uuid?): Tool = Tool(
         name = TOOL_DEVICE_SCREEN_SNAPSHOT,
@@ -546,6 +1066,47 @@ class CrossDeviceTools(
         deviceId: String,
         conversationId: Uuid?,
     ): List<UIMessagePart> {
+        // Phase 2 §3.3: prefer direct LAN screen frame (1.5s connect timeout) when advertised;
+        // silently fall back to cloud `/v2/devices/screen-peek` on any failure.
+        val targetDevice = gateway.cachedOnlineDevices().firstOrNull { it.deviceId == deviceId }
+        val lanBytes = if (targetDevice?.lanAccel?.isUsable() == true) {
+            runCatching {
+                val ticket = gateway.requestLanTicket(
+                    targetDeviceId = deviceId,
+                    request = LanTicketRequest(scope = LanAccelScope.SCREEN_PEEK),
+                )
+                ticket?.let { gateway.lanFetchScreenFrame(it, 1280) }
+            }.getOrNull()
+        } else null
+        if (lanBytes != null && lanBytes.isNotEmpty()) {
+            val savedFile = saveBytesToChatMedia(lanBytes, "remote-screen.jpg", "image/jpeg", conversationId)
+            val imageRef = Uri.fromFile(savedFile).toString()
+            val deviceLabel = targetDevice?.deviceName?.takeIf { it.isNotBlank() } ?: deviceId
+            val card = UIMessagePart.CrossDeviceCard(
+                kind = CrossDeviceUnifiedContract.CARD_KIND_SCREEN,
+                cardId = "screen:$deviceId:${nowMs()}",
+                sourceDeviceId = deviceId,
+                sourceDeviceName = deviceLabel,
+                title = "${deviceLabel}的屏幕画面",
+                status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+                createdAt = nowMs(),
+                payload = buildJsonObject {
+                    put("imageRef", imageRef)
+                    put("deviceId", deviceId)
+                },
+            )
+            val summaryJson = buildJsonObject {
+                put("status", "ok")
+                put("deviceId", deviceId)
+                put("imageRef", imageRef)
+                put("via", "lan")
+            }
+            return listOf(
+                UIMessagePart.Image(url = imageRef),
+                card,
+                UIMessagePart.Text(summaryJson.toString()),
+            )
+        }
         val peek = try {
             gateway.screenPeek(
                 DeviceScreenPeekRequest(
@@ -663,9 +1224,63 @@ class CrossDeviceTools(
                     ?: error("请提供要发送的文件路径或会话附件。")
                 val mediaResolver = resolver ?: error("文件解析服务暂不可用。")
                 val resolved = mediaResolver.resolve(resolvedPath, conversationId?.toString())
+                val fileSize = resolved.sizeBytes ?: 0L
+                val targetDevice = gateway.cachedOnlineDevices().firstOrNull { it.deviceId == deviceId }
+                // Phase 2 §3.3: prefer direct LAN streaming upload when available (mandatory for > 8 MiB).
+                val canTryLan = targetDevice?.lanAccel?.isUsable() == true
+                if (canTryLan && fileSize > RelayContract.MAX_DECODED_BYTES) {
+                    val tempFile = resolveToReadableFile(resolved, fileSize)
+                    try {
+                        val ticket = gateway.requestLanTicket(
+                            targetDeviceId = deviceId,
+                            request = LanTicketRequest(
+                                scope = LanAccelScope.FILE_UPLOAD,
+                                sizeBytes = tempFile.length(),
+                                mimeType = resolved.mimeType,
+                                filename = resolved.displayName,
+                            ),
+                        )
+                        val uploaded = ticket != null && gateway.lanUploadFile(ticket, tempFile, resolved.mimeType)
+                        if (uploaded) {
+                            val lanCard = UIMessagePart.CrossDeviceCard(
+                                kind = CrossDeviceUnifiedContract.CARD_KIND_FILE,
+                                cardId = "file:lan:${ticket!!.ticketId}",
+                                sourceDeviceId = gateway.localDeviceId(),
+                                sourceDeviceName = gateway.localDeviceName(),
+                                title = resolved.displayName,
+                                status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+                                createdAt = nowMs(),
+                                payload = buildJsonObject {
+                                    put("name", resolved.displayName)
+                                    put("mimeType", resolved.mimeType)
+                                    put("sizeBytes", tempFile.length())
+                                    put("localPath", resolvedPath)
+                                    put("targetDeviceId", deviceId)
+                                },
+                            )
+                            return@trackTool listOf(
+                                lanCard,
+                                UIMessagePart.Text(
+                                    buildJsonObject {
+                                        put("via", "lan")
+                                        put("ticketId", ticket.ticketId)
+                                        put("name", resolved.displayName)
+                                        put("sizeBytes", tempFile.length())
+                                    }.toString(),
+                                ),
+                            )
+                        }
+                    } finally {
+                        if (tempFile.name.startsWith("lan-stage-")) runCatching { tempFile.delete() }
+                    }
+                    error(LanAccelClient.LARGE_FILE_LAN_REQUIRED_MESSAGE)
+                }
+                if (fileSize > RelayContract.MAX_DECODED_BYTES) {
+                    error(LanAccelClient.LARGE_FILE_LAN_REQUIRED_MESSAGE)
+                }
                 val rawBytes = resolved.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
                 require(rawBytes.size <= RelayContract.MAX_DECODED_BYTES) {
-                    "文件超过 8 MB 传输上限"
+                    LanAccelClient.LARGE_FILE_LAN_REQUIRED_MESSAGE
                 }
                 val kind = if (resolved.isImage) RelayContract.KIND_IMAGE else RelayContract.KIND_FILE
                 val created = gateway.createRelayItem(
@@ -710,12 +1325,14 @@ class CrossDeviceTools(
 
     private fun createHandoffToDeviceTool(conversationId: Uuid?): Tool = Tool(
         name = TOOL_HANDOFF_TO_DEVICE,
-        description = "Hand off the current conversation with full context (summary + recent messages + pending task) to another paired device.",
+        description = "Hand off the current conversation with full context to another paired device (kind='continue'), or send processed results and output attachments back to the original device's conversation (kind='return_result').",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
-                    put("deviceId", strProp("Optional target deviceId. Omit to allow any paired device to pick up."))
-                    put("pendingTask", strProp("Optional description of unfinished work to continue on the receiving device."))
+                    put("deviceId", strProp("Optional target deviceId. Omit to auto-pick origin device for return_result or allow any paired device for continue."))
+                    put("kind", enumProp("Handoff direction: 'continue' (default) or 'return_result'.", listOf(CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE, CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT)))
+                    put("targetConversationId", strProp("Optional original conversationId when kind='return_result'."))
+                    put("pendingTask", strProp("Optional description of unfinished work or concise result note."))
                 },
             )
         },
@@ -723,11 +1340,24 @@ class CrossDeviceTools(
         allowsAutoApproval = true,
         execute = { input ->
             trackTool(TOOL_HANDOFF_TO_DEVICE, "接力对话到其他设备") {
-                val deviceId = input.optString("deviceId")
+                val kind = CrossDeviceWave2Contract.normalizeHandoffKind(input.optString("kind"))
+                val origin = if (kind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT && conversationId != null) {
+                    HandoffOriginStore.get(context, conversationId.toString())
+                } else null
+                val deviceId = input.optString("deviceId") ?: origin?.sourceDeviceId
+                val targetConversationId = input.optString("targetConversationId") ?: origin?.sourceConversationId
                 val pendingTask = input.optString("pendingTask")
                 val conversation = conversationId?.let { conversationStore?.getConversationFlowOrNull(it)?.value }
-                val targetName = deviceId?.let { id -> gateway.listDevices().firstOrNull { it.deviceId == id }?.deviceName }
-                sendHandoff(conversation, deviceId, targetName, pendingTask)
+                val targetName = origin?.sourceDeviceName?.takeIf { deviceId == origin.sourceDeviceId && it.isNotBlank() }
+                    ?: deviceId?.let { id -> gateway.listDevices().firstOrNull { it.deviceId == id }?.deviceName }
+                sendHandoff(
+                    conversation = conversation,
+                    deviceId = deviceId,
+                    targetDeviceName = targetName,
+                    pendingTask = pendingTask,
+                    kind = kind,
+                    targetConversationId = targetConversationId,
+                )
             }
         },
     )
@@ -738,7 +1368,10 @@ class CrossDeviceTools(
         targetDeviceName: String? = null,
         pendingTask: String? = null,
         dialogueRole: GatewayEndpointRole? = null,
+        kind: String = CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
+        targetConversationId: String? = null,
     ): List<UIMessagePart> {
+        val normalizedKind = CrossDeviceWave2Contract.normalizeHandoffKind(kind)
         val mediaResolver = resolver
         val uploaded = mutableMapOf<String, app.amber.feature.macgateway.HandoffAttachmentRef>()
         val attachmentRefs = handoffSourceMessages(conversation).associate { message ->
@@ -775,24 +1408,29 @@ class CrossDeviceTools(
             pendingTask = pendingTask,
             dialogueRole = dialogueRole,
             attachmentsByMessage = attachmentRefs,
+            kind = normalizedKind,
+            targetConversationId = targetConversationId,
         )
         val created = gateway.createHandoff(request)
         val targetName = targetDeviceName?.takeIf { it.isNotBlank() } ?: "其他设备"
         val messageCount = request.messages?.size ?: 0
+        val isReturnResult = normalizedKind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT
         val card = UIMessagePart.CrossDeviceCard(
             kind = CrossDeviceUnifiedContract.CARD_KIND_HANDOFF,
             cardId = "handoff:out:${created.id}",
             sourceDeviceId = gateway.localDeviceId(),
             sourceDeviceName = gateway.localDeviceName(),
-            title = "已交给 $targetName",
+            title = if (isReturnResult) "已将结果带回 $targetName" else "已交给 $targetName",
             status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
             createdAt = nowMs(),
             payload = buildJsonObject {
                 put("handoffId", created.id)
                 put("direction", "out")
+                put("kind", normalizedKind)
                 put("summary", request.summary)
                 put("messageCount", messageCount)
                 put("targetDeviceName", targetName)
+                targetConversationId?.let { put("targetConversationId", it) }
                 pendingTask?.let { put("pendingTask", it) }
             },
         )
@@ -801,6 +1439,7 @@ class CrossDeviceTools(
             UIMessagePart.Text(
                 buildJsonObject {
                     put("handoffId", created.id)
+                    put("kind", normalizedKind)
                     put("messageCount", messageCount)
                 }.toString(),
             ),
@@ -941,7 +1580,162 @@ class CrossDeviceTools(
         }
     }
 
+    private suspend fun resolveToReadableFile(
+        resolved: ResolvedMediaSource,
+        maxSizeBytes: Long,
+    ): File = withContext(Dispatchers.IO) {
+        val existing = resolved.localFile
+        if (existing != null && existing.isFile) return@withContext existing
+        val dir = File(context.cacheDir, "lan_transfers").apply { mkdirs() }
+        val staged = File.createTempFile("lan-stage-", ".bin", dir)
+        try {
+            java.io.FileOutputStream(staged).use { out ->
+                resolved.copyTo(out, maxSizeBytes.coerceIn(1L, LanAccelScope.MAX_LAN_FILE_BYTES))
+            }
+            staged
+        } catch (error: Throwable) {
+            runCatching { staged.delete() }
+            throw error
+        }
+    }
+
     companion object {
+        /**
+         * Phase 2 Addendum D-lite: dynamically embeds each online paired device's declared `toolSpecs`
+         * into the `device_call` tool description so the model knows available remote tools & parameters.
+         */
+        fun buildDeviceCallDescription(
+            onlineDevices: List<DeviceCapabilitiesSnapshot>,
+            localDeviceId: String,
+        ): String {
+            val base = "Invoke a declared tool on another online paired device via Amber Cloud. " +
+                "Pass orchestrationId/stepId/stepTitle/plannedSteps when chaining multiple cross-device steps so a single progress card updates in-place."
+            val peersWithSpecs = onlineDevices.filter { it.live && it.deviceId != localDeviceId && it.toolSpecs.isNotEmpty() }
+            if (peersWithSpecs.isEmpty()) return base
+            return buildString {
+                append(base)
+                append("\nOnline device tools:")
+                peersWithSpecs.forEach { dev ->
+                    val label = dev.deviceName.ifBlank { CrossDeviceWave2Contract.formatPlatformLabel(dev.platform) }
+                    append("\n- ").append(label).append(" (deviceId=").append(dev.deviceId).append("):")
+                    dev.toolSpecs.forEach { spec ->
+                        val paramSummary = formatSpecParamsSummary(spec.parameters)
+                        append("\n  * ").append(spec.name)
+                        if (paramSummary.isNotBlank()) append("(").append(paramSummary).append(")")
+                        if (spec.description.isNotBlank()) append(": ").append(spec.description.take(120))
+                    }
+                }
+            }.take(6_000)
+        }
+
+        private fun formatSpecParamsSummary(schema: JsonObject): String {
+            val props = schema["properties"] as? JsonObject ?: return ""
+            return props.keys.take(6).joinToString(", ")
+        }
+
+        internal fun parsePlannedSteps(array: JsonArray?): List<OrchestrationStepItem> {
+            if (array == null) return emptyList()
+            return array.mapIndexedNotNull { index, elem ->
+                val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
+                val title = (obj["title"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapIndexedNotNull null
+                val stepId = (obj["stepId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "s${index + 1}"
+                OrchestrationStepItem(
+                    stepId = stepId,
+                    title = title,
+                    targetDeviceId = (obj["targetDeviceId"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                    targetDeviceName = (obj["targetDeviceName"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                    tool = (obj["tool"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                    status = (obj["status"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: CrossDeviceUnifiedContract.ORCH_STEP_PENDING,
+                )
+            }
+        }
+
+        /**
+         * Builds a Contract §4.2 `crossDeviceCard(kind="orchestration")` reflecting all step statuses.
+         */
+        fun buildOrchestrationCard(
+            taskId: String,
+            title: String,
+            sourceDeviceId: String,
+            sourceDeviceName: String,
+            createdAt: Long,
+            currentStepIndex: Int,
+            steps: List<OrchestrationStepItem>,
+            finalSummary: String? = null,
+            finalAttachments: List<app.amber.feature.macgateway.HandoffAttachmentRef> = emptyList(),
+        ): UIMessagePart.CrossDeviceCard {
+            val cardStatus = when {
+                steps.any { it.status == CrossDeviceUnifiedContract.ORCH_STEP_FAILED } ->
+                    CrossDeviceUnifiedContract.CARD_STATUS_FAILED
+                steps.any {
+                    it.status == CrossDeviceUnifiedContract.ORCH_STEP_RUNNING ||
+                        it.status == CrossDeviceUnifiedContract.ORCH_STEP_WAITING_APPROVAL ||
+                        it.status == CrossDeviceUnifiedContract.ORCH_STEP_PENDING
+                } -> CrossDeviceUnifiedContract.CARD_STATUS_RUNNING
+                steps.isNotEmpty() -> CrossDeviceUnifiedContract.CARD_STATUS_DONE
+                else -> CrossDeviceUnifiedContract.CARD_STATUS_PENDING
+            }
+            val payload = buildJsonObject {
+                put("taskId", taskId)
+                put("currentStepIndex", currentStepIndex.coerceAtLeast(0))
+                put(
+                    "steps",
+                    buildJsonArray {
+                        steps.forEach { step ->
+                            add(
+                                buildJsonObject {
+                                    put("stepId", step.stepId)
+                                    put("title", step.title)
+                                    put("targetDeviceId", step.targetDeviceId)
+                                    put("targetDeviceName", step.targetDeviceName)
+                                    put("tool", step.tool)
+                                    put("status", step.status)
+                                    step.callId?.let { put("callId", it) } ?: put("callId", JsonNull)
+                                    step.outputSummary?.let { put("outputSummary", it) } ?: put("outputSummary", JsonNull)
+                                    step.relayId?.let { put("relayId", it) } ?: put("relayId", JsonNull)
+                                },
+                            )
+                        }
+                    },
+                )
+                if (!finalSummary.isNullOrBlank() || finalAttachments.isNotEmpty()) {
+                    put(
+                        "finalResult",
+                        buildJsonObject {
+                            put("summary", finalSummary.orEmpty())
+                            put(
+                                "attachments",
+                                buildJsonArray {
+                                    finalAttachments.forEach { att ->
+                                        add(
+                                            buildJsonObject {
+                                                put("relayId", att.relayId)
+                                                put("mimeType", att.mimeType)
+                                                att.name?.let { put("name", it) }
+                                            },
+                                        )
+                                    }
+                                },
+                            )
+                        },
+                    )
+                }
+            }
+            return UIMessagePart.CrossDeviceCard(
+                kind = CrossDeviceUnifiedContract.CARD_KIND_ORCHESTRATION,
+                cardId = if (taskId.startsWith("orch:")) taskId else "orch:$taskId",
+                sourceDeviceId = sourceDeviceId,
+                sourceDeviceName = sourceDeviceName,
+                title = title,
+                status = cardStatus,
+                createdAt = createdAt,
+                payload = payload,
+            )
+        }
+
         private fun handoffSourceMessages(conversation: Conversation?) = conversation?.messageNodes.orEmpty()
             .asSequence().map { it.currentMessage }
             .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
@@ -955,6 +1749,8 @@ class CrossDeviceTools(
             dialogueRole: GatewayEndpointRole? = null,
             workItemId: String? = null,
             attachmentsByMessage: Map<Uuid, List<app.amber.feature.macgateway.HandoffAttachmentRef>> = emptyMap(),
+            kind: String = CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
+            targetConversationId: String? = null,
         ): ConversationHandoffCreateRequest {
             val messages = handoffSourceMessages(conversation)
                 .mapNotNull { msg ->
@@ -1009,8 +1805,10 @@ class CrossDeviceTools(
             }.take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS)
 
             return ConversationHandoffCreateRequest(
+                kind = CrossDeviceWave2Contract.normalizeHandoffKind(kind),
                 conversationId = conversation?.id?.toString(),
                 sourceConversationId = conversation?.id?.toString(),
+                targetConversationId = targetConversationId?.trim()?.takeIf { it.isNotEmpty() },
                 sourceDeviceName = sourceDeviceName.ifBlank { "Android" },
                 workItemId = workItemId?.takeIf { it.isNotBlank() },
                 host = host,

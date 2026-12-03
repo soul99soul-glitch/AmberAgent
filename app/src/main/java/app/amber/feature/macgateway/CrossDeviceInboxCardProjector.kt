@@ -104,6 +104,54 @@ object CrossDeviceInboxCardProjector {
         )
     }
 
+    fun returnResultHandoffCard(
+        entry: CrossDeviceHandoffEntry,
+        downloadedAttachments: List<Triple<String, String, String>> = emptyList(), // (localUri, name, mimeType)
+    ): UIMessagePart.CrossDeviceCard {
+        val item = entry.item
+        val sourceLabel = item.sourceLabel()
+        val detail = buildString {
+            if (item.summary.isNotBlank()) append(item.summary.trim())
+            val msgs = item.resolvedMessages()
+            if (msgs.isNotEmpty()) {
+                val tailText = msgs.joinToString("\n\n") { m -> m.text.trim() }.trim()
+                if (tailText.isNotBlank() && tailText != item.summary.trim()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append(tailText)
+                }
+            }
+        }.ifBlank { "${sourceLabel}已返回处理结果" }
+        return UIMessagePart.CrossDeviceCard(
+            kind = CrossDeviceUnifiedContract.CARD_KIND_RESULT,
+            cardId = "handoff:result:${item.id}",
+            sourceDeviceId = item.sourceDeviceId,
+            sourceDeviceName = sourceLabel,
+            title = item.title?.takeIf { it.isNotBlank() } ?: "来自 $sourceLabel 的处理结果",
+            status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+            createdAt = item.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            payload = buildJsonObject {
+                put("targetLabel", sourceLabel)
+                put("summary", item.summary.ifBlank { detail.lineSequence().firstOrNull().orEmpty().take(240) })
+                put("detailText", detail)
+                put("handoffId", item.id)
+                put(
+                    "attachments",
+                    buildJsonArray {
+                        downloadedAttachments.forEach { (localUri, name, mime) ->
+                            add(
+                                buildJsonObject {
+                                    put("localPath", localUri)
+                                    put("name", name)
+                                    put("mimeType", mime)
+                                },
+                            )
+                        }
+                    },
+                )
+            },
+        )
+    }
+
     fun incomingRelayFileCard(item: RelayItemMeta): UIMessagePart.CrossDeviceCard {
         val sourceLabel = item.sourceDeviceName.takeIf { it.isNotBlank() }
             ?: CrossDeviceWave2Contract.formatPlatformLabel(item.sourcePlatform)

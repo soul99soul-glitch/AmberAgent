@@ -220,7 +220,12 @@ private fun GatewayEndpointSettings(
 
     fun enablePush() {
         if (!notificationPermission.allPermissionsGranted) notificationPermission.requestPermissions()
-        perform { repository.uploadPushToken(state.generation) }
+        perform {
+            val registered = repository.uploadPushToken(state.generation)
+            if (!registered) {
+                notice = Notice("当前安装包未配置推送服务，实时通道仍可正常使用", error = false)
+            }
+        }
     }
 
     val scanLauncher = rememberLauncherForActivityResult(ScanQRCode()) { result ->
@@ -239,9 +244,13 @@ private fun GatewayEndpointSettings(
     LaunchedEffect(connection, state.generation, lifecycleOwner, active) {
         if (!active || connection == null) return@LaunchedEffect
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var firstTick = true
             while (true) {
                 repository.refresh(state.generation)
-                cloud.pollCrossDeviceInbox()
+                if (firstTick || cloud.shouldFallbackInboxPoll()) {
+                    firstTick = false
+                    cloud.pollCrossDeviceInbox()
+                }
                 if (role == GatewayEndpointRole.MAC) repository.refreshMacTasks(state.generation)
                 delay(REFRESH_INTERVAL_MS)
             }
@@ -269,17 +278,31 @@ private fun GatewayEndpointSettings(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Contract §0.1: Mac paired without Cloud -> explicit top prompt with primary CTA to connect Cloud.
+        // Phase 2 D4 §3.4: Pure-Mac legacy user -> "升级到 Amber 云端" migration banner.
         if (role == GatewayEndpointRole.MAC && connection != null && !cloudConnected) {
             item("mac_needs_cloud") {
                 MultiDeviceInlineBanner(
-                    text = "跨设备接力、看屏、快传需要连接 Amber 云端",
+                    text = "升级到 Amber 云端：Mac 网关正在并入云端，连接云端后可实时接力、看屏与统一审批",
                     icon = Lucide.Cloud,
                     error = false,
-                    actionLabel = "去连接",
+                    actionLabel = "升级到云端",
                     actionPrimary = true,
                     busy = busy,
                     onAction = onSwitchToCloudTab,
+                )
+            }
+        }
+        // Phase 2 D4 §3.4: Dual-paired user with online Cloud Mac -> auto-route via Cloud and offer retiring legacy slot.
+        if (role == GatewayEndpointRole.MAC && connection != null && cloudConnected && repository.shouldPreferCloudForMac()) {
+            item("mac_dual_paired_cloud_preferred") {
+                MultiDeviceInlineBanner(
+                    text = "已通过 Amber 云端协同，可停用旧版 Mac 本机网关",
+                    icon = Lucide.Cloud,
+                    error = false,
+                    actionLabel = "停用旧网关",
+                    actionPrimary = false,
+                    busy = busy,
+                    onAction = { unpairGeneration = state.generation },
                 )
             }
         }
@@ -331,32 +354,63 @@ private fun GatewayEndpointSettings(
             }
 
             connection == null -> {
-                // 1. Single-row Status Card (unpaired -> 「连接」)
-                item("status_unpaired") {
-                    SingleRowConnectionStatusCard(
-                        title = stringResource(role.labelRes),
-                        statusText = "未连接",
-                        connected = false,
-                        icon = roleIcon,
-                        statusTone = ConnectionDotTone.NEUTRAL,
-                        actionLabel = "连接",
-                        busy = busy,
-                        onAction = { showPairOptions = !showPairOptions },
-                    )
-                }
-                if (showPairOptions) {
-                    item("pair_options") {
-                        MultiDeviceSectionCard(title = stringResource(R.string.mac_gateway_section_pair)) {
-                            ExperimentNote(stringResource(
-                                if (role == GatewayEndpointRole.MAC) R.string.mac_gateway_pair_hint
-                                else R.string.amber_multi_device_cloud_pair_hint,
-                            ))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                MultiDevicePillButton(stringResource(R.string.mac_gateway_scan), enabled = !busy, primary = true) {
-                                    scanLauncher.launch(null)
+                if (role == GatewayEndpointRole.MAC) {
+                    // Phase 2 D4 §3.4: close new standalone pure-Mac pairing entry; Mac now joins via Amber Cloud.
+                    val cloudMac = repository.onlineCloudMacDevice()
+                    item("mac_cloud_unified_status") {
+                        SingleRowConnectionStatusCard(
+                            title = cloudMac?.deviceName?.takeIf { it.isNotBlank() } ?: stringResource(role.labelRes),
+                            statusText = when {
+                                cloudMac != null -> "已通过 Amber 云端在线协同"
+                                cloudConnected -> "在 Mac 端登录同一云端即可自动上线"
+                                else -> "Mac 协同已并入 Amber 云端"
+                            },
+                            connected = cloudMac != null,
+                            icon = roleIcon,
+                            statusTone = when {
+                                cloudMac != null -> ConnectionDotTone.ONLINE
+                                cloudConnected -> ConnectionDotTone.WARNING
+                                else -> ConnectionDotTone.NEUTRAL
+                            },
+                            actionLabel = if (!cloudConnected) "连接云端" else "刷新设备",
+                            busy = busy,
+                            onAction = {
+                                if (!cloudConnected) {
+                                    onSwitchToCloudTab()
+                                } else {
+                                    perform {
+                                        notice = null
+                                        cloud.listPairedDeviceCapabilities(crossDeviceState.generation)
+                                    }
                                 }
-                                MultiDevicePillButton(stringResource(R.string.mac_gateway_paste), enabled = !busy) {
-                                    receiveLink(context.clipboardText())
+                            },
+                        )
+                    }
+                } else {
+                    // 1. Single-row Status Card (unpaired -> 「连接」)
+                    item("status_unpaired") {
+                        SingleRowConnectionStatusCard(
+                            title = stringResource(role.labelRes),
+                            statusText = "未连接",
+                            connected = false,
+                            icon = roleIcon,
+                            statusTone = ConnectionDotTone.NEUTRAL,
+                            actionLabel = "连接",
+                            busy = busy,
+                            onAction = { showPairOptions = !showPairOptions },
+                        )
+                    }
+                    if (showPairOptions) {
+                        item("pair_options") {
+                            MultiDeviceSectionCard(title = stringResource(R.string.mac_gateway_section_pair)) {
+                                ExperimentNote(stringResource(R.string.amber_multi_device_cloud_pair_hint))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    MultiDevicePillButton(stringResource(R.string.mac_gateway_scan), enabled = !busy, primary = true) {
+                                        scanLauncher.launch(null)
+                                    }
+                                    MultiDevicePillButton(stringResource(R.string.mac_gateway_paste), enabled = !busy) {
+                                        receiveLink(context.clipboardText())
+                                    }
                                 }
                             }
                         }
@@ -381,16 +435,18 @@ private fun GatewayEndpointSettings(
                     CollapsibleSettingsCard(title = "高级", defaultExpanded = false) {
                         Text(
                             text = if (role == GatewayEndpointRole.MAC) {
-                                "在 Mac 上开启配对后，可通过扫码或粘贴配对链接完成连接。"
+                                "在 Mac 端「设置 › 云端」完成连接后，Mac 会自动出现在线设备列表中，无需单独配对本机网关。"
                             } else {
                                 "连接 Amber 云端后，可管理云端对话、记忆同步与多设备协同设置。"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = workspaceColors().muted,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            MultiDevicePillButton(stringResource(R.string.mac_gateway_paste), enabled = !busy) {
-                                receiveLink(context.clipboardText())
+                        if (role == GatewayEndpointRole.CLOUD) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MultiDevicePillButton(stringResource(R.string.mac_gateway_paste), enabled = !busy) {
+                                    receiveLink(context.clipboardText())
+                                }
                             }
                         }
                     }
@@ -1071,6 +1127,9 @@ internal fun Throwable.describe(context: Context): String = when (this) {
     is MacGatewayException.MutationUnconfirmed -> context.getString(R.string.mac_gateway_schedule_unconfirmed)
     is MacGatewayException.Server -> {
         val raw = message.orEmpty().trim()
+        if (raw == "push_provider_not_configured" || statusCode == 503 && raw.contains("push", ignoreCase = true)) {
+            return "云端尚未配置该平台推送凭据"
+        }
         val looksTechnical = raw.isBlank() ||
             raw.contains("HTTP", ignoreCase = true) ||
             raw.contains("Exception", ignoreCase = true) ||

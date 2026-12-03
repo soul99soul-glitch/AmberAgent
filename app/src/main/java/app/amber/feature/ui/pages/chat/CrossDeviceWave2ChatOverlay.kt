@@ -133,10 +133,14 @@ internal fun CrossDeviceWave2ChatOverlay(
     onResolveApproval: (entry: CrossDeviceApprovalEntry, decision: String, answer: String?) -> Unit,
     onContinueHandoff: (entry: CrossDeviceHandoffEntry) -> Unit,
     onDismissHandoff: (entry: CrossDeviceHandoffEntry) -> Unit,
+    handoffOrigin: app.amber.feature.macgateway.HandoffOriginPointer? = null,
+    onReturnHandoffResult: ((app.amber.feature.macgateway.HandoffOriginPointer) -> Unit)? = null,
+    onDismissHandoffOrigin: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val showReturnBar = handoffOrigin != null && onReturnHandoffResult != null
     AnimatedVisibility(
-        visible = visible && (approval != null || handoff != null),
+        visible = visible && (approval != null || handoff != null || showReturnBar),
         enter = fadeIn() + slideInVertically { -it / 3 },
         exit = fadeOut() + slideOutVertically { -it / 3 },
         modifier = modifier,
@@ -160,6 +164,74 @@ internal fun CrossDeviceWave2ChatOverlay(
                     busy = busy,
                     onContinue = { onContinueHandoff(handoff) },
                     onDismiss = { onDismissHandoff(handoff) },
+                )
+            }
+            if (handoffOrigin != null && onReturnHandoffResult != null) {
+                HandoffReturnResultBannerCard(
+                    origin = handoffOrigin,
+                    busy = busy,
+                    onReturnResult = { onReturnHandoffResult(handoffOrigin) },
+                    onDismiss = onDismissHandoffOrigin,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HandoffReturnResultBannerCard(
+    origin: app.amber.feature.macgateway.HandoffOriginPointer,
+    busy: Boolean,
+    onReturnResult: () -> Unit,
+    onDismiss: (() -> Unit)?,
+) {
+    val tokens = LocalAmberTokens.current
+    val sourceName = origin.sourceDeviceName.ifBlank { "原设备" }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = tokens.surface.copy(alpha = 0.97f),
+        border = BorderStroke(0.75.dp, tokens.line2),
+        shadowElevation = 3.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Lucide.ArrowRightLeft,
+                contentDescription = null,
+                tint = tokens.accent,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "来自 $sourceName 的接力会话",
+                color = tokens.ink2,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            BannerPillButton(
+                label = "带回结果",
+                primary = true,
+                enabled = !busy,
+                onClick = onReturnResult,
+            )
+            if (onDismiss != null) {
+                Icon(
+                    imageVector = Lucide.X,
+                    contentDescription = "关闭",
+                    tint = tokens.ink3,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = !busy, onClick = onDismiss)
+                        .padding(6.dp),
                 )
             }
         }
@@ -227,7 +299,7 @@ private fun CrossDeviceApprovalBannerCard(
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (item.isAskUser && !item.mustApproveLocally) {
+            if (item.isAskUser) {
                 val options = item.options.orEmpty().filter { it.isNotBlank() }
                 if (options.isNotEmpty()) {
                     FlowRow(
@@ -284,34 +356,10 @@ private fun CrossDeviceApprovalBannerCard(
                         onClick = { onResolve(CrossDeviceWave2Contract.DECISION_ANSWER, answerText.trim()) },
                     )
                 }
-            } else if (item.mustApproveLocally) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = workspace.amberContainer,
-                    border = BorderStroke(0.5.dp, workspace.amber.copy(alpha = 0.28f)),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        Icon(
-                            imageVector = Lucide.Laptop,
-                            contentDescription = null,
-                            tint = workspace.amber,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            text = "请到 $sourceLabel 上处理",
-                            color = workspace.amber,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                }
             } else {
-                if (item.highRisk) {
+                // Phase 2 D6: allow remote approval for L3 / requiresLocalApproval with foreground biometric verification.
+                val needsBiometric = item.requiresBiometricApproval
+                if (needsBiometric) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp),
@@ -330,7 +378,7 @@ private fun CrossDeviceApprovalBannerCard(
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
-                                text = if (confirmHighRisk) "再次点击以确认批准高风险操作" else "此操作风险较高，请核对后批准",
+                                text = if (confirmHighRisk) "再次点击后将进行生物识别确认" else "此操作风险较高，批准需本机生物识别确认",
                                 color = workspace.red,
                                 fontSize = 12.sp,
                             )
@@ -339,11 +387,11 @@ private fun CrossDeviceApprovalBannerCard(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BannerPillButton(
-                        label = if (item.highRisk && confirmHighRisk) "确认批准" else "批准",
+                        label = if (needsBiometric && confirmHighRisk) "确认批准" else "批准",
                         primary = true,
                         enabled = !busy,
                         onClick = {
-                            if (item.highRisk && !confirmHighRisk) {
+                            if (needsBiometric && !confirmHighRisk) {
                                 confirmHighRisk = true
                             } else {
                                 onResolve(CrossDeviceWave2Contract.DECISION_APPROVE, null)

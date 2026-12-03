@@ -285,6 +285,12 @@ class MacGatewayClient(
             .readTimeout(35, TimeUnit.SECONDS)
             .build()
     }
+    private val eventStreamHttp by lazy {
+        fixedPeerHttp.newBuilder()
+            .readTimeout(CrossDeviceEventStreamContract.READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
 
     @Volatile
     private var preferredAddress: String? = null
@@ -360,8 +366,23 @@ class MacGatewayClient(
         }
     }
 
-    suspend fun registerPushToken(pushToken: String) {
-        send("POST", listOf("v1", "push-token"), mapOf("token" to pushToken, "platform" to "android"))
+    suspend fun registerPushToken(
+        pushToken: String,
+        provider: String = "fcm",
+        appId: String? = null,
+    ) {
+        val body = buildMap<String, Any> {
+            put("token", pushToken)
+            put("platform", "android")
+            put("provider", provider)
+            appId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("appId", it) }
+        }
+        send("POST", listOf("v1", "push-token"), body)
+    }
+
+    /** `DELETE /v1/push-token` — explicitly unregister this device's push token (Phase 2 §2.3). */
+    suspend fun unregisterPushToken() {
+        send("DELETE", listOf("v1", "push-token"))
     }
 
     suspend fun testPush() {
@@ -1119,9 +1140,13 @@ class MacGatewayClient(
             ?: normalizedMessages?.map { HandoffMessageSnippet(role = it.role, text = it.text) }
         val normalizedSourceConvId = (request.sourceConversationId ?: request.conversationId)
             ?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedTargetConvId = request.targetConversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedKind = request.kind?.let(CrossDeviceWave2Contract::normalizeHandoffKind)
         var sanitized = request.copy(
+            kind = normalizedKind,
             conversationId = request.conversationId ?: normalizedSourceConvId,
             sourceConversationId = normalizedSourceConvId,
+            targetConversationId = normalizedTargetConvId,
             sourceDeviceName = request.sourceDeviceName?.trim()?.take(80)?.takeIf { it.isNotEmpty() },
             host = CrossDeviceWave2Contract.normalizeHandoffHost(request.host),
             title = request.title?.trim()?.take(CrossDeviceWave2Contract.MAX_HANDOFF_TITLE_CHARS)
@@ -1205,6 +1230,120 @@ class MacGatewayClient(
             longPoll = true,
         )
         return decode(body)
+    }
+
+    /** `POST /v2/devices/{targetDeviceId}/lan-ticket` — request a 60s LAN data-plane ticket (Phase 2 §3.3). */
+    suspend fun requestLanTicket(
+        targetDeviceId: String,
+        request: LanTicketRequest,
+    ): LanTicketResponse {
+        val validTarget = RelayContract.validateResourceId(targetDeviceId)
+        val validScope = request.scope.trim()
+        require(validScope.isNotEmpty()) { "LAN ticket scope must not be blank" }
+        return sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "devices", validTarget, "lan-ticket"),
+            rawJsonBodyProvider = {
+                MacGatewayWireJson.encodeToString(LanTicketRequest.serializer(), request.copy(scope = validScope))
+            },
+            requireFixedPeer = true,
+            singleAttempt = true,
+        )
+    }
+
+    /**
+     * `GET /v2/events/stream` — opens a SPKI-pinned SSE real-time event stream (Phase 2 §2.2).
+     * Throws [MacGatewayException.NotFound] on 404 (older cloud daemon) so callers degrade to 10s polling.
+     */
+    suspend fun openEventStream(
+        after: Long? = null,
+        topics: List<String>? = null,
+        deviceState: String = CrossDeviceWave2Contract.FOREGROUND_ACTIVE,
+        onConnected: suspend () -> Unit = {},
+        onEvent: suspend (CrossDeviceEventEnvelope) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val ordered = preferredAddress?.let { preferred -> listOf(preferred) + addrs.filter { it != preferred } } ?: addrs
+        var sawPinMismatch = false
+        for (address in ordered) {
+            currentCoroutineContext().ensureActive()
+            val url = HttpUrl.Builder()
+                .scheme(scheme)
+                .host(address)
+                .port(port)
+                .addPathSegments("v2/events/stream")
+                .apply {
+                    after?.takeIf { it > 0L }?.let { addQueryParameter("after", it.toString()) }
+                    topics?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
+                        ?.let { addQueryParameter("topics", it.joinToString(",")) }
+                    addQueryParameter("deviceState", CrossDeviceWave2Contract.normalizeForegroundState(deviceState))
+                }
+                .build()
+            val request = Request.Builder()
+                .url(url)
+                .get()
+                .header("Accept", "text/event-stream")
+                .header("Cache-Control", "no-cache")
+                .apply {
+                    token?.let { header("Authorization", "Bearer $it") }
+                    after?.takeIf { it > 0L }?.let { header("Last-Event-ID", it.toString()) }
+                }
+                .build()
+            val call = eventStreamHttp.newCall(request)
+            val cancelHandle = currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            val response = try {
+                suspendCancellableCoroutine<Response> { cont ->
+                    cont.invokeOnCancellation { call.cancel() }
+                    call.enqueue(object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            if (cont.isActive) cont.resumeWithException(e)
+                        }
+
+                        override fun onResponse(call: Call, response: Response) {
+                            if (cont.isActive) cont.resume(response) else response.close()
+                        }
+                    })
+                }
+            } catch (error: IOException) {
+                cancelHandle?.dispose()
+                if (generateSequence<Throwable>(error) { it.cause }.any { it is PinMismatchException }) sawPinMismatch = true
+                continue
+            } catch (other: Throwable) {
+                cancelHandle?.dispose()
+                throw other
+            }
+            preferredAddress = address
+            try {
+                response.use { resp ->
+                    val code = resp.code
+                    if (code !in 200..299) {
+                        val text = runCatching { resp.body.string() }.getOrDefault("")
+                        val errorJson = runCatching { MacGatewayJson.parseToJsonElement(text).jsonObject }.getOrNull()
+                        val errorMessage = (errorJson?.get("error") as? JsonPrimitive)?.content
+                        when (code) {
+                            401 -> throw MacGatewayException.Unauthorized()
+                            403 -> throw MacGatewayException.Forbidden(errorMessage ?: "HTTP 403")
+                            404 -> throw MacGatewayException.NotFound(errorMessage ?: "HTTP 404")
+                            else -> throw MacGatewayException.Server(errorMessage ?: "HTTP $code", statusCode = code)
+                        }
+                    }
+                    onConnected()
+                    val reader = resp.body.charStream().buffered()
+                    SseFrameParser.readStream(
+                        reader = reader,
+                        onEvent = { envelope ->
+                            currentCoroutineContext().ensureActive()
+                            onEvent(envelope)
+                        },
+                    )
+                }
+            } finally {
+                cancelHandle?.dispose()
+            }
+            return@withContext
+        }
+        throw if (sawPinMismatch) MacGatewayException.CertificateMismatch() else MacGatewayException.Unreachable()
     }
 
     /** `GET /v2/cross-device/inbox?since=<epochMs>` — single-call cross-device inbox poll (contract §2.4). */

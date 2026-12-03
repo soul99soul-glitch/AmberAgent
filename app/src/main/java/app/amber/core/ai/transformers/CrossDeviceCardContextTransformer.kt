@@ -42,19 +42,32 @@ object CrossDeviceCardContextTransformer : InputMessageTransformer {
 
     internal fun extractImageRefs(card: UIMessagePart.CrossDeviceCard): List<String> {
         val refs = mutableListOf<String>()
-        card.payload["imageRef"]?.jsonPrimitive?.contentOrNull
+        val imageRef = card.payload["imageRef"]?.jsonPrimitive?.contentOrNull
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?.let(refs::add)
-        val attachments = card.payload["attachments"] as? JsonArray
-        attachments?.forEach { entry ->
-            val obj = entry as? JsonObject ?: return@forEach
-            val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val url = obj["localPath"]?.jsonPrimitive?.contentOrNull
-                ?: obj["url"]?.jsonPrimitive?.contentOrNull
-                ?: obj["imageRef"]?.jsonPrimitive?.contentOrNull
-            if (mime.startsWith("image/", ignoreCase = true) && !url.isNullOrBlank()) {
-                refs.add(url.trim())
+        if (imageRef != null) {
+            refs.add(imageRef)
+        } else {
+            // F-lite fallback: expose posterRef (if local file URI) so the model can see recorded screen cover.
+            card.payload["posterRef"]?.jsonPrimitive?.contentOrNull
+                ?.trim()
+                ?.takeIf { it.startsWith("file://") || it.startsWith("content://") }
+                ?.let(refs::add)
+        }
+        val attachmentArrays = listOfNotNull(
+            card.payload["attachments"] as? JsonArray,
+            (card.payload["finalResult"] as? JsonObject)?.get("attachments") as? JsonArray,
+        )
+        attachmentArrays.forEach { attachments ->
+            attachments.forEach { entry ->
+                val obj = entry as? JsonObject ?: return@forEach
+                val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val url = obj["localPath"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["url"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["imageRef"]?.jsonPrimitive?.contentOrNull
+                if (mime.startsWith("image/", ignoreCase = true) && !url.isNullOrBlank()) {
+                    refs.add(url.trim())
+                }
             }
         }
         return refs.distinct()

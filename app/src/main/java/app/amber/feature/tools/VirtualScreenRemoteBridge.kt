@@ -10,6 +10,7 @@ import app.amber.core.automation.display.VirtualDisplayCompatibility
 import app.amber.core.automation.display.VirtualDisplayProbeStore
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.VirtualDisplayRunControlState
+import app.amber.core.automation.display.VirtualDisplayScreenRecorder
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayScreenOffEnabled
 import app.amber.core.settings.prefs.SettingsAggregator
@@ -39,8 +40,22 @@ data class VirtualScreenScreenshotData(
     val filename: String = "virtual-screen.jpg",
 )
 
+data class VirtualScreenRecordingData(
+    val runId: String,
+    val packageName: String,
+    val videoFile: java.io.File,
+    val posterJpegBytes: ByteArray?,
+    val durationMs: Long,
+    val sizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val mimeType: String = "video/mp4",
+    val filename: String = "virtual-screen.mp4",
+)
+
 sealed interface VirtualScreenRemoteResult {
     data class Screenshot(val data: VirtualScreenScreenshotData) : VirtualScreenRemoteResult
+    data class Recording(val data: VirtualScreenRecordingData) : VirtualScreenRemoteResult
     data class JsonOutcome(
         val status: String,
         val payload: JsonObject,
@@ -124,6 +139,70 @@ class VirtualScreenRemoteBridge(
                 }
             }
         } ?: failure("error", "virtual_screen_capture_timeout")
+    }
+
+    suspend fun recordScreen(
+        runId: String?,
+        displayId: Int?,
+        seconds: Int,
+        timeoutMs: Long,
+    ): VirtualScreenRemoteResult {
+        val active = VirtualDisplayRunRegistry.activeRuns.value.values.firstOrNull { run ->
+            (runId.isNullOrBlank() || run.runId == runId) && (displayId == null || run.session.displayId == displayId)
+        } ?: return failure("error", "no_matching_virtual_screen")
+
+        val denied = readinessFailure()
+        if (denied != null) return denied
+        if (active.packageName !in allowedPackages()) return failure("denied", "package_not_in_allowlist")
+        if (active.controlState.value != VirtualDisplayRunControlState.RUNNING) {
+            return failure("denied", "virtual_screen_paused")
+        }
+        val frameSource = active.frameSource ?: return failure("error", "virtual_screen_frame_source_unavailable")
+        val clampedSeconds = seconds.coerceIn(
+            app.amber.feature.macgateway.DeviceToolContract.MIN_SCREEN_RECORD_SECONDS,
+            app.amber.feature.macgateway.DeviceToolContract.MAX_SCREEN_RECORD_SECONDS,
+        )
+        val outDir = java.io.File(context.cacheDir, "virtual_screen_recordings").apply { mkdirs() }
+        val outFile = java.io.File(outDir, "vd-rec-${UUID.randomUUID()}.mp4")
+        val recordTimeout = maxOf(timeoutMs, (clampedSeconds + 8) * 1_000L).coerceAtMost(45_000L)
+        return try {
+            val recorded = withTimeoutOrNull(recordTimeout) {
+                VirtualDisplayScreenRecorder.record(
+                    frameSource = frameSource,
+                    outputFile = outFile,
+                    requestedSeconds = clampedSeconds,
+                    isStillActive = {
+                        !frameSource.isClosed &&
+                            active.controlState.value == VirtualDisplayRunControlState.RUNNING &&
+                            VirtualDisplayRunRegistry.get(active.runId) === active
+                    },
+                )
+            }
+            if (recorded == null) {
+                runCatching { outFile.delete() }
+                failure("error", "virtual_screen_record_timeout")
+            } else {
+                VirtualScreenRemoteResult.Recording(
+                    VirtualScreenRecordingData(
+                        runId = active.runId,
+                        packageName = active.packageName,
+                        videoFile = recorded.videoFile,
+                        posterJpegBytes = recorded.posterJpegBytes,
+                        durationMs = recorded.durationMs,
+                        sizeBytes = recorded.sizeBytes,
+                        width = recorded.width,
+                        height = recorded.height,
+                        filename = "virtual-screen-${active.runId.take(8)}.mp4",
+                    ),
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            runCatching { outFile.delete() }
+            throw cancelled
+        } catch (_: Exception) {
+            runCatching { outFile.delete() }
+            failure("error", "virtual_screen_record_failed")
+        }
     }
 
     suspend fun runVirtualScreenTask(

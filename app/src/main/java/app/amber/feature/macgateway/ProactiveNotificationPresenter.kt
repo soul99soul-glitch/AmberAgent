@@ -102,6 +102,8 @@ class ProactiveNotificationPresenter internal constructor(
         runCatching { NotificationManagerCompat.from(context).cancel(tag, id) }
     },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val isEventStreamActive: () -> Boolean = { false },
+    private val onCrossDevicePushWake: suspend () -> Unit = {},
 ) {
     constructor(
         context: Context,
@@ -118,6 +120,8 @@ class ProactiveNotificationPresenter internal constructor(
         requestImmediatePoll = gatewayRepository::requestImmediatePoll,
         alreadyHandled = receipts::handled,
         markCardNotified = receipts::notified,
+        isEventStreamActive = { gatewayRepository.isEventStreamConnected() },
+        onCrossDevicePushWake = { kotlin.runCatching { gatewayRepository.pollAllCrossDeviceInboxes() } },
     )
 
     private val incomingMutex = Mutex()
@@ -140,14 +144,20 @@ class ProactiveNotificationPresenter internal constructor(
         }
 
         if (!message.matchesPairing(currentConnection())) return ProactivePushPresentationOutcome.DroppedInvalidOrMismatched
-        if (isCloudMainStageVisible()) {
+        if (isCloudMainStageVisible() || isEventStreamActive()) {
             requestImmediatePoll(POLL_REASON_PUSH)
+            if (message.type in setOf(ProactivePushType.APPROVAL, ProactivePushType.HANDOFF, ProactivePushType.RELAY)) {
+                onCrossDevicePushWake()
+            }
             return ProactivePushPresentationOutcome.SuppressedForegroundPolled
         }
 
         if (!hasNotificationPermission()) {
-            if (message.type == ProactivePushType.PROACTIVE || message.type == ProactivePushType.APPROVAL) {
+            if (message.type != ProactivePushType.GENERIC) {
                 requestImmediatePoll(POLL_REASON_PUSH)
+            }
+            if (message.type in setOf(ProactivePushType.APPROVAL, ProactivePushType.HANDOFF, ProactivePushType.RELAY)) {
+                onCrossDevicePushWake()
             }
             return ProactivePushPresentationOutcome.SuppressedNoPermission
         }
@@ -155,12 +165,23 @@ class ProactiveNotificationPresenter internal constructor(
         val built = buildNotification(message)
         notifyPlatform(built.tag, built.notificationId, built.notification)
 
-        if (message.type == ProactivePushType.PROACTIVE) {
-            val signalId = message.signalId!!
-            markCardNotified(message.gatewayId, message.deviceId, signalId, nowMs())
-            requestImmediatePoll(POLL_REASON_PUSH)
-        } else if (message.type == ProactivePushType.APPROVAL) {
-            requestImmediatePoll(POLL_REASON_PUSH)
+        when (message.type) {
+            ProactivePushType.PROACTIVE -> {
+                val signalId = message.signalId!!
+                markCardNotified(message.gatewayId, message.deviceId, signalId, nowMs())
+                requestImmediatePoll(POLL_REASON_PUSH)
+            }
+            ProactivePushType.APPROVAL,
+            ProactivePushType.HANDOFF,
+            ProactivePushType.RELAY,
+            -> {
+                requestImmediatePoll(POLL_REASON_PUSH)
+                onCrossDevicePushWake()
+            }
+            ProactivePushType.CLOUD_REPLY -> {
+                requestImmediatePoll(POLL_REASON_PUSH)
+            }
+            ProactivePushType.GENERIC -> Unit
         }
 
         return ProactivePushPresentationOutcome.Notified(
@@ -266,7 +287,8 @@ class ProactiveNotificationPresenter internal constructor(
 
             ProactivePushType.APPROVAL -> {
                 // Safety invariant: approval pushes NEVER expose a notification-shade approve button.
-                val reviewIntent = buildOpenPersonalAgentIntent(context, tag).forPairing(message, "review")
+                val reviewIntent = (message.resolvedDeepLink()?.let { buildCrossDeviceDeepLinkIntent(context, it) }
+                    ?: buildOpenPersonalAgentIntent(context, tag)).forPairing(message, "review")
                 val reviewRequestCode = actionRequestCode(message.gatewayId, tag, "open_approval")
                 val reviewPi = PendingIntent.getActivity(
                     context,
@@ -282,6 +304,21 @@ class ProactiveNotificationPresenter internal constructor(
                     pendingIntent = reviewPi,
                 )
                 reviewPi
+            }
+
+            ProactivePushType.HANDOFF,
+            ProactivePushType.RELAY,
+            ProactivePushType.CLOUD_REPLY,
+            -> {
+                val deepLink = message.resolvedDeepLink()
+                val openIntent = (deepLink?.let { buildCrossDeviceDeepLinkIntent(context, it) }
+                    ?: buildOpenPersonalAgentIntent(context, tag)).forPairing(message, message.type.wire)
+                PendingIntent.getActivity(
+                    context,
+                    actionRequestCode(message.gatewayId, tag, message.type.wire),
+                    openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
             }
 
             ProactivePushType.GENERIC -> {
@@ -410,6 +447,16 @@ class ProactiveNotificationPresenter internal constructor(
 
         fun buildDeepLinkActivityIntent(context: Context, signalId: String): Intent =
             Intent(Intent.ACTION_VIEW, Uri.parse("amber://proactive/$signalId"), context, RouteActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                )
+            }
+
+        fun buildCrossDeviceDeepLinkIntent(context: Context, deepLink: String): Intent =
+            Intent(Intent.ACTION_VIEW, Uri.parse(deepLink), context, RouteActivity::class.java).apply {
+                putExtra(EXTRA_OPEN_PERSONAL_AGENT, true)
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or

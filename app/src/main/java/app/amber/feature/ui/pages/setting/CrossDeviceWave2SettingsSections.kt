@@ -176,7 +176,7 @@ private fun PendingApprovalSettingCard(
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (item.isAskUser && !item.mustApproveLocally) {
+            if (item.isAskUser) {
                 val options = item.options.orEmpty().filter { it.isNotBlank() }
                 if (options.isNotEmpty()) {
                     FlowRow(
@@ -209,27 +209,21 @@ private fun PendingApprovalSettingCard(
                         onResolve(CrossDeviceWave2Contract.DECISION_DENY, null)
                     }
                 }
-            } else if (item.mustApproveLocally) {
-                ExperimentNote("该操作风险较高，需在 $sourceLabel 本机亲自确认，这里仅支持拒绝。", error = true)
-                ExperimentActionRow {
-                    ExperimentActionButton("拒绝", enabled = !busy, danger = true) {
-                        onResolve(CrossDeviceWave2Contract.DECISION_DENY, null)
-                    }
-                }
             } else {
-                if (item.highRisk) {
+                val needsBiometric = item.requiresBiometricApproval
+                if (needsBiometric) {
                     ExperimentNote(
-                        if (confirmingHighRisk) "请再次点击确认以批准此高风险操作。" else "此操作风险较高，批准前请仔细核对内容。",
+                        if (confirmingHighRisk) "再次点击后将进行生物识别确认。" else "此操作风险较高，批准需本机生物识别确认。",
                         error = true,
                     )
                 }
                 ExperimentActionRow {
                     ExperimentActionButton(
-                        text = if (item.highRisk && confirmingHighRisk) "再次确认批准" else "批准",
+                        text = if (needsBiometric && confirmingHighRisk) "确认批准" else "批准",
                         enabled = !busy,
                         primary = true,
                     ) {
-                        if (item.highRisk && !confirmingHighRisk) {
+                        if (needsBiometric && !confirmingHighRisk) {
                             confirmingHighRisk = true
                         } else {
                             onResolve(CrossDeviceWave2Contract.DECISION_APPROVE, null)

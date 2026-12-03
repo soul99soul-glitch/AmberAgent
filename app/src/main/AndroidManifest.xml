@@ -214,7 +214,7 @@
           android:scheme="amberagent" />
       </intent-filter>
 
-      <!-- Cloud Proactive deep link: amber://proactive/<signalId> -->
+      <!-- Cloud Proactive & Cross-Device deep links: amber://proactive|approval|handoff|relay|cloud-dialogue -->
       <intent-filter android:autoVerify="false">
         <action android:name="android.intent.action.VIEW" />
 
@@ -223,6 +223,18 @@
 
         <data
           android:host="proactive"
+          android:scheme="amber" />
+        <data
+          android:host="approval"
+          android:scheme="amber" />
+        <data
+          android:host="handoff"
+          android:scheme="amber" />
+        <data
+          android:host="relay"
+          android:scheme="amber" />
+        <data
+          android:host="cloud-dialogue"
           android:scheme="amber" />
       </intent-filter>
 

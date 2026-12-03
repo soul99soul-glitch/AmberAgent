@@ -6,6 +6,9 @@ package app.amber.feature.macgateway
 enum class ProactivePushType(val wire: String) {
     PROACTIVE("proactive"),
     APPROVAL("approval"),
+    HANDOFF("handoff"),
+    RELAY("relay"),
+    CLOUD_REPLY("cloud_reply"),
     GENERIC("generic"),
     ;
 
@@ -59,6 +62,11 @@ data class ProactivePushMessage(
     val toolCallId: String? = null,
     val workItemId: String? = null,
     val highRisk: Boolean = false,
+    val approvalId: String? = null,
+    val handoffId: String? = null,
+    val handoffKind: String? = null,
+    val relayId: String? = null,
+    val conversationId: String? = null,
 ) {
     fun matchesPairing(connection: MacGatewayConnection?): Boolean =
         connection != null &&
@@ -67,6 +75,15 @@ data class ProactivePushMessage(
 
     fun canonicalProactiveDeepLink(): String? =
         signalId?.takeIf { type == ProactivePushType.PROACTIVE }?.let { "amber://proactive/$it" }
+
+    fun resolvedDeepLink(): String? = deepLink ?: when (type) {
+        ProactivePushType.PROACTIVE -> signalId?.let { "amber://proactive/$it" }
+        ProactivePushType.APPROVAL -> approvalId?.let { "amber://approval/$it" } ?: "amber://approval/pending"
+        ProactivePushType.HANDOFF -> handoffId?.let { "amber://handoff/$it" } ?: "amber://handoff/latest"
+        ProactivePushType.RELAY -> relayId?.let { "amber://relay/$it" } ?: "amber://relay/inbox"
+        ProactivePushType.CLOUD_REPLY -> "amber://cloud-dialogue"
+        ProactivePushType.GENERIC -> null
+    }
 
     companion object {
         const val AMBER_VERSION_1 = "1"
@@ -88,6 +105,11 @@ data class ProactivePushMessage(
         const val KEY_TOOL_CALL_ID = "tool_call_id"
         const val KEY_WORK_ITEM_ID = "work_item_id"
         const val KEY_HIGH_RISK = "high_risk"
+        const val KEY_APPROVAL_ID = "approval_id"
+        const val KEY_HANDOFF_ID = "handoff_id"
+        const val KEY_HANDOFF_KIND = "handoff_kind"
+        const val KEY_RELAY_ID = "relay_id"
+        const val KEY_CONVERSATION_ID = "conversation_id"
 
         fun isAmberV1DataPush(data: Map<String, String>): Boolean =
             data[KEY_AMBER_V] == AMBER_VERSION_1
@@ -109,6 +131,9 @@ data class ProactivePushMessage(
                     candidate
                 }
                 ProactivePushType.APPROVAL,
+                ProactivePushType.HANDOFF,
+                ProactivePushType.RELAY,
+                ProactivePushType.CLOUD_REPLY,
                 ProactivePushType.GENERIC,
                 -> {
                     if (rawSignalId.isNullOrEmpty()) {
@@ -132,16 +157,32 @@ data class ProactivePushMessage(
             )
 
             val sessionKey = data[KEY_SESSION_KEY]?.trim()?.takeIf { it.isNotEmpty() }
+            val highRisk = data[KEY_HIGH_RISK]?.trim()?.equals("true", ignoreCase = true) == true
             val toolCallId = data[KEY_TOOL_CALL_ID]?.trim()?.takeIf { it.isNotEmpty() }
             val workItemId = data[KEY_WORK_ITEM_ID]?.trim()?.takeIf { it.isNotEmpty() }
-            val highRisk = data[KEY_HIGH_RISK]?.trim()?.equals("true", ignoreCase = true) == true
             val category = data[KEY_CATEGORY]?.trim()?.takeIf { it.isNotEmpty() }
+            val approvalId = data[KEY_APPROVAL_ID]?.trim()?.takeIf { it.isNotEmpty() }
+            val handoffId = data[KEY_HANDOFF_ID]?.trim()?.takeIf { it.isNotEmpty() }
+            val handoffKind = data[KEY_HANDOFF_KIND]?.trim()?.takeIf { it.isNotEmpty() }
+            val relayId = data[KEY_RELAY_ID]?.trim()?.takeIf { it.isNotEmpty() }
+            val conversationId = data[KEY_CONVERSATION_ID]?.trim()?.takeIf { it.isNotEmpty() }
+
             val deepLink = data[KEY_DEEP_LINK]?.trim()?.takeIf { it.isNotEmpty() }
-                ?: signalId?.takeIf { type == ProactivePushType.PROACTIVE }?.let { "amber://proactive/$it" }
+                ?: when (type) {
+                    ProactivePushType.PROACTIVE -> signalId?.let { "amber://proactive/$it" }
+                    ProactivePushType.APPROVAL -> approvalId?.let { "amber://approval/$it" }
+                    ProactivePushType.HANDOFF -> handoffId?.let { "amber://handoff/$it" }
+                    ProactivePushType.RELAY -> relayId?.let { "amber://relay/$it" }
+                    ProactivePushType.CLOUD_REPLY -> "amber://cloud-dialogue"
+                    ProactivePushType.GENERIC -> null
+                }
 
             val fallbackTag = when (type) {
                 ProactivePushType.PROACTIVE -> "proactive:${signalId!!}"
-                ProactivePushType.APPROVAL -> "approval:${toolCallId ?: workItemId ?: "pending"}"
+                ProactivePushType.APPROVAL -> "approval:${approvalId ?: toolCallId ?: workItemId ?: "pending"}"
+                ProactivePushType.HANDOFF -> "handoff:${handoffId ?: "latest"}"
+                ProactivePushType.RELAY -> "relay:${relayId ?: "inbox"}"
+                ProactivePushType.CLOUD_REPLY -> "cloud_reply:${workItemId ?: conversationId ?: gatewayId}"
                 ProactivePushType.GENERIC -> "generic:$gatewayId"
             }
             val tag = data[KEY_TAG]?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackTag
@@ -162,6 +203,11 @@ data class ProactivePushMessage(
                 toolCallId = toolCallId,
                 workItemId = workItemId,
                 highRisk = highRisk,
+                approvalId = approvalId,
+                handoffId = handoffId,
+                handoffKind = handoffKind,
+                relayId = relayId,
+                conversationId = conversationId,
             )
         }
 

@@ -39,6 +39,8 @@ object CrossDeviceWave2Contract {
     const val HANDOFF_HOST_CLOUD = "cloud"
     const val HANDOFF_HOST_MAC = "mac"
     const val HANDOFF_HOST_LOCAL = "local"
+    const val HANDOFF_KIND_CONTINUE = "continue"
+    const val HANDOFF_KIND_RETURN_RESULT = "return_result"
     const val HANDOFF_TTL_SECONDS = 900
     const val MAX_HANDOFF_SUMMARY_CHARS = 800
     const val MAX_HANDOFF_TITLE_CHARS = 120
@@ -50,6 +52,7 @@ object CrossDeviceWave2Contract {
     val ALLOWED_NETWORK_TYPES: Set<String> = setOf(NETWORK_WIFI, NETWORK_CELLULAR, NETWORK_ETHERNET, NETWORK_OFFLINE)
     val ALLOWED_TODO_STATUSES: Set<String> = setOf(TODO_STATUS_OPEN, TODO_STATUS_DONE, TODO_STATUS_ARCHIVED)
     val ALLOWED_HANDOFF_HOSTS: Set<String> = setOf(HANDOFF_HOST_CLOUD, HANDOFF_HOST_MAC, HANDOFF_HOST_LOCAL)
+    val ALLOWED_HANDOFF_KINDS: Set<String> = setOf(HANDOFF_KIND_CONTINUE, HANDOFF_KIND_RETURN_RESULT)
 
     fun sanitizeActiveSummary(raw: String?): String? = raw?.trim()?.takeIf {
         it in setOf("虚拟屏任务运行中", "正在使用 Amber", "设备已锁屏", "Amber 在后台待命")
@@ -72,6 +75,11 @@ object CrossDeviceWave2Contract {
         HANDOFF_HOST_CLOUD -> HANDOFF_HOST_CLOUD
         HANDOFF_HOST_MAC -> HANDOFF_HOST_MAC
         else -> HANDOFF_HOST_LOCAL
+    }
+
+    fun normalizeHandoffKind(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        HANDOFF_KIND_RETURN_RESULT -> HANDOFF_KIND_RETURN_RESULT
+        else -> HANDOFF_KIND_CONTINUE
     }
 
     fun formatPlatformLabel(platform: String?): String = when (platform?.trim()?.lowercase()) {
@@ -111,11 +119,16 @@ data class PendingApprovalItem(
         get() = kind.equals(CrossDeviceWave2Contract.APPROVAL_KIND_ASK_USER, ignoreCase = true)
 
     /**
-     * Local-only safety boundary: L3 or explicit `requiresLocalApproval` may NEVER be approved remotely
-     * (only denied or completed on the source device).
+     * Marks operations flagged as high-risk / L3 / `requiresLocalApproval`.
+     * Per Phase 2 D6 decision (2026-12-04): remote approval is permitted when the native app is in
+     * foreground, unlocked, AND biometric verification succeeds; voice-only approval remains blocked.
      */
     val mustApproveLocally: Boolean
         get() = requiresLocalApproval || riskLevel.trim().uppercase() !in setOf("L1", "L2")
+
+    /** Whether approving this request from mobile requires foreground + biometric confirmation (D6). */
+    val requiresBiometricApproval: Boolean
+        get() = highRisk || mustApproveLocally
 
     fun isExpiredAt(nowMs: Long): Boolean = expiresAtMs != null && expiresAtMs > 0L && nowMs >= expiresAtMs
 }
@@ -261,8 +274,10 @@ data class HandoffMessageSnippet(
 
 @Serializable
 data class ConversationHandoffCreateRequest(
+    val kind: String? = null,
     val conversationId: String? = null,
     val sourceConversationId: String? = null,
+    val targetConversationId: String? = null,
     val sourceDeviceName: String? = null,
     val workItemId: String? = null,
     val host: String = CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL,
@@ -278,8 +293,10 @@ data class ConversationHandoffCreateRequest(
 @Serializable
 data class ConversationHandoffItem(
     val id: String,
+    val kind: String = CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
     val conversationId: String? = null,
     val sourceConversationId: String? = null,
+    val targetConversationId: String? = null,
     val workItemId: String? = null,
     val host: String = CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL,
     val title: String? = null,
@@ -295,6 +312,9 @@ data class ConversationHandoffItem(
     val createdAtMs: Long,
     val expiresAtMs: Long,
 ) {
+    val isReturnResult: Boolean
+        get() = kind.equals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, ignoreCase = true)
+
     fun isExpiredAt(nowMs: Long): Boolean = nowMs >= expiresAtMs
 
     fun sourceLabel(): String =

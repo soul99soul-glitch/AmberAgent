@@ -75,8 +75,14 @@ internal fun phoneUseScreenFromIntent(intent: Intent?): Screen? {
     return Screen.PhoneUseLive(runId = run.runId)
 }
 
+private val CROSS_DEVICE_DEEP_LINK_HOSTS = setOf("approval", "handoff", "relay", "cloud-dialogue")
+
+internal fun isCrossDeviceDeepLink(uri: Uri?): Boolean =
+    uri != null && uri.scheme == "amber" && uri.host in CROSS_DEVICE_DEEP_LINK_HOSTS
+
 internal fun openPersonalAgentFromIntent(intent: Intent?): Boolean =
-    intent?.getBooleanExtra(EXTRA_OPEN_PERSONAL_AGENT, false) == true
+    intent?.getBooleanExtra(EXTRA_OPEN_PERSONAL_AGENT, false) == true ||
+        isCrossDeviceDeepLink(intent?.data)
 
 internal fun taskSessionScreenFromIntent(intent: Intent): Screen.Chat? {
     // Shortcut intents carry their own prompt extra and are consumed by

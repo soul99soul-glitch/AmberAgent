@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -101,11 +102,15 @@ class CloudDeviceToolLoop(
     @Volatile
     private var transport: CloudDeviceToolTransport? = null
     private var loopJob: Job? = null
+    private val eventStreamLive = MutableStateFlow(false)
+    private var streamBackgroundJob: Job? = null
+    private val streamDispatchLock = Any()
 
     fun attach(nextTransport: CloudDeviceToolTransport) = synchronized(lock) {
         if (transport === nextTransport) return@synchronized
         seenCallIds.clear()
         transport = nextTransport
+        eventStreamLive.value = false
         _state.value = CloudDeviceToolLoopState()
         restartLocked(nextTransport)
     }
@@ -113,10 +118,68 @@ class CloudDeviceToolLoop(
     fun detach() = synchronized(lock) {
         generation.incrementAndGet()
         transport = null
+        eventStreamLive.value = false
         loopJob?.cancel()
         loopJob = null
+        synchronized(streamDispatchLock) {
+            streamBackgroundJob?.cancel()
+            streamBackgroundJob = null
+        }
         seenCallIds.clear()
         _state.value = CloudDeviceToolLoopState()
+    }
+
+    /**
+     * Coordinates with Phase 2 §2.2 SSE: while `GET /v2/events/stream` is connected, skip redundant
+     * `GET /v2/devices/self/calls?wait=25` long-polling and accept calls via [onQueuedCallFromStream].
+     * When SSE drops or returns 404, long-polling resumes automatically.
+     */
+    fun setEventStreamLive(live: Boolean) {
+        val changed = eventStreamLive.value != live
+        eventStreamLive.value = live
+        if (changed && live) {
+            synchronized(lock) {
+                needsAnnouncement.set(true)
+            }
+        }
+    }
+
+    /** Dispatches an inbound `device_call.queued` frame delivered over SSE `GET /v2/events/stream`. */
+    fun onQueuedCallFromStream(call: DeviceCallPollItem) {
+        val (activeTransport, expectedGen) = synchronized(lock) {
+            val t = transport ?: return
+            if (!consentStore.state.value.enabled) return
+            t to generation.get()
+        }
+        if (!rememberCall(expectedGen, call.callId)) return
+        val toolName = call.tool.trim()
+        val isLongVirtualOp = toolName == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN ||
+            toolName == DeviceToolContract.TOOL_SCREEN_RECORD
+        if (isLongVirtualOp) {
+            synchronized(streamDispatchLock) {
+                if (streamBackgroundJob?.isActive == true) {
+                    scope.launch {
+                        submitCallResult(activeTransport, expectedGen, call, executor.virtualScreenBusy(call))
+                    }
+                    return
+                }
+                streamBackgroundJob = scope.launch {
+                    try {
+                        handleCall(activeTransport, expectedGen, call)
+                    } catch (_: MacGatewayException.Unauthorized) {
+                        handleUnauthorized(activeTransport, expectedGen)
+                    }
+                }
+            }
+        } else {
+            scope.launch {
+                try {
+                    handleCall(activeTransport, expectedGen, call)
+                } catch (_: MacGatewayException.Unauthorized) {
+                    handleUnauthorized(activeTransport, expectedGen)
+                }
+            }
+        }
     }
 
     fun onConsentChanged() = synchronized(lock) {
@@ -126,7 +189,7 @@ class CloudDeviceToolLoop(
 
     fun onForeground() = synchronized(lock) {
         val current = transport ?: return@synchronized
-        if (loopJob?.isActive == true &&
+        if (!eventStreamLive.value && loopJob?.isActive == true &&
             _state.value.connectionState in setOf(CloudDeviceToolConnectionState.CONNECTING, CloudDeviceToolConnectionState.LIVE)
         ) {
             needsAnnouncement.set(true)
@@ -194,6 +257,15 @@ class CloudDeviceToolLoop(
                     }
                 }
                 if (generation.get() != expectedGen) break
+                if (eventStreamLive.value) {
+                    backoffMs = minimumBackoff
+                    updateState(expectedGen) {
+                        it.copy(connectionState = CloudDeviceToolConnectionState.LIVE, lastPollAtMs = nowMs(), lastError = null)
+                    }
+                    // Wait until SSE disconnects or a new announcement is needed; no redundant long-poll.
+                    eventStreamLive.first { !it || needsAnnouncement.get() || generation.get() != expectedGen }
+                    continue
+                }
                 val pollStarted = nowMs()
                 val calls = activeTransport.pollDeviceCalls(pollWaitSeconds)
                 if (generation.get() != expectedGen) break
@@ -206,7 +278,10 @@ class CloudDeviceToolLoop(
                 for (call in calls) {
                     if (generation.get() != expectedGen) break
                     if (!rememberCall(expectedGen, call.callId)) continue
-                    if (call.tool.trim() == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN) {
+                    val toolName = call.tool.trim()
+                    if (toolName == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN ||
+                        toolName == DeviceToolContract.TOOL_SCREEN_RECORD
+                    ) {
                         if (virtualRun?.isActive == true) {
                             submitCallResult(activeTransport, expectedGen, call, executor.virtualScreenBusy(call))
                         } else {

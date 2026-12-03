@@ -86,6 +86,9 @@ import app.amber.feature.macgateway.DeviceCapabilitiesSnapshot
 import app.amber.feature.macgateway.DeviceScreenPeekRequest
 import app.amber.feature.macgateway.DeviceToolConsentState
 import app.amber.feature.macgateway.DeviceToolContract
+import app.amber.feature.macgateway.LanAccelClient
+import app.amber.feature.macgateway.LanAccelScope
+import app.amber.feature.macgateway.LanTicketRequest
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.RelayContract
@@ -518,9 +521,46 @@ internal fun OnlineDevicesListCard(
         scope.launch {
             try {
                 val media = app.amber.feature.tools.SafeMediaSourceResolver(context, null).resolve(uri.toString())
-                val bytes = media.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
                 val fileName = media.displayName
                 val mimeType = media.mimeType
+                val fileSize = media.sizeBytes ?: 0L
+                val targetLabel = target.deviceName.ifBlank { "目标设备" }
+
+                // Phase 2 §3.3: stream > 8 MiB files directly over LAN when advertised (1.5s connect timeout).
+                if (fileSize > RelayContract.MAX_DECODED_BYTES) {
+                    if (target.lanAccel?.isUsable() == true) {
+                        val lanFile = withContext(Dispatchers.IO) {
+                            media.localFile?.takeIf { it.isFile } ?: java.io.File.createTempFile("lan-send-", ".bin", context.cacheDir).also { tmp ->
+                                java.io.FileOutputStream(tmp).use { out ->
+                                    media.copyTo(out, LanAccelScope.MAX_LAN_FILE_BYTES)
+                                }
+                            }
+                        }
+                        val uploaded = try {
+                            val ticket = repository.requestLanTicket(
+                                targetDeviceId = target.deviceId,
+                                request = LanTicketRequest(
+                                    scope = LanAccelScope.FILE_UPLOAD,
+                                    sizeBytes = lanFile.length(),
+                                    mimeType = mimeType,
+                                    filename = fileName,
+                                ),
+                                expectedGeneration = state.generation,
+                            )
+                            ticket != null && LanAccelClient().uploadFile(ticket, lanFile, mimeType)
+                        } finally {
+                            if (lanFile.name.startsWith("lan-send-")) runCatching { lanFile.delete() }
+                        }
+                        if (uploaded) {
+                            onNotice("已通过局域网将「$fileName」发往 $targetLabel", false, null)
+                            return@launch
+                        }
+                    }
+                    onNotice(LanAccelClient.LARGE_FILE_LAN_REQUIRED_MESSAGE, true) { sendFile(target, uri) }
+                    return@launch
+                }
+
+                val bytes = media.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
                 val kind = if (mimeType.startsWith("image/", true)) RelayContract.KIND_IMAGE else RelayContract.KIND_FILE
                 repository.createRelayItem(
                     RelayItemCreateRequest(
@@ -532,7 +572,7 @@ internal fun OnlineDevicesListCard(
                     ),
                     expectedGeneration = state.generation,
                 )
-                onNotice("已将「$fileName」发往 ${target.deviceName.ifBlank { "目标设备" }}", false, null)
+                onNotice("已将「$fileName」发往 $targetLabel", false, null)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: MacGatewayException.NotFound) {
@@ -699,22 +739,35 @@ internal fun OnlineDevicesListCard(
                                             busyDeviceId = device.deviceId
                                             scope.launch {
                                                 try {
-                                                    val resp = repository.screenPeek(
-                                                        DeviceScreenPeekRequest(
-                                                            deviceId = device.deviceId,
-                                                            maxEdgePx = 1280,
-                                                            uploadToRelay = true,
-                                                        ),
-                                                        expectedGeneration = state.generation,
-                                                    )
-                                                    val bytes = when {
-                                                        !resp.relayId.isNullOrBlank() -> {
-                                                            val detail = repository.getRelayItem(resp.relayId, state.generation)
-                                                            detail.dataBase64?.let(RelayContract::decodeBase64Capped)
+                                                    // Phase 2 §3.3: try LAN screen frame first (<= 1.5s connect timeout), auto-fallback to Cloud.
+                                                    val lanBytes = if (device.lanAccel?.isUsable() == true) {
+                                                        runCatching {
+                                                            val ticket = repository.requestLanTicket(
+                                                                targetDeviceId = device.deviceId,
+                                                                request = LanTicketRequest(scope = LanAccelScope.SCREEN_PEEK),
+                                                                expectedGeneration = state.generation,
+                                                            )
+                                                            ticket?.let { LanAccelClient().fetchScreenFrame(it, 1280) }
+                                                        }.getOrNull()
+                                                    } else null
+                                                    val bytes = lanBytes ?: run {
+                                                        val resp = repository.screenPeek(
+                                                            DeviceScreenPeekRequest(
+                                                                deviceId = device.deviceId,
+                                                                maxEdgePx = 1280,
+                                                                uploadToRelay = true,
+                                                            ),
+                                                            expectedGeneration = state.generation,
+                                                        )
+                                                        when {
+                                                            !resp.relayId.isNullOrBlank() -> {
+                                                                val detail = repository.getRelayItem(resp.relayId, state.generation)
+                                                                detail.dataBase64?.let(RelayContract::decodeBase64Capped)
+                                                            }
+                                                            !resp.dataBase64.isNullOrBlank() ->
+                                                                RelayContract.decodeBase64Capped(resp.dataBase64)
+                                                            else -> null
                                                         }
-                                                        !resp.dataBase64.isNullOrBlank() ->
-                                                            RelayContract.decodeBase64Capped(resp.dataBase64)
-                                                        else -> null
                                                     }
                                                     val bmp = bytes?.let {
                                                         withContext(Dispatchers.Default) {
@@ -1201,6 +1254,29 @@ internal fun LocalDeviceMultiDeviceTab(
                         }
                     },
                 )
+                ExperimentDivider(startPadding = 0.dp)
+                LocalCapabilitySwitchRow(
+                    title = "虚拟屏录屏",
+                    subtitle = "允许其他设备录制本机虚拟屏短视频（单段不超过 8 MB）",
+                    checked = consent.enabled && consent.screenRecord,
+                    enabled = !busy && cloudConnected,
+                    onCheckedChange = { checked ->
+                        if (checked && !virtualDisplayReady) {
+                            feedback = when {
+                                !accessibilityReady -> "请先在系统设置中开启 Amber 无障碍服务，再开启虚拟屏录屏" to true
+                                !bridgeReady -> "请先在「虚拟屏设置」中开启无线调试后再开启" to true
+                                else -> "请先在「虚拟屏设置」中完成自检并开启虚拟屏" to true
+                            }
+                            if (!accessibilityReady) {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            } else if (BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED) {
+                                navController.navigate(Screen.SettingPhoneUseDisplay)
+                            }
+                        } else {
+                            updateConsent { it.copy(enabled = it.enabled || checked, screenRecord = checked) }
+                        }
+                    },
+                )
             }
         }
 
@@ -1324,6 +1400,7 @@ private fun humanDeviceCapabilityLabels(tools: List<String>): List<String> {
         when {
             tool == DeviceToolContract.TOOL_SCREEN_SNAPSHOT ||
                 tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT -> labels += "看屏幕"
+            tool == DeviceToolContract.TOOL_SCREEN_RECORD -> labels += "录屏"
             tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> labels += "虚拟屏协助"
             tool.contains("clipboard") -> labels += "剪贴板"
             tool.contains("media") -> labels += "相册与文件"

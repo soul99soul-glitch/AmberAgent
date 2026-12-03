@@ -337,11 +337,13 @@ class PermissionDecisionResolver(
         }
         val crossDeviceApproval = when (tool.toolName) {
             app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT,
+            app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD,
             app.amber.feature.tools.TOOL_DEVICE_SEND_FILE,
             app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE -> true
             app.amber.feature.tools.TOOL_DEVICE_CALL -> ((tool.inputAsJson() as? JsonObject)?.get("tool") as? JsonPrimitive)
                 ?.contentOrNull?.trim() in setOf(
                 app.amber.feature.macgateway.DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
+                app.amber.feature.macgateway.DeviceToolContract.TOOL_SCREEN_RECORD,
                 app.amber.feature.macgateway.DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
             )
             else -> false

@@ -24,12 +24,18 @@ object DeviceToolContract {
     const val MAX_LONG_POLL_SECONDS = 25
     const val MAX_RESULT_PAYLOAD_BYTES = 64 * 1024
     const val SAFE_RESULT_PAYLOAD_BYTES = 56 * 1024
+    const val MAX_TOOL_SPECS_BYTES = 16 * 1024
+    const val MAX_SCREEN_RECORD_BYTES = 8 * 1024 * 1024
+    const val DEFAULT_SCREEN_RECORD_SECONDS = 10
+    const val MIN_SCREEN_RECORD_SECONDS = 1
+    const val MAX_SCREEN_RECORD_SECONDS = 30
 
     const val CONSENT_DEVICE_STATUS = "deviceStatus"
     const val CONSENT_CLIPBOARD = "clipboard"
     const val CONSENT_MEDIA_BRIDGE = "mediaBridge"
     const val CONSENT_VIRTUAL_SCREEN = "virtualScreen"
     const val CONSENT_SCREEN_SNAPSHOT = "screen.snapshot"
+    const val CONSENT_SCREEN_RECORD = "screen.record"
 
     const val TOOL_DEVICE_STATUS = "device_status"
     const val TOOL_CLIPBOARD_READ = "device_clipboard_read"
@@ -40,6 +46,7 @@ object DeviceToolContract {
     const val TOOL_VIRTUAL_SCREEN_SCREENSHOT = "android_virtual_screen_screenshot"
     const val TOOL_VIRTUAL_SCREEN_RUN = "android_virtual_screen_run"
     const val TOOL_SCREEN_SNAPSHOT = "screen.snapshot"
+    const val TOOL_SCREEN_RECORD = "screen.record"
 
     const val STATUS_OK = "ok"
     const val STATUS_ERROR = "error"
@@ -57,6 +64,7 @@ object DeviceToolContract {
         TOOL_VIRTUAL_SCREEN_SCREENSHOT,
         TOOL_VIRTUAL_SCREEN_RUN,
         TOOL_SCREEN_SNAPSHOT,
+        TOOL_SCREEN_RECORD,
     )
 
     fun consentKeyForTool(tool: String): String? = when (tool.trim()) {
@@ -65,6 +73,7 @@ object DeviceToolContract {
         TOOL_MEDIA_SEARCH, TOOL_MEDIA_LATEST, TOOL_MEDIA_READ -> CONSENT_MEDIA_BRIDGE
         TOOL_VIRTUAL_SCREEN_SCREENSHOT, TOOL_VIRTUAL_SCREEN_RUN -> CONSENT_VIRTUAL_SCREEN
         TOOL_SCREEN_SNAPSHOT -> CONSENT_SCREEN_SNAPSHOT
+        TOOL_SCREEN_RECORD -> CONSENT_SCREEN_RECORD
         else -> null
     }
 
@@ -148,12 +157,21 @@ object RelayContract {
 }
 
 @Serializable
+data class DeviceToolSpec(
+    val name: String,
+    val description: String,
+    val parameters: JsonObject = JsonObject(emptyMap()),
+)
+
+@Serializable
 data class DeviceCapabilitiesRequest(
     val protocol: String = DeviceToolContract.PROTOCOL_VERSION,
     val appVersion: String = "",
     val platform: String = DeviceToolContract.PLATFORM_ANDROID,
     val tools: List<String> = emptyList(),
     val consent: Map<String, Boolean> = emptyMap(),
+    val toolSpecs: List<DeviceToolSpec>? = null,
+    val lanAccel: LanAccelInfo? = null,
 )
 
 @Serializable
@@ -165,6 +183,8 @@ data class DeviceCapabilitiesSnapshot(
     val appVersion: String = "",
     val tools: List<String> = emptyList(),
     val consent: Map<String, Boolean> = emptyMap(),
+    val toolSpecs: List<DeviceToolSpec> = emptyList(),
+    val lanAccel: LanAccelInfo? = null,
     val live: Boolean = false,
     val updatedAtMs: Long = 0L,
 )

@@ -543,10 +543,36 @@ sealed class UIMessagePart {
         fun toModelContextSummary(): String {
             val source = sourceDeviceName.trim().takeIf { it.isNotEmpty() } ?: "跨设备"
             val heading = title.trim().ifEmpty { kind }
+            if (kind.equals("orchestration", ignoreCase = true)) {
+                val steps = (payload["steps"] as? kotlinx.serialization.json.JsonArray).orEmpty()
+                    .mapNotNull { it as? JsonObject }
+                val finalSummary = (payload["finalResult"] as? JsonObject)
+                    ?.get("summary")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                return buildString {
+                    append("[跨设备编排 | $heading | 状态:$status]")
+                    steps.forEachIndexed { idx, step ->
+                        val stTitle = step["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val stDev = step["targetDeviceName"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val stStatus = step["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val stOut = step["outputSummary"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        append("\n${idx + 1}. ")
+                        if (stDev.isNotBlank()) append("[$stDev] ")
+                        append(stTitle).append(" (").append(stStatus).append(")")
+                        if (stOut.isNotBlank()) append(": ").append(stOut.take(300))
+                    }
+                    if (finalSummary.isNotBlank()) {
+                        append("\n最终结果：").append(finalSummary.take(1500))
+                    }
+                }
+            }
             val summary = payload["summary"]?.jsonPrimitive?.contentOrNull
                 ?: payload["detailText"]?.jsonPrimitive?.contentOrNull
                 ?: payload["actionSummary"]?.jsonPrimitive?.contentOrNull
                 ?: payload["name"]?.jsonPrimitive?.contentOrNull
+                ?: payload["videoRef"]?.jsonPrimitive?.contentOrNull?.let {
+                    val ms = payload["durationMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                    if (ms != null && ms > 0L) "录屏视频（${(ms + 500L) / 1000L}秒）" else "录屏视频"
+                }
                 ?: ""
             val detail = payload["detailText"]?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.isNotBlank() && it != summary }
