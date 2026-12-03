@@ -142,6 +142,7 @@ function loadGatewayAndWave2(rcpFetchImpl, kvStore) {
       };
     }
     if (name === './MacGatewayClient.ets') return gatewayExports;
+    if (name === './MacGatewayTrustAuth.ets') return { isMacDecisionUnlockedForeground: async () => true };
     throw new Error(`Unexpected wave2 import: ${name}`);
   }, fakeAppStorage);
 

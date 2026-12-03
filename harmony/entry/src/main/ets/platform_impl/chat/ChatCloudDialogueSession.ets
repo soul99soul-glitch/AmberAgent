@@ -181,6 +181,10 @@ export interface ChatCloudDialoguePorts {
   onLocalTasksChanged?: () => void;
   onDialogueConnected?: (connection: MacGatewayConnection) => void;
   beforeCloudMessage?: () => Promise<void>;
+  submitMacViaCloud?: (
+    conversationId: string, task: string, attachments: CloudDialogueAttachmentInput[] | undefined,
+    recordInput: (callId: string) => Promise<void>,
+  ) => Promise<boolean>;
   onSoulRevision?: (soulRevision: number, connection: MacGatewayConnection) => void;
   onMemoryRev?: (memoryRev: number, connection: MacGatewayConnection) => void;
   onCloudSuggestionEligible?: (events: CloudDialogueEvent[], replyId: string, conversationId: string) => void;
@@ -837,7 +841,7 @@ export class ChatCloudDialogueSession {
   setSseConnected(connected: boolean): void {
     if (this.sseConnected === connected) return;
     this.sseConnected = connected;
-    if (connected && this.activeHost === 'cloud' && this.oneOffDialogues.length === 0) {
+    if (connected && this.connection?.slot === 'cloud' && this.oneOffDialogues.length === 0) {
       this.stopPolling();
     } else if (!connected) {
       this.ensurePolling();
@@ -846,7 +850,7 @@ export class ChatCloudDialogueSession {
 
   async ingestSseDialogueEvent(rawEvent: Object): Promise<void> {
     const conn: MacGatewayConnection | null = this.connection;
-    if (conn === null || this.ports === null || this.activeHost !== 'cloud') return;
+    if (conn === null || this.ports === null || conn.slot !== 'cloud') return;
     const ev: CloudDialogueEvent | null = normalizeCloudDialogueEvent(rawEvent);
     if (ev === null) return;
     const convId: string = this.resolveStableConversationId();
@@ -930,7 +934,7 @@ export class ChatCloudDialogueSession {
     if (!this.pageAlive || !this.pageVisible || this.pollTimer >= 0
       || (!this.shouldPollCloud() && this.oneOffDialogues.length === 0)) return;
     // §2.2 SSE 在线且仅关注云端对话时，停止 1s 轮询（仅在 SSE 断线/404 或有 one-off/Mac 轮询时启用）
-    if (this.sseConnected && this.activeHost === 'cloud' && this.oneOffDialogues.length === 0) return;
+    if (this.sseConnected && this.connection?.slot === 'cloud' && this.oneOffDialogues.length === 0) return;
     this.pollTimer = setInterval((): void => {
       this.pollOnce().catch((): void => {});
     }, POLL_INTERVAL_MS);
@@ -1674,6 +1678,16 @@ export class ChatCloudDialogueSession {
     this.submitting = true;
     this.uiTick++;
     try {
+      if (this.activeHost === 'mac' && this.cloudConnection !== null && this.ports?.submitMacViaCloud !== undefined) {
+        const owner: string = this.resolveStableConversationId();
+        const replyText: string = replyDraft?.preview ?? '';
+        const task: string = replyText.length > 0 ? `${text}\n\n引用消息：${replyText}` : text;
+        if (await this.ports.submitMacViaCloud(owner, task, this.normalizeAttachments(attachments),
+          async (callId: string): Promise<void> => {
+            await this.appendOrUpdateConversationMessage(
+              owner, `mac-device-input-${callId}`, 'user', this.attachmentDisplayText(text, attachments));
+          })) return true;
+      }
       await this.sendMessage(text, undefined, '', replyDraft, attachments);
       return true;
     } catch (e) {
@@ -2007,10 +2021,11 @@ export class ChatCloudDialogueSession {
     this.uiTick++;
   }
 
-  async pollOnce(): Promise<void> {
+  async pollOnce(reconcileFromSse: boolean = false): Promise<void> {
     const oneOff: Promise<void> = this.pollOneOffDialogues();
     const conn: MacGatewayConnection | null = this.connection;
-    if (!this.shouldPollCloud() || this.pollInFlight || this.ports === null || conn === null) {
+    if (!this.shouldPollCloud() || this.pollInFlight || this.ports === null || conn === null
+      || (this.sseConnected && conn.slot === 'cloud' && !reconcileFromSse)) {
       await oneOff;
       if (!this.shouldPollCloud() && this.oneOffDialogues.length === 0) this.stopPolling();
       return;
@@ -2025,7 +2040,7 @@ export class ChatCloudDialogueSession {
       const saved = this.conversationCursors.find((c: DialogueCursor): boolean => c.conversationId === convId);
       const after: number = saved?.cursor ?? 0;
       const page: CloudDialogueEventsPage = await client.events(after, 100, convId);
-      if (!this.isCurrentPairing(conn)) return;
+      if (!this.isCurrentPairing(conn) || (this.sseConnected && conn.slot === 'cloud' && !reconcileFromSse)) return;
       this.absorbSupportedFeatures(page.supportedFeatures);
       if (typeof page.soulRevision === 'number' && this.connection !== null && this.ports.onSoulRevision !== undefined) {
         this.ports.onSoulRevision(page.soulRevision, this.connection);

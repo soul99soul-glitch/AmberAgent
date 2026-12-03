@@ -20,6 +20,7 @@ import {
   makeResultCrossDeviceCard,
   makeScreenCrossDeviceCard,
   upsertOrchestrationStep,
+  readDeviceCallResult,
 } from './cross_device_card.ts';
 import type { HandoffKind } from './conversation_handoff.ts';
 import { newId } from './ids.ts';
@@ -36,6 +37,7 @@ export interface CrossDeviceScreenSnapshotOutcome {
 
 export interface CrossDeviceScreenRecordOutcome {
   ok: boolean;
+  callId?: string;
   deviceId: string;
   deviceName: string;
   relayId?: string;
@@ -75,6 +77,7 @@ export interface CrossDeviceHandoffOutcome {
 
 export interface CrossDeviceDelegateOutcome {
   cardId?: string;
+  persisted?: boolean;
   ok: boolean;
   target: 'mac' | 'cloud';
   targetLabel: string;
@@ -117,6 +120,8 @@ export interface CrossDeviceToolPort {
     tool: string,
     args: JsonObject,
     waitSeconds?: number,
+    orchestrationCardId?: string,
+    onPending?: (response: CrossDeviceCallResponse) => Promise<void>,
   ) => Promise<CrossDeviceCallResponse>;
   captureDeviceScreen: (deviceId: string) => Promise<CrossDeviceScreenSnapshotOutcome>;
   recordDeviceScreen?: (deviceId: string, seconds: number) => Promise<CrossDeviceScreenRecordOutcome>;
@@ -206,8 +211,7 @@ const summarizeCallResult = (resp: CrossDeviceCallResponse): string | null => {
       return clean.length > 100 ? `${clean.substring(0, 99)}…` : clean;
     }
   }
-  const serialized: string = JSON.stringify(resp.result);
-  return serialized.length > 100 ? `${serialized.substring(0, 99)}…` : serialized;
+  return '已完成';
 };
 
 const serializeToolSpecs = (specs: DeviceToolSpec[]): JsonValue[] => {
@@ -353,20 +357,29 @@ export const createCrossDeviceTools = (
       }
 
       try {
-        const resp: CrossDeviceCallResponse = await port.callDevice(deviceId, toolName, args, 25);
+        const onPending = async (pending: CrossDeviceCallResponse): Promise<void> => {
+          if (activeOrchestrationCard === null) return;
+          runningStep.callId = pending.callId;
+          if (toolName === 'screen.record') runningStep.status = 'waiting_approval';
+          activeOrchestrationCard = upsertOrchestrationStep(activeOrchestrationCard, runningStep);
+          await port.persistCardToConversation?.(activeOrchestrationCard, null);
+        };
+        const resp: CrossDeviceCallResponse = await port.callDevice(
+          deviceId, toolName, args, 25, activeOrchestrationCard?.cardId, onPending);
         const doneStep: OrchestrationStep = {
           stepId,
           title: stepTitle,
           targetDeviceId: deviceId,
           targetDeviceName,
           tool: toolName,
-          status: resp.status === 'completed' ? 'done' : (resp.status === 'failed' ? 'failed' : 'running'),
+          status: resp.status === 'completed' ? 'done' : (resp.status === 'failed' ? 'failed' : runningStep.status),
           callId: resp.callId.length > 0 ? resp.callId : null,
           outputSummary: summarizeCallResult(resp),
           relayId: extractRelayIdFromResult(resp.result),
         };
         if (activeOrchestrationCard !== null) {
-          activeOrchestrationCard = upsertOrchestrationStep(activeOrchestrationCard, doneStep);
+          const result = resp.status === 'completed' ? readDeviceCallResult(resp.result) : undefined;
+          activeOrchestrationCard = upsertOrchestrationStep(activeOrchestrationCard, doneStep, undefined, result);
           if (port.persistCardToConversation !== undefined) {
             await port.persistCardToConversation(activeOrchestrationCard, null).catch((): void => {});
           }
@@ -393,7 +406,7 @@ export const createCrossDeviceTools = (
           tool: toolName,
           status: 'failed',
           callId: null,
-          outputSummary: err.message || '远程设备调用失败',
+          outputSummary: '远程设备调用失败，请检查连接后重试。',
           relayId: null,
         };
         if (activeOrchestrationCard !== null) {
@@ -518,6 +531,9 @@ export const createCrossDeviceTools = (
             outcome.errorCode ?? 'screen_record_failed',
             outcome.message ?? '暂时无法录制该设备的屏幕。',
           )];
+        }
+        if (outcome.callId !== undefined) {
+          return [textPart({ callId: outcome.callId, status: 'pending', message: outcome.message ?? '等待确认' })];
         }
         const videoRef: string = (outcome.videoRef ?? outcome.localPath ?? outcome.relayId ?? '').trim();
         const card: UIMessagePartCrossDeviceCard = makeScreenCrossDeviceCard({
@@ -784,7 +800,7 @@ export const createCrossDeviceTools = (
           detailText: outcome.detailText || outcome.summary || outcome.message || '',
           attachments: outcome.attachments ?? [],
         });
-        if (port.persistCardToConversation !== undefined) {
+        if (!outcome.persisted && port.persistCardToConversation !== undefined) {
           await port.persistCardToConversation(
             card,
             target === 'mac' ? 'mac-gateway' : 'cloud-gateway',
@@ -801,7 +817,7 @@ export const createCrossDeviceTools = (
         };
         if (outcome.errorCode !== undefined) outJson['errorCode'] = outcome.errorCode;
         if (outcome.message !== undefined) outJson['message'] = outcome.message;
-        const parts: UIMessagePart[] = crossDeviceResultMessageParts(card);
+        const parts: UIMessagePart[] = outcome.persisted ? [] : crossDeviceResultMessageParts(card);
         parts.push(textPart(outJson));
         return parts;
       } catch (e) {

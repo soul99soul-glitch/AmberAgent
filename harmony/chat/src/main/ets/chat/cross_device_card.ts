@@ -686,6 +686,26 @@ export const normalizeOrchestrationCardFromWire = (
   });
 };
 
+export const readDeviceCallResult = (result: JsonValue | null): OrchestrationFinalResult => {
+  if (typeof result === 'string') return { summary: result.trim(), attachments: [] };
+  if (!isObj(result)) return { summary: '', attachments: [] };
+  const attachments: CrossDeviceCardAttachment[] = [];
+  const raw: JsonValue | undefined = result['attachments'];
+  if (Array.isArray(raw)) {
+    for (const attachment of raw) {
+      if (!isObj(attachment)) continue;
+      const relayId: string = readStr(attachment, 'relayId', '');
+      if (relayId.length === 0) continue;
+      attachments.push({
+        relayId,
+        name: readStr(attachment, 'name', readStr(attachment, 'filename', '附件')),
+        mimeType: readStr(attachment, 'mimeType', 'application/octet-stream'),
+      });
+    }
+  }
+  return { summary: readStr(result, 'summary', readStr(result, 'message', readStr(result, 'text', ''))), attachments };
+};
+
 export const readResultCardPayload = (card: UIMessagePartCrossDeviceCard): ResultCardPayload => {
   const attachments: CrossDeviceCardAttachment[] = [];
   const rawAtts: JsonValue | undefined = card.payload['attachments'];

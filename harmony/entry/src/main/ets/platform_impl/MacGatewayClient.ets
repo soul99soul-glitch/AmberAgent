@@ -5,6 +5,7 @@
 //   自签证书:信任锚是二维码里的 SPKI SHA-256(fp),RCP 跳过 CA 校验 + certificatePinning 公钥锁定;
 //   地址按序尝试(.local / 局域网 IP / Tailscale),记住首个可达地址。
 
+import type { common } from '@kit.AbilityKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { util } from '@kit.ArkTS';
 import { pushService } from '@kit.PushKit';
@@ -1218,7 +1219,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     if (cleanId.length === 0) {
       throw new MacGatewayError('server', 'invalid_approval_id', 400, 'invalid_request');
     }
-    const headers: Record<string, string> = trustContext !== undefined
+    const headers: Record<string, string> = !byVoice && trustContext !== undefined
       ? buildMacDecisionTrustHeaders(trustContext)
       : { 'X-Amber-Surface': byVoice ? 'voice' : 'app' };
     const response: SendResponse = await this.sendWithResponse(
@@ -1475,7 +1476,6 @@ export class MacGatewayClient implements CloudDialogueClientLike {
         const host: string = address.indexOf(':') >= 0 ? `[${address}]` : address;
         const decoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
         let connectedNotified: boolean = false;
-        let headerErrorStatus: number = 0;
         const parser: CrossDeviceSseParser = new CrossDeviceSseParser({
           onEnvelope: (env: CrossDeviceSseEnvelope): void => {
             if (!closed) options.onEvent(env);
@@ -1500,13 +1500,8 @@ export class MacGatewayClient implements CloudDialogueClientLike {
             }
           },
           onDataReceive: (incomingData: ArrayBuffer): number => {
-            if (closed || headerErrorStatus >= 400) return incomingData.byteLength;
+            if (closed || !connectedNotified) return incomingData.byteLength;
             options.onActivity?.();
-            if (!connectedNotified) {
-              connectedNotified = true;
-              this.preferred = address;
-              options.onConnected?.();
-            }
             const chunkText: string = decoder.decodeToString(new Uint8Array(incomingData), { stream: true });
             parser.feed(chunkText);
             return incomingData.byteLength;
@@ -1532,7 +1527,6 @@ export class MacGatewayClient implements CloudDialogueClientLike {
             new rcp.Request(`https://${host}:${this.port}${path}`, 'GET', headers, undefined, undefined, undefined, config),
           );
           if (closed) return;
-          headerErrorStatus = response.statusCode;
           if (response.statusCode === 401) {
             options.onError(new MacGatewayError('unauthorized', 'unauthorized', 401, 'unauthorized'));
             return;
@@ -2074,7 +2068,8 @@ export const uploadMacGatewayPushToken = async (c: MacGatewayConnection): Promis
   if (typeof pushToken !== 'string' || pushToken.trim().length === 0) {
     return false;
   }
-  await MacGatewayClient.of(c).registerPushToken(pushToken.trim());
+  const context: common.Context | undefined = AppStorage.get<common.Context>('abilityContext');
+  await MacGatewayClient.of(c).registerPushToken(pushToken.trim(), context?.applicationInfo.name);
   return true;
 };
 

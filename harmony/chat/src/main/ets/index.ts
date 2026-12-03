@@ -1996,7 +1996,7 @@ export {
   serializeCardAttachments, crossDeviceResultMessageParts,
   readScreenCardPayload, readResultCardPayload, readFileCardPayload,
   readApprovalCardPayload, readHandoffCardPayload, readOrchestrationCardPayload,
-  upsertOrchestrationStep, normalizeOrchestrationCardFromWire,
+  upsertOrchestrationStep, normalizeOrchestrationCardFromWire, readDeviceCallResult,
   updateCrossDeviceCardStatus, formatCrossDeviceCardForModel, formatCrossDeviceCardAttribution,
   findCrossDeviceCardInConversation, upsertCrossDeviceCardInConversation, preserveCrossDeviceCardWrites,
 } from './chat/cross_device_card.ts';

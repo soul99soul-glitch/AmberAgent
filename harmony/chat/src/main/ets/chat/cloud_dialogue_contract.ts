@@ -42,7 +42,7 @@ export interface CloudDialogueAttachmentInput {
   caption?: string;
 }
 
-export type AmberRelayItemKind = 'clipboard' | 'image' | 'file';
+export type AmberRelayItemKind = 'clipboard' | 'image' | 'file' | 'video';
 export type AmberRelayTargetPlatform = 'ios' | 'macos' | 'android' | 'harmony';
 
 export interface AmberRelayCreateRequest {
@@ -446,7 +446,7 @@ export const normalizeRelayItemMeta = (
   const id: string = readTrimmedString(raw.id);
   if (id.length === 0) return null;
   const kind: string = readTrimmedString(raw.kind).toLowerCase();
-  if (kind !== 'image' && kind !== 'file' && kind !== 'clipboard') return null;
+  if (kind !== 'image' && kind !== 'file' && kind !== 'clipboard' && kind !== 'video') return null;
   const mimeType: string = readTrimmedString(raw.mimeType) || 'application/octet-stream';
   const meta: AmberRelayItemMeta = {
     id,

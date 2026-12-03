@@ -15,6 +15,7 @@ export interface PendingApprovalItem {
   kind: PendingApprovalKind;
   sessionId?: string;
   workItemId?: string;
+  conversationId?: string;
   toolCallId: string;
   toolName: string;
   detail: string;
@@ -57,6 +58,7 @@ export interface RawPendingApprovalItem {
   kind?: string;
   sessionId?: string;
   workItemId?: string;
+  conversationId?: string;
   toolCallId?: string;
   toolName?: string;
   detail?: string;
@@ -137,6 +139,8 @@ export const normalizePendingApprovalItem = (
   if (sessionId !== undefined) item.sessionId = sessionId;
   const workItemId: string | undefined = trimOptionalString(raw.workItemId);
   if (workItemId !== undefined) item.workItemId = workItemId;
+  const conversationId: string | undefined = trimOptionalString(raw.conversationId);
+  if (conversationId !== undefined) item.conversationId = conversationId;
   const sourceDeviceId: string | undefined = trimOptionalString(raw.sourceDeviceId);
   if (sourceDeviceId !== undefined) item.sourceDeviceId = sourceDeviceId;
   const sourcePlatform: string | undefined = trimOptionalString(raw.sourcePlatform);

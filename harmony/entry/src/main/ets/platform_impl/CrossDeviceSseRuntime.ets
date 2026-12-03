@@ -18,14 +18,18 @@ import type {
 } from '@amber/chat-domain';
 import {
   SSE_IDLE_TIMEOUT_MS,
+  SSE_POLL_FALLBACK_DELAY_MS,
   computeSseReconnectDelayMs,
   isCrossDeviceEndpointUnsupportedStatus,
   normalizeDeviceCallPollItem,
+  normalizeCrossDeviceCallResponse,
+  normalizeOrchestrationCardFromWire,
+  upsertCrossDeviceCardInConversation,
   normalizeDeviceCapabilitiesSnapshot,
   parseSseSyncHint,
   shouldFallbackToPolling,
 } from '@amber/chat-domain';
-import { getChatKvStore } from '../di/AppContainer.ets';
+import { getChatKvStore, getConversationRunService } from '../di/AppContainer.ets';
 import {
   MacGatewayClient,
   MacGatewayError,
@@ -41,6 +45,8 @@ import {
   syncRulesWithCloud,
   updateCachedOnlineDevicePresence,
 } from './CrossDeviceWave2Runtime.ets';
+import { persistCloudDeviceCallReceipt } from './CrossDeviceToolsRuntime.ets';
+import type { Conversation, CrossDeviceCallResponse, JsonObject, UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { hydrateAgentSoulOnForeground } from './AgentSoulSync.ets';
 import { syncMemoryOnForeground } from './MemorySync.ets';
 
@@ -51,7 +57,7 @@ const SSE_CURSOR_KEY_PREFIX: string = 'xdev_sse_cursor_v1:';
 export const APP_STORAGE_XDEV_SSE_CONNECTED: string = 'xdevSseConnected';
 export const APP_STORAGE_XDEV_SSE_UNSUPPORTED: string = 'xdevSseUnsupported';
 
-export type CrossDeviceSseListener = (envelope: CrossDeviceSseEnvelope) => void;
+export type CrossDeviceSseListener = (envelope: CrossDeviceSseEnvelope) => Promise<void>;
 export type CrossDeviceSseStateListener = (state: CrossDeviceSseState) => void;
 
 class CrossDeviceSseRuntimeController {
@@ -61,10 +67,12 @@ class CrossDeviceSseRuntimeController {
   private boundGatewayKey: string = '';
   private unsupportedGatewayKey: string = '';
   private lastEventSeq: number = 0;
+  private eventTail: Promise<void> = Promise.resolve();
   private reconnectAttempt: number = 0;
   private disconnectedSinceMs: number = 0;
   private reconnectTimer: number = -1;
   private idleTimer: number = -1;
+  private mailboxFallbackTimer: number = -1;
   private connectionEpoch: number = 0;
   private listeners: Set<CrossDeviceSseListener> = new Set<CrossDeviceSseListener>();
   private stateListeners: Set<CrossDeviceSseStateListener> = new Set<CrossDeviceSseStateListener>();
@@ -97,12 +105,15 @@ class CrossDeviceSseRuntimeController {
 
   onForeground(kv?: KeyValueStore): void {
     this.foreground = true;
+    if (!this.isConnected()) this.disconnectedSinceMs = Date.now();
     this.reconnectAttempt = 0;
+    if (!this.isConnected() && this.state !== 'unsupported') this.holdMailboxForSse();
     this.connectNow(kv ?? getChatKvStore()).catch((): void => {});
   }
 
   onBackground(): void {
     this.foreground = false;
+    this.clearMailboxFallbackTimer();
     this.teardownStream('disconnected', false);
   }
 
@@ -119,12 +130,15 @@ class CrossDeviceSseRuntimeController {
     this.reconnectAttempt = 0;
     this.teardownStream('disconnected', false);
     if (this.foreground) {
+      this.disconnectedSinceMs = Date.now();
+      this.holdMailboxForSse();
       this.connectNow(kv ?? getChatKvStore()).catch((): void => {});
     }
   }
 
   onDestroy(): void {
     this.foreground = false;
+    this.clearMailboxFallbackTimer();
     this.teardownStream('disconnected', false);
     this.listeners.clear();
     this.stateListeners.clear();
@@ -132,6 +146,7 @@ class CrossDeviceSseRuntimeController {
 
   private publishState(next: CrossDeviceSseState): void {
     if (this.state === next) return;
+    const wasConnected: boolean = this.state === 'connected';
     this.state = next;
     if (next === 'connected') {
       this.disconnectedSinceMs = 0;
@@ -144,10 +159,36 @@ class CrossDeviceSseRuntimeController {
     } catch (_e) {
       // 非 UI 环境忽略
     }
-    getDeviceToolMailboxRuntime().setSseManaged(next === 'connected');
-    this.stateListeners.forEach((fn: CrossDeviceSseStateListener): void => {
-      try { fn(next); } catch (_e) {}
-    });
+    if (next === 'connected' || next === 'unsupported') {
+      this.clearMailboxFallbackTimer();
+      getDeviceToolMailboxRuntime().setSseManaged(next === 'connected');
+    } else if (this.foreground && wasConnected) {
+      this.holdMailboxForSse();
+    }
+    this.notifyStateListeners();
+  }
+
+  private notifyStateListeners(): void {
+    for (const listener of this.stateListeners) {
+      try { listener(this.state); } catch (_e) {}
+    }
+  }
+
+  private holdMailboxForSse(): void {
+    this.clearMailboxFallbackTimer();
+    getDeviceToolMailboxRuntime().setSseManaged(true);
+    this.mailboxFallbackTimer = setTimeout((): void => {
+      this.mailboxFallbackTimer = -1;
+      if (!this.foreground || this.isConnected()) return;
+      getDeviceToolMailboxRuntime().setSseManaged(false);
+      this.notifyStateListeners();
+    }, SSE_POLL_FALLBACK_DELAY_MS);
+  }
+
+  private clearMailboxFallbackTimer(): void {
+    if (this.mailboxFallbackTimer < 0) return;
+    clearTimeout(this.mailboxFallbackTimer);
+    this.mailboxFallbackTimer = -1;
   }
 
   private clearTimers(): void {
@@ -216,14 +257,15 @@ class CrossDeviceSseRuntimeController {
     }
   }
 
-  private persistCursor(store: KeyValueStore, conn: MacGatewayConnection, seq: number): void {
-    if (seq <= 0) return;
-    store.put(this.cursorKey(conn), `${seq}`).catch((): void => {});
+  private persistCursor(store: KeyValueStore, conn: MacGatewayConnection, seq: number): Promise<void> {
+    return store.put(this.cursorKey(conn), `${seq}`);
   }
 
   private async connectNow(store: KeyValueStore): Promise<void> {
     if (!this.foreground) return;
+    const startEpoch: number = this.connectionEpoch;
     const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+    if (startEpoch !== this.connectionEpoch || !this.foreground) return;
     const conn: MacGatewayConnection | null = cfg.cloud;
     if (conn === null) {
       this.boundGatewayKey = '';
@@ -239,10 +281,13 @@ class CrossDeviceSseRuntimeController {
       return;
     }
     this.teardownStream('connecting', true);
+    const gatewayChanged: boolean = this.boundGatewayKey !== key;
     this.boundGatewayKey = key;
     const epoch: number = this.connectionEpoch;
-    if (this.lastEventSeq <= 0) {
-      this.lastEventSeq = await this.loadSavedCursor(store, conn);
+    if (gatewayChanged || this.lastEventSeq <= 0) {
+      const savedCursor: number = await this.loadSavedCursor(store, conn);
+      if (epoch !== this.connectionEpoch || !this.foreground) return;
+      this.lastEventSeq = savedCursor;
     }
     if (epoch !== this.connectionEpoch || !this.foreground) return;
 
@@ -255,6 +300,7 @@ class CrossDeviceSseRuntimeController {
         if (epoch !== this.connectionEpoch || !this.foreground) return;
         this.reconnectAttempt = 0;
         this.publishState('connected');
+        if (this.lastEventSeq === 0) this.recoverQueuedCalls(client, epoch);
         this.armIdleWatchdog(epoch, store);
       },
       onActivity: (): void => {
@@ -264,11 +310,21 @@ class CrossDeviceSseRuntimeController {
       onEvent: (envelope: CrossDeviceSseEnvelope): void => {
         if (epoch !== this.connectionEpoch || !this.foreground) return;
         this.armIdleWatchdog(epoch, store);
-        if (envelope.eventSeq > this.lastEventSeq) {
-          this.lastEventSeq = envelope.eventSeq;
-          this.persistCursor(store, conn, this.lastEventSeq);
-        }
-        this.dispatchEnvelope(envelope, store);
+        this.eventTail = this.eventTail.then(async (): Promise<void> => {
+          if (epoch !== this.connectionEpoch || !this.foreground) return;
+          if (envelope.type !== 'stream.reset' && envelope.eventSeq <= this.lastEventSeq) return;
+          await this.dispatchEnvelope(envelope, conn, store);
+          if (epoch !== this.connectionEpoch || !this.foreground) return;
+          const resetSeq = envelope.type === 'stream.reset'
+            ? (envelope.payload as JsonObject)?.['latestEventSeq'] : undefined;
+          const nextSeq: number = typeof resetSeq === 'number' ? resetSeq : envelope.eventSeq;
+          await this.persistCursor(store, conn, nextSeq);
+          if (epoch === this.connectionEpoch) this.lastEventSeq = nextSeq;
+        }).catch((): void => {
+          if (epoch !== this.connectionEpoch || !this.foreground) return;
+          this.teardownStream('disconnected', true);
+          this.scheduleReconnect(store);
+        });
       },
       onError: (err: Error | MacGatewayError): void => {
         if (epoch !== this.connectionEpoch) return;
@@ -287,14 +343,25 @@ class CrossDeviceSseRuntimeController {
         this.scheduleReconnect(store);
       },
       onClose: (): void => {
-        if (epoch !== this.connectionEpoch) return;
-        this.teardownStream('disconnected', true);
-        this.scheduleReconnect(store);
+        this.eventTail.then((): void => {
+          if (epoch !== this.connectionEpoch) return;
+          this.teardownStream('disconnected', true);
+          this.scheduleReconnect(store);
+        });
       },
     });
   }
 
-  private dispatchEnvelope(envelope: CrossDeviceSseEnvelope, store: KeyValueStore): void {
+  private recoverQueuedCalls(client: MacGatewayClient, epoch: number): void {
+    client.pollDeviceCalls(0).then((items: DeviceCallPollItem[]): void => {
+      if (epoch !== this.connectionEpoch || !this.foreground) return;
+      for (const item of items) getDeviceToolMailboxRuntime().handleIncomingSseCall(item).catch((): void => {});
+    }).catch((): void => {});
+  }
+
+  private async dispatchEnvelope(
+    envelope: CrossDeviceSseEnvelope, conn: MacGatewayConnection, store: KeyValueStore,
+  ): Promise<void> {
     if (envelope.type === 'device_call.queued') {
       const item: DeviceCallPollItem | null = normalizeDeviceCallPollItem(envelope.payload as Partial<DeviceCallPollItem>);
       if (item !== null) {
@@ -316,17 +383,19 @@ class CrossDeviceSseRuntimeController {
         else if (hint.domain === 'rules') syncRulesWithCloud(store).catch((): void => {});
       }
     } else if (envelope.type === 'stream.reset') {
-      if (typeof envelope.payload === 'object' && envelope.payload !== null && !Array.isArray(envelope.payload)) {
-        const latestSeq = (envelope.payload as Record<string, Object>)['latestEventSeq'];
-        if (typeof latestSeq === 'number' && Number.isFinite(latestSeq) && latestSeq >= 0) {
-          this.lastEventSeq = Math.floor(latestSeq);
-        }
+      this.recoverQueuedCalls(MacGatewayClient.of(conn), this.connectionEpoch);
+    } else if (envelope.type === 'device_call.completed') {
+      const response: CrossDeviceCallResponse | null = normalizeCrossDeviceCallResponse(envelope.payload as JsonObject);
+      if (response !== null) await persistCloudDeviceCallReceipt(response, conn, store);
+    } else if (envelope.type === 'orchestration.step_updated' && envelope.conversationId !== undefined) {
+      const card: UIMessagePartCrossDeviceCard | null = normalizeOrchestrationCardFromWire(envelope.payload);
+      if (card !== null) {
+        await getConversationRunService().mutateStoredConversation(envelope.conversationId,
+          (latest: Conversation): Conversation => upsertCrossDeviceCardInConversation(latest, card, { modelId: 'cloud-gateway' }));
       }
     }
 
-    this.listeners.forEach((listener: CrossDeviceSseListener): void => {
-      try { listener(envelope); } catch (_e) {}
-    });
+    for (const listener of this.listeners) await listener(envelope);
   }
 }
 

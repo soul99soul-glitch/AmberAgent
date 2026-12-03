@@ -304,6 +304,7 @@ class DeviceToolMailboxRuntimeController {
   private boundGatewayKey: string = '';
   private consent: DeviceToolConsentState = defaultDeviceToolConsent();
   private startedForeground: boolean = false;
+  private sseCallsInFlight: Set<string> = new Set<string>();
   private sseManaged: boolean = false;
   private unsupportedGatewayKey: string = '';
   private refreshTail: Promise<void> = Promise.resolve();
@@ -377,16 +378,17 @@ class DeviceToolMailboxRuntimeController {
   }
 
   async handleIncomingSseCall(item: DeviceCallPollItem): Promise<void> {
-    if (!this.startedForeground) return;
-    if (this.runner === null) {
-      await this.refreshAndSync();
-    }
-    const runner: DeviceToolMailboxRunner | null = this.runner;
-    if (runner === null) return;
+    if (!this.startedForeground || this.sseCallsInFlight.has(item.callId)) return;
+    this.sseCallsInFlight.add(item.callId);
     try {
+      if (this.runner === null) await this.refreshAndSync();
+      const runner: DeviceToolMailboxRunner | null = this.runner;
+      if (!this.startedForeground || runner === null) return;
       await runner.handleCall(item);
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'SSE device_call handle failed: %{public}s', (e as Error).message);
+    } finally {
+      this.sseCallsInFlight.delete(item.callId);
     }
   }
 

@@ -534,8 +534,8 @@ export default class EntryAbility extends UIAbility {
       syncPersonalTodosWithCloud(getChatKvStore()).catch((): void => {});
       reportHarmonyDeviceContext('active').catch((): void => {});
       refreshCachedOnlineDevices(getChatKvStore()).catch((): void => {});
-      getDeviceToolMailboxRuntime().onForeground();
       getCrossDeviceSseRuntime().onForeground(getChatKvStore());
+      getDeviceToolMailboxRuntime().onForeground();
     }
     // 后台生成保活对称释放(回到前台即不需要长时任务;desired 先行再串行停止)
     setGenerationKeepAliveBackground(this.context, false).catch((): void => {});
@@ -546,8 +546,8 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<boolean>('appBackgrounded', true);
     if (getProductKind() === 'agent') {
       getMemoryTopicCoordinator().background();
-      getCrossDeviceSseRuntime().onBackground();
       getDeviceToolMailboxRuntime().onBackground();
+      getCrossDeviceSseRuntime().onBackground();
       reportHarmonyDeviceContext('background').catch((): void => {});
       cancelNativePluginJsSessions();
       // E12:后台不保留 OAuth 等待 — 关闭 loopback 并使等待中的兑换失效

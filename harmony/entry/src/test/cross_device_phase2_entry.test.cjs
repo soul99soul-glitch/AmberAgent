@@ -36,7 +36,7 @@ function createJsonResponse(statusCode, payload, headers = {}) {
   };
 }
 
-function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl) {
+function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
   const gatewayCode = transpileEts('../main/ets/platform_impl/MacGatewayClient.ets');
   const wave2Code = transpileEts('../main/ets/platform_impl/CrossDeviceWave2Runtime.ets');
   const sessionCode = transpileEts('../main/ets/platform_impl/chat/ChatCloudDialogueSession.ets');
@@ -113,8 +113,21 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl) {
     if (id === './MemorySync.ets') return { syncMemoryNow: async () => ({ status: 'noop' }) };
     if (id === './AgentSoulSync.ets') return { getAgentSoulSynchronizer: () => ({ reconcile: async () => null }) };
     if (id === './MacGatewayClient.ets') return gatewayModule.exports;
+    if (id === './MacGatewayTrustAuth.ets') return { isMacDecisionUnlockedForeground: async () => appStorageMap.get('appBackgrounded') === false };
     throw new Error(`Unexpected require in CrossDeviceWave2Runtime: ${id}`);
   }, wave2Module);
+
+  const toolsModule = { exports: {} };
+  const toolsCode = transpileEts('../main/ets/platform_impl/CrossDeviceToolsRuntime.ets');
+  new Function('exports', 'require', 'module', toolsCode)(toolsModule.exports, (id) => {
+    if (id === '@amber/chat-domain') return domain;
+    if (id === '@kit.ArkTS') return { util: utilMock };
+    if (id === '@kit.CoreFileKit' || id === './chat/ChatAttachmentIO.ets') return {};
+    if (id === './MacGatewayClient.ets') return gatewayModule.exports;
+    if (id === './CrossDeviceWave2Runtime.ets') return wave2Module.exports;
+    if (id === '../di/AppContainer.ets') return ports;
+    throw new Error(`Unexpected require in CrossDeviceToolsRuntime: ${id}`);
+  }, toolsModule);
 
   const sessionModule = { exports: {} };
   new Function('exports', 'require', 'module', sessionCode)(sessionModule.exports, (id) => {
@@ -128,6 +141,7 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl) {
   return {
     gatewayExports: gatewayModule.exports,
     wave2Exports: wave2Module.exports,
+    toolsExports: toolsModule.exports,
     sessionExports: sessionModule.exports,
     rcpCalls,
     appStorageMap,
@@ -152,6 +166,9 @@ test('Entry Phase 2 B: SSE stream receives events/pings, falls back cleanly on 4
       const url = new URL(req.url);
       if (req.method === 'GET' && url.pathname === '/v2/events/stream') {
         if (sseMode === '404') {
+          const handler = req.configuration?.tracing?.httpEventsHandler;
+          handler?.onHeaderReceive?.({ 'content-type': 'application/json' });
+          handler?.onDataReceive?.(new TextEncoder().encode('{"error":"not_found"}').buffer);
           return createJsonResponse(404, { error: 'not_found' });
         }
         const handler = req.configuration?.tracing?.httpEventsHandler;
@@ -217,6 +234,7 @@ test('Entry Phase 2 B: SSE stream receives events/pings, falls back cleanly on 4
   const err404 = await new Promise((resolve) => {
     client.openEventStream({
       onEvent: () => {},
+      onConnected: () => assert.fail('404 response must never publish connected'),
       onError: (e) => resolve(e),
     });
   });
@@ -226,7 +244,7 @@ test('Entry Phase 2 B: SSE stream receives events/pings, falls back cleanly on 4
 test('Entry Phase 2 C & D6: L3 biometric approval trust headers + LAN accel fallback rules', async () => {
   let lanUploadReachable = false;
   let ticket404 = false;
-  const { gatewayExports, wave2Exports, rcpCalls } = loadPhase2EntryHarness(async (req) => {
+  const { gatewayExports, wave2Exports, rcpCalls, appStorageMap } = loadPhase2EntryHarness(async (req) => {
     const url = new URL(req.url);
     if (req.method === 'POST' && url.pathname === '/v2/approvals/apr-l3/resolve') {
       assert.equal(req.headers['x-amber-surface'], 'app');
@@ -281,6 +299,17 @@ test('Entry Phase 2 C & D6: L3 biometric approval trust headers + LAN accel fall
   }, 'cloud');
   l3Item.gatewayId = CLOUD_CONN.gatewayId;
   l3Item.pairedDeviceId = CLOUD_CONN.deviceId;
+
+  appStorageMap.set('appBackgrounded', true);
+  await assert.rejects(
+    () => wave2Exports.resolveCrossDeviceApproval(l3Item, 'approve', undefined, undefined, kv, false, true),
+    /前台或配对状态已变更/,
+  );
+  assert.equal(rcpCalls.some(req => req.url.includes('/approvals/apr-l3/resolve')), false);
+  appStorageMap.set('appBackgrounded', false);
+  await assert.rejects(
+    () => wave2Exports.resolveCrossDeviceApproval(l3Item, 'approve', undefined, undefined, kv, true, true),
+  );
 
   // D6: biometricVerified=true sends trust headers and succeeds
   const resolved = await wave2Exports.resolveCrossDeviceApproval(l3Item, 'approve', undefined, undefined, kv, false, true);
@@ -346,4 +375,184 @@ test('Entry Phase 2: ChatCloudDialogueSession strips [received]/[consumed] and c
   session.setSseConnected(true);
   session.ingestSseProcessEvent('w-9', 'Mac 正在编译项目', Date.now());
   assert.equal(session.activeProgressText, 'Mac 正在编译项目');
+});
+
+test('dual pairing composer keeps one Mac result card through pending and terminal receipts', async () => {
+  const legacy = { ...CLOUD_CONN, gatewayId: 'old-mac', deviceId: 'legacy-device', slot: 'mac' };
+  const kv = createMemoryKv({
+    [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN),
+    [domain.MAC_GATEWAY_SLOT_KEY]: JSON.stringify(legacy),
+  });
+  const callId = 'call-mac';
+  const pending = { callId, status: 'pending', result: null, error: null };
+  let conversation = domain.makeConversation('original-conversation', []);
+  const mutateConversation = async (id, update) => {
+    assert.equal(id, conversation.id);
+    const updated = update(conversation);
+    if (updated) conversation = updated;
+    return updated;
+  };
+  const { rcpCalls, toolsExports, sessionExports } = loadPhase2EntryHarness(async (request) => {
+    const path = new URL(request.url).pathname;
+    if (path === '/v2/devices/capabilities') {
+      return createJsonResponse(200, [{ deviceId: 'mac-online', deviceName: 'MacBook', platform: 'macos',
+        live: true, tools: ['mac_run_task'] }]);
+    }
+    if (path === '/v2/devices/mac-online/calls') {
+      const body = JSON.parse(request.body);
+      assert.equal(body.tool, 'mac_run_task');
+      assert.equal(body.arguments.task, '整理结果');
+      assert.equal(body.conversationId, conversation.id);
+      return createJsonResponse(200, pending);
+    }
+    if (path === '/v2/devices/calls/' + callId) return createJsonResponse(200, pending);
+    throw new Error(`Unexpected endpoint ${path}`);
+  }, undefined, { getConversationRunService: () => ({ mutateStoredConversation: mutateConversation }) });
+  const session = new sessionExports.ChatCloudDialogueSession();
+  session.enabled = true;
+  session.paired = true;
+  session.activeHost = 'mac';
+  session.connection = legacy;
+  session.cloudConnection = CLOUD_CONN;
+  session.ports = {
+    kvStore: kv, currentConversation: () => conversation, mutateConversation,
+    error: assert.fail, autoScrollEnabled: () => false,
+    submitMacViaCloud: async (id, task, attachments, onSubmitted) =>
+      (await toolsExports.trySubmitCloudMacTask(CLOUD_CONN, id, task, kv, attachments, onSubmitted)) !== null,
+  };
+
+  assert.equal(await session.submitComposerText('整理结果'), true);
+  const cardId = `call-receipt-${callId}`;
+  assert.equal(domain.findCrossDeviceCardInConversation(conversation, cardId).status, 'running');
+  assert.equal(rcpCalls.some(req => req.url.includes('/dialogue/messages')), false);
+  await toolsExports.persistCloudDeviceCallReceipt(pending, CLOUD_CONN, kv);
+  assert.equal(domain.findCrossDeviceCardInConversation(conversation, cardId).status, 'running');
+
+  const terminal = { ...pending, status: 'completed', result: {
+    workItemId: 'internal-work-item',
+    summary: '整理完毕',
+    attachments: [{ relayId: 'relay-output', name: '结果.pdf', mimeType: 'application/pdf' }],
+  } };
+  await toolsExports.persistCloudDeviceCallReceipt(terminal, CLOUD_CONN, kv);
+  await toolsExports.persistCloudDeviceCallReceipt(terminal, CLOUD_CONN, kv);
+  const card = domain.findCrossDeviceCardInConversation(conversation, cardId);
+  const result = domain.readResultCardPayload(card);
+  assert.equal(card.status, 'done');
+  assert.equal(result.detailText, '整理完毕');
+  assert.equal(result.attachments[0].relayId, 'relay-output');
+  assert.equal(conversation.messageNodes.length, 2);
+});
+
+test('incoming handoff retains the cloud item when an attachment cannot be downloaded', async () => {
+  const kv = createMemoryKv({ [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN) });
+  let saves = 0;
+  const { toolsExports, rcpCalls } = loadPhase2EntryHarness(async () => createJsonResponse(404, { error: 'not_found' }),
+    undefined, { getChatRepository: () => ({ save: async () => { saves++; } }) });
+  const item = domain.normalizeConversationHandoffItem({
+    id: 'handoff-file',
+    sourceDeviceId: 'mac-origin',
+    sourceDeviceName: 'Mac',
+    targetDeviceId: CLOUD_CONN.deviceId,
+    sourceConversationId: 'origin',
+    summary: '继续查看附件',
+    createdAtMs: Date.now(),
+    expiresAtMs: Date.now() + 60000,
+    messages: [{ role: 'user', text: '有附件', attachments: [
+      { relayId: 'rly-missing', mimeType: 'application/pdf', name: '附件.pdf' },
+    ] }],
+  }, 'cloud');
+  item.gatewayId = CLOUD_CONN.gatewayId;
+  item.pairedDeviceId = CLOUD_CONN.deviceId;
+  await assert.rejects(() => toolsExports.acceptIncomingHandoffConversation(item, kv));
+  assert.equal(saves, 0);
+  assert.equal(rcpCalls.some(req => req.method === 'DELETE'), false);
+});
+
+test('cloud relay decoder accepts private screen recordings and preserves the media metadata', () => {
+  const item = domain.normalizeRelayItemDetail({
+    id: 'rly-record', kind: 'video', mimeType: 'video/mp4',
+    sourceDeviceId: 'mac', targetDeviceId: CLOUD_CONN.deviceId, byteSize: 3, dataBase64: 'eHl6',
+  });
+  assert.equal(item.kind, 'video');
+  assert.equal(item.targetDeviceId, CLOUD_CONN.deviceId);
+  assert.equal(item.dataBase64, 'eHl6');
+});
+
+test('SSE waits for reset reconciliation, persists the new cursor, and stops on background', async () => {
+  const cursorKey = `xdev_sse_cursor_v1:${CLOUD_CONN.gatewayId}:${CLOUD_CONN.deviceId}`;
+  const kv = createMemoryKv({ [cursorKey]: '67' });
+  const code = transpileEts('../main/ets/platform_impl/CrossDeviceSseRuntime.ets');
+  const runtimeModule = {};
+  const opened = [];
+  const mailboxManaged = [];
+  let closeCount = 0;
+  const client = {
+    openEventStream(options) {
+      opened.push(options);
+      return { close() { closeCount++; } };
+    },
+    async pollDeviceCalls(waitSeconds) {
+      assert.equal(waitSeconds, 0);
+      return [];
+    },
+  };
+  new Function('exports', 'require', 'AppStorage', code)(runtimeModule, id => {
+    if (id === '@amber/chat-domain') return domain;
+    if (id === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {} } };
+    if (id === '../di/AppContainer.ets') return { getChatKvStore: () => kv };
+    if (id === './MacGatewayClient.ets') return {
+      MacGatewayClient: { of: () => client },
+      loadDualSlotGateways: async () => ({ cloud: CLOUD_CONN, mac: null }),
+    };
+    if (id === './DeviceToolMailboxRuntime.ets') return {
+      getDeviceToolMailboxRuntime: () => ({ setSseManaged: managed => mailboxManaged.push(managed) }),
+    };
+    if (['./CrossDeviceWave2Runtime.ets', './CrossDeviceToolsRuntime.ets',
+      './AgentSoulSync.ets', './MemorySync.ets'].includes(id)) return {};
+    throw new Error(`Unexpected SSE runtime dependency ${id}`);
+  }, { setOrCreate() {} });
+  const runtime = runtimeModule.getCrossDeviceSseRuntime();
+  let finishReset;
+  const stop = new Promise(resolve => { finishReset = resolve; });
+  const seen = [];
+  runtime.subscribe(async envelope => {
+    if (envelope.type === 'stream.reset') await stop;
+    seen.push(envelope.eventSeq);
+  });
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    runtime.onForeground(kv);
+    await turn();
+    assert.equal(opened[0].afterSeq, 67);
+    opened[0].onConnected();
+    opened[0].onEvent({ type: 'stream.reset', eventSeq: 9, payload: { latestEventSeq: 9 } });
+    opened[0].onEvent({ type: 'relay.created', eventSeq: 10, payload: {} });
+    opened[0].onEvent({ type: 'relay.created', eventSeq: 10, payload: {} });
+    await turn();
+    assert.equal(await kv.get(cursorKey), '67');
+    assert.deepEqual(seen, []);
+    finishReset();
+    await turn();
+    assert.equal(await kv.get(cursorKey), '10');
+    assert.deepEqual(seen, [9, 10]);
+    runtime.onBackground();
+    assert.equal(closeCount, 1);
+    assert.equal(runtime.isConnected(), false);
+    assert.equal(mailboxManaged.includes(false), false);
+    runtime.onForeground(kv);
+    await turn();
+    assert.equal(opened[1].afterSeq, 10);
+  } finally {
+    runtime.onDestroy();
+  }
+});
+
+test('HMS registration sends provider and the installed application ID', async () => {
+  const { gatewayExports, appStorageMap, rcpCalls } =
+    loadPhase2EntryHarness(async () => createJsonResponse(200, {}));
+  appStorageMap.set('abilityContext', { applicationInfo: { name: 'app.amber.deepread' } });
+  assert.equal(await gatewayExports.uploadMacGatewayPushToken(CLOUD_CONN), true);
+  assert.deepEqual(JSON.parse(rcpCalls[0].body), {
+    token: 'hms-tok-1', platform: 'harmony', provider: 'hms', appId: 'app.amber.deepread',
+  });
 });

@@ -1,3 +1,4 @@
+import { isMacDecisionUnlockedForeground } from './MacGatewayTrustAuth.ets';
 // CrossDeviceWave2Runtime.ets — 鸿蒙跨端大增强 Wave 2 平台运行时
 // 覆盖：
 //   #3 Approve Anywhere（双槽位待批拉取 + 安全决议）
@@ -295,7 +296,8 @@ export const resolveCrossDeviceApproval = async (
       item.id, req, byVoice, async (): Promise<boolean> => {
         const latest: DualSlotGatewayConfig = await loadDualSlotGateways(store);
         return sameGatewaySlotPairing(item.slot === 'mac' ? latest.mac : latest.cloud, source)
-          && !isPendingApprovalExpired(item, Date.now());
+          && !isPendingApprovalExpired(item, Date.now())
+          && (trustContext === undefined || await isMacDecisionUnlockedForeground());
       }, trustContext,
     );
     closedApprovals.set(item.id, Date.now() + APPROVAL_CLOSE_GRACE_MS);
@@ -1324,7 +1326,7 @@ export const sendFileWithLanFallback = async (
 };
 
 export interface RemoteScreenRecordResult {
-  status: 'ok' | 'unpaired' | 'unsupported' | 'error';
+  status: 'ok' | 'pending' | 'unpaired' | 'unsupported' | 'error';
   message: string;
   deviceId: string;
   deviceName: string;
@@ -1334,6 +1336,7 @@ export interface RemoteScreenRecordResult {
   posterRef?: string;
   durationMs: number;
   sizeBytes: number;
+  callId?: string;
 }
 
 const readJsonStr = (obj: JsonObject, key: string): string => {
@@ -1377,17 +1380,17 @@ export const requestRemoteScreenRecord = async (
   const devName: string = targetSnap?.deviceName ?? '远端设备';
   const client: MacGatewayClient = MacGatewayClient.of(conn);
   try {
-    let resp: CrossDeviceCallResponse = await client.createDeviceCall(cleanTarget, {
+    const resp: CrossDeviceCallResponse = await client.createDeviceCall(cleanTarget, {
       tool: 'screen.record',
       arguments: { seconds: safeSeconds },
-      waitSeconds: 25,
+      waitSeconds: 0,
       conversationId,
     });
-    let attempts: number = 0;
-    while (resp.status === 'pending' && resp.callId.length > 0 && attempts < 10) {
-      attempts += 1;
-      await new Promise<void>((resolve: () => void): void => { setTimeout((): void => { resolve(); }, 2000); });
-      resp = await client.getDeviceCall(resp.callId);
+    if (resp.status === 'pending') {
+      return {
+        status: 'pending', message: '录屏正在等待确认，完成后会回到本对话。',
+        deviceId: cleanTarget, deviceName: devName, callId: resp.callId, durationMs: 0, sizeBytes: 0,
+      };
     }
     if (resp.status !== 'completed' || resp.result === null || typeof resp.result !== 'object' || Array.isArray(resp.result)) {
       const errCode: string = resp.error?.code ?? '';
@@ -1416,7 +1419,7 @@ export const requestRemoteScreenRecord = async (
     const durationMs: number = readJsonNum(resObj, 'durationMs', safeSeconds * 1000);
     let sizeBytes: number = readJsonNum(resObj, 'sizeBytes', 0);
     let localVideoUrl: string | undefined = undefined;
-    let localPosterUrl: string | undefined = undefined;
+    let localPosterUrl: string | undefined = posterRelayId || undefined;
     if (relayId.length > 0) {
       try {
         const detail: AmberRelayItemDetail = await client.getRelayItem(relayId);
