@@ -331,13 +331,7 @@ internal fun VirtualDisplayOperationPreviewThumbnail(
                         previewImage = null
                     } else if (stats != null && stats.sequence != lastSequence) {
                         previewImage = withContext(Dispatchers.Default) {
-                            frameSource.copyLatestBitmap()?.let { bmp ->
-                                app.amber.core.automation.display.VirtualDisplayLastFrameCache.recordBitmap(
-                                    activeRun.runId,
-                                    bmp,
-                                )
-                                bmp.asImageBitmap()
-                            }
+                            frameSource.copyLatestBitmap()?.asImageBitmap()
                         }
                         lastSequence = stats.sequence
                     }

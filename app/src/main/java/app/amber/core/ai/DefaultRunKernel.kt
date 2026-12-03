@@ -903,7 +903,7 @@ class DefaultRunKernel(
         } finally {
             // Contract 2026-12-03 §4: decouple virtual display lifecycle from a single Agent reply.
             // Keep the virtual display alive until explicit user stop, 5 min idle timeout, or app exit.
-            app.amber.feature.tools.SharedScreenDisplays.touch(session.screenRunId)
+            if (!parked) app.amber.feature.tools.SharedScreenDisplays.onTurnFinished(session.screenRunId)
         }
     }.flowOn(Dispatchers.IO)
 

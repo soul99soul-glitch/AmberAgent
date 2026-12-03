@@ -105,7 +105,7 @@ data class DeviceScreenPeekResponse(
 data class HandoffAttachmentRef(
     val relayId: String,
     val mimeType: String,
-    val name: String,
+    val name: String? = null,
 )
 
 @Serializable

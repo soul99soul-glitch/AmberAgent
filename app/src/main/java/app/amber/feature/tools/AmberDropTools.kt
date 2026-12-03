@@ -9,6 +9,7 @@ import app.amber.core.files.FilesManager
 import app.amber.core.utils.readClipboardText
 import app.amber.core.utils.writeClipboardText
 import app.amber.feature.macgateway.MacGatewayException
+import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
@@ -60,6 +61,10 @@ class AmberDropTools(
         createReceiveItemTool(conversationId),
     )
 
+    private fun requireCloudRelay(): MacGatewayRepository =
+        macGatewayRepository.slot(GatewayEndpointRole.CLOUD).takeIf { it.state.value.connection != null }
+            ?: error("跨设备快传需要连接 Amber 云端。")
+
     private fun createSendToDeviceTool(conversationId: Uuid?): Tool = Tool(
         name = TOOL_RELAY_SEND_TO_DEVICE,
         description = "Send clipboard text, an image, or a file from this Android device to another paired Amber device " +
@@ -84,8 +89,7 @@ class AmberDropTools(
         mandatoryApproval = true,
         execute = { input ->
             trackRelayTool(TOOL_RELAY_SEND_TO_DEVICE, "发送到其他设备") {
-                val slot = macGatewayRepository.preferredRelaySlot()
-                    ?: error("尚未配对云端或 Mac 网关，请先在「设置 → Amber 多终端」中完成配对。")
+                val slot = requireCloudRelay()
                 val generation = slot.connectionGeneration.value
                 val rawPath = input.optString("path")
                 val rawText = input.optString("text", preserveWhitespace = true)
@@ -173,8 +177,7 @@ class AmberDropTools(
         allowsAutoApproval = true,
         execute = { input ->
             trackRelayTool(TOOL_RELAY_LIST_INBOX, "查看跨端接力收件箱") {
-                val slot = macGatewayRepository.preferredRelaySlot()
-                    ?: error("尚未配对云端或 Mac 网关，无法读取跨端收件箱。")
+                val slot = requireCloudRelay()
                 val generation = slot.connectionGeneration.value
                 val sinceMs = input.optLong("since_ms") ?: input.optLong("sinceMs")
                 val targetSelf = input.optBool("target_self") ?: input.optBool("targetSelf") ?: true
@@ -252,8 +255,7 @@ class AmberDropTools(
         allowsAutoApproval = true,
         execute = { input ->
             trackRelayTool(TOOL_RELAY_RECEIVE_ITEM, "接收跨端内容") {
-                val slot = macGatewayRepository.preferredRelaySlot()
-                    ?: error("尚未配对云端或 Mac 网关，无法接收跨端内容。")
+                val slot = requireCloudRelay()
                 val generation = slot.connectionGeneration.value
                 val requestedId = input.optString("id")
                 val targetId = requestedId ?: slot.listRelayItems(targetSelf = true, expectedGeneration = generation).items

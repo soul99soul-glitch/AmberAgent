@@ -25,7 +25,7 @@ object CrossDeviceInboxCardProjector {
         val actionSummary = if (item.isAskUser) {
             item.question?.takeIf { it.isNotBlank() } ?: item.detail.ifBlank { "等待你的回答" }
         } else {
-            item.detail.takeIf { it.isNotBlank() } ?: item.toolName.ifBlank { "等待确认操作" }
+            item.detail.takeIf { it.isNotBlank() } ?: "等待确认操作"
         }
         return UIMessagePart.CrossDeviceCard(
             kind = CrossDeviceUnifiedContract.CARD_KIND_APPROVAL,
@@ -73,6 +73,7 @@ object CrossDeviceInboxCardProjector {
                 put("summary", item.summary)
                 put("messageCount", messages.size)
                 put("sourceDeviceName", sourceLabel)
+                put("expiresAt", item.expiresAtMs)
                 item.title?.let { put("title", it) }
                 item.pendingTask?.let { put("pendingTask", it) }
                 if (messages.isNotEmpty()) {
@@ -84,6 +85,15 @@ object CrossDeviceInboxCardProjector {
                                     buildJsonObject {
                                         put("role", msg.role)
                                         put("text", msg.text)
+                                        put("attachments", buildJsonArray {
+                                            msg.attachments.forEach { attachment ->
+                                                add(buildJsonObject {
+                                                    put("relayId", attachment.relayId)
+                                                    put("mimeType", attachment.mimeType)
+                                                    attachment.name?.let { put("name", it) }
+                                                })
+                                            }
+                                        })
                                     },
                                 )
                             }

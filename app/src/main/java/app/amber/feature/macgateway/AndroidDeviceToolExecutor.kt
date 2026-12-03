@@ -177,18 +177,13 @@ class AndroidDeviceToolExecutor(
                     }
                     DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
                     DeviceToolContract.TOOL_SCREEN_SNAPSHOT -> {
-                        val hasUploadToRelayArg = item.args.containsKey("uploadToRelay") ||
-                            item.args.containsKey("upload_to_relay")
-                        // Cloud review requirement (2026-12-03): when legacy `android_virtual_screen_screenshot`
-                        // receives `uploadToRelay`, return only a size-capped inline image so Cloud creates the
-                        // private relay item itself.
-                        val screenshotRelayUploader = if (
-                            tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT && hasUploadToRelayArg
-                        ) {
-                            null
-                        } else {
-                            authorizedUploader.takeUnless { item.args.flag("uploadToRelay") == false }
-                        }
+                        val recipient = item.args.string("targetDeviceId")?.takeIf { it.isNotBlank() }
+                        val upload = item.args.flag("uploadToRelay") ?: item.args.flag("upload_to_relay") ?: true
+                        // Only the unified endpoint sends a requester-bound relay destination.
+                        val screenshotRelayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? =
+                            if (tool == DeviceToolContract.TOOL_SCREEN_SNAPSHOT && upload && recipient != null && authorizedUploader != null) {
+                                { request -> authorizedUploader(request.copy(targetDeviceId = recipient)) }
+                            } else null
                         delegate.virtualScreenScreenshot(
                             runId = (item.args.string("runId") ?: item.args.string("run_id"))?.trim(),
                             displayId = item.args.int("displayId"),
@@ -199,7 +194,8 @@ class AndroidDeviceToolExecutor(
                     }
                     DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> {
                         val timeout = item.args.int("timeoutSeconds")?.coerceIn(5, 60)?.times(1_000L) ?: budget
-                        delegate.virtualScreenRun(item.args, minOf(budget, timeout), authorizedUploader)
+                        // This mailbox tool has no authenticated relay destination. Keep result images inline.
+                        delegate.virtualScreenRun(item.args, minOf(budget, timeout), relayUploader = null)
                     }
                     else -> errorOutcome("unsupported_tool")
                 }

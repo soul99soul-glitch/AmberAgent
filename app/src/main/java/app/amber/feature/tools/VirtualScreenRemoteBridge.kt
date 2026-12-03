@@ -207,7 +207,7 @@ class VirtualScreenRemoteBridge(
                 )
             } ?: return failure("error", "virtual_screen_run_timeout")
 
-            if (openOnly && result.status == "ok" && !closeAfter && SharedScreenDisplays.get(runId) != null) {
+            if (result.status == "ok" && !closeAfter && SharedScreenDisplays.get(runId) != null) {
                 parkedRemoteRunId = runId
                 keepOpen = true
             }

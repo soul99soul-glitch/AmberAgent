@@ -172,7 +172,7 @@ private fun CrossDeviceApprovalBannerCard(
     val detail = if (item.isAskUser) {
         item.question?.takeIf { it.isNotBlank() } ?: item.detail.ifBlank { "等待你的回答" }
     } else {
-        item.detail.takeIf { it.isNotBlank() } ?: item.toolName.ifBlank { "等待确认操作" }
+        item.detail.ifBlank { "等待确认操作" }
     }
 
     Surface(
@@ -253,18 +253,10 @@ private fun CrossDeviceApprovalBannerCard(
                 }
             } else if (item.mustApproveLocally) {
                 Text(
-                    text = "高风险操作，请在 $sourceLabel 本机亲自确认",
+                    text = "请到 $sourceLabel 上处理",
                     color = MaterialTheme.colorScheme.error,
                     fontSize = 12.sp,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    BannerPillButton(
-                        label = "拒绝",
-                        primary = false,
-                        enabled = !busy,
-                        onClick = { onResolve(CrossDeviceWave2Contract.DECISION_DENY, null) },
-                    )
-                }
             } else {
                 if (item.highRisk) {
                     Text(

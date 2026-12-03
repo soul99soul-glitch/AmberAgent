@@ -151,18 +151,13 @@ private fun CrossDeviceScreenCard(
                     badgeText = "点击全屏查看",
                 )
             }
-        } else if (frozenBitmap != null) {
+        } else if (frozenBitmap != null && imageRef.isNullOrBlank()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(220.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF141416))
-                    .clickable {
-                        if (!liveSessionId.isNullOrBlank()) {
-                            navController.navigate(Screen.PhoneUseLive(liveSessionId))
-                        }
-                    },
+                    .background(Color(0xFF141416)),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
@@ -474,15 +469,6 @@ private fun CrossDeviceApprovalCard(
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Medium,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CardPillButton(
-                            label = "拒绝",
-                            primary = false,
-                            onClick = {
-                                actions.onResolveApproval(card, CrossDeviceWave2Contract.DECISION_DENY, null)
-                            },
-                        )
-                    }
                 }
                 else -> {
                     if (highRisk) {

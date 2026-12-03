@@ -185,6 +185,16 @@ class RouteActivity : FragmentActivity() {
         super.onPause()
     }
 
+    override fun onDestroy() {
+        if (isFinishing && isTaskRoot) {
+            val appScope by inject<AppScope>()
+            appScope.launch {
+                app.amber.feature.tools.SharedScreenDisplays.closeAll("app_exit")
+            }
+        }
+        super.onDestroy()
+    }
+
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {

@@ -67,6 +67,9 @@ class ConversationRepository(
             .map(::conversationSummaryToConversation)
     }
 
+    suspend fun getConversationIdOfNode(nodeId: Uuid): String? =
+        messageNodeDAO.getConversationIdOfNode(nodeId.toString())
+
     fun getConversations(): Flow<List<Conversation>> {
         return conversationDAO
             .getAll()

@@ -506,6 +506,8 @@ class ConversationStore(
         titleHint: String? = null,
     ): Boolean = appendDialogueNode(conversationId, node, titleHint) == DialogueNodeAppendResult.Inserted
 
+    private val crossDeviceCardWriteMutex = Mutex()
+
     /**
      * Persists a [app.amber.ai.ui.UIMessagePart.CrossDeviceCard] into [conversationId], deduplicating
      * by `card.cardId`. If a card with the same `cardId` already exists in the conversation, updates
@@ -515,11 +517,11 @@ class ConversationStore(
         conversationId: Uuid,
         card: app.amber.ai.ui.UIMessagePart.CrossDeviceCard,
         hostSource: String? = null,
-    ): Boolean {
+    ): Boolean = crossDeviceCardWriteMutex.withLock {
         val mainStart = reopenedMainStarts[conversationId]
-        if (conversationId in deletedConversationIds) return false
+        if (conversationId in deletedConversationIds) return@withLock false
         ensureInitialized(conversationId)
-        return withConversationWrite {
+        withConversationWrite {
             val window = session(conversationId)
             if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
                 return@withConversationWrite false
@@ -530,29 +532,29 @@ class ConversationStore(
                     msg.parts.any { it is app.amber.ai.ui.UIMessagePart.CrossDeviceCard && it.cardId == card.cardId }
                 }
             }
-            val updatedNodes = if (existingNodeIndex >= 0) {
+            val updatedNode = if (existingNodeIndex >= 0) {
                 var changed = false
-                current.messageNodes.mapIndexed { idx, node ->
-                    if (idx != existingNodeIndex) {
-                        node
-                    } else {
-                        node.copy(
-                            messages = node.messages.map { msg ->
-                                val newParts = msg.parts.map { part ->
-                                    if (part is app.amber.ai.ui.UIMessagePart.CrossDeviceCard && part.cardId == card.cardId) {
-                                        if (part != card) changed = true
-                                        card
-                                    } else part
-                                }
-                                msg.copy(parts = newParts)
-                            },
-                        )
-                    }
-                }.also { if (!changed) return@withConversationWrite false }
+                val node = current.messageNodes[existingNodeIndex]
+                val patched = node.copy(messages = node.messages.map { msg ->
+                    msg.copy(parts = msg.parts.map { part ->
+                        if (part !is app.amber.ai.ui.UIMessagePart.CrossDeviceCard || part.cardId != card.cardId) {
+                            part
+                        } else if (card.status == "pending" && part.status in setOf("done", "failed", "expired")) {
+                            part
+                        } else {
+                            card.copy(createdAt = part.createdAt).also { if (part != it) changed = true }
+                        }
+                    })
+                })
+                if (!changed) return@withConversationWrite false
+                patched
             } else {
                 val deterministicId = Uuid.parse(
                     java.util.UUID.nameUUIDFromBytes("crossDeviceCard:${card.cardId}".toByteArray(Charsets.UTF_8)).toString(),
                 )
+                // Inbox events belong to the first timeline that persisted them, even after a restart
+                // or when the original node is outside the loaded history window.
+                if (conversationRepo.getConversationIdOfNode(deterministicId) != null) return@withConversationWrite false
                 val annotations = hostSource?.trim()?.lowercase()
                     ?.takeIf { it == "cloud" || it == "mac" }
                     ?.let { listOf(app.amber.ai.ui.UIMessageAnnotation.DialogueHostSource(it)) }
@@ -563,18 +565,24 @@ class ConversationStore(
                     parts = listOf(card),
                     annotations = annotations,
                 )
-                current.messageNodes + MessageNode(messages = listOf(message), selectIndex = 0)
+                MessageNode(id = deterministicId, messages = listOf(message), selectIndex = 0)
             }
-            val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
+            fun applyCard(nodes: List<MessageNode>): List<MessageNode> =
+                if (existingNodeIndex >= 0) nodes.map { if (it.id == updatedNode.id) updatedNode else it }
+                else if (nodes.any { it.id == updatedNode.id }) nodes else nodes + updatedNode
+            val updated = current.copy(messageNodes = applyCard(current.messageNodes), updateAt = Instant.now())
             val written = persistConversationWindowInternal(conversationId, updated, indexFts = true)
             if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) {
                 return@withConversationWrite false
             }
             updateConversationState(conversationId) { latest ->
                 if (latest === current) updated else latest.copy(
-                    messageNodes = updatedNodes,
+                    messageNodes = applyCard(latest.messageNodes),
                     updateAt = maxOf(latest.updateAt, updated.updateAt),
                 )
+            }
+            if (window.state.value !== updated) {
+                persistConversationWindowInternal(conversationId, snapshot = null, indexFts = true)
             }
             true
         }
@@ -591,6 +599,7 @@ class ConversationStore(
         summary: String,
         messages: List<app.amber.feature.macgateway.HandoffMessageItem>,
         pendingTask: String? = null,
+        attachments: Map<String, app.amber.ai.ui.UIMessagePart> = emptyMap(),
     ): Conversation {
         ensureInitialized(conversationId)
         val headerText = buildString {
@@ -617,7 +626,11 @@ class ConversationStore(
             messages.takeLast(app.amber.feature.macgateway.CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGES)
                 .forEach { item ->
                     val trimmed = item.text.trim()
-                    if (trimmed.isEmpty()) return@forEach
+                    val parts = buildList {
+                        if (trimmed.isNotEmpty()) add(app.amber.ai.ui.UIMessagePart.Text(trimmed))
+                        item.attachments.mapNotNullTo(this) { attachments[it.relayId] }
+                    }
+                    if (parts.isEmpty()) return@forEach
                     val role = if (item.role.equals("assistant", ignoreCase = true)) {
                         app.amber.ai.core.MessageRole.ASSISTANT
                     } else {
@@ -628,7 +641,7 @@ class ConversationStore(
                             messages = listOf(
                                 app.amber.ai.ui.UIMessage(
                                     role = role,
-                                    parts = listOf(app.amber.ai.ui.UIMessagePart.Text(trimmed)),
+                                parts = parts,
                                 ),
                             ),
                             selectIndex = 0,
@@ -639,12 +652,13 @@ class ConversationStore(
         val resolvedTitle = title.trim().ifBlank { "从 $sourceLabel 接力" }.take(64)
         return withConversationWrite {
             val current = session(conversationId).state.value
+            if (conversationRepo.existsConversationById(conversationId)) return@withConversationWrite current
             val updated = current.copy(
                 title = resolvedTitle,
                 messageNodes = current.messageNodes + seededNodes,
                 updateAt = Instant.now(),
             )
-            persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = resolvedTitle)
+            check(persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = resolvedTitle))
             updateConversationState(conversationId) { updated }
             updated
         }

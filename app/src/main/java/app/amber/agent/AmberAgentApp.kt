@@ -374,9 +374,6 @@ class AmberAgentApp : Application() {
     }
 
     override fun onTerminate() {
-        runBlocking {
-            app.amber.feature.tools.SharedScreenDisplays.closeAll("app_exit")
-        }
         cleanupChatService()
         super.onTerminate()
         get<AppScope>().cancel()

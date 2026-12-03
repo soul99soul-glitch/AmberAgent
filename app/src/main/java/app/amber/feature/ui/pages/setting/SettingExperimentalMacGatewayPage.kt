@@ -180,7 +180,9 @@ private fun GatewayEndpointSettings(
     onSwitchToCloudTab: () -> Unit,
 ) {
     val state by repository.state.collectAsStateWithLifecycle()
-    val features by repository.crossDeviceFeatures.collectAsStateWithLifecycle()
+    val cloud = remember(repository) { repository.slot(GatewayEndpointRole.CLOUD) }
+    val crossDeviceState by cloud.state.collectAsStateWithLifecycle()
+    val features by cloud.crossDeviceFeatures.collectAsStateWithLifecycle()
     val recentActivities by repository.recentCrossDeviceActivities.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -244,7 +246,7 @@ private fun GatewayEndpointSettings(
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 repository.refresh(state.generation)
-                repository.pollCrossDeviceInbox(state.generation)
+                cloud.pollCrossDeviceInbox()
                 if (role == GatewayEndpointRole.MAC) repository.refreshMacTasks(state.generation)
                 delay(REFRESH_INTERVAL_MS)
             }
@@ -390,7 +392,7 @@ private fun GatewayEndpointSettings(
                                 perform {
                                     notice = null
                                     repository.refresh(state.generation)
-                                    repository.pollCrossDeviceInbox(state.generation)
+                                    cloud.pollCrossDeviceInbox()
                                 }
                             }
                         },
@@ -400,9 +402,10 @@ private fun GatewayEndpointSettings(
                 // 2. Online Devices List (expandable per device: capabilities + 看屏幕/发文件/接力到这台)
                 item("online_devices") {
                     OnlineDevicesListCard(
-                        repository = repository,
-                        state = state,
+                        repository = cloud,
+                        state = crossDeviceState,
                         features = features,
+                        macOnly = role == GatewayEndpointRole.MAC,
                         onNotice = { text, isError, retry -> notice = Notice(text, isError, retry) },
                     )
                 }
@@ -480,7 +483,7 @@ private fun GatewayEndpointSettings(
                                     perform {
                                         notice = null
                                         repository.refresh(state.generation)
-                                        repository.pollCrossDeviceInbox(state.generation)
+                                        cloud.pollCrossDeviceInbox()
                                     }
                                 }
                                 if (pushOn && isReachable) {
@@ -982,10 +985,7 @@ internal suspend fun FragmentActivity.verifyGatewayApproval(riskLevel: String?, 
     fun isUnlockedForeground() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
         keyguard != null && !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked
     if (!isUnlockedForeground()) return false
-    val subtitle = listOfNotNull(
-        riskLevel?.takeIf { it.isNotBlank() },
-        toolName.takeIf { it.isNotBlank() }?.take(48),
-    ).joinToString(" · ").ifBlank { getString(R.string.mac_gateway_approval_biometric_hint) }
+    val subtitle = getString(R.string.mac_gateway_approval_biometric_hint)
     return suspendCancellableCoroutine { continuation ->
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -1022,12 +1022,12 @@ internal fun Throwable.describe(context: Context): String = when (this) {
         "gateway_in_other_slot" -> context.getString(R.string.amber_multi_device_already_paired)
         "gateway_pairing_changed" -> context.getString(R.string.amber_multi_device_pairing_changed)
         "schedule_changed", "gateway_approval_changed" -> context.getString(R.string.mac_gateway_task_changed)
-        else -> code
+        else -> "状态已变化，请刷新后重试"
     }
     is MacGatewayException.Forbidden -> when {
         code == "local_approval_required" -> "请在原设备上确认"
         requiresLocalApproval -> context.getString(R.string.mac_gateway_approval_high_risk_hint)
-        else -> code
+        else -> "对方设备未允许这项操作"
     }
     is MacGatewayException.NotFound -> "当前服务端暂不支持此功能"
     is MacGatewayException.InvalidResponse -> context.getString(R.string.mac_gateway_error_invalid_response)

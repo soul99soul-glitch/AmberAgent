@@ -60,6 +60,35 @@ class ConversationStoreTest : DurableRuntimeTestBase() {
     }
 
     @Test
+    fun crossDeviceCardReplayKeepsOriginalConversationAndTerminalStatus() = runBlocking {
+        val first = fixture()
+        val original = conversation(1)
+        val other = conversation(1)
+        first.repo.insertConversation(original)
+        first.repo.insertConversation(other)
+        val pending = UIMessagePart.CrossDeviceCard(
+            kind = "approval",
+            cardId = "approval:CLOUD:request-1",
+            sourceDeviceId = "mac",
+            sourceDeviceName = "Mac",
+            title = "等待批准",
+            status = "pending",
+            createdAt = 3_000L,
+            payload = kotlinx.serialization.json.JsonObject(emptyMap()),
+        )
+        assertTrue(first.store.upsertCrossDeviceCard(original.id, pending))
+        val completed = pending.copy(status = "done")
+        assertTrue(first.store.upsertCrossDeviceCard(original.id, completed))
+
+        val reopened = fixture()
+        assertFalse(reopened.store.upsertCrossDeviceCard(original.id, pending))
+        assertFalse(reopened.store.upsertCrossDeviceCard(other.id, pending))
+        val persisted = reopened.repo.getConversationById(original.id)!!.currentMessages.flatMap { it.parts }
+        assertEquals(listOf(completed), persisted.filterIsInstance<UIMessagePart.CrossDeviceCard>())
+        assertEquals(other.messageNodes, reopened.repo.getConversationById(other.id)!!.messageNodes)
+    }
+
+    @Test
     fun `tail checkpoint preserves unloaded history and latest window edits`() = runBlocking {
         val fixture = fixture()
         val original = conversation(125)

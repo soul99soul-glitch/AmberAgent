@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Build
-import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -74,7 +73,6 @@ import app.amber.core.automation.display.VirtualDisplayProbeStore
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled
 import app.amber.feature.macgateway.CloudDeviceToolConnectionState
-import app.amber.feature.macgateway.ConversationHandoffCreateRequest
 import app.amber.feature.macgateway.CrossDeviceActivityItem
 import app.amber.feature.macgateway.CrossDeviceFeatureAvailability
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
@@ -238,6 +236,7 @@ internal fun OnlineDevicesListCard(
     repository: MacGatewayRepository,
     state: MacGatewayRepository.State,
     features: CrossDeviceFeatureAvailability,
+    macOnly: Boolean,
     onNotice: (text: String, isError: Boolean, retry: (() -> Unit)?) -> Unit,
 ) {
     val connection = state.connection
@@ -254,35 +253,50 @@ internal fun OnlineDevicesListCard(
     var screenPreviewDialog by remember { mutableStateOf<Pair<String, ImageBitmap>?>(null) }
 
     LaunchedEffect(loopState.pairedDevices) {
-        if (loopState.pairedDevices.isNotEmpty()) {
-            devices = loopState.pairedDevices
-        }
+        devices = loopState.pairedDevices
     }
     LaunchedEffect(connection?.gatewayId, state.generation, state.reachable) {
         if (connection == null || state.reachable == false) return@LaunchedEffect
         runCatching {
-            val loaded = repository.listPairedDeviceCapabilities(state.generation)
-            if (loaded.isNotEmpty()) devices = loaded
+            devices = repository.listPairedDeviceCapabilities(state.generation)
         }
     }
 
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val target = fileTargetDevice
-        fileTargetDevice = null
-        if (uri == null || target == null) return@rememberLauncherForActivityResult
+    val conversationRepository = koinInject<app.amber.core.repository.ConversationRepository>()
+    val conversationStore = koinInject<app.amber.core.service.ConversationStore>()
+    val crossDeviceTools = koinInject<app.amber.feature.tools.CrossDeviceTools>()
+    var handoffTarget by remember { mutableStateOf<DeviceCapabilitiesSnapshot?>(null) }
+    var handoffChoices by remember { mutableStateOf<List<app.amber.core.model.Conversation>>(emptyList()) }
+
+    fun sendHandoff(target: DeviceCapabilitiesSnapshot, conversationId: kotlin.uuid.Uuid) {
         busyDeviceId = target.deviceId
         scope.launch {
             try {
-                val (bytes, fileName, mimeType) = withContext(Dispatchers.IO) {
-                    val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-                    val displayName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                        if (c.moveToFirst()) c.getString(0) else null
-                    } ?: "file"
-                    val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("无法读取所选文件")
-                    require(raw.size <= RelayContract.MAX_DECODED_BYTES) { "文件超过 8 MB 大小限制" }
-                    Triple(raw, displayName, mime)
-                }
+                val conversation = requireNotNull(conversationRepository.getConversationTailById(conversationId, 30)?.conversation)
+                val card = crossDeviceTools.sendHandoff(conversation, target.deviceId, target.deviceName)
+                    .filterIsInstance<app.amber.ai.ui.UIMessagePart.CrossDeviceCard>().single()
+                conversationStore.upsertCrossDeviceCard(conversationId, card)
+                onNotice("已发起对话接力", false, null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: MacGatewayException.NotFound) {
+                // The repository hides the action when the endpoint is unavailable.
+            } catch (error: Exception) {
+                onNotice(error.describe(context), true) { sendHandoff(target, conversationId) }
+            } finally {
+                busyDeviceId = null
+            }
+        }
+    }
+
+    fun sendFile(target: DeviceCapabilitiesSnapshot, uri: android.net.Uri) {
+        busyDeviceId = target.deviceId
+        scope.launch {
+            try {
+                val media = app.amber.feature.tools.SafeMediaSourceResolver(context, null).resolve(uri.toString())
+                val bytes = media.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
+                val fileName = media.displayName
+                val mimeType = media.mimeType
                 val kind = if (mimeType.startsWith("image/", true)) RelayContract.KIND_IMAGE else RelayContract.KIND_FILE
                 repository.createRelayItem(
                     RelayItemCreateRequest(
@@ -297,12 +311,20 @@ internal fun OnlineDevicesListCard(
                 onNotice("已将「$fileName」发往 ${target.deviceName.ifBlank { "目标设备" }}", false, null)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: MacGatewayException.NotFound) {
+                // The repository hides the action when the endpoint is unavailable.
             } catch (error: Exception) {
-                onNotice(error.describe(context), true, null)
+                onNotice(error.describe(context), true) { sendFile(target, uri) }
             } finally {
                 busyDeviceId = null
             }
         }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val target = fileTargetDevice
+        fileTargetDevice = null
+        if (uri != null && target != null) sendFile(target, uri)
     }
 
     ExperimentSectionCard(title = "在线设备") {
@@ -314,7 +336,10 @@ internal fun OnlineDevicesListCard(
             )
             return@ExperimentSectionCard
         }
-        val visibleDevices = devices.filterNot { it.deviceId == connection.deviceId }
+        val visibleDevices = devices.filter { device ->
+            device.deviceId != connection.deviceId &&
+                (!macOnly || device.platform.lowercase() in setOf("mac", "macos"))
+        }
         if (visibleDevices.isEmpty()) {
             Text(
                 text = "暂未发现其他在线设备。",
@@ -404,10 +429,10 @@ internal fun OnlineDevicesListCard(
                             }
                             val supportsScreen = features.screenPeekSupported &&
                                 device.live &&
-                                device.tools.any {
-                                    it == DeviceToolContract.TOOL_SCREEN_SNAPSHOT ||
-                                        it == DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT
-                                }
+                                (DeviceToolContract.TOOL_SCREEN_SNAPSHOT in device.tools &&
+                                    (device.consent["screen.snapshot"] == true || device.consent["screenSnapshot"] == true) ||
+                                    DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT in device.tools &&
+                                    device.consent[DeviceToolContract.CONSENT_VIRTUAL_SCREEN] == true)
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -467,32 +492,14 @@ internal fun OnlineDevicesListCard(
                                 }
                                 if (features.handoffsSupported) {
                                     ExperimentActionButton("接力到这台", enabled = !busy) {
-                                        fun performHandoff() {
-                                            busyDeviceId = device.deviceId
-                                            scope.launch {
-                                                try {
-                                                    repository.createHandoff(
-                                                        ConversationHandoffCreateRequest(
-                                                            targetDeviceId = device.deviceId,
-                                                            sourceDeviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android",
-                                                            title = "跨设备接力",
-                                                            summary = "从手机发起的跨设备对话接力",
-                                                        ),
-                                                        expectedGeneration = state.generation,
-                                                    )
-                                                    onNotice("已向 $displayName 发起对话接力", false, null)
-                                                } catch (cancelled: CancellationException) {
-                                                    throw cancelled
-                                                } catch (_: MacGatewayException.NotFound) {
-                                                    // 404 degradation: hide button quietly.
-                                                } catch (error: Exception) {
-                                                    onNotice(error.describe(context), true, ::performHandoff)
-                                                } finally {
-                                                    busyDeviceId = null
-                                                }
+                                        scope.launch {
+                                            handoffChoices = conversationRepository.getRecentConversationSummaries(limit = 5)
+                                            if (handoffChoices.isEmpty()) {
+                                                onNotice("请先开始一段对话，再接力到其他设备", false, null)
+                                            } else {
+                                                handoffTarget = device
                                             }
                                         }
-                                        performHandoff()
                                     }
                                 }
                             }
@@ -501,6 +508,28 @@ internal fun OnlineDevicesListCard(
                 }
             }
         }
+    }
+
+    handoffTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { handoffTarget = null },
+            title = { Text("选择要接力的对话") },
+            text = {
+                Column {
+                    handoffChoices.forEach { conversation ->
+                        TextButton(onClick = {
+                            handoffTarget = null
+                            sendHandoff(target, conversation.id)
+                        }) {
+                            Text(conversation.title.ifBlank { "未命名对话" }, maxLines = 1)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { handoffTarget = null }) { Text("取消") }
+            },
+        )
     }
 
     screenPreviewDialog?.let { (name, bitmap) ->
@@ -814,12 +843,15 @@ internal fun LocalDeviceMultiDeviceTab(
                     enabled = !busy && cloudConnected,
                     onCheckedChange = { checked ->
                         if (checked && !virtualDisplayReady) {
-                            // Contract §1: revert OFF when system requirement is unmet and explain why.
-                            updateConsent { it.copy(virtualScreen = false) }
                             feedback = when {
                                 !accessibilityReady -> "请先在系统设置中开启 Amber 无障碍服务，再开启虚拟屏协助" to true
                                 !bridgeReady -> "请先在「虚拟屏设置」中连接无线调试后再开启" to true
                                 else -> "请先在「虚拟屏设置」中完成自检并开启虚拟屏" to true
+                            }
+                            if (!accessibilityReady) {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            } else if (BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED) {
+                                navController.navigate(Screen.SettingPhoneUseDisplay)
                             }
                         } else {
                             updateConsent { it.copy(enabled = it.enabled || checked, virtualScreen = checked) }

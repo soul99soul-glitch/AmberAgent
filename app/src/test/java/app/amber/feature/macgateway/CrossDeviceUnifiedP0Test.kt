@@ -668,9 +668,8 @@ class CrossDeviceUnifiedP0Test {
     }
 
     @Test
-    fun legacyVirtualScreenScreenshotWithUploadToRelayReturnsInlineOnlyWithoutClientRelayUpload() = runBlocking {
-        var relayUploadInvoked = false
-        var receivedUploaderWasNull = false
+    fun remoteScreenshotUploadsOnlyToTheCloudBoundRequester() = runBlocking {
+        val uploads = mutableListOf<RelayItemCreateRequest>()
         val executor = AndroidDeviceToolExecutor(
             consentProvider = { DeviceToolConsentState(enabled = true, virtualScreen = true) },
             delegate = object : AndroidDeviceToolDelegate {
@@ -694,7 +693,11 @@ class CrossDeviceUnifiedP0Test {
                     timeoutMs: Long,
                     relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
                 ): DeviceToolExecutionOutcome {
-                    receivedUploaderWasNull = (relayUploader == null)
+                    relayUploader?.invoke(RelayItemCreateRequest(
+                        kind = RelayContract.KIND_IMAGE,
+                        mimeType = "image/jpeg",
+                        dataBase64 = "AQID",
+                    ))
                     return DeviceToolExecutionOutcome(
                         DeviceToolContract.STATUS_OK,
                         buildJsonObject {
@@ -710,21 +713,47 @@ class CrossDeviceUnifiedP0Test {
                 ) = DeviceToolExecutionOutcome(DeviceToolContract.STATUS_OK, JsonObject(emptyMap()))
             },
         )
-        val result = executor.execute(
-            item = DeviceCallPollItem(
-                callId = "call-shot-1",
-                tool = DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
-                args = buildJsonObject { put("uploadToRelay", true) },
-                deadlineAt = System.currentTimeMillis() + 30_000L,
-            ),
-            relayUploader = {
-                relayUploadInvoked = true
-                RelayItemMeta(id = "should-not-happen", kind = RelayContract.KIND_IMAGE)
-            },
+        val cases = listOf(
+            DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT to buildJsonObject { put("uploadToRelay", true) },
+            DeviceToolContract.TOOL_SCREEN_SNAPSHOT to buildJsonObject { put("uploadToRelay", true) },
+            DeviceToolContract.TOOL_SCREEN_SNAPSHOT to buildJsonObject { put("targetDeviceId", "iphone-requester") },
         )
-        assertEquals(DeviceToolContract.STATUS_OK, result.status)
-        assertTrue("Expected relayUploader to be suppressed for legacy android_virtual_screen_screenshot with uploadToRelay", receivedUploaderWasNull)
-        assertFalse("Client must not upload relay item directly when uploadToRelay is passed on legacy tool", relayUploadInvoked)
+        cases.forEachIndexed { index, (tool, args) ->
+            val result = executor.execute(
+                item = DeviceCallPollItem(
+                    callId = "call-shot-$index",
+                    tool = tool,
+                    args = args,
+                    deadlineAt = System.currentTimeMillis() + 30_000L,
+                ),
+                relayUploader = {
+                    uploads += it
+                    RelayItemMeta(id = "private-relay", kind = RelayContract.KIND_IMAGE)
+                },
+            )
+            assertEquals(DeviceToolContract.STATUS_OK, result.status)
+        }
+        assertEquals(listOf("iphone-requester"), uploads.map { it.targetDeviceId })
+    }
+
+    @Test
+    fun crossDeviceSnapshotAndFileTransferStillRequireApprovalInUnattendedMode() {
+        val resolver = app.amber.feature.runtime.PermissionDecisionResolver()
+        val cases = listOf(
+            TOOL_DEVICE_SCREEN_SNAPSHOT to JsonObject(emptyMap()),
+            TOOL_DEVICE_SEND_FILE to JsonObject(emptyMap()),
+            TOOL_DEVICE_CALL to buildJsonObject { put("tool", "screen.snapshot") },
+            TOOL_DEVICE_CALL to buildJsonObject { put("tool", "android_virtual_screen_screenshot") },
+        )
+        cases.forEach { (name, input) ->
+            val result = resolver.resolve(
+                toolDef = app.amber.ai.core.Tool(name = name, description = name, execute = { emptyList() }),
+                tool = UIMessagePart.Tool(toolCallId = "call", toolName = name, input = input.toString()),
+                autoApproveTools = true,
+                autoApproveHighRiskTools = true,
+            )
+            assertEquals(app.amber.feature.runtime.PermissionDecisionAction.ASK, result.action)
+        }
     }
 
     @Test

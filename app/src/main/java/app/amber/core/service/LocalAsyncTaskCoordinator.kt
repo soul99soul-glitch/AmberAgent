@@ -1644,9 +1644,9 @@ class LocalAsyncTaskCoordinator(
                 }
             } else {
                 // Keep virtual display alive past task completion until user stop, 5 min idle, or app exit.
-                app.amber.feature.tools.SharedScreenDisplays.touch(task.taskId)
+                app.amber.feature.tools.SharedScreenDisplays.onTurnFinished(task.taskId)
                 task.runId?.takeIf { it != task.taskId }?.let { activeRunId ->
-                    app.amber.feature.tools.SharedScreenDisplays.touch(activeRunId)
+                    app.amber.feature.tools.SharedScreenDisplays.onTurnFinished(activeRunId)
                 }
             }
             synchronized(slotLock) { pruneExcessTerminalTasksLocked(excludeTaskId = task.taskId) }

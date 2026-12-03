@@ -9,6 +9,7 @@ import app.amber.core.automation.display.VirtualDisplayLastFrameCache
 import app.amber.core.automation.display.VirtualDisplayRunControlState
 import app.amber.core.automation.display.VirtualDisplayRunNotifier
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -55,6 +56,7 @@ internal class SharedScreenDisplay(
     initialActivityAtMs: Long = System.currentTimeMillis(),
 ) {
     private val lastActivityAtMsRef = AtomicLong(initialActivityAtMs)
+    private val cardFiles = ConcurrentHashMap.newKeySet<File>()
 
     val lastActivityAtMs: Long
         get() = lastActivityAtMsRef.get()
@@ -63,17 +65,29 @@ internal class SharedScreenDisplay(
         lastActivityAtMsRef.set(nowMs)
     }
 
+    fun registerCardFile(file: File) {
+        cardFiles.add(file)
+    }
+
     fun fault(): Pair<String, String>? = sessionFault() ?: if (live.controlState.value != VirtualDisplayRunControlState.RUNNING)
         "SAFE_PAUSED" to "user_control" else null
 
     suspend fun release(reason: String) = withContext(NonCancellable) {
         // Freeze the latest frame before tearing down the display so live chat cards remain visible.
-        VirtualDisplayLastFrameCache.captureFromSource(live.runId, live.frameSource)
         try {
-            live.session.close(reason)
+            withContext(Dispatchers.Default) {
+                VirtualDisplayLastFrameCache.captureFromSource(live.runId, live.frameSource)
+            }
+            withContext(Dispatchers.IO) {
+                VirtualDisplayLastFrameCache.persistFinalFrame(live.runId, cardFiles)
+            }
         } finally {
-            VirtualDisplayRunRegistry.unregister(live.runId, live)
-            try { ocr.close() } finally { notifier?.cancel(live) }
+            try {
+                live.session.close(reason)
+            } finally {
+                VirtualDisplayRunRegistry.unregister(live.runId, live)
+                try { ocr.close() } finally { notifier?.cancel(live) }
+            }
         }
     }
 }
@@ -115,6 +129,12 @@ internal object SharedScreenDisplays {
         val now = clockMs()
         val display = if (id != null) sessions[id] else null
         display?.touch(now)
+    }
+
+    fun onTurnFinished(id: String?) {
+        if (id == null) return
+        val display = get(id)
+        if (display != null) display.touch(clockMs()) else virtualRuns.remove(id)
     }
 
     fun touchAll() {

@@ -518,15 +518,10 @@ class ConversationStoreCloudDialogueSink(
         attachmentParts: List<UIMessagePart>,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
-        val formatted = formatTaskResultMarkdown(
-            workItemId = workItemId,
-            taskTitle = taskTitle,
-            outcome = outcome,
-            text = text,
-            sourceRefs = sourceRefs,
-            sourcePaths = sourcePaths,
-            outcomeUnknown = outcomeUnknown,
-        )
+        val detail = text.trim().ifBlank {
+            if (outcomeUnknown) "暂时无法确认执行结果，可在任务页查看。"
+            else "对方设备没有返回更多详情。"
+        }
         val messageId = deterministicEventMessageId(
             kind = "task-result",
             key = eventId.ifBlank { "$workItemId:$topicId" },
@@ -584,7 +579,7 @@ class ConversationStoreCloudDialogueSink(
             payload = kotlinx.serialization.json.buildJsonObject {
                 put("targetLabel", kotlinx.serialization.json.JsonPrimitive(targetLabel))
                 put("summary", kotlinx.serialization.json.JsonPrimitive(text.trim().lineSequence().firstOrNull().orEmpty().take(240)))
-                put("detailText", kotlinx.serialization.json.JsonPrimitive(formatted))
+                put("detailText", kotlinx.serialization.json.JsonPrimitive(detail))
                 put("attachments", attachmentJsonArray)
             },
         )

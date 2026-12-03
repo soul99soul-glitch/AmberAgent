@@ -1128,6 +1128,11 @@ class MacGatewayRepository(
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
+        } catch (error: MacGatewayException) {
+            if (isEndpointNotFound(error)) {
+                _crossDeviceFeatures.update { it.copy(relaySupported = false) }
+            }
+            throw error
         }
     }
 
@@ -1432,10 +1437,6 @@ class MacGatewayRepository(
         }
     }
 
-    /** Picks the preferred paired gateway slot for Conversation Handoff (prefers active remote slot, then Cloud, then Mac). */
-    fun preferredHandoffSlot(preferRole: GatewayEndpointRole? = null): MacGatewayRepository? =
-        if (preferRole != null) slot(preferRole).takeIf { it.state.value.connection != null } else preferredRelaySlot()
-
     suspend fun createHandoff(
         request: ConversationHandoffCreateRequest,
         expectedGeneration: Long? = null,
@@ -1446,6 +1447,11 @@ class MacGatewayRepository(
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
+        } catch (error: MacGatewayException) {
+            if (isEndpointNotFound(error)) {
+                _crossDeviceFeatures.update { it.copy(handoffsSupported = false) }
+            }
+            throw error
         }
     }
 
@@ -1509,23 +1515,13 @@ class MacGatewayRepository(
         crossDeviceHandoffs.value
     }
 
-    /** Select the requested dialogue host before consuming the inbox item. */
-    suspend fun acceptHandoff(entry: CrossDeviceHandoffEntry): Boolean {
+    /** A received handoff starts a new local conversation, independent of the source host. */
+    suspend fun prepareHandoffContinuation(entry: CrossDeviceHandoffEntry): Boolean {
         val source = slot(entry.slotRole)
         source.ready.await()
         if (pairingMutex.withLock { source.currentHandoffClientLocked(entry) } == null) return false
-        val host = when (entry.item.host) {
-            CrossDeviceWave2Contract.HANDOFF_HOST_CLOUD -> GatewayEndpointRole.CLOUD
-            CrossDeviceWave2Contract.HANDOFF_HOST_MAC -> GatewayEndpointRole.MAC
-            CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL -> null
-            else -> return false
-        }
-        val target = (host ?: _selectedDialogueRole.value)?.let(::slot)
-        if (target != null) {
-            val generation = if (target === source) entry.connectionGeneration else target.state.value.generation
-            if (!target.setCloudDialogueEnabled(host != null, generation)) return false
-        }
-        return dismissHandoff(entry) && _selectedDialogueRole.value == host
+        val target = _selectedDialogueRole.value?.let(::slot) ?: return true
+        return target.setCloudDialogueEnabled(false, target.state.value.generation)
     }
 
     suspend fun dismissHandoff(entry: CrossDeviceHandoffEntry): Boolean {
@@ -1595,7 +1591,8 @@ class MacGatewayRepository(
                 .map { CrossDeviceApprovalEntry(slot.endpointRole, connection.name, it, slot._connectionGeneration.value) }
         }.sortedByDescending { it.item.createdAtMs }
 
-        owner._crossDeviceHandoffs.value = slots.flatMap { slot ->
+        val cloudSlots = slots.filter { it.endpointRole == GatewayEndpointRole.CLOUD }
+        owner._crossDeviceHandoffs.value = cloudSlots.flatMap { slot ->
             val connection = slot._state.value.connection ?: return@flatMap emptyList()
             val now = slot.nowMs() + slot.handoffClockOffsetMs
             slot._latestHandoffs.value
@@ -1603,12 +1600,12 @@ class MacGatewayRepository(
                 .map { CrossDeviceHandoffEntry(slot.endpointRole, connection.name, it, slot._connectionGeneration.value) }
         }.sortedByDescending { it.item.createdAtMs }
 
-        owner._incomingRelayItems.value = slots
+        owner._incomingRelayItems.value = cloudSlots
             .flatMap { it._slotRelayItems.value }
             .distinctBy { it.id }
             .sortedByDescending { it.createdAtMs }
 
-        owner._incomingCallReceipts.value = slots
+        owner._incomingCallReceipts.value = cloudSlots
             .flatMap { it._slotCallReceipts.value }
             .distinctBy { it.callId.ifBlank { "${it.tool}:${it.createdAtMs}" } }
             .sortedByDescending { it.createdAtMs }
@@ -1731,11 +1728,6 @@ class MacGatewayRepository(
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
-        } catch (error: Exception) {
-            if (isEndpointNotFound(error)) {
-                _crossDeviceFeatures.update { it.copy(deviceCallsSupported = false) }
-            }
-            throw error
         }
     }
 
@@ -1810,21 +1802,10 @@ class MacGatewayRepository(
                             it.copy(
                                 inboxSupported = true,
                                 approvalsSupported = true,
-                                handoffsSupported = true,
-                                relaySupported = true,
                             )
                         }
                         _approvalsSupported.value = true
                         _handoffSupported.value = true
-                        val prevApprovals = _pendingApprovals.value
-                            .filterNot { it.isExpiredAt(serverNow) }
-                            .associateBy { it.id }
-                        val mergedApprovals = LinkedHashMap<String, PendingApprovalItem>(prevApprovals)
-                        response.approvals
-                            .distinctBy { it.id }
-                            .filterNot { it.isExpiredAt(serverNow) }
-                            .forEach { mergedApprovals[it.id] = it }
-
                         val prevHandoffs = _latestHandoffs.value
                             .filterNot { it.isExpiredAt(serverNow) || it.id in dismissed || it.sourceDeviceId == connection.deviceId }
                             .associateBy { it.id }
@@ -1852,7 +1833,9 @@ class MacGatewayRepository(
                             .distinctBy(::receiptKey)
                             .forEach { mergedReceipts[receiptKey(it)] = it }
 
-                        _pendingApprovals.value = mergedApprovals.values
+                        // Approvals are a full snapshot, unlike the three cursor-based lists.
+                        _pendingApprovals.value = response.approvals.distinctBy { it.id }
+                            .filterNot { it.isExpiredAt(serverNow) }
                             .sortedByDescending { it.createdAtMs }
                         _latestHandoffs.value = mergedHandoffs.values
                             .sortedByDescending { it.createdAtMs }
@@ -1905,10 +1888,10 @@ class MacGatewayRepository(
         }
     }
 
-    /** Polls unified inbox across all paired slots (Cloud & Mac) for foreground chat updates. */
+    /** Unified cross-device inbox is Cloud-owned. Direct Mac dialogue keeps its existing approval inbox. */
     suspend fun pollAllCrossDeviceInboxes(): CrossDeviceInboxResponse = coroutineScope {
         val cloud = async { slot(GatewayEndpointRole.CLOUD).pollCrossDeviceInbox() }
-        val mac = async { slot(GatewayEndpointRole.MAC).pollCrossDeviceInbox() }
+        val mac = async { slot(GatewayEndpointRole.MAC).refreshPendingApprovals() }
         cloud.await()
         mac.await()
         CrossDeviceInboxResponse(

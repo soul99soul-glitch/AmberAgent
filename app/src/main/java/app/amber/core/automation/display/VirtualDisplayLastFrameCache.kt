@@ -2,6 +2,7 @@ package app.amber.core.automation.display
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.AtomicFile
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import java.io.ByteArrayOutputStream
@@ -80,6 +81,24 @@ object VirtualDisplayLastFrameCache {
         return synchronized(lock) { cache[trimmed] }
     }
 
+    fun persistFinalFrame(sessionId: String, files: Set<File>) {
+        if (files.isEmpty()) return
+        val bytes = get(sessionId)?.jpegBytes ?: return
+        files.filter { it.isFile }.forEach { file ->
+            val output = AtomicFile(file)
+            runCatching {
+                val stream = output.startWrite()
+                try {
+                    stream.write(bytes)
+                    output.finishWrite(stream)
+                } catch (error: Exception) {
+                    output.failWrite(stream)
+                    throw error
+                }
+            }
+        }
+    }
+
     fun decodeImageBitmap(sessionId: String): ImageBitmap? {
         val frame = get(sessionId) ?: return null
         val bytes = frame.jpegBytes
@@ -98,7 +117,7 @@ object VirtualDisplayLastFrameCache {
 
     fun captureFromSource(sessionId: String, frameSource: VirtualDisplayFrameSource?) {
         val source = frameSource ?: return
-        if (source.isClosed) return
+        if (source.isClosed || source.latestStats.value?.unobservable == true) return
         val bitmap = runCatching { source.copyLatestBitmap() }.getOrNull() ?: return
         try {
             recordBitmap(sessionId, bitmap)

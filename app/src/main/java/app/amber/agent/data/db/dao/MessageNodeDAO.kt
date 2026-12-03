@@ -47,6 +47,9 @@ interface MessageNodeDAO {
         nodeId: String
     ): Int?
 
+    @Query("SELECT conversation_id FROM message_node WHERE id = :nodeId")
+    suspend fun getConversationIdOfNode(nodeId: String): String?
+
     @Query("SELECT node_index FROM message_node WHERE conversation_id = :conversationId ORDER BY node_index ASC LIMIT 1 OFFSET :offset")
     suspend fun getNodeIndexAtOffset(conversationId: String, offset: Int): Int?
 
