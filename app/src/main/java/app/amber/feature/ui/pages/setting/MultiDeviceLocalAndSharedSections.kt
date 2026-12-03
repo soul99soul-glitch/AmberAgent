@@ -14,10 +14,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -28,7 +30,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,15 +50,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -74,27 +79,33 @@ import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled
 import app.amber.feature.macgateway.CloudDeviceToolConnectionState
 import app.amber.feature.macgateway.CrossDeviceActivityItem
+import app.amber.feature.macgateway.CrossDeviceActivityKind
 import app.amber.feature.macgateway.CrossDeviceFeatureAvailability
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.macgateway.DeviceCapabilitiesSnapshot
 import app.amber.feature.macgateway.DeviceScreenPeekRequest
 import app.amber.feature.macgateway.DeviceToolConsentState
 import app.amber.feature.macgateway.DeviceToolContract
-import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.RelayContract
 import app.amber.feature.macgateway.RelayItemCreateRequest
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
+import app.amber.feature.ui.components.ai.formatDockedVirtualDisplayAppLabel
 import app.amber.feature.ui.components.ui.Switch
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalNavController
+import app.amber.feature.ui.theme.LocalAmberTokens
+import com.composables.icons.lucide.ArrowRightLeft
 import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.ChevronUp
+import com.composables.icons.lucide.CircleAlert
 import com.composables.icons.lucide.Cloud
+import com.composables.icons.lucide.FileText
 import com.composables.icons.lucide.Laptop
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.ShieldCheck
 import com.composables.icons.lucide.Smartphone
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
@@ -105,33 +116,190 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 
+private val MultiDeviceCardShape = RoundedCornerShape(14.dp)
+private val VirtualScreenPreviewShape = RoundedCornerShape(10.dp)
+private val VirtualScreenDarkBg = Color(0xFF141416)
+
+internal enum class ConnectionDotTone {
+    ONLINE,
+    WARNING,
+    NEUTRAL,
+}
+
+@Composable
+internal fun MultiDeviceCardSurface(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val workspace = workspaceColors()
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MultiDeviceCardShape,
+        color = workspace.paper,
+        contentColor = workspace.ink,
+        border = BorderStroke(0.75.dp, workspace.hairline.copy(alpha = 0.72f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+internal fun MultiDeviceSectionCard(
+    title: String,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        SettingSectionTitle(title, modifier = Modifier.padding(top = 4.dp))
+        MultiDeviceCardSurface(content = content)
+    }
+}
+
+@Composable
+internal fun MultiDevicePillButton(
+    text: String,
+    enabled: Boolean = true,
+    primary: Boolean = false,
+    danger: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    val workspace = workspaceColors()
+    val primaryInk = if (tokens.accent.luminance() < 0.45f) Color.White else tokens.accentInk
+    val bgColor = when {
+        danger -> workspace.redContainer
+        primary -> tokens.accent
+        else -> workspace.row
+    }
+    val fgColor = when {
+        danger -> workspace.red
+        primary -> primaryInk
+        else -> workspace.ink
+    }
+    val border = when {
+        danger -> BorderStroke(0.5.dp, workspace.red.copy(alpha = 0.28f))
+        primary -> null
+        else -> BorderStroke(0.5.dp, workspace.hairline.copy(alpha = 0.72f))
+    }
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = bgColor,
+        border = border,
+        modifier = Modifier
+            .alpha(if (enabled) 1f else 0.45f)
+            .heightIn(min = 34.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = text,
+                color = fgColor,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun MultiDeviceInlineBanner(
+    text: String,
+    icon: ImageVector = Lucide.CircleAlert,
+    error: Boolean = false,
+    actionLabel: String? = null,
+    actionPrimary: Boolean = !error,
+    busy: Boolean = false,
+    onAction: (() -> Unit)? = null,
+) {
+    val tokens = LocalAmberTokens.current
+    val workspace = workspaceColors()
+    val bgColor = if (error) workspace.redContainer else workspace.paper
+    val borderColor = if (error) workspace.red.copy(alpha = 0.30f) else workspace.hairline.copy(alpha = 0.72f)
+    val iconTint = if (error) workspace.red else tokens.accent
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MultiDeviceCardShape,
+        color = bgColor,
+        border = BorderStroke(0.75.dp, borderColor),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                color = workspace.ink,
+                modifier = Modifier.weight(1f),
+            )
+            if (!actionLabel.isNullOrBlank() && onAction != null) {
+                MultiDevicePillButton(
+                    text = actionLabel,
+                    enabled = !busy,
+                    primary = actionPrimary,
+                    onClick = onAction,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 internal fun CollapsibleSettingsCard(
     title: String,
     badge: String? = null,
     defaultExpanded: Boolean = false,
+    recessedBody: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
     var expanded by rememberSaveable(title) { mutableStateOf(defaultExpanded) }
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = MultiDeviceCardShape,
         color = workspace.paper,
-        border = BorderStroke(1.dp, workspace.hairline),
+        border = BorderStroke(0.75.dp, workspace.hairline.copy(alpha = 0.72f)),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { expanded = !expanded }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                     color = workspace.ink,
                     modifier = Modifier.weight(1f),
                 )
@@ -156,14 +324,29 @@ internal fun CollapsibleSettingsCard(
                 )
             }
             AnimatedVisibility(visible = expanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    ExperimentDivider(startPadding = 0.dp)
-                    content()
+                if (recessedBody) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 10.dp, bottom = 12.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(tokens.bg)
+                            .border(0.5.dp, workspace.hairline.copy(alpha = 0.55f), RoundedCornerShape(11.dp))
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        content()
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        ExperimentDivider(startPadding = 0.dp)
+                        content()
+                    }
                 }
             }
         }
@@ -178,48 +361,88 @@ internal fun SingleRowConnectionStatusCard(
     actionLabel: String,
     actionDanger: Boolean = false,
     busy: Boolean = false,
+    icon: ImageVector = Lucide.Cloud,
+    statusTone: ConnectionDotTone = if (connected) ConnectionDotTone.ONLINE else ConnectionDotTone.NEUTRAL,
     onAction: () -> Unit,
 ) {
     val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
+    val dotColor = when (statusTone) {
+        ConnectionDotTone.ONLINE -> workspace.green
+        ConnectionDotTone.WARNING -> workspace.amber
+        ConnectionDotTone.NEUTRAL -> workspace.faint
+    }
+    val plateBg = when (statusTone) {
+        ConnectionDotTone.ONLINE -> tokens.accent.copy(alpha = if (tokens.isDark) 0.18f else 0.11f)
+        ConnectionDotTone.WARNING -> workspace.amberContainer
+        ConnectionDotTone.NEUTRAL -> workspace.row
+    }
+    val plateTint = when (statusTone) {
+        ConnectionDotTone.ONLINE -> tokens.accent
+        ConnectionDotTone.WARNING -> workspace.amber
+        ConnectionDotTone.NEUTRAL -> workspace.muted
+    }
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = MultiDeviceCardShape,
         color = workspace.paper,
-        border = BorderStroke(1.dp, workspace.hairline),
+        border = BorderStroke(0.75.dp, workspace.hairline.copy(alpha = 0.72f)),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(if (connected) Color(0xFF2FA866) else workspace.faint),
-            )
+            Surface(
+                modifier = Modifier.size(36.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = plateBg,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = plateTint,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                     color = workspace.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = workspace.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = workspace.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            ExperimentActionButton(
+            MultiDevicePillButton(
                 text = actionLabel,
                 enabled = !busy,
                 primary = !actionDanger,
@@ -243,6 +466,7 @@ internal fun OnlineDevicesListCard(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
     val loopState by repository.deviceToolLoopState.collectAsStateWithLifecycle()
     var devices by remember(connection?.gatewayId, state.generation) {
         mutableStateOf(loopState.pairedDevices)
@@ -327,14 +551,14 @@ internal fun OnlineDevicesListCard(
         if (uri != null && target != null) sendFile(target, uri)
     }
 
-    ExperimentSectionCard(title = "在线设备") {
+    MultiDeviceSectionCard(title = "在线设备") {
         if (connection == null) {
             Text(
                 text = "连接后可查看已配对设备并远程看屏、发文件或接力对话。",
                 style = MaterialTheme.typography.bodySmall,
                 color = workspace.muted,
             )
-            return@ExperimentSectionCard
+            return@MultiDeviceSectionCard
         }
         val visibleDevices = devices.filter { device ->
             device.deviceId != connection.deviceId &&
@@ -378,17 +602,32 @@ internal fun OnlineDevicesListCard(
                             .clickable {
                                 expandedDeviceId = if (isExpanded) null else device.deviceId
                             }
-                            .padding(vertical = 4.dp),
+                            .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(
-                            imageVector = platformIcon,
-                            contentDescription = null,
-                            tint = if (device.live) workspace.ink else workspace.muted,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
+                        Surface(
+                            modifier = Modifier.size(34.dp),
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (device.live) {
+                                tokens.accent.copy(alpha = if (tokens.isDark) 0.18f else 0.10f)
+                            } else {
+                                workspace.row
+                            },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = platformIcon,
+                                    contentDescription = null,
+                                    tint = if (device.live) tokens.accent else workspace.muted,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
                             Text(
                                 text = displayName,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
@@ -396,14 +635,31 @@ internal fun OnlineDevicesListCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = listOfNotNull(
-                                    if (device.live) "在线" else "离线",
-                                    lastActiveText.takeIf { it.isNotBlank() },
-                                ).joinToString(" · "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = workspace.muted,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (device.live) workspace.green else workspace.faint),
+                                )
+                                Text(
+                                    text = if (device.live) "在线" else "离线",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (device.live) workspace.green else workspace.muted,
+                                )
+                                if (lastActiveText.isNotBlank()) {
+                                    Text(
+                                        text = "· $lastActiveText",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = workspace.muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
                         Icon(
                             imageVector = if (isExpanded) Lucide.ChevronUp else Lucide.ChevronDown,
@@ -416,7 +672,7 @@ internal fun OnlineDevicesListCard(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 4.dp),
+                                .padding(top = 2.dp, bottom = 2.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             val capLabels = humanDeviceCapabilityLabels(device.tools)
@@ -438,7 +694,7 @@ internal fun OnlineDevicesListCard(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 if (supportsScreen) {
-                                    ExperimentActionButton("看屏幕", enabled = !busy, primary = true) {
+                                    MultiDevicePillButton("看屏幕", enabled = !busy, primary = false) {
                                         fun performPeek() {
                                             busyDeviceId = device.deviceId
                                             scope.launch {
@@ -485,13 +741,13 @@ internal fun OnlineDevicesListCard(
                                     }
                                 }
                                 if (features.relaySupported) {
-                                    ExperimentActionButton("发文件", enabled = !busy) {
+                                    MultiDevicePillButton("发文件", enabled = !busy, primary = false) {
                                         fileTargetDevice = device
                                         filePicker.launch(arrayOf("*/*"))
                                     }
                                 }
                                 if (features.handoffsSupported) {
-                                    ExperimentActionButton("接力到这台", enabled = !busy) {
+                                    MultiDevicePillButton("接力到这台", enabled = !busy, primary = true) {
                                         scope.launch {
                                             handoffChoices = conversationRepository.getRecentConversationSummaries(limit = 5)
                                             if (handoffChoices.isEmpty()) {
@@ -537,15 +793,21 @@ internal fun OnlineDevicesListCard(
             onDismissRequest = { screenPreviewDialog = null },
             title = { Text("${name}的屏幕画面") },
             text = {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = "${name}的屏幕画面",
-                    contentScale = ContentScale.Fit,
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 360.dp)
-                        .clip(RoundedCornerShape(12.dp)),
-                )
+                        .heightIn(min = 160.dp, max = 360.dp)
+                        .clip(VirtualScreenPreviewShape)
+                        .background(VirtualScreenDarkBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = "${name}的屏幕画面",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = { screenPreviewDialog = null }) { Text("关闭") }
@@ -557,13 +819,15 @@ internal fun OnlineDevicesListCard(
 @Composable
 internal fun RecentCrossDeviceActivitiesCard(
     activities: List<CrossDeviceActivityItem>,
+    defaultExpanded: Boolean = false,
 ) {
     val workspace = workspaceColors()
+    val tokens = LocalAmberTokens.current
     val shown = activities.take(5)
     CollapsibleSettingsCard(
         title = "最近跨设备活动",
         badge = shown.size.takeIf { it > 0 }?.toString(),
-        defaultExpanded = false,
+        defaultExpanded = defaultExpanded,
     ) {
         if (shown.isEmpty()) {
             Text(
@@ -574,11 +838,33 @@ internal fun RecentCrossDeviceActivitiesCard(
         } else {
             shown.forEachIndexed { idx, item ->
                 if (idx > 0) ExperimentDivider(startPadding = 0.dp)
+                val kindIcon = when (item.kind) {
+                    CrossDeviceActivityKind.APPROVAL -> Lucide.ShieldCheck
+                    CrossDeviceActivityKind.HANDOFF -> Lucide.ArrowRightLeft
+                    CrossDeviceActivityKind.RELAY -> Lucide.FileText
+                    CrossDeviceActivityKind.CALL_RECEIPT -> Lucide.Smartphone
+                }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Surface(
+                        modifier = Modifier.size(28.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = tokens.accent.copy(alpha = if (tokens.isDark) 0.16f else 0.10f),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = kindIcon,
+                                contentDescription = null,
+                                tint = tokens.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
                     Column(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -598,11 +884,18 @@ internal fun RecentCrossDeviceActivitiesCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Text(
-                        text = item.statusLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = workspace.faint,
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = workspace.row,
+                    ) {
+                        Text(
+                            text = item.statusLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = workspace.muted,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
         }
@@ -706,6 +999,11 @@ internal fun LocalDeviceMultiDeviceTab(
         loopState.connectionState == CloudDeviceToolConnectionState.OFFLINE -> "等待网络恢复"
         else -> "已开启"
     }
+    val localStatusTone = when {
+        !cloudConnected || !consent.enabled -> ConnectionDotTone.NEUTRAL
+        loopState.connectionState == CloudDeviceToolConnectionState.LIVE -> ConnectionDotTone.ONLINE
+        else -> ConnectionDotTone.WARNING
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -714,7 +1012,7 @@ internal fun LocalDeviceMultiDeviceTab(
     ) {
         feedback?.let { (message, isError) ->
             item("local_feedback") {
-                ExperimentNote(text = message, error = isError)
+                MultiDeviceInlineBanner(text = message, error = isError)
             }
         }
 
@@ -723,8 +1021,9 @@ internal fun LocalDeviceMultiDeviceTab(
             SingleRowConnectionStatusCard(
                 title = Build.MODEL?.takeIf { it.isNotBlank() } ?: "本机 Android",
                 statusText = collabStatusText,
-                connected = cloudConnected && consent.enabled &&
-                    loopState.connectionState == CloudDeviceToolConnectionState.LIVE,
+                connected = localStatusTone == ConnectionDotTone.ONLINE,
+                icon = Lucide.Smartphone,
+                statusTone = localStatusTone,
                 actionLabel = when {
                     !cloudConnected -> "连接云端"
                     consent.enabled -> "关闭协同"
@@ -745,42 +1044,82 @@ internal fun LocalDeviceMultiDeviceTab(
         // 2. Virtual Screen Live Preview Card (Brief ①: <= 5 fps preview + auto-refreshing status)
         item("local_virtual_screen") {
             val activeRun = activeRuns.values.firstOrNull()
+            val activeAppLabel = remember(activeRun?.packageName, context) {
+                activeRun?.packageName?.let { resolveHumanAppLabel(context, it) }
+            }
             val vdStatusSummary = when {
-                activeRun != null -> "运行中 · ${activeRun.packageName}"
+                activeRun != null -> if (!activeAppLabel.isNullOrBlank()) "运行中 · $activeAppLabel" else "运行中"
                 virtualDisplayReady -> "已就绪，Agent 或其他设备可随时使用"
                 !BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED -> "当前版本不支持虚拟屏"
                 !accessibilityReady -> "需要开启无障碍服务"
-                !bridgeReady -> "需要连接无线调试或 Shizuku"
+                !bridgeReady -> "需要开启本机无线调试"
                 compatibility != VirtualDisplayCompatibility.VERIFIED -> "尚未完成虚拟屏自检"
                 !virtualDisplayEnabled -> "虚拟屏开关未开启"
                 else -> "准备中"
             }
-            ExperimentSectionCard(title = "本机虚拟屏") {
+            MultiDeviceSectionCard(title = "本机虚拟屏") {
                 ExperimentStatusRow("当前状态", vdStatusSummary)
                 if (activeRun != null) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(210.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(VirtualScreenPreviewShape)
+                            .background(VirtualScreenDarkBg)
+                            .border(0.5.dp, workspace.hairline.copy(alpha = 0.5f), VirtualScreenPreviewShape)
                             .clickable { navController.navigate(Screen.PhoneUseLive(activeRun.runId)) },
                     ) {
                         VirtualDisplayOperationPreviewThumbnail(
                             activeRun = activeRun,
-                            badgeText = "实时画面 · 点击全屏",
+                            badgeText = "",
+                            showBadge = false,
                         )
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp),
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.Black.copy(alpha = 0.62f),
+                            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.14f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(workspace.green),
+                                )
+                                Text(
+                                    text = "实时画面 · 点击全屏",
+                                    color = Color.White.copy(alpha = 0.94f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
-                    ExperimentActionRow {
-                        ExperimentActionButton("全屏查看", enabled = true, primary = true) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MultiDevicePillButton("全屏查看", enabled = true, primary = true) {
                             navController.navigate(Screen.PhoneUseLive(activeRun.runId))
                         }
-                        ExperimentActionButton("停止虚拟屏", enabled = true, danger = true) {
+                        MultiDevicePillButton("停止虚拟屏", enabled = true, danger = true) {
                             scope.launch { activeRun.emergencyStop() }
                         }
                     }
                 } else {
-                    ExperimentActionRow {
-                        ExperimentActionButton("虚拟屏设置", enabled = true, primary = !virtualDisplayReady) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MultiDevicePillButton("虚拟屏设置", enabled = true, primary = !virtualDisplayReady) {
                             navController.navigate(Screen.SettingPhoneUseDisplay)
                         }
                     }
@@ -790,9 +1129,13 @@ internal fun LocalDeviceMultiDeviceTab(
 
         // 3. Merged Local Permission Toggles Card (Contract §1)
         item("local_permissions") {
-            ExperimentSectionCard(title = "允许其他设备调用本机") {
+            MultiDeviceSectionCard(title = "允许其他设备调用本机") {
                 Text(
-                    text = "选择这台手机允许 Mac、iPhone 或云端使用的能力。",
+                    text = if (cloudConnected) {
+                        "选择这台手机允许 Mac、iPhone 或云端使用的能力。"
+                    } else {
+                        "连接 Amber 云端后，可在这里管理允许其他设备调用的本机能力。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = workspace.muted,
                 )
@@ -845,7 +1188,7 @@ internal fun LocalDeviceMultiDeviceTab(
                         if (checked && !virtualDisplayReady) {
                             feedback = when {
                                 !accessibilityReady -> "请先在系统设置中开启 Amber 无障碍服务，再开启虚拟屏协助" to true
-                                !bridgeReady -> "请先在「虚拟屏设置」中连接无线调试后再开启" to true
+                                !bridgeReady -> "请先在「虚拟屏设置」中开启无线调试后再开启" to true
                                 else -> "请先在「虚拟屏设置」中完成自检并开启虚拟屏" to true
                             }
                             if (!accessibilityReady) {
@@ -914,7 +1257,7 @@ internal fun LocalDeviceMultiDeviceTab(
                 }
                 if (!accessibilityReady) {
                     ExperimentDivider(startPadding = 0.dp)
-                    ExperimentActionButton("前往系统无障碍设置", enabled = true) {
+                    MultiDevicePillButton("前往系统无障碍设置", enabled = true) {
                         context.startActivity(
                             Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                         )
@@ -935,7 +1278,9 @@ private fun LocalCapabilitySwitchRow(
 ) {
     val workspace = workspaceColors()
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.55f),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -960,6 +1305,17 @@ private fun LocalCapabilitySwitchRow(
             onCheckedChange = onCheckedChange,
         )
     }
+}
+
+internal fun resolveHumanAppLabel(context: Context, packageName: String): String {
+    val trimmed = packageName.trim()
+    if (trimmed.isEmpty()) return ""
+    val rawLabel = runCatching {
+        val info = context.packageManager.getApplicationInfo(trimmed, 0)
+        context.packageManager.getApplicationLabel(info).toString().trim()
+    }.getOrNull()?.takeIf { it.isNotEmpty() && it != trimmed }
+    val formatted = formatDockedVirtualDisplayAppLabel(rawLabel, fallback = "")
+    return formatted.ifBlank { "" }
 }
 
 private fun humanDeviceCapabilityLabels(tools: List<String>): List<String> {

@@ -199,10 +199,14 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
                                     }
                                 },
                                 headlineContent = {
+                                    val appLabel = remember(activeRun.packageName, context) {
+                                        app.amber.feature.ui.pages.setting.resolveHumanAppLabel(context, activeRun.packageName)
+                                            .ifBlank { "虚拟屏应用" }
+                                    }
                                     Text(
                                         stringResource(
                                             R.string.setting_phone_use_vd_active_run_open,
-                                            activeRun.packageName,
+                                            appLabel,
                                         ),
                                     )
                                 },

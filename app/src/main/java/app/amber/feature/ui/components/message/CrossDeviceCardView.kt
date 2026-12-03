@@ -6,6 +6,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,15 +20,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,14 +37,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.core.net.toFile
 import androidx.core.net.toUri
@@ -56,6 +64,8 @@ import app.amber.feature.macgateway.CrossDeviceUnifiedContract
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
 import app.amber.feature.ui.components.richtext.ZoomableAsyncImage
+import app.amber.feature.ui.components.ui.ImagePreviewDialog
+import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.theme.LocalAmberTokens
 import com.composables.icons.lucide.ArrowRightLeft
@@ -63,9 +73,12 @@ import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.FileText
+import com.composables.icons.lucide.Laptop
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.MonitorSmartphone
+import com.composables.icons.lucide.ShieldAlert
 import com.composables.icons.lucide.ShieldCheck
+import com.composables.icons.lucide.X
 import java.io.File
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -74,7 +87,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
 /**
@@ -89,6 +101,18 @@ data class CrossDeviceCardActions(
 )
 
 val LocalCrossDeviceCardActions = compositionLocalOf { CrossDeviceCardActions() }
+
+private enum class CardBadgeTone {
+    NEUTRAL,
+    ACCENT,
+    SUCCESS,
+    WARNING,
+    DANGER,
+}
+
+private val ScreenViewportShape = RoundedCornerShape(10.dp)
+private val CardContainerShape = RoundedCornerShape(14.dp)
+private val ScreenViewportBg = Color(0xFF141416)
 
 @Composable
 fun CrossDeviceCardView(
@@ -111,6 +135,7 @@ private fun CrossDeviceScreenCard(
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalAmberTokens.current
+    val workspace = workspaceColors()
     val navController = LocalNavController.current
     val actions = LocalCrossDeviceCardActions.current
     val scope = rememberCoroutineScope()
@@ -119,69 +144,141 @@ private fun CrossDeviceScreenCard(
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val cacheVersion by VirtualDisplayLastFrameCache.version.collectAsStateWithLifecycle()
     val liveRun = liveSessionId?.let { activeRuns[it] }
-    val frozenBitmap = remember(liveSessionId, cacheVersion, liveRun == null) {
+    var lastLiveBitmap by remember(liveSessionId) { mutableStateOf<ImageBitmap?>(null) }
+    var showFrozenFullScreen by remember(card.cardId) { mutableStateOf(false) }
+    var showImageRefFullScreen by remember(card.cardId) { mutableStateOf(false) }
+
+    val cachedFrozenBitmap = remember(liveSessionId, cacheVersion, liveRun == null) {
         if (liveRun == null && !liveSessionId.isNullOrBlank()) {
             VirtualDisplayLastFrameCache.decodeImageBitmap(liveSessionId)
         } else null
     }
-    val statusBadge = when {
-        liveRun != null -> "实时画面"
-        !liveSessionId.isNullOrBlank() -> "已结束 · 最后一帧"
-        card.status == CrossDeviceUnifiedContract.CARD_STATUS_FAILED -> "获取失败"
-        else -> "屏幕快照"
+    // Always prioritize in-memory last frame for ended virtual-screen sessions so transitioning
+    // from live -> frozen stays on the exact same 220dp viewport with zero Coil/placeholder flash.
+    val frozenBitmap = if (liveRun == null && !liveSessionId.isNullOrBlank()) {
+        cachedFrozenBitmap ?: lastLiveBitmap
+    } else null
+
+    val (statusBadge, badgeTone) = when {
+        liveRun != null -> "实时画面" to CardBadgeTone.SUCCESS
+        !liveSessionId.isNullOrBlank() -> "已结束 · 最后一帧" to CardBadgeTone.NEUTRAL
+        card.status == CrossDeviceUnifiedContract.CARD_STATUS_FAILED -> "获取失败" to CardBadgeTone.DANGER
+        else -> "屏幕快照" to CardBadgeTone.ACCENT
     }
+    val hasPreviewableImage = liveRun == null && (frozenBitmap != null || !imageRef.isNullOrBlank())
 
     CardShell(
         icon = Lucide.MonitorSmartphone,
         title = card.title.ifBlank { "屏幕画面" },
         sourceLabel = card.sourceDeviceName.ifBlank { "本机" },
         statusBadge = statusBadge,
+        badgeTone = badgeTone,
+        showLiveDot = liveRun != null,
         modifier = modifier,
     ) {
-        if (liveRun != null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(220.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable { navController.navigate(Screen.PhoneUseLive(liveRun.runId)) },
-            ) {
-                VirtualDisplayOperationPreviewThumbnail(
-                    activeRun = liveRun,
-                    badgeText = "点击全屏查看",
-                )
+        when {
+            liveRun != null -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(ScreenViewportShape)
+                        .background(ScreenViewportBg)
+                        .border(0.5.dp, tokens.line2, ScreenViewportShape)
+                        .clickable { navController.navigate(Screen.PhoneUseLive(liveRun.runId)) },
+                ) {
+                    VirtualDisplayOperationPreviewThumbnail(
+                        activeRun = liveRun,
+                        badgeText = "",
+                        showBadge = false,
+                        onFrameBitmap = { lastLiveBitmap = it },
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color.Black.copy(alpha = 0.62f),
+                        border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.14f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(workspace.green),
+                            )
+                            Text(
+                                text = "实时 · 点击全屏",
+                                color = Color.White.copy(alpha = 0.94f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
-        } else if (frozenBitmap != null && imageRef.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(220.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF141416)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    bitmap = frozenBitmap,
-                    contentDescription = "虚拟屏最后一帧",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
+            frozenBitmap != null -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(ScreenViewportShape)
+                        .background(ScreenViewportBg)
+                        .border(0.5.dp, tokens.line2, ScreenViewportShape)
+                        .clickable { showFrozenFullScreen = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = frozenBitmap,
+                        contentDescription = "虚拟屏最后一帧",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
-        } else if (!imageRef.isNullOrBlank()) {
-            ZoomableAsyncImage(
-                model = imageRef,
-                contentDescription = card.title.ifBlank { "屏幕画面" },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 140.dp, max = 260.dp)
-                    .clip(RoundedCornerShape(12.dp)),
-            )
-        } else {
-            Text(
-                text = "画面已结束，点击下方「再看一次」重新获取",
-                color = tokens.ink3,
-                fontSize = 12.5.sp,
-            )
+            !imageRef.isNullOrBlank() -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(ScreenViewportShape)
+                        .background(ScreenViewportBg)
+                        .border(0.5.dp, tokens.line2, ScreenViewportShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ZoomableAsyncImage(
+                        model = imageRef,
+                        contentDescription = card.title.ifBlank { "屏幕画面" },
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+            else -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 84.dp)
+                        .clip(ScreenViewportShape)
+                        .background(tokens.surface2)
+                        .border(0.5.dp, tokens.line2, ScreenViewportShape)
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = "画面已结束，点击下方「再看一次」重新获取",
+                        color = tokens.ink3,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                    )
+                }
+            }
         }
 
         Row(
@@ -198,14 +295,102 @@ private fun CrossDeviceScreenCard(
                 CardPillButton(
                     label = "停止虚拟屏",
                     primary = false,
+                    danger = true,
                     onClick = { scope.launch { liveRun.emergencyStop() } },
                 )
             } else {
+                if (hasPreviewableImage) {
+                    CardPillButton(
+                        label = "查看大图",
+                        primary = false,
+                        onClick = {
+                            if (frozenBitmap != null) showFrozenFullScreen = true
+                            else showImageRefFullScreen = true
+                        },
+                    )
+                }
                 CardPillButton(
                     label = "再看一次",
                     primary = true,
                     onClick = { actions.onScreenRefresh(card) },
                 )
+            }
+        }
+    }
+
+    if (showFrozenFullScreen && frozenBitmap != null) {
+        FrozenBitmapPreviewDialog(
+            bitmap = frozenBitmap,
+            title = card.title.ifBlank { "屏幕画面" },
+            onDismiss = { showFrozenFullScreen = false },
+        )
+    }
+    if (showImageRefFullScreen && !imageRef.isNullOrBlank()) {
+        ImagePreviewDialog(images = listOf(imageRef)) {
+            showImageRefFullScreen = false
+        }
+    }
+}
+
+@Composable
+private fun FrozenBitmapPreviewDialog(
+    bitmap: ImageBitmap,
+    title: String,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.96f))
+                .clickable(onClick = onDismiss),
+        ) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = title,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 56.dp),
+            )
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = Color.White.copy(alpha = 0.16f),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Lucide.X,
+                            contentDescription = "关闭",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -226,12 +411,12 @@ private fun CrossDeviceResultCard(
     var expanded by remember(card.cardId) { mutableStateOf(false) }
     val hasExpandableDetail = detailText.isNotBlank() && detailText.trim() != summary.trim()
 
-    val statusBadge = when (card.status.lowercase()) {
-        CrossDeviceUnifiedContract.CARD_STATUS_RUNNING -> "执行中"
-        CrossDeviceUnifiedContract.CARD_STATUS_FAILED -> "未完成"
-        CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED -> "已过期"
-        CrossDeviceUnifiedContract.CARD_STATUS_PENDING -> "等待中"
-        else -> "已完成"
+    val (statusBadge, badgeTone) = when (card.status.lowercase()) {
+        CrossDeviceUnifiedContract.CARD_STATUS_RUNNING -> "执行中" to CardBadgeTone.ACCENT
+        CrossDeviceUnifiedContract.CARD_STATUS_FAILED -> "未完成" to CardBadgeTone.DANGER
+        CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED -> "已过期" to CardBadgeTone.NEUTRAL
+        CrossDeviceUnifiedContract.CARD_STATUS_PENDING -> "等待中" to CardBadgeTone.WARNING
+        else -> "已完成" to CardBadgeTone.SUCCESS
     }
 
     CardShell(
@@ -239,6 +424,7 @@ private fun CrossDeviceResultCard(
         title = card.title.ifBlank { "${targetLabel}执行结果" },
         sourceLabel = targetLabel,
         statusBadge = statusBadge,
+        badgeTone = badgeTone,
         modifier = modifier.animateContentSize(),
     ) {
         val visibleText = if (expanded && detailText.isNotBlank()) detailText else summary.ifBlank { detailText }
@@ -259,27 +445,35 @@ private fun CrossDeviceResultCard(
                     val localPath = att.str("localPath") ?: att.str("url")
                     val name = att.str("name") ?: "附件"
                     if (mime.startsWith("image/", ignoreCase = true) && !localPath.isNullOrBlank()) {
-                        ZoomableAsyncImage(
-                            model = localPath,
-                            contentDescription = name,
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 220.dp)
-                                .clip(RoundedCornerShape(10.dp)),
-                        )
+                                .heightIn(min = 120.dp, max = 210.dp)
+                                .clip(ScreenViewportShape)
+                                .background(ScreenViewportBg)
+                                .border(0.5.dp, tokens.line2, ScreenViewportShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ZoomableAsyncImage(
+                                model = localPath,
+                                contentDescription = name,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     } else if (!localPath.isNullOrBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = tokens.surface2,
-                            border = BorderStroke(0.5.dp, tokens.floatingOutline),
+                            border = BorderStroke(0.5.dp, tokens.line2),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable { openLocalFileUri(context, localPath, mime) },
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
                             ) {
                                 Icon(
                                     imageVector = Lucide.FileText,
@@ -305,7 +499,7 @@ private fun CrossDeviceResultCard(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable { expanded = !expanded }
-                    .padding(vertical = 2.dp),
+                    .padding(vertical = 3.dp, horizontal = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -340,19 +534,26 @@ private fun CrossDeviceFileCard(
     val sizeText = remember(sizeBytes) {
         if (sizeBytes > 0L) Formatter.formatShortFileSize(context, sizeBytes) else ""
     }
+    val metaLine = listOfNotNull(
+        humanMimeLabel(mimeType).takeIf { mimeType.isNotBlank() },
+        sizeText.takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
 
     CardShell(
         icon = Lucide.FileText,
         title = name,
         sourceLabel = card.sourceDeviceName.ifBlank { "跨设备文件" },
         statusBadge = sizeText.ifBlank { "文件" },
+        badgeTone = CardBadgeTone.NEUTRAL,
         modifier = modifier,
     ) {
-        if (mimeType.isNotBlank()) {
+        if (metaLine.isNotBlank()) {
             Text(
-                text = humanMimeLabel(mimeType),
+                text = metaLine,
                 color = tokens.ink3,
                 fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         Row(
@@ -380,6 +581,7 @@ private fun CrossDeviceApprovalCard(
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalAmberTokens.current
+    val workspace = workspaceColors()
     val actions = LocalCrossDeviceCardActions.current
     val actionSummary = card.payload.str("actionSummary") ?: card.title.ifBlank { "需要确认的操作" }
     val riskLevel = card.payload.str("riskLevel") ?: "L3"
@@ -396,12 +598,12 @@ private fun CrossDeviceApprovalCard(
     var confirmHighRisk by remember(card.cardId) { mutableStateOf(false) }
     var answerText by remember(card.cardId) { mutableStateOf("") }
 
-    val statusBadge = when (card.status.lowercase()) {
-        CrossDeviceUnifiedContract.CARD_STATUS_PENDING -> "待确认"
-        CrossDeviceUnifiedContract.CARD_STATUS_DONE -> "已处理"
-        CrossDeviceUnifiedContract.CARD_STATUS_FAILED -> "已拒绝"
-        CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED -> "已过期"
-        else -> "已更新"
+    val (statusBadge, badgeTone) = when (card.status.lowercase()) {
+        CrossDeviceUnifiedContract.CARD_STATUS_PENDING -> "待确认" to CardBadgeTone.WARNING
+        CrossDeviceUnifiedContract.CARD_STATUS_DONE -> "已处理" to CardBadgeTone.SUCCESS
+        CrossDeviceUnifiedContract.CARD_STATUS_FAILED -> "已拒绝" to CardBadgeTone.DANGER
+        CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED -> "已过期" to CardBadgeTone.NEUTRAL
+        else -> "已更新" to CardBadgeTone.NEUTRAL
     }
 
     CardShell(
@@ -409,6 +611,7 @@ private fun CrossDeviceApprovalCard(
         title = card.title.ifBlank { if (isAskUser) "来自 $sourceLabel 的提问" else "来自 $sourceLabel 的确认" },
         sourceLabel = sourceLabel,
         statusBadge = statusBadge,
+        badgeTone = badgeTone,
         modifier = modifier,
     ) {
         Text(
@@ -422,8 +625,8 @@ private fun CrossDeviceApprovalCard(
                 isAskUser && !mustApproveLocally -> {
                     if (options.isNotEmpty()) {
                         FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             options.take(4).forEach { option ->
                                 CardPillButton(
@@ -441,12 +644,11 @@ private fun CrossDeviceApprovalCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        OutlinedTextField(
+                        CompactCardTextField(
                             value = answerText,
                             onValueChange = { answerText = it },
+                            placeholder = "输入回复…",
                             modifier = Modifier.weight(1f),
-                            singleLine = true,
-                            placeholder = { Text("输入回复…", fontSize = 13.sp) },
                         )
                         CardPillButton(
                             label = "回复",
@@ -463,20 +665,59 @@ private fun CrossDeviceApprovalCard(
                     }
                 }
                 mustApproveLocally -> {
-                    Text(
-                        text = "请到 $sourceLabel 上处理",
-                        color = MaterialTheme.colorScheme.error,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = workspace.amberContainer,
+                        border = BorderStroke(0.5.dp, workspace.amber.copy(alpha = 0.28f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            Icon(
+                                imageVector = Lucide.Laptop,
+                                contentDescription = null,
+                                tint = workspace.amber,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = "请到 $sourceLabel 上处理",
+                                color = workspace.amber,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
                 }
                 else -> {
                     if (highRisk) {
-                        Text(
-                            text = if (confirmHighRisk) "再次点击后将进行生物识别确认" else "此操作风险较高，批准需本机生物识别确认",
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 12.sp,
-                        )
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = workspace.redContainer,
+                            border = BorderStroke(0.5.dp, workspace.red.copy(alpha = 0.28f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Lucide.ShieldAlert,
+                                    contentDescription = null,
+                                    tint = workspace.red,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = if (confirmHighRisk) "再次点击后将进行生物识别确认" else "此操作风险较高，批准需本机生物识别确认",
+                                    color = workspace.red,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CardPillButton(
@@ -493,6 +734,7 @@ private fun CrossDeviceApprovalCard(
                         CardPillButton(
                             label = "拒绝",
                             primary = false,
+                            danger = true,
                             onClick = {
                                 confirmHighRisk = false
                                 actions.onResolveApproval(card, CrossDeviceWave2Contract.DECISION_DENY, null)
@@ -520,6 +762,19 @@ private fun CrossDeviceHandoffCard(
     val isIncoming = direction.equals("in", ignoreCase = true)
     val isPending = card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_PENDING, ignoreCase = true)
 
+    val statusBadge = when {
+        card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true) -> "已过期"
+        messageCount > 0 -> "${messageCount} 条上下文"
+        isIncoming && isPending -> "可继续"
+        isIncoming -> "已接力"
+        else -> "已发出"
+    }
+    val badgeTone = when {
+        card.status.equals(CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED, ignoreCase = true) -> CardBadgeTone.NEUTRAL
+        isIncoming && isPending -> CardBadgeTone.ACCENT
+        else -> CardBadgeTone.SUCCESS
+    }
+
     CardShell(
         icon = Lucide.ArrowRightLeft,
         title = if (isIncoming) {
@@ -528,7 +783,8 @@ private fun CrossDeviceHandoffCard(
             card.title.ifBlank { "已交给 $targetDeviceName" }
         },
         sourceLabel = if (isIncoming) sourceLabel else targetDeviceName,
-        statusBadge = if (messageCount > 0) "${messageCount} 条上下文" else if (isIncoming) "可继续" else "已发出",
+        statusBadge = statusBadge,
+        badgeTone = badgeTone,
         modifier = modifier,
     ) {
         if (summary.isNotBlank()) {
@@ -554,6 +810,7 @@ private fun CrossDeviceHandoffCard(
                 text = "已交给 $targetDeviceName，可在对方设备上点击「继续」接着聊",
                 color = tokens.ink3,
                 fontSize = 12.sp,
+                lineHeight = 17.sp,
             )
         }
     }
@@ -565,17 +822,27 @@ private fun CardShell(
     title: String,
     sourceLabel: String,
     statusBadge: String,
+    badgeTone: CardBadgeTone = CardBadgeTone.NEUTRAL,
+    showLiveDot: Boolean = false,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
+    val workspace = workspaceColors()
+    val (badgeBg, badgeFg) = when (badgeTone) {
+        CardBadgeTone.ACCENT -> tokens.accent.copy(alpha = if (tokens.isDark) 0.20f else 0.12f) to tokens.accent
+        CardBadgeTone.SUCCESS -> workspace.green.copy(alpha = if (tokens.isDark) 0.20f else 0.12f) to workspace.green
+        CardBadgeTone.WARNING -> workspace.amber.copy(alpha = if (tokens.isDark) 0.20f else 0.13f) to workspace.amber
+        CardBadgeTone.DANGER -> workspace.red.copy(alpha = if (tokens.isDark) 0.20f else 0.12f) to workspace.red
+        CardBadgeTone.NEUTRAL -> tokens.surface2 to tokens.ink2
+    }
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .widthIn(max = 420.dp),
-        shape = RoundedCornerShape(16.dp),
+        shape = CardContainerShape,
         color = tokens.surface,
-        border = BorderStroke(0.75.dp, tokens.floatingOutline),
+        border = BorderStroke(0.75.dp, tokens.line2),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
     ) {
@@ -583,20 +850,31 @@ private fun CardShell(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = tokens.accent,
-                    modifier = Modifier.size(16.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
+                Surface(
+                    modifier = Modifier.size(30.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = tokens.accent.copy(alpha = if (tokens.isDark) 0.18f else 0.11f),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = tokens.accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
                     Text(
                         text = title,
                         color = tokens.ink,
@@ -618,15 +896,29 @@ private fun CardShell(
                 if (statusBadge.isNotBlank()) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = tokens.surface2,
+                        color = badgeBg,
                     ) {
-                        Text(
-                            text = statusBadge,
-                            color = tokens.ink2,
-                            fontSize = 11.sp,
+                        Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            maxLines = 1,
-                        )
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (showLiveDot) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(badgeFg),
+                                )
+                            }
+                            Text(
+                                text = statusBadge,
+                                color = badgeFg,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -636,29 +928,95 @@ private fun CardShell(
 }
 
 @Composable
+private fun CompactCardTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalAmberTokens.current
+    Box(
+        modifier = modifier
+            .heightIn(min = 38.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(tokens.surface2)
+            .border(0.75.dp, tokens.line2, RoundedCornerShape(11.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (value.isEmpty()) {
+            Text(
+                text = placeholder,
+                color = tokens.ink3,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(
+                color = tokens.ink,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+            ),
+            cursorBrush = SolidColor(tokens.accent),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
 private fun CardPillButton(
     label: String,
     primary: Boolean,
+    danger: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val tokens = LocalAmberTokens.current
+    val workspace = workspaceColors()
+    val primaryInk = if (tokens.accent.luminance() < 0.45f) Color.White else tokens.accentInk
+    val bgColor = when {
+        primary -> tokens.accent
+        danger -> workspace.redContainer
+        else -> tokens.surface2
+    }
+    val fgColor = when {
+        primary -> primaryInk
+        danger -> workspace.red
+        else -> tokens.ink
+    }
+    val border = when {
+        primary -> null
+        danger -> BorderStroke(0.5.dp, workspace.red.copy(alpha = 0.28f))
+        else -> BorderStroke(0.5.dp, tokens.line2)
+    }
     Surface(
         shape = RoundedCornerShape(999.dp),
-        color = if (primary) tokens.accent else tokens.surface2,
-        border = if (primary) null else BorderStroke(0.5.dp, tokens.floatingOutline),
+        color = bgColor,
+        border = border,
         modifier = Modifier
+            .alpha(if (enabled) 1f else 0.42f)
+            .heightIn(min = 34.dp)
             .clip(RoundedCornerShape(999.dp))
             .clickable(enabled = enabled, onClick = onClick),
     ) {
-        Text(
-            text = label,
-            color = if (primary) tokens.accentInk else tokens.ink,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            maxLines = 1,
-        )
+        Box(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                color = fgColor,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

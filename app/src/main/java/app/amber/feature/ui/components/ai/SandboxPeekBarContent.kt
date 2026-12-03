@@ -304,6 +304,7 @@ internal fun VirtualDisplayOperationPreviewThumbnail(
     badgeText: String,
     modifier: Modifier = Modifier,
     showBadge: Boolean = true,
+    onFrameBitmap: ((ImageBitmap) -> Unit)? = null,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var previewImage by remember(activeRun.runId) { mutableStateOf<ImageBitmap?>(null) }
@@ -318,27 +319,28 @@ internal fun VirtualDisplayOperationPreviewThumbnail(
         blankFrames?.collectAsStateWithLifecycle(initialValue = false)?.value == true
 
     LaunchedEffect(lifecycle, frameSource, isUnobservable) {
-        if (frameSource == null || isUnobservable) {
+        if (isUnobservable) {
             previewImage = null
             return@LaunchedEffect
         }
+        if (frameSource == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             var lastSequence = -1L
-            try {
-                while (isActive && !frameSource.isClosed) {
-                    val stats = frameSource.latestStats.value
-                    if (stats?.unobservable == true) {
-                        previewImage = null
-                    } else if (stats != null && stats.sequence != lastSequence) {
-                        previewImage = withContext(Dispatchers.Default) {
-                            frameSource.copyLatestBitmap()?.asImageBitmap()
-                        }
-                        lastSequence = stats.sequence
+            while (isActive && !frameSource.isClosed) {
+                val stats = frameSource.latestStats.value
+                if (stats?.unobservable == true) {
+                    previewImage = null
+                } else if (stats != null && stats.sequence != lastSequence) {
+                    val bitmap = withContext(Dispatchers.Default) {
+                        frameSource.copyLatestBitmap()?.asImageBitmap()
                     }
-                    delay(DOCKED_VD_FRAME_INTERVAL_MS)
+                    if (bitmap != null) {
+                        previewImage = bitmap
+                        onFrameBitmap?.invoke(bitmap)
+                    }
+                    lastSequence = stats.sequence
                 }
-            } finally {
-                previewImage = null
+                delay(DOCKED_VD_FRAME_INTERVAL_MS)
             }
         }
     }
