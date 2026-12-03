@@ -37,6 +37,7 @@ import {
   serializeHandoffWirePayload,
   buildHandoffContinuationConversation,
   normalizeCrossDeviceInboxResponse,
+  CrossDeviceInboxDeduper,
   normalizeCrossDeviceCallResponse,
   defaultCrossDeviceApiSupport,
   markCrossDeviceFeatureUnsupported,
@@ -554,4 +555,80 @@ test('§2.4 inbox normalization, L2 biometric vs L3 local-only approval, and 404
   });
   assert.equal(offlineResp?.status, 'failed');
   assert.equal(offlineResp?.error?.code, 'device_offline');
+});
+
+test('2026-12-03 changelog: inbox event-ID dedup across boundary-ms replays & handoff strict wire constraints', () => {
+  // 1. Intra-response + cross-poll boundary-ms replay dedup by event ID
+  const dedupedRaw = normalizeCrossDeviceInboxResponse({
+    now: 1_700_000_050_000,
+    approvals: [
+      { id: 'apr-dup', kind: 'tool_approval', toolName: 'git_push', detail: 'push', riskLevel: 'L2', highRisk: true, createdAtMs: 1_700_000_050_000 },
+      { id: 'apr-dup', kind: 'tool_approval', toolName: 'git_push', detail: 'push', riskLevel: 'L2', highRisk: true, createdAtMs: 1_700_000_050_000 },
+    ],
+    handoffs: [
+      { id: 'ho-dup', summary: '接力一次', sourceDeviceId: 'dev-1', sourceDeviceName: 'Mac', createdAtMs: 1_700_000_050_000, expiresAtMs: 1_700_000_950_000 },
+      { id: 'ho-dup', summary: '接力一次', sourceDeviceId: 'dev-1', sourceDeviceName: 'Mac', createdAtMs: 1_700_000_050_000, expiresAtMs: 1_700_000_950_000 },
+    ],
+    relayItems: [
+      { id: 'rel-dup', kind: 'file', sourceDeviceId: 'dev-1', sourceDeviceName: 'Mac', sourcePlatform: 'macos', mimeType: 'application/pdf', filename: 'a.pdf', byteSize: 100, createdAtMs: 1_700_000_050_000, expiresAtMs: 1_700_000_950_000 },
+      { id: 'rel-dup', kind: 'file', sourceDeviceId: 'dev-1', sourceDeviceName: 'Mac', sourcePlatform: 'macos', mimeType: 'application/pdf', filename: 'a.pdf', byteSize: 100, createdAtMs: 1_700_000_050_000, expiresAtMs: 1_700_000_950_000 },
+    ],
+    callReceipts: [
+      { callId: 'call-dup', targetDeviceId: 'dev-1', targetDeviceName: 'Mac', tool: 'mac_run_task', status: 'pending', result: null, error: null, createdAtMs: 1_700_000_050_000 },
+      { callId: 'call-dup', targetDeviceId: 'dev-1', targetDeviceName: 'Mac', tool: 'mac_run_task', status: 'pending', result: null, error: null, createdAtMs: 1_700_000_050_000 },
+    ],
+  }, 'cloud');
+  assert.equal(dedupedRaw.approvals.length, 1);
+  assert.equal(dedupedRaw.handoffs.length, 1);
+  assert.equal(dedupedRaw.relayItems.length, 1);
+  assert.equal(dedupedRaw.callReceipts.length, 1);
+
+  const deduper = new CrossDeviceInboxDeduper();
+  const first = deduper.filterNewEvents(dedupedRaw);
+  assert.equal(first.approvals.length, 1);
+  assert.equal(first.handoffs.length, 1);
+  assert.equal(first.relayItems.length, 1);
+  assert.equal(first.callReceipts.length, 1);
+
+  // Exact same millisecond replay on next poll is dropped completely
+  const replay = deduper.filterNewEvents(dedupedRaw);
+  assert.equal(replay.approvals.length, 0);
+  assert.equal(replay.handoffs.length, 0);
+  assert.equal(replay.relayItems.length, 0);
+  assert.equal(replay.callReceipts.length, 0);
+
+  // Same callId transitioning from pending -> completed IS delivered
+  const transitioned = deduper.filterNewEvents(normalizeCrossDeviceInboxResponse({
+    now: 1_700_000_055_000,
+    callReceipts: [
+      { callId: 'call-dup', targetDeviceId: 'dev-1', targetDeviceName: 'Mac', tool: 'mac_run_task', status: 'completed', result: { ok: true }, error: null, createdAtMs: 1_700_000_055_000 },
+    ],
+  }, 'cloud'));
+  assert.equal(transitioned.callReceipts.length, 1);
+  assert.equal(transitioned.callReceipts[0].status, 'completed');
+
+  // 2. Handoff wire serializer enforces summary <= 800, messages <= 30, role strictly user|assistant
+  const overlongSummary: string = '摘'.repeat(1200);
+  const mixedMessages = [
+    { role: 'system' as 'user', text: 'must drop system' },
+    { role: 'tool' as 'user', text: 'must drop tool' },
+    ...Array.from({ length: 35 }, (_v, idx: number) => ({
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text: `msg-${idx + 1}`,
+    })),
+  ];
+  const wireStr: string = serializeHandoffWirePayload({
+    host: 'cloud',
+    sourceDeviceName: 'Mate 70',
+    sourceConversationId: 'conv-x',
+    title: '测试',
+    summary: overlongSummary,
+    messages: mixedMessages,
+  });
+  const wire = JSON.parse(wireStr) as { summary: string; messages: Array<{ role: string; text: string }> };
+  assert.ok(wire.summary.length <= 800);
+  assert.equal(wire.messages.length, 30);
+  assert.ok(wire.messages.every((m) => m.role === 'user' || m.role === 'assistant'));
+  assert.equal(wire.messages[0].text, 'msg-6');
+  assert.equal(wire.messages[29].text, 'msg-35');
 });

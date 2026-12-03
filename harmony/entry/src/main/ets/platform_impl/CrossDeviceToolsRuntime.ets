@@ -217,6 +217,14 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         if (err instanceof MacGatewayError && (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501)) {
           markCrossDeviceApiFeatureUnsupported('deviceCalls');
         }
+        if (err instanceof MacGatewayError && err.statusCode === 429) {
+          return {
+            callId: '',
+            status: 'failed',
+            result: null,
+            error: { code: 'rate_limited', message: '跨设备调用过于频繁，请稍后再试。' },
+          };
+        }
         throw err;
       }
     },

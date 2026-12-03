@@ -144,35 +144,112 @@ export const normalizeCrossDeviceInboxResponse = (
     ? Math.floor(raw.now)
     : 0;
   const approvals: PendingApprovalItem[] = [];
+  const seenApprovals: Set<string> = new Set<string>();
   if (Array.isArray(raw.approvals)) {
     for (let i: number = 0; i < raw.approvals.length; i++) {
       const item: PendingApprovalItem | null = normalizePendingApprovalItem(raw.approvals[i], slot);
-      if (item !== null) approvals.push(item);
+      if (item !== null && !seenApprovals.has(item.id)) {
+        seenApprovals.add(item.id);
+        approvals.push(item);
+      }
     }
   }
   const handoffs: ConversationHandoffItem[] = [];
+  const seenHandoffs: Set<string> = new Set<string>();
   if (Array.isArray(raw.handoffs)) {
     for (let i: number = 0; i < raw.handoffs.length; i++) {
       const item: ConversationHandoffItem | null = normalizeConversationHandoffItem(raw.handoffs[i], slot);
-      if (item !== null) handoffs.push(item);
+      if (item !== null && !seenHandoffs.has(item.id)) {
+        seenHandoffs.add(item.id);
+        handoffs.push(item);
+      }
     }
   }
   const relayItems: AmberRelayItemMeta[] = [];
+  const seenRelays: Set<string> = new Set<string>();
   if (Array.isArray(raw.relayItems)) {
     for (let i: number = 0; i < raw.relayItems.length; i++) {
       const item: AmberRelayItemMeta | null = normalizeRelayItemMeta(raw.relayItems[i]);
-      if (item !== null) relayItems.push(item);
+      if (item !== null && !seenRelays.has(item.id)) {
+        seenRelays.add(item.id);
+        relayItems.push(item);
+      }
     }
   }
   const callReceipts: CrossDeviceCallReceipt[] = [];
+  const seenCalls: Set<string> = new Set<string>();
   if (Array.isArray(raw.callReceipts)) {
     for (let i: number = 0; i < raw.callReceipts.length; i++) {
       const item: CrossDeviceCallReceipt | null = normalizeCrossDeviceCallReceipt(raw.callReceipts[i]);
-      if (item !== null) callReceipts.push(item);
+      const dedupeKey: string = item !== null ? `${item.callId}:${item.status}` : '';
+      if (item !== null && !seenCalls.has(dedupeKey)) {
+        seenCalls.add(dedupeKey);
+        callReceipts.push(item);
+      }
     }
   }
   return { now, approvals, handoffs, relayItems, callReceipts };
 };
+
+/**
+ * 按事件 ID 跨轮询去重：云端 /v2/cross-device/inbox 会重放游标所在那一毫秒内的事件，
+ * 客户端据此丢弃已处理过的重复事件，同时允许同一 callId 的状态跃迁（pending -> completed/failed）。
+ */
+export class CrossDeviceInboxDeduper {
+  private maxEntries: number;
+  private seenKeys: string[] = [];
+  private seenSet: Set<string> = new Set<string>();
+
+  constructor(maxEntries: number = 512) {
+    this.maxEntries = Math.max(32, Math.floor(maxEntries));
+  }
+
+  reset(): void {
+    this.seenKeys = [];
+    this.seenSet.clear();
+  }
+
+  private remember(key: string): boolean {
+    if (this.seenSet.has(key)) return false;
+    this.seenSet.add(key);
+    this.seenKeys.push(key);
+    while (this.seenKeys.length > this.maxEntries) {
+      const oldest: string | undefined = this.seenKeys.shift();
+      if (oldest !== undefined) this.seenSet.delete(oldest);
+    }
+    return true;
+  }
+
+  filterNewEvents(inbox: CrossDeviceInboxResponse): CrossDeviceInboxResponse {
+    const approvals: PendingApprovalItem[] = [];
+    for (let i: number = 0; i < inbox.approvals.length; i++) {
+      const a: PendingApprovalItem = inbox.approvals[i];
+      if (this.remember(`approval:${a.id}`)) approvals.push(a);
+    }
+    const handoffs: ConversationHandoffItem[] = [];
+    for (let i: number = 0; i < inbox.handoffs.length; i++) {
+      const h: ConversationHandoffItem = inbox.handoffs[i];
+      if (this.remember(`handoff:${h.id}`)) handoffs.push(h);
+    }
+    const relayItems: AmberRelayItemMeta[] = [];
+    for (let i: number = 0; i < inbox.relayItems.length; i++) {
+      const r: AmberRelayItemMeta = inbox.relayItems[i];
+      if (this.remember(`relay:${r.id}`)) relayItems.push(r);
+    }
+    const callReceipts: CrossDeviceCallReceipt[] = [];
+    for (let i: number = 0; i < inbox.callReceipts.length; i++) {
+      const c: CrossDeviceCallReceipt = inbox.callReceipts[i];
+      if (this.remember(`call:${c.callId}:${c.status}`)) callReceipts.push(c);
+    }
+    return {
+      now: inbox.now,
+      approvals,
+      handoffs,
+      relayItems,
+      callReceipts,
+    };
+  }
+}
 
 // ── 404 兼容降级状态模型（云端旧版本返回 404 时隐藏对应按钮、不报错） ──
 

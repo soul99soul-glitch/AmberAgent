@@ -2002,6 +2002,7 @@ export type {
 
 export {
   normalizeCrossDeviceCallResponse, normalizeCrossDeviceCallReceipt, normalizeCrossDeviceInboxResponse,
+  CrossDeviceInboxDeduper,
   defaultCrossDeviceApiSupport, isCrossDeviceEndpointUnsupportedStatus, markCrossDeviceFeatureUnsupported,
   deviceSupportsScreenPeek, deviceSupportsSendFile, deviceSupportsHandoff,
   humanCapabilityLabel, humanPlatformLabel, buildRecentCrossDeviceActivities,

@@ -368,10 +368,23 @@ export const serializeHandoffWirePayload = (
   req: ConversationHandoffCreateRequest,
   fallbackDeviceName: string = '鸿蒙设备',
 ): string => {
-  const srcMessages: HandoffRecentMessage[] = (req.messages ?? req.recentMessages ?? []).slice();
-  const kept: HandoffRecentMessage[] = srcMessages.length > HANDOFF_MAX_RECENT_MESSAGES
-    ? srcMessages.slice(srcMessages.length - HANDOFF_MAX_RECENT_MESSAGES)
-    : srcMessages;
+  const rawMessages: HandoffRecentMessage[] = req.messages ?? req.recentMessages ?? [];
+  // 严格保证 role 只能是 user 或 assistant，最多 30 条（保留最新）
+  const validMessages: HandoffRecentMessage[] = [];
+  for (let i: number = 0; i < rawMessages.length; i++) {
+    const m: HandoffRecentMessage = rawMessages[i];
+    const roleLower: string = typeof m.role === 'string' ? m.role.trim().toLowerCase() : '';
+    if (roleLower !== 'user' && roleLower !== 'assistant') continue;
+    const role: 'user' | 'assistant' = roleLower;
+    const entry: HandoffRecentMessage = { role, text: m.text };
+    if (m.attachments !== undefined && m.attachments.length > 0) {
+      entry.attachments = m.attachments.slice();
+    }
+    validMessages.push(entry);
+  }
+  const kept: HandoffRecentMessage[] = validMessages.length > HANDOFF_MAX_RECENT_MESSAGES
+    ? validMessages.slice(validMessages.length - HANDOFF_MAX_RECENT_MESSAGES)
+    : validMessages;
 
   const buildObj = (msgs: HandoffRecentMessage[]): JsonObject => {
     const obj: JsonObject = {

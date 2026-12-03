@@ -242,6 +242,7 @@ import {
   makeApprovalCrossDeviceCard, makeFileCrossDeviceCard, makeHandoffCrossDeviceCard, makeResultCrossDeviceCard,
   readApprovalCardPayload, readFileCardPayload, readHandoffCardPayload, readScreenCardPayload,
   updateCrossDeviceCardStatus, upsertCrossDeviceCardInConversation, findCrossDeviceCardInConversation,
+  CrossDeviceInboxDeduper,
 } from '@amber/chat-domain';
 import {
   fetchCrossDeviceInbox,
@@ -392,6 +393,7 @@ struct ChatPage {
   private crossDeviceRefreshInFlight: boolean = false;
   private crossDevicePollEpoch: number = 0;
   private crossDeviceInboxSinceMs: number = 0;
+  private crossDeviceInboxDeduper: CrossDeviceInboxDeduper = new CrossDeviceInboxDeduper();
   private handoffBusy: boolean = false;
   @State private busyCloudCardKey: string = '';
   @State private busyCloudCardAction: string = '';
@@ -570,9 +572,10 @@ struct ChatPage {
     const epoch: number = this.crossDevicePollEpoch;
     const kv = getChatKvStore();
     const since: number | undefined = this.crossDeviceInboxSinceMs > 0 ? this.crossDeviceInboxSinceMs : undefined;
-    fetchCrossDeviceInbox(since, kv).then(async (res: CrossDeviceInboxPollResult): Promise<void> => {
+    fetchCrossDeviceInbox(since, kv).then(async (rawRes: CrossDeviceInboxPollResult): Promise<void> => {
       if (epoch !== this.crossDevicePollEpoch || !this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
-      if (res.now > 0) this.crossDeviceInboxSinceMs = Math.max(this.crossDeviceInboxSinceMs, res.now);
+      if (rawRes.now > 0) this.crossDeviceInboxSinceMs = Math.max(this.crossDeviceInboxSinceMs, rawRes.now);
+      const res = this.crossDeviceInboxDeduper.filterNewEvents(rawRes);
       const cards: UIMessagePartCrossDeviceCard[] = [];
       const modelIds: (string | null)[] = [];
 
