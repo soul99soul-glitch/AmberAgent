@@ -526,7 +526,7 @@
   <string name="setting_page_agent_execution">실행 및 표시</string>
   <string name="setting_page_tts">Text-to-Speech</string>
   <string name="setting_page_tts_desc">System TTS preview, speech rate, and stop</string>
-  <string name="setting_page_agent_permissions">권한 및 승인</string>
+  <string name="setting_page_agent_permissions">연결 및 권한</string>
   <string name="setting_page_experimental_features">실험 기능</string>
   <string name="setting_page_advanced_features">Advanced Features</string>
   <string name="setting_page_webmount">WebMount</string>
@@ -871,7 +871,7 @@
   <string name="setting_page_agent_generation_retry_count_value">%1$d회</string>
   <string name="setting_page_agent_generation_keepalive">백그라운드 연결 유지</string>
   <string name="setting_page_agent_generation_keepalive_desc">Amber가 생성하는 동안 포그라운드 알림을 사용합니다.</string>
-  <string name="setting_agent_permissions_page_title">권한 및 승인</string>
+  <string name="setting_agent_permissions_page_title">연결 및 권한</string>
   <string name="setting_agent_permissions_access_section">시스템 액세스</string>
   <string name="setting_agent_permissions_approval_section">승인 정책</string>
   <string name="setting_experimental_page_title">실험적 기능</string>
@@ -1932,7 +1932,7 @@
   <string name="setting_capability_permissions_risk_sensitive">민감</string>
   <string name="setting_capability_permissions_title">Capability 권한</string>
   <string name="setting_capability_permissions_tool_decision">%1$s · %2$s</string>
-  <string name="setting_capability_permissions_unmapped">매핑되지 않음</string>
+  <string name="setting_capability_permissions_unmapped">기타 작업</string>
   <string name="setting_experimental_mini_apps_desc">Amber가 가벼운 HTML 도구를 생성하고 저장하고 실행하도록 합니다</string>
   <string name="setting_model_page_daydream_model_desc">백그라운드에서 메모리를 정리, 병합 및 검토하는 데 사용됩니다. 추론 성능이 더 높은 모델을 권장합니다.</string>
   <string name="setting_model_page_daydream_model_title">Daydream 모델</string>

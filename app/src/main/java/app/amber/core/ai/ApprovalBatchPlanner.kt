@@ -7,10 +7,10 @@ import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.jev.JevApprovalTriage
 import app.amber.core.jev.JevAutoApprovalGate
+import app.amber.core.jev.hasSmartRiskHold
 import app.amber.feature.runtime.PermissionDecision
 import app.amber.feature.runtime.PermissionDecisionAction
 import app.amber.feature.runtime.ToolInvocationContext
-import app.amber.feature.runtime.requiresIndividualScreenApproval
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -51,6 +51,7 @@ internal class ApprovalBatchPlanner(
     private val runId: String?,
     private val autoApprovalGate: JevAutoApprovalGate?,
     private val approvalTriage: JevApprovalTriage? = null,
+    private val smartRiskReviewEnabled: Boolean = false,
     private val resolveDecision: (Tool?, UIMessagePart.Tool) -> PermissionDecision,
     private val captureTarget: suspend (UIMessagePart.Tool) -> UIMessagePart.Tool = { it },
 ) {
@@ -81,8 +82,9 @@ internal class ApprovalBatchPlanner(
                 initialPendingToolCallIds.isNotEmpty() &&
                 waitingTools.isNotEmpty() &&
                 waitingTools.all { it.toolCallId in initialPendingToolCallIds } &&
-                // Re-evaluate direct calls under current policy; nested recipe checkpoints retain their own approval.
-                waitingTools.none { jevTightened(it) || (it.toolName.startsWith("recipe_") && it.requiresIndividualScreenApproval()) }
+                // In full-autonomous mode, nested recipe screen steps follow the unified L2 policy
+                // instead of forcing per-step prompts. Only active opt-in Smart Risk Review holds remain pinned.
+                waitingTools.none { smartRiskReviewEnabled && hasSmartRiskHold(it.metadata) }
         val autoToolsToRecheck = buildList {
             if (pendingTools.isNotEmpty()) addAll(deferredAutoTools)
             if (canReleaseAllWaitingToolsWithHighRisk) {
@@ -92,13 +94,18 @@ internal class ApprovalBatchPlanner(
         }.distinctBy { it.toolCallId }
         val recheckedAutoTools = autoToolsToRecheck.map { tool ->
             // Recheck a transient Auto copy; never invent a user Approved state.
-            val autoTool = tool.copy(approvalState = ToolApprovalState.Auto)
+            val autoTool = tool.copy(
+                approvalState = ToolApprovalState.Auto,
+                metadata = if (smartRiskReviewEnabled) tool.metadata else tool.metadata?.let {
+                    JsonObject(it - JevAutoApprovalGate.METADATA_KEY - JevApprovalTriage.METADATA_KEY)
+                },
+            )
             val decision = resolveDecision(toolDefinitions[tool.toolName], autoTool)
             val escalation = autoApprovalEscalation(autoTool, decision, recentUserTexts)
             val afterGate = if (escalation.isEmpty()) {
-                tool to decision
+                autoTool to decision
             } else {
-                tool.copy(metadata = escalationMetadata(tool.metadata, escalation)) to
+                autoTool.copy(metadata = escalationMetadata(autoTool.metadata, escalation)) to
                     decision.copy(action = PermissionDecisionAction.ASK)
             }
             val triage = runTriage(afterGate.first, afterGate.second, recentUserTexts)
@@ -207,6 +214,7 @@ internal class ApprovalBatchPlanner(
         decision: PermissionDecision,
         recentUserTexts: List<String>,
     ): List<JevAutoApprovalGate.Risk> = if (
+        smartRiskReviewEnabled &&
         autoApprovalGate != null &&
         tool.approvalState == ToolApprovalState.Auto &&
         decision.action == PermissionDecisionAction.ALLOW &&
@@ -229,6 +237,7 @@ internal class ApprovalBatchPlanner(
         decision: PermissionDecision,
         recentUserTexts: List<String>,
     ): JevApprovalTriage.Result? {
+        if (!smartRiskReviewEnabled) return null
         val gate = approvalTriage ?: return null
         val original = when {
             decision.action == PermissionDecisionAction.DENY -> JevApprovalTriage.Posture.DENY
@@ -245,10 +254,6 @@ internal class ApprovalBatchPlanner(
         )
         return result.takeIf { it.writeMetadata }
     }
-
-    private fun jevTightened(tool: UIMessagePart.Tool): Boolean =
-        tool.metadata?.containsKey(JevAutoApprovalGate.METADATA_KEY) == true ||
-            tool.metadata?.containsKey(JevApprovalTriage.METADATA_KEY) == true
 
     private fun triageMetadata(
         metadata: JsonObject?,

@@ -185,6 +185,7 @@ class DefaultRunKernel(
             runId = runId,
             autoApprovalGate = autoApprovalGate,
             approvalTriage = approvalTriage,
+            smartRiskReviewEnabled = session.smartRiskReviewEnabled,
             captureTarget = { toolDispatcher.captureApprovalTarget(it, runId) },
             resolveDecision = { toolDef, tool ->
                 toolDispatcher.resolveDecision(

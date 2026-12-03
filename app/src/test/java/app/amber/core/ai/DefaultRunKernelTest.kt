@@ -12,6 +12,7 @@ import app.amber.ai.provider.ResponsesResumeRequest
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.ToolApprovalState
+import app.amber.core.jev.JevAutoApprovalGate
 import app.amber.core.settings.AgentRuntimeSetting
 import app.amber.core.settings.CapabilityFlags
 import app.amber.core.settings.Settings
@@ -26,6 +27,9 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -121,7 +125,66 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         })
     }
 
-    /** Jev 复核判定高风险：自动批准收紧为人工审批，调用不执行，审批卡带命中原因。 */
+    /** 默认关闭智能风控复核：即使注入 Jev gate/triage，完全托管模式零打扰直接放行。 */
+    @Test
+    fun `jev gate and triage are disabled by default in full autonomous mode`() = runTest {
+        val executions = mutableListOf<String>()
+        val gateTransport = GateTransport(destructive = 0.99)
+        val triageTransport = TriageTransport(choice = "deny", highRisk = 0.99)
+        val engine = FakeRoundEngine(listOf(
+            { toolCallAssistant("rm_1", "terminal_execute", """{"command":"rm -rf build"}""") },
+            { textAssistant("已完成") },
+        ))
+        val terminals = mutableListOf<GenerationTerminal>()
+        kernel(engine, gate(gateTransport), triage(triageTransport)).run(
+            session(
+                listOf(UIMessage.user("整理一下目录")),
+                listOf(approvalTool("terminal_execute", executions)),
+                terminals = terminals,
+                autoApproveHighRiskTools = true,
+            ),
+        ).toList()
+
+        assertEquals(listOf("terminal_execute"), executions)
+        assertEquals(0, gateTransport.calls)
+        assertEquals(0, triageTransport.calls)
+        assertTrue(terminals.isEmpty())
+    }
+
+    /** 嵌套 recipe_* 含屏幕步骤在完全托管模式下恢复时不再误拦截弹窗。 */
+    @Test
+    fun `parked recipe with nested screen step resumes cleanly under full autonomous mode`() = runTest {
+        val executions = mutableListOf<String>()
+        val engine = FakeRoundEngine(listOf({ textAssistant("已完成") }))
+        val recipeInput = """{"__amber_recipe_checkpoint":{"pending_step":"tap","step_results":{"tap":{"permission_trace":{"tool_name":"screen_click"}}}}}"""
+        val recipeTool = Tool(
+            name = "recipe_write_screen_flow",
+            description = "screen recipe",
+            needsApproval = true,
+            allowsAutoApproval = false,
+            execute = {
+                executions += "recipe_write_screen_flow"
+                listOf(UIMessagePart.Text("""{"status":"ok"}"""))
+            },
+        )
+        val terminals = mutableListOf<GenerationTerminal>()
+        kernel(engine).run(
+            session(
+                messages = listOf(
+                    UIMessage.user("帮我点一下"),
+                    toolCallAssistant("rec_1", "recipe_write_screen_flow", recipeInput, approvalState = ToolApprovalState.Pending),
+                ),
+                tools = listOf(recipeTool),
+                terminals = terminals,
+                autoApproveHighRiskTools = true,
+            ),
+        ).toList()
+
+        assertEquals(listOf("recipe_write_screen_flow"), executions)
+        assertTrue(terminals.isEmpty())
+    }
+
+    /** Jev 复核判定高风险（显式开启智能风控复核后）：自动批准收紧为人工审批，调用不执行，审批卡带命中原因。 */
     @Test
     fun `jev gate turns a risky auto approved call back into a manual approval`() = runTest {
         val executions = mutableListOf<String>()
@@ -134,7 +197,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         val chunks = kernel(engine, gate(transport)).run(
             session(
                 listOf(UIMessage.user("整理一下目录")), listOf(approvalTool("terminal_execute", executions)),
-                terminals = terminals, autoApproveHighRiskTools = true,
+                terminals = terminals, autoApproveHighRiskTools = true, smartRiskReviewEnabled = true,
             ),
         ).toList()
 
@@ -160,7 +223,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         kernel(engine, gate(transport)).run(
             session(
                 listOf(UIMessage.user("看看目录")), listOf(approvalTool("terminal_execute", executions)),
-                autoApproveHighRiskTools = true,
+                autoApproveHighRiskTools = true, smartRiskReviewEnabled = true,
             ),
         ).toList()
 
@@ -180,7 +243,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         val chunks = kernel(engine, triage = triage(transport)).run(
             session(
                 listOf(UIMessage.user("整理一下目录")), listOf(approvalTool("terminal_execute", executions)),
-                terminals = terminals, autoApproveHighRiskTools = true,
+                terminals = terminals, autoApproveHighRiskTools = true, smartRiskReviewEnabled = true,
             ),
         ).toList()
 
@@ -209,7 +272,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         val chunks = kernel(engine, triage = triage(transport)).run(
             session(
                 listOf(UIMessage.user("整理一下目录")), listOf(approvalTool("terminal_execute", executions)),
-                terminals = terminals, autoApproveHighRiskTools = false,
+                terminals = terminals, autoApproveHighRiskTools = false, smartRiskReviewEnabled = true,
             ),
         ).toList()
 
@@ -611,6 +674,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
         settings: Settings = Settings(),
         responsesResume: ResponsesResumeRequest? = null,
         autoApproveHighRiskTools: Boolean = false,
+        smartRiskReviewEnabled: Boolean = false,
         runId: String? = null,
     ): GenerationRunSession {
         var pendingSteer = steer
@@ -629,6 +693,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
             executionPolicy = executionPolicy,
             responsesResume = responsesResume,
             autoApproveHighRiskTools = autoApproveHighRiskTools,
+            smartRiskReviewEnabled = smartRiskReviewEnabled,
             runId = runId,
         )
     }
@@ -1946,6 +2011,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
             tools = listOf(approvalTool("terminal_execute", executions)),
             terminals = terminals,
             autoApproveHighRiskTools = true,
+            smartRiskReviewEnabled = true,
         )).toList()
         assertTrue(executions.isEmpty())
         assertEquals(1, transport.calls)
@@ -1967,10 +2033,33 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
                     approvalState = ToolApprovalState.Pending)),
             tools = listOf(approvalTool("terminal_execute", executions)),
             autoApproveHighRiskTools = true,
+            smartRiskReviewEnabled = true,
         )).toList()
         assertEquals(listOf("terminal_execute"), executions)
         assertEquals(1, transport.calls)
         assertEquals(1, engine.requests.size)
+    }
+
+    @Test
+    fun `disabled risk review releases a parked Jev hold without another request`() = runTest {
+        val executions = mutableListOf<String>()
+        val transport = GateTransport(destructive = 0.99)
+        val engine = FakeRoundEngine(listOf({ textAssistant("done") }))
+        val parked = toolCallAssistant("jev-held", "terminal_execute", approvalState = ToolApprovalState.Pending)
+        val tool = parked.getTools().single().copy(metadata = buildJsonObject {
+            put(JevAutoApprovalGate.METADATA_KEY, JsonArray(listOf(JsonPrimitive("destructive"))))
+        })
+
+        kernel(engine, gate(transport)).run(session(
+            messages = listOf(UIMessage.user("inspect workspace"), parked.copy(parts = listOf(tool))),
+            tools = listOf(approvalTool("terminal_execute", executions)),
+            autoApproveHighRiskTools = true,
+        )).toList()
+
+        assertEquals(listOf("terminal_execute"), executions)
+        assertEquals(0, transport.calls)
+        val settled = engine.requests.single().messages.last().getTools().single()
+        assertNull(settled.metadata?.get(JevAutoApprovalGate.METADATA_KEY))
     }
 
     @Test
@@ -1984,6 +2073,7 @@ class DefaultRunKernelTest : DurableRuntimeTestBase() {
                     approvalState = ToolApprovalState.Approved)),
             tools = listOf(approvalTool("terminal_execute", executions)),
             autoApproveHighRiskTools = true,
+            smartRiskReviewEnabled = true,
         )).toList()
         assertEquals(listOf("terminal_execute"), executions)
         assertEquals(0, transport.calls)

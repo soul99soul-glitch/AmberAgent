@@ -34,6 +34,7 @@ import app.amber.feature.tools.invocationPolicy
 import app.amber.feature.tools.isAccessibilityL3ActionTool
 
 internal const val SCREEN_TARGET_PACKAGE = "accessibility_target_app"
+internal const val SCREEN_TARGET_CONTROL_ID = "virtual_control_id"
 
 /** Present only while dispatching an authorized screen_run_goal. Never taken from model input. */
 internal object ApprovedScreenGoal : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
@@ -109,8 +110,8 @@ class AgentToolDispatcher(
         val display = app.amber.feature.tools.SharedScreenDisplays.get(runId)
         val activePackage = display?.live?.packageName ?: activeScreenPackage()
         val metadata = sshCaptured.metadata.orEmpty().toMutableMap()
-        metadata.remove("virtual_control_id")
-        if (display != null) metadata["virtual_control_id"] = JsonPrimitive(display.live.controlId)
+        metadata.remove(SCREEN_TARGET_CONTROL_ID)
+        if (display != null) metadata[SCREEN_TARGET_CONTROL_ID] = JsonPrimitive(display.live.controlId)
         // Only the service's observation can identify the foreground app for an implicit action.
         if (activePackage.isNullOrEmpty()) metadata.remove(SCREEN_TARGET_PACKAGE)
         else metadata[SCREEN_TARGET_PACKAGE] = JsonPrimitive(activePackage)
@@ -375,7 +376,7 @@ class AgentToolDispatcher(
 
             is ToolApprovalState.Pending -> null
 
-            else -> if (decision.action == PermissionDecisionAction.ASK && isAccessibilityL3ActionTool(tool.toolName)) {
+            else -> if (decision.action == PermissionDecisionAction.ASK) {
                 tracedTool.copy(approvalState = ToolApprovalState.Pending)
             } else if (decision.action == PermissionDecisionAction.DENY) {
                 recordDeniedEffect(ledgerContext, tool)
@@ -462,7 +463,7 @@ class AgentToolDispatcher(
     private suspend fun isApprovedScreenTargetCurrent(tool: UIMessagePart.Tool, runId: String?): Boolean {
         val expected = (tool.metadata?.get(SCREEN_TARGET_PACKAGE) as? JsonPrimitive)?.contentOrNull ?: return false
         val display = app.amber.feature.tools.SharedScreenDisplays.get(runId)
-        val controlId = (tool.metadata?.get("virtual_control_id") as? JsonPrimitive)?.content
+        val controlId = (tool.metadata?.get(SCREEN_TARGET_CONTROL_ID) as? JsonPrimitive)?.content
         if (display != null || controlId != null) return display != null &&
             controlId == display.live.controlId && expected == display.live.packageName
         return expected == activeScreenPackage()

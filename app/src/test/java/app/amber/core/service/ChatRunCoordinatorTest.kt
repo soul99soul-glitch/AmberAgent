@@ -83,6 +83,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -133,8 +134,13 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
             val runId = fixture.runner.handles.single().runId
             val anchor = fixture.store.getConversationFlow(target).value.messageNodes.single()
             val pending = UIMessagePart.Tool(
-                "relay-call", "file_write", "{}", approvalState = ToolApprovalState.Pending,
-                metadata = buildJsonObject { put("run_id", runId.value) },
+                "relay-call", "subagent_start", "{}", approvalState = ToolApprovalState.Pending,
+                metadata = buildJsonObject {
+                    put("run_id", runId.value)
+                    putJsonObject("permission_trace") {
+                        putJsonObject("policy") { put("approval_tier", "l1") }
+                    }
+                },
             )
             val toolMessage = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(pending))
             fixture.store.appendUserNode(target, MessageNode.of(toolMessage))

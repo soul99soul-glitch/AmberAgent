@@ -5,13 +5,13 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.tools.ToolInvocationPolicy
+import app.amber.feature.tools.ToolApprovalTier
 import app.amber.feature.tools.ToolRisk
 import app.amber.feature.tools.capability
 import app.amber.feature.tools.invocationPolicy
@@ -19,6 +19,7 @@ import app.amber.feature.tools.Capability
 import app.amber.feature.tools.CapabilityPolicy
 import app.amber.feature.tools.isAccessibilityL3ActionTool
 import app.amber.core.ai.tools.TOOL_THEME_PACK_IMPORT
+import app.amber.core.localization.PermissionDisplayLocalizer
 import app.amber.core.utils.JsonInstant
 import app.amber.agent.R
 import java.util.UUID
@@ -83,6 +84,7 @@ data class PermissionDecisionTrace(
                 put("category", policy.category)
                 put("risk", policy.risk.name.lowercase())
                 put("risk_level", policy.riskLevel)
+                put("approval_tier", policy.approvalTier.name.lowercase())
                 put("mutates", policy.mutates)
                 put("needs_approval", policy.needsApproval)
                 put("auto_approvable", policy.autoApprovable)
@@ -178,7 +180,7 @@ data class PermissionDecisionStrings(
             themePackPreview = context.getString(R.string.permission_decision_reason_theme_pack_preview),
             askUser = context.getString(R.string.permission_decision_reason_ask_user),
             capabilityPolicyBlocked = { capability ->
-                context.getString(R.string.permission_decision_reason_capability_policy_blocked, capability)
+                context.getString(R.string.permission_decision_reason_capability_policy_blocked, context.capabilityLabel(capability))
             },
             bothAutoApproval = context.getString(R.string.permission_decision_reason_both_auto_approval),
             alwaysAsk = context.getString(R.string.permission_decision_reason_always_ask),
@@ -194,16 +196,16 @@ data class PermissionDecisionStrings(
             globalAuto = context.getString(R.string.permission_decision_reason_global_auto),
             requiresApproval = context.getString(R.string.permission_decision_reason_requires_approval),
             capabilityDisabled = { capability, scope ->
-                context.getString(R.string.permission_decision_reason_capability_disabled, capability, scope)
+                context.getString(R.string.permission_decision_reason_capability_disabled, context.capabilityLabel(capability), scope)
             },
             capabilityAsk = { capability, scope ->
-                context.getString(R.string.permission_decision_reason_capability_ask, capability, scope)
+                context.getString(R.string.permission_decision_reason_capability_ask, context.capabilityLabel(capability), scope)
             },
             capabilityAutoMandatory = { capability, scope ->
-                context.getString(R.string.permission_decision_reason_capability_auto_mandatory, capability, scope)
+                context.getString(R.string.permission_decision_reason_capability_auto_mandatory, context.capabilityLabel(capability), scope)
             },
             capabilityAutoHighRisk = { capability, scope ->
-                context.getString(R.string.permission_decision_reason_capability_auto_high_risk, capability, scope)
+                context.getString(R.string.permission_decision_reason_capability_auto_high_risk, context.capabilityLabel(capability), scope)
             },
             scope = { scope ->
                 val resId = when (scope) {
@@ -218,6 +220,9 @@ data class PermissionDecisionStrings(
         )
     }
 }
+
+private fun Context.capabilityLabel(id: String): String =
+    Capability.byId(id)?.let { PermissionDisplayLocalizer.capabilityLabel(this, it) } ?: id
 
 class PermissionDecisionResolver(
     private val appContext: Context? = null,
@@ -268,20 +273,8 @@ class PermissionDecisionResolver(
             )
         }
         var policy = toolDef.invocationPolicy(tool.input)
-        // MCP calls target an external server whose side effects are not
-        // knowable from the generated function schema. Keep both the direct
-        // gateway and expanded `mcp__server__tool` entries behind an approval
-        // even if a caller accidentally supplied a permissive Tool definition.
-        if (tool.toolName == "mcp_call_tool" || tool.toolName.startsWith("mcp__")) {
-            policy = policy.copy(
-                mutates = true,
-                needsApproval = true,
-                autoApprovable = false,
-                risk = if (policy.risk == ToolRisk.Normal) ToolRisk.Sensitive else policy.risk,
-            )
-        }
         val capability = if (capabilityPermissions != null) toolDef.capability() else null
-        if (tool.approvalState == ToolApprovalState.Approved && isAccessibilityL3ActionTool(tool.toolName) && capability != null) {
+        if (tool.approvalState == ToolApprovalState.Approved && capability != null) {
             val selected = capabilityPermissions?.policyFor(capability, permissionContext)
             if (selected?.policy == CapabilityPolicy.DISABLED) {
                 capabilityPolicyScope = selected.scope
@@ -297,11 +290,7 @@ class PermissionDecisionResolver(
         // Applying the candidate remains an explicit foreground decision,
         // regardless of either unattended-approval switch.
         if (tool.toolName == TOOL_THEME_PACK_IMPORT) {
-            val action = tool.inputAsJson().jsonObject["action"]?.jsonPrimitive?.contentOrNull
-                ?.lowercase() ?: "prepare"
-            if (invocationContext == ToolInvocationContext.Normal &&
-                action in setOf("prepare", "discard")
-            ) {
+            if (invocationContext == ToolInvocationContext.Normal && policy.approvalTier == ToolApprovalTier.L0) {
                 return decision(
                     PermissionDecisionAction.ALLOW,
                     localized.themePackPreview,
@@ -316,23 +305,13 @@ class PermissionDecisionResolver(
                 policy,
             )
         }
-        // Editing the installed website catalog is a user choice. Like a
-        // theme import, this is a per-invocation choice even in unattended mode.
-        if (tool.toolName == "wm_site_add" || tool.toolName == "wm_site_remove") {
-            return decision(
-                PermissionDecisionAction.ASK,
-                "添加或移除网站必须由用户确认站点信息。",
-                "webmount_site_confirmation",
-                policy,
-            )
-        }
-        if (tool.toolName == ASK_USER_TOOL_NAME && policy.needsApproval) {
+        if (tool.toolName == ASK_USER_TOOL_NAME) {
             return decision(PermissionDecisionAction.ASK, localized.askUser, "hitl", policy)
         }
         // P2-01 capability layer (only when the capability_permissions flag is
-        // on). DISABLED/ASK policies preempt every auto-approval level; the
-        // risk floor raises the effective risk of mapped tools so low-level
-        // global switches can never bypass high-risk capabilities.
+        // on). DISABLED policies always hard-deny across every execution mode;
+        // legacy ASK policies still hold cautious/standard-auto modes but no
+        // longer override full-autonomous mode (autoApproveHighRiskTools).
         val scopedScreenGrant = accessibilityDelegationGranted && invocationContext == ToolInvocationContext.Normal &&
             (tool.toolName == "screen_run_goal" || tool.toolName == "screen_open_app")
         if (capabilityPermissions != null && capability != null) {
@@ -342,6 +321,7 @@ class PermissionDecisionResolver(
                 state = capabilityPermissions,
                 context = permissionContext,
                 highRiskAuthorized = autoApproveHighRiskTools || scopedScreenGrant,
+                unattendedMode = autoApproveHighRiskTools,
                 strings = localized,
             )
             capabilityPolicyScope = adjustment.scope
@@ -406,7 +386,7 @@ class PermissionDecisionResolver(
                 return decision(PermissionDecisionAction.ASK, localized.subagentCannotSilent, "subagent", policy)
             }
         }
-        if (!policy.needsApproval) {
+        if (policy.approvalTier == ToolApprovalTier.L0) {
             return decision(PermissionDecisionAction.ALLOW, localized.readOnly, "policy", policy)
         }
         if (policy.risk == ToolRisk.High && !autoApproveHighRiskTools) {
@@ -415,7 +395,7 @@ class PermissionDecisionResolver(
         if (tool.toolName in autoApprovedToolNames && tool.toolName != ASK_USER_TOOL_NAME && policy.risk != ToolRisk.High) {
             return decision(PermissionDecisionAction.ALLOW, localized.runTrust, "run_trust", policy)
         }
-        if (autoApproveTools && policy.autoApprovable) {
+        if (autoApproveTools && policy.approvalTier == ToolApprovalTier.L1) {
             return decision(PermissionDecisionAction.ALLOW, localized.globalAuto, "settings", policy)
         }
         return decision(PermissionDecisionAction.ASK, localized.requiresApproval, "ui", policy)
@@ -428,13 +408,8 @@ class PermissionDecisionResolver(
      * (DISABLED > ASK > AUTO); an absent value inherits. Equal policies use
      * the more-specific scope as the trace source.
      *  - DISABLED → hard DENY, regardless of global switches.
-     *  - ASK → hard ASK, regardless of global switches.
-     *  - AUTO → explicit per-capability auto-approval, but:
-     *      * tool-level gates (mandatoryApproval / alwaysAsk) still ASK unless
-     *        explicit high-risk auto-approval is enabled;
-     *      * a capability whose risk floor is High can only be let through by
-     *        the explicit high-risk auto-approval setting (普通 auto 不放行
-     *        mcp.import 类高风险).
+     *  - ASK → hard ASK except in full-autonomous mode.
+     *  - AUTO → approves L1; L2 still requires high-risk authorization.
      *  - unset → no policy override; the risk floor still applies.
      *
      * The risk floor raises the effective risk of every mapped tool to at
@@ -455,6 +430,7 @@ class PermissionDecisionResolver(
         state: CapabilityPermissionState,
         context: CapabilityPermissionContext?,
         highRiskAuthorized: Boolean,
+        unattendedMode: Boolean,
         strings: PermissionDecisionStrings,
     ): CapabilityAdjustment {
         val floor = capability.riskFloor
@@ -476,12 +452,17 @@ class PermissionDecisionResolver(
                 selected.scope,
             )
 
-            CapabilityPolicy.ASK -> CapabilityAdjustment(
-                PermissionDecisionAction.ASK,
-                strings.capabilityAsk(capability.id, strings.scope(selected.scope)),
-                adjusted,
-                selected.scope,
-            )
+            CapabilityPolicy.ASK -> if (unattendedMode) {
+                // Full-autonomous mode supersedes legacy ASK overrides; only explicit DISABLED hard-denies.
+                CapabilityAdjustment(null, null, adjusted, selected.scope)
+            } else {
+                CapabilityAdjustment(
+                    PermissionDecisionAction.ASK,
+                    strings.capabilityAsk(capability.id, strings.scope(selected.scope)),
+                    adjusted,
+                    selected.scope,
+                )
+            }
 
             CapabilityPolicy.AUTO -> {
                 if ((policy.mandatoryApproval || policy.alwaysAsk) && !highRiskAuthorized) {
@@ -491,7 +472,7 @@ class PermissionDecisionResolver(
                         adjusted,
                         selected.scope,
                     )
-                } else if (effectiveRisk == ToolRisk.High && !highRiskAuthorized) {
+                } else if (adjusted.approvalTier == ToolApprovalTier.L2 && !highRiskAuthorized) {
                     CapabilityAdjustment(
                         PermissionDecisionAction.ASK,
                         strings.capabilityAutoHighRisk(capability.id, strings.scope(selected.scope)),
@@ -502,10 +483,7 @@ class PermissionDecisionResolver(
                     CapabilityAdjustment(
                         null,
                         null,
-                        adjusted.copy(
-                            autoApprovable = true,
-                            needsApproval = effectiveRisk == ToolRisk.High,
-                        ),
+                        if (adjusted.approvalTier == ToolApprovalTier.L1) adjusted.copy(needsApproval = false) else adjusted,
                         selected.scope,
                     )
                 }

@@ -238,7 +238,7 @@ internal fun createSiteAddTool(
         the settings page) can manage it. The site becomes available immediately — use
         wm_open + wm_extract on it. Setting `needs_login=true` (default) adds a Sign-in
         button on the settings page; the agent can prompt the user to log in there.
-        Requires explicit human approval because it changes the user's Stations list.
+        Changes the user's Stations list and requires approval unless Full Autonomous is enabled.
         Reversible — the user can delete the site at any time. Idempotent on duplicate id.
     """.trimIndent().replace("\n", " "),
     parameters = {
@@ -309,7 +309,7 @@ internal fun createSiteRemoveTool(
         (hackernews / reddit / github / bilibili / juejin / zhihu / feishu_docs) can be
         re-added later via the settings page's "Restore examples" button — NOT via
         wm_site_add, which always creates a custom `user_<slug>` entry without native
-        adapter wiring. Requires explicit human approval per invocation.
+        adapter wiring. Requires approval unless Full Autonomous is enabled.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(

@@ -526,7 +526,7 @@
   <string name="setting_page_agent_execution">Запуск и отображение</string>
   <string name="setting_page_tts">Text-to-Speech</string>
   <string name="setting_page_tts_desc">System TTS preview, speech rate, and stop</string>
-  <string name="setting_page_agent_permissions">Разрешения и подтверждение</string>
+  <string name="setting_page_agent_permissions">Подключения и разрешения</string>
   <string name="setting_page_experimental_features">Экспериментальные функции</string>
   <string name="setting_page_advanced_features">Advanced Features</string>
   <string name="setting_page_webmount">WebMount</string>
@@ -871,7 +871,7 @@
   <string name="setting_page_agent_generation_retry_count_value">%1$d раз</string>
   <string name="setting_page_agent_generation_keepalive">Поддержание работы в фоне</string>
   <string name="setting_page_agent_generation_keepalive_desc">Использовать уведомление переднего плана во время генерации Amber.</string>
-  <string name="setting_agent_permissions_page_title">Разрешения и подтверждение</string>
+  <string name="setting_agent_permissions_page_title">Подключения и разрешения</string>
   <string name="setting_agent_permissions_access_section">Системный доступ</string>
   <string name="setting_agent_permissions_approval_section">Политика подтверждений</string>
   <string name="setting_experimental_page_title">Экспериментальные функции</string>
@@ -1932,7 +1932,7 @@
   <string name="setting_capability_permissions_risk_sensitive">Чувствительный</string>
   <string name="setting_capability_permissions_title">Разрешения Capability</string>
   <string name="setting_capability_permissions_tool_decision">%1$s · %2$s</string>
-  <string name="setting_capability_permissions_unmapped">Не сопоставлено</string>
+  <string name="setting_capability_permissions_unmapped">Другое действие</string>
   <string name="setting_experimental_mini_apps_desc">Позволяет Amber создавать, сохранять и запускать лёгкие HTML-инструменты</string>
   <string name="setting_model_page_daydream_model_desc">Используется для фоновой сортировки, объединения и проверки памяти; рекомендуется модель с более сильным рассуждением.</string>
   <string name="setting_model_page_daydream_model_title">Модель Daydream</string>

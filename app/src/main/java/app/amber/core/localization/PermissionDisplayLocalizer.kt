@@ -147,6 +147,15 @@ object PermissionDisplayLocalizer {
         Capability.AUDIO_RECORD to R.string.capability_display_audio_record_label,
         Capability.SCREEN_CAPTURE to R.string.capability_display_screen_capture_label,
         Capability.SCREEN_CONTROL to R.string.capability_display_screen_control_label,
+        Capability.SCREEN_AUTOMATION to R.string.capability_display_screen_automation_label,
         Capability.CLIPBOARD_ACCESS to R.string.capability_display_clipboard_access_label,
+        Capability.TERMINAL_EXEC to R.string.capability_display_terminal_exec_label,
+        Capability.SSH_CONFIG to R.string.capability_display_ssh_config_label,
+        Capability.CALENDAR_ACCESS to R.string.capability_display_calendar_access_label,
+        Capability.NOTIFICATION_ACCESS to R.string.capability_display_notification_access_label,
+        Capability.HEALTH_READ to R.string.capability_display_health_read_label,
+        Capability.VOICE_CALL to R.string.capability_display_voice_call_label,
+        Capability.DEVICE_SYSTEM to R.string.capability_display_device_system_label,
+        Capability.PERSONAL_DATA to R.string.capability_display_personal_data_label,
     )
 }

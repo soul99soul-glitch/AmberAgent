@@ -186,6 +186,19 @@ data class ResolvedSessionDefaults(
     val maxTokens: Int?,
 )
 
+/**
+ * 统一三档执行模式（Wave 3 方案 A）：
+ * - [CAUTIOUS] 谨慎确认：仅 L0 免审批操作自动放行，L1/L2/L3 均询问。
+ * - [STANDARD_AUTO] 日常自动：L0 + L1 常规本地写入自动放行，L2/L3 询问。
+ * - [FULL_AUTONOMOUS] 完全托管：L0 + L1 + L2 均自动放行（向下兼容 L1 + L2），
+ *   仅 L3 真正人机交互与显式禁用拦截。
+ */
+enum class AgentApprovalMode {
+    CAUTIOUS,
+    STANDARD_AUTO,
+    FULL_AUTONOMOUS,
+}
+
 @Serializable
 data class AgentRuntimeSetting(
     val enableCoreMemory: Boolean = true,
@@ -206,6 +219,12 @@ data class AgentRuntimeSetting(
     val maxToolLoopSteps: Int = DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS,
     val autoApproveAllToolCalls: Boolean = false,
     val autoApproveHighRiskToolCalls: Boolean = false,
+    /**
+     * 独立透明的「智能风控复核」开关（默认关闭）。
+     * 仅在用户显式开启时才允许 Jev 风控拦截（AUTO_APPROVAL_GATE / APPROVAL_TRIAGE）
+     * 收紧自动批准的工具调用；默认关闭以确保「完全托管」零打扰。
+     */
+    val smartRiskReviewEnabled: Boolean = false,
     val terminalDefaultRuntime: TerminalRuntimeKind = TerminalRuntimeKind.BUILTIN_ALPINE,
     val terminalMaxConcurrentJobs: Int = 1,
     val terminalOutputTailChars: Int = 256 * 1024,
@@ -223,7 +242,29 @@ data class AgentRuntimeSetting(
     val generationRetry: GenerationRetrySetting = GenerationRetrySetting(),
     val screenAutomation: ScreenAutomationSetting = ScreenAutomationSetting(),
     val keepGenerationAliveInBackground: Boolean = true,
-)
+) {
+    val approvalMode: AgentApprovalMode
+        get() = when {
+            autoApproveHighRiskToolCalls -> AgentApprovalMode.FULL_AUTONOMOUS
+            autoApproveAllToolCalls -> AgentApprovalMode.STANDARD_AUTO
+            else -> AgentApprovalMode.CAUTIOUS
+        }
+
+    fun withApprovalMode(mode: AgentApprovalMode): AgentRuntimeSetting = when (mode) {
+        AgentApprovalMode.CAUTIOUS -> copy(
+            autoApproveAllToolCalls = false,
+            autoApproveHighRiskToolCalls = false,
+        )
+        AgentApprovalMode.STANDARD_AUTO -> copy(
+            autoApproveAllToolCalls = true,
+            autoApproveHighRiskToolCalls = false,
+        )
+        AgentApprovalMode.FULL_AUTONOMOUS -> copy(
+            autoApproveAllToolCalls = true,
+            autoApproveHighRiskToolCalls = true,
+        )
+    }
+}
 
 /**
  * 手机自控的持久授权范围。

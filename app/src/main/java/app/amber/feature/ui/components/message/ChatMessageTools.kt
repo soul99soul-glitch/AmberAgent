@@ -454,7 +454,6 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 },
             )
             buildJsonObject {
-                put("风险级别", "L3")
                 summary?.let {
                     put("目标应用", it.targetApp)
                     put("动作类型", it.actionType)
@@ -500,13 +499,21 @@ private fun jevAutoApprovalNotice(tool: UIMessagePart.Tool): String? {
 private fun jevApprovalTriageNotice(tool: UIMessagePart.Tool): String? {
     val triage = tool.metadata?.get(app.amber.core.jev.JevApprovalTriage.METADATA_KEY) as? kotlinx.serialization.json.JsonObject
         ?: return null
-    val applied = triage["applied"]?.jsonPrimitive?.contentOrNull ?: return null
-    if (applied == "allow") return null
+    val applied = (triage["applied"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+    if (applied != "ask") return null
     val facts = (triage["facts"] as? kotlinx.serialization.json.JsonArray)
         ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull }
         .orEmpty()
-    val detail = facts.takeIf { it.isNotEmpty() }?.joinToString(stringResource(R.string.chat_tool_jev_risk_separator))
-        ?: applied
+    val humanizedFacts = facts.mapNotNull { fact ->
+        when (fact.lowercase()) {
+            "high_risk" -> stringResource(R.string.chat_tool_jev_triage_fact_high_risk)
+            "suggested:deny" -> stringResource(R.string.chat_tool_jev_triage_fact_suggested_deny)
+            "suggested:ask" -> stringResource(R.string.chat_tool_jev_triage_fact_suggested_ask)
+            else -> null
+        }
+    }.distinct()
+    if (humanizedFacts.isEmpty()) return null
+    val detail = humanizedFacts.joinToString(stringResource(R.string.chat_tool_jev_risk_separator))
     return stringResource(R.string.chat_tool_jev_approval_triage_paused, detail)
 }
 

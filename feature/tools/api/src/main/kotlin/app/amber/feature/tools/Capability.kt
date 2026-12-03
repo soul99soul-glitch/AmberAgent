@@ -114,6 +114,30 @@ enum class Capability(
 
     /** Save new items to the system Gallery or public Downloads. */
     MEDIA_EXPORT("media.export", ToolRisk.Normal, "保存媒体和文件"),
+
+    /** Sandboxed / remote terminal execution (`terminal_*`, all Sensitive in ToolRegistry). */
+    TERMINAL_EXEC("terminal.exec", ToolRisk.Sensitive, "终端与命令执行"),
+
+    /** SSH profile and key inventory; registry policy marks mutations as high risk. */
+    SSH_CONFIG("ssh.config", ToolRisk.Normal, "SSH 配置与密钥"),
+
+    /** Device calendar read/write (`calendar_*`). */
+    CALENDAR_ACCESS("calendar.access", ToolRisk.Normal, "日历读写"),
+
+    /** Active notification read & posting (`notification_*`). */
+    NOTIFICATION_ACCESS("notification.access", ToolRisk.Normal, "通知读写"),
+
+    /** Health Connect summary reads (`health_summary`). */
+    HEALTH_READ("health.read", ToolRisk.Normal, "健康数据读取"),
+
+    /** Voice call control (`voice_call`). */
+    VOICE_CALL("voice.call", ToolRisk.Normal, "语音通话"),
+
+    /** Device info, usage stats, phone state, app inventory & intent launches. */
+    DEVICE_SYSTEM("device.system", ToolRisk.Normal, "设备与应用状态"),
+
+    /** App-managed personal data that can be synced between the user's devices. */
+    PERSONAL_DATA("personal.data", ToolRisk.Normal, "待办与记忆"),
     ;
 
     companion object {
@@ -150,28 +174,29 @@ enum class CapabilityPolicy {
  * dimension (the dimension skips it) and to the capability permission groups.
  * Mapping a new tool here is the hard prerequisite for those boundaries to
  * reach it; see the known-bypasses and boundaries list in
- * feature/runtime/api's ExecutionPolicy.kt. The dynamic `mcp__` prefix rule
- * below is the only non-literal coverage.
+ * feature/runtime/api's ExecutionPolicy.kt.
  */
 fun capabilityForTool(name: String): Capability? = when (name) {
-    // ---- filesystem.read: workspace / external file reads ----
+    // ---- filesystem.read: workspace / external / cloud / local media reads ----
     "file_list", "file_read", "file_search", "pdf_read", "office_read",
-    "image_info", "ocr_image", "archive_list", "external_file_read",
-    "view_image", "send_to_chat",
+    "image_info", "ocr_image", "archive_list", "external_file_list", "external_file_read",
+    "view_image", "send_to_chat", "media_search",
+    "icloud_list", "icloud_stat", "icloud_read", "icloud_search", "icloud_status",
     -> Capability.FILESYSTEM_READ
 
-    // ---- filesystem.write: file mutations (incl. downloads that write) ----
+    // ---- filesystem.write: file mutations (incl. downloads and cloud writes) ----
     "file_write", "file_edit", "file_move", "archive_create", "archive_extract",
     "image_convert", "external_file_write", "download_file", "pdf_render_page",
+    "icloud_write",
     -> Capability.FILESYSTEM_WRITE
 
-    "save_to_gallery", "save_to_downloads" -> Capability.MEDIA_EXPORT
+    "save_to_gallery", "save_to_downloads", "share_file", "share_text" -> Capability.MEDIA_EXPORT
 
     // ---- workspace.delete: destructive file removal ----
     "external_file_delete",
     -> Capability.WORKSPACE_DELETE
 
-    // ---- network.connect: outbound network / logged-in web sessions ----
+    // ---- network.connect: outbound network / logged-in web sessions / cross-device relay ----
     "http_request", "search_web", "scrape_web",
     "webview_open", "webview_search_open", "webview_read", "webview_wait_for_load",
     "webview_find_text", "webview_links", "webview_open_link",
@@ -181,6 +206,7 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     "wm_stations", "wm_recipe_candidates", "wm_signed_fetch", "wm_extract", "wm_site_add",
     "wm_site_remove", "wm_profile_synthesize", "wm_click", "wm_tap", "wm_type", "wm_keys",
     "wm_select", "wm_eval", "wm_run_goal",
+    "relay_send_to_device", "relay_list_inbox", "relay_receive_item",
     -> Capability.NETWORK_CONNECT
 
     // ---- mcp.import: configure / import / test MCP server connections ----
@@ -188,13 +214,13 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     -> Capability.MCP_IMPORT
 
     // ---- mcp.tool: invoke tools on an already-configured MCP server ----
-    "mcp_call_tool" -> Capability.MCP_TOOL
+    "mcp_call_tool", "mcp_list", "mcp_preview_import_from_skill" -> Capability.MCP_TOOL
     // ---- skill.promote: bring a skill into the installed library / replace or roll it back ----
     "skill_import", "skill_rollback",
     -> Capability.SKILL_PROMOTE
 
     // ---- soul.update: agent-driven changes to persistent agent config ----
-    "agent_prompt_config", "soul_import", "soul_rollback",
+    "agent_prompt_config", "agent_soul_update", "soul_import", "soul_rollback",
     -> Capability.SOUL_UPDATE
 
     // ---- recipe.import: import / roll back / delete declarative recipes (P4-01) ----
@@ -207,11 +233,18 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     "provider_config_apply", "provider_refresh_models", "settings_set_model_slot",
     -> Capability.PROVIDER_CONFIG
 
-    // ---- device-permission families (P1-5): real registered device tools so
-    // the allowedSystemCapabilities dimension covers them. Other system-access
-    // surfaces (device_phone_state, calendar_*, media_search, usage_stats,
-    // notification_*, apps_*, battery/network/wifi/device info) stay unmapped
-    // for now — mapping them is a follow-up decision, not silently required. ----
+    // ---- terminal.exec & ssh.config ----
+    "terminal_execute", "terminal_install_packages", "terminal_job_read", "terminal_job_start",
+    "terminal_job_stop", "terminal_job_wait", "terminal_session_exec", "terminal_session_read",
+    "terminal_session_start", "terminal_session_stop", "terminal_ssh_profiles",
+    "terminal_workspace_flush",
+    -> Capability.TERMINAL_EXEC
+
+    "ssh_profile_create", "ssh_profile_update", "ssh_profile_delete",
+    "ssh_key_generate", "ssh_key_import", "ssh_key_delete", "ssh_profile_list", "ssh_key_list",
+    -> Capability.SSH_CONFIG
+
+    // ---- device-permission families ----
     "sms_list", "sms_read",
     -> Capability.SMS_READ
     "sms_send" -> Capability.SMS_SEND
@@ -219,14 +252,17 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     "call_phone" -> Capability.CALL_PHONE
     "contacts_search" -> Capability.CONTACTS_READ
     "contacts_write" -> Capability.CONTACTS_WRITE
+    "calendar_list", "calendar_create", "calendar_update", "calendar_delete" -> Capability.CALENDAR_ACCESS
+    "notification_list", "notification_post" -> Capability.NOTIFICATION_ACCESS
+    "health_summary" -> Capability.HEALTH_READ
     "location_current" -> Capability.LOCATION_CURRENT
     "audio_record_once" -> Capability.AUDIO_RECORD
+    "voice_call" -> Capability.VOICE_CALL
     "screen_screenshot" -> Capability.SCREEN_CAPTURE
-    // 依赖 AccessibilityService 的观察/操控面；open_app/open_url 走 Intent
-    // 不需要该服务，不纳入本域（与 system-access 未映射面同一策略）。
     "screen_click", "screen_long_click", "screen_swipe", "screen_input_text",
     "screen_back", "screen_home", "screen_read_ui", "screen_find_text",
     "screen_tap_text", "screen_wait_for_text", "screen_scroll_until",
+    "screen_open_app", "screen_open_url",
     -> Capability.SCREEN_CONTROL
     "screen_run_goal", "screen_run_flow" -> Capability.SCREEN_AUTOMATION
     // 授权落盘一个可被 screen_run_goal 进入的应用 = 扩大自控范围，
@@ -235,12 +271,25 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     "screen_status", "screen_apps", "screen_stop", "screen_remove_app", "screen_collect_list" ->
         Capability.SCREEN_CONTROL
     "clipboard_tool" -> Capability.CLIPBOARD_ACCESS
+    "usage_stats_list", "device_phone_state", "apps_list", "apps_installed_list",
+    "app_open", "app_info", "settings_open", "intent_open",
+    "battery_status", "network_status", "wifi_status", "device_info",
+    -> Capability.DEVICE_SYSTEM
 
-    // Expanded MCP entries keep the `mcp__server__tool` namespace at the
-    // permission boundary; they must not become unclassified tools merely
-    // because their provider-safe name is generated dynamically.
-    else -> if (name.startsWith("mcp__")) Capability.MCP_TOOL else null
+    "todo_add", "todo_complete", "todo_list", "memory_tool", "memory_list", "memory_write", "memory_delete",
+    -> Capability.PERSONAL_DATA
+
+    // Expanded MCP and terminal entries keep their namespace at the permission
+    // boundary so dynamically generated / newly added tools cannot slip outside governance.
+    else -> when {
+        name.startsWith("mcp__") -> Capability.MCP_TOOL
+        name.startsWith("terminal_") -> Capability.TERMINAL_EXEC
+        WEBMOUNT_ADAPTER_PREFIXES.any(name::startsWith) -> Capability.NETWORK_CONNECT
+        else -> null
+    }
 }
+
+private val WEBMOUNT_ADAPTER_PREFIXES = listOf("bilibili_", "feishu_docs_", "github_", "hn_", "juejin_", "reddit_", "zhihu_")
 
 /** Capability of a tool definition (by stable tool name). */
 fun Tool.capability(): Capability? = capabilityForTool(name)

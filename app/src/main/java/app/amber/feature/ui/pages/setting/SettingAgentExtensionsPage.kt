@@ -23,7 +23,6 @@ import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.AlarmClock
 import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.Cloud
-import com.composables.icons.lucide.ServerCog
 import com.composables.icons.lucide.Package
 import com.composables.icons.lucide.FileCode2
 import com.composables.icons.lucide.Type
@@ -82,12 +81,6 @@ fun SettingAgentExtensionsPage() {
                         leadingContent = { SettingTileIcon(Lucide.FileCode2) },
                         supportingContent = { Text(stringResource(R.string.setting_page_extensions_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_extensions)) },
-                    )
-                    item(
-                        onClick = { navController.navigate(Screen.SettingMcp) },
-                        leadingContent = { SettingTileIcon(Lucide.ServerCog) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_mcp_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_mcp)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingCronTasks) },

@@ -330,14 +330,28 @@ fun SettingJevPage(vm: SettingVM = koinViewModel()) {
                 SettingCardGroup(title = stringResource(R.string.setting_jev_purposes_section)) {
                     JevPurpose.entries.forEach { purpose ->
                         val stored = jev.purposes[purpose] ?: JevMode.OFF
-                        fun select(mode: JevMode) = updateJev { current ->
-                            current.copy(
-                                purposes = if (mode == JevMode.OFF) {
-                                    current.purposes - purpose
-                                } else {
-                                    current.purposes + (purpose to mode)
-                                },
-                            )
+                        fun select(mode: JevMode) = vm.updateSettings { current ->
+                            val updatedPurposes = if (mode == JevMode.OFF) {
+                                current.jev.purposes - purpose
+                            } else {
+                                current.jev.purposes + (purpose to mode)
+                            }
+                            val updatedJev = current.jev.copy(purposes = updatedPurposes)
+                            val updatedRuntime = if (
+                                purpose == JevPurpose.AUTO_APPROVAL_GATE ||
+                                purpose == JevPurpose.APPROVAL_TRIAGE
+                            ) {
+                                val anyRiskPurposeActive =
+                                    (updatedPurposes[JevPurpose.AUTO_APPROVAL_GATE] ?: JevMode.OFF) != JevMode.OFF ||
+                                        (updatedPurposes[JevPurpose.APPROVAL_TRIAGE] ?: JevMode.OFF) != JevMode.OFF
+                                current.agentRuntime.copy(
+                                    smartRiskReviewEnabled = mode != JevMode.OFF ||
+                                        (current.agentRuntime.smartRiskReviewEnabled && anyRiskPurposeActive),
+                                )
+                            } else {
+                                current.agentRuntime
+                            }
+                            current.copy(jev = updatedJev, agentRuntime = updatedRuntime)
                         }
                         if (settings.developerMode) {
                             // 开发者模式：关闭 / 测试 / 开启三档。supportingContent 槽模式（对照

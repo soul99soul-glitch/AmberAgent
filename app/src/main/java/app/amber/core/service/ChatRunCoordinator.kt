@@ -1066,11 +1066,15 @@ class ChatRunCoordinator(
     suspend fun resumePendingToolsWithCurrentApprovalSettings(conversationId: Uuid) {
         val tasks = localScreenTasks
         val owners = tasks?.relayRecoveryOwners(conversationId).orEmpty()
+        val runtimeSetting = settingsStore.settingsFlow.value.agentRuntime
         if (tasks != null && owners.isNotEmpty()) {
             for (owner in owners) {
                 tasks.applyManagedDecision(owner) {
                     val expected = approvalActions.pendingRunForCurrentApprovalSettings(
-                        conversationId, settingsStore.settingsFlow.value.agentRuntime.autoApproveHighRiskToolCalls, owner,
+                        conversationId = conversationId,
+                        autoApproveHighRiskTools = runtimeSetting.autoApproveHighRiskToolCalls,
+                        owner = owner,
+                        smartRiskReviewEnabled = runtimeSetting.smartRiskReviewEnabled,
                     )
                     val eligible = expected != null && expected.value == owner.runId
                     ApprovalDecisionResult(shouldResume = eligible, applied = eligible)
@@ -1084,8 +1088,9 @@ class ChatRunCoordinator(
         // Respect Stop: changing a setting must not revive a cancelled run.
         if (previousJob?.isCancelled == true) return
         val expectedRunId = approvalActions.pendingRunForCurrentApprovalSettings(
-            conversationId,
-            settingsStore.settingsFlow.value.agentRuntime.autoApproveHighRiskToolCalls,
+            conversationId = conversationId,
+            autoApproveHighRiskTools = runtimeSetting.autoApproveHighRiskToolCalls,
+            smartRiskReviewEnabled = runtimeSetting.smartRiskReviewEnabled,
         ) ?: return
         continueGeneration(
             conversationId = conversationId,
@@ -1101,15 +1106,18 @@ class ChatRunCoordinator(
 
         val job = appScope.launch(restoreWriteContext()) {
             try {
+                val smartRiskReviewEnabled = settingsStore.settingsFlow.value.agentRuntime.smartRiskReviewEnabled
                 if (tasks != null && owners.isNotEmpty()) {
                     for (owner in owners) {
                         tasks.applyManagedDecision(owner) {
-                            approvalActions.approvePendingAutoApprovableTools(conversationId, owner)
+                            approvalActions.approvePendingAutoApprovableTools(conversationId, owner, smartRiskReviewEnabled)
                                 ?: ApprovalDecisionResult(shouldResume = false, applied = false)
                         }
                     }
                 } else {
-                    val decision = approvalActions.approvePendingAutoApprovableTools(conversationId) ?: return@launch
+                    val decision = approvalActions.approvePendingAutoApprovableTools(
+                        conversationId, smartRiskReviewEnabled = smartRiskReviewEnabled,
+                    ) ?: return@launch
                     if (decision.shouldResume) continueGenerationInline(conversationId)
                 }
 

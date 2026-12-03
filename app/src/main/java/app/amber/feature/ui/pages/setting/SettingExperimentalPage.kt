@@ -39,7 +39,6 @@ import androidx.compose.ui.unit.dp
 import app.amber.ai.provider.Model
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.LayoutDashboard
-import com.composables.icons.lucide.Globe
 import com.composables.icons.lucide.Laptop
 import com.composables.icons.lucide.Server
 import com.composables.icons.lucide.Users
@@ -71,13 +70,6 @@ fun SettingExperimentalPage() {
                 ExperimentSectionCard(
                     title = stringResource(R.string.setting_experimental_page_title),
                 ) {
-                    ExperimentFeatureRow(
-                        onClick = { navController.navigate(Screen.SettingExperimentalWebMount) },
-                        icon = { Icon(Lucide.Globe, contentDescription = null) },
-                        title = stringResource(R.string.setting_webmount_title),
-                        description = stringResource(R.string.setting_webmount_desc),
-                    )
-                    ExperimentDivider()
                     ExperimentFeatureRow(
                         onClick = { navController.navigate(Screen.SettingExperimentalICloud) },
                         icon = { Icon(Lucide.Server, contentDescription = null) },

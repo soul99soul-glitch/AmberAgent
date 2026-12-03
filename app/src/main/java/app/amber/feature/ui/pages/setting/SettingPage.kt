@@ -60,6 +60,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.agent.R
 import app.amber.agent.Screen
 import app.amber.core.files.FilesManager
+import app.amber.core.settings.AgentApprovalMode
 import app.amber.core.settings.isNotConfigured
 import app.amber.core.settings.themeContrast
 import app.amber.feature.macgateway.GatewayEndpointRole
@@ -87,7 +88,6 @@ import com.composables.icons.lucide.Contrast
 import com.composables.icons.lucide.Cpu
 import com.composables.icons.lucide.Database
 import com.composables.icons.lucide.DatabaseZap
-import com.composables.icons.lucide.Globe
 import com.composables.icons.lucide.Grid2x2
 import com.composables.icons.lucide.History
 import com.composables.icons.lucide.ImageUp
@@ -206,7 +206,18 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     SettingHomeEntry(R.string.setting_page_agent_memory, Lucide.Database, Screen.SettingAgentMemory),
                     SettingHomeEntry(R.string.setting_page_agent_execution, Lucide.Terminal, Screen.SettingAgentExecution),
                     SettingHomeEntry(R.string.setting_page_agent_extensions, Lucide.Wrench, Screen.SettingAgentExtensions),
-                    SettingHomeEntry(R.string.setting_page_agent_permissions, Lucide.Shield, Screen.SettingAgentPermissions),
+                    SettingHomeEntry(
+                        R.string.setting_page_agent_permissions,
+                        Lucide.Shield,
+                        Screen.SettingAgentPermissions,
+                        summary = stringResource(
+                            when (settings.agentRuntime.approvalMode) {
+                                AgentApprovalMode.CAUTIOUS -> R.string.setting_permissions_mode_cautious
+                                AgentApprovalMode.STANDARD_AUTO -> R.string.setting_permissions_mode_standard
+                                AgentApprovalMode.FULL_AUTONOMOUS -> R.string.setting_permissions_mode_full
+                            },
+                        ),
+                    ),
                 )
             }
 
@@ -226,7 +237,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 SettingHomeGroup(
                     R.string.setting_page_advanced_features,
                     navController,
-                    SettingHomeEntry(R.string.setting_page_webmount, Lucide.Globe, Screen.SettingExperimentalWebMount),
                     SettingHomeEntry(R.string.setting_subagent_title, Lucide.Users, Screen.SettingExperimentalSubAgent),
                     SettingHomeEntry(R.string.setting_page_model_council, Lucide.MessageCircle, Screen.SettingExperimentalModelCouncil),
                     SettingHomeEntry(R.string.setting_page_miniapp, Lucide.Grid2x2, Screen.MiniAppList),

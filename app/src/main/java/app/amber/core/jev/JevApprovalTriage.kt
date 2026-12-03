@@ -1,5 +1,6 @@
 package app.amber.core.jev
 
+import app.amber.core.context.ContextFactRedaction
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -67,7 +68,7 @@ class JevApprovalTriage(private val runtime: JevRuntime) {
             put("original_posture", original.name.lowercase())
             put(
                 "recent_user_message",
-                recentUserTexts.lastOrNull().orEmpty().take(600),
+                ContextFactRedaction.redact(recentUserTexts.lastOrNull().orEmpty().take(600)),
             )
         }
         val questions = mapOf(
@@ -174,7 +175,13 @@ class JevApprovalTriage(private val runtime: JevRuntime) {
             put("facts", JsonArray(result.facts.map { JsonPrimitive(it) }))
         }
 
-        fun isTightened(metadata: JsonObject?): Boolean =
-            metadata?.containsKey(METADATA_KEY) == true
+        fun isTightened(metadata: JsonObject?): Boolean {
+            val stored = metadata?.get(METADATA_KEY) ?: return false
+            val decision = stored as? JsonObject ?: return true
+            return decision["applied"] == JsonPrimitive("ask") && decision["original"] != JsonPrimitive("ask")
+        }
     }
 }
+
+internal fun hasSmartRiskHold(metadata: JsonObject?): Boolean =
+    metadata?.containsKey(JevAutoApprovalGate.METADATA_KEY) == true || JevApprovalTriage.isTightened(metadata)

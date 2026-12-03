@@ -38,6 +38,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -171,7 +172,11 @@ class ChatApprovalActionsTest : DurableRuntimeTestBase() {
     @Test
     fun `batch approval keeps human and Jev decisions pending`() = runBlocking {
         val fixture = fixture()
-        val ordinary = tool("ordinary", "file_write")
+        val ordinary = tool("ordinary", "subagent_start").copy(metadata = buildJsonObject {
+            putJsonObject("permission_trace") {
+                putJsonObject("policy") { put("approval_tier", "l1") }
+            }
+        })
         val ask = tool("ask", "ask_user")
         val jev = tool("jev", "terminal_execute").copy(metadata = buildJsonObject {
             put(app.amber.core.jev.JevAutoApprovalGate.METADATA_KEY, true)
@@ -182,7 +187,7 @@ class ChatApprovalActionsTest : DurableRuntimeTestBase() {
         val conversation = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(assistantTools(ordinary, ask, jev, triage, tool("screen", "screen_click"))))
         fixture.repo.insertConversation(conversation)
 
-        val decision = fixture.actions.approvePendingAutoApprovableTools(conversation.id)!!
+        val decision = fixture.actions.approvePendingAutoApprovableTools(conversation.id, smartRiskReviewEnabled = true)!!
 
         assertFalse(decision.shouldResume)
         val persisted = fixture.repo.getConversationById(conversation.id)!!.currentMessages.last().getTools()
@@ -223,6 +228,22 @@ class ChatApprovalActionsTest : DurableRuntimeTestBase() {
         fixture.store.saveConversation(conversation.id, conversation)
         runTerminalStore.cancelWaitingUser(runId, conversation.id.toString())
         assertNull(fixture.actions.pendingRunForCurrentApprovalSettings(conversation.id, true))
+    }
+
+    @Test
+    fun `conversation auto approval leaves theme apply and high risk site changes pending`() = runBlocking {
+        val fixture = fixture()
+        val theme = tool("theme", "theme_pack_import").copy(input = """{"action":"apply"}""")
+        val remove = tool("remove", "wm_site_remove").copy(metadata = buildJsonObject {
+            putJsonObject("permission_trace") {
+                putJsonObject("policy") { put("approval_tier", "l2") }
+            }
+        })
+        val conversation = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(assistantTools(theme, remove)))
+        fixture.repo.insertConversation(conversation)
+
+        assertNull(fixture.actions.approvePendingAutoApprovableTools(conversation.id))
+        assertTrue(fixture.repo.getConversationById(conversation.id)!!.currentMessages.last().getTools().all { it.isPending })
     }
 
     @Test

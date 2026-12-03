@@ -5,6 +5,8 @@ import app.amber.core.agent.utils.JsonInstant
 import app.amber.core.jev.JevMode
 import app.amber.core.jev.JevPurpose
 import app.amber.core.jev.JevSetting
+import app.amber.core.settings.AgentApprovalMode
+import app.amber.core.settings.AgentRuntimeSetting
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -21,6 +23,20 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class JevSettingPersistenceTest {
+
+    @Test
+    fun legacyHighRiskSettingKeepsItsModeWithoutOptingIntoRiskReview() {
+        val raw = """{"autoApproveAllToolCalls":false,"autoApproveHighRiskToolCalls":true}"""
+        val legacy = requireNotNull(raw.decodeJsonOrNull<AgentRuntimeSetting>())
+        assertEquals(AgentApprovalMode.FULL_AUTONOMOUS, legacy.approvalMode)
+        assertFalse(legacy.smartRiskReviewEnabled)
+
+        val changed = legacy.withApprovalMode(AgentApprovalMode.STANDARD_AUTO).copy(smartRiskReviewEnabled = true)
+        val roundTrip = requireNotNull(JsonInstant.encodeToString(changed).decodeJsonOrNull<AgentRuntimeSetting>())
+        assertEquals(AgentApprovalMode.STANDARD_AUTO, roundTrip.approvalMode)
+        assertFalse(roundTrip.autoApproveHighRiskToolCalls)
+        assertTrue(roundTrip.smartRiskReviewEnabled)
+    }
 
     @Test
     fun agentPrefsPathMigratesLegacyActiveWithoutFailingDecode() {

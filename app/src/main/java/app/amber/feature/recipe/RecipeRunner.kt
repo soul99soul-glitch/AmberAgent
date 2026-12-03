@@ -5,6 +5,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.runtime.AgentEventWriter
 import app.amber.feature.runtime.AccessibilityApprovalSummary
 import app.amber.feature.runtime.AccessibilityApprovalSummaryFormatter
+import app.amber.feature.runtime.SCREEN_TARGET_CONTROL_ID
 import app.amber.feature.runtime.SCREEN_TARGET_PACKAGE
 import app.amber.feature.tools.isAccessibilityL3ActionTool
 import app.amber.feature.runtime.AgentToolDispatcher
@@ -169,7 +170,7 @@ class RecipeRunner(
                 primitiveRegistry = primitiveRegistry,
                 invocationId = invocationId,
                 approvalGranted = resumeApproved && index == checkpoint.nextStepIndex,
-                approvedTarget = checkpoint?.stepResults?.get(step.id)?.get(SCREEN_TARGET_PACKAGE) as? JsonPrimitive,
+                parkedStep = checkpoint?.takeIf { index == it.nextStepIndex }?.stepResults?.get(step.id),
             )
             stepResults[step.id] = result
             if (output != null) stepOutputs[step.id] = output
@@ -255,7 +256,7 @@ class RecipeRunner(
         primitiveRegistry: ToolRegistry,
         invocationId: String,
         approvalGranted: Boolean,
-        approvedTarget: JsonPrimitive? = null,
+        parkedStep: JsonObject? = null,
     ): Pair<JsonObject, JsonElement?> {
         if (step.condition != null) {
             val actual = resolveReference(step.condition.field, inputs, stepOutputs)
@@ -288,7 +289,12 @@ class RecipeRunner(
             toolCallId = "recipe:${context.runId ?: "runless"}:$invocationId:${recipe.name}:${step.id}",
             toolName = step.tool,
             input = resolvedArgs.toString(),
-            metadata = approvedTarget?.let { buildJsonObject { put(SCREEN_TARGET_PACKAGE, it) } },
+            metadata = parkedStep?.let { saved ->
+                buildJsonObject {
+                    saved[SCREEN_TARGET_PACKAGE]?.let { put(SCREEN_TARGET_PACKAGE, it) }
+                    saved[SCREEN_TARGET_CONTROL_ID]?.let { put(SCREEN_TARGET_CONTROL_ID, it) }
+                }
+            },
             approvalState = if (approvalGranted) ToolApprovalState.Approved else ToolApprovalState.Auto,
         )
         val decision = context.dispatcher.resolveDecision(
@@ -301,23 +307,30 @@ class RecipeRunner(
             capabilityPermissions = context.capabilityPermissions,
             permissionContext = context.permissionContext,
         )
-        if (decision.action == PermissionDecisionAction.ASK) {
-            val screenCall = if (isAccessibilityL3ActionTool(step.tool)) context.dispatcher.captureApprovalTarget(toolCall) else null
+        if (decision.action == PermissionDecisionAction.DENY) {
             return buildJsonObject {
-                if (screenCall != null) {
-                    screenCall.metadata?.get(SCREEN_TARGET_PACKAGE)?.let { put(SCREEN_TARGET_PACKAGE, it) }
-                    AccessibilityApprovalSummaryFormatter.format(screenCall, resolvedArgs)?.let { summary ->
-                        put("screen_approval_summary", json.encodeToJsonElement(AccessibilityApprovalSummary.serializer(), summary))
-                    }
-                }
-                put("status", "waiting_user")
+                put("status", "blocked")
                 put("error", decision.reason)
                 put("permission_trace", decision.trace.toJson())
             } to null
         }
-        if (decision.action != PermissionDecisionAction.ALLOW) {
+        val screenAction = isAccessibilityL3ActionTool(step.tool)
+        // A resumed checkpoint is still bound to the screen originally shown for approval.
+        val dispatchCall = if (screenAction && parkedStep == null) {
+            context.dispatcher.captureApprovalTarget(toolCall, context.runId)
+        } else {
+            toolCall
+        }
+        if (decision.action == PermissionDecisionAction.ASK) {
             return buildJsonObject {
-                put("status", "blocked")
+                if (screenAction) {
+                    dispatchCall.metadata?.get(SCREEN_TARGET_PACKAGE)?.let { put(SCREEN_TARGET_PACKAGE, it) }
+                    dispatchCall.metadata?.get(SCREEN_TARGET_CONTROL_ID)?.let { put(SCREEN_TARGET_CONTROL_ID, it) }
+                    AccessibilityApprovalSummaryFormatter.format(dispatchCall, resolvedArgs)?.let { summary ->
+                        put("screen_approval_summary", json.encodeToJsonElement(AccessibilityApprovalSummary.serializer(), summary))
+                    }
+                }
+                put("status", "waiting_user")
                 put("error", decision.reason)
                 put("permission_trace", decision.trace.toJson())
             } to null
@@ -331,7 +344,7 @@ class RecipeRunner(
         val executed = if (timeoutMs != null) {
             withTimeoutOrNull(timeoutMs) {
                 context.dispatcher.execute(
-                    tool = toolCall,
+                    tool = dispatchCall,
                     toolDef = toolDef,
                     autoApproveTools = context.autoApproveTools,
                     autoApproveHighRiskTools = context.autoApproveHighRiskTools,
@@ -350,7 +363,7 @@ class RecipeRunner(
             }
         } else {
             context.dispatcher.execute(
-                tool = toolCall,
+                tool = dispatchCall,
                 toolDef = toolDef,
                 autoApproveTools = context.autoApproveTools,
                 autoApproveHighRiskTools = context.autoApproveHighRiskTools,

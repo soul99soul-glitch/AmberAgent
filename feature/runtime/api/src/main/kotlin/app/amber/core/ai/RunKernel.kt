@@ -76,6 +76,8 @@ class GenerationRunSession(
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
     val autoApproveTools: Boolean = false,
     val autoApproveHighRiskTools: Boolean = false,
+    /** Explicit opt-in for Jev risk review / approval triage (default OFF so full-autonomous stays uninterrupted). */
+    val smartRiskReviewEnabled: Boolean = false,
     val autoApprovedToolNames: Set<String> = emptySet(),
     val invocationContext: ToolInvocationContext = ToolInvocationContext.Normal,
     val conversation: Conversation? = null,

@@ -526,7 +526,7 @@
   <string name="setting_page_agent_execution">執行與顯示</string>
   <string name="setting_page_tts">Text-to-Speech</string>
   <string name="setting_page_tts_desc">System TTS preview, speech rate, and stop</string>
-  <string name="setting_page_agent_permissions">權限與核准</string>
+  <string name="setting_page_agent_permissions">連線與權限</string>
   <string name="setting_page_experimental_features">實驗性功能</string>
   <string name="setting_page_advanced_features">Advanced Features</string>
   <string name="setting_page_webmount">WebMount</string>
@@ -873,7 +873,7 @@
   <string name="setting_page_agent_generation_retry_count_value">%1$d 次</string>
   <string name="setting_page_agent_generation_keepalive">背景保活</string>
   <string name="setting_page_agent_generation_keepalive_desc">Amber 產生內容時使用前景通知。</string>
-  <string name="setting_agent_permissions_page_title">權限與核准</string>
+  <string name="setting_agent_permissions_page_title">連線與權限</string>
   <string name="setting_agent_permissions_access_section">系統存取權</string>
   <string name="setting_agent_permissions_approval_section">核准政策</string>
   <string name="setting_experimental_page_title">實驗性功能</string>
@@ -1971,7 +1971,7 @@
   <string name="setting_capability_permissions_risk_sensitive">敏感</string>
   <string name="setting_capability_permissions_title">Capability 權限</string>
   <string name="setting_capability_permissions_tool_decision">%1$s · %2$s</string>
-  <string name="setting_capability_permissions_unmapped">未對應</string>
+  <string name="setting_capability_permissions_unmapped">其他操作</string>
   <string name="setting_experimental_mini_apps_desc">讓 Amber 生成、儲存並執行輕量 HTML 工具</string>
   <string name="setting_model_page_daydream_model_desc">用於在背景整理、合併與審查記憶，建議選擇推理能力較強的模型</string>
   <string name="setting_model_page_daydream_model_title">Daydream 模型</string>

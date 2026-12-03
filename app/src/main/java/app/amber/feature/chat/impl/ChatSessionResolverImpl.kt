@@ -271,6 +271,7 @@ class ChatSessionResolverImpl(
             autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls ||
                 conversation.autoApproveToolCalls,
             autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
+            smartRiskReviewEnabled = settings.agentRuntime.smartRiskReviewEnabled,
             autoApprovedToolNames = emptySet(),
             invocationContext = ToolInvocationContext.Normal,
             conversation = conversation,

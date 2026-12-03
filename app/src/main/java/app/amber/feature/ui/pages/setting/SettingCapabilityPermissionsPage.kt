@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -34,7 +35,7 @@ import com.composables.icons.lucide.X
 import app.amber.agent.R
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.core.localization.PermissionDisplayLocalizer
-import app.amber.feature.runtime.ApprovalHistoryEntry
+import app.amber.feature.runtime.ToolActivityTitleLocalizer
 import app.amber.feature.tools.Capability
 import app.amber.feature.tools.CapabilityPolicy
 import app.amber.feature.tools.ToolRisk
@@ -51,13 +52,13 @@ import java.util.Locale
 /**
  * P2-01 capability permissions settings (parity plan §P2-01 #4/#5):
  * per-capability disabled/ask/auto policy + recent approval history.
- * Static capability labels follow the app locale; ids and dynamic audit data
- * remain unchanged.
+ * The audit store keeps stable IDs while the settings page shows readable names.
  */
 @Composable
 fun SettingCapabilityPermissionsPage(vm: SettingCapabilityPermissionsVM = koinViewModel()) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val context = LocalContext.current
+    val toolTitles = remember(context) { ToolActivityTitleLocalizer(context) }
     val workspace = workspaceColors()
     val policies by vm.policies.collectAsStateWithLifecycle()
     val history by vm.approvalHistory.collectAsStateWithLifecycle()
@@ -98,7 +99,7 @@ fun SettingCapabilityPermissionsPage(vm: SettingCapabilityPermissionsVM = koinVi
                             tint = workspace.muted,
                         )
                         Text(
-                            stringResource(R.string.setting_capability_permissions_high_risk_note),
+                            stringResource(R.string.setting_capability_permissions_simple_note),
                             style = LocalAmberType.current.secondary,
                         )
                     }
@@ -115,8 +116,7 @@ fun SettingCapabilityPermissionsPage(vm: SettingCapabilityPermissionsVM = koinVi
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
                                         stringResource(
-                                            R.string.setting_capability_permissions_risk_floor,
-                                            capability.id,
+                                            R.string.setting_capability_permissions_risk_label,
                                             capability.riskFloor.displayName(),
                                         ),
                                         style = LocalAmberType.current.meta,
@@ -169,28 +169,16 @@ fun SettingCapabilityPermissionsPage(vm: SettingCapabilityPermissionsVM = koinVi
                                     )
                                 },
                                 supportingContent = {
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            "${entry.capability?.let { PermissionDisplayLocalizer.capabilityLabel(context, it) }
-                                                ?: entry.capabilityId
-                                                ?: stringResource(R.string.setting_capability_permissions_unmapped)} · ${entry.source} · ${formatTime(entry.approvedAtMs)}",
-                                            style = LocalAmberType.current.meta,
-                                        )
-                                        Text(
-                                            stringResource(
-                                                R.string.setting_capability_permissions_digest_effect,
-                                                entry.argsDigest.take(12),
-                                                entry.effectId?.take(8) ?: "-",
-                                            ),
-                                            style = LocalAmberType.current.meta,
-                                        )
-                                    }
+                                    Text(formatTime(entry.approvedAtMs), style = LocalAmberType.current.meta)
                                 },
                                 headlineContent = {
+                                    val capabilityLabel = entry.capability?.let {
+                                        PermissionDisplayLocalizer.capabilityLabel(context, it)
+                                    } ?: stringResource(R.string.setting_capability_permissions_unmapped)
                                     Text(
                                         stringResource(
                                             R.string.setting_capability_permissions_tool_decision,
-                                            entry.toolName,
+                                            toolTitles.resolve(entry.toolName, capabilityLabel, ""),
                                             if (entry.decision == "approved") {
                                                 stringResource(R.string.setting_capability_permissions_decision_approved)
                                             } else {

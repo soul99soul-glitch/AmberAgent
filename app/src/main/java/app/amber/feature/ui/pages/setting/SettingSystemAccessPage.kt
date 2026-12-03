@@ -200,7 +200,7 @@ fun SettingSystemAccessPage(
                 item("runtime") {
                     SettingCardGroup(title = stringResource(R.string.setting_system_access_runtime_section)) {
                         statuses
-                            .filter { (capability, _) -> capability.specialAccess == null }
+                            .filter { (capability, _) -> capability.specialAccess == null && !capability.adapterManaged }
                             .forEach { (capability, status) ->
                                 permissionItem(
                                     capability = capability,

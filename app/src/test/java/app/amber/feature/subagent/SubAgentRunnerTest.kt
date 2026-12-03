@@ -246,6 +246,8 @@ class SubAgentRunnerTest {
             enableCoreMemory = true,
             enableShortTermMemory = true,
             enableLongTermMemory = true,
+            autoApproveHighRiskToolCalls = true,
+            smartRiskReviewEnabled = true,
         ))
         val child = definition(toolAllowlist = emptySet()).copy(temperature = 0.35f)
         GenerationSubAgentRunner(kernel).run(
@@ -257,6 +259,7 @@ class SubAgentRunnerTest {
             liveParts = MutableStateFlow(emptyList()),
         )
         assertEquals(2, kernel.sessions.size)
+        assertTrue(kernel.sessions.all { it.autoApproveHighRiskTools && it.smartRiskReviewEnabled })
         val first = kernel.sessions.first().settings
         val retry = kernel.sessions.last().settings
         assertSame(first, retry)

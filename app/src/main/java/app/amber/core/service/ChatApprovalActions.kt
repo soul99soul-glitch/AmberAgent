@@ -6,6 +6,8 @@ import app.amber.agent.R
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.runtime.AgentRunId
+import app.amber.core.ai.tools.TOOL_THEME_PACK_IMPORT
+import app.amber.core.jev.hasSmartRiskHold
 import app.amber.core.settings.Capability
 import app.amber.core.settings.CapabilityFlags
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
@@ -31,6 +33,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -120,7 +124,9 @@ class ChatApprovalActions(
             ?: return ApprovalDecisionResult(shouldResume = false, applied = false)
         if (!matchesPending(pendingTool)) return ApprovalDecisionResult(shouldResume = false, applied = false)
         val approvedToolName = pendingTool.toolName
-        if (approved && !canApproveSensitiveTool(approvedToolName)) {
+        if (approved && (!canApproveSensitiveTool(approvedToolName) ||
+                (approvedToolName == ASK_USER_TOOL_NAME && answer == null))
+        ) {
             return ApprovalDecisionResult(shouldResume = false, applied = false)
         }
         val newApprovalState = when {
@@ -179,6 +185,7 @@ class ChatApprovalActions(
         conversationId: Uuid,
         autoApproveHighRiskTools: Boolean,
         owner: ManagedLocalTask? = null,
+        smartRiskReviewEnabled: Boolean = false,
     ): AgentRunId? {
         if (!autoApproveHighRiskTools) return null
         if (!useDurableRuntime()) return null
@@ -192,17 +199,15 @@ class ChatApprovalActions(
         val pendingTools = conversation.currentMessages.lastOrNull { owner == null || it.id in owner.streamedMessageIds }
             ?.getTools()?.filter { it.isPending }
             .orEmpty()
-        // ask_user remains an explicit human interaction. Do not re-arm a
-        // mixed approval batch from a global setting; the kernel independently
-        // rechecks the policy before any execution.
+        // L3 true human-in-the-loop prompts (ask_user, theme_pack_import apply) remain manual.
+        // Nested recipe screen steps follow unified L2 unattended policy when full-autonomous is enabled.
         if (
             pendingTools.isEmpty() ||
             pendingTools.any { tool ->
-                tool.toolName == ASK_USER_TOOL_NAME || (tool.toolName.startsWith("recipe_") && tool.requiresIndividualScreenApproval()) ||
-                    // Jev 复核收紧的调用只能由用户逐个决定。
-                    tool.metadata?.containsKey(app.amber.core.jev.JevAutoApprovalGate.METADATA_KEY) == true ||
-                    tool.metadata?.containsKey(app.amber.core.jev.JevApprovalTriage.METADATA_KEY) == true ||
-                    tool.metadata?.get("run_id")?.jsonPrimitive?.contentOrNull != waitingRun.runId
+                tool.toolName == ASK_USER_TOOL_NAME ||
+                    tool.toolName == TOOL_THEME_PACK_IMPORT ||
+                    (smartRiskReviewEnabled && hasSmartRiskHold(tool.metadata)) ||
+                    (tool.metadata?.get("run_id") as? JsonPrimitive)?.contentOrNull != waitingRun.runId
             }
         ) return null
         return expectedRunId
@@ -211,6 +216,7 @@ class ChatApprovalActions(
     internal suspend fun approvePendingAutoApprovableTools(
         conversationId: Uuid,
         owner: ManagedLocalTask? = null,
+        smartRiskReviewEnabled: Boolean = false,
     ): ApprovalDecisionResult? {
         val conversation = conversationStore.ensureFullConversationLoaded(conversationId)
         var changed = false
@@ -221,11 +227,9 @@ class ChatApprovalActions(
             val messages = node.messages.map message@{ message ->
                 if (owner != null && message.id != node.currentMessage.id) return@message message
                 val parts = message.parts.map { part ->
-                    if (part !is UIMessagePart.Tool || !part.isPending || part.toolName == "ask_user" ||
-                        part.requiresIndividualScreenApproval() ||
-                        // Jev 复核收紧的调用不随开关批量批准，只能由用户在卡片上决定。
-                        part.metadata?.containsKey(app.amber.core.jev.JevAutoApprovalGate.METADATA_KEY) == true ||
-                        part.metadata?.containsKey(app.amber.core.jev.JevApprovalTriage.METADATA_KEY) == true
+                    if (part !is UIMessagePart.Tool || !part.isPending ||
+                        !part.canUseConversationAutoApproval() ||
+                        (smartRiskReviewEnabled && hasSmartRiskHold(part.metadata))
                     ) {
                         part
                     } else {
@@ -255,6 +259,23 @@ class ChatApprovalActions(
         }
 
         return ApprovalDecisionResult(shouldResume = !hasPendingTools)
+    }
+
+    private fun UIMessagePart.Tool.canUseConversationAutoApproval(): Boolean {
+        if (toolName == ASK_USER_TOOL_NAME || toolName == TOOL_THEME_PACK_IMPORT || requiresIndividualScreenApproval()) {
+            return false
+        }
+        val trace = metadata?.get("permission_trace") as? JsonObject ?: return false
+        if (trace["source"] == JsonPrimitive("capability")) return false
+        val policy = trace["policy"] as? JsonObject ?: return false
+        val tier = policy["approval_tier"]
+        return if (tier != null) {
+            tier == JsonPrimitive("l1")
+        } else {
+            // Pending calls saved before Wave 3 stored the same gate as separate fields.
+            policy["auto_approvable"] == JsonPrimitive(true) && policy["risk"] != JsonPrimitive("high") &&
+                policy["always_ask"] != JsonPrimitive(true) && policy["mandatory_approval"] != JsonPrimitive(true)
+        }
     }
 
     internal suspend fun recordCapabilityApproval(
@@ -423,7 +444,10 @@ class ChatApprovalActions(
             copy = PendingUserMessageDisplayCopy.from(context),
         )
         val explicitApproval = message.isToolApprovalContinuation()
-        if (explicitApproval && blockingTools.any { it.isPending && it.requiresIndividualScreenApproval() }) {
+        if (explicitApproval && blockingTools.any {
+                it.isPending && (it.toolName == TOOL_THEME_PACK_IMPORT || it.requiresIndividualScreenApproval())
+            }
+        ) {
             return IdleToolBlockerDecision(
                 changed = false, shouldResume = false, blockingToolNames = blockingTools.map { it.toolName },
                 awaitingIndividualApproval = true,

@@ -126,15 +126,17 @@ class ExecutionPolicyCoveragePinTest {
         private val EXPECTED_CAPABILITY_TOOLS: Map<Capability, Set<String>> = mapOf(
             Capability.FILESYSTEM_READ to setOf(
                 "file_list", "file_read", "file_search", "pdf_read", "office_read",
-                "image_info", "ocr_image", "archive_list", "external_file_read",
-                "view_image", "send_to_chat",
+                "image_info", "ocr_image", "archive_list", "external_file_list", "external_file_read",
+                "view_image", "send_to_chat", "media_search",
+                "icloud_list", "icloud_stat", "icloud_read", "icloud_search", "icloud_status",
             ),
             Capability.FILESYSTEM_WRITE to setOf(
                 "file_write", "file_edit", "file_move", "archive_create", "archive_extract",
                 "image_convert", "external_file_write", "download_file", "pdf_render_page",
+                "icloud_write",
             ),
             Capability.WORKSPACE_DELETE to setOf("external_file_delete"),
-            Capability.MEDIA_EXPORT to setOf("save_to_gallery", "save_to_downloads"),
+            Capability.MEDIA_EXPORT to setOf("save_to_gallery", "save_to_downloads", "share_file", "share_text"),
             Capability.NETWORK_CONNECT to setOf(
                 "http_request", "search_web", "scrape_web",
                 "webview_open", "webview_search_open", "webview_read", "webview_wait_for_load",
@@ -145,38 +147,62 @@ class ExecutionPolicyCoveragePinTest {
                 "wm_stations", "wm_recipe_candidates", "wm_signed_fetch", "wm_extract", "wm_site_add",
                 "wm_site_remove", "wm_profile_synthesize", "wm_click", "wm_tap", "wm_type", "wm_keys",
                 "wm_select", "wm_eval", "wm_run_goal",
+                "relay_send_to_device", "relay_list_inbox", "relay_receive_item",
+                "feishu_docs_append_block", "feishu_docs_create", "github_repo_read", "hn_search",
+                "bilibili_video_info", "juejin_article_read", "reddit_post_read", "zhihu_answer_read",
             ),
             Capability.MCP_IMPORT to setOf("mcp_import_from_skill", "mcp_test"),
-            Capability.MCP_TOOL to setOf("mcp_call_tool"),
+            Capability.MCP_TOOL to setOf("mcp_call_tool", "mcp_list", "mcp_preview_import_from_skill"),
             Capability.SKILL_PROMOTE to setOf("skill_import", "skill_rollback"),
-            Capability.SOUL_UPDATE to setOf("agent_prompt_config", "soul_import", "soul_rollback"),
+            Capability.SOUL_UPDATE to setOf("agent_prompt_config", "agent_soul_update", "soul_import", "soul_rollback"),
             Capability.RECIPE_IMPORT to setOf("recipe_import", "recipe_rollback", "recipe_delete"),
             // provider_config_apply / provider_refresh_models /
             // settings_set_model_slot are named via TOOL_* constants, so the
             // scanner never sees their literals; they are pinned explicitly in
             // the test body above instead of here.
             Capability.PROVIDER_CONFIG to emptySet(),
+            Capability.TERMINAL_EXEC to setOf(
+                "terminal_execute", "terminal_install_packages", "terminal_job_read", "terminal_job_start",
+                "terminal_job_stop", "terminal_job_wait", "terminal_session_exec", "terminal_session_read",
+                "terminal_session_start", "terminal_session_stop", "terminal_ssh_profiles",
+                "terminal_workspace_flush",
+            ),
+            Capability.SSH_CONFIG to setOf(
+                "ssh_profile_create", "ssh_profile_update", "ssh_profile_delete",
+                "ssh_key_generate", "ssh_key_import", "ssh_key_delete", "ssh_profile_list", "ssh_key_list",
+            ),
             Capability.SMS_READ to setOf("sms_list", "sms_read"),
             Capability.SMS_SEND to setOf("sms_send"),
             Capability.CALL_LOG_READ to setOf("call_log_list"),
             Capability.CALL_PHONE to setOf("call_phone"),
             Capability.CONTACTS_READ to setOf("contacts_search"),
             Capability.CONTACTS_WRITE to setOf("contacts_write"),
+            Capability.CALENDAR_ACCESS to setOf("calendar_list", "calendar_create", "calendar_update", "calendar_delete"),
+            Capability.NOTIFICATION_ACCESS to setOf("notification_list", "notification_post"),
+            Capability.HEALTH_READ to setOf("health_summary"),
             Capability.LOCATION_CURRENT to setOf("location_current"),
             Capability.AUDIO_RECORD to setOf("audio_record_once"),
+            Capability.VOICE_CALL to setOf("voice_call"),
             Capability.SCREEN_CAPTURE to setOf("screen_screenshot"),
-            // AccessibilityService 驱动面：手势/树读取/查找——open_app/open_url
-            // 走 Intent、screenshot 走 MediaProjection，不在此能力内。
             Capability.SCREEN_CONTROL to setOf(
                 "screen_click", "screen_long_click", "screen_swipe", "screen_input_text",
                 "screen_back", "screen_home", "screen_read_ui", "screen_find_text",
                 "screen_tap_text", "screen_wait_for_text", "screen_scroll_until",
+                "screen_open_app", "screen_open_url",
                 // 观察自控面本身（状态/已装应用）与结束会话不扩权，留在观察面。
                 "screen_status", "screen_apps", "screen_stop", "screen_remove_app", "screen_collect_list",
             ),
             // screen_add_app 落盘一个可被 screen_run_goal 进入的应用 = 扩大自控范围。
             Capability.SCREEN_AUTOMATION to setOf("screen_run_goal", "screen_run_flow", "screen_add_app"),
             Capability.CLIPBOARD_ACCESS to setOf("clipboard_tool"),
+            Capability.DEVICE_SYSTEM to setOf(
+                "usage_stats_list", "device_phone_state", "apps_list", "apps_installed_list",
+                "app_open", "app_info", "settings_open", "intent_open",
+                "battery_status", "network_status", "wifi_status", "device_info",
+            ),
+            Capability.PERSONAL_DATA to setOf(
+                "todo_add", "todo_complete", "todo_list", "memory_tool", "memory_list", "memory_write", "memory_delete",
+            ),
         )
 
         /**
@@ -215,8 +241,6 @@ class ExecutionPolicyCoveragePinTest {
             // Local reminders share the durable scheduler/approval boundary;
             // they accept no file path, network URL, or shell command.
             "reminder_create", "reminder_delete", "reminder_list", "reminder_update",
-            // Memory store (its own persistence domain).
-            "memory_delete", "memory_list", "memory_tool", "memory_write",
             // Deep-read finish (playbook reads/writes are capability-mapped).
             "deep_read_finish",
             // Recipe runtime preview (import/rollback/delete are mapped).
@@ -224,54 +248,19 @@ class ExecutionPolicyCoveragePinTest {
             // js_cell_*: sandboxed cell-private state (P4-03).
             "js_cell_create", "js_cell_load", "js_cell_run", "js_cell_store",
             "js_cell_terminate", "js_cell_wait",
-            // WebMount site adapters: session-scoped reads through the logged-in
-            // wm_* session; no direct URL argument (domain dimension rides the
-            // wm_open/wm_signed_fetch primitives instead).
-            "feishu_docs_append_block", "feishu_docs_append_callout", "feishu_docs_append_heading",
-            "feishu_docs_append_list_item", "feishu_docs_blocks", "feishu_docs_create",
-            "feishu_docs_list", "feishu_docs_markdown_pack", "feishu_docs_network_summary",
-            "feishu_docs_read", "feishu_docs_resolve", "feishu_docs_search", "feishu_docs_snapshot",
-            "github_file_read", "github_issue_list", "github_pr_list", "github_repo_read",
-            "github_repo_search", "github_user_read",
-            "hn_item_read", "hn_search", "hn_top", "hn_user_read",
-            "bilibili_hot_videos", "bilibili_search", "bilibili_user_history", "bilibili_video_info",
-            "juejin_article_read", "juejin_feed", "juejin_my_posts", "juejin_pins", "juejin_search",
-            "reddit_post_read", "reddit_search", "reddit_subreddit_read", "reddit_top",
-            "zhihu_answer_read", "zhihu_feed", "zhihu_question_read", "zhihu_search",
             // Model-council room control (its report writer IS path-mapped).
             "model_council_cancel", "model_council_read", "model_council_start",
             "model_council_status", "model_council_wait",
             // Novel-tree prefix-scoped reads; the raw-path read/write pair is
             // in UNMODELED_ROOT_PATH_TOOLS (fail-closed) instead.
             "novel_workspace_grep", "novel_workspace_list", "novel_workspace_status",
-            // iCloud status probe; the path-bearing icloud_* tools are in
-            // UNMODELED_ROOT_PATH_TOOLS (fail-closed) instead.
-            "icloud_status",
-            // screen_open_app 走 Intent launch、vlm_task 只登记意图不动作——
-            // 其余 screen_* 操控面已映射 Capability.SCREEN_CONTROL。
-            "screen_open_app", "vlm_task",
-            // Device / system info + settings surfaces (feature/tools/access):
-            // read-mostly inventory and Android-setting launches; intent_open
-            // (domain) and share_file (path) are mapped instead.
-            "app_info", "app_open", "apps_installed_list", "apps_list",
-            "battery_status", "calendar_create", "calendar_list", "device_info",
-            // Calendar mutations retain Android permissions + explicit approval,
-            // matching the existing calendar_create exemption.
-            "calendar_update", "calendar_delete",
-            // Read-only Health Connect aggregation; explicit tool approval and
-            // Health Connect grants own access, with no policy capability yet.
-            "health_summary",
-            "device_phone_state", "media_search", "network_status", "settings_open",
-            "usage_stats_list", "wifi_status",
-            // Notifications and text share (share_file IS path-mapped).
-            "notification_list", "notification_post", "share_text",
+            // vlm_task only records intent; screen_* tools are now mapped under SCREEN_CONTROL / SCREEN_AUTOMATION.
+            "vlm_task",
             // Skill inventory (import/preview/validate/use_skill are mapped).
             "skills_list",
             // Subagent control (SubAgentTools; scope re-uses the parent policy).
             "subagent_cancel", "subagent_followup", "subagent_interrupt", "subagent_list",
             "subagent_read", "subagent_send_message", "subagent_start", "subagent_wait",
-            // MCP inventory/preview (call/import are capability-mapped).
-            "mcp_list", "mcp_preview_import_from_skill",
         )
     }
 }

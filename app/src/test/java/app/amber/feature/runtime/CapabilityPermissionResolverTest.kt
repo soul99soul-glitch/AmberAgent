@@ -95,6 +95,17 @@ class CapabilityPermissionResolverTest {
     }
 
     @Test
+    fun capabilityAutoDoesNotTurnAnExternalMcpCallIntoARead() {
+        val decision = resolve(
+            tool("mcp_call_tool", needsApproval = true),
+            toolCall("mcp_call_tool"),
+            autoApproveTools = true,
+            capabilityPermissions = state(Capability.MCP_TOOL to CapabilityPolicy.AUTO),
+        )
+        assertEquals(PermissionDecisionAction.ASK, decision)
+    }
+
+    @Test
     fun expandedMcpToolUsesMcpCapabilityRiskFloor() {
         assertEquals(Capability.MCP_TOOL, app.amber.feature.tools.capabilityForTool("mcp__server__tool"))
         val decision = resolve(
@@ -280,10 +291,32 @@ class CapabilityPermissionResolverTest {
     }
 
     @Test
-    fun askPolicyBeatsAutoSwitches() {
+    fun aParkedApprovedToolCannotRunAfterItsCapabilityIsDisabled() {
+        val decision = resolve(
+            tool("calendar_create", needsApproval = true),
+            toolCall("calendar_create").copy(approvalState = ToolApprovalState.Approved),
+            autoApproveTools = true,
+            autoApproveHighRiskTools = true,
+            capabilityPermissions = state(Capability.CALENDAR_ACCESS to CapabilityPolicy.DISABLED),
+        )
+        assertEquals(PermissionDecisionAction.DENY, decision)
+    }
+
+    @Test
+    fun askPolicyHoldsStandardAutoButDoesNotOverrideFullAutonomous() {
         val withAsk = state(Capability.FILESYSTEM_READ to CapabilityPolicy.ASK)
         assertEquals(
             PermissionDecisionAction.ASK,
+            resolve(
+                tool("file_read"),
+                toolCall("file_read"),
+                autoApproveTools = true,
+                autoApproveHighRiskTools = false,
+                capabilityPermissions = withAsk,
+            ),
+        )
+        assertEquals(
+            PermissionDecisionAction.ALLOW,
             resolve(
                 tool("file_read"),
                 toolCall("file_read"),
@@ -292,6 +325,34 @@ class CapabilityPermissionResolverTest {
                 capabilityPermissions = withAsk,
             ),
         )
+    }
+
+    @Test
+    fun newlyMappedCapabilityDomainsEnforceDisabledEvenInFullAutonomous() {
+        val mappedSamples = listOf(
+            "terminal_execute" to Capability.TERMINAL_EXEC,
+            "ssh_profile_create" to Capability.SSH_CONFIG,
+            "calendar_create" to Capability.CALENDAR_ACCESS,
+            "notification_list" to Capability.NOTIFICATION_ACCESS,
+            "health_summary" to Capability.HEALTH_READ,
+            "voice_call" to Capability.VOICE_CALL,
+            "usage_stats_list" to Capability.DEVICE_SYSTEM,
+            "relay_send_to_device" to Capability.NETWORK_CONNECT,
+            "external_file_list" to Capability.FILESYSTEM_READ,
+        )
+        mappedSamples.forEach { (toolName, expectedCapability) ->
+            assertEquals(expectedCapability, app.amber.feature.tools.capabilityForTool(toolName))
+            assertEquals(
+                PermissionDecisionAction.DENY,
+                resolve(
+                    tool(toolName, needsApproval = true),
+                    toolCall(toolName),
+                    autoApproveTools = true,
+                    autoApproveHighRiskTools = true,
+                    capabilityPermissions = state(expectedCapability to CapabilityPolicy.DISABLED),
+                ),
+            )
+        }
     }
 
     @Test
@@ -383,7 +444,7 @@ class CapabilityPermissionResolverTest {
             toolDef = tool("mcp_import_from_skill", needsApproval = true),
             tool = toolCall("mcp_import_from_skill"),
             autoApproveTools = true,
-            autoApproveHighRiskTools = true,
+            autoApproveHighRiskTools = false,
             capabilityPermissions = state,
             permissionContext = CapabilityPermissionContext(
                 assistantId = "assistant-1",
@@ -394,6 +455,21 @@ class CapabilityPermissionResolverTest {
 
         assertEquals(PermissionDecisionAction.ASK, decision.action)
         assertEquals(CapabilityPermissionScope.CONVERSATION, decision.trace.capabilityPolicyScope)
+
+        val fullAutonomousDecision = resolver.resolve(
+            toolDef = tool("mcp_import_from_skill", needsApproval = true),
+            tool = toolCall("mcp_import_from_skill"),
+            autoApproveTools = true,
+            autoApproveHighRiskTools = true,
+            capabilityPermissions = state,
+            permissionContext = CapabilityPermissionContext(
+                assistantId = "assistant-1",
+                conversationId = "conversation-1",
+                sessionId = null,
+            ),
+        )
+        assertEquals(PermissionDecisionAction.ALLOW, fullAutonomousDecision.action)
+        assertEquals("settings_unattended", fullAutonomousDecision.source)
     }
 
     @Test

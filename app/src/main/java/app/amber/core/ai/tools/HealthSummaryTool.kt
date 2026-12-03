@@ -25,12 +25,7 @@ fun createHealthSummaryTool(reader: HealthSummaryReader): Tool = Tool(
     allowsAutoApproval = false,
     execute = { input ->
         val days = input.jsonObject["days"]?.jsonPrimitive?.intOrNull ?: HealthSummaryReader.DEFAULT_DAYS
-        // The host owns the adapter authorization state. This first tool boundary
-        // never treats a settings intent or missing state as an authorization grant.
-        val result = reader.readSummary(
-            days = days,
-            authorizationGranted = reader.status().state == app.amber.feature.health.HealthAdapterState.READY,
-        )
+        val result = reader.readSummary(days = days)
         listOf(UIMessagePart.Text(result.fold(HealthSummaryTool::success, HealthSummaryTool::failure)))
     },
 )

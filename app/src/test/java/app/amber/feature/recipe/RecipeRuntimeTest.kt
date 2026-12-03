@@ -620,6 +620,11 @@ class RecipeRuntimeTest {
         assertFalse(resume.contains("235913"))
 
         foreground = "different.app"
+        val unattended = context.copy(autoApproveHighRiskTools = true)
+        val autoResumed = runner.run(recipe, outer.inputAsJson().jsonObject, unattended) { primitives }
+        assertEquals("failed", autoResumed.getValue("status").jsonPrimitive.content)
+        assertTrue(writeCalls.isEmpty())
+
         val approved = buildJsonObject {
             outer.inputAsJson().jsonObject.forEach { (key, value) -> put(key, value) }
             put(RECIPE_RESUME_APPROVED_INPUT_KEY, true)
@@ -627,6 +632,11 @@ class RecipeRuntimeTest {
         val result = runner.run(recipe, approved, context) { primitives }
         assertEquals("failed", result.getValue("status").jsonPrimitive.content)
         assertTrue(writeCalls.isEmpty())
+
+        foreground = "target.app"
+        val fresh = runner.run(recipe, inputs, unattended) { primitives }
+        assertEquals("ok", fresh.getValue("status").jsonPrimitive.content)
+        assertEquals(1, writeCalls.size)
     }
 
     @Test

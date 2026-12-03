@@ -526,7 +526,7 @@
   <string name="setting_page_agent_execution">実行と表示</string>
   <string name="setting_page_tts">Text-to-Speech</string>
   <string name="setting_page_tts_desc">System TTS preview, speech rate, and stop</string>
-  <string name="setting_page_agent_permissions">権限と承認</string>
+  <string name="setting_page_agent_permissions">接続と権限</string>
   <string name="setting_page_experimental_features">実験的機能</string>
   <string name="setting_page_advanced_features">Advanced Features</string>
   <string name="setting_page_webmount">WebMount</string>
@@ -871,7 +871,7 @@
   <string name="setting_page_agent_generation_retry_count_value">%1$d 回</string>
   <string name="setting_page_agent_generation_keepalive">バックグラウンドのキープアライブ</string>
   <string name="setting_page_agent_generation_keepalive_desc">Amber の生成中にフォアグラウンド通知を使用します。</string>
-  <string name="setting_agent_permissions_page_title">権限と承認</string>
+  <string name="setting_agent_permissions_page_title">接続と権限</string>
   <string name="setting_agent_permissions_access_section">システムアクセス</string>
   <string name="setting_agent_permissions_approval_section">承認ポリシー</string>
   <string name="setting_experimental_page_title">実験的機能</string>
@@ -1932,7 +1932,7 @@
   <string name="setting_capability_permissions_risk_sensitive">要注意</string>
   <string name="setting_capability_permissions_title">Capability の権限</string>
   <string name="setting_capability_permissions_tool_decision">%1$s · %2$s</string>
-  <string name="setting_capability_permissions_unmapped">未マッピング</string>
+  <string name="setting_capability_permissions_unmapped">その他の操作</string>
   <string name="setting_experimental_mini_apps_desc">Amber で軽量な HTML ツールを生成、保存、実行できます</string>
   <string name="setting_model_page_daydream_model_desc">バックグラウンドでメモリを整理・統合・確認するために使用します。より高度な推論モデルを推奨します。</string>
   <string name="setting_model_page_daydream_model_title">Daydream モデル</string>

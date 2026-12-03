@@ -69,6 +69,20 @@ fun isAccessibilityL3ActionTool(name: String): Boolean = name in ACCESSIBILITY_L
 
 fun isAccessibilityL1ReadTool(name: String): Boolean = name in ACCESSIBILITY_L1_READ_TOOLS
 
+/**
+ * 统一的四档工具审批分层（Wave 3 方案 A）：
+ * - [L0] 免工具审批：读取与明确允许的应用内操作。
+ * - [L1] 常规本地写入：在「日常自动」与「完全托管」模式自动放行。
+ * - [L2] 高风险与外部代操作：仅在「完全托管」模式自动放行（向下兼容 L1 + L2）。
+ * - [L3] 仅限真正人机交互：`ask_user`、`theme_pack_import` 持久化应用、首次未知 SSH 主机指纹。
+ */
+enum class ToolApprovalTier {
+    L0,
+    L1,
+    L2,
+    L3,
+}
+
 fun toolRiskLevel(toolName: String, risk: ToolRisk): String = when {
     toolName in ACCESSIBILITY_L3_ACTION_TOOLS -> "L3"
     toolName in ACCESSIBILITY_L1_READ_TOOLS -> "L1"
@@ -132,7 +146,16 @@ data class ToolInvocationPolicy(
     val reason: String? = null,
     val mandatoryApproval: Boolean = false,
     val alwaysAsk: Boolean = false,
-)
+) {
+    val approvalTier: ToolApprovalTier
+        get() = when {
+            name == "ask_user" || (name == "theme_pack_import" && needsApproval) -> ToolApprovalTier.L3
+            mandatoryApproval || alwaysAsk || risk == ToolRisk.High -> ToolApprovalTier.L2
+            !needsApproval -> ToolApprovalTier.L0
+            autoApprovable -> ToolApprovalTier.L1
+            else -> ToolApprovalTier.L2
+        }
+}
 
 class ToolRegistry private constructor(
     private val entries: List<Entry>,
@@ -184,6 +207,7 @@ class ToolRegistry private constructor(
                 (mutates && name !in APPROVAL_FREE_MUTATION_TOOLS) ||
                 risk == ToolRisk.High
             val effectiveAutoApproval = !mandatoryApprovalEffective &&
+                !isExternalMcpCall() &&
                 allowsAutoApproval &&
                 risk != ToolRisk.High &&
                 !requiresFailClosedAutoApproval(
@@ -320,11 +344,12 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     var riskExplicit = baseRiskProfile.explicit
     var mandatoryApprovalEffective = mandatoryApproval ||
         name in ACCESSIBILITY_L3_ACTION_TOOLS
-    var needsApproval = mandatoryApprovalEffective ||
+    val externalMcpCall = isExternalMcpCall()
+    var needsApproval = mandatoryApprovalEffective || externalMcpCall ||
         needsApproval ||
         (baseMutates && name !in APPROVAL_FREE_MUTATION_TOOLS) ||
         baseRisk == ToolRisk.High
-    var autoApprovable = !mandatoryApprovalEffective && allowsAutoApproval && baseRisk != ToolRisk.High
+    var autoApprovable = !mandatoryApprovalEffective && !externalMcpCall && allowsAutoApproval && baseRisk != ToolRisk.High
     var concurrencySafe = concurrencySafe()
 
     when (name) {
@@ -358,6 +383,13 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             needsApproval = !safe
             autoApprovable = safe || (allowsAutoApproval && risk != ToolRisk.High)
             concurrencySafe = safe
+        }
+
+        "relay_receive_item" -> {
+            val consumesItem = input.booleanValue("consume")
+            risk = if (consumesItem) ToolRisk.High else ToolRisk.Normal
+            needsApproval = consumesItem
+            autoApprovable = !consumesItem
         }
 
         "memory_tool" -> {
@@ -470,15 +502,6 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             concurrencySafe = readOnly
         }
 
-        "mcp_call_tool" -> {
-            mutates = true
-            risk = ToolRisk.Sensitive
-            riskExplicit = true
-            needsApproval = true
-            autoApprovable = allowsAutoApproval
-            concurrencySafe = false
-        }
-
         "wm_eval" -> {
             // Arbitrary JS in the user's logged-in WebView — treat as high-risk
             // mutation; always needs explicit approval.
@@ -529,12 +552,13 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
 
         "wm_site_add" -> {
             // Adding a station changes the user's persisted site list and may
-            // make adapter/profile capabilities appear in later runs. Keep an
-            // explicit per-call human approval even though the change is
-            // reversible; bulk-add must not bypass the same consent boundary.
+            // make adapter/profile capabilities appear in later runs. Classified
+            // as L2 high-risk: cautious & standard-auto ask; full-autonomous
+            // mode allows unattended execution (downward-compatible L1+L2).
             mutates = true
-            risk = ToolRisk.Sensitive
+            risk = ToolRisk.High
             riskExplicit = true
+            mandatoryApprovalEffective = true
             needsApproval = true
             autoApprovable = false
             concurrencySafe = false
@@ -542,12 +566,14 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
 
         "wm_site_remove" -> {
             // Destructive: clears cookies + OAuth credentials + tokens for
-            // the site. Always require explicit per-call approval.
+            // the site. Classified as L2 high-risk: cautious & standard-auto
+            // ask; full-autonomous mode allows unattended execution.
             mutates = true
-            risk = ToolRisk.Sensitive
+            risk = ToolRisk.High
             riskExplicit = true
+            mandatoryApprovalEffective = true
             needsApproval = true
-            autoApprovable = allowsAutoApproval
+            autoApprovable = false
             concurrencySafe = false
         }
 
@@ -699,6 +725,7 @@ private val MEDIA_APPROVAL_FREE_MUTATION_TOOLS = setOf(
     "send_to_chat",
     "save_to_gallery",
     "save_to_downloads",
+    "relay_receive_item",
 )
 
 private val APPROVAL_FREE_MUTATION_TOOLS =
@@ -716,7 +743,7 @@ private val EXTERNAL_ACTION_TOOLS = setOf(
 
 private fun Tool.mutatesState(): Boolean {
     if (name in EXTERNAL_ACTION_TOOLS || name in SSH_PROFILE_WRITE_TOOL_NAMES) return true
-    if (name.startsWith("mcp__")) return true
+    if (isExternalMcpCall()) return true
     if (name == "memory_tool") return true
     if (name == "run_plan_update" || name == "agent_soul_update" || name == "agent_soul_get" || name == "react_to_message" || name in setOf("bot_create", "bot_list", "bot_send_message", "todo_add", "todo_complete", "todo_list", "leave_note")) return false
     // screen_stop 只结束本次自控会话，不改用户数据；把它当写入会让"停手"也需要审批。
@@ -746,7 +773,6 @@ private fun Tool.mutatesState(): Boolean {
         name.contains("_install") ||
         name.contains("_stop") ||
         name == "pdf_render_page" ||
-        name == "mcp_call_tool" ||
         name == "agent_prompt_config" ||
         name == "model_council_make_report" ||
         name in APPROVAL_FREE_MUTATION_TOOLS ||
@@ -754,7 +780,7 @@ private fun Tool.mutatesState(): Boolean {
         name.startsWith("memory_") && name != "memory_list" ||
         name == "conversation_compact" ||
         name in setOf("subagent_start", "subagent_cancel") ||
-        name in setOf("wm_click", "wm_tap", "wm_type", "wm_keys", "wm_select", "wm_eval", "wm_site_remove") ||
+        name in setOf("wm_click", "wm_tap", "wm_type", "wm_keys", "wm_select", "wm_eval", "wm_site_add", "wm_site_remove") ||
         name == "screen_run_goal" ||
         name == "screen_run_flow" ||
         name.startsWith("skill_enable") ||
@@ -782,10 +808,11 @@ private fun Tool.hasMutatingNameHint(): Boolean {
 private fun Tool.riskProfile(): RiskProfile = when {
     name == VOICE_CALL_TOOL_NAME -> RiskProfile(ToolRisk.Normal, explicit = true)
     name in setOf("send_to_chat", "save_to_gallery", "save_to_downloads", "view_image") -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name == "relay_receive_item" -> RiskProfile(ToolRisk.Normal, explicit = true)
     name == "http_request" -> RiskProfile(ToolRisk.High, explicit = true)
     name == "memory_tool" -> RiskProfile(ToolRisk.High, explicit = true)
-    name == "mcp_call_tool" -> RiskProfile(ToolRisk.Sensitive, explicit = true)
-    name == "wm_eval" ||
+    isExternalMcpCall() -> RiskProfile(ToolRisk.Sensitive, explicit = true)
+    name in setOf("wm_eval", "wm_site_add", "wm_site_remove") ||
         name in ACCESSIBILITY_L3_ACTION_TOOLS ->
         RiskProfile(ToolRisk.High, explicit = true)
     // Provider config writers rewrite persisted credentials / endpoints /
@@ -811,6 +838,9 @@ private fun Tool.riskProfile(): RiskProfile = when {
     name == "ssh_profile_list" || name == "ssh_key_list" -> RiskProfile(ToolRisk.Normal, explicit = true)
     else -> RiskProfile(ToolRisk.Normal, explicit = false)
 }
+
+// An external service's side effects cannot be inferred from its input schema.
+private fun Tool.isExternalMcpCall(): Boolean = name == "mcp_call_tool" || name.startsWith("mcp__")
 
 private fun Tool.alwaysAsk(input: JsonElement?): Boolean = when {
     name in ACCESSIBILITY_L3_ACTION_TOOLS -> true

@@ -5,6 +5,7 @@ import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.modelcouncil.ExternalCliToolRegistry
 import app.amber.feature.tools.EXTERNAL_CLI_COUNCIL_RUNNER_TYPES
+import app.amber.feature.tools.ToolApprovalTier
 import app.amber.feature.tools.ToolRisk
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -532,34 +533,72 @@ class PermissionDecisionResolverTest {
     }
 
     @Test
-    fun addingWebsiteAlwaysRequiresItsOwnUserConfirmation() {
-        for (context in listOf(ToolInvocationContext.Normal, ToolInvocationContext.SubAgent)) {
+    fun websiteSiteMutationsAskInCautiousAndStandardAutoButAllowInFullAutonomous() {
+        for (toolName in listOf("wm_site_add", "wm_site_remove")) {
             for (autoApprove in listOf(false, true)) {
-                val decision = resolver.resolve(
-                    toolDef = mandatoryTool("wm_site_add"),
-                    tool = toolCall("wm_site_add"),
+                val standardDecision = resolver.resolve(
+                    toolDef = mandatoryTool(toolName),
+                    tool = toolCall(toolName),
                     autoApproveTools = autoApprove,
+                    autoApproveHighRiskTools = false,
+                    autoApprovedToolNames = setOf(toolName),
+                )
+                assertEquals(PermissionDecisionAction.ASK, standardDecision.action)
+                assertEquals("mandatory_approval", standardDecision.source)
+                assertEquals(ToolApprovalTier.L2, standardDecision.trace.policy!!.approvalTier)
+            }
+            for (context in listOf(ToolInvocationContext.Normal, ToolInvocationContext.SubAgent)) {
+                val unattendedDecision = resolver.resolve(
+                    toolDef = mandatoryTool(toolName),
+                    tool = toolCall(toolName),
+                    autoApproveTools = true,
                     autoApproveHighRiskTools = true,
-                    autoApprovedToolNames = setOf("wm_site_add"),
+                    autoApprovedToolNames = setOf(toolName),
                     invocationContext = context,
                 )
-                assertEquals(PermissionDecisionAction.ASK, decision.action)
-                assertEquals("webmount_site_confirmation", decision.source)
+                assertEquals(PermissionDecisionAction.ALLOW, unattendedDecision.action)
+                assertEquals("settings_unattended", unattendedDecision.source)
             }
         }
     }
 
     @Test
-    fun removingWebsiteCannotBypassConfirmationInUnattendedMode() {
-        val decision = resolver.resolve(
-            toolDef = mandatoryTool("wm_site_remove"),
-            tool = toolCall("wm_site_remove"),
+    fun unifiedFourTierAndThreeModePolicyStaysConsistent() {
+        val l0 = resolver.resolve(
+            toolDef = readOnlyTool("file_read"),
+            tool = toolCall("file_read"),
+            autoApproveTools = false,
+            autoApproveHighRiskTools = false,
+        )
+        assertEquals(PermissionDecisionAction.ALLOW, l0.action)
+        assertEquals(ToolApprovalTier.L0, l0.trace.policy!!.approvalTier)
+
+        val l1Standard = resolver.resolve(
+            toolDef = readOnlyTool("subagent_start"),
+            tool = toolCall("subagent_start"),
+            autoApproveTools = true,
+            autoApproveHighRiskTools = false,
+        )
+        assertEquals(PermissionDecisionAction.ALLOW, l1Standard.action)
+        assertEquals(ToolApprovalTier.L1, l1Standard.trace.policy!!.approvalTier)
+
+        val l2Full = resolver.resolve(
+            toolDef = approvalTool("terminal_execute", allowsAutoApproval = false),
+            tool = toolCall("terminal_execute"),
             autoApproveTools = true,
             autoApproveHighRiskTools = true,
-            autoApprovedToolNames = setOf("wm_site_remove"),
         )
-        assertEquals(PermissionDecisionAction.ASK, decision.action)
-        assertEquals("webmount_site_confirmation", decision.source)
+        assertEquals(PermissionDecisionAction.ALLOW, l2Full.action)
+        assertEquals(ToolApprovalTier.L2, l2Full.trace.policy!!.approvalTier)
+
+        val l3ThemeApply = resolver.resolve(
+            toolDef = mandatoryTool("theme_pack_import"),
+            tool = toolCall("theme_pack_import", """{"action":"apply"}"""),
+            autoApproveTools = true,
+            autoApproveHighRiskTools = true,
+        )
+        assertEquals(PermissionDecisionAction.ASK, l3ThemeApply.action)
+        assertEquals(ToolApprovalTier.L3, l3ThemeApply.trace.policy!!.approvalTier)
     }
 
     @Test
@@ -572,6 +611,18 @@ class PermissionDecisionResolverTest {
         )
         assertEquals(PermissionDecisionAction.ALLOW, decision.action)
         assertEquals("approval_state", decision.source)
+    }
+
+    @Test
+    fun relayReceiveOnlyNeedsHighRiskApprovalWhenDeletingFromInbox() {
+        val receive = readOnlyTool("relay_receive_item")
+        val download = resolver.resolve(receive, toolCall(receive.name), false, false)
+        assertEquals(ToolApprovalTier.L0, download.trace.policy!!.approvalTier)
+        assertEquals(PermissionDecisionAction.ALLOW, download.action)
+
+        val consume = resolver.resolve(receive, toolCall(receive.name, """{"consume":true}"""), true, false)
+        assertEquals(ToolApprovalTier.L2, consume.trace.policy!!.approvalTier)
+        assertEquals(PermissionDecisionAction.ASK, consume.action)
     }
 
     private fun approvalTool(name: String, allowsAutoApproval: Boolean = true) = Tool(

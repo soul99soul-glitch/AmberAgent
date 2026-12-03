@@ -53,6 +53,7 @@ fun createToolPolicyExplainTool(registry: ToolRegistry): Tool = Tool(
             policy?.let {
                 put("category", it.category)
                 put("risk", it.risk.name.lowercase())
+                put("approval_tier", it.approvalTier.name.lowercase())
                 put("mutates", it.mutates)
                 put("needs_approval", it.needsApproval)
                 put("allows_auto_approval", it.autoApprovable)
