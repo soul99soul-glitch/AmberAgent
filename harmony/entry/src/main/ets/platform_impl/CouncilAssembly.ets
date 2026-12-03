@@ -235,9 +235,9 @@ export const createCouncilSeatLoop = async (
         // arkts-no-delete: resolveMcpTarget treats a null alias name as absent.
         args['name'] = null;
       }
-      const auto: boolean = deps.runtime.autoApproveAllToolCalls && live.runtime.autoApproveAllToolCalls;
       const high: boolean = deps.runtime.autoApproveHighRiskToolCalls && live.runtime.autoApproveHighRiskToolCalls;
-      if (resolver.resolve(toolDef, request.tool, auto, high, [], 'model_council').action !== 'allow') {
+      const auto: boolean = (deps.runtime.autoApproveAllToolCalls && live.runtime.autoApproveAllToolCalls) || high;
+      if (resolver.resolve(toolDef, request.tool, auto, high, [], 'model_council', live.runtime.toolPolicyOverrides).action !== 'allow') {
         throw new Error('工具自动批准权限已撤销，请重新发起本席位工具请求');
       }
       if (beforeEffect !== undefined) await beforeEffect(request);
@@ -247,7 +247,11 @@ export const createCouncilSeatLoop = async (
     }
   } });
   const firstLive: CouncilLiveScope = await deps.readLiveScope(deps.assistant.id);
-  const options: ToolLoopOptions = { tools: [], dispatcher: new AgentToolDispatcher({ hooks, autoApprovalReview: createEntryJevAutoApprovalReview(currentMessages(await store.load() ?? conversation)) }),
+  const dispatcher: AgentToolDispatcher = new AgentToolDispatcher({
+    hooks, toolPolicyOverrides: firstLive.runtime.toolPolicyOverrides,
+    autoApprovalReview: createEntryJevAutoApprovalReview(currentMessages(await store.load() ?? conversation)),
+  });
+  const options: ToolLoopOptions = { tools: [], dispatcher,
     captureInvocationMetadata: (part: UIMessagePartTool): JsonObject | null => {
       const metadata: JsonObject = terminalGuard?.captureInvocationMetadata(part) ?? {};
       if (part.toolName === 'mcp_call_tool') {
@@ -267,6 +271,7 @@ export const createCouncilSeatLoop = async (
     maxSteps: Math.min(deps.runtime.maxToolLoopSteps, firstLive.runtime.maxToolLoopSteps) };
   const refresh = async (live: CouncilLiveScope): Promise<AgentTool[]> => {
     const tools: AgentTool[] = await primitives(live);
+    dispatcher.setToolPolicyOverrides(live.runtime.toolPolicyOverrides);
     options.autoApproveTools = deps.runtime.autoApproveAllToolCalls && live.runtime.autoApproveAllToolCalls;
     options.autoApproveHighRiskTools = deps.runtime.autoApproveHighRiskToolCalls && live.runtime.autoApproveHighRiskToolCalls;
     if (mode === 'full') {

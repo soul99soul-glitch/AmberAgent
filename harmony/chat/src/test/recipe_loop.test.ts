@@ -121,6 +121,24 @@ test('manual AUTO checkpoint runs and resumes without model calls; missing paren
   assert.equal(model.state.streams, 0); assert.deepEqual(calls, ['read', 'write:output.txt']);
 });
 
+test('disabling a recipe before resume supersedes its saved approval', async () => {
+  const d = writeRecipe(); const calls: string[] = []; const defs = primitives(calls);
+  const f = persisted(d, [{ descriptor: d, enabled: true }]); const model = scripted([]);
+  const recipe = call('blocked', 'recipe__copy_text', { source: 'input.txt', destination: 'output.txt' },
+    { recipe_manual: true });
+  const adapter = createRecipeLoopAdapter({ store: f.store, installed: f.state.installed });
+  const parent = await adapter.prepare(recipe, defs);
+  const loop: ToolLoopOptions = {
+    tools: [...defs, ...createRecipeTools({ store: f.store, installed: f.state.installed, primitives: defs })],
+    recipeAdapter: adapter, manualToolCallId: 'blocked', autoApproveHighRiskTools: true,
+    dispatcher: new AgentToolDispatcher({ toolPolicyOverrides: { recipe__copy_text: 'deny' } }),
+    makeProviderForStep: model.factory,
+  };
+  const resumed = await runToolLoopContinuation(approve(conversation([parent]), 'blocked'), deps(model.provider, f.conversations), loop);
+  assert.equal(payload(partOf(resumed, 'blocked'))['status'], 'denied');
+  assert.deepEqual(calls, []);
+});
+
 test('mixed batch pauses later effects, resumes the pinned old Recipe and preserves checkpoint through ordinary writeback', async () => {
   const d = writeRecipe(); const calls: string[] = []; const defs = primitives(calls);
   const f = persisted(d, [{ descriptor: d, enabled: true }]);
@@ -210,7 +228,7 @@ test('auto approval review pauses real Recipe primitive checkpoint, retains targ
   let conv = await runChatTurnWithTools(makeConversation('recipe-review'), 'copy', deps(model.provider, f.conversations), loop);
   let parent = partOf(conv, 'parent-review');
   assert.equal(parent.approvalState.type, 'pending'); assert.equal(checkpoint(parent).phase, 'awaiting_approval');
-  assert.equal(jevAutoApprovalReason(parent), '自动批准复核：破坏性');
+  assert.equal(jevAutoApprovalReason(parent), '智能风控复核已拦截（原因：破坏性），请人工确认后再继续。');
   assert.deepEqual(effects, ['read']); assert.equal(reviewed, 1);
   const child = checkpoint(parent).pendingStep!;
   assert.deepEqual(child.metadata!['terminal_target'], { profileId: 'pinned' });

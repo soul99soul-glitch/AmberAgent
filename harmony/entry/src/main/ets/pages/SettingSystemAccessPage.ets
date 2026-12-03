@@ -30,8 +30,9 @@ function makePerm(key: string, name: string, desc: string, status: string): Perm
 
 const atManager = abilityAccessCtrl.createAtManager();
 
-// 日历/提醒工具(DeviceSchedulePort)读写同组申请;天气工具仅需大致位置
+// 日历/提醒工具(DeviceSchedulePort)读写同组申请;语音通话需麦克风;天气工具仅需大致位置
 const CALENDAR_PERMS: Array<Permissions> = ['ohos.permission.READ_CALENDAR', 'ohos.permission.WRITE_CALENDAR'];
+const MICROPHONE_PERMS: Array<Permissions> = ['ohos.permission.MICROPHONE'];
 const LOCATION_PERMS: Array<Permissions> = ['ohos.permission.APPROXIMATELY_LOCATION'];
 
 // 应用级 accessTokenId(权限查询入参)
@@ -74,6 +75,7 @@ struct SettingSystemAccessPage {
     const calendarRead: boolean = await checkPermGranted(CALENDAR_PERMS[0]);
     const calendarWrite: boolean = await checkPermGranted(CALENDAR_PERMS[1]);
     const calendar: boolean = calendarRead && calendarWrite;
+    const microphone: boolean = await checkPermGranted(MICROPHONE_PERMS[0]);
     const location: boolean = await checkPermGranted(LOCATION_PERMS[0]);
     let notifEnabled: boolean = false;
     try {
@@ -82,41 +84,43 @@ struct SettingSystemAccessPage {
       notifEnabled = false;
     }
     this.items = [
-      makePerm('calendar', '日历与提醒', '允许 Agent 查看和管理日程、提醒事项', calendar ? 'granted' : 'denied'),
-      makePerm('location', '位置', '用于天气查询的大致位置', location ? 'granted' : 'denied'),
-      makePerm('notifications', '通知', '消息生成完成时推送通知', notifEnabled ? 'granted' : 'denied'),
-      makePerm('pasteboard', '剪贴板', '读取受系统管控，当前版本暂不可用；写入剪贴板不受影响', 'acl'),
-      makePerm('contacts', '通讯录', '通过系统选择器选择，无需授权', 'exempt'),
-      makePerm('photos', '照片', '通过系统选择器选择，无需授权', 'exempt'),
-      makePerm('files', '文件与附件', '通过系统文件选择器按需选取', 'exempt'),
-      makePerm('camera', '相机', '拍照走系统相机应用，无需授权', 'exempt'),
+      makePerm('calendar', '日历与提醒', '查看日程、安排提醒和闹钟', calendar ? 'granted' : 'denied'),
+      makePerm('microphone', '麦克风', '语音通话与语音输入', microphone ? 'granted' : 'denied'),
+      makePerm('location', '位置', '查询当地天气和附近信息', location ? 'granted' : 'denied'),
+      makePerm('notifications', '通知', '任务完成或到达提醒时通知你', notifEnabled ? 'granted' : 'denied'),
+      makePerm('pasteboard', '剪贴板', '支持写入剪贴板，读取受系统隐私限制暂不开放', 'acl'),
+      makePerm('contacts', '通讯录', '按需通过系统选择器查找联系人', 'exempt'),
+      makePerm('photos', '照片', '按需通过系统选择器选取图片', 'exempt'),
+      makePerm('files', '文件与附件', '按需通过系统选择器选取文件', 'exempt'),
+      makePerm('camera', '相机', '通过系统相机拍照，无需额外授权', 'exempt'),
     ];
     this.loaded = true;
   }
 
   private badgeText(status: string): string {
-    if (status === 'granted') return '已授权';
-    if (status === 'denied') return '未授权';
-    if (status === 'acl') return '暂不可用';
-    return '无需授权';
+    if (status === 'granted') return '已允许';
+    if (status === 'denied') return '允许';
+    if (status === 'acl') return '仅写入';
+    return '已就绪';
   }
 
-  // StatusChip 五档软底药丸:granted 绿 / denied 红 / 其余灰
+  // StatusChip 软底药丸:granted 绿 / denied 强调色可点 / 其余灰
   private chipTone(status: string): string {
     if (status === 'granted') return 'success';
-    if (status === 'denied') return 'error';
+    if (status === 'denied') return 'accent';
     return 'muted';
   }
 
   private iconFor(key: string): string {
-    if (key === 'notifications') return 'bell';
-    if (key === 'calendar') return 'clock';
-    if (key === 'files') return 'folder';
-    if (key === 'pasteboard') return 'doc';
-    if (key === 'camera') return 'hi_camera';
-    if (key === 'location') return 'globe';
-    if (key === 'photos') return 'image';
-    return 'person';
+    if (key === 'notifications') return 'ph_bell';
+    if (key === 'calendar') return 'ph_calendar';
+    if (key === 'microphone') return 'waveform';
+    if (key === 'files') return 'ph_files';
+    if (key === 'pasteboard') return 'clipboard';
+    if (key === 'camera') return 'ph_camera';
+    if (key === 'location') return 'ph_mapPin';
+    if (key === 'photos') return 'ph_imageSquare';
+    return 'ph_users';
   }
 
   // 未授权项点击 → 发起对应申请;申请回调后重查真状态
@@ -133,6 +137,8 @@ struct SettingSystemAccessPage {
     let perms: Array<Permissions> = [];
     if (p.key === 'calendar') {
       perms = CALENDAR_PERMS;
+    } else if (p.key === 'microphone') {
+      perms = MICROPHONE_PERMS;
     } else if (p.key === 'location') {
       perms = LOCATION_PERMS;
     } else {

@@ -137,7 +137,7 @@ test('ensureGranted: 已授权 → audit 日志;未授权 → 错误文案逐字
 
   assert.throws(
     () => broker.ensureGranted('contacts_read', 'contacts_search', 'find'),
-    /System permission required: 通讯录读取\. Status: Denied\. Open Settings > Agent Runtime > System Access to grant it\./,
+    /System permission required: 通讯录读取\. Status: Denied\. Open AmberAgent Settings > 连接与权限 to manage device access\./,
   );
   assert.equal(audit.length, 1);   // 未授权不 audit
 });
@@ -199,4 +199,27 @@ test('tool: all_files 三键 — Unsupported(HarmonyOS 默认)→ false/false/fa
   assert.equal(payload['all_files_access_declared'], false);
   assert.equal(payload['all_files_access_granted'], false);
   assert.equal(payload['all_files_access_manage_intent_available'], false);
+});
+
+test('Wave 3: 新增本机与跨端能力工具映射反映选择器和健康读取的实际可用性', async () => {
+  const voiceCap = capabilityById('audio_record');
+  assert.ok(voiceCap.toolNames.includes('voice_call'));
+  const locCap = capabilityById('location_current');
+  assert.ok(locCap.toolNames.includes('weather_read'));
+  const healthCap = capabilityById('health_summary');
+  assert.ok(healthCap.toolNames.includes('health_summary'));
+  const broker = makeBroker();
+  assert.equal(broker.getStatus(healthCap), 'Unsupported');
+  assert.equal(broker.getStatusById('contacts_picker'), 'Granted');
+  assert.equal(broker.getStatusById('photos_picker'), 'Granted');
+  const statuses = textOf(await createPermissionsStatusTool(broker).execute({ capability_id: 'health_summary' }));
+  const healthStatuses = statuses['capabilities'] as JsonObject[];
+  assert.ok(!('how_to_grant' in healthStatuses[0]));
+  const clipCap = capabilityById('clipboard');
+  assert.ok(clipCap.toolNames.includes('clipboard_tool'));
+  assert.ok(clipCap.toolNames.includes('device_clipboard_write'));
+  const crossCap = capabilityById('cross_device');
+  assert.ok(crossCap.toolNames.includes('amber_drop_send'));
+  assert.ok(crossCap.toolNames.includes('cross_device_list'));
+  assert.ok(crossCap.toolNames.includes('device_status'));
 });

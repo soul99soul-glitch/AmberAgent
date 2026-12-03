@@ -259,6 +259,15 @@ export const createPluginLoopAdapter = (deps: PluginLoopAdapterDeps): PluginLoop
   };
   return {
     supports: (name) => name === 'plugin_import' || name === 'plugin_test' || name.startsWith('plugin__'),
+    cancel: (parent: UIMessagePartTool): void => {
+      if (parent.metadata?.['plugin_v1'] === undefined) return;
+      let checkpoint: PluginCheckpoint;
+      try { checkpoint = checkpointOf(parent); } catch { return; }
+      if (checkpoint.kind === 'run') {
+        if (checkpoint.pendingStep !== null) clearSecretToolPart(checkpoint.pendingStep);
+        if (checkpoint.descriptor.implementation.kind === 'javascript') deps.js.cancel(checkpoint.executionId);
+      }
+    },
     prepare: async (parent, primitives): Promise<UIMessagePartTool> => {
       if (parent.metadata?.['plugin_v1'] !== undefined) { checkpointOf(parent); return copy(parent); }
       const input = object(JSON.parse(parent.input || '{}') as JsonValue);
@@ -295,14 +304,15 @@ export const createPluginLoopAdapter = (deps: PluginLoopAdapterDeps): PluginLoop
         if (!def) return finish(parent, checkpoint, port, new PluginRunError('missing_tool', 'Plugin import is unavailable.'));
         if (signal?.aborted) return finish(parent, checkpoint, port, new PluginRunError('cancelled', 'Plugin import cancelled.', 'cancelled'));
         if (parent.approvalState.type === 'denied') return finish(parent, checkpoint, port, new PluginRunError('denied', 'Plugin import was denied.'));
-        if (parent.approvalState.type !== 'approved') {
-          if (parent.approvalState.type === 'pending') return parent;
-          const pending = { ...parent, approvalState: { type: 'pending' as const }, output: [] };
-          await save(pending, checkpoint, port); return pending;
-        }
+        if (parent.approvalState.type === 'pending') return parent;
         const decision = await port.decide(parent, def, signal);
         if (signal?.aborted) return finish(parent, checkpoint, port, new PluginRunError('cancelled', 'Plugin import cancelled.', 'cancelled'));
-        if (decision.action === 'deny') return finish(parent, checkpoint, port, new PluginRunError('denied', 'Plugin import is denied by current policy.'));
+        if (decision.action === 'deny') return finish(parent, checkpoint, port, new PluginRunError('denied', decision.reason));
+        if (decision.action === 'ask') {
+          const pending: UIMessagePartTool = { ...parent, approvalState: { type: 'pending' }, output: [],
+            metadata: { ...parent.metadata, permission_trace: permissionDecisionTraceToJson(decision.trace) } };
+          await save(pending, checkpoint, port); return pending;
+        }
         let receipt: JsonValue;
         try {
           const primitives = checkpoint.preview.candidate.tools.flatMap((d) => d.primitiveTools)

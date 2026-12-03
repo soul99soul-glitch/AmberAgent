@@ -99,7 +99,7 @@ export const createSubAgentRuntime = (ports: SubAgentRuntimePorts): SubAgentRunt
             return {
                 assistant,
                 generationRetry,
-                autoApproveTools: snapshot.autoApproveAllToolCalls,
+                autoApproveTools: snapshot.autoApproveAllToolCalls || snapshot.autoApproveHighRiskToolCalls,
                 autoApproveHighRiskTools: snapshot.autoApproveHighRiskToolCalls,
             };
         };

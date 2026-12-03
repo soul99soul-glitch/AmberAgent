@@ -211,7 +211,7 @@ test('test/import mixed batch is human-gated; refreshed wrappers keep MCP identi
       [call('disabled', wrapperName, { amount: 22 })], [call('search-deleted', 'tool_search', { query: wrapperName })],
       [call('deleted', wrapperName, { amount: 23 })], [{ type: 'text', text: 'Finished', metadata: null }],
     ]);
-    const loop: ToolLoopOptions = { tools: [], autoApproveTools: true, autoApproveHighRiskTools: true, autoApprovedToolNames: ['file_write'],
+    const loop: ToolLoopOptions = { tools: [], autoApproveTools: true, autoApprovedToolNames: ['file_write'],
       dispatcher: new AgentToolDispatcher({ hooks: [] }), makeProviderForStep: model.factory };
     let disabled = false, deleted = false;
     const refresh = async (): Promise<AgentTool[]> => {

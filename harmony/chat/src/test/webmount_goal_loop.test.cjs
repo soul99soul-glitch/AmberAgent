@@ -161,28 +161,25 @@ test('document change while waiting discards the approved child and seeks fresh 
   assert.deepEqual(f.events, ['save:started', 'effect:click']);
 });
 
-test('both-auto settings still force human admission for wm_tap/wm_fetch_replay', () => {
+test('standard asks for WebMount actions and high-risk-only legacy mode admits them in conversations and subagents', () => {
   const resolver = new PermissionDecisionResolver();
-  const tap = makeAgentTool({
-    name: 'wm_tap', description: 'tap', parameters: () => null,
-    needsApproval: true, allowsAutoApproval: false, mandatoryApproval: true,
-    execute: async () => [],
-  });
-  const part = { type: 'tool', toolCallId: 't', toolName: 'wm_tap', input: '{}', output: [], approvalState: { type: 'auto' }, metadata: null };
-  const decision = resolver.resolve(tap, part, true, true, [], 'normal');
-  assert.equal(decision.action, 'ask');
-  assert.equal(decision.source, 'webmount_explicit_approval');
-  // approved/denied 仍权威
-  const approved = { ...part, approvalState: { type: 'approved' } };
-  assert.equal(resolver.resolve(tap, approved, true, true, [], 'normal').action, 'allow');
-  // 其他工具语义不变:双 auto 仍放行普通 mandatory 工具
-  const other = makeAgentTool({
-    name: 'wm_click', description: 'click', parameters: () => null,
-    needsApproval: true, allowsAutoApproval: false, mandatoryApproval: true,
-    execute: async () => [],
-  });
-  const otherPart = { ...part, toolName: 'wm_click' };
-  assert.equal(resolver.resolve(other, otherPart, true, true, [], 'normal').action, 'allow');
+  for (const [name, input] of [
+    ['wm_tap', '{}'],
+    ['wm_fetch_replay', '{}'],
+    ['wm_act', '{"steps":[{"action":"tap","target":"wm-1"}]}'],
+    ['wm_click', '{}'],
+  ]) {
+    const definition = makeAgentTool({ name, description: name, needsApproval: true, execute: async () => [] });
+    const part = { type: 'tool', toolCallId: 't', toolName: name, input, output: [], approvalState: { type: 'auto' }, metadata: null };
+    assert.equal(resolver.resolve(definition, part, true, false).action, 'ask', name);
+    const approved = { ...part, approvalState: { type: 'approved' } };
+    assert.equal(resolver.resolve(definition, approved, true, false).action, 'allow', name);
+    for (const context of ['normal', 'subagent']) {
+      const decision = resolver.resolve(definition, part, false, true, [], context, { [name]: 'ask' });
+      assert.equal(decision.action, 'allow', name);
+      assert.equal(decision.source, 'settings_unattended', name);
+    }
+  }
 });
 
 test('STARTED save failure means zero effect; cold recovery marks outcome_unknown once and never replays', async () => {
@@ -245,7 +242,7 @@ test('auto approval review pauses real goal child before STARTED/effect and resu
   let p = pendingGoalPart(conv);
   assert.equal(p.approvalState.type, 'pending'); assert.equal(p.metadata.goal_v1.phase, 'awaiting_approval');
   assert.deepEqual(f.events, []); assert.equal(evaluations, 1);
-  assert.equal(require('../main/ets/chat/jev_auto_approval.ts').jevAutoApprovalReason(p), '自动批准复核：超出任务范围');
+  assert.equal(require('../main/ets/chat/jev_auto_approval.ts').jevAutoApprovalReason(p), '智能风控复核已拦截（原因：超出任务范围），请人工确认后再继续。');
   assert.equal(p.metadata.goal_v1.pendingStep.metadata.wm_document_v1.revision, 0);
   assert.match(JSON.stringify(p.metadata.goal_v1.pendingStep.metadata.permission_trace), /jev_auto_approval.*超出任务范围/);
   conv = applyToolApprovalToConversation(conv, p.toolCallId, { kind: 'approved' });

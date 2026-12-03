@@ -22,6 +22,48 @@ import { requiresSSHHostTrustConfirmation } from './terminal/host_trust_approval
 
 export type ToolInvocationContext = 'normal' | 'subagent' | 'cron' | 'model_council';
 
+// ===== Wave 3: 3 档执行模式 + 工具级覆盖 =====
+
+export type ToolExecutionMode = 'cautious' | 'standard' | 'full_auto';
+export type PerToolPolicyOverride = 'allow' | 'ask' | 'deny';
+
+export interface ExecutionModeFlags {
+  autoApproveTools: boolean;
+  autoApproveHighRiskTools: boolean;
+}
+
+// 完全托管向下兼容 L1 + L2：只要高风险自动批准开启，即使旧配置里普通自动批准为 false，也等价完全托管。
+export const resolveExecutionMode = (
+  autoApproveTools: boolean,
+  autoApproveHighRiskTools: boolean,
+): ToolExecutionMode => {
+  if (autoApproveHighRiskTools) return 'full_auto';
+  if (autoApproveTools) return 'standard';
+  return 'cautious';
+};
+
+export const executionModeToFlags = (mode: ToolExecutionMode): ExecutionModeFlags => {
+  if (mode === 'full_auto') return { autoApproveTools: true, autoApproveHighRiskTools: true };
+  if (mode === 'standard') return { autoApproveTools: true, autoApproveHighRiskTools: false };
+  return { autoApproveTools: false, autoApproveHighRiskTools: false };
+};
+
+export const executionModeLabel = (mode: ToolExecutionMode): string => {
+  if (mode === 'full_auto') return '完全托管';
+  if (mode === 'standard') return '日常自动';
+  return '谨慎确认';
+};
+
+export const executionModeSummary = (mode: ToolExecutionMode): string => {
+  if (mode === 'full_auto') {
+    return '常规和高风险操作会自动执行。提问、导入主题包和首次信任远端主机仍由你确认。';
+  }
+  if (mode === 'standard') {
+    return '文件、日程、记忆等常规操作自动执行，高风险或外部代操作会先询问你。';
+  }
+  return '只读查询和少量轻量操作自动执行，其他操作会先征求你的同意。';
+};
+
 // ===== PermissionDecisionAction(:17-21) =====
 
 export type PermissionDecisionAction = 'allow' | 'ask' | 'deny';
@@ -40,6 +82,7 @@ export interface PermissionDecisionTrace {
   toolName: string;
   invocationContext: ToolInvocationContext;
   policy: ToolInvocationPolicy | null;
+  executionMode?: ToolExecutionMode;
   autoApproveTools: boolean;
   autoApproveHighRiskTools: boolean;
   autoApprovedByRun: boolean;
@@ -63,6 +106,9 @@ export const permissionDecisionTraceToJson = (t: PermissionDecisionTrace): JsonO
     auto_approve_high_risk_tools: t.autoApproveHighRiskTools,
     auto_approved_by_run: t.autoApprovedByRun,
   };
+  if (t.executionMode !== undefined) {
+    out['execution_mode'] = t.executionMode;
+  }
   if (t.policy !== null) {
     const p: ToolInvocationPolicy = t.policy;
     const policyJson: JsonObject = {
@@ -73,6 +119,7 @@ export const permissionDecisionTraceToJson = (t: PermissionDecisionTrace): JsonO
       auto_approvable: p.autoApprovable,
       concurrency_safe: p.concurrencySafe,
     };
+    if (p.tier !== undefined) policyJson['tier'] = p.tier;
     if (p.parallelGroup !== null) policyJson['parallel_group'] = p.parallelGroup;
     if (p.requiresForegroundAppPackage !== null) {
       policyJson['requires_foreground_app_package'] = p.requiresForegroundAppPackage;
@@ -98,6 +145,7 @@ export const HISTORY_READ_TOOLS_AUTO_APPROVED_FOR_SUBAGENT: string[] = [
 ];
 
 export const ASK_USER_TOOL_NAME: string = 'ask_user';
+export const THEME_PACK_IMPORT_TOOL_NAME: string = 'theme_pack_import';
 
 // Kotlin approvalState.javaClass.simpleName 等价
 export const approvalStateSimpleName = (s: ToolApprovalState): string => {
@@ -152,7 +200,12 @@ export class PermissionDecisionResolver {
     autoApproveHighRiskTools: boolean,
     autoApprovedToolNames: string[] = [],
     invocationContext: ToolInvocationContext = 'normal',
+    toolPolicyOverrides?: Record<string, PerToolPolicyOverride>,
   ): PermissionDecision {
+    const executionMode: ToolExecutionMode = resolveExecutionMode(autoApproveTools, autoApproveHighRiskTools);
+    const fullAuto: boolean = executionMode === 'full_auto';
+    const standardOrHigher: boolean = executionMode !== 'cautious';
+    const effectiveAutoApproveTools: boolean = standardOrHigher;
     const decision = (
       action: PermissionDecisionAction, reason: string, source: string,
       policy: ToolInvocationPolicy | null,
@@ -162,7 +215,8 @@ export class PermissionDecisionResolver {
         toolName: tool.toolName,
         invocationContext,
         policy,
-        autoApproveTools,
+        executionMode,
+        autoApproveTools: effectiveAutoApproveTools,
         autoApproveHighRiskTools,
         autoApprovedByRun: autoApprovedToolNames.includes(tool.toolName),
         approvalState: approvalStateSimpleName(tool.approvalState),
@@ -172,7 +226,13 @@ export class PermissionDecisionResolver {
       };
       return { action, reason, source, trace };
     };
-    if (toolDef === null) {
+    const policy: ToolInvocationPolicy | null = toolDef === null
+      ? null : toolInvocationPolicyFromText(toolDef, tool.input);
+    const override: PerToolPolicyOverride | undefined = toolPolicyOverrides?.[tool.toolName];
+    if (override === 'deny') {
+      return decision('deny', '该工具已被停用，无法执行。', 'tool_disabled', policy);
+    }
+    if (policy === null) {
       return decision(
         'deny',
         `Tool not found or not exposed. If this tool came from tools_list, call tool_search with query="${tool.toolName}" first, then retry.`,
@@ -180,54 +240,53 @@ export class PermissionDecisionResolver {
         null,
       );
     }
-    const policy: ToolInvocationPolicy = toolInvocationPolicyFromText(toolDef, tool.input);
     if (tool.approvalState.type !== 'auto') {
       return decision('allow', 'User already decided.', 'approval_state', policy);
     }
-    if (tool.toolName === ASK_USER_TOOL_NAME && policy.needsApproval) {
+    // L3 仅限真正人机交互：ask_user、theme_pack_import、首次未知 SSH 主机指纹
+    if (tool.toolName === ASK_USER_TOOL_NAME) {
       return decision('ask', 'ask_user always needs a human answer.', 'hitl', policy);
     }
-    // E12 窄准入(冻结合同):wm_tap 合成页面交互、wm_fetch_replay 携带页面凭据
-    //   访问网络 — 任何设置组合(含双 auto)都必须显式人工批准;approved/denied
-    //   仍由上面的 approval_state 分支保持权威。与 ask_user 特例同构,不改其他工具语义。
-    if ((tool.toolName === 'wm_tap' || tool.toolName === 'wm_fetch_replay'
-      || (tool.toolName === 'wm_act' && webMountActHasTapText(tool.input))) && policy.needsApproval) {
-      return decision(
-        'ask',
-        'WebMount touch/replay always requires explicit human approval.',
-        'webmount_explicit_approval',
-        policy,
-      );
+    if (tool.toolName === THEME_PACK_IMPORT_TOOL_NAME) {
+      return decision('ask', '导入外部主题包需要你亲自确认。', 'theme_pack_import_confirmation', policy);
     }
     if (requiresSSHHostTrustConfirmation(tool)) {
       return decision('ask', 'Initial SSH host trust requires an unlocked foreground confirmation.',
         'ssh_host_trust_confirmation', policy);
     }
-    if (autoApproveTools && autoApproveHighRiskTools) {
+    // 完全托管（向下兼容 L1 + L2）：除显式禁用与 L3 人机交互外全部自动放行，
+    // 旧单项策略残留 ASK、wm_tap/wm_fetch_replay、mandatory/alwaysAsk/subagent 均不再突发弹窗。
+    if (fullAuto) {
       return decision(
         'allow',
-        'Both auto-approval toggles allow unattended tool execution.',
+        'Full auto execution mode allows unattended L1/L2 tool execution.',
         'settings_unattended',
+        policy,
+      );
+    }
+    if (override === 'ask') {
+      return decision('ask', '该工具已设置为每次询问。', 'tool_policy_ask', policy);
+    }
+    if (override === 'allow') {
+      return decision('allow', '该工具已设置为自动允许。', 'tool_policy_allow', policy);
+    }
+    // L2 网页高风险交互：谨慎确认与日常自动下需显式人工确认，完全托管已在上方放行
+    if ((tool.toolName === 'wm_tap' || tool.toolName === 'wm_fetch_replay'
+      || (tool.toolName === 'wm_act' && webMountActHasTapText(tool.input))) && policy.needsApproval) {
+      return decision(
+        'ask',
+        'WebMount touch/replay requires explicit human approval unless full auto mode is enabled.',
+        'webmount_explicit_approval',
         policy,
       );
     }
     if (policy.alwaysAsk) {
       return decision('ask', 'Tool always requires explicit human approval.', 'always_ask', policy);
     }
-    // Mandatory approval 门(:130-150):严于普通 auto-approval 与 run 内信任,
-    //   但尊重显式 "auto approve high-risk tools" 设置
     if (policy.mandatoryApproval) {
-      if (autoApproveTools && autoApproveHighRiskTools) {
-        return decision(
-          'allow',
-          'Mandatory approval was bypassed by explicit high-risk auto-approval settings.',
-          'settings_high_risk_mandatory',
-          policy,
-        );
-      }
       return decision(
         'ask',
-        'Tool requires explicit human approval unless high-risk auto-approval is enabled.',
+        'Tool requires explicit human approval unless full auto mode is enabled.',
         'mandatory_approval',
         policy,
       );
@@ -235,8 +294,6 @@ export class PermissionDecisionResolver {
     if (invocationContext === 'subagent') {
       if (HISTORY_READ_TOOLS_AUTO_APPROVED_FOR_SUBAGENT.includes(tool.toolName)
         && toolHasSessionGrant(tool)) {
-        // Historian subagent 专职读历史且无回问通道;仅当 manager 已铸造
-        //   有界 SessionAccessGrant 时预批准(:152-162 注释)
         return decision(
           'allow',
           'Historian subagent pre-approved for read-only history tool.',
@@ -245,33 +302,19 @@ export class PermissionDecisionResolver {
         );
       }
       if (policyRequiresSubAgentApproval(policy)) {
-        if (autoApproveTools && autoApproveHighRiskTools
-          && tool.toolName !== ASK_USER_TOOL_NAME
-          && (policy.risk === 'high' || policy.mandatoryApproval)) {
-          return decision(
-            'allow',
-            'Sub Agent approval was bypassed by explicit high-risk auto-approval settings.',
-            'settings_high_risk_subagent',
-            policy,
-          );
-        }
         return decision('ask', 'Sub Agent context cannot silently run this tool.', 'subagent', policy);
       }
     }
     if (!policy.needsApproval) {
       return decision('allow', 'Tool is read-only for this invocation.', 'policy', policy);
     }
-    if (policy.risk === 'high' && !autoApproveHighRiskTools) {
+    if (policy.risk === 'high' || policy.tier === 'L2') {
       return decision('ask', 'High-risk invocation requires explicit approval.', 'risk', policy);
     }
-    if (autoApprovedToolNames.includes(tool.toolName) && tool.toolName !== ASK_USER_TOOL_NAME
-      && policy.risk !== 'high') {
+    if (autoApprovedToolNames.includes(tool.toolName) && tool.toolName !== ASK_USER_TOOL_NAME) {
       return decision('allow', 'Tool was approved earlier in this run.', 'run_trust', policy);
     }
-    if (autoApproveTools && autoApproveHighRiskTools && policy.risk === 'high') {
-      return decision('allow', 'High-risk auto-approval allowed this invocation.', 'settings_high_risk', policy);
-    }
-    if (autoApproveTools && policy.autoApprovable) {
+    if (standardOrHigher && policy.autoApprovable) {
       return decision('allow', 'Global auto-approval allowed this invocation.', 'settings', policy);
     }
     return decision('ask', 'Tool requires approval.', 'ui', policy);
@@ -283,9 +326,10 @@ export class PermissionDecisionResolver {
     autoApproveTools: boolean,
     autoApproveHighRiskTools: boolean = false,
     autoApprovedToolNames: string[] = [],
+    toolPolicyOverrides?: Record<string, PerToolPolicyOverride>,
   ): boolean {
     return this.resolve(
-      toolDef, tool, autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames,
+      toolDef, tool, autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames, 'normal', toolPolicyOverrides,
     ).action === 'ask';
   }
 }

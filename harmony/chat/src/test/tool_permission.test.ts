@@ -5,9 +5,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PermissionDecisionResolver,
+  resolveExecutionMode,
+  executionModeToFlags,
   toolHasSessionGrant,
   policyRequiresSubAgentApproval,
   ASK_USER_TOOL_NAME,
+  THEME_PACK_IMPORT_TOOL_NAME,
   HISTORY_READ_TOOLS_AUTO_APPROVED_FOR_SUBAGENT,
 } from '../main/ets/chat/tool_permission.ts';
 import type { UIMessagePartTool, ToolApprovalState } from '../main/ets/chat/message.ts';
@@ -149,20 +152,102 @@ describe('PermissionDecisionResolver.resolve 优先级链', () => {
     assert.equal(high.action, 'ask');
     assert.equal(high.source, 'risk');
   });
-  it('全局 autoApprove + autoApprovable → ALLOW settings', () => {
-    const d = makeResolver().resolve(defOf('file_write'), toolCall('file_write'), true, false);
-    // file_write:fail-closed 致 autoApprovable=false → 落 ui ASK
-    assert.equal(d.action, 'ask');
-    assert.equal(d.source, 'ui');
-    // mcp_call_tool:needsApproval=true + autoApprovable=allowsAutoApproval + risk=sensitive
-    //   (非 high,过 risk/run_trust 分支)→ settings 放行
+  it('全局 autoApprove + autoApprovable → ALLOW settings（L1 常规写入放行，未知写入 fail-closed 仍询问）', () => {
+    const l1 = makeResolver().resolve(defOf('file_write'), toolCall('file_write'), true, false);
+    assert.equal(l1.action, 'allow');
+    assert.equal(l1.source, 'settings');
+    const unknownWrite = makeResolver().resolve(
+      defOf('unknown_custom_write'), toolCall('unknown_custom_write'), true, false);
+    assert.equal(unknownWrite.action, 'ask');
+    assert.equal(unknownWrite.source, 'ui');
+    // Generic connector dispatch may invoke external writes.
     const d2 = makeResolver().resolve(defOf('mcp_call_tool'), toolCall('mcp_call_tool'), true, false);
-    assert.equal(d2.action, 'allow');
-    assert.equal(d2.source, 'settings');
+    assert.equal(d2.action, 'ask');
+    assert.equal(d2.source, 'risk');
   });
   it('默认兜底 → ASK ui', () => {
     const d = makeResolver().resolve(defOf('memory_write'), toolCall('memory_write'), false, false);
     assert.equal(d.action, 'ask');
     assert.equal(d.source, 'ui');
+  });
+});
+
+describe('Wave 3: 3 档执行模式、L0-L3 分层与自动批准去漏点', () => {
+  it('resolveExecutionMode & executionModeToFlags: 高风险单独为 true 时向下兼容 full_auto', () => {
+    assert.equal(resolveExecutionMode(false, false), 'cautious');
+    assert.equal(resolveExecutionMode(true, false), 'standard');
+    assert.equal(resolveExecutionMode(false, true), 'full_auto');
+    assert.equal(resolveExecutionMode(true, true), 'full_auto');
+    assert.deepEqual(executionModeToFlags('cautious'), { autoApproveTools: false, autoApproveHighRiskTools: false });
+    assert.deepEqual(executionModeToFlags('standard'), { autoApproveTools: true, autoApproveHighRiskTools: false });
+    assert.deepEqual(executionModeToFlags('full_auto'), { autoApproveTools: true, autoApproveHighRiskTools: true });
+  });
+
+  it('完全托管（即使 autoApproveTools=false 且 autoApproveHighRiskTools=true）向下放行 L1/L2 且不被旧单项 ASK 覆盖', () => {
+    const resolver = makeResolver();
+    const l1 = resolver.resolve(defOf('file_write'), toolCall('file_write'), false, true, [], 'normal', {
+      file_write: 'ask',
+    });
+    assert.equal(l1.action, 'allow');
+    assert.equal(l1.source, 'settings_unattended');
+    assert.equal(l1.trace.executionMode, 'full_auto');
+
+    const l2Tap = resolver.resolve(
+      defOf('wm_tap', { needsApproval: true, allowsAutoApproval: false, mandatoryApproval: true }),
+      toolCall('wm_tap'), false, true, [], 'normal', { wm_tap: 'ask' });
+    assert.equal(l2Tap.action, 'allow');
+    assert.equal(l2Tap.source, 'settings_unattended');
+
+    const l2Sms = resolver.resolve(defOf('sms_send'), toolCall('sms_send'), false, true);
+    assert.equal(l2Sms.action, 'allow');
+    assert.equal(l2Sms.source, 'settings_unattended');
+  });
+
+  it('显式停用/禁用（deny）在完全托管下仍然硬拒绝', () => {
+    const resolver = makeResolver();
+    const denied = resolver.resolve(defOf('file_write'), toolCall('file_write'), true, true, [], 'normal', {
+      file_write: 'deny',
+    });
+    assert.equal(denied.action, 'deny');
+    assert.equal(denied.source, 'tool_disabled');
+  });
+
+  it('L3 仅限真正人机交互（ask_user / theme_pack_import / 首次 SSH 主机指纹）在完全托管下仍必须确认', () => {
+    const resolver = makeResolver();
+    const askUser = resolver.resolve(
+      defOf(ASK_USER_TOOL_NAME, { needsApproval: true }), toolCall(ASK_USER_TOOL_NAME), true, true);
+    assert.equal(askUser.action, 'ask');
+    assert.equal(askUser.source, 'hitl');
+
+    const themeImport = resolver.resolve(
+      defOf(THEME_PACK_IMPORT_TOOL_NAME, { needsApproval: true }), toolCall(THEME_PACK_IMPORT_TOOL_NAME), true, true);
+    assert.equal(themeImport.action, 'ask');
+    assert.equal(themeImport.source, 'theme_pack_import_confirmation');
+
+    const sshTrust = resolver.resolve(
+      defOf('ssh_host_trust', { needsApproval: true }),
+      toolCall('ssh_host_trust', '{"profile_id":"p1","fingerprint":"SHA256:abc"}'),
+      true, true);
+    assert.equal(sshTrust.action, 'ask');
+    assert.equal(sshTrust.source, 'ssh_host_trust_confirmation');
+  });
+
+  it('日常自动（standard）：L0 只读与 L1 常规写入自动放行，L2 高风险/外部代操作询问', () => {
+    const resolver = makeResolver();
+    assert.equal(resolver.resolve(defOf('health_summary'), toolCall('health_summary'), true, false).action, 'allow');
+    assert.equal(resolver.resolve(defOf('cross_device_list'), toolCall('cross_device_list'), true, false).action, 'allow');
+    assert.equal(resolver.resolve(defOf('file_write'), toolCall('file_write'), true, false).action, 'allow');
+    assert.equal(resolver.resolve(defOf('amber_drop_send'), toolCall('amber_drop_send'), true, false).action, 'allow');
+    const connector = toolCall('mcp__search_docs');
+    const manualConnector = defOf(connector.toolName, { needsApproval: true });
+    assert.equal(resolver.resolve(manualConnector, connector, true, false).action, 'ask');
+    assert.equal(resolver.resolve(manualConnector, connector, false, true).action, 'allow');
+    assert.equal(resolver.resolve(defOf(connector.toolName), connector, true, false).action, 'allow');
+    assert.equal(resolver.resolve(defOf('feishu_docs_append'), toolCall('feishu_docs_append'), true, false).action, 'ask');
+    assert.equal(resolver.resolve(defOf('file_delete'), toolCall('file_delete'), true, false).action, 'ask');
+    assert.equal(resolver.resolve(defOf('terminal_execute', { needsApproval: true }), toolCall('terminal_execute'), true, false).action, 'ask');
+    assert.equal(resolver.resolve(
+      defOf('wm_tap', { needsApproval: true, allowsAutoApproval: false, mandatoryApproval: true }),
+      toolCall('wm_tap'), true, false).action, 'ask');
   });
 });

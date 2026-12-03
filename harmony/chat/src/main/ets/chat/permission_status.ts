@@ -66,6 +66,7 @@ export interface AgentPermissionCapability {
   toolNames: string[];
   minSdk: number;                       // 默认 1
   debugOnly: boolean;                   // 默认 false
+  supported?: boolean;
 }
 
 export interface AgentPermissionCapabilityInit {
@@ -79,6 +80,7 @@ export interface AgentPermissionCapabilityInit {
   toolNames?: string[];
   minSdk?: number;
   debugOnly?: boolean;
+  supported?: boolean;
 }
 
 export const makeAgentPermissionCapability = (init: AgentPermissionCapabilityInit): AgentPermissionCapability => ({
@@ -92,6 +94,7 @@ export const makeAgentPermissionCapability = (init: AgentPermissionCapabilityIni
   toolNames: init.toolNames ?? [],
   minSdk: init.minSdk ?? 1,
   debugOnly: init.debugOnly ?? false,
+  supported: init.supported,
 });
 
 // :67-68  runtimePermissions.filter{appliesToCurrentSdk()}.map{permission}.distinct()
@@ -146,6 +149,7 @@ export class AgentPermissionBroker {
 
   // :83-114
   getStatus(capability: AgentPermissionCapability): AgentPermissionStatus {
+    if (capability.supported === false) return 'Unsupported';
     if (capability.debugOnly && !this.port.isDebugBuild()) return 'Unsupported';
     if (this.port.currentApiLevel() < capability.minSdk) return 'Unsupported';
 
@@ -177,7 +181,7 @@ export class AgentPermissionBroker {
       throw new Error(
         `System permission required: ${capability.title}. ` +
         `Status: ${status}. ` +
-        'Open Settings > Agent Runtime > System Access to grant it.',
+        'Open AmberAgent Settings > 连接与权限 to manage device access.',
       );
     }
     this.auditPermissionUse(toolName, capabilityId, reason);
@@ -244,6 +248,13 @@ export const AGENT_PERMISSION_CAPABILITIES: AgentPermissionCapability[] = [
     runtimePermissions: [makeRuntimePermissionSpec('ohos.permission.READ_CONTACTS')],
     risk: 'Sensitive',
     toolNames: ['contacts_search'],
+  }),
+  makeAgentPermissionCapability({
+    id: 'contacts_picker',
+    title: '联系人选择',
+    description: '每次通过系统选择器选取联系人。',
+    risk: 'Sensitive',
+    toolNames: ['contacts_pick'],
   }),
   makeAgentPermissionCapability({
     id: 'contacts_write',
@@ -326,6 +337,13 @@ export const AGENT_PERMISSION_CAPABILITIES: AgentPermissionCapability[] = [
     toolNames: ['media_search'],
   }),
   makeAgentPermissionCapability({
+    id: 'photos_picker',
+    title: '照片选择',
+    description: '每次通过系统选择器选取照片。',
+    risk: 'Sensitive',
+    toolNames: ['photos_pick'],
+  }),
+  makeAgentPermissionCapability({
     id: 'media_video',
     title: '视频媒体',
     description: '搜索系统视频媒体库。',
@@ -353,15 +371,15 @@ export const AGENT_PERMISSION_CAPABILITIES: AgentPermissionCapability[] = [
     ],
     runtimeGrantMode: 'Any',
     risk: 'Sensitive',
-    toolNames: ['location_current'],
+    toolNames: ['location_current', 'weather_read'],
   }),
   makeAgentPermissionCapability({
     id: 'audio_record',
     title: '麦克风录音',
-    description: '录制一段短音频作为工具产物。',
+    description: '录制短音频或发起语音通话。',
     runtimePermissions: [makeRuntimePermissionSpec('ohos.permission.MICROPHONE')],
     risk: 'High',
-    toolNames: ['audio_record_once'],
+    toolNames: ['audio_record_once', 'voice_call'],
   }),
   makeAgentPermissionCapability({
     id: 'nearby_devices',
@@ -439,6 +457,31 @@ export const AGENT_PERMISSION_CAPABILITIES: AgentPermissionCapability[] = [
     debugOnly: true,
     toolNames: ['apps_installed_list'],
   }),
+  makeAgentPermissionCapability({
+    id: 'health_summary',
+    title: '健康摘要',
+    description: '当前鸿蒙版本暂未接入健康数据读取。',
+    risk: 'Sensitive',
+    supported: false,
+    toolNames: ['health_summary'],
+  }),
+  makeAgentPermissionCapability({
+    id: 'clipboard',
+    title: '剪贴板',
+    description: '写入或按需读取本机剪贴板文本。',
+    risk: 'Sensitive',
+    toolNames: ['clipboard_tool', 'device_clipboard_read', 'device_clipboard_write'],
+  }),
+  makeAgentPermissionCapability({
+    id: 'cross_device',
+    title: '跨端协同与接力',
+    description: '在已配对设备间发送接力内容并查询在线设备能力。',
+    risk: 'Normal',
+    toolNames: [
+      'amber_drop_send', 'amber_drop_inbox', 'cross_device_list',
+      'device_status', 'device_media_search', 'device_media_latest', 'device_media_read',
+    ],
+  }),
 ];
 
 // ===== PermissionsStatusTool.kt(全文 79 行) =====
@@ -466,7 +509,7 @@ const toolStrictBooleanOrDefault = (input: JsonValue, key: string, fallback: boo
 export const createPermissionsStatusTool = (permissionBroker: AgentPermissionBroker): AgentTool =>
   makeAgentTool({
     name: 'permissions_status',
-    description: 'List AmberAgent Android permission capability status and how to grant missing permissions.',
+    description: 'List AmberAgent HarmonyOS permission capability status and how to grant missing permissions.',
     parameters: (): ReturnType<typeof makeInputSchemaObj> => makeInputSchemaObj({
       capability_id: {
         type: 'string',
@@ -486,21 +529,24 @@ export const createPermissionsStatusTool = (permissionBroker: AgentPermissionBro
       const allFilesCapability: AgentPermissionCapability = permissionBroker.getCapability('manage_all_files');
       const capabilityJsons: JsonValue[] = capabilities.map(
         (capability: AgentPermissionCapability): JsonObject => {
+          const status: AgentPermissionStatus = permissionBroker.getStatus(capability);
+          const runtimePermissions: string[] = permissionBroker.runtimePermissionsFor(capability);
           const entry: JsonObject = {
             capability_id: capability.id,
             title: capability.title,
             description: capability.description,
             risk: capability.risk.toLowerCase(),
-            status: permissionBroker.getStatus(capability).toLowerCase(),
-            runtime_permissions: permissionBroker.runtimePermissionsFor(capability),
+            status: status.toLowerCase(),
+            runtime_permissions: runtimePermissions,
           };
           if (capability.specialAccess !== null) {
             entry['special_access'] = capability.specialAccess;
           }
           entry['tools'] = capability.toolNames;
-          if (includeHowToGrant) {
+          if (includeHowToGrant && status !== 'Unsupported'
+            && (runtimePermissions.length > 0 || capability.specialAccess !== null)) {
             entry['how_to_grant'] =
-              'Open AmberAgent Settings > Agent 设置 > 系统权限, then grant ' +
+              'Open AmberAgent Settings > 连接与权限, then grant ' +
               `${capability.title}. Special access items open HarmonyOS system settings.`;
           }
           return entry;

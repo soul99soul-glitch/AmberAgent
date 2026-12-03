@@ -437,6 +437,7 @@ struct SettingJevPage {
             PlainSection({ label: '自动批准复核' })
             CardGroup({ radius: 18, stroke: true, content: (): void => { this.PurposeCard('auto_approval'); } })
               .margin({ left: GUTTER, right: GUTTER })
+            FooterNote({ text: '请先在「连接与权限」开启智能风控复核，再允许读取工具信息。设为「主动」时，发现风险会暂停操作并说明原因。' })
             PlainSection({ label: '完成校验' })
             CardGroup({ radius: 18, stroke: true, content: (): void => { this.PurposeCard('completion_check'); } })
               .margin({ left: GUTTER, right: GUTTER })

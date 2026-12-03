@@ -2,6 +2,7 @@ import type { AutoApprovalReview, UIMessage, JevSettings, JsonObject, JevQuestio
 import { createJevAutoApprovalReview, loadJevSettings } from '@amber/chat-domain';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import { getChatKvStore } from '../di/AppContainer.ets';
+import { loadAgentRuntimeSnapshot } from './AgentRuntimePrefs.ets';
 import { jevEvaluatePurpose } from './JevSupport.ets';
 
 // A run/seat/generation receives its own immutable task snapshot and dispatcher cache.
@@ -21,6 +22,10 @@ export const createEntryJevAutoApprovalReview = (
 ): AutoApprovalReview => {
   const reviewFor = (selected: UIMessage[]): AutoApprovalReview => createJevAutoApprovalReview({
     recentUserTexts: userTextsFromMessages(selected),
+    isGateEnabled: async (): Promise<boolean> => {
+      const runtime = await loadAgentRuntimeSnapshot(getChatKvStore());
+      return runtime.smartRiskReviewEnabled;
+    },
     loadSettings: (): Promise<JevSettings> => loadJevSettings(getChatKvStore()),
     evaluate: (state: JsonObject, questions: Record<string, JevQuestion>, signal?: AbortSignalLike, expectedSettings?: JevSettings): Promise<JevEvaluateResult> =>
       jevEvaluatePurpose('auto_approval', state, questions, signal, expectedSettings),

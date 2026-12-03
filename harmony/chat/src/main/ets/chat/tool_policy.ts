@@ -24,9 +24,16 @@ import { SSH_PROFILE_TOOL_NAMES } from './terminal/profile_tools.ts';
 import { webMountActApprovalClass } from './webmount/parity.ts';
 import type { WebMountActApprovalClass } from './webmount/parity.ts';
 
-// ===== ToolRisk(:156-160) =====
+// ===== ToolRisk(:156-160) & 4 档工具分层(Wave 3) =====
 
 export type ToolRisk = 'normal' | 'sensitive' | 'high';
+
+// 4 档工具分层:
+//   L0 = 纯只读免批
+//   L1 = 常规本地写入/轻量操作（谨慎确认时询问，日常自动/完全托管自动放行）
+//   L2 = 高风险与外部代操作（谨慎确认/日常自动均询问，完全托管自动放行）
+//   L3 = 仅限真正人机交互（ask_user / theme_pack_import / 首次未知 SSH 主机指纹，任何模式永不自动跳过）
+export type ToolRiskTier = 'L0' | 'L1' | 'L2' | 'L3';
 
 // ===== ToolInvocationPolicy(:43-59) =====
 
@@ -39,6 +46,7 @@ export interface ToolInvocationPolicy {
   concurrencySafe: boolean;
   outputBudgetChars: number;
   risk: ToolRisk;
+  tier?: ToolRiskTier;
   parallelGroup: string | null;
   requiresForegroundAppPackage: string | null;
   speculativeEligible: boolean;
@@ -183,18 +191,19 @@ export const isPrivateNetworkTarget = (url: string | null): boolean => {
 
 export const toolCategory = (name: string): string => {
   if (['provider_list', 'provider_configure', 'provider_models', 'settings_set_model_slot'].includes(name)) return 'provider';
+  if (name === 'theme_pack_import') return 'appearance';
   if (name.startsWith('plugin_') || name === 'plugins_list') return 'plugin';
   if (name.startsWith('recipe_') || name === 'recipes_list') return 'recipe';
   if (name.startsWith('external_file_')) return 'external_file';
   if (name.startsWith('file_') || name.startsWith('archive_')
     || ['download_file', 'pdf_read', 'pdf_render_page', 'office_read', 'image_info',
-      'image_convert', 'ocr_image'].includes(name)) return 'workspace';
+      'image_convert', 'ocr_image', 'generate_image', 'workspace_file_delete', 'artifact_delete'].includes(name)) return 'workspace';
   if (name.startsWith('icloud_')) return 'cloud';
   if (name.startsWith('officepro_')) return 'office';
   if (name.startsWith('terminal_')) return 'terminal';
   // SSH 配置管理属于终端配置面:与 terminal_* 同 category,共用终端授权门
   if (SSH_PROFILE_TOOL_NAMES.includes(name) || SSH_KEY_TOOL_NAMES.includes(name) || name === 'ssh_host_trust') return 'terminal';
-  if (name === 'python_execute') return 'python';
+  if (name === 'python_execute' || name === 'javascript_execute') return 'python';
   if (['search_web', 'scrape_web', 'search_sources_status', 'search_strategy_explain',
     'http_request'].includes(name)) return 'web';
   if (name.startsWith('webview_')) return 'webview';
@@ -207,9 +216,12 @@ export const toolCategory = (name: string): string => {
   if (name.startsWith('bilibili_')) return 'webmount_bilibili';
   if (name.startsWith('zhihu_')) return 'webmount_zhihu';
   if (name.startsWith('screen_') || name === 'vlm_task') return 'screen';
+  if (['amber_drop_send', 'amber_drop_inbox', 'cross_device_list',
+    'device_status', 'device_clipboard_read', 'device_clipboard_write',
+    'device_media_search', 'device_media_latest', 'device_media_read'].includes(name)) return 'cross_device';
   if (name.startsWith('sms_') || name.startsWith('contacts_') || name.startsWith('calendar_')
     || name.startsWith('reminder_') || name.startsWith('alarm_') || name.startsWith('photos_')
-    || name === 'weather_read'
+    || name === 'weather_read' || name === 'health_summary' || name === 'voice_call' || name === 'clipboard_tool'
     || ['reminders_list', 'alarms_list', 'notification_schedule', 'notification_cancel'].includes(name)
     || name.startsWith('call_') || name.startsWith('apps_') || name.startsWith('app_')
     || ['device_phone_state', 'media_search', 'location_current', 'audio_record_once',
@@ -217,7 +229,8 @@ export const toolCategory = (name: string): string => {
       'wifi_status', 'device_info', 'settings_open', 'intent_open', 'share_text',
       'share_file', 'notification_post'].includes(name)) return 'system';
   if (name.startsWith('memory_')) return 'memory';
-  if (name === 'agent_prompt_config' || name === 'agent_soul_get' || name === 'agent_soul_update') {
+  if (name === 'agent_prompt_config' || name === 'agent_soul_get' || name === 'agent_soul_update'
+    || name === 'soul_preview' || name === 'soul_import' || name === 'soul_rollback') {
     return 'prompt_config';
   }
   if (name === 'bot_create' || name === 'bot_list' || name === 'bot_send_message') {
@@ -233,7 +246,7 @@ export const toolCategory = (name: string): string => {
   if (name.startsWith('deep_read_')) return 'deep_read';
   if (name.startsWith('cron_task_')) return 'cron';
   if (name.startsWith('agent_task_') || name === 'agent_runtime_status') return 'task';
-  if (['tool_policy_explain', 'tool_search', 'tools_list'].includes(name)) return 'utility';
+  if (['tool_policy_explain', 'tool_search', 'tools_list', 'permissions_status', 'jev_status'].includes(name)) return 'utility';
   if (name.startsWith('subagent_')) return 'subagent';
   if (name.startsWith('model_council_')) return 'model_council';
   if (name.startsWith('skill') || name === 'use_skill') return 'skill';
@@ -265,12 +278,18 @@ const hasMutatingNameHint = (name: string): boolean => {
 };
 
 export const toolMutatesState = (name: string): boolean => {
+  if (name === 'theme_pack_import') return true;
   if (name === 'voice_call') return true;
   if (name === 'provider_configure' || name === 'settings_set_model_slot') return true;
   if (['reminder_complete', 'notification_schedule', 'notification_cancel', 'alarm_schedule', 'alarm_cancel'].includes(name)) return true;
   if (name === 'memory_tool') return true;
   if (name === 'deep_read_open') return true;
-  if (name === 'run_plan_update') return false;
+  if (name === 'run_plan_update' || name === 'health_summary' || name === 'cross_device_list'
+    || name === 'soul_preview' || name === 'device_status' || name === 'device_clipboard_read'
+    || name === 'device_media_search' || name === 'device_media_latest' || name === 'device_media_read') return false;
+  if (['soul_import', 'soul_rollback', 'generate_image', 'javascript_execute',
+    'wm_oauth_connect', 'wm_oauth_refresh', 'wm_visual_read', 'wm_run_goal',
+    'mcp_import_from_skill'].includes(name)) return true;
   // 改写已保存的 SSH 配置与凭据是真实状态变更
   if (SSH_KEY_TOOL_NAMES.includes(name)) return name !== 'ssh_key_list';
   if (name === 'ssh_host_trust') return true;
@@ -305,8 +324,54 @@ const OFFICEPRO_HIGH_RISK: string[] = [
   'officepro_create_base_record_draft', 'officepro_reply_draft', 'officepro_project_context',
 ];
 
+const L1_WORKSPACE_WRITE_TOOLS: string[] = [
+  'file_write', 'file_edit', 'file_move', 'archive_create', 'archive_extract',
+  'image_convert', 'download_file', 'generate_image',
+];
+
+const L2_WORKSPACE_DELETE_TOOLS: string[] = [
+  'file_delete', 'workspace_file_delete', 'artifact_delete',
+];
+
+const L2_TERMINAL_MUTATING_TOOLS: string[] = [
+  'terminal_execute', 'terminal_job_start', 'terminal_job_stop',
+  'terminal_session_start', 'terminal_session_exec', 'terminal_session_stop',
+  'terminal_install_packages',
+  'terminal_mosh_session_start', 'terminal_mosh_session_exec', 'terminal_mosh_session_stop',
+];
+
+const L2_WEBMOUNT_EXTERNAL_TOOLS: string[] = [
+  'wm_tap', 'wm_fetch_replay', 'wm_click', 'wm_eval', 'wm_site_remove', 'wm_clear_session',
+  'wm_oauth_connect', 'wm_oauth_refresh', 'wm_visual_read', 'wm_run_goal',
+];
+
 export const toolRiskProfile = (name: string): RiskProfile => {
+  if (name === 'theme_pack_import') return { risk: 'high', explicit: true };
   if (name === 'voice_call') return { risk: 'normal', explicit: true };
+  if (name === 'health_summary' || name === 'weather_read' || name === 'cross_device_list'
+    || name === 'device_status' || name === 'device_media_search' || name === 'device_media_latest'
+    || name === 'device_media_read' || name === 'soul_preview') {
+    return { risk: 'normal', explicit: true };
+  }
+  if (['amber_drop_send', 'device_clipboard_read', 'device_clipboard_write'].includes(name)) {
+    return { risk: 'sensitive', explicit: true };
+  }
+  if (L1_WORKSPACE_WRITE_TOOLS.includes(name)) return { risk: 'normal', explicit: true };
+  if (L2_WORKSPACE_DELETE_TOOLS.includes(name)) return { risk: 'high', explicit: true };
+  if (name === 'memory_write') return { risk: 'normal', explicit: true };
+  if (name === 'memory_delete') return { risk: 'sensitive', explicit: true };
+  if (['cron_task_create', 'cron_task_update', 'cron_task_delete'].includes(name)) {
+    return { risk: 'normal', explicit: true };
+  }
+  if (['soul_import', 'soul_rollback', 'conversation_compact', 'deep_read_open', 'deep_read_finish',
+    'skill_enable', 'skill_disable', 'javascript_execute', 'mcp_test'].includes(name)) {
+    return { risk: 'normal', explicit: true };
+  }
+  if (['feishu_docs_create', 'feishu_docs_append'].includes(name)) {
+    return { risk: 'sensitive', explicit: true };
+  }
+  if (name === 'mcp_import_from_skill') return { risk: 'high', explicit: true };
+  if (name.startsWith('mcp__')) return { risk: 'sensitive', explicit: true };
   if (['provider_configure', 'provider_models'].includes(name)) return { risk: 'sensitive', explicit: true };
   if (name === 'provider_list') return { risk: 'normal', explicit: true };
   if (name === 'settings_set_model_slot') return { risk: 'normal', explicit: true };
@@ -316,6 +381,9 @@ export const toolRiskProfile = (name: string): RiskProfile => {
   if (name === 'wm_eval') return { risk: 'high', explicit: true };
   if (['wm_click', 'wm_tap', 'wm_type', 'wm_keys', 'wm_select'].includes(name)) {
     return { risk: 'sensitive', explicit: true };
+  }
+  if (['wm_fetch_replay', 'wm_oauth_connect', 'wm_oauth_refresh', 'wm_visual_read', 'wm_run_goal'].includes(name)) {
+    return { risk: 'high', explicit: true };
   }
   if (['session_read', 'session_expand'].includes(name)) return { risk: 'sensitive', explicit: true };
   if (name === 'pdf_render_page') return { risk: 'high', explicit: true };
@@ -348,9 +416,57 @@ export const toolRiskProfile = (name: string): RiskProfile => {
 // ===== alwaysAsk(:530-534) =====
 
 export const toolAlwaysAsk = (name: string, input: JsonValue | null): boolean => {
+  if (name === 'theme_pack_import') return true;
   if (name === 'sms_send' || name === 'contacts_write') return true;
   if (name === 'call_phone') return inputBooleanValue(input, 'direct_call');
   return false;
+};
+
+// ===== 4 档工具分层判定(Wave 3) =====
+
+export interface ToolTierPolicyInput {
+  mutates: boolean;
+  needsApproval: boolean;
+  risk: ToolRisk;
+  mandatoryApproval: boolean;
+  alwaysAsk: boolean;
+}
+
+export const classifyToolTier = (
+  name: string,
+  input: JsonValue | null,
+  policy: ToolTierPolicyInput,
+): ToolRiskTier => {
+  if (name === 'ask_user' || name === 'theme_pack_import') return 'L3';
+  if (name === 'ssh_host_trust') {
+    const obj: JsonObject | null = asObject(input);
+    const fp: JsonValue | undefined = obj !== null ? obj['fingerprint'] : undefined;
+    if (obj === null || (typeof fp === 'string' && fp.length > 0)) return 'L3';
+    return 'L2';
+  }
+  if (policy.risk === 'high'
+    || policy.mandatoryApproval
+    || policy.alwaysAsk
+    || L2_WEBMOUNT_EXTERNAL_TOOLS.includes(name)
+    || L2_WORKSPACE_DELETE_TOOLS.includes(name)
+    || L2_TERMINAL_MUTATING_TOOLS.includes(name)
+    || (name === 'wm_act' && webMountActApprovalClass(input) === 'mandatory')
+    || (name.startsWith('mcp__') && (policy.needsApproval || policy.mutates))
+    || ['mcp_call_tool', 'feishu_docs_create', 'feishu_docs_append'].includes(name)
+    || name.startsWith('screen_')
+    || name === 'vlm_task'
+    || name.startsWith('officepro_')
+    || name.startsWith('sms_')
+    || name.startsWith('call_')
+    || (name.startsWith('external_file_') && (name.includes('_write') || name.includes('_delete')))
+    || ['plugin_import', 'plugin_enable', 'plugin_disable', 'plugin_delete', 'plugin_rollback', 'plugin_restore',
+      'recipe_import', 'recipe_enable', 'recipe_disable', 'recipe_delete', 'mcp_import_from_skill'].includes(name)
+    || (SSH_KEY_TOOL_NAMES.includes(name) && name !== 'ssh_key_list')
+    || (SSH_PROFILE_TOOL_NAMES.includes(name) && name !== 'ssh_profile_list')) {
+    return 'L2';
+  }
+  if (!policy.needsApproval && !policy.mutates) return 'L0';
+  return 'L1';
 };
 
 // ===== requiresFailClosedAutoApproval(:536-541) =====
@@ -457,7 +573,7 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
   if (['plugin_import', 'plugin_enable', 'plugin_disable', 'plugin_delete', 'plugin_rollback', 'plugin_restore'].includes(tool.name)) {
     return { name: tool.name, category: 'plugin', mutates: true, needsApproval: true,
       autoApprovable: false, concurrencySafe: false, outputBudgetChars: toolOutputBudgetChars(tool.name),
-      risk: 'sensitive', parallelGroup: null, requiresForegroundAppPackage: null,
+      risk: 'sensitive', tier: 'L2', parallelGroup: null, requiresForegroundAppPackage: null,
       speculativeEligible: false, speculativeBlockReason: 'plugin_installation_changes',
       reason: null, mandatoryApproval: tool.mandatoryApproval, alwaysAsk: tool.name === 'plugin_import' };
   }
@@ -465,7 +581,9 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     const envelope = tool.pluginEnvelope;
     return { name: tool.name, category: 'plugin', mutates: envelope.mutates,
       needsApproval: envelope.needsApproval, autoApprovable: false, concurrencySafe: false,
-      outputBudgetChars: toolOutputBudgetChars(tool.name), risk: envelope.risk, parallelGroup: null,
+      outputBudgetChars: toolOutputBudgetChars(tool.name), risk: envelope.risk,
+      tier: envelope.risk === 'high' ? 'L2' : (envelope.needsApproval || envelope.mutates ? 'L1' : 'L0'),
+      parallelGroup: null,
       requiresForegroundAppPackage: null, speculativeEligible: false,
       speculativeBlockReason: 'plugin_primitives_require_dispatch',
       reason: 'Plugin primitives resolve their own permissions', mandatoryApproval: tool.mandatoryApproval, alwaysAsk: false };
@@ -473,7 +591,7 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
   if (['recipe_import', 'recipe_enable', 'recipe_disable', 'recipe_delete'].includes(tool.name)) {
     return { name: tool.name, category: 'recipe', mutates: true, needsApproval: true,
       autoApprovable: false, concurrencySafe: false, outputBudgetChars: toolOutputBudgetChars(tool.name),
-      risk: 'sensitive', parallelGroup: null, requiresForegroundAppPackage: null,
+      risk: 'sensitive', tier: 'L2', parallelGroup: null, requiresForegroundAppPackage: null,
       speculativeEligible: false, speculativeBlockReason: 'recipe_installation_changes',
       reason: null, mandatoryApproval: false, alwaysAsk: false };
   }
@@ -482,7 +600,9 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     return { name: tool.name, category: 'recipe', mutates: envelope.mutates,
       needsApproval: envelope.needsApproval, autoApprovable: false,
       concurrencySafe: false, outputBudgetChars: toolOutputBudgetChars(tool.name),
-      risk: envelope.risk, parallelGroup: null, requiresForegroundAppPackage: null,
+      risk: envelope.risk,
+      tier: envelope.risk === 'high' ? 'L2' : (envelope.needsApproval || envelope.mutates ? 'L1' : 'L0'),
+      parallelGroup: null, requiresForegroundAppPackage: null,
       speculativeEligible: false, speculativeBlockReason: 'recipe_steps_require_dispatch',
       reason: 'Recipe steps resolve their own permissions', mandatoryApproval: false, alwaysAsk: false };
   }
@@ -649,6 +769,32 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     // Local async dispatch grants only the manager's read-only profile. Keep it out of speculative execution.
     const delivery: string | null = inputStringValue(input, 'delivery');
     if (delivery === null || delivery === 'async') needsApproval = false;
+  } else if (name === 'clipboard_tool') {
+    const action: string = (inputStringValue(input, 'action') ?? 'read').toLowerCase();
+    const readOnly: boolean = action === 'read' || action === 'get';
+    mutates = !readOnly;
+    risk = 'normal';
+    riskExplicit = true;
+    needsApproval = !readOnly;
+    autoApprovable = true;
+    concurrencySafe = readOnly;
+  } else if (name === 'amber_drop_inbox') {
+    const action: string = (inputStringValue(input, 'action') ?? 'list').toLowerCase();
+    const readOnly: boolean = action === 'list' || action === 'get';
+    mutates = !readOnly;
+    risk = readOnly ? 'normal' : 'sensitive';
+    riskExplicit = true;
+    needsApproval = !readOnly;
+    autoApprovable = true;
+    concurrencySafe = readOnly;
+  } else if (name === 'theme_pack_import') {
+    mutates = true;
+    risk = 'high';
+    riskExplicit = true;
+    needsApproval = true;
+    autoApprovable = false;
+    mandatoryApprovalEffective = true;
+    concurrencySafe = false;
   } else if (name === 'model_council_start') {
     if (containsExternalCliCouncilSeat(input) || allowsExternalCliCouncil(input)) {
       mutates = true;
@@ -666,6 +812,17 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     autoApprovable = false;
   }
   const alwaysAsk: boolean = toolAlwaysAsk(name, input);
+  const tier: ToolRiskTier = classifyToolTier(name, input, {
+    mutates,
+    needsApproval,
+    risk,
+    mandatoryApproval: mandatoryApprovalEffective,
+    alwaysAsk,
+  });
+  if (tier === 'L2' || tier === 'L3') {
+    needsApproval = true;
+    autoApprovable = false;
+  }
   const foregroundRequirement: string | null = toolForegroundPackageRequirement(name);
   // wm_*:跨 session 并发、session 内严格串行;parallel group 由 session_id 派生
   const baseParallelGroup: string | null = concurrencySafe && !mutates && risk === 'normal'
@@ -689,6 +846,7 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     concurrencySafe,
     outputBudgetChars: toolOutputBudgetChars(name),
     risk,
+    tier,
     parallelGroup,
     requiresForegroundAppPackage: foregroundRequirement,
     speculativeEligible: speculativeBlockReason === null,

@@ -179,3 +179,35 @@ test('review transports the original build consent snapshot to the evaluator dis
     } });
   assert.deepEqual(await review(part(), local()), []); assert.equal(sent, true);
 });
+
+test('independent smart risk review gate defaults off and suppresses all Jev evaluations', async () => {
+  let requests = 0;
+  const reviewOff = createJevAutoApprovalReview({
+    isGateEnabled: async () => false,
+    loadSettings: async () => settings(),
+    recentUserTexts: ['task'],
+    evaluate: async () => { requests++; return result({ destructive: .99 }); },
+  });
+  assert.deepEqual(await reviewOff(part(), local()), []);
+  assert.equal(requests, 0);
+
+  const reviewOn = createJevAutoApprovalReview({
+    isGateEnabled: async () => true,
+    loadSettings: async () => settings(),
+    recentUserTexts: ['task'],
+    evaluate: async () => { requests++; return result({ destructive: .99 }); },
+  });
+  assert.deepEqual(await reviewOn(part(), local()), ['破坏性']);
+  assert.equal(requests, 1);
+});
+
+test('turning off risk review before an in-flight reply suppresses the interception', async () => {
+  let enabled = true;
+  const review = createJevAutoApprovalReview({
+    isGateEnabled: () => enabled,
+    loadSettings: async () => settings(),
+    recentUserTexts: [],
+    evaluate: async () => { enabled = false; return result({ destructive: .99 }); },
+  });
+  assert.deepEqual(await review(part(), local()), []);
+});

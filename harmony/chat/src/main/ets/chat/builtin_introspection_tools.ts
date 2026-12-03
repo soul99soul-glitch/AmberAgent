@@ -263,6 +263,7 @@ export const createToolPolicyExplainTool = (registry: ToolRegistry): AgentTool =
       if (policy !== null) {
         payload['category'] = policy.category;
         payload['risk'] = policy.risk; // .name.lowercase() — 鸿蒙枚举值即小写
+        if (policy.tier !== undefined) payload['tier'] = policy.tier;
         payload['mutates'] = policy.mutates;
         payload['needs_approval'] = policy.needsApproval;
         payload['allows_auto_approval'] = policy.autoApprovable;

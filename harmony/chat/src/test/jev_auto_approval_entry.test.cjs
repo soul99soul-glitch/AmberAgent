@@ -27,7 +27,14 @@ test('actual scoped subagent package setup preserves review on its replacement t
   const loop = { tools: [definition, chat.makeAgentTool({ name: 'recipes_list', description: 'catalog', execute: async () => [] })],
     dispatcher: new chat.AgentToolDispatcher({ autoApprovalReview: review }) };
   const scoped = load('ScopedRecipeLoop.ets', { '@amber/chat-domain': chat });
-  await scoped.configureEntryScopedRecipeLoop(loop, { listInstalled: async () => [] }, null, null, review);
+  await scoped.configureEntryScopedRecipeLoop(loop, { listInstalled: async () => [] }, null, null, review,
+    { file_delete: 'deny' });
+  const disabled = chat.makeAgentTool({ name: 'file_delete', description: 'delete', execute: async () => {
+    assert.fail('A disabled primitive must never execute');
+  } });
+  const denied = await loop.dispatcher.execute({ type: 'tool', toolCallId: 'disabled', toolName: 'file_delete',
+    input: '{}', output: [], metadata: null, approvalState: { type: 'approved' } }, disabled, false, true, [], 'subagent');
+  assert.equal(denied.metadata.permission_trace.source, 'tool_disabled');
   const pending = await loop.dispatcher.execute({ type: 'tool', toolCallId: 'same', toolName: 'file_write', input: '{}',
     output: [], metadata: { terminal_target: 'pinned' }, approvalState: { type: 'auto' } }, definition, true, true);
   assert.equal(pending.approvalState.type, 'pending'); assert.equal(effects, 0); assert.equal(evaluations, 1);
@@ -40,8 +47,11 @@ test('actual Entry gate binds immutable selected user task, never output/reasoni
   const kv = chat.createMemoryKeyValueStore();
   await chat.saveJevSettings(kv, chat.makeJevSettings({ mode: 'active', autoApproval: { mode: 'active', allowToolMetadata: true, allowTaskText: true } }));
   const states = [];
+  const prefs = load('AgentRuntimePrefs.ets', { '@amber/chat-domain': chat, '@kit.LocalizationKit': { i18n: {} },
+    './AtomicJsonFile.ets': { sharedKvMutex: { withLock: (_key, run) => run() } } });
   const support = load('JevAutoApprovalSupport.ets', { '@amber/chat-domain': chat,
-    '../di/AppContainer.ets': { getChatKvStore: () => kv }, './JevSupport.ets': { jevEvaluatePurpose: async (purpose, state, _questions, _signal, expectedSettings) => {
+    '../di/AppContainer.ets': { getChatKvStore: () => kv }, './AgentRuntimePrefs.ets': prefs,
+    './JevSupport.ets': { jevEvaluatePurpose: async (purpose, state, _questions, _signal, expectedSettings) => {
       assert.equal(expectedSettings.autoApproval.allowTaskText, true); assert.equal(expectedSettings.autoApproval.allowToolMetadata, true);
       assert.equal(purpose, 'auto_approval'); states.push(state);
       return { ok: true, shadow: false, reason: '', evaluation: { model: 'judge', usage: null,
@@ -56,9 +66,31 @@ test('actual Entry gate binds immutable selected user task, never output/reasoni
   const second = support.createEntryJevAutoApprovalReview([chat.makeUserMessage('second task')]);
   const call = { type: 'tool', toolCallId: 'same', toolName: 'file_write', input: '{}', output: [], metadata: null, approvalState: { type: 'auto' } };
   const definition = chat.makeAgentTool({ name: 'file_write', description: 'write', execute: async () => [] });
+  const off = await new chat.AgentToolDispatcher({ autoApprovalReview: first }).execute(call, definition, false, true);
+  assert.equal(off.approvalState.type, 'auto'); assert.equal(states.length, 0);
+  await prefs.updateAgentRuntimePermissions(kv, { smartRiskReviewEnabled: true });
   await new chat.AgentToolDispatcher({ autoApprovalReview: first }).execute(call, definition, true, true);
   await new chat.AgentToolDispatcher({ autoApprovalReview: second }).execute(call, definition, true, true);
   assert.equal(states.length, 2); assert.match(JSON.stringify(states[0].user_requests), /first task/);
   assert.match(JSON.stringify(states[1].user_requests), /second task/);
   assert.doesNotMatch(JSON.stringify(states), /OUTPUT_SECRET|REASONING_SECRET|changed task/);
+});
+
+test('permission mode round-trips with older versions that change only the legacy flags', async () => {
+  const kv = chat.createMemoryKeyValueStore();
+  const prefs = load('AgentRuntimePrefs.ets', { '@amber/chat-domain': chat, '@kit.LocalizationKit': { i18n: {} },
+    './AtomicJsonFile.ets': { sharedKvMutex: { withLock: (_key, run) => run() } } });
+  const key = prefs.AGENT_RUNTIME_KEY;
+  await kv.put(key, JSON.stringify({ autoApproveAllToolCalls: false, autoApproveHighRiskToolCalls: true, untouched: 'keep' }));
+  assert.equal((await prefs.loadAgentRuntimeSnapshot(kv)).executionMode, 'full_auto');
+  assert.equal((await prefs.updateAgentRuntimePermissions(kv, { autoApproveHighRiskToolCalls: false })).executionMode, 'cautious');
+  await prefs.updateAgentRuntimePermissions(kv, { executionMode: 'full_auto' });
+  const saved = JSON.parse(await kv.get(key));
+  assert.equal(saved.autoApproveAllToolCalls, true);
+  assert.equal(saved.autoApproveHighRiskToolCalls, true);
+  assert.equal(saved.untouched, 'keep');
+  await kv.put(key, JSON.stringify({ ...saved, autoApproveHighRiskToolCalls: false }));
+  assert.equal((await prefs.loadAgentRuntimeSnapshot(kv)).executionMode, 'standard');
+  await kv.put(key, JSON.stringify({ executionMode: 'full_auto' }));
+  assert.equal((await prefs.updateAgentRuntimePermissions(kv, { autoApproveHighRiskToolCalls: false })).executionMode, 'standard');
 });

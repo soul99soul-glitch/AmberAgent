@@ -60,6 +60,8 @@ import type { CouncilRuntime } from './CouncilRuntime.ets';
 import { createCouncilRuntime } from './CouncilRuntime.ets';
 import type { ChatProviderChoice, ChatProviderRuntime, ChatRuntime } from './ChatRuntimeContracts.ets';
 import { createEntryJevAutoApprovalReview } from '../platform_impl/JevAutoApprovalSupport.ets';
+import { loadAgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
+import type { AgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
 import type { HttpClient, Storage, AbortSignalLike, ModelCouncilTextRunner } from '@amber/deepread-domain';
 import { initializeJevTriageHost } from '../platform_impl/JevTriageHost.ets';
 import { getValidCodexToken } from '../platform_impl/CodexOAuthClient.ets';
@@ -143,14 +145,15 @@ const subAgents: SubAgentRuntime = createSubAgentRuntime({
     jevChoiceSelect: jevChoiceSelect,
     configureRecipeLoop: async (loop: ToolLoopOptions, request: SubAgentGenerationRequest, parentConversationId: string | null): Promise<void> => {
         const review = createEntryJevAutoApprovalReview(request.messages);
-        loop.dispatcher = new AgentToolDispatcher({ autoApprovalReview: review });
+        const runtime: AgentRuntimeSnapshot = await loadAgentRuntimeSnapshot(resources.getChatKvStore());
+        loop.dispatcher = new AgentToolDispatcher({ autoApprovalReview: review, toolPolicyOverrides: runtime.toolPolicyOverrides });
         if (!loop.tools.some((tool: AgentTool): boolean => tool.name.startsWith('recipe_') || tool.name === 'recipes_list' || tool.name.startsWith('plugin_') || tool.name === 'plugins_list'))
             return;
         const hasTerminal: boolean = loop.tools.some((tool: AgentTool): boolean => tool.name.startsWith('terminal_'));
         const guard: TerminalApprovalGuard | null = hasTerminal ? createTerminalApprovalGuard(await getTerminalRuntime(), await getSSHProfileStore(), await getMoshRuntime()) : null;
         const pluginStore: PluginStore = await getPluginStore();
         await configureEntryScopedRecipeLoop(loop, await getRecipeStore(), guard, { store: pluginStore,
-            createAdapter: (installed: InstalledPlugin[], primitives: AgentTool[]): PluginLoopAdapter => createEntryPluginAdapter(pluginStore, installed, primitives, parentConversationId) }, review);
+            createAdapter: (installed: InstalledPlugin[], primitives: AgentTool[]): PluginLoopAdapter => createEntryPluginAdapter(pluginStore, installed, primitives, parentConversationId) }, review, runtime.toolPolicyOverrides);
     },
     hydrateSubAgentSetting: agentSettings.hydrateSubAgentSetting,
     getHydratedSubAgentSetting: agentSettings.getHydratedSubAgentSetting,

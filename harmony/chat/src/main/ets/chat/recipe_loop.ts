@@ -8,7 +8,7 @@ import type { GenerationRetrySetting } from './generation_retry.ts';
 import { permissionDecisionTraceToJson } from './tool_permission.ts';
 import { makeGenerationRetrySetting } from './generation_retry.ts';
 import { withSideEffectStarted } from './tool_safety_net.ts';
-import { captureSecretToolInput } from './tool_input_vault.ts';
+import { captureSecretToolInput, clearSecretToolPart } from './tool_input_vault.ts';
 import type { RecipeLoopAdapter, RecipeExecutionPort } from './recipes/runner.ts';
 import type { PluginLoopAdapter } from './plugins/ports.ts';
 
@@ -61,8 +61,21 @@ export const executeRecipeBatch = async (
       : options.adapter?.supports(current.toolName) ? options.adapter : undefined;
     const checkpointKey: string = isPlugin ? 'plugin_v1' : isGoal ? 'goal_v1' : 'recipe_v1';
     if (adapter !== undefined) {
+      const definition: AgentTool | null = definitions.get(current.toolName) ?? null;
+      const decision: PermissionDecision = options.dispatcher.resolveDecision(definition, current,
+        options.autoApproveTools, options.autoApproveHighRiskTools, [], options.invocationContext);
+      if (decision.source === 'tool_disabled') {
+        adapter.cancel?.(current);
+        clearSecretToolPart(current);
+        await save({ ...current, approvalState: { type: 'denied', reason: decision.reason },
+          metadata: { ...current.metadata, permission_trace: permissionDecisionTraceToJson(decision.trace) },
+          output: [{ type: 'text', metadata: null,
+            text: JSON.stringify({ status: 'denied', message: decision.reason }) }] });
+        pairs.push({ input: original, result: current });
+        continue;
+      }
       try {
-        if (current.metadata?.[checkpointKey] === undefined && !definitions.has(current.toolName)) {
+        if (current.metadata?.[checkpointKey] === undefined && definition === null) {
           throw new Error('Package tool is unavailable in this tool scope.');
         }
         await save(await adapter.prepare(current, primitives));

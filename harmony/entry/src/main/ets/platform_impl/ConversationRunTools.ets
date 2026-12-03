@@ -38,6 +38,7 @@ export const buildConversationToolLoop = async (
   const tools: AgentTool[] = scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore);
   const options: ToolLoopOptions = {
     dispatcher: new AgentToolDispatcher({ autoApprovalReview: ports.createAutoApprovalReview(ctx),
+      toolPolicyOverrides: runtime.toolPolicyOverrides,
       hooks: terminalGuard === null
       ? defaultToolInvocationHooks() : [...defaultToolInvocationHooks(), terminalGuard.hook] }),
     captureInvocationMetadata: terminalGuard === null ? undefined : terminalGuard.captureInvocationMetadata,
@@ -64,7 +65,7 @@ export const buildConversationToolLoop = async (
     onExecutionStageChange: (stage: ToolLoopExecutionStage): void => { ctx.onExecutionStageChange(stage); },
     onStepPreempted: (): void => { ctx.onStepPreempted(); },
     toolPromptModel: rt.params.model,
-    autoApproveTools: runtime.autoApproveAllToolCalls || conversation.autoApproveToolCalls,
+    autoApproveTools: runtime.autoApproveAllToolCalls || runtime.autoApproveHighRiskToolCalls || conversation.autoApproveToolCalls,
     autoApproveHighRiskTools: runtime.autoApproveHighRiskToolCalls,
     speculativeEnabled: runtime.speculativeToolExecution.enabled,
     speculativeMaxConcurrentTools: runtime.speculativeToolExecution.maxConcurrentTools,

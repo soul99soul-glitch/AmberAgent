@@ -5,7 +5,7 @@ import { createEntryAbortController } from '../platform_impl/EntryAbortControlle
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type { Assistant, Conversation, ConversationRepository, KeyValueStore, TextGenerationParams, AgentTool, ChatStreamProvider, ChatToolDefinition, ChatTurnDeps, MessageNode, SpecialistBot, UIMessage } from '@amber/chat-domain';
 import {
-    AGENT_SOUL_STORAGE_KEY, parseAgentSoulState, buildAgentSoulPrompt,
+    AGENT_SOUL_STORAGE_KEY, parseAgentSoulState, buildAgentSoulPrompt, AgentToolDispatcher, defaultToolInvocationHooks,
     makeTextGenerationParams, McpManager, AgentToolActivityStore, PosixWorkspaceManager, AgentTaskStore, AgentCronManager, asChatStreamProvider, AgentCronTools, runChatTurnWithTools, conversationHasPendingOrUnexecutedTools, createTimeTool, createWorkspaceTools, createSearchTools, loadSearchPrefs, createToolRegistry, filterToolProfile, createMcpServerTools, thinkTagTransformer, regexOutputTransformer,
     formatRecentConversationContext, resolveCronRoutingTarget, extractProactiveRunReplyText,
     projectLocalProactiveResultToConversation, currentMessages, isSilentProactiveReply, patchConversation,
@@ -144,6 +144,9 @@ export const createCronRuntime = (ports: CronRuntimePorts): CronRuntime => {
                     ? `${basePrompt}\n\n<recent_conversation_context>\n${recentContextSlice}\n</recent_conversation_context>\n（以上为目标会话最近 8 条消息，仅供参考；如本次检查无实质更新请只回复 NO_REPLY。）`
                     : basePrompt;
                 const out = await runChatTurnWithTools(runConversation, promptWithContext, deps, {
+                    dispatcher: new AgentToolDispatcher({
+                        hooks: defaultToolInvocationHooks(), toolPolicyOverrides: execution.toolPolicyOverrides,
+                    }),
                     tools,
                     invocationContext: 'cron',
                     autoApproveTools: false,

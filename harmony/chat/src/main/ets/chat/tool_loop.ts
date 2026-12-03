@@ -383,8 +383,8 @@ const runToolLoopCore = async (
     : Math.max(rawSteps, 0);
   const dispatcher: AgentToolDispatcher = loop.dispatcher
     ?? new DefaultDispatcher({ hooks: defaultToolInvocationHooks() });
-  let autoApproveTools: boolean = loop.autoApproveTools ?? false;
   let autoApproveHighRiskTools: boolean = loop.autoApproveHighRiskTools ?? false;
+  let autoApproveTools: boolean = (loop.autoApproveTools ?? false) || autoApproveHighRiskTools;
   const autoApprovedToolNames: string[] = loop.autoApprovedToolNames ?? [];
   const invocationContext: ToolInvocationContext = loop.invocationContext ?? 'normal';
   const toolRetry: GenerationRetrySetting = loop.toolRetrySetting
@@ -410,8 +410,8 @@ const runToolLoopCore = async (
     if (!acknowledgeAsyncDispatch && loop.refreshTools !== undefined) {
       currentTools = await loop.refreshTools();
       toolExposure.replaceTools(currentTools);
-      autoApproveTools = loop.autoApproveTools ?? false;
       autoApproveHighRiskTools = loop.autoApproveHighRiskTools ?? false;
+      autoApproveTools = (loop.autoApproveTools ?? false) || autoApproveHighRiskTools;
     }
     const recipeAdapter: RecipeLoopAdapter | undefined = loop.recipeAdapter;
     const pluginAdapter: PluginLoopAdapter | undefined = loop.pluginAdapter;

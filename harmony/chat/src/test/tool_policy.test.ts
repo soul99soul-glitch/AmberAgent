@@ -178,13 +178,51 @@ describe('input 取值与 council 判定', () => {
 // ===== invocationPolicy(:204-422) =====
 
 describe('toolInvocationPolicy', () => {
-  it('file_write:mutates → fail-closed 不可自动批准,speculative blocked', () => {
+  it('file_write 为 L1 常规本地写入可日常自动批准，未知 mutating 工具仍 fail-closed', () => {
     const p = toolInvocationPolicy(toolNamed('file_write'), null);
     assert.equal(p.mutates, true);
     assert.equal(p.needsApproval, true);
-    assert.equal(p.autoApprovable, false); // fail-closed(非显式风险)
+    assert.equal(p.autoApprovable, true);
+    assert.equal(p.tier, 'L1');
     assert.equal(p.parallelGroup, null);
     assert.equal(p.speculativeBlockReason, 'mutates_state');
+
+    const unknown = toolInvocationPolicy(toolNamed('unknown_custom_write'), null);
+    assert.equal(unknown.mutates, true);
+    assert.equal(unknown.autoApprovable, false);
+  });
+  it('Wave 3 新工具（跨端/健康/剪贴板/主题导入）完整纳入分层与分类治理', () => {
+    const health = toolInvocationPolicy(toolNamed('health_summary'), null);
+    assert.equal(health.category, 'system');
+    assert.equal(health.tier, 'L0');
+    assert.equal(health.needsApproval, false);
+
+    const dropSend = toolInvocationPolicy(toolNamed('amber_drop_send'), null);
+    assert.equal(dropSend.category, 'cross_device');
+    assert.equal(dropSend.tier, 'L1');
+    assert.equal(dropSend.autoApprovable, true);
+
+    const dropList = toolInvocationPolicy(toolNamed('amber_drop_inbox'), { action: 'list' });
+    assert.equal(dropList.tier, 'L0');
+    assert.equal(dropList.needsApproval, false);
+
+    const dropDel = toolInvocationPolicy(toolNamed('amber_drop_inbox'), { action: 'delete' });
+    assert.equal(dropDel.tier, 'L1');
+    assert.equal(dropDel.needsApproval, true);
+
+    const clipRead = toolInvocationPolicy(toolNamed('clipboard_tool'), { action: 'read' });
+    assert.equal(clipRead.tier, 'L0');
+    assert.equal(clipRead.needsApproval, false);
+
+    const clipWrite = toolInvocationPolicy(toolNamed('clipboard_tool'), { action: 'write' });
+    assert.equal(clipWrite.tier, 'L1');
+    assert.equal(clipWrite.needsApproval, true);
+    assert.equal(clipWrite.autoApprovable, true);
+
+    const themeImport = toolInvocationPolicy(toolNamed('theme_pack_import'), null);
+    assert.equal(themeImport.category, 'appearance');
+    assert.equal(themeImport.tier, 'L3');
+    assert.equal(themeImport.alwaysAsk, true);
   });
   it('mandatoryApproval 工具:needsApproval 恒 true 且不可自动批准', () => {
     const t = makeAgentTool({ name: 'custom_tool', description: 'd', mandatoryApproval: true, execute: () => Promise.resolve([]) });

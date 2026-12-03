@@ -7,9 +7,14 @@
 //   设置面)= P1 已登记,本文件仅承载已落地切片所需快照
 import { i18n } from '@kit.LocalizationKit';
 import { sharedKvMutex } from './AtomicJsonFile.ets';
-import type { KeyValueStore, MemoryRecallSetting, ReasoningLevel } from '@amber/chat-domain';
-import { DEFAULT_AUTO_MODEL_ID, DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS, normalizeAgentToolLoopSteps } from '@amber/chat-domain';
-import { DEFAULT_AGENT_SOUL_MARKDOWN, DEFAULT_MEMORY_RECALL_SETTING } from '@amber/chat-domain';
+import type {
+  KeyValueStore, MemoryRecallSetting, ReasoningLevel, ToolExecutionMode, PerToolPolicyOverride, ExecutionModeFlags,
+} from '@amber/chat-domain';
+import {
+  DEFAULT_AUTO_MODEL_ID, DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS, normalizeAgentToolLoopSteps,
+  DEFAULT_AGENT_SOUL_MARKDOWN, DEFAULT_MEMORY_RECALL_SETTING,
+  resolveExecutionMode, executionModeToFlags,
+} from '@amber/chat-domain';
 
 export const AGENT_RUNTIME_KEY: string = 'agent_runtime';
 
@@ -77,9 +82,12 @@ export interface AgentRuntimeSnapshot {
   contextCompaction: ContextCompactionSnapshot;
   // D-085d:MemoryExtractor.kt:45,69 消费
   memoryWorker: MemoryWorkerGateSnapshot;
-  // D-104:PreferencesStore.kt:164-165(默认 false;ChatService.kt:1345-1347 消费)
+  // D-104 + Wave 3: 3 档执行模式 + 兼容双开关 + 智能风控默认关 + 单项工具覆盖
+  executionMode: ToolExecutionMode;
   autoApproveAllToolCalls: boolean;
   autoApproveHighRiskToolCalls: boolean;
+  smartRiskReviewEnabled: boolean;
+  toolPolicyOverrides: Record<string, PerToolPolicyOverride>;
   // D-104:PreferencesStore.kt:226-229(默认 enabled=false/maxConcurrentTools=4;
   //   tool_loop speculativeRunner 门消费,tool_loop.ts:184-188)
   speculativeToolExecution: SpeculativeToolExecutionSnapshot;
@@ -147,8 +155,11 @@ interface ContextCompactionJson {
 interface AgentRuntimeJson {
   agentSoulMarkdown?: string;
   operationPreviewMode?: string;
+  executionMode?: string;
   autoApproveAllToolCalls?: boolean;
   autoApproveHighRiskToolCalls?: boolean;
+  smartRiskReviewEnabled?: boolean;
+  toolPolicyOverrides?: Record<string, string>;
   speculativeToolExecution?: SpeculativeToolExecutionJson;
   contextCompaction?: ContextCompactionJson;
   enableTimeReminder?: boolean;
@@ -207,9 +218,12 @@ export const defaultAgentRuntimeSnapshot = (): AgentRuntimeSnapshot => ({
     daydreamModelId: DEFAULT_AUTO_MODEL_ID, daydreamProviderId: null, daydreamFollowCompressModel: true,
     daydreamReasoningLevel: 'high',
   },
-  // :164-165/:226-229 默认
+  // :164-165/:226-229 + Wave 3 默认
+  executionMode: 'cautious',
   autoApproveAllToolCalls: false,
   autoApproveHighRiskToolCalls: false,
+  smartRiskReviewEnabled: false,
+  toolPolicyOverrides: {},
   speculativeToolExecution: { enabled: false, maxConcurrentTools: 4 },
   // :163 默认 256(DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS,:269)
   maxToolLoopSteps: DEFAULT_AGENT_MAX_TOOL_LOOP_STEPS,
@@ -284,12 +298,45 @@ const parseContextCompaction = (
   maxSummaryTokens: typeof raw?.maxSummaryTokens === 'number' ? raw.maxSummaryTokens : 2000,
 });
 
+const storedExecutionFlags = (raw: AgentRuntimeJson): ExecutionModeFlags => {
+  const mode: ToolExecutionMode = raw.executionMode === 'standard' || raw.executionMode === 'full_auto'
+    ? raw.executionMode : 'cautious';
+  const fallback: ExecutionModeFlags = executionModeToFlags(mode);
+  // 旧版本会更新双开关但原样保留 executionMode。已写入的开关优先，避免升级回来恢复已关闭的权限。
+  return {
+    autoApproveTools: typeof raw.autoApproveAllToolCalls === 'boolean'
+      ? raw.autoApproveAllToolCalls : fallback.autoApproveTools,
+    autoApproveHighRiskTools: typeof raw.autoApproveHighRiskToolCalls === 'boolean'
+      ? raw.autoApproveHighRiskToolCalls : fallback.autoApproveHighRiskTools,
+  };
+};
+
+const parseToolPolicyOverrides = (
+  raw: Record<string, string> | undefined,
+): Record<string, PerToolPolicyOverride> => {
+  const out: Record<string, PerToolPolicyOverride> = {};
+  if (raw === undefined || raw === null || typeof raw !== 'object') return out;
+  const keys: string[] = Object.keys(raw);
+  for (let i: number = 0; i < keys.length; i++) {
+    const key: string = keys[i];
+    const val: string = raw[key];
+    if (val === 'allow' || val === 'ask' || val === 'deny') {
+      out[key] = val;
+    }
+  }
+  return out;
+};
+
 // AgentPrefs.kt:47-51 — 缺失/解析失败 → 默认(enableTimeReminder=false)
 export const loadAgentRuntimeSnapshot = async (kv: KeyValueStore): Promise<AgentRuntimeSnapshot> => {
   const raw: string | null = await kv.get(AGENT_RUNTIME_KEY);
   if (raw === null) return defaultAgentRuntimeSnapshot();
   try {
     const parsed: AgentRuntimeJson = JSON.parse(raw) as AgentRuntimeJson;
+    const savedFlags: ExecutionModeFlags = storedExecutionFlags(parsed);
+    const executionMode: ToolExecutionMode = resolveExecutionMode(
+      savedFlags.autoApproveTools, savedFlags.autoApproveHighRiskTools);
+    const modeFlags: ExecutionModeFlags = executionModeToFlags(executionMode);
     return {
       enableTimeReminder: parsed.enableTimeReminder === true,
       injectCurrentTimePerTurn: parsed.injectCurrentTimePerTurn !== false,
@@ -308,9 +355,12 @@ export const loadAgentRuntimeSnapshot = async (kv: KeyValueStore): Promise<Agent
       agentSoulMarkdown: typeof parsed.agentSoulMarkdown === 'string'
         ? parsed.agentSoulMarkdown : DEFAULT_AGENT_SOUL_MARKDOWN,
       contextCompaction: parseContextCompaction(parsed.contextCompaction),
-      // :164-165 默认 false(仅显式 true 开)
-      autoApproveAllToolCalls: parsed.autoApproveAllToolCalls === true,
-      autoApproveHighRiskToolCalls: parsed.autoApproveHighRiskToolCalls === true,
+      executionMode,
+      autoApproveAllToolCalls: modeFlags.autoApproveTools,
+      autoApproveHighRiskToolCalls: modeFlags.autoApproveHighRiskTools,
+      // Wave 3: 智能风控复核默认关闭（仅用户显式手动开启才为 true）
+      smartRiskReviewEnabled: parsed.smartRiskReviewEnabled === true,
+      toolPolicyOverrides: parseToolPolicyOverrides(parsed.toolPolicyOverrides),
       speculativeToolExecution: {
         enabled: parsed.speculativeToolExecution?.enabled === true,
         maxConcurrentTools:
@@ -544,8 +594,11 @@ export const updateRecallToggles = (
 //   updateSettings { copy(agentRuntime = ...) } 全文档重写 → RMW 保留未知字段) =====
 
 export interface AgentRuntimePermissionsPatch {
+  executionMode?: ToolExecutionMode;
   autoApproveAllToolCalls?: boolean;
   autoApproveHighRiskToolCalls?: boolean;
+  smartRiskReviewEnabled?: boolean;
+  toolPolicyOverrides?: Record<string, PerToolPolicyOverride>;
   speculativeEnabled?: boolean;
 }
 
@@ -562,11 +615,32 @@ export const updateAgentRuntimePermissions = (
       root = {};
     }
   }
-  if (patch.autoApproveAllToolCalls !== undefined) {
-    root.autoApproveAllToolCalls = patch.autoApproveAllToolCalls;
+  if (patch.executionMode !== undefined) {
+    const flags: ExecutionModeFlags = executionModeToFlags(patch.executionMode);
+    root.executionMode = patch.executionMode;
+    root.autoApproveAllToolCalls = flags.autoApproveTools;
+    root.autoApproveHighRiskToolCalls = flags.autoApproveHighRiskTools;
+  } else if (patch.autoApproveAllToolCalls !== undefined || patch.autoApproveHighRiskToolCalls !== undefined) {
+    const current: ExecutionModeFlags = storedExecutionFlags(root);
+    const nextAll: boolean = patch.autoApproveAllToolCalls ?? current.autoApproveTools;
+    const nextHigh: boolean = patch.autoApproveHighRiskToolCalls ?? current.autoApproveHighRiskTools;
+    const resolvedMode: ToolExecutionMode = resolveExecutionMode(nextAll, nextHigh);
+    const flags: ExecutionModeFlags = executionModeToFlags(resolvedMode);
+    root.executionMode = resolvedMode;
+    root.autoApproveAllToolCalls = flags.autoApproveTools;
+    root.autoApproveHighRiskToolCalls = flags.autoApproveHighRiskTools;
   }
-  if (patch.autoApproveHighRiskToolCalls !== undefined) {
-    root.autoApproveHighRiskToolCalls = patch.autoApproveHighRiskToolCalls;
+  if (patch.smartRiskReviewEnabled !== undefined) {
+    root.smartRiskReviewEnabled = patch.smartRiskReviewEnabled;
+  }
+  if (patch.toolPolicyOverrides !== undefined) {
+    const clean: Record<string, string> = {};
+    const keys: string[] = Object.keys(patch.toolPolicyOverrides);
+    for (let i: number = 0; i < keys.length; i++) {
+      const key: string = keys[i];
+      clean[key] = patch.toolPolicyOverrides[key];
+    }
+    root.toolPolicyOverrides = clean;
   }
   if (patch.speculativeEnabled !== undefined) {
     const spec: SpeculativeToolExecutionJson = root.speculativeToolExecution ?? {};

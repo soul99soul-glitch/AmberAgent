@@ -32,6 +32,7 @@ export interface RecipeExecutionPort {
 
 export interface RecipeLoopAdapter {
   supports: (toolName: string) => boolean;
+  cancel?: (parent: UIMessagePartTool) => void;
   prepare: (parent: UIMessagePartTool, primitives: AgentTool[]) => Promise<UIMessagePartTool>;
   advance: (parent: UIMessagePartTool, port: RecipeExecutionPort,
     signal?: AbortSignalLike) => Promise<UIMessagePartTool>;

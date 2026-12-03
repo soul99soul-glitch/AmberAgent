@@ -58,6 +58,8 @@ test('Council seats persist each approval/effect and feed actual search results 
   };
   try {
     const stores = load('./CouncilSeatStore.ets'), runners = load('./CouncilToolRunner.ets');
+    const { AGENT_RUNTIME_KEY } = load('./AgentRuntimePrefs.ets');
+    await jevKv.put(AGENT_RUNTIME_KEY, JSON.stringify({ smartRiskReviewEnabled: true }));
     const { createEntryAbortController } = load('./EntryAbortController.ets');
     const effects = [], wire = [], executions = new Map(), snapshots = [];
     const scripts = new Map();
@@ -119,7 +121,7 @@ test('Council seats persist each approval/effect and feed actual search results 
         const conversation = chat.makeConversation(`seat-${req.key.seatId}`, [], { assistantId: 'frozen-assistant' });
         const assistant = chat.makeAssistant({ id: 'frozen-assistant', toolProfile: 'minimal', localTools: ['workspace_files', 'ask_user'] });
         const runtime = load('./AgentRuntimePrefs.ets').defaultAgentRuntimeSnapshot();
-        runtime.autoApproveAllToolCalls = req.key.seatId === 'jev'; runtime.autoApproveHighRiskToolCalls = req.key.seatId === 'jev';
+        runtime.autoApproveHighRiskToolCalls = req.key.seatId === 'jev';
         runtime.speculativeToolExecution.enabled = false;
         let liveAssistant = assistant;
         const deps = { assistant, runtime, activityStore: new chat.AgentToolActivityStore(),

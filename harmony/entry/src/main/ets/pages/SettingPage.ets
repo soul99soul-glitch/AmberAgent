@@ -9,7 +9,9 @@
 import { router } from '@kit.ArkUI';
 import { bundleManager } from '@kit.AbilityKit';
 import type { DisplaySetting, ManagedFileEntity } from '@amber/chat-domain';
-import { loadDisplaySetting } from '@amber/chat-domain';
+import { executionModeLabel, loadDisplaySetting } from '@amber/chat-domain';
+import { loadAgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
+import type { AgentRuntimeSnapshot } from '../platform_impl/AgentRuntimePrefs.ets';
 import {
   BG, ACCENT, INK, INK2, INK3, SURFACE2, LABEL, TEXT_STYLES, GUTTER,
 } from '../design/tokens.ets';
@@ -39,6 +41,7 @@ struct SettingPage {
   @State versionLabel: string = '';
   @State userNickname: string = '';
   @State userAvatar: string = '';
+  @State executionModeText: string = '谨慎确认';
 
   aboutToAppear(): void {
     this.reloadValues();
@@ -64,6 +67,9 @@ struct SettingPage {
     loadDisplaySetting(getChatKvStore()).then((setting: DisplaySetting): void => {
       this.userNickname = setting.userNickname;
       this.userAvatar = setting.userAvatar;
+    }).catch((): void => {});
+    loadAgentRuntimeSnapshot(getChatKvStore()).then((snap: AgentRuntimeSnapshot): void => {
+      this.executionModeText = executionModeLabel(snap.executionMode);
     }).catch((): void => {});
     this.refreshStorageLabel();
   }
@@ -135,8 +141,8 @@ struct SettingPage {
       onRowClick: (): void => { this.go('pages/SettingSandboxPage'); } })
     CardRow({ label: '技能', iconName: 'ph_wrench', plateStyle: 'accent',
       onRowClick: (): void => { this.go('pages/SkillsPage'); } })
-    // 权限与批准 = 系统权限的父级(iOS:系统权限在其内作子页);执行/显示并入运行环境
-    CardRow({ label: '权限与批准', iconName: 'ph_shield', plateStyle: 'accent', isLast: true,
+    // 连接与权限：统一收拢执行模式、本机能力、MCP / 已授权站点 / 远端主机与智能风控复核
+    CardRow({ label: '连接与权限', valueText: this.executionModeText, iconName: 'ph_shield', plateStyle: 'accent', isLast: true,
       onRowClick: (): void => { this.go('pages/ChatAgentPermissionsPage'); } })
   }
 
@@ -154,8 +160,6 @@ struct SettingPage {
 
   @Builder
   AdvancedCard(): void {
-    CardRow({ label: '站点', iconName: 'ph_globe', plateStyle: 'accent',
-      onRowClick: (): void => { this.go('pages/SettingExperimentalWebMountPage'); } })
     CardRow({ label: '子代理', iconName: 'ph_users', plateStyle: 'accent',
       onRowClick: (): void => { this.go('pages/SettingSubAgentPage'); } })
     CardRow({ label: '模型议会', iconName: 'ph_quotes', plateStyle: 'accent',

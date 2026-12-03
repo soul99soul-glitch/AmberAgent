@@ -216,19 +216,21 @@ test('fixed MCP resolves only current target, OpenAPI uses current http_request 
   assert.equal(result(timedOut)['status'], 'outcome_unknown'); assert.equal(g.counts().failures, 0);
 });
 
-test('import is pinned and always explicitly approved; wrapper execute cannot bypass', async () => {
+test('pinned plugin import uses the execution mode and wrapper execute cannot bypass it', async () => {
   const f = fixture(descriptor({ kind: 'javascript', source: 'return input;', hostTools: [] }));
   const tools = createPluginTools({ store: f.deps.store, installed: f.deps.installed, primitives: f.defs });
   f.defs.push(...tools);
   const dispatcher = new AgentToolDispatcher({ resolver: new PermissionDecisionResolver(), hooks: [] });
-  f.port.decide = (p, tool) => dispatcher.resolveDecision(tool, p, true, true, []);
+  f.port.decide = (p, tool) => dispatcher.resolveDecision(tool, p, true, false);
   await assert.rejects(f.adapter.prepare(parent('plugin_import', '{"workspace_directory":"pkg","expected_candidate_hash":"hash","expected_base_hash":"old"}'), f.defs),
     (error: { code: string }) => error.code === 'stale_base');
   assert.equal(f.counts().applies, 0);
-  let p = await f.adapter.prepare(parent('plugin_import', '{"workspace_directory":"pkg","expected_candidate_hash":"hash","expected_base_hash":null,"enable":true}'), f.defs);
-  p = await f.adapter.advance(p, f.port); assert.equal(p.approvalState.type, 'pending'); assert.equal(f.counts().applies, 0);
-  p = await f.adapter.advance({ ...p, approvalState: { type: 'approved' } }, f.port);
-  assert.equal(result(p)['status'], 'succeeded'); assert.equal(f.counts().applies, 1);
+  const prepared = await f.adapter.prepare(parent('plugin_import', '{"workspace_directory":"pkg","expected_candidate_hash":"hash","expected_base_hash":null,"enable":true}'), f.defs);
+  const pending = await f.adapter.advance(prepared, f.port);
+  assert.equal(pending.approvalState.type, 'pending'); assert.equal(f.counts().applies, 0);
+  f.port.decide = (p, tool) => dispatcher.resolveDecision(tool, p, false, true);
+  const applied = await f.adapter.advance(prepared, f.port);
+  assert.equal(result(applied)['status'], 'succeeded'); assert.equal(f.counts().applies, 1);
   const guarded = await tools.find((t) => t.name === 'plugin__sample__run')!.execute({ value: 'x' });
   assert.equal(JSON.parse((guarded[0] as { text: string }).text).error_code, 'plugin_adapter_required');
 });
@@ -243,7 +245,7 @@ test('auto approval review pauses the actual JS host primitive, preserves checkp
   f.js.reply = async (id) => ({ type: 'finished', sessionId: id, resultJson: 'null', logs: [] });
   let p = await f.adapter.advance(await f.adapter.prepare(parent(), f.defs), f.port);
   assert.equal(p.approvalState.type, 'pending'); assert.equal(checkpoint(p).phase, 'awaiting_approval');
-  assert.equal(jevAutoApprovalReason(p), '自动批准复核：外发数据');
+  assert.equal(jevAutoApprovalReason(p), '智能风控复核已拦截（原因：外发数据），请人工确认后再继续。');
   assert.equal(f.writes.length, 0); assert.equal(evaluations, 1);
   const step = checkpoint(p).pendingStep!;
   assert.deepEqual(step.metadata!['terminal_target'], { profileId: 'pinned' });

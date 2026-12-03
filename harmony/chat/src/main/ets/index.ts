@@ -204,9 +204,9 @@ export type { InputSchemaObj, AgentTool, AgentToolOpts, McpToolIdentity } from '
 export {
   makeInputSchemaObj, makeAgentTool, toolParametersToJson, toChatToolDefinition,
 } from './chat/tool.ts';
-export type { ToolRisk, ToolInvocationPolicy } from './chat/tool_policy.ts';
+export type { ToolRisk, ToolRiskTier, ToolInvocationPolicy, ToolTierPolicyInput } from './chat/tool_policy.ts';
 export {
-  toolCategory, toolMutatesState, toolRiskProfile, toolAlwaysAsk,
+  toolCategory, toolMutatesState, toolRiskProfile, toolAlwaysAsk, classifyToolTier,
   requiresFailClosedAutoApproval, toolConcurrencySafe, toolSensitiveRead,
   toolForegroundPackageRequirement, toolSpeculativeBlockReason,
   toolOutputBudgetChars, toolInvocationPolicy, toolInvocationPolicyFromText,
@@ -217,13 +217,15 @@ export {
   SUB_AGENT_TOOL_OUTPUT_BUDGET_CHARS, EXTERNAL_CLI_COUNCIL_RUNNER_TYPES,
 } from './chat/tool_policy.ts';
 export type {
-  ToolInvocationContext, PermissionDecisionAction, PermissionDecision,
+  ToolInvocationContext, ToolExecutionMode, PerToolPolicyOverride, ExecutionModeFlags,
+  PermissionDecisionAction, PermissionDecision,
   PermissionDecisionTrace, PermissionResolverOpts,
 } from './chat/tool_permission.ts';
 export {
   PermissionDecisionResolver, permissionDecisionTraceToJson,
+  resolveExecutionMode, executionModeToFlags, executionModeLabel, executionModeSummary,
   approvalStateSimpleName, toolHasSessionGrant, policyRequiresSubAgentApproval,
-  HISTORY_READ_TOOLS_AUTO_APPROVED_FOR_SUBAGENT, ASK_USER_TOOL_NAME,
+  HISTORY_READ_TOOLS_AUTO_APPROVED_FOR_SUBAGENT, ASK_USER_TOOL_NAME, THEME_PACK_IMPORT_TOOL_NAME,
 } from './chat/tool_permission.ts';
 export type {
   ToolInvocationRequest, ToolInvocationResult, ToolInvocationHook,

@@ -17,6 +17,8 @@ export interface JevAutoApprovalReviewDeps {
   evaluate: (state: JsonObject, questions: Record<string, JevQuestion>, signal?: AbortSignalLike,
     expectedSettings?: JevSettings) => Promise<JevEvaluateResult>;
   recentUserTexts: string[];
+  // 独立智能风控复核总开关（默认关闭；传入且返回 false 时零请求、零拦截）
+  isGateEnabled?: () => Promise<boolean> | boolean;
 }
 // Commands are data for assessment. Bound the request without dropping the end of a command, and mask sensitive JSON credentials.
 const boundedInput = (input: string): string => {
@@ -60,15 +62,23 @@ export const createJevAutoApprovalReview = (deps: JevAutoApprovalReviewDeps): Au
   const userTexts = deps.recentUserTexts.slice();
   return async (part, decision, signal): Promise<string[]> => {
     if (signal?.aborted) return [];
+    if (deps.isGateEnabled !== undefined) {
+      const enabled: boolean = await deps.isGateEnabled();
+      if (!enabled || signal?.aborted) return [];
+    }
     const settings = await deps.loadSettings();
     const purpose = settings.autoApproval;
     if (signal?.aborted || resolveJevPurposeMode(settings, 'auto_approval') === 'off'
       || !purpose.allowToolMetadata) return [];
+    if (deps.isGateEnabled !== undefined && !(await deps.isGateEnabled())) return [];
+    if (signal?.aborted) return [];
     const batch = buildJevAutoApprovalBatch(part, decision, userTexts, purpose.allowTaskText);
     const result = await deps.evaluate(batch.state, batch.questions, signal, settings);
     if (signal?.aborted || !result.ok || result.shadow || result.evaluation === null) return [];
     const current = await deps.loadSettings();
     if (signal?.aborted || !jevPurposeConsentUnchanged(settings, current, 'auto_approval')) return [];
+    if (deps.isGateEnabled !== undefined && !(await deps.isGateEnabled())) return [];
+    if (signal?.aborted) return [];
     return jevAutoApprovalRiskReasons(result.evaluation, purpose.allowTaskText);
   };
 };

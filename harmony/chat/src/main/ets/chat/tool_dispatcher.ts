@@ -16,7 +16,7 @@ import type { AgentTool } from './tool.ts';
 import type { ToolInvocationPolicy } from './tool_policy.ts';
 import { toolInvocationPolicyFromText } from './tool_policy.ts';
 import type {
-  PermissionDecision, ToolInvocationContext,
+  PermissionDecision, PerToolPolicyOverride, ToolInvocationContext,
 } from './tool_permission.ts';
 import {
   PermissionDecisionResolver, permissionDecisionTraceToJson,
@@ -215,6 +215,7 @@ export interface AgentToolDispatcherDeps {
   log?: (message: string) => void;
   nowMs?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  toolPolicyOverrides?: Record<string, PerToolPolicyOverride>;
 }
 
 // (input, result) 配对:input 为批次中的原 part 引用,是回写定位的唯一稳定键
@@ -232,6 +233,7 @@ export class AgentToolDispatcher {
   private readonly log: (message: string) => void;
   private readonly nowMs: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private toolPolicyOverrides: Record<string, PerToolPolicyOverride> | undefined;
 
   constructor(deps: AgentToolDispatcherDeps = {}) {
     this.resolver = deps.resolver ?? new PermissionDecisionResolver();
@@ -243,6 +245,11 @@ export class AgentToolDispatcher {
       ?? ((ms: number): Promise<void> => new Promise((resolve): void => {
         setTimeout(resolve, ms);
       }));
+    this.toolPolicyOverrides = deps.toolPolicyOverrides;
+  }
+
+  public setToolPolicyOverrides(overrides: Record<string, PerToolPolicyOverride>): void {
+    this.toolPolicyOverrides = overrides;
   }
 
   public shouldPauseForApproval(
@@ -253,7 +260,7 @@ export class AgentToolDispatcher {
     autoApprovedToolNames: string[] = [],
   ): boolean {
     return this.resolver.shouldPauseForApproval(
-      toolDef, tool, autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames,
+      toolDef, tool, autoApproveTools, autoApproveHighRiskTools, autoApprovedToolNames, this.toolPolicyOverrides,
     );
   }
 
@@ -267,7 +274,7 @@ export class AgentToolDispatcher {
   ): PermissionDecision {
     return this.resolver.resolve(
       toolDef, tool, autoApproveTools, autoApproveHighRiskTools,
-      autoApprovedToolNames, invocationContext,
+      autoApprovedToolNames, invocationContext, this.toolPolicyOverrides,
     );
   }
 
@@ -290,7 +297,7 @@ export class AgentToolDispatcher {
     }
     const reasons = await review;
     if (signal?.aborted || reasons.length === 0) return decision;
-    const reason = '自动批准复核：' + reasons.join('、');
+    const reason = `智能风控复核已拦截（原因：${reasons.join('、')}），请人工确认后再继续。`;
     return { ...decision, action: 'ask', source: 'jev_auto_approval', reason,
       trace: { ...decision.trace, action: 'ask', source: 'jev_auto_approval', reason } };
   }
