@@ -214,15 +214,17 @@ fun SettingAgentPermissionsPage(vm: SettingVM = koinViewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val embeddedAdbBridge = koinInject<app.amber.core.automation.display.EmbeddedAdbDisplayBridge>()
+    val embeddedAdbReady by embeddedAdbBridge.ready.collectAsStateWithLifecycle()
     var snapshot by remember { mutableStateOf<DevicePermissionSnapshot?>(null) }
-    LaunchedEffect(refreshToken, permissionBroker, screenCaptureManager, shizukuBridge, healthReader) {
+    LaunchedEffect(refreshToken, permissionBroker, screenCaptureManager, shizukuBridge, embeddedAdbReady, healthReader) {
         snapshot = withContext(Dispatchers.IO) {
             DevicePermissionSnapshot(
                 brokerStatuses = permissionBroker.capabilities.associate { cap ->
                     cap.id to permissionBroker.getStatus(cap)
                 },
                 screenCaptureActive = screenCaptureManager.hasActiveSession,
-                shizukuAuthorized = shizukuBridge.hasShizukuPermission(),
+                shizukuAuthorized = shizukuBridge.hasShizukuPermission() || embeddedAdbReady,
                 healthState = healthReader.status().state,
             )
         }

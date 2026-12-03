@@ -60,53 +60,18 @@ internal fun buildConversationHandoffRequest(
     conversation: Conversation,
     dialogueRole: GatewayEndpointRole?,
     workItemId: String? = null,
-): ConversationHandoffCreateRequest {
-    val snippets = conversation.messageNodes
-        .map { it.currentMessage }
-        .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
-        .mapNotNull { msg ->
-            val text = msg.parts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString("\n") { it.text.trim() }
-                .trim()
-                .take(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPET_CHARS)
-            if (text.isEmpty()) null else HandoffMessageSnippet(
-                role = if (msg.role == MessageRole.USER) "user" else "assistant",
-                text = text,
-            )
-        }
-        .takeLast(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPETS)
-
-    val host = when (dialogueRole) {
-        GatewayEndpointRole.CLOUD -> CrossDeviceWave2Contract.HANDOFF_HOST_CLOUD
-        GatewayEndpointRole.MAC -> CrossDeviceWave2Contract.HANDOFF_HOST_MAC
-        null -> CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL
-    }
-    val title = conversation.title.trim()
-        .takeIf { it.isNotEmpty() }
-        ?.take(CrossDeviceWave2Contract.MAX_HANDOFF_TITLE_CHARS)
-    val latestText = snippets.lastOrNull()?.text.orEmpty()
-    val summary = buildString {
-        if (!title.isNullOrBlank()) {
-            append(title)
-            if (latestText.isNotBlank()) append("：")
-        }
-        if (latestText.isNotBlank()) {
-            append(latestText)
-        } else if (title.isNullOrBlank()) {
-            append("继续当前的 Amber 对话")
-        }
-    }.take(CrossDeviceWave2Contract.MAX_HANDOFF_SUMMARY_CHARS)
-
-    return ConversationHandoffCreateRequest(
-        conversationId = conversation.id.toString(),
-        workItemId = workItemId?.takeIf { it.isNotBlank() },
-        host = host,
-        title = title,
-        summary = summary,
-        recentMessages = snippets.takeIf { it.isNotEmpty() },
+    targetDeviceId: String? = null,
+    pendingTask: String? = null,
+    sourceDeviceName: String = android.os.Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android",
+): ConversationHandoffCreateRequest =
+    app.amber.feature.tools.CrossDeviceTools.buildUnifiedHandoffRequest(
+        conversation = conversation,
+        sourceDeviceName = sourceDeviceName,
+        targetDeviceId = targetDeviceId,
+        pendingTask = pendingTask,
+        dialogueRole = dialogueRole,
+        workItemId = workItemId,
     )
-}
 
 /**
  * Formats a clean continuation prompt when continuing a handoff received from another device.

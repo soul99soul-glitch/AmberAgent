@@ -318,7 +318,7 @@ class AmberDropTools(
                         put("local_path", savedFile.absolutePath)
                         put("byte_size", bytes.size)
 
-                        if (showInChat && conversationId != null) {
+                        if (showInChat) {
                             val meta = buildJsonObject {
                                 put("source", TOOL_RELAY_RECEIVE_ITEM)
                                 put("relay_id", detail.id)
@@ -327,19 +327,30 @@ class AmberDropTools(
                                 put("mime_type", detail.mimeType)
                                 put("size_bytes", bytes.size)
                             }
-                            when {
-                                detail.mimeType.startsWith("image/", ignoreCase = true) -> {
-                                    outputParts += UIMessagePart.Image(url = fileUri, metadata = meta)
-                                }
-                                detail.mimeType.startsWith("video/", ignoreCase = true) -> {
-                                    outputParts += UIMessagePart.Video(url = fileUri, mime = detail.mimeType, metadata = meta)
-                                }
-                                detail.mimeType.startsWith("audio/", ignoreCase = true) -> {
-                                    outputParts += UIMessagePart.Audio(url = fileUri, fileName = safeName, mime = detail.mimeType, metadata = meta)
-                                }
-                                else -> {
-                                    outputParts += UIMessagePart.Document(url = fileUri, fileName = safeName, mime = detail.mimeType, metadata = meta)
-                                }
+                            if (detail.mimeType.startsWith("image/", ignoreCase = true)) {
+                                // Images are passed directly to multimodal models as Image parts (contract §3).
+                                outputParts += UIMessagePart.Image(url = fileUri, metadata = meta)
+                            } else {
+                                // Non-image files land as a unified file CrossDeviceCard (never raw base64 in prompt).
+                                outputParts += UIMessagePart.CrossDeviceCard(
+                                    kind = app.amber.feature.macgateway.CrossDeviceUnifiedContract.CARD_KIND_FILE,
+                                    cardId = "file:${detail.id}",
+                                    sourceDeviceId = detail.sourceDeviceId,
+                                    sourceDeviceName = detail.sourceDeviceName.ifBlank {
+                                        app.amber.feature.macgateway.CrossDeviceWave2Contract.formatPlatformLabel(detail.sourcePlatform)
+                                    },
+                                    title = safeName,
+                                    status = app.amber.feature.macgateway.CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+                                    createdAt = detail.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                                    payload = buildJsonObject {
+                                        put("name", safeName)
+                                        put("mimeType", detail.mimeType)
+                                        put("sizeBytes", bytes.size.toLong())
+                                        put("relayId", detail.id)
+                                        put("localPath", savedFile.absolutePath)
+                                    },
+                                    metadata = meta,
+                                )
                             }
                             put("sent_to_chat", true)
                         }

@@ -506,6 +506,150 @@ class ConversationStore(
         titleHint: String? = null,
     ): Boolean = appendDialogueNode(conversationId, node, titleHint) == DialogueNodeAppendResult.Inserted
 
+    /**
+     * Persists a [app.amber.ai.ui.UIMessagePart.CrossDeviceCard] into [conversationId], deduplicating
+     * by `card.cardId`. If a card with the same `cardId` already exists in the conversation, updates
+     * its status/payload in place instead of appending a duplicate bubble.
+     */
+    suspend fun upsertCrossDeviceCard(
+        conversationId: Uuid,
+        card: app.amber.ai.ui.UIMessagePart.CrossDeviceCard,
+        hostSource: String? = null,
+    ): Boolean {
+        val mainStart = reopenedMainStarts[conversationId]
+        if (conversationId in deletedConversationIds) return false
+        ensureInitialized(conversationId)
+        return withConversationWrite {
+            val window = session(conversationId)
+            if (mainStart != reopenedMainStarts[conversationId] || !window.timelineLoadState.value.initialized) {
+                return@withConversationWrite false
+            }
+            val current = window.state.value
+            val existingNodeIndex = current.messageNodes.indexOfFirst { node ->
+                node.messages.any { msg ->
+                    msg.parts.any { it is app.amber.ai.ui.UIMessagePart.CrossDeviceCard && it.cardId == card.cardId }
+                }
+            }
+            val updatedNodes = if (existingNodeIndex >= 0) {
+                var changed = false
+                current.messageNodes.mapIndexed { idx, node ->
+                    if (idx != existingNodeIndex) {
+                        node
+                    } else {
+                        node.copy(
+                            messages = node.messages.map { msg ->
+                                val newParts = msg.parts.map { part ->
+                                    if (part is app.amber.ai.ui.UIMessagePart.CrossDeviceCard && part.cardId == card.cardId) {
+                                        if (part != card) changed = true
+                                        card
+                                    } else part
+                                }
+                                msg.copy(parts = newParts)
+                            },
+                        )
+                    }
+                }.also { if (!changed) return@withConversationWrite false }
+            } else {
+                val deterministicId = Uuid.parse(
+                    java.util.UUID.nameUUIDFromBytes("crossDeviceCard:${card.cardId}".toByteArray(Charsets.UTF_8)).toString(),
+                )
+                val annotations = hostSource?.trim()?.lowercase()
+                    ?.takeIf { it == "cloud" || it == "mac" }
+                    ?.let { listOf(app.amber.ai.ui.UIMessageAnnotation.DialogueHostSource(it)) }
+                    .orEmpty()
+                val message = app.amber.ai.ui.UIMessage(
+                    id = deterministicId,
+                    role = app.amber.ai.core.MessageRole.ASSISTANT,
+                    parts = listOf(card),
+                    annotations = annotations,
+                )
+                current.messageNodes + MessageNode(messages = listOf(message), selectIndex = 0)
+            }
+            val updated = current.copy(messageNodes = updatedNodes, updateAt = Instant.now())
+            val written = persistConversationWindowInternal(conversationId, updated, indexFts = true)
+            if (!written || conversationId in deletedConversationIds || isSuperseded(updated)) {
+                return@withConversationWrite false
+            }
+            updateConversationState(conversationId) { latest ->
+                if (latest === current) updated else latest.copy(
+                    messageNodes = updatedNodes,
+                    updateAt = maxOf(latest.updateAt, updated.updateAt),
+                )
+            }
+            true
+        }
+    }
+
+    /**
+     * Creates a brand-new local conversation seeded with handoff context (contract §0.4):
+     * source badge, summary, recent messages (up to 30), and optional pending task.
+     */
+    suspend fun createHandoffConversation(
+        conversationId: Uuid,
+        title: String,
+        sourceLabel: String,
+        summary: String,
+        messages: List<app.amber.feature.macgateway.HandoffMessageItem>,
+        pendingTask: String? = null,
+    ): Conversation {
+        ensureInitialized(conversationId)
+        val headerText = buildString {
+            append("从 ").append(sourceLabel).append(" 接力")
+            if (summary.isNotBlank()) {
+                append("\n\n").append(summary.trim())
+            }
+            if (!pendingTask.isNullOrBlank()) {
+                append("\n\n待继续：").append(pendingTask.trim())
+            }
+        }
+        val seededNodes = buildList {
+            add(
+                MessageNode(
+                    messages = listOf(
+                        app.amber.ai.ui.UIMessage(
+                            role = app.amber.ai.core.MessageRole.ASSISTANT,
+                            parts = listOf(app.amber.ai.ui.UIMessagePart.Text(headerText)),
+                        ),
+                    ),
+                    selectIndex = 0,
+                ),
+            )
+            messages.takeLast(app.amber.feature.macgateway.CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGES)
+                .forEach { item ->
+                    val trimmed = item.text.trim()
+                    if (trimmed.isEmpty()) return@forEach
+                    val role = if (item.role.equals("assistant", ignoreCase = true)) {
+                        app.amber.ai.core.MessageRole.ASSISTANT
+                    } else {
+                        app.amber.ai.core.MessageRole.USER
+                    }
+                    add(
+                        MessageNode(
+                            messages = listOf(
+                                app.amber.ai.ui.UIMessage(
+                                    role = role,
+                                    parts = listOf(app.amber.ai.ui.UIMessagePart.Text(trimmed)),
+                                ),
+                            ),
+                            selectIndex = 0,
+                        ),
+                    )
+                }
+        }
+        val resolvedTitle = title.trim().ifBlank { "从 $sourceLabel 接力" }.take(64)
+        return withConversationWrite {
+            val current = session(conversationId).state.value
+            val updated = current.copy(
+                title = resolvedTitle,
+                messageNodes = current.messageNodes + seededNodes,
+                updateAt = Instant.now(),
+            )
+            persistConversationWindowInternal(conversationId, updated, indexFts = true, titleOverride = resolvedTitle)
+            updateConversationState(conversationId) { updated }
+            updated
+        }
+    }
+
     internal suspend fun appendDialogueNode(
         conversationId: Uuid,
         node: MessageNode,

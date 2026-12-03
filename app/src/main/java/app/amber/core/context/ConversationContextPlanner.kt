@@ -301,6 +301,7 @@ object ConversationContextPlanner {
         // only count the inline metadata here.
         is UIMessagePart.Document -> fileName.length + 80
         is UIMessagePart.MiniApp -> title.weightedTokenChars() + description.weightedTokenChars() + 120
+        is UIMessagePart.CrossDeviceCard -> toModelContextSummary().weightedTokenChars() + 120
     }
 
     private fun UIMessagePart.summaryLine(): String = when (this) {
@@ -318,6 +319,7 @@ object ConversationContextPlanner {
         is UIMessagePart.Audio -> "audio: ${url.takeLast(80)}"
         is UIMessagePart.Document -> "document: $fileName mime=$mime"
         is UIMessagePart.MiniApp -> "mini_app: $title id=$appId"
+        is UIMessagePart.CrossDeviceCard -> "crossDeviceCard: ${ContextFactRedaction.redact(toModelContextSummary())}"
     }
 }
 

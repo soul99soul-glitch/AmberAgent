@@ -1088,31 +1088,62 @@ class MacGatewayClient(
             requireFixedPeer = true,
         )
 
-    /** `POST /v2/handoff` — publish a one-tap conversation handoff to other paired devices (TTL 900s). */
+    /** `POST /v2/handoff` — publish a conversation handoff to other paired devices (contract §2.3, max 256 KiB, TTL 900s). */
     suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem {
-        val summary = request.summary.trim().take(CrossDeviceWave2Contract.MAX_HANDOFF_SUMMARY_CHARS)
+        val summary = request.summary.trim().take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS)
         require(summary.isNotEmpty()) { "Handoff summary must not be blank" }
         val normalizedPlatform = request.targetPlatform?.let { raw ->
             RelayContract.normalizePlatformOrNull(raw)
                 ?: throw IllegalArgumentException("Unsupported targetPlatform: $raw")
         }
-        val sanitized = request.copy(
+        val normalizedMessages = request.messages
+            ?.takeLast(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGES)
+            ?.mapNotNull { item ->
+                val text = item.text.trim().take(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGE_CHARS)
+                if (text.isEmpty() && item.attachments.isEmpty()) null else item.copy(
+                    role = item.role.trim().lowercase().let { if (it == "assistant") "assistant" else "user" },
+                    text = text,
+                )
+            }
+            ?.takeIf { it.isNotEmpty() }
+        val normalizedLegacySnippets = request.recentMessages
+            ?.takeLast(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGES)
+            ?.mapNotNull { snippet ->
+                val text = snippet.text.trim().take(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGE_CHARS)
+                if (text.isEmpty()) null else snippet.copy(
+                    role = snippet.role.trim().lowercase().let { if (it == "assistant") "assistant" else "user" },
+                    text = text,
+                )
+            }
+            ?.takeIf { it.isNotEmpty() }
+            ?: normalizedMessages?.map { HandoffMessageSnippet(role = it.role, text = it.text) }
+        val normalizedSourceConvId = (request.sourceConversationId ?: request.conversationId)
+            ?.trim()?.takeIf { it.isNotEmpty() }
+        var sanitized = request.copy(
+            conversationId = request.conversationId ?: normalizedSourceConvId,
+            sourceConversationId = normalizedSourceConvId,
+            sourceDeviceName = request.sourceDeviceName?.trim()?.take(80)?.takeIf { it.isNotEmpty() },
             host = CrossDeviceWave2Contract.normalizeHandoffHost(request.host),
             title = request.title?.trim()?.take(CrossDeviceWave2Contract.MAX_HANDOFF_TITLE_CHARS)
                 ?.takeIf { it.isNotEmpty() },
             summary = summary,
-            recentMessages = request.recentMessages
-                ?.takeLast(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPETS)
-                ?.mapNotNull { snippet ->
-                    val text = snippet.text.trim().take(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPET_CHARS)
-                    if (text.isEmpty()) null else snippet.copy(
-                        role = snippet.role.trim().lowercase().ifEmpty { "user" },
-                        text = text,
-                    )
-                }
-                ?.takeIf { it.isNotEmpty() },
+            messages = normalizedMessages,
+            recentMessages = normalizedLegacySnippets,
+            pendingTask = request.pendingTask?.trim()?.take(800)?.takeIf { it.isNotEmpty() },
+            targetDeviceId = request.targetDeviceId?.trim()?.takeIf { it.isNotEmpty() },
             targetPlatform = normalizedPlatform,
         )
+        // Enforce 256 KiB single-item cap by trimming oldest messages if needed.
+        while (MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
+                .toByteArray(Charsets.UTF_8).size > CrossDeviceUnifiedContract.MAX_HANDOFF_BODY_BYTES &&
+            !sanitized.messages.isNullOrEmpty()
+        ) {
+            val dropped = sanitized.messages.drop(1).takeIf { it.isNotEmpty() }
+            sanitized = sanitized.copy(
+                messages = dropped,
+                recentMessages = dropped?.map { HandoffMessageSnippet(role = it.role, text = it.text) },
+            )
+        }
         return sendAndDecode(
             method = "POST",
             segments = listOf("v2", "handoff"),
@@ -1123,6 +1154,69 @@ class MacGatewayClient(
             },
         )
     }
+
+    /** `POST /v2/devices/{targetDeviceId}/calls` — client-initiated remote device tool call (contract §2.1). */
+    suspend fun createDeviceCall(
+        targetDeviceId: String,
+        request: DeviceCallCreateRequest,
+    ): DeviceCallStatusResponse {
+        val validTarget = RelayContract.validateResourceId(targetDeviceId)
+        val validTool = request.tool.trim()
+        require(validTool.isNotEmpty()) { "Device call tool must not be blank" }
+        val clampedWait = request.waitSeconds.coerceIn(0, CrossDeviceUnifiedContract.MAX_DEVICE_CALL_WAIT_SECONDS)
+        val sanitized = request.copy(
+            tool = validTool,
+            waitSeconds = clampedWait,
+            conversationId = request.conversationId?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        val body = send(
+            method = "POST",
+            segments = listOf("v2", "devices", validTarget, "calls"),
+            rawJsonBody = MacGatewayWireJson.encodeToString(DeviceCallCreateRequest.serializer(), sanitized),
+            requireFixedPeer = true,
+            singleAttempt = true,
+            longPoll = clampedWait > 0,
+        )
+        return decode(body)
+    }
+
+    /** `GET /v2/devices/calls/{callId}` — poll status of a client-initiated device call (contract §2.1). */
+    suspend fun getDeviceCall(callId: String): DeviceCallStatusResponse {
+        val validCallId = RelayContract.validateResourceId(callId)
+        return sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "devices", "calls", validCallId),
+            requireFixedPeer = true,
+        )
+    }
+
+    /** `POST /v2/devices/screen-peek` — request a screen snapshot from any online device declaring `screen.snapshot` (contract §2.2). */
+    suspend fun screenPeek(request: DeviceScreenPeekRequest): DeviceScreenPeekResponse {
+        val sanitized = request.copy(
+            deviceId = request.deviceId?.trim()?.takeIf { it.isNotEmpty() },
+            maxEdgePx = request.maxEdgePx?.coerceIn(256, 2048),
+        )
+        val body = send(
+            method = "POST",
+            segments = listOf("v2", "devices", "screen-peek"),
+            rawJsonBody = MacGatewayWireJson.encodeToString(DeviceScreenPeekRequest.serializer(), sanitized),
+            requireFixedPeer = true,
+            singleAttempt = true,
+            longPoll = true,
+        )
+        return decode(body)
+    }
+
+    /** `GET /v2/cross-device/inbox?since=<epochMs>` — single-call cross-device inbox poll (contract §2.4). */
+    suspend fun getCrossDeviceInbox(sinceMs: Long? = null): CrossDeviceInboxResponse =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "cross-device", "inbox"),
+            queryParameters = buildMap {
+                sinceMs?.takeIf { it > 0L }?.let { put("since", it.toString()) }
+            },
+            requireFixedPeer = true,
+        )
 
     /** `GET /v2/handoff/latest?since=<ms>` — poll incoming non-expired conversation handoffs. */
     suspend fun listLatestHandoffs(sinceMs: Long? = null): ConversationHandoffListResponse =

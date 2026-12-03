@@ -564,6 +564,26 @@ class MacGatewayRepository(
         root?._crossDeviceHandoffs ?: MutableStateFlow(emptyList())
     val crossDeviceHandoffs: StateFlow<List<CrossDeviceHandoffEntry>> = _crossDeviceHandoffs.asStateFlow()
 
+    private val inboxPollMutex = Mutex()
+    private var lastInboxSinceMs: Long = 0L
+    private val _crossDeviceFeatures = MutableStateFlow(CrossDeviceFeatureAvailability())
+    val crossDeviceFeatures: StateFlow<CrossDeviceFeatureAvailability> = _crossDeviceFeatures.asStateFlow()
+
+    private val _incomingRelayItems: MutableStateFlow<List<RelayItemMeta>> =
+        root?._incomingRelayItems ?: MutableStateFlow(emptyList())
+    val incomingRelayItems: StateFlow<List<RelayItemMeta>> = _incomingRelayItems.asStateFlow()
+
+    private val _incomingCallReceipts: MutableStateFlow<List<CrossDeviceCallReceipt>> =
+        root?._incomingCallReceipts ?: MutableStateFlow(emptyList())
+    val incomingCallReceipts: StateFlow<List<CrossDeviceCallReceipt>> = _incomingCallReceipts.asStateFlow()
+
+    private val _recentCrossDeviceActivities: MutableStateFlow<List<CrossDeviceActivityItem>> =
+        root?._recentCrossDeviceActivities ?: MutableStateFlow(emptyList())
+    val recentCrossDeviceActivities: StateFlow<List<CrossDeviceActivityItem>> = _recentCrossDeviceActivities.asStateFlow()
+
+    private val _slotRelayItems = MutableStateFlow<List<RelayItemMeta>>(emptyList())
+    private val _slotCallReceipts = MutableStateFlow<List<CrossDeviceCallReceipt>>(emptyList())
+
     private val crossDeviceSyncMutex = Mutex()
     private val _crossDeviceSyncSummary = MutableStateFlow(CrossDeviceSyncSummary())
     val crossDeviceSyncSummary: StateFlow<CrossDeviceSyncSummary> = _crossDeviceSyncSummary.asStateFlow()
@@ -898,6 +918,10 @@ class MacGatewayRepository(
                     _latestHandoffs.value = emptyList()
                     _handoffSupported.value = true
                     handoffClockOffsetMs = 0L
+                    lastInboxSinceMs = 0L
+                    _slotRelayItems.value = emptyList()
+                    _slotCallReceipts.value = emptyList()
+                    _crossDeviceFeatures.value = CrossDeviceFeatureAvailability()
                     _crossDeviceSyncSummary.value = CrossDeviceSyncSummary()
                     rebuildAggregatedWave2Inboxes()
                     _state.value = State(
@@ -1188,6 +1212,7 @@ class MacGatewayRepository(
                         (error is MacGatewayException.Server && error.statusCode == 501)
                     ) {
                         _approvalsSupported.value = false
+                        _crossDeviceFeatures.update { it.copy(approvalsSupported = false) }
                         _pendingApprovals.value = emptyList()
                     } else {
                         _pendingApprovals.update { items -> items.filterNot { it.isExpiredAt(nowMs() + approvalClockOffsetMs) } }
@@ -1449,6 +1474,7 @@ class MacGatewayRepository(
                         (error is MacGatewayException.Server && error.statusCode == 501)
                     ) {
                         _handoffSupported.value = false
+                        _crossDeviceFeatures.update { it.copy(handoffsSupported = false) }
                         _latestHandoffs.value = emptyList()
                     } else {
                         _latestHandoffs.update { items -> items.filterNot { it.isExpiredAt(nowMs() + handoffClockOffsetMs) } }
@@ -1576,6 +1602,281 @@ class MacGatewayRepository(
                 .filterNot { it.isExpiredAt(now) }
                 .map { CrossDeviceHandoffEntry(slot.endpointRole, connection.name, it, slot._connectionGeneration.value) }
         }.sortedByDescending { it.item.createdAtMs }
+
+        owner._incomingRelayItems.value = slots
+            .flatMap { it._slotRelayItems.value }
+            .distinctBy { it.id }
+            .sortedByDescending { it.createdAtMs }
+
+        owner._incomingCallReceipts.value = slots
+            .flatMap { it._slotCallReceipts.value }
+            .distinctBy { it.callId.ifBlank { "${it.tool}:${it.createdAtMs}" } }
+            .sortedByDescending { it.createdAtMs }
+
+        val activities = buildList {
+            owner._crossDeviceApprovals.value.forEach { entry ->
+                val item = entry.item
+                val source = CrossDeviceWave2Contract.formatPlatformLabel(item.sourcePlatform)
+                    .takeIf { it != "其他设备" } ?: entry.gatewayName.ifBlank { "其他设备" }
+                add(
+                    CrossDeviceActivityItem(
+                        id = "approval:${item.id}",
+                        kind = CrossDeviceActivityKind.APPROVAL,
+                        title = if (item.isAskUser) "待回答提问" else "待处理确认",
+                        subtitle = item.question?.takeIf { it.isNotBlank() }
+                            ?: item.detail.ifBlank { item.toolName.ifBlank { "等待确认" } },
+                        sourceLabel = source,
+                        statusLabel = "待处理",
+                        createdAtMs = item.createdAtMs,
+                    ),
+                )
+            }
+            owner._crossDeviceHandoffs.value.forEach { entry ->
+                val item = entry.item
+                add(
+                    CrossDeviceActivityItem(
+                        id = "handoff:${item.id}",
+                        kind = CrossDeviceActivityKind.HANDOFF,
+                        title = item.title?.takeIf { it.isNotBlank() } ?: "对话接力",
+                        subtitle = item.summary.ifBlank { "等待继续对话" },
+                        sourceLabel = item.sourceLabel(),
+                        statusLabel = "待继续",
+                        createdAtMs = item.createdAtMs,
+                    ),
+                )
+            }
+            owner._incomingRelayItems.value.forEach { item ->
+                val source = item.sourceDeviceName.takeIf { it.isNotBlank() }
+                    ?: CrossDeviceWave2Contract.formatPlatformLabel(item.sourcePlatform)
+                val title = item.filename?.takeIf { it.isNotBlank() }
+                    ?: when (item.kind) {
+                        RelayContract.KIND_CLIPBOARD -> "剪贴板文字"
+                        RelayContract.KIND_IMAGE -> "图片"
+                        else -> "文件"
+                    }
+                add(
+                    CrossDeviceActivityItem(
+                        id = "relay:${item.id}",
+                        kind = CrossDeviceActivityKind.RELAY,
+                        title = title,
+                        subtitle = item.textPreview?.takeIf { it.isNotBlank() } ?: "来自 $source 的快传内容",
+                        sourceLabel = source,
+                        statusLabel = "待接收",
+                        createdAtMs = item.createdAtMs,
+                    ),
+                )
+            }
+            owner._incomingCallReceipts.value.forEach { receipt ->
+                val source = receipt.targetDeviceName?.takeIf { it.isNotBlank() }
+                    ?: receipt.sourceDeviceName?.takeIf { it.isNotBlank() }
+                    ?: "其他设备"
+                val statusLabel = when (receipt.status.lowercase()) {
+                    CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED -> "已完成"
+                    CrossDeviceUnifiedContract.CALL_STATUS_PENDING -> "进行中"
+                    else -> "未完成"
+                }
+                add(
+                    CrossDeviceActivityItem(
+                        id = "call:${receipt.callId.ifBlank { "${receipt.tool}:${receipt.createdAtMs}" }}",
+                        kind = CrossDeviceActivityKind.CALL_RECEIPT,
+                        title = receipt.summary?.takeIf { it.isNotBlank() } ?: "跨设备调用",
+                        subtitle = receipt.error?.message?.takeIf { it.isNotBlank() } ?: statusLabel,
+                        sourceLabel = source,
+                        statusLabel = statusLabel,
+                        createdAtMs = receipt.createdAtMs,
+                    ),
+                )
+            }
+        }.sortedByDescending { it.createdAtMs }.take(20)
+        owner._recentCrossDeviceActivities.value = activities
+    }
+
+    private fun isEndpointNotFound(error: Throwable): Boolean =
+        error is MacGatewayException.NotFound ||
+            (error is MacGatewayException.Server && (error.statusCode == 404 || error.statusCode == 501))
+
+    /**
+     * Client-initiated cross-device tool call (`POST /v2/devices/{targetDeviceId}/calls`, contract §2.1).
+     * Automatically marks `deviceCallsSupported = false` on HTTP 404/501.
+     */
+    suspend fun createDeviceCall(
+        targetDeviceId: String,
+        request: DeviceCallCreateRequest,
+        expectedGeneration: Long? = null,
+    ): DeviceCallStatusResponse {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            val response = activeClient.createDeviceCall(targetDeviceId, request)
+            _crossDeviceFeatures.update { it.copy(deviceCallsSupported = true) }
+            response
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        } catch (error: Exception) {
+            if (isEndpointNotFound(error)) {
+                _crossDeviceFeatures.update { it.copy(deviceCallsSupported = false) }
+            }
+            throw error
+        }
+    }
+
+    /** Poll status of a client-initiated device call (`GET /v2/devices/calls/{callId}`, contract §2.1). */
+    suspend fun getDeviceCall(
+        callId: String,
+        expectedGeneration: Long? = null,
+    ): DeviceCallStatusResponse {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            activeClient.getDeviceCall(callId)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        } catch (error: Exception) {
+            if (isEndpointNotFound(error)) {
+                _crossDeviceFeatures.update { it.copy(deviceCallsSupported = false) }
+            }
+            throw error
+        }
+    }
+
+    /**
+     * Request a remote device screen snapshot (`POST /v2/devices/screen-peek`, contract §2.2).
+     * Automatically marks `screenPeekSupported = false` on HTTP 404/501.
+     */
+    suspend fun screenPeek(
+        request: DeviceScreenPeekRequest,
+        expectedGeneration: Long? = null,
+    ): DeviceScreenPeekResponse {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            val response = activeClient.screenPeek(request)
+            _crossDeviceFeatures.update { it.copy(screenPeekSupported = true) }
+            response
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        } catch (error: Exception) {
+            if (isEndpointNotFound(error)) {
+                _crossDeviceFeatures.update { it.copy(screenPeekSupported = false) }
+            }
+            throw error
+        }
+    }
+
+    /**
+     * Single-call foreground inbox poll (`GET /v2/cross-device/inbox?since=<epochMs>`, contract §2.4).
+     * On HTTP 404/501 (older cloud daemon), silently marks `inboxSupported = false` and falls back to
+     * existing `/v2/approvals/pending`, `/v2/handoff/latest`, and `/v2/relay/items` endpoints.
+     */
+    suspend fun pollCrossDeviceInbox(expectedGeneration: Long? = null): CrossDeviceInboxResponse? {
+        ready.await()
+        return inboxPollMutex.withLock {
+            val (source, connection) = pairingMutex.withLock {
+                if (expectedGeneration != null && expectedGeneration != _connectionGeneration.value) return null
+                val paired = client ?: return null
+                paired to (_state.value.connection ?: return null)
+            }
+            val tryUnifiedInbox = _crossDeviceFeatures.value.inboxSupported
+            if (tryUnifiedInbox) {
+                val response = try {
+                    source.getCrossDeviceInbox(sinceMs = lastInboxSinceMs.takeIf { it > 0L })
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (auth: MacGatewayException.Unauthorized) {
+                    forget(source, auth)
+                    return null
+                } catch (error: Exception) {
+                    if (isEndpointNotFound(error)) {
+                        _crossDeviceFeatures.update { it.copy(inboxSupported = false) }
+                        null
+                    } else {
+                        return null
+                    }
+                }
+                if (response != null) {
+                    val dismissalsKey = handoffDismissalsKey(connection)
+                    val prefs = dataStore.data.first()
+                    val now = nowMs()
+                    val serverNow = response.now.takeIf { it > 0L } ?: now
+                    val dismissed = readHandoffDismissals(prefs, dismissalsKey, serverNow)
+                    pairingMutex.withLock {
+                        if (client !== source) return null
+                        if (response.now > 0L) {
+                            lastInboxSinceMs = maxOf(lastInboxSinceMs, response.now)
+                            approvalClockOffsetMs = serverNow - now
+                            handoffClockOffsetMs = serverNow - now
+                        }
+                        _crossDeviceFeatures.update {
+                            it.copy(
+                                inboxSupported = true,
+                                approvalsSupported = true,
+                                handoffsSupported = true,
+                                relaySupported = true,
+                            )
+                        }
+                        _approvalsSupported.value = true
+                        _handoffSupported.value = true
+                        _pendingApprovals.value = response.approvals
+                            .filterNot { it.isExpiredAt(serverNow) }
+                            .sortedByDescending { it.createdAtMs }
+                        _latestHandoffs.value = response.handoffs
+                            .filterNot { it.isExpiredAt(serverNow) || it.id in dismissed || it.sourceDeviceId == connection.deviceId }
+                            .sortedByDescending { it.createdAtMs }
+                        _slotRelayItems.value = response.relayItems
+                            .sortedByDescending { it.createdAtMs }
+                        _slotCallReceipts.value = response.callReceipts
+                            .sortedByDescending { it.createdAtMs }
+                        rebuildAggregatedWave2Inboxes()
+                    }
+                    return response
+                }
+            }
+            // Fallback when cloud daemon returns 404 for /v2/cross-device/inbox:
+            // quietly reuse existing endpoints without surfacing errors.
+            refreshPendingApprovals(expectedGeneration)
+            refreshLatestHandoffs(expectedGeneration = expectedGeneration)
+            if (_crossDeviceFeatures.value.relaySupported) {
+                try {
+                    val relayResp = source.listRelayItems(targetSelf = true)
+                    pairingMutex.withLock {
+                        if (client === source) {
+                            _slotRelayItems.value = relayResp.items.sortedByDescending { it.createdAtMs }
+                            rebuildAggregatedWave2Inboxes()
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (auth: MacGatewayException.Unauthorized) {
+                    forget(source, auth)
+                } catch (error: Exception) {
+                    if (isEndpointNotFound(error)) {
+                        _crossDeviceFeatures.update { it.copy(relaySupported = false) }
+                    }
+                }
+            }
+            CrossDeviceInboxResponse(
+                now = nowMs(),
+                approvals = _pendingApprovals.value,
+                handoffs = _latestHandoffs.value,
+                relayItems = _slotRelayItems.value,
+                callReceipts = _slotCallReceipts.value,
+            )
+        }
+    }
+
+    /** Polls unified inbox across all paired slots (Cloud & Mac) for foreground chat updates. */
+    suspend fun pollAllCrossDeviceInboxes(): CrossDeviceInboxResponse = coroutineScope {
+        val cloud = async { slot(GatewayEndpointRole.CLOUD).pollCrossDeviceInbox() }
+        val mac = async { slot(GatewayEndpointRole.MAC).pollCrossDeviceInbox() }
+        cloud.await()
+        mac.await()
+        CrossDeviceInboxResponse(
+            now = nowMs(),
+            approvals = crossDeviceApprovals.value.map { it.item },
+            handoffs = crossDeviceHandoffs.value.map { it.item },
+            relayItems = incomingRelayItems.value,
+            callReceipts = incomingCallReceipts.value,
+        )
     }
 
     private fun reconcileWave2ForegroundWatcher() {
@@ -2294,6 +2595,10 @@ class MacGatewayRepository(
                     _latestHandoffs.value = emptyList()
                     _handoffSupported.value = true
                     handoffClockOffsetMs = 0L
+                    lastInboxSinceMs = 0L
+                    _slotRelayItems.value = emptyList()
+                    _slotCallReceipts.value = emptyList()
+                    _crossDeviceFeatures.value = CrossDeviceFeatureAvailability()
                     _crossDeviceSyncSummary.value = CrossDeviceSyncSummary()
                     rebuildAggregatedWave2Inboxes()
                     _state.value = State(loaded = true, generation = next, error = reason)

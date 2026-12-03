@@ -54,6 +54,7 @@ import androidx.compose.ui.res.stringResource
 import java.util.concurrent.atomic.AtomicLong
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.fragment.app.FragmentActivity
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.CompletableDeferred
@@ -534,12 +535,34 @@ internal fun ChatPageScaffold(
     }
     val recapEligible by recapEligibleFlow.collectAsStateWithLifecycle(initialValue = false)
     val activityCenter: app.amber.feature.runtime.ConversationActivityCenter = koinInject()
+    val conversationStore: app.amber.core.service.ConversationStore = koinInject()
+    val filesManager: app.amber.core.files.FilesManager = koinInject()
     val activityLifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(activityCenter, conversation.id, activityLifecycleOwner) {
         activityCenter.consumeWhileResumed(
             activityLifecycleOwner.lifecycle,
             conversation.id.toString(),
         )
+    }
+    // Contract 2026-12-03 §0.2 & §2.4: poll /v2/cross-device/inbox immediately on foreground
+    // and every 10 seconds while the chat page is visible; materialize approvals, handoffs,
+    // and relay files into the conversation timeline as persisted crossDeviceCards.
+    LaunchedEffect(macGatewayRepository, conversationStore, conversation.id, activityLifecycleOwner) {
+        activityLifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (true) {
+                runCatching {
+                    macGatewayRepository.pollAllCrossDeviceInboxes()
+                    app.amber.feature.macgateway.CrossDeviceInboxCardProjector.materializeIntoConversation(
+                        conversationStore = conversationStore,
+                        conversationId = conversation.id,
+                        approvals = macGatewayRepository.crossDeviceApprovals.value,
+                        handoffs = macGatewayRepository.crossDeviceHandoffs.value,
+                        relayItems = macGatewayRepository.incomingRelayItems.value,
+                    )
+                }
+                delay(app.amber.feature.macgateway.CrossDeviceUnifiedContract.FOREGROUND_INBOX_POLL_INTERVAL_MS)
+            }
+        }
     }
     LaunchedEffect(resolvedNodeId, jumpTarget, jumpToLiveKey) {
         if (resolvedNodeId != null || jumpTarget != null || jumpToLiveKey > 0) {
@@ -772,10 +795,220 @@ internal fun ChatPageScaffold(
             },
         )
     }
+    val crossDeviceCardActions = remember(
+        conversation.id,
+        macGatewayRepository,
+        conversationStore,
+        filesManager,
+        activity,
+    ) {
+        suspend fun resolveOrDownloadFile(card: UIMessagePart.CrossDeviceCard): Triple<java.io.File, String, String>? {
+            val localPath = (card.payload["localPath"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            val name = (card.payload["name"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: card.title.ifBlank { "file" }
+            val mimeType = (card.payload["mimeType"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: "application/octet-stream"
+            if (localPath != null) {
+                val rawPath = if (localPath.startsWith("file://")) {
+                    android.net.Uri.parse(localPath).path ?: localPath
+                } else localPath
+                val existing = java.io.File(rawPath)
+                if (existing.exists()) return Triple(existing, name, mimeType)
+            }
+            val relayId = (card.payload["relayId"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: return null
+            val slot = macGatewayRepository.preferredRelaySlot() ?: return null
+            val detail = slot.getRelayItem(relayId, expectedGeneration = slot.connectionGeneration.value)
+            val b64 = detail.dataBase64?.takeIf { it.isNotBlank() } ?: return null
+            val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                app.amber.feature.macgateway.RelayContract.decodeBase64Capped(b64)
+            }
+            val safeName = app.amber.feature.tools.SafeMediaSourceResolver.ensureExtension(
+                app.amber.feature.tools.SafeMediaSourceResolver.sanitizeDisplayName(name),
+                detail.mimeType.ifBlank { mimeType },
+            )
+            val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val dir = filesManager.getChatMediaDir(conversation.id)
+                val dest = java.io.File(dir, "${java.util.UUID.randomUUID()}_$safeName")
+                val staged = java.io.File.createTempFile("xdev-file-", ".tmp", dir)
+                try {
+                    staged.writeBytes(bytes)
+                    filesManager.publishChatMediaFile(staged, dest)
+                    dest
+                } finally {
+                    staged.delete()
+                }
+            }
+            return Triple(saved, safeName, detail.mimeType.ifBlank { mimeType })
+        }
+
+        app.amber.feature.ui.components.message.CrossDeviceCardActions(
+            onScreenRefresh = { card ->
+                val deviceId = (card.payload["deviceId"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                val prompt = if (deviceId != null) {
+                    "再帮我看一次 ${card.sourceDeviceName.ifBlank { deviceId }} 的屏幕画面"
+                } else {
+                    "再帮我看一次本机虚拟屏画面"
+                }
+                vm.handleMessageSend(listOf(UIMessagePart.Text(prompt)))
+            },
+            onOpenFile = { card ->
+                cloudScope.launch {
+                    try {
+                        val resolved = resolveOrDownloadFile(card)
+                        if (resolved == null) {
+                            toaster.show("文件已过期或暂时无法下载", type = ToastType.Error)
+                        } else {
+                            app.amber.feature.ui.components.message.openLocalFileUri(
+                                context,
+                                resolved.first.absolutePath,
+                                resolved.third,
+                            )
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        toaster.show("打开文件失败，请稍后重试", type = ToastType.Error)
+                    }
+                }
+            },
+            onSendFileToAgent = { card ->
+                cloudScope.launch {
+                    try {
+                        val resolved = resolveOrDownloadFile(card)
+                        if (resolved == null) {
+                            toaster.show("文件已过期或暂时无法下载", type = ToastType.Error)
+                            return@launch
+                        }
+                        val (file, fileName, mime) = resolved
+                        val fileUri = android.net.Uri.fromFile(file).toString()
+                        val attachmentPart: UIMessagePart = when {
+                            mime.startsWith("image/", ignoreCase = true) -> UIMessagePart.Image(url = fileUri)
+                            mime.startsWith("video/", ignoreCase = true) -> UIMessagePart.Video(url = fileUri, mime = mime)
+                            mime.startsWith("audio/", ignoreCase = true) -> UIMessagePart.Audio(url = fileUri, fileName = fileName, mime = mime)
+                            else -> UIMessagePart.Document(url = fileUri, fileName = fileName, mime = mime)
+                        }
+                        vm.handleMessageSend(
+                            listOf(
+                                attachmentPart,
+                                UIMessagePart.Text("请帮我处理这个文件：$fileName"),
+                            ),
+                        )
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        toaster.show("文件准备失败，请稍后重试", type = ToastType.Error)
+                    }
+                }
+            },
+            onResolveApproval = { card, decision, answer ->
+                val requestId = (card.payload["requestId"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
+                    ?.takeIf { it.isNotEmpty() } ?: return@CrossDeviceCardActions
+                val entry = macGatewayRepository.crossDeviceApprovals.value.firstOrNull { it.item.id == requestId }
+                if (entry == null) {
+                    cloudScope.launch {
+                        conversationStore.upsertCrossDeviceCard(
+                            conversation.id,
+                            card.copy(status = app.amber.feature.macgateway.CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED),
+                        )
+                    }
+                    toaster.show("这项确认已处理或已过期")
+                    return@CrossDeviceCardActions
+                }
+                cloudScope.launch {
+                    try {
+                        val response = macGatewayRepository.resolveCrossDeviceApproval(
+                            entry = entry,
+                            decision = decision,
+                            answer = answer,
+                            reason = if (decision == CrossDeviceWave2Contract.DECISION_DENY) "用户在手机上拒绝" else null,
+                            verifyForeground = activity?.let { host ->
+                                { host.verifyGatewayApproval(entry.item.riskLevel, entry.item.toolName) }
+                            },
+                        )
+                        val nextStatus = when (response.status) {
+                            CrossDeviceWave2Contract.STATUS_APPROVED,
+                            CrossDeviceWave2Contract.STATUS_ANSWERED,
+                            CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED,
+                            -> app.amber.feature.macgateway.CrossDeviceUnifiedContract.CARD_STATUS_DONE
+                            else -> app.amber.feature.macgateway.CrossDeviceUnifiedContract.CARD_STATUS_FAILED
+                        }
+                        conversationStore.upsertCrossDeviceCard(conversation.id, card.copy(status = nextStatus))
+                        val msg = when (response.status) {
+                            CrossDeviceWave2Contract.STATUS_APPROVED -> "已批准操作"
+                            CrossDeviceWave2Contract.STATUS_ANSWERED -> "已提交你的回答"
+                            CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED -> "这项确认已在其他设备处理"
+                            else -> "已拒绝该操作"
+                        }
+                        toaster.show(msg)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        toaster.show(error.describe(context), type = ToastType.Error)
+                    }
+                }
+            },
+            onContinueHandoff = { card ->
+                val handoffId = (card.payload["handoffId"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
+                    ?.takeIf { it.isNotEmpty() } ?: return@CrossDeviceCardActions
+                cloudScope.launch {
+                    try {
+                        val entry = macGatewayRepository.crossDeviceHandoffs.value.firstOrNull { it.item.id == handoffId }
+                        val item = entry?.item
+                        if (entry != null) {
+                            macGatewayRepository.acceptHandoff(entry)
+                        }
+                        val sourceLabel = item?.sourceLabel()
+                            ?: card.sourceDeviceName.ifBlank { "其他设备" }
+                        val summary = item?.summary
+                            ?: (card.payload["summary"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                        val title = item?.title?.takeIf { it.isNotBlank() }
+                            ?: (card.payload["title"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+                            ?: "从 $sourceLabel 接力"
+                        val pendingTask = item?.pendingTask
+                            ?: (card.payload["pendingTask"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+                        val messages = item?.resolvedMessages() ?: (card.payload["messages"] as? kotlinx.serialization.json.JsonArray)
+                            .orEmpty()
+                            .mapNotNull { el ->
+                                val obj = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+                                val r = (obj["role"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "user"
+                                val t = (obj["text"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                                if (t.isBlank()) null else app.amber.feature.macgateway.HandoffMessageItem(role = r, text = t)
+                            }
+                        conversationStore.upsertCrossDeviceCard(
+                            conversation.id,
+                            card.copy(status = app.amber.feature.macgateway.CrossDeviceUnifiedContract.CARD_STATUS_DONE),
+                        )
+                        val newConvId = kotlin.uuid.Uuid.random()
+                        conversationStore.createHandoffConversation(
+                            conversationId = newConvId,
+                            title = title,
+                            sourceLabel = sourceLabel,
+                            summary = summary,
+                            messages = messages,
+                            pendingTask = pendingTask,
+                        )
+                        navController.navigate(Screen.Chat(id = newConvId.toString())) {
+                            launchSingleTop = true
+                        }
+                        toaster.show("已进入从 $sourceLabel 接力的新会话")
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        toaster.show("接续对话失败，请稍后重试", type = ToastType.Error)
+                    }
+                }
+            },
+        )
+    }
+
     CompositionLocalProvider(
         LocalTimelineHighlight provides timelineHighlight,
         LocalChatSendStage provides sendStage,
         app.amber.feature.ui.components.message.LocalChatMessageInteraction provides messageInteraction,
+        app.amber.feature.ui.components.message.LocalCrossDeviceCardActions provides crossDeviceCardActions,
     ) {
         Box(
             modifier = Modifier
@@ -1002,10 +1235,23 @@ internal fun ChatPageScaffold(
                             modifier = Modifier.align(Alignment.TopCenter),
                         )
 
+                        val materializedCardIds = remember(conversation.messageNodes) {
+                            conversation.messageNodes.asSequence()
+                                .flatMap { it.currentMessage.parts.asSequence() }
+                                .filterIsInstance<UIMessagePart.CrossDeviceCard>()
+                                .map { it.cardId }
+                                .toSet()
+                        }
+                        val unmaterializedApproval = crossDeviceApprovals.firstOrNull { entry ->
+                            "approval:${entry.slotRole.name}:${entry.item.id}" !in materializedCardIds
+                        }
+                        val unmaterializedHandoff = crossDeviceHandoffs.firstOrNull { entry ->
+                            "handoff:in:${entry.item.id}" !in materializedCardIds
+                        }
                         CrossDeviceWave2ChatOverlay(
                             visible = !recapOpen && !shelfOpen && !modeOverlayOpen,
-                            approval = crossDeviceApprovals.firstOrNull(),
-                            handoff = crossDeviceHandoffs.firstOrNull(),
+                            approval = unmaterializedApproval,
+                            handoff = unmaterializedHandoff,
                             busy = wave2OverlayBusy,
                             onResolveApproval = { entry, decision, answer ->
                                 if (wave2OverlayBusy) return@CrossDeviceWave2ChatOverlay
@@ -1046,14 +1292,18 @@ internal fun ChatPageScaffold(
                                             toaster.show("接力已失效或对话主机未连接", type = ToastType.Error)
                                             return@launch
                                         }
-                                        val route = handoffChatRoute(entry)
-                                        if (route.id == conversation.id.toString() && !inputState.isEditing()) {
-                                            inputState.setMessageText(formatHandoffContinuationPrompt(entry))
-                                            suggestionFillPulseKey += 1
-                                        } else {
-                                            navController.navigate(route) { launchSingleTop = true }
-                                        }
-                                        toaster.show("已接续来自 ${entry.item.sourceLabel()} 的对话")
+                                        val newConvId = kotlin.uuid.Uuid.random()
+                                        val item = entry.item
+                                        conversationStore.createHandoffConversation(
+                                            conversationId = newConvId,
+                                            title = item.title?.takeIf { it.isNotBlank() } ?: "从 ${item.sourceLabel()} 接力",
+                                            sourceLabel = item.sourceLabel(),
+                                            summary = item.summary,
+                                            messages = item.resolvedMessages(),
+                                            pendingTask = item.pendingTask,
+                                        )
+                                        navController.navigate(Screen.Chat(id = newConvId.toString())) { launchSingleTop = true }
+                                        toaster.show("已进入从 ${item.sourceLabel()} 接力的新会话")
                                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                                         throw cancelled
                                     } catch (_: Exception) {

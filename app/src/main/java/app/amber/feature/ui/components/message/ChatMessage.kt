@@ -58,6 +58,7 @@ internal fun List<UIMessagePart>.hasRenderableChatMessageContent(): Boolean {
             is UIMessagePart.Video -> part.url.isNotBlank()
             is UIMessagePart.Audio -> part.url.isNotBlank()
             is UIMessagePart.MiniApp -> part.appId.isNotBlank()
+            is UIMessagePart.CrossDeviceCard -> part.cardId.isNotBlank() || part.title.isNotBlank()
             is UIMessagePart.Reasoning -> part.reasoning.isNotBlank()
             is UIMessagePart.Tool -> true
         }
@@ -111,6 +112,7 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
                 is UIMessagePart.Video -> part.url.isNotBlank()
                 is UIMessagePart.Audio -> part.url.isNotBlank()
                 is UIMessagePart.MiniApp -> part.appId.isNotBlank()
+                is UIMessagePart.CrossDeviceCard -> part.cardId.isNotBlank() || part.title.isNotBlank()
                 is UIMessagePart.Reasoning -> false
                 is UIMessagePart.Tool -> true
             }

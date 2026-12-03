@@ -561,7 +561,11 @@ internal class ScreenPrimitiveTools(
         needsApproval = true,
         execute = { input ->
             operations.trackScreenTool("screen_screenshot", "截取屏幕", input, runtime = "MediaProjection") {
-                if (this != null) return@trackScreenTool screenshot()
+                val activeDisplay = this ?: SharedScreenDisplays.firstActive()
+                if (activeDisplay != null) {
+                    SharedScreenDisplays.touch(activeDisplay.live.runId)
+                    return@trackScreenTool activeDisplay.screenshot()
+                }
                 val result = screenCaptureManager.capture()
                 textJson {
                     put("status", "captured")

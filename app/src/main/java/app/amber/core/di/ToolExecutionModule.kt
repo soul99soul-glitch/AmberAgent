@@ -4,6 +4,7 @@ import android.content.Context
 import app.amber.core.ai.tools.LocalTools
 import app.amber.core.ai.tools.ImageGenerationLocalTools
 import app.amber.feature.tools.AmberDropTools
+import app.amber.feature.tools.CrossDeviceTools
 import app.amber.feature.tools.MediaBridgeTools
 import app.amber.feature.tools.SshKeyTools
 import app.amber.feature.tools.SshProfileTools
@@ -50,6 +51,17 @@ val toolExecutionModule = module {
             activityStore = get(),
         )
     }
+    single {
+        CrossDeviceTools(
+            context = get(),
+            macGatewayRepository = get(),
+            conversationStore = get(),
+            workspaceManager = get(),
+            filesManager = get(),
+            screenAutomationTools = get(),
+            activityStore = get(),
+        )
+    }
 
     single {
         LocalTools(
@@ -76,6 +88,7 @@ val toolExecutionModule = module {
             sshKeyTools = get(),
             mediaBridgeTools = get(),
             amberDropTools = get(),
+            crossDeviceTools = get(),
         )
     }
 

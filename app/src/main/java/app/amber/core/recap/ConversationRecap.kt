@@ -235,6 +235,7 @@ object ConversationRecapPrompt {
             is UIMessagePart.Image -> "(image)"
             is UIMessagePart.Document -> "(file: ${part.fileName})"
             is UIMessagePart.MiniApp -> "(mini app: ${part.title})"
+            is UIMessagePart.CrossDeviceCard -> ContextFactRedaction.redact(part.toModelContextSummary())
             is UIMessagePart.Tool -> {
                 val failed = part.output.any { it is UIMessagePart.Text && it.text.contains("\"error\"") }
                 val sanitizedInput = runCatching {

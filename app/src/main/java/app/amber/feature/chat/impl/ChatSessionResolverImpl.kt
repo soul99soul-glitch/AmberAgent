@@ -127,6 +127,7 @@ class ChatSessionResolverImpl(
             add(PromptInjectionTransformer)
             add(MiniAppPromptTransformer)
             add(PlaceholderTransformer)
+            add(app.amber.core.ai.transformers.CrossDeviceCardContextTransformer)
             add(DocumentAsPromptTransformer)
             add(OcrTransformer)
             if (localAsyncTaskCoordinator != null && managedTask?.backgroundScreen != true) {

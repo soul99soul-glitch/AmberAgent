@@ -196,6 +196,7 @@ object ContextFootprintEstimator {
         is UIMessagePart.Audio -> 4_500
         is UIMessagePart.Document -> fileName.weightedTokenChars() + 80
         is UIMessagePart.MiniApp -> title.weightedTokenChars() + description.weightedTokenChars() + 120
+        is UIMessagePart.CrossDeviceCard -> toModelContextSummary().weightedTokenChars() + 120
     }
 
     /**
@@ -225,6 +226,7 @@ object ContextFootprintEstimator {
         is UIMessagePart.Audio -> 8_000L + url.length + fileName.length
         is UIMessagePart.Document -> 9_000L + fileName.length + url.length
         is UIMessagePart.MiniApp -> 9_500L + appId.length + title.length + version
+        is UIMessagePart.CrossDeviceCard -> 9_800L + cardId.hashCode() + status.hashCode() + payload.toString().length
     }
 
 }

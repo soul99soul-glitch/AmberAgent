@@ -1491,10 +1491,12 @@ class CloudDialogueCoordinator(
             if (!isGenerationCurrentLocked(generation)) return emptyMap()
             events.filter { event ->
                 val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
+                val isUserEvent = event.kind == "user_message" || event.kind == "followup"
+                val isRemoteOutput = event.kind == "assistant_reply" || event.kind == "task_result"
                 !event.attachments.isNullOrEmpty() &&
-                    (event.kind == "user_message" || event.kind == "followup") &&
+                    (isUserEvent || isRemoteOutput) &&
                     event.conversationId != null && key !in seenEventIds && key !in localEchoedEventIds &&
-                    causalSubmissionLocked(event) == null
+                    (!isUserEvent || causalSubmissionLocked(event) == null)
             }
         }
         return pending.associate { event ->
@@ -1647,9 +1649,10 @@ class CloudDialogueCoordinator(
                         )
                     }
                 }
-                if (resolvedConvId != null && event.text.isNotBlank()) {
+                val replyAttachments = attachments
+                if (resolvedConvId != null && (event.text.isNotBlank() || replyAttachments.isNotEmpty())) {
                     val originRef = provenConversation?.let { MessageOriginRef(it, resolvedLedger, event.id) }
-                    richTimelineSink?.appendAssistantReplyWithMeta(
+                    richTimelineSink?.appendAssistantReplyWithParts(
                         conversationId = resolvedConvId,
                         text = event.text,
                         eventId = event.id,
@@ -1657,6 +1660,7 @@ class CloudDialogueCoordinator(
                         originRef = originRef,
                         replyTo = resolvedReplyTo,
                         initialReactions = foldedReactionMapForTargetLocked(originRef),
+                        attachmentParts = replyAttachments,
                     ) ?: timelineSink.appendAssistantReply(
                         conversationId = resolvedConvId,
                         text = event.text,
@@ -1778,7 +1782,8 @@ class CloudDialogueCoordinator(
                 }
                 if (convId != null) {
                     val originRef = provenConversation?.let { MessageOriginRef(it, resolvedLedger, event.id) }
-                    richTimelineSink?.appendTaskResultWithMeta(
+                    val taskAttachments = attachments
+                    richTimelineSink?.appendTaskResultWithParts(
                         conversationId = convId,
                         workItemId = workId,
                         taskTitle = title,
@@ -1792,6 +1797,7 @@ class CloudDialogueCoordinator(
                         originRef = originRef,
                         replyTo = resolvedReplyTo,
                         initialReactions = foldedReactionMapForTargetLocked(originRef),
+                        attachmentParts = taskAttachments,
                     ) ?: timelineSink.appendTaskResult(
                         conversationId = convId,
                         workItemId = workId,

@@ -175,7 +175,8 @@ class AndroidDeviceToolExecutor(
                             delegate.readMedia(path, maxEdge, upload, authorizedUploader)
                         }
                     }
-                    DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT ->
+                    DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
+                    DeviceToolContract.TOOL_SCREEN_SNAPSHOT ->
                         delegate.virtualScreenScreenshot(
                             runId = (item.args.string("runId") ?: item.args.string("run_id"))?.trim(),
                             displayId = item.args.int("displayId"),

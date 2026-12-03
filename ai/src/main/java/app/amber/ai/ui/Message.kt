@@ -243,6 +243,7 @@ data class UIMessage(
         return "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->
             when (part) {
                 is UIMessagePart.Text -> part.text
+                is UIMessagePart.CrossDeviceCard -> part.toModelContextSummary()
                 else -> ""
             }
         }
@@ -360,6 +361,7 @@ fun List<UIMessagePart>.isEmptyInputMessage(): Boolean {
             is UIMessagePart.Document -> message.url.isBlank()
             is UIMessagePart.Video -> message.url.isBlank()
             is UIMessagePart.Audio -> message.url.isBlank()
+            is UIMessagePart.CrossDeviceCard -> message.cardId.isBlank() && message.title.isBlank()
             else -> true
         }
     }
@@ -378,6 +380,7 @@ fun List<UIMessagePart>.isEmptyUIMessage(): Boolean {
             is UIMessagePart.Reasoning -> message.reasoning.isBlank()
             is UIMessagePart.Video -> message.url.isBlank()
             is UIMessagePart.Audio -> message.url.isBlank()
+            is UIMessagePart.CrossDeviceCard -> message.cardId.isBlank() && message.title.isBlank()
             else -> true
         }
     }
@@ -519,6 +522,41 @@ sealed class UIMessagePart {
         val version: Int = 1,
         override var metadata: JsonObject? = null
     ) : UIMessagePart()
+
+    /**
+     * Unified cross-device timeline card (contract 2026-12-03 §4).
+     * Persisted in conversation messages so cards survive restarts and remain readable by the local Agent.
+     */
+    @Serializable
+    @SerialName("crossDeviceCard")
+    data class CrossDeviceCard(
+        val kind: String,
+        val cardId: String,
+        val sourceDeviceId: String = "",
+        val sourceDeviceName: String = "",
+        val title: String = "",
+        val status: String = "done",
+        val createdAt: Long = 0L,
+        val payload: JsonObject = JsonObject(emptyMap()),
+        override var metadata: JsonObject? = null,
+    ) : UIMessagePart() {
+        fun toModelContextSummary(): String {
+            val source = sourceDeviceName.trim().takeIf { it.isNotEmpty() } ?: "跨设备"
+            val heading = title.trim().ifEmpty { kind }
+            val summary = payload["summary"]?.jsonPrimitive?.contentOrNull
+                ?: payload["detailText"]?.jsonPrimitive?.contentOrNull
+                ?: payload["actionSummary"]?.jsonPrimitive?.contentOrNull
+                ?: payload["name"]?.jsonPrimitive?.contentOrNull
+                ?: ""
+            val detail = payload["detailText"]?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.isNotBlank() && it != summary }
+            return buildString {
+                append("[跨设备卡片:$kind | $source | $heading | 状态:$status]")
+                if (summary.isNotBlank()) append(" ").append(summary.take(1200))
+                if (!detail.isNullOrBlank()) append("\n").append(detail.take(3000))
+            }
+        }
+    }
 
     @Serializable
     @SerialName("reasoning")

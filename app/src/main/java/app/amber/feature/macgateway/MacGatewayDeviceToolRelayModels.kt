@@ -38,6 +38,7 @@ object DeviceToolContract {
     const val TOOL_MEDIA_READ = "device_media_read"
     const val TOOL_VIRTUAL_SCREEN_SCREENSHOT = "android_virtual_screen_screenshot"
     const val TOOL_VIRTUAL_SCREEN_RUN = "android_virtual_screen_run"
+    const val TOOL_SCREEN_SNAPSHOT = "screen.snapshot"
 
     const val STATUS_OK = "ok"
     const val STATUS_ERROR = "error"
@@ -54,13 +55,14 @@ object DeviceToolContract {
         TOOL_MEDIA_READ,
         TOOL_VIRTUAL_SCREEN_SCREENSHOT,
         TOOL_VIRTUAL_SCREEN_RUN,
+        TOOL_SCREEN_SNAPSHOT,
     )
 
     fun consentKeyForTool(tool: String): String? = when (tool.trim()) {
         TOOL_DEVICE_STATUS -> CONSENT_DEVICE_STATUS
         TOOL_CLIPBOARD_READ, TOOL_CLIPBOARD_WRITE -> CONSENT_CLIPBOARD
         TOOL_MEDIA_SEARCH, TOOL_MEDIA_LATEST, TOOL_MEDIA_READ -> CONSENT_MEDIA_BRIDGE
-        TOOL_VIRTUAL_SCREEN_SCREENSHOT, TOOL_VIRTUAL_SCREEN_RUN -> CONSENT_VIRTUAL_SCREEN
+        TOOL_VIRTUAL_SCREEN_SCREENSHOT, TOOL_VIRTUAL_SCREEN_RUN, TOOL_SCREEN_SNAPSHOT -> CONSENT_VIRTUAL_SCREEN
         else -> null
     }
 

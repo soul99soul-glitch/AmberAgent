@@ -126,18 +126,20 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     // block in the timeline; view_image is internal model inspection and should
     // not clutter the timeline with tiny thumbnails.
     val isGenerateImage = tool.toolName == "generate_image"
-    val isSendToChat = tool.toolName == "send_to_chat"
+    val isSendToChat = tool.toolName == "send_to_chat" || tool.toolName == "relay_receive_item"
     val isViewImage = tool.toolName == "view_image"
+    val hasCrossDeviceCard = remember(tool.output) { tool.output.any { it is UIMessagePart.CrossDeviceCard } }
     val videos = remember(tool.output) { tool.output.filterIsInstance<UIMessagePart.Video>() }
     val audios = remember(tool.output) { tool.output.filterIsInstance<UIMessagePart.Audio>() }
     val documents = remember(tool.output) { tool.output.filterIsInstance<UIMessagePart.Document>() }
     val sendToChatReady = isSendToChat &&
+        !hasCrossDeviceCard &&
         tool.isExecuted &&
         !isPending &&
         !isDenied &&
         status !in setOf(AgentToolStatus.FAILED, AgentToolStatus.TIMED_OUT, AgentToolStatus.INTERRUPTED) &&
         (images.isNotEmpty() || videos.isNotEmpty() || audios.isNotEmpty() || documents.isNotEmpty())
-    val hasExtraContent = isDenied || (images.isNotEmpty() && !isGenerateImage && !isSendToChat && !isViewImage)
+    val hasExtraContent = isDenied || (images.isNotEmpty() && !isGenerateImage && !isSendToChat && !isViewImage && !hasCrossDeviceCard)
     val toolKind = getToolKind(tool.toolName)
     val context = LocalContext.current
     val screenReceipt = remember(tool.toolName, tool.isExecuted, arguments, content, context) {

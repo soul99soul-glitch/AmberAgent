@@ -523,6 +523,7 @@ object ChatMessageContentBuilder {
                 is UIMessagePart.Video -> parts += "[${copy.videoLabel}](${part.url})"
                 is UIMessagePart.Audio -> parts += "[${copy.audioLabel}](${part.url})"
                 is UIMessagePart.MiniApp -> parts += "[MiniApp: ${part.title}]"
+                is UIMessagePart.CrossDeviceCard -> parts += part.toModelContextSummary()
                 is UIMessagePart.Reasoning ->
                     if (includeReasoning && part.reasoning.isNotBlank()) {
                         parts += "${copy.reasoningBlock}${part.reasoning}"

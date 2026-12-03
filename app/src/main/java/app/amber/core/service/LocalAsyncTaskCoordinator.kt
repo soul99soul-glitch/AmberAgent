@@ -1636,10 +1636,18 @@ class LocalAsyncTaskCoordinator(
             selectedFollowupByConversation.remove(task.conversationId.toString())
         }
         if (task.status.isTerminal) {
-            val finishReason = "task_${task.status.name.lowercase()}"
-            app.amber.feature.tools.SharedScreenDisplays.finish(task.taskId, finishReason)
-            task.runId?.takeIf { it != task.taskId }?.let { activeRunId ->
-                app.amber.feature.tools.SharedScreenDisplays.finish(activeRunId, finishReason)
+            if (task.status == LocalTaskStatus.CANCELLED) {
+                val finishReason = "task_${task.status.name.lowercase()}"
+                app.amber.feature.tools.SharedScreenDisplays.finish(task.taskId, finishReason)
+                task.runId?.takeIf { it != task.taskId }?.let { activeRunId ->
+                    app.amber.feature.tools.SharedScreenDisplays.finish(activeRunId, finishReason)
+                }
+            } else {
+                // Keep virtual display alive past task completion until user stop, 5 min idle, or app exit.
+                app.amber.feature.tools.SharedScreenDisplays.touch(task.taskId)
+                task.runId?.takeIf { it != task.taskId }?.let { activeRunId ->
+                    app.amber.feature.tools.SharedScreenDisplays.touch(activeRunId)
+                }
             }
             synchronized(slotLock) { pruneExcessTerminalTasksLocked(excludeTaskId = task.taskId) }
         }

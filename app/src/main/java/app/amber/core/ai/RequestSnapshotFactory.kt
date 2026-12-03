@@ -134,6 +134,7 @@ private fun renderRequestPreview(messages: List<UIMessage>, cap: Int): RenderedP
                 is UIMessagePart.Audio -> "<audio>"
                 is UIMessagePart.Document -> "<document:${part.fileName}>"
                 is UIMessagePart.MiniApp -> "<mini_app:${part.appId}>"
+                is UIMessagePart.CrossDeviceCard -> "<crossDeviceCard:${part.kind}:${part.cardId}:${part.status}>"
                 is UIMessagePart.Reasoning -> "<reasoning:${part.reasoning.length}>"
                 is UIMessagePart.Tool -> buildString {
                     append("<tool:")

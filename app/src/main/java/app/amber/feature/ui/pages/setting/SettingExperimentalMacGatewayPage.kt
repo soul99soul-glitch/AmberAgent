@@ -85,7 +85,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
-private data class Notice(val text: String, val error: Boolean)
+private data class Notice(
+    val text: String,
+    val error: Boolean,
+    val retry: (() -> Unit)? = null,
+)
+
+private enum class MultiDeviceTab(val label: String) {
+    CLOUD("云端"),
+    MAC("Mac"),
+    LOCAL("本机"),
+}
 
 private const val REFRESH_INTERVAL_MS = 10_000L
 private const val VISIBLE_TASK_LIMIT = 20
@@ -97,25 +107,29 @@ fun SettingExperimentalMacGatewayPage(
     val cloud by repository.slot(GatewayEndpointRole.CLOUD).state.collectAsStateWithLifecycle()
     val mac by repository.slot(GatewayEndpointRole.MAC).state.collectAsStateWithLifecycle()
     val selectedHost by repository.selectedDialogueRole.collectAsStateWithLifecycle()
-    var selectedTab by rememberSaveable { mutableStateOf<GatewayEndpointRole?>(null) }
+    var selectedTab by rememberSaveable { mutableStateOf<MultiDeviceTab?>(null) }
     val initialTab = if (cloud.loaded && mac.loaded) {
-        selectedHost ?: if (mac.connection != null && cloud.connection == null) GatewayEndpointRole.MAC else GatewayEndpointRole.CLOUD
+        when (selectedHost) {
+            GatewayEndpointRole.MAC -> MultiDeviceTab.MAC
+            GatewayEndpointRole.CLOUD -> MultiDeviceTab.CLOUD
+            null -> if (mac.connection != null && cloud.connection == null) MultiDeviceTab.MAC else MultiDeviceTab.CLOUD
+        }
     } else null
     LaunchedEffect(initialTab) {
         if (selectedTab == null && initialTab != null) selectedTab = initialTab
     }
-    val tab = selectedTab ?: initialTab ?: GatewayEndpointRole.CLOUD
+    val tab = selectedTab ?: initialTab ?: MultiDeviceTab.CLOUD
     val workspace = workspaceColors()
     ExperimentalSettingsScaffold(title = stringResource(R.string.setting_home_multi_device_title)) { innerPadding ->
         Column(Modifier.fillMaxSize().padding(innerPadding)) {
             SingleChoiceSegmentedButtonRow(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
-                GatewayEndpointRole.entries.forEachIndexed { index, role ->
+                MultiDeviceTab.entries.forEachIndexed { index, item ->
                     SegmentedButton(
-                        shape = SegmentedButtonDefaults.itemShape(index, GatewayEndpointRole.entries.size),
-                        selected = tab == role,
-                        onClick = { selectedTab = role },
+                        shape = SegmentedButtonDefaults.itemShape(index, MultiDeviceTab.entries.size),
+                        selected = tab == item,
+                        onClick = { selectedTab = item },
                         colors = SegmentedButtonDefaults.colors(
                             activeContainerColor = workspace.row,
                             activeContentColor = workspace.ink,
@@ -124,11 +138,31 @@ fun SettingExperimentalMacGatewayPage(
                             inactiveContentColor = workspace.muted,
                             inactiveBorderColor = workspace.hairline,
                         ),
-                    ) { Text(stringResource(role.labelRes)) }
+                    ) { Text(item.label) }
                 }
             }
-            Crossfade(targetState = tab, animationSpec = tween(160), label = "endpoint") { role ->
-                GatewayEndpointSettings(role, repository.slot(role), active = tab == role)
+            Crossfade(targetState = tab, animationSpec = tween(160), label = "multi_device_tab") { current ->
+                when (current) {
+                    MultiDeviceTab.CLOUD -> GatewayEndpointSettings(
+                        role = GatewayEndpointRole.CLOUD,
+                        repository = repository.slot(GatewayEndpointRole.CLOUD),
+                        cloudConnected = cloud.connection != null,
+                        active = tab == MultiDeviceTab.CLOUD,
+                        onSwitchToCloudTab = { selectedTab = MultiDeviceTab.CLOUD },
+                    )
+                    MultiDeviceTab.MAC -> GatewayEndpointSettings(
+                        role = GatewayEndpointRole.MAC,
+                        repository = repository.slot(GatewayEndpointRole.MAC),
+                        cloudConnected = cloud.connection != null,
+                        active = tab == MultiDeviceTab.MAC,
+                        onSwitchToCloudTab = { selectedTab = MultiDeviceTab.CLOUD },
+                    )
+                    MultiDeviceTab.LOCAL -> LocalDeviceMultiDeviceTab(
+                        repository = repository,
+                        cloudState = cloud,
+                        onSwitchToCloudTab = { selectedTab = MultiDeviceTab.CLOUD },
+                    )
+                }
             }
         }
     }
@@ -141,14 +175,17 @@ internal val GatewayEndpointRole.labelRes: Int
 private fun GatewayEndpointSettings(
     role: GatewayEndpointRole,
     repository: MacGatewayRepository,
+    cloudConnected: Boolean,
     active: Boolean,
+    onSwitchToCloudTab: () -> Unit,
 ) {
     val state by repository.state.collectAsStateWithLifecycle()
-    val navController = LocalNavController.current
+    val features by repository.crossDeviceFeatures.collectAsStateWithLifecycle()
+    val recentActivities by repository.recentCrossDeviceActivities.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val activity = LocalActivity.current as? FragmentActivity
     val scope = rememberCoroutineScope()
     var pending by remember { mutableStateOf<MacGatewayPairingPayload?>(null) }
+    var showPairOptions by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<Notice?>(null) }
     var unpairGeneration by remember { mutableStateOf<Long?>(null) }
@@ -167,45 +204,9 @@ private fun GatewayEndpointSettings(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                notice = Notice(error.describe(context), error = true)
+                notice = Notice(error.describe(context), error = true, retry = { perform(block) })
             } finally {
                 busy = false
-            }
-        }
-    }
-
-    fun decideApproval(sessionKey: String, approval: MacGatewayStatus.PendingApproval, allow: Boolean, fromMacBoard: Boolean) {
-        notice = null
-        perform {
-            var biometricCancelled = false
-            try {
-                repository.decide(
-                    sessionKey = sessionKey,
-                    toolCallId = approval.toolCallId,
-                    allow = allow,
-                    highRisk = approval.highRisk,
-                    requiresLocalApproval = approval.effectiveRequiresLocalApproval,
-                    riskLevel = approval.riskLevel,
-                    expectedGeneration = state.generation,
-                    fromMacBoard = fromMacBoard,
-                    verifyForeground = activity?.let { host ->
-                        {
-                            val verified = host.verifyGatewayApproval(approval.riskLevel, approval.tool)
-                            if (!verified) biometricCancelled = true
-                            verified
-                        }
-                    },
-                )
-                notice = null
-            } catch (forbidden: MacGatewayException.Forbidden) {
-                if (!forbidden.requiresLocalApproval && biometricCancelled) {
-                    notice = Notice(
-                        context.getString(R.string.mac_gateway_approval_biometric_cancelled),
-                        error = false,
-                    )
-                } else {
-                    throw forbidden
-                }
             }
         }
     }
@@ -243,20 +244,65 @@ private fun GatewayEndpointSettings(
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 repository.refresh(state.generation)
+                repository.pollCrossDeviceInbox(state.generation)
                 if (role == GatewayEndpointRole.MAC) repository.refreshMacTasks(state.generation)
                 delay(REFRESH_INTERVAL_MS)
             }
         }
     }
     val errorText = state.error?.describe(context)
-    val shownNotice = notice ?: errorText?.let { Notice(it, error = true) }
+    val shownNotice = notice ?: errorText?.let {
+        Notice(
+            text = it,
+            error = true,
+            retry = {
+                perform {
+                    notice = null
+                    repository.refresh(state.generation)
+                    repository.pollCrossDeviceInbox(state.generation)
+                }
+            },
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        shownNotice?.let { item { ExperimentNote(text = it.text, error = it.error) } }
+        // Contract §0.1: Mac paired without Cloud -> explicit top prompt with primary CTA to connect Cloud.
+        if (role == GatewayEndpointRole.MAC && connection != null && !cloudConnected) {
+            item("mac_needs_cloud") {
+                ExperimentSectionCard(title = "建议连接 Amber 云端") {
+                    Text(
+                        text = "跨设备接力、看屏、快传需要连接 Amber 云端。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = workspaceColors().muted,
+                    )
+                    ExperimentActionRow {
+                        ExperimentActionButton("去连接", enabled = !busy, primary = true) {
+                            onSwitchToCloudTab()
+                        }
+                    }
+                }
+            }
+        }
+
+        shownNotice?.let { currentNotice ->
+            item("notice") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ExperimentNote(text = currentNotice.text, error = currentNotice.error)
+                    if (currentNotice.error && currentNotice.retry != null) {
+                        ExperimentActionRow {
+                            ExperimentActionButton("重试", enabled = !busy) {
+                                currentNotice.retry.invoke()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (!state.loaded) {
             item { ExperimentNote(stringResource(R.string.mac_gateway_connecting)) }
             return@LazyColumn
@@ -264,7 +310,7 @@ private fun GatewayEndpointSettings(
 
         val payload = pending
         when {
-            payload != null -> item {
+            payload != null -> item("pair_confirm") {
                 ExperimentSectionCard(title = stringResource(R.string.mac_gateway_section_confirm)) {
                     ExperimentStatusRow(stringResource(R.string.mac_gateway_name), payload.name)
                     StackedValueRow(stringResource(R.string.mac_gateway_addresses), payload.addrs.joinToString("\n") { "$it:${payload.port}" })
@@ -275,6 +321,7 @@ private fun GatewayEndpointSettings(
                             perform {
                                 repository.pair(payload)
                                 pending = null
+                                showPairOptions = false
                                 notice = if (role == GatewayEndpointRole.CLOUD && repository.state.value.cloudMemorySyncEnabled) {
                                     Notice(context.getString(R.string.memory_cloud_sync_desc), error = false)
                                 } else null
@@ -289,18 +336,33 @@ private fun GatewayEndpointSettings(
                 }
             }
 
-            connection == null -> item {
-                ExperimentSectionCard(title = stringResource(R.string.mac_gateway_section_pair)) {
-                    ExperimentNote(stringResource(
-                        if (role == GatewayEndpointRole.MAC) R.string.mac_gateway_pair_hint
-                        else R.string.amber_multi_device_cloud_pair_hint,
-                    ))
-                    ExperimentActionRow {
-                        ExperimentActionButton(stringResource(R.string.mac_gateway_scan), enabled = !busy, primary = true) {
-                            scanLauncher.launch(null)
-                        }
-                        ExperimentActionButton(stringResource(R.string.mac_gateway_paste), enabled = !busy) {
-                            receiveLink(context.clipboardText())
+            connection == null -> {
+                // 1. Single-row Status Card (unpaired -> 「连接」)
+                item("status_unpaired") {
+                    SingleRowConnectionStatusCard(
+                        title = stringResource(role.labelRes),
+                        statusText = "未连接",
+                        connected = false,
+                        actionLabel = "连接",
+                        busy = busy,
+                        onAction = { showPairOptions = !showPairOptions },
+                    )
+                }
+                if (showPairOptions) {
+                    item("pair_options") {
+                        ExperimentSectionCard(title = stringResource(R.string.mac_gateway_section_pair)) {
+                            ExperimentNote(stringResource(
+                                if (role == GatewayEndpointRole.MAC) R.string.mac_gateway_pair_hint
+                                else R.string.amber_multi_device_cloud_pair_hint,
+                            ))
+                            ExperimentActionRow {
+                                ExperimentActionButton(stringResource(R.string.mac_gateway_scan), enabled = !busy, primary = true) {
+                                    scanLauncher.launch(null)
+                                }
+                                ExperimentActionButton(stringResource(R.string.mac_gateway_paste), enabled = !busy) {
+                                    receiveLink(context.clipboardText())
+                                }
+                            }
                         }
                     }
                 }
@@ -310,143 +372,135 @@ private fun GatewayEndpointSettings(
                 val status = state.status
                 val pushRegistered = status?.device?.pushRegistered == true
                 val pushOn = pushRegistered && notificationPermission.allPermissionsGranted
-                item {
-                    ExperimentSectionCard(title = stringResource(role.labelRes)) {
-                        ExperimentStatusRow(stringResource(R.string.mac_gateway_name), connection.name)
-                        ExperimentStatusRow(stringResource(R.string.mac_gateway_connection), reachabilityText(state))
-                        ExperimentStatusRow(
-                            stringResource(R.string.mac_gateway_notifications),
-                            if (state.reachable != true || status == null) "—" else stringResource(
-                                when {
-                                    pushOn -> R.string.mac_gateway_push_on
-                                    pushRegistered -> R.string.mac_gateway_push_blocked
-                                    else -> R.string.mac_gateway_push_off
-                                },
-                            ),
-                        )
-                        StackedValueRow(
-                            stringResource(R.string.mac_gateway_addresses),
-                            connection.addrs.joinToString("\n") { "$it:${connection.port}" },
-                        )
-                        StackedValueRow(stringResource(R.string.mac_gateway_fingerprint), connection.fingerprint, monospace = true)
-                        ExperimentActionRow {
-                            ExperimentActionButton(stringResource(R.string.mac_gateway_refresh), enabled = !busy) {
+                val isReachable = state.reachable == true
+
+                // 1. Single-row Status Card (connected -> 「断开」, unreachable -> 「重新连接」)
+                item("status_connected") {
+                    SingleRowConnectionStatusCard(
+                        title = connection.name.ifBlank { stringResource(role.labelRes) },
+                        statusText = reachabilityText(state),
+                        connected = isReachable,
+                        actionLabel = if (isReachable) "断开" else "重新连接",
+                        actionDanger = isReachable,
+                        busy = busy,
+                        onAction = {
+                            if (isReachable) {
+                                unpairGeneration = state.generation
+                            } else {
                                 perform {
                                     notice = null
                                     repository.refresh(state.generation)
-                                    if (role == GatewayEndpointRole.MAC) repository.refreshMacTasks(state.generation)
-                                }
-                            }
-                            if (pushOn && state.reachable == true) {
-                                ExperimentActionButton(stringResource(R.string.mac_gateway_test_push), enabled = !busy) {
-                                    perform {
-                                        repository.testPush(state.generation)
-                                        notice = Notice(context.getString(R.string.mac_gateway_test_push_sent), error = false)
-                                    }
-                                }
-                            } else if (state.reachable == true) {
-                                ExperimentActionButton(stringResource(R.string.mac_gateway_enable_push), enabled = !busy, primary = true) {
-                                    enablePush()
-                                }
-                            }
-                            ExperimentActionButton(stringResource(R.string.mac_gateway_unpair), enabled = !busy, danger = true) {
-                                unpairGeneration = state.generation
-                            }
-                        }
-                    }
-                }
-                item {
-                    CloudDialogueSection(
-                        enabled = state.cloudDialogueEnabled,
-                        paired = true,
-                        role = role,
-                        busy = busy,
-                        supported = state.cloudDialogueSupported != false,
-                        onEnabledChange = { checked ->
-                            perform {
-                                notice = null
-                                if (!repository.setCloudDialogueEnabled(checked, state.generation)) {
-                                    notice = Notice(context.getString(R.string.amber_multi_device_dialogue_unavailable), error = true)
+                                    repository.pollCrossDeviceInbox(state.generation)
                                 }
                             }
                         },
-                        onOpenProactiveCenter = if (role == GatewayEndpointRole.CLOUD) {
-                            { navController.navigate(Screen.CloudProactiveCenter) }
-                        } else null,
-                        memorySyncEnabled = if (role == GatewayEndpointRole.CLOUD) state.cloudMemorySyncEnabled else null,
-                        onMemorySyncEnabledChange = if (role == GatewayEndpointRole.CLOUD) {
-                            { checked ->
+                    )
+                }
+
+                // 2. Online Devices List (expandable per device: capabilities + 看屏幕/发文件/接力到这台)
+                item("online_devices") {
+                    OnlineDevicesListCard(
+                        repository = repository,
+                        state = state,
+                        features = features,
+                        onNotice = { text, isError, retry -> notice = Notice(text, isError, retry) },
+                    )
+                }
+
+                // 3. Recent Cross-Device Activity (collapsed by default, max 5 items)
+                item("recent_activities") {
+                    RecentCrossDeviceActivitiesCard(activities = recentActivities)
+                }
+
+                // 4. Advanced (collapsed by default: all secondary switches & diagnostics folded here)
+                item("advanced") {
+                    CollapsibleSettingsCard(title = "高级", defaultExpanded = false) {
+                        CloudDialogueSection(
+                            enabled = state.cloudDialogueEnabled,
+                            paired = true,
+                            role = role,
+                            busy = busy,
+                            supported = state.cloudDialogueSupported != false,
+                            onEnabledChange = { checked ->
                                 perform {
                                     notice = null
-                                    repository.setCloudMemorySyncEnabled(checked, state.generation)
-                                }
-                            }
-                        } else null,
-                    )
-                }
-                if (active) {
-                    item { CrossDeviceApprovalsSettingsSection(repository, role, state) }
-                    item {
-                        ConversationHandoffSettingsSection(
-                            repository = repository,
-                            role = role,
-                            state = state,
-                            onContinueHandoff = { entry ->
-                                perform {
-                                    if (repository.acceptHandoff(entry)) {
-                                        navController.navigate(app.amber.feature.ui.pages.chat.handoffChatRoute(entry)) {
-                                            launchSingleTop = true
-                                        }
-                                    } else {
-                                        notice = Notice("接力已失效或对话主机未连接", error = true)
+                                    if (!repository.setCloudDialogueEnabled(checked, state.generation)) {
+                                        notice = Notice(context.getString(R.string.amber_multi_device_dialogue_unavailable), error = true)
                                     }
                                 }
                             },
+                            // Contract §1: remove duplicate 3rd proactive center entry from Multi-Device settings.
+                            onOpenProactiveCenter = null,
+                            memorySyncEnabled = if (role == GatewayEndpointRole.CLOUD) state.cloudMemorySyncEnabled else null,
+                            onMemorySyncEnabledChange = if (role == GatewayEndpointRole.CLOUD) {
+                                { checked ->
+                                    perform {
+                                        notice = null
+                                        repository.setCloudMemorySyncEnabled(checked, state.generation)
+                                    }
+                                }
+                            } else null,
                         )
-                    }
-                    item { AmberDropRelaySettingsSection(repository, state) }
-                    if (role == GatewayEndpointRole.CLOUD) {
-                        item { DeviceContextSnapshotSettingsSection(repository, state) }
-                        item { CrossDeviceUnifiedSyncSettingsSection(repository, state) }
-                        item { DeviceToolCapabilitySettingsSection(repository, state) }
-                        item { CloudGatewayHeartbeatSettingsHost(repository, state) }
-                        item { CloudEndpointDetail(repository, state, MacGatewayClient::requestCloudDetail) }
-                    }
-                }
-                if (state.reachable == true) {
-                    status?.health?.let { health ->
-                        val hasMacMetrics = role == GatewayEndpointRole.MAC &&
-                            listOf(health.batteryPercent, health.memoryPressure, health.thermal).any { it != null }
-                        if (health.diskFreeBytes != null || hasMacMetrics) {
-                            item { HealthSection(health, role) }
+
+                        if (active && role == GatewayEndpointRole.CLOUD) {
+                            CrossDeviceUnifiedSyncSettingsSection(repository, state)
+                            DeviceContextSnapshotSettingsSection(repository, state)
+                            CloudGatewayHeartbeatSettingsHost(repository, state)
+                            CloudEndpointDetail(repository, state, MacGatewayClient::requestCloudDetail)
+                        }
+
+                        if (isReachable) {
+                            status?.health?.let { health ->
+                                val hasMacMetrics = role == GatewayEndpointRole.MAC &&
+                                    listOf(health.batteryPercent, health.memoryPressure, health.thermal).any { it != null }
+                                if (health.diskFreeBytes != null || hasMacMetrics) {
+                                    HealthSection(health, role)
+                                }
+                            }
+                        }
+
+                        ExperimentSectionCard(title = "连接与诊断") {
+                            ExperimentStatusRow(
+                                stringResource(R.string.mac_gateway_notifications),
+                                if (!isReachable || status == null) "—" else stringResource(
+                                    when {
+                                        pushOn -> R.string.mac_gateway_push_on
+                                        pushRegistered -> R.string.mac_gateway_push_blocked
+                                        else -> R.string.mac_gateway_push_off
+                                    },
+                                ),
+                            )
+                            StackedValueRow(
+                                stringResource(R.string.mac_gateway_addresses),
+                                connection.addrs.joinToString("\n") { "$it:${connection.port}" },
+                            )
+                            StackedValueRow(stringResource(R.string.mac_gateway_fingerprint), connection.fingerprint, monospace = true)
+                            ExperimentActionRow {
+                                ExperimentActionButton(stringResource(R.string.mac_gateway_refresh), enabled = !busy) {
+                                    perform {
+                                        notice = null
+                                        repository.refresh(state.generation)
+                                        repository.pollCrossDeviceInbox(state.generation)
+                                    }
+                                }
+                                if (pushOn && isReachable) {
+                                    ExperimentActionButton(stringResource(R.string.mac_gateway_test_push), enabled = !busy) {
+                                        perform {
+                                            repository.testPush(state.generation)
+                                            notice = Notice(context.getString(R.string.mac_gateway_test_push_sent), error = false)
+                                        }
+                                    }
+                                } else if (isReachable) {
+                                    ExperimentActionButton(stringResource(R.string.mac_gateway_enable_push), enabled = !busy, primary = true) {
+                                        enablePush()
+                                    }
+                                }
+                                ExperimentActionButton(stringResource(R.string.mac_gateway_unpair), enabled = !busy, danger = true) {
+                                    unpairGeneration = state.generation
+                                }
+                            }
                         }
                     }
-                }
-                if (role == GatewayEndpointRole.MAC) {
-                    item {
-                        MacRemoteTasksSettings(
-                            repository = repository,
-                            state = state,
-                            active = active,
-                            approvalBusy = busy,
-                            approvalError = notice?.takeIf { it.error }?.text,
-                            onDecision = { approval, allow ->
-                                decideApproval(approval.sessionKey, approval.asPendingApproval(), allow, fromMacBoard = true)
-                            },
-                        )
-                    }
-                }
-                if (state.reachable == true && (role == GatewayEndpointRole.MAC || !status?.sessions.isNullOrEmpty())) item {
-                    TasksSection(
-                        sessions = MacGatewaySessionOrdering.visible(status?.sessions.orEmpty(), VISIBLE_TASK_LIMIT),
-                        busy = busy,
-                        onMonitoredChange = { session, monitored ->
-                            perform { repository.setMonitored(session.key, monitored, state.generation) }
-                        },
-                        onDecision = { session, approval, allow ->
-                            decideApproval(session.key, approval, allow, fromMacBoard = false)
-                        },
-                    )
                 }
             }
         }
@@ -975,8 +1029,16 @@ internal fun Throwable.describe(context: Context): String = when (this) {
         requiresLocalApproval -> context.getString(R.string.mac_gateway_approval_high_risk_hint)
         else -> code
     }
+    is MacGatewayException.NotFound -> "当前服务端暂不支持此功能"
     is MacGatewayException.InvalidResponse -> context.getString(R.string.mac_gateway_error_invalid_response)
     is MacGatewayException.MutationUnconfirmed -> context.getString(R.string.mac_gateway_schedule_unconfirmed)
-    is MacGatewayException.Server -> message.orEmpty()
-    else -> context.getString(R.string.mac_gateway_error_generic, message ?: javaClass.simpleName)
+    is MacGatewayException.Server -> {
+        val raw = message.orEmpty().trim()
+        if (raw.isBlank() || raw.startsWith("HTTP ", ignoreCase = true) || raw.contains('_')) {
+            "服务暂时不可用，请稍后重试"
+        } else {
+            raw
+        }
+    }
+    else -> "操作未能完成，请稍后重试"
 }

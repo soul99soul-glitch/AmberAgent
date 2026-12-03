@@ -16,10 +16,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LocalContentColor
@@ -31,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,7 +56,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import app.amber.agent.BuildConfig
 import app.amber.agent.R
 import app.amber.agent.Screen
@@ -99,12 +109,24 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val probeStore = koinInject<VirtualDisplayProbeStore>()
     val shizukuBridge = koinInject<ShizukuDisplayBridge>()
+    val adbBridge = koinInject<EmbeddedAdbDisplayBridge>()
+    val adbReady by adbBridge.ready.collectAsStateWithLifecycle()
     val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val appSettings by settingVM.settings.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val pageScope = rememberCoroutineScope()
 
     var refreshTick by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         refreshTick++
+    }
+    LaunchedEffect(lifecycleOwner, adbReady, activeRuns.size) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                delay(2_000L)
+                refreshTick++
+            }
+        }
     }
 
     val compatibility = remember(refreshTick) { probeStore.compatibility() }
@@ -163,6 +185,19 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
                             item(
                                 modifier = Modifier.settingTwoLine(),
                                 onClick = { navController.navigate(Screen.PhoneUseLive(activeRun.runId)) },
+                                leadingContent = {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(64.dp)
+                                            .height(112.dp)
+                                            .clip(RoundedCornerShape(10.dp)),
+                                    ) {
+                                        VirtualDisplayOperationPreviewThumbnail(
+                                            activeRun = activeRun,
+                                            badgeText = "实时",
+                                        )
+                                    }
+                                },
                                 headlineContent = {
                                     Text(
                                         stringResource(
@@ -177,6 +212,15 @@ fun SettingPhoneUseDisplayPage(settingVM: SettingVM = koinViewModel()) {
                                         style = MaterialTheme.typography.bodySmall,
                                         color = workspaceColors().muted,
                                     )
+                                },
+                                trailingContent = {
+                                    TextButton(
+                                        onClick = {
+                                            pageScope.launch { activeRun.emergencyStop() }
+                                        },
+                                    ) {
+                                        Text("停止", color = MaterialTheme.colorScheme.error)
+                                    }
                                 },
                             )
                         }

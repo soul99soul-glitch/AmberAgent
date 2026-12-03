@@ -299,9 +299,11 @@ internal fun AgentOperationPreviewPeek(
 }
 
 @Composable
-private fun VirtualDisplayOperationPreviewThumbnail(
+internal fun VirtualDisplayOperationPreviewThumbnail(
     activeRun: ActiveVirtualDisplayRun,
     badgeText: String,
+    modifier: Modifier = Modifier,
+    showBadge: Boolean = true,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var previewImage by remember(activeRun.runId) { mutableStateOf<ImageBitmap?>(null) }
@@ -329,7 +331,13 @@ private fun VirtualDisplayOperationPreviewThumbnail(
                         previewImage = null
                     } else if (stats != null && stats.sequence != lastSequence) {
                         previewImage = withContext(Dispatchers.Default) {
-                            frameSource.copyLatestBitmap()?.asImageBitmap()
+                            frameSource.copyLatestBitmap()?.let { bmp ->
+                                app.amber.core.automation.display.VirtualDisplayLastFrameCache.recordBitmap(
+                                    activeRun.runId,
+                                    bmp,
+                                )
+                                bmp.asImageBitmap()
+                            }
                         }
                         lastSequence = stats.sequence
                     }
@@ -342,7 +350,7 @@ private fun VirtualDisplayOperationPreviewThumbnail(
     }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF141416))
             .testTag("operation-preview-vd-live"),
@@ -376,24 +384,26 @@ private fun VirtualDisplayOperationPreviewThumbnail(
                 )
             }
         }
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.48f))
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = badgeText,
-                fontSize = 9.sp,
-                lineHeight = 11.sp,
-                fontWeight = FontWeight.Medium,
-                color = Color.White.copy(alpha = 0.92f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.testTag("operation-preview-vd-badge"),
-            )
+        if (showBadge && badgeText.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.48f))
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = badgeText,
+                    fontSize = 9.sp,
+                    lineHeight = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White.copy(alpha = 0.92f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("operation-preview-vd-badge"),
+                )
+            }
         }
     }
 }

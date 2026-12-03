@@ -50,6 +50,9 @@ internal class ScreenOperationOwner(
         check(screenOwner.tryLock()) { "Another screen operation is active; wait for it to finish before observing again." }
         try {
             val display = SharedScreenDisplays.get(currentRunKey)
+            if (display != null) {
+                SharedScreenDisplays.touch(display.live.runId)
+            }
             val switching = toolName == "screen_open_app" || toolName == "screen_run_goal"
             if (display?.live?.controlState?.value == app.amber.core.automation.display.VirtualDisplayRunControlState.PAUSED)
                 return screenFault("SAFE_PAUSED", "user_control")

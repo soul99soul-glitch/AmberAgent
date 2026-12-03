@@ -39,6 +39,7 @@ private fun UIMessagePart.compactRenderToken(): String = when (this) {
     is UIMessagePart.Audio -> "audio:${url.length}:${metadata.hashCode()}"
     is UIMessagePart.Document -> "document:$fileName:${url.length}:${metadata.hashCode()}"
     is UIMessagePart.MiniApp -> "mini_app:$appId:$version:${htmlHash.orEmpty()}:${metadata.hashCode()}"
+    is UIMessagePart.CrossDeviceCard -> "cross_device:$kind:$cardId:$status:${payload.hashCode()}:${metadata.hashCode()}"
 }
 
 private fun ToolApprovalState.compactRenderToken(): String = when (this) {

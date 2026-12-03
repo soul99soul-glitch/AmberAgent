@@ -40,7 +40,7 @@ object CrossDeviceWave2Contract {
     const val HANDOFF_HOST_MAC = "mac"
     const val HANDOFF_HOST_LOCAL = "local"
     const val HANDOFF_TTL_SECONDS = 900
-    const val MAX_HANDOFF_SUMMARY_CHARS = 600
+    const val MAX_HANDOFF_SUMMARY_CHARS = 800
     const val MAX_HANDOFF_TITLE_CHARS = 120
     const val MAX_HANDOFF_SNIPPETS = 6
     const val MAX_HANDOFF_SNIPPET_CHARS = 400
@@ -262,11 +262,15 @@ data class HandoffMessageSnippet(
 @Serializable
 data class ConversationHandoffCreateRequest(
     val conversationId: String? = null,
+    val sourceConversationId: String? = null,
+    val sourceDeviceName: String? = null,
     val workItemId: String? = null,
     val host: String = CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL,
     val title: String? = null,
     val summary: String,
+    val messages: List<HandoffMessageItem>? = null,
     val recentMessages: List<HandoffMessageSnippet>? = null,
+    val pendingTask: String? = null,
     val targetDeviceId: String? = null,
     val targetPlatform: String? = null,
 )
@@ -275,11 +279,14 @@ data class ConversationHandoffCreateRequest(
 data class ConversationHandoffItem(
     val id: String,
     val conversationId: String? = null,
+    val sourceConversationId: String? = null,
     val workItemId: String? = null,
     val host: String = CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL,
     val title: String? = null,
     val summary: String = "",
+    val messages: List<HandoffMessageItem> = emptyList(),
     val recentMessages: List<HandoffMessageSnippet> = emptyList(),
+    val pendingTask: String? = null,
     val sourceDeviceId: String = "",
     val sourceDeviceName: String = "",
     val sourcePlatform: String = "",
@@ -293,6 +300,14 @@ data class ConversationHandoffItem(
     fun sourceLabel(): String =
         sourceDeviceName.trim().takeIf { it.isNotEmpty() }
             ?: CrossDeviceWave2Contract.formatPlatformLabel(sourcePlatform)
+
+    /** Returns contract `messages` if present, falling back to legacy `recentMessages`. */
+    fun resolvedMessages(): List<HandoffMessageItem> =
+        if (messages.isNotEmpty()) {
+            messages
+        } else {
+            recentMessages.map { HandoffMessageItem(role = it.role, text = it.text) }
+        }
 }
 
 @Serializable

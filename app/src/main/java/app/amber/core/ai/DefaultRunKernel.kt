@@ -901,7 +901,9 @@ class DefaultRunKernel(
         parked = terminal == GenerationTerminal.WaitingUser
         }
         } finally {
-            if (!parked) app.amber.feature.tools.SharedScreenDisplays.finish(session.screenRunId, "run_finished")
+            // Contract 2026-12-03 §4: decouple virtual display lifecycle from a single Agent reply.
+            // Keep the virtual display alive until explicit user stop, 5 min idle timeout, or app exit.
+            app.amber.feature.tools.SharedScreenDisplays.touch(session.screenRunId)
         }
     }.flowOn(Dispatchers.IO)
 

@@ -150,6 +150,27 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
         hasProactiveSignal: Boolean = false,
     )
 
+    suspend fun appendAssistantReplyWithParts(
+        conversationId: String,
+        text: String,
+        eventId: String,
+        topicId: String,
+        originRef: MessageOriginRef? = null,
+        replyTo: MessageReplyTo? = null,
+        initialReactions: Map<String, MessageReactionState> = emptyMap(),
+        hasProactiveSignal: Boolean = false,
+        attachmentParts: List<UIMessagePart> = emptyList(),
+    ) = appendAssistantReplyWithMeta(
+        conversationId = conversationId,
+        text = text,
+        eventId = eventId,
+        topicId = topicId,
+        originRef = originRef,
+        replyTo = replyTo,
+        initialReactions = initialReactions,
+        hasProactiveSignal = hasProactiveSignal,
+    )
+
     suspend fun appendTaskResultWithMeta(
         conversationId: String,
         workItemId: String,
@@ -164,6 +185,37 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
         originRef: MessageOriginRef? = null,
         replyTo: MessageReplyTo? = null,
         initialReactions: Map<String, MessageReactionState> = emptyMap(),
+    )
+
+    suspend fun appendTaskResultWithParts(
+        conversationId: String,
+        workItemId: String,
+        taskTitle: String?,
+        outcome: String?,
+        text: String,
+        eventId: String,
+        topicId: String,
+        sourceRefs: List<String> = emptyList(),
+        sourcePaths: List<String> = emptyList(),
+        outcomeUnknown: Boolean = false,
+        originRef: MessageOriginRef? = null,
+        replyTo: MessageReplyTo? = null,
+        initialReactions: Map<String, MessageReactionState> = emptyMap(),
+        attachmentParts: List<UIMessagePart> = emptyList(),
+    ) = appendTaskResultWithMeta(
+        conversationId = conversationId,
+        workItemId = workItemId,
+        taskTitle = taskTitle,
+        outcome = outcome,
+        text = text,
+        eventId = eventId,
+        topicId = topicId,
+        sourceRefs = sourceRefs,
+        sourcePaths = sourcePaths,
+        outcomeUnknown = outcomeUnknown,
+        originRef = originRef,
+        replyTo = replyTo,
+        initialReactions = initialReactions,
     )
 
     suspend fun bindMessageOrigin(
@@ -349,13 +401,39 @@ class ConversationStoreCloudDialogueSink(
         replyTo: MessageReplyTo?,
         initialReactions: Map<String, MessageReactionState>,
         hasProactiveSignal: Boolean,
+    ) = appendAssistantReplyWithParts(
+        conversationId = conversationId,
+        text = text,
+        eventId = eventId,
+        topicId = topicId,
+        originRef = originRef,
+        replyTo = replyTo,
+        initialReactions = initialReactions,
+        hasProactiveSignal = hasProactiveSignal,
+        attachmentParts = emptyList(),
+    )
+
+    override suspend fun appendAssistantReplyWithParts(
+        conversationId: String,
+        text: String,
+        eventId: String,
+        topicId: String,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+        initialReactions: Map<String, MessageReactionState>,
+        hasProactiveSignal: Boolean,
+        attachmentParts: List<UIMessagePart>,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
         val messageId = deterministicEventMessageId("assistant", eventId, originRef?.originLedgerId)
+        val parts = buildList {
+            if (text.isNotBlank()) add(UIMessagePart.Text(text))
+            addAll(attachmentParts)
+        }.ifEmpty { listOf(UIMessagePart.Text(text)) }
         val node = UIMessage(
             id = messageId,
             role = MessageRole.ASSISTANT,
-            parts = listOf(UIMessagePart.Text(text)),
+            parts = parts,
             annotations = hostSourceAnnotations,
             originGatewayId = gatewayId,
             originRef = originRef,
@@ -406,6 +484,38 @@ class ConversationStoreCloudDialogueSink(
         originRef: MessageOriginRef?,
         replyTo: MessageReplyTo?,
         initialReactions: Map<String, MessageReactionState>,
+    ) = appendTaskResultWithParts(
+        conversationId = conversationId,
+        workItemId = workItemId,
+        taskTitle = taskTitle,
+        outcome = outcome,
+        text = text,
+        eventId = eventId,
+        topicId = topicId,
+        sourceRefs = sourceRefs,
+        sourcePaths = sourcePaths,
+        outcomeUnknown = outcomeUnknown,
+        originRef = originRef,
+        replyTo = replyTo,
+        initialReactions = initialReactions,
+        attachmentParts = emptyList(),
+    )
+
+    override suspend fun appendTaskResultWithParts(
+        conversationId: String,
+        workItemId: String,
+        taskTitle: String?,
+        outcome: String?,
+        text: String,
+        eventId: String,
+        topicId: String,
+        sourceRefs: List<String>,
+        sourcePaths: List<String>,
+        outcomeUnknown: Boolean,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+        initialReactions: Map<String, MessageReactionState>,
+        attachmentParts: List<UIMessagePart>,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
         val formatted = formatTaskResultMarkdown(
@@ -422,10 +532,66 @@ class ConversationStoreCloudDialogueSink(
             key = eventId.ifBlank { "$workItemId:$topicId" },
             originLedgerId = originRef?.originLedgerId,
         )
+        val targetLabel = if (hostRole == GatewayEndpointRole.MAC) "Mac" else "云端"
+        val cardStatus = when {
+            outcomeUnknown || outcome.equals("failed", ignoreCase = true) -> CrossDeviceUnifiedContract.CARD_STATUS_FAILED
+            outcome.equals("cancelled", ignoreCase = true) -> CrossDeviceUnifiedContract.CARD_STATUS_FAILED
+            else -> CrossDeviceUnifiedContract.CARD_STATUS_DONE
+        }
+        val attachmentJsonArray = kotlinx.serialization.json.buildJsonArray {
+            attachmentParts.forEach { part ->
+                when (part) {
+                    is UIMessagePart.Image -> add(
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("mimeType", kotlinx.serialization.json.JsonPrimitive("image/jpeg"))
+                            put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
+                            put("name", kotlinx.serialization.json.JsonPrimitive("image.jpg"))
+                        },
+                    )
+                    is UIMessagePart.Document -> add(
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
+                            put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
+                            put("name", kotlinx.serialization.json.JsonPrimitive(part.fileName))
+                        },
+                    )
+                    is UIMessagePart.Video -> add(
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
+                            put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
+                            put("name", kotlinx.serialization.json.JsonPrimitive("video.mp4"))
+                        },
+                    )
+                    is UIMessagePart.Audio -> add(
+                        kotlinx.serialization.json.buildJsonObject {
+                            put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
+                            put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
+                            put("name", kotlinx.serialization.json.JsonPrimitive(part.fileName.ifBlank { "audio.m4a" }))
+                        },
+                    )
+                    else -> Unit
+                }
+            }
+        }
+        val resultCard = UIMessagePart.CrossDeviceCard(
+            kind = CrossDeviceUnifiedContract.CARD_KIND_RESULT,
+            cardId = "result:${eventId.ifBlank { workItemId }}",
+            sourceDeviceId = gatewayId.orEmpty(),
+            sourceDeviceName = targetLabel,
+            title = taskTitle?.takeIf { it.isNotBlank() && it != workItemId } ?: "${targetLabel}执行结果",
+            status = cardStatus,
+            createdAt = System.currentTimeMillis(),
+            payload = kotlinx.serialization.json.buildJsonObject {
+                put("targetLabel", kotlinx.serialization.json.JsonPrimitive(targetLabel))
+                put("summary", kotlinx.serialization.json.JsonPrimitive(text.trim().lineSequence().firstOrNull().orEmpty().take(240)))
+                put("detailText", kotlinx.serialization.json.JsonPrimitive(formatted))
+                put("attachments", attachmentJsonArray)
+            },
+        )
         val node = UIMessage(
             id = messageId,
             role = MessageRole.ASSISTANT,
-            parts = listOf(UIMessagePart.Text(formatted)),
+            parts = listOf(resultCard),
             annotations = hostSourceAnnotations,
             originGatewayId = gatewayId,
             originRef = originRef,

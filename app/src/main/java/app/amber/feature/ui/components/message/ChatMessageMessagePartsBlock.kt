@@ -432,6 +432,11 @@ internal fun MessagePartsBlock(
                         step.tool.output.filterIsInstance<UIMessagePart.Video>().forEach { video ->
                             ChatVideoCard(video)
                         }
+                        step.tool.output.filterIsInstance<UIMessagePart.CrossDeviceCard>().forEach { card ->
+                            key(card.cardId) {
+                                CrossDeviceCardView(card)
+                            }
+                        }
                     }
                     if (!hasVisibleWidgetContent) {
                         ReasoningWidgetRescue(
@@ -1023,6 +1028,10 @@ internal fun MessagePartsBlock(
                             onOpenList = { navController.navigate(Screen.MiniAppList) },
                             onModify = onMiniAppModify,
                         )
+                    }
+
+                    is UIMessagePart.CrossDeviceCard -> {
+                        CrossDeviceCardView(card = part)
                     }
 
                     is UIMessagePart.Reasoning,

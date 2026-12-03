@@ -409,12 +409,18 @@ internal class ScreenAppScopeTools(
             val capture = buildVirtualScreenshotProvider(session)
             SharedScreenDisplays.register(SharedScreenDisplay(live, session.width, session.height,
                 checkNotNull(buildVirtualOcrEngine(session)), screenshot = {
+                    SharedScreenDisplays.touch(id)
                     when (val shot = capture("virtual_screen")) {
                         is ScreenshotAttempt.Skipped -> screenFault("unavailable", shot.reason)
                         is ScreenshotAttempt.Attached -> {
                             val file = withContext(Dispatchers.IO) {
                                 processCaptures.capture(id, shot.asset.data)
                             }
+                            app.amber.core.automation.display.VirtualDisplayLastFrameCache.recordJpeg(
+                                sessionId = id,
+                                jpegBytes = shot.asset.data,
+                                filePath = file.absolutePath,
+                            )
                             textJson {
                                 put("status", "captured")
                                 put("run_id", id)
@@ -679,6 +685,7 @@ internal class ScreenAppScopeTools(
         virtualDisplayRunNotifier?.showRunning(activeRun)
 
         var closeReason = "completed"
+        var handedOffToSharedLifecycle = false
         try {
             if (!dryRun && runner.canExecute()) {
                 // Launch strictly on the virtual display — ZERO context.startActivity on Display 0.
@@ -766,13 +773,91 @@ internal class ScreenAppScopeTools(
             val postFault = virtualSessionFault(session)
             val reconciled = reconcileVirtualOutcome(outcome, session, postFault)
             closeReason = reconciled["status"]?.jsonPrimitive?.contentOrNull ?: "completed"
+            if (!dryRun &&
+                session is VirtualDisplaySession &&
+                postFault == null &&
+                closeReason == "completed" &&
+                activeRun.controlState.value == app.amber.core.automation.display.VirtualDisplayRunControlState.RUNNING &&
+                virtualOcrEngine != null
+            ) {
+                // Contract 2026-12-03 §4: keep the virtual display alive after run completion
+                // until explicit user stop, 5 min idle timeout, or App exit.
+                lateinit var liveHandle: ActiveVirtualDisplayRun
+                suspend fun stopShared(expected: ActiveVirtualDisplayRun) {
+                    if (SharedScreenDisplays.get(ownerRun)?.live !== expected) return
+                    operations.stop(ownerRun)
+                    SharedScreenDisplays.close(ownerRun, "user_control", expected)
+                }
+                liveHandle = ActiveVirtualDisplayRun(
+                    runId = ownerRun,
+                    packageName = packageName,
+                    goal = goal,
+                    session = session,
+                    onPauseRequested = {
+                        session.userPaused = true
+                        virtualDisplayRunNotifier?.showRunning(liveHandle, true)
+                    },
+                    onResumeRequested = {
+                        session.userPaused = false
+                        virtualDisplayRunNotifier?.showRunning(it)
+                    },
+                    onTakeoverRequested = ::stopShared,
+                    onEmergencyStopRequested = ::stopShared,
+                )
+                SharedScreenDisplays.register(
+                    SharedScreenDisplay(
+                        live = liveHandle,
+                        width = session.width,
+                        height = session.height,
+                        ocr = virtualOcrEngine,
+                        screenshot = {
+                            SharedScreenDisplays.touch(ownerRun)
+                            when (val shot = virtualScreenshotProvider("virtual_screen")) {
+                                is ScreenshotAttempt.Skipped -> screenFault("unavailable", shot.reason)
+                                is ScreenshotAttempt.Attached -> {
+                                    val file = withContext(Dispatchers.IO) {
+                                        processCaptures.capture(ownerRun, shot.asset.data)
+                                    }
+                                    app.amber.core.automation.display.VirtualDisplayLastFrameCache.recordJpeg(
+                                        sessionId = ownerRun,
+                                        jpegBytes = shot.asset.data,
+                                        filePath = file.absolutePath,
+                                    )
+                                    textJson {
+                                        put("status", "captured")
+                                        put("run_id", ownerRun)
+                                        put("display_mode", "virtual")
+                                        put("path", file.absolutePath)
+                                        put("width", shot.asset.widthPx)
+                                        put("height", shot.asset.heightPx)
+                                        put("size_bytes", file.length())
+                                    } + UIMessagePart.Image(android.net.Uri.fromFile(file).toString())
+                                }
+                            }
+                        },
+                        sessionFault = {
+                            if (packageName !in allowedPackages()) "SAFE_PAUSED" to "package_not_allowed"
+                            else virtualSessionFault(session)
+                        },
+                        notifier = virtualDisplayRunNotifier,
+                    ),
+                )
+                virtualDisplayRunNotifier?.showRunning(liveHandle)
+                handedOffToSharedLifecycle = true
+            }
             return listOf(UIMessagePart.Text(reconciled.toString()))
         } finally {
-            withContext(NonCancellable) {
-                runCatching { virtualOcrEngine?.close() }
-                VirtualDisplayRunRegistry.unregister(ownerRun, activeRun)
-                virtualDisplayRunNotifier?.cancel(activeRun)
-                runCatching { session.close(closeReason) }
+            if (!handedOffToSharedLifecycle) {
+                withContext(NonCancellable) {
+                    app.amber.core.automation.display.VirtualDisplayLastFrameCache.captureFromSource(
+                        ownerRun,
+                        activeRun.frameSource,
+                    )
+                    runCatching { virtualOcrEngine?.close() }
+                    VirtualDisplayRunRegistry.unregister(ownerRun, activeRun)
+                    virtualDisplayRunNotifier?.cancel(activeRun)
+                    runCatching { session.close(closeReason) }
+                }
             }
         }
     }

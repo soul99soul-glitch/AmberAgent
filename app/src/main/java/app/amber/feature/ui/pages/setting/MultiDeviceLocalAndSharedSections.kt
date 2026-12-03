@@ -1,0 +1,947 @@
+package app.amber.feature.ui.pages.setting
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.text.format.DateUtils
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import app.amber.agent.BuildConfig
+import app.amber.agent.Screen
+import app.amber.core.automation.AmberAccessibilityService
+import app.amber.core.automation.display.EmbeddedAdbDisplayBridge
+import app.amber.core.automation.display.ShizukuDisplayBridge
+import app.amber.core.automation.display.VirtualDisplayCompatibility
+import app.amber.core.automation.display.VirtualDisplayProbeStore
+import app.amber.core.automation.display.VirtualDisplayRunRegistry
+import app.amber.core.automation.display.isPhoneUseVirtualDisplayEnabled
+import app.amber.feature.macgateway.CloudDeviceToolConnectionState
+import app.amber.feature.macgateway.ConversationHandoffCreateRequest
+import app.amber.feature.macgateway.CrossDeviceActivityItem
+import app.amber.feature.macgateway.CrossDeviceFeatureAvailability
+import app.amber.feature.macgateway.CrossDeviceWave2Contract
+import app.amber.feature.macgateway.DeviceCapabilitiesSnapshot
+import app.amber.feature.macgateway.DeviceScreenPeekRequest
+import app.amber.feature.macgateway.DeviceToolConsentState
+import app.amber.feature.macgateway.DeviceToolContract
+import app.amber.feature.macgateway.GatewayEndpointRole
+import app.amber.feature.macgateway.MacGatewayException
+import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.macgateway.RelayContract
+import app.amber.feature.macgateway.RelayItemCreateRequest
+import app.amber.feature.ui.components.ai.VirtualDisplayOperationPreviewThumbnail
+import app.amber.feature.ui.components.ui.Switch
+import app.amber.feature.ui.components.ui.workspaceColors
+import app.amber.feature.ui.context.LocalNavController
+import com.composables.icons.lucide.ChevronDown
+import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.ChevronUp
+import com.composables.icons.lucide.Cloud
+import com.composables.icons.lucide.Laptop
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Smartphone
+import java.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.koin.compose.koinInject
+
+@Composable
+internal fun CollapsibleSettingsCard(
+    title: String,
+    badge: String? = null,
+    defaultExpanded: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val workspace = workspaceColors()
+    var expanded by rememberSaveable(title) { mutableStateOf(defaultExpanded) }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = workspace.paper,
+        border = BorderStroke(1.dp, workspace.hairline),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = workspace.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!badge.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = workspace.row,
+                    ) {
+                        Text(
+                            text = badge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = workspace.muted,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Lucide.ChevronUp else Lucide.ChevronDown,
+                    contentDescription = if (expanded) "收起" else "展开",
+                    tint = workspace.muted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    ExperimentDivider(startPadding = 0.dp)
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SingleRowConnectionStatusCard(
+    title: String,
+    statusText: String,
+    connected: Boolean,
+    actionLabel: String,
+    actionDanger: Boolean = false,
+    busy: Boolean = false,
+    onAction: () -> Unit,
+) {
+    val workspace = workspaceColors()
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = workspace.paper,
+        border = BorderStroke(1.dp, workspace.hairline),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(if (connected) Color(0xFF2FA866) else workspace.faint),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    color = workspace.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = workspace.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            ExperimentActionButton(
+                text = actionLabel,
+                enabled = !busy,
+                primary = !actionDanger,
+                danger = actionDanger,
+                onClick = onAction,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun OnlineDevicesListCard(
+    repository: MacGatewayRepository,
+    state: MacGatewayRepository.State,
+    features: CrossDeviceFeatureAvailability,
+    onNotice: (text: String, isError: Boolean, retry: (() -> Unit)?) -> Unit,
+) {
+    val connection = state.connection
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val workspace = workspaceColors()
+    val loopState by repository.deviceToolLoopState.collectAsStateWithLifecycle()
+    var devices by remember(connection?.gatewayId, state.generation) {
+        mutableStateOf(loopState.pairedDevices)
+    }
+    var expandedDeviceId by remember(connection?.gatewayId) { mutableStateOf<String?>(null) }
+    var busyDeviceId by remember { mutableStateOf<String?>(null) }
+    var fileTargetDevice by remember { mutableStateOf<DeviceCapabilitiesSnapshot?>(null) }
+    var screenPreviewDialog by remember { mutableStateOf<Pair<String, ImageBitmap>?>(null) }
+
+    LaunchedEffect(loopState.pairedDevices) {
+        if (loopState.pairedDevices.isNotEmpty()) {
+            devices = loopState.pairedDevices
+        }
+    }
+    LaunchedEffect(connection?.gatewayId, state.generation, state.reachable) {
+        if (connection == null || state.reachable == false) return@LaunchedEffect
+        runCatching {
+            val loaded = repository.listPairedDeviceCapabilities(state.generation)
+            if (loaded.isNotEmpty()) devices = loaded
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val target = fileTargetDevice
+        fileTargetDevice = null
+        if (uri == null || target == null) return@rememberLauncherForActivityResult
+        busyDeviceId = target.deviceId
+        scope.launch {
+            try {
+                val (bytes, fileName, mimeType) = withContext(Dispatchers.IO) {
+                    val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                    val displayName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    } ?: "file"
+                    val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("无法读取所选文件")
+                    require(raw.size <= RelayContract.MAX_DECODED_BYTES) { "文件超过 8 MB 大小限制" }
+                    Triple(raw, displayName, mime)
+                }
+                val kind = if (mimeType.startsWith("image/", true)) RelayContract.KIND_IMAGE else RelayContract.KIND_FILE
+                repository.createRelayItem(
+                    RelayItemCreateRequest(
+                        kind = kind,
+                        targetDeviceId = target.deviceId,
+                        mimeType = mimeType,
+                        filename = fileName,
+                        dataBase64 = Base64.getEncoder().encodeToString(bytes),
+                    ),
+                    expectedGeneration = state.generation,
+                )
+                onNotice("已将「$fileName」发往 ${target.deviceName.ifBlank { "目标设备" }}", false, null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onNotice(error.describe(context), true, null)
+            } finally {
+                busyDeviceId = null
+            }
+        }
+    }
+
+    ExperimentSectionCard(title = "在线设备") {
+        if (connection == null) {
+            Text(
+                text = "连接后可查看已配对设备并远程看屏、发文件或接力对话。",
+                style = MaterialTheme.typography.bodySmall,
+                color = workspace.muted,
+            )
+            return@ExperimentSectionCard
+        }
+        val visibleDevices = devices.filterNot { it.deviceId == connection.deviceId }
+        if (visibleDevices.isEmpty()) {
+            Text(
+                text = "暂未发现其他在线设备。",
+                style = MaterialTheme.typography.bodySmall,
+                color = workspace.muted,
+            )
+        } else {
+            visibleDevices.forEachIndexed { idx, device ->
+                if (idx > 0) ExperimentDivider(startPadding = 0.dp)
+                val isExpanded = expandedDeviceId == device.deviceId
+                val busy = busyDeviceId == device.deviceId
+                val displayName = device.deviceName.ifBlank {
+                    CrossDeviceWave2Contract.formatPlatformLabel(device.platform)
+                }
+                val platformIcon = when (device.platform.lowercase()) {
+                    "macos", "mac" -> Lucide.Laptop
+                    "cloud" -> Lucide.Cloud
+                    else -> Lucide.Smartphone
+                }
+                val lastActiveText = remember(device.updatedAtMs) {
+                    if (device.updatedAtMs > 0L) {
+                        DateUtils.getRelativeTimeSpanString(
+                            minOf(device.updatedAtMs, System.currentTimeMillis()),
+                            System.currentTimeMillis(),
+                            DateUtils.MINUTE_IN_MILLIS,
+                        ).toString()
+                    } else ""
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                expandedDeviceId = if (isExpanded) null else device.deviceId
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = platformIcon,
+                            contentDescription = null,
+                            tint = if (device.live) workspace.ink else workspace.muted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = displayName,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = workspace.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = listOfNotNull(
+                                    if (device.live) "在线" else "离线",
+                                    lastActiveText.takeIf { it.isNotBlank() },
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = workspace.muted,
+                            )
+                        }
+                        Icon(
+                            imageVector = if (isExpanded) Lucide.ChevronUp else Lucide.ChevronDown,
+                            contentDescription = null,
+                            tint = workspace.faint,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    AnimatedVisibility(visible = isExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val capLabels = humanDeviceCapabilityLabels(device.tools)
+                            if (capLabels.isNotEmpty()) {
+                                Text(
+                                    text = "支持能力：${capLabels.joinToString("、")}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = workspace.muted,
+                                )
+                            }
+                            val supportsScreen = features.screenPeekSupported &&
+                                device.live &&
+                                device.tools.any {
+                                    it == DeviceToolContract.TOOL_SCREEN_SNAPSHOT ||
+                                        it == DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT
+                                }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (supportsScreen) {
+                                    ExperimentActionButton("看屏幕", enabled = !busy, primary = true) {
+                                        fun performPeek() {
+                                            busyDeviceId = device.deviceId
+                                            scope.launch {
+                                                try {
+                                                    val resp = repository.screenPeek(
+                                                        DeviceScreenPeekRequest(
+                                                            deviceId = device.deviceId,
+                                                            maxEdgePx = 1280,
+                                                            uploadToRelay = true,
+                                                        ),
+                                                        expectedGeneration = state.generation,
+                                                    )
+                                                    val bytes = when {
+                                                        !resp.relayId.isNullOrBlank() -> {
+                                                            val detail = repository.getRelayItem(resp.relayId, state.generation)
+                                                            detail.dataBase64?.let(RelayContract::decodeBase64Capped)
+                                                        }
+                                                        !resp.dataBase64.isNullOrBlank() ->
+                                                            RelayContract.decodeBase64Capped(resp.dataBase64)
+                                                        else -> null
+                                                    }
+                                                    val bmp = bytes?.let {
+                                                        withContext(Dispatchers.Default) {
+                                                            BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap()
+                                                        }
+                                                    }
+                                                    if (bmp != null) {
+                                                        screenPreviewDialog = displayName to bmp
+                                                    } else {
+                                                        onNotice("未能获取对方屏幕画面，请稍后重试", true, ::performPeek)
+                                                    }
+                                                } catch (cancelled: CancellationException) {
+                                                    throw cancelled
+                                                } catch (_: MacGatewayException.NotFound) {
+                                                    // 404 degradation: button hides automatically, no error shown.
+                                                } catch (error: Exception) {
+                                                    onNotice(error.describe(context), true, ::performPeek)
+                                                } finally {
+                                                    busyDeviceId = null
+                                                }
+                                            }
+                                        }
+                                        performPeek()
+                                    }
+                                }
+                                if (features.relaySupported) {
+                                    ExperimentActionButton("发文件", enabled = !busy) {
+                                        fileTargetDevice = device
+                                        filePicker.launch(arrayOf("*/*"))
+                                    }
+                                }
+                                if (features.handoffsSupported) {
+                                    ExperimentActionButton("接力到这台", enabled = !busy) {
+                                        fun performHandoff() {
+                                            busyDeviceId = device.deviceId
+                                            scope.launch {
+                                                try {
+                                                    repository.createHandoff(
+                                                        ConversationHandoffCreateRequest(
+                                                            targetDeviceId = device.deviceId,
+                                                            sourceDeviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android",
+                                                            title = "跨设备接力",
+                                                            summary = "从手机发起的跨设备对话接力",
+                                                        ),
+                                                        expectedGeneration = state.generation,
+                                                    )
+                                                    onNotice("已向 $displayName 发起对话接力", false, null)
+                                                } catch (cancelled: CancellationException) {
+                                                    throw cancelled
+                                                } catch (_: MacGatewayException.NotFound) {
+                                                    // 404 degradation: hide button quietly.
+                                                } catch (error: Exception) {
+                                                    onNotice(error.describe(context), true, ::performHandoff)
+                                                } finally {
+                                                    busyDeviceId = null
+                                                }
+                                            }
+                                        }
+                                        performHandoff()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    screenPreviewDialog?.let { (name, bitmap) ->
+        AlertDialog(
+            onDismissRequest = { screenPreviewDialog = null },
+            title = { Text("${name}的屏幕画面") },
+            text = {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = "${name}的屏幕画面",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { screenPreviewDialog = null }) { Text("关闭") }
+            },
+        )
+    }
+}
+
+@Composable
+internal fun RecentCrossDeviceActivitiesCard(
+    activities: List<CrossDeviceActivityItem>,
+) {
+    val workspace = workspaceColors()
+    val shown = activities.take(5)
+    CollapsibleSettingsCard(
+        title = "最近跨设备活动",
+        badge = shown.size.takeIf { it > 0 }?.toString(),
+        defaultExpanded = false,
+    ) {
+        if (shown.isEmpty()) {
+            Text(
+                text = "最近暂无跨设备审批、接力、快传或调用记录。",
+                style = MaterialTheme.typography.bodySmall,
+                color = workspace.muted,
+            )
+        } else {
+            shown.forEachIndexed { idx, item ->
+                if (idx > 0) ExperimentDivider(startPadding = 0.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = workspace.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${item.sourceLabel} · ${item.subtitle}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = workspace.muted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = item.statusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = workspace.faint,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 「本机」tab inside 「设置 › Amber 多终端」 (contract §1 & virtual screen ①):
+ * 1. Single-row status card
+ * 2. Embedded live virtual screen card (<= 5 fps preview + auto-refreshing status)
+ * 3. Merged local capability permission toggles (runtime permission check + revert on deny)
+ * 4. Collapsed recent cross-device activities (<= 5)
+ * 5. Collapsed advanced options
+ */
+@Composable
+internal fun LocalDeviceMultiDeviceTab(
+    repository: MacGatewayRepository,
+    cloudState: MacGatewayRepository.State,
+    onSwitchToCloudTab: () -> Unit,
+) {
+    val context = LocalContext.current
+    val navController = LocalNavController.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val workspace = workspaceColors()
+
+    val consent by repository.deviceToolConsent.collectAsStateWithLifecycle()
+    val loopState by repository.deviceToolLoopState.collectAsStateWithLifecycle()
+    val recentActivities by repository.recentCrossDeviceActivities.collectAsStateWithLifecycle()
+    val activeRuns by VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
+    val activeService by AmberAccessibilityService.connectedService.collectAsStateWithLifecycle()
+    val probeStore = koinInject<VirtualDisplayProbeStore>()
+    val adbBridge = koinInject<EmbeddedAdbDisplayBridge>()
+    val shizukuBridge = koinInject<ShizukuDisplayBridge>()
+    val adbReady by adbBridge.ready.collectAsStateWithLifecycle()
+
+    // Auto-refresh virtual screen readiness & status every 2s while visible (never stuck on ON_RESUME).
+    var refreshTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(lifecycleOwner, adbReady, activeRuns.size) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                refreshTick++
+                delay(2_000L)
+            }
+        }
+    }
+
+    val compatibility = remember(refreshTick) { probeStore.compatibility() }
+    val virtualDisplayEnabled = remember(refreshTick) { isPhoneUseVirtualDisplayEnabled(context) }
+    val accessibilityReady = activeService != null
+    val bridgeReady = remember(refreshTick, adbReady) { adbReady || shizukuBridge.hasShizukuPermission() }
+    val virtualDisplayReady = BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED &&
+        compatibility == VirtualDisplayCompatibility.VERIFIED &&
+        virtualDisplayEnabled &&
+        accessibilityReady &&
+        bridgeReady
+
+    var busy by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    fun updateConsent(transform: (DeviceToolConsentState) -> DeviceToolConsentState) {
+        if (busy) return
+        busy = true
+        feedback = null
+        scope.launch {
+            try {
+                repository.updateDeviceToolConsent(transform)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                feedback = "设置保存失败，请重试" to true
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_IMAGES
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            updateConsent { it.copy(enabled = true, mediaBridge = true) }
+        } else {
+            // Contract §1 (iOS F-09): revert toggle back to OFF and explain why when denied.
+            updateConsent { it.copy(mediaBridge = false) }
+            feedback = "未授予相册读取权限，已关闭「相册与截图」授权" to true
+        }
+    }
+
+    val cloudConnected = cloudState.connection != null
+    val collabStatusText = when {
+        !cloudConnected -> "尚未连接 Amber 云端"
+        !consent.enabled -> "已关闭，其他设备无法调用本机"
+        loopState.connectionState == CloudDeviceToolConnectionState.LIVE -> "在线待命，可被其他设备调用"
+        loopState.connectionState == CloudDeviceToolConnectionState.CONNECTING -> "正在连接协同通道…"
+        loopState.connectionState == CloudDeviceToolConnectionState.OFFLINE -> "等待网络恢复"
+        else -> "已开启"
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        feedback?.let { (message, isError) ->
+            item("local_feedback") {
+                ExperimentNote(text = message, error = isError)
+            }
+        }
+
+        // 1. Single-row Status Card
+        item("local_status") {
+            SingleRowConnectionStatusCard(
+                title = Build.MODEL?.takeIf { it.isNotBlank() } ?: "本机 Android",
+                statusText = collabStatusText,
+                connected = cloudConnected && consent.enabled &&
+                    loopState.connectionState == CloudDeviceToolConnectionState.LIVE,
+                actionLabel = when {
+                    !cloudConnected -> "连接云端"
+                    consent.enabled -> "关闭协同"
+                    else -> "开启协同"
+                },
+                actionDanger = cloudConnected && consent.enabled,
+                busy = busy,
+                onAction = {
+                    if (!cloudConnected) {
+                        onSwitchToCloudTab()
+                    } else {
+                        updateConsent { it.copy(enabled = !it.enabled) }
+                    }
+                },
+            )
+        }
+
+        // 2. Virtual Screen Live Preview Card (Brief ①: <= 5 fps preview + auto-refreshing status)
+        item("local_virtual_screen") {
+            val activeRun = activeRuns.values.firstOrNull()
+            val vdStatusSummary = when {
+                activeRun != null -> "运行中 · ${activeRun.packageName}"
+                virtualDisplayReady -> "已就绪，Agent 或其他设备可随时使用"
+                !BuildConfig.PHONE_USE_VIRTUAL_DISPLAY_ALLOWED -> "当前版本不支持虚拟屏"
+                !accessibilityReady -> "需要开启无障碍服务"
+                !bridgeReady -> "需要连接无线调试或 Shizuku"
+                compatibility != VirtualDisplayCompatibility.VERIFIED -> "尚未完成虚拟屏自检"
+                !virtualDisplayEnabled -> "虚拟屏开关未开启"
+                else -> "准备中"
+            }
+            ExperimentSectionCard(title = "本机虚拟屏") {
+                ExperimentStatusRow("当前状态", vdStatusSummary)
+                if (activeRun != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(210.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { navController.navigate(Screen.PhoneUseLive(activeRun.runId)) },
+                    ) {
+                        VirtualDisplayOperationPreviewThumbnail(
+                            activeRun = activeRun,
+                            badgeText = "实时画面 · 点击全屏",
+                        )
+                    }
+                    ExperimentActionRow {
+                        ExperimentActionButton("全屏查看", enabled = true, primary = true) {
+                            navController.navigate(Screen.PhoneUseLive(activeRun.runId))
+                        }
+                        ExperimentActionButton("停止虚拟屏", enabled = true, danger = true) {
+                            scope.launch { activeRun.emergencyStop() }
+                        }
+                    }
+                } else {
+                    ExperimentActionRow {
+                        ExperimentActionButton("虚拟屏设置", enabled = true, primary = !virtualDisplayReady) {
+                            navController.navigate(Screen.SettingPhoneUseDisplay)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Merged Local Permission Toggles Card (Contract §1)
+        item("local_permissions") {
+            ExperimentSectionCard(title = "允许其他设备调用本机") {
+                Text(
+                    text = "选择这台手机允许 Mac、iPhone 或云端使用的能力。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = workspace.muted,
+                )
+                LocalCapabilitySwitchRow(
+                    title = "设备状态",
+                    subtitle = "电量、网络与锁屏状态",
+                    checked = consent.enabled && consent.deviceStatus,
+                    enabled = !busy && cloudConnected,
+                    onCheckedChange = { checked ->
+                        updateConsent { it.copy(enabled = it.enabled || checked, deviceStatus = checked) }
+                    },
+                )
+                ExperimentDivider(startPadding = 0.dp)
+                LocalCapabilitySwitchRow(
+                    title = "剪贴板互通",
+                    subtitle = "读取或写入本机剪贴板文字",
+                    checked = consent.enabled && consent.clipboard,
+                    enabled = !busy && cloudConnected,
+                    onCheckedChange = { checked ->
+                        updateConsent { it.copy(enabled = it.enabled || checked, clipboard = checked) }
+                    },
+                )
+                ExperimentDivider(startPadding = 0.dp)
+                LocalCapabilitySwitchRow(
+                    title = "相册与截图",
+                    subtitle = "查找和读取本机最近的照片与截图",
+                    checked = consent.enabled && consent.mediaBridge,
+                    enabled = !busy && cloudConnected,
+                    onCheckedChange = { checked ->
+                        if (checked) {
+                            val hasPerm = ContextCompat.checkSelfPermission(context, mediaPermission) ==
+                                PackageManager.PERMISSION_GRANTED
+                            if (hasPerm) {
+                                updateConsent { it.copy(enabled = true, mediaBridge = true) }
+                            } else {
+                                mediaPermissionLauncher.launch(mediaPermission)
+                            }
+                        } else {
+                            updateConsent { it.copy(mediaBridge = false) }
+                        }
+                    },
+                )
+                ExperimentDivider(startPadding = 0.dp)
+                LocalCapabilitySwitchRow(
+                    title = "虚拟屏协助",
+                    subtitle = "查看虚拟屏画面并在允许的应用内协助操作",
+                    checked = consent.enabled && consent.virtualScreen,
+                    enabled = !busy && cloudConnected,
+                    onCheckedChange = { checked ->
+                        if (checked && !virtualDisplayReady) {
+                            // Contract §1: revert OFF when system requirement is unmet and explain why.
+                            updateConsent { it.copy(virtualScreen = false) }
+                            feedback = when {
+                                !accessibilityReady -> "请先在系统设置中开启 Amber 无障碍服务，再开启虚拟屏协助" to true
+                                !bridgeReady -> "请先在「虚拟屏设置」中连接无线调试后再开启" to true
+                                else -> "请先在「虚拟屏设置」中完成自检并开启虚拟屏" to true
+                            }
+                        } else {
+                            updateConsent { it.copy(enabled = it.enabled || checked, virtualScreen = checked) }
+                        }
+                    },
+                )
+            }
+        }
+
+        // 4. Recent Cross-Device Activity (collapsed by default)
+        item("local_recent") {
+            RecentCrossDeviceActivitiesCard(activities = recentActivities)
+        }
+
+        // 5. Advanced (collapsed by default)
+        item("local_advanced") {
+            CollapsibleSettingsCard(title = "高级", defaultExpanded = false) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clickable { navController.navigate(Screen.SettingAgentPermissions) }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "权限与连接器总览",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = workspace.ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = Lucide.ChevronRight,
+                        contentDescription = null,
+                        tint = workspace.faint,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                ExperimentDivider(startPadding = 0.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clickable { navController.navigate(Screen.SettingPhoneUseDisplay) }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "虚拟屏与无线调试详细设置",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = workspace.ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = Lucide.ChevronRight,
+                        contentDescription = null,
+                        tint = workspace.faint,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                if (!accessibilityReady) {
+                    ExperimentDivider(startPadding = 0.dp)
+                    ExperimentActionButton("前往系统无障碍设置", enabled = true) {
+                        context.startActivity(
+                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalCapabilitySwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val workspace = workspaceColors()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = workspace.ink,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = workspace.muted,
+            )
+        }
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+        )
+    }
+}
+
+private fun humanDeviceCapabilityLabels(tools: List<String>): List<String> {
+    val labels = linkedSetOf<String>()
+    tools.forEach { tool ->
+        when {
+            tool == DeviceToolContract.TOOL_SCREEN_SNAPSHOT ||
+                tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT -> labels += "看屏幕"
+            tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> labels += "虚拟屏协助"
+            tool.contains("clipboard") -> labels += "剪贴板"
+            tool.contains("media") -> labels += "相册与文件"
+            tool == DeviceToolContract.TOOL_DEVICE_STATUS -> labels += "设备状态"
+            tool.startsWith("mac_") -> labels += "Mac 远程执行"
+        }
+    }
+    return labels.toList()
+}
