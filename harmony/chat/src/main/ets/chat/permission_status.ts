@@ -478,6 +478,8 @@ export const AGENT_PERMISSION_CAPABILITIES: AgentPermissionCapability[] = [
     description: '在已配对设备间发送接力内容并查询在线设备能力。',
     risk: 'Normal',
     toolNames: [
+      'device_list', 'device_call', 'device_screen_snapshot', 'device_send_file',
+      'handoff_to_device', 'delegate_to', 'relay_send_file', 'relay_receive_item',
       'amber_drop_send', 'amber_drop_inbox', 'cross_device_list',
       'device_status', 'device_media_search', 'device_media_latest', 'device_media_read',
     ],

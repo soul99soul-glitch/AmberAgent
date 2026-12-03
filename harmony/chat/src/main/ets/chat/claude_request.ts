@@ -14,9 +14,10 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
-  UIMessage, UIMessagePart, UIMessagePartImage, UIMessagePartReasoning, UIMessagePartTool,
+  UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage, UIMessagePartReasoning, UIMessagePartTool,
 } from './message.ts';
 import { isValidToUpload, toolInputAsJson, CLAUDE_REDACTED_THINKING_METADATA_KEY } from './message.ts';
+import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
 import type { TextGenerationParams } from './provider_model.ts';
 import { reasoningLevelIsEnabled, reasoningLevelEffort } from './provider_model.ts';
 import type { ProviderSettingClaude } from './provider_settings.ts';
@@ -65,6 +66,9 @@ export const toClaudeContentBlock = (
 ): JsonObject | null => {
   if (part.type === 'text') {
     return { type: 'text', text: part.text };
+  }
+  if (part.type === 'crossDeviceCard') {
+    return { type: 'text', text: formatCrossDeviceCardForModel(part as UIMessagePartCrossDeviceCard) };
   }
   if (part.type === 'image') {
     const encoded: ClaudeEncodedImage = encodeImage((part as UIMessagePartImage).url);

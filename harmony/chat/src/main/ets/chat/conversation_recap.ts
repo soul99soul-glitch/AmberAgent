@@ -38,6 +38,7 @@ const partText = (part: UIMessagePart): string => {
     case 'image': return '[图片]';
     case 'document': return `[文件: ${part.fileName}]`;
     case 'mini_app': return `[交互成果: ${part.title}]`;
+    case 'crossDeviceCard': return `[跨设备卡片: ${part.title}]`;
     default: return '';
   }
 };

@@ -16,9 +16,10 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
-  UIMessage, UIMessagePart, UIMessagePartImage, UIMessagePartReasoning, UIMessagePartTool,
+  UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage, UIMessagePartReasoning, UIMessagePartTool,
 } from './message.ts';
 import { isValidToUpload, isToolExecuted } from './message.ts';
+import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
 import type {
   ChatModel, CustomBody, ProviderSettingOpenAI, ReasoningLevel, TextGenerationParams,
 } from './provider_model.ts';
@@ -149,6 +150,8 @@ const buildNonAssistantMessageJson = (message: UIMessage, encodeImage: ImageEnco
     for (const part of message.parts) {
       if (part.type === 'text') {
         content.push({ type: 'text', text: part.text });
+      } else if (part.type === 'crossDeviceCard') {
+        content.push({ type: 'text', text: formatCrossDeviceCardForModel(part as UIMessagePartCrossDeviceCard) });
       } else if (part.type === 'image') {
         content.push({
           type: 'image_url',
@@ -174,6 +177,7 @@ const buildAssistantMessageJson = (
   const hasUsableContent = contentParts.some((part: UIMessagePart): boolean => {
     if (part.type === 'text') return part.text.trim().length > 0;
     if (part.type === 'image') return part.url.trim().length > 0;
+    if (part.type === 'crossDeviceCard') return true;
     return false;
   });
   const hasReasoning = reasoningPart !== null && reasoningPart.reasoning.trim().length > 0;
@@ -199,6 +203,8 @@ const buildAssistantMessageJson = (
     for (const part of contentParts) {
       if (part.type === 'text') {
         content.push({ type: 'text', text: part.text });
+      } else if (part.type === 'crossDeviceCard') {
+        content.push({ type: 'text', text: formatCrossDeviceCardForModel(part as UIMessagePartCrossDeviceCard) });
       } else if (part.type === 'image') {
         content.push({
           type: 'image_url',
@@ -266,7 +272,7 @@ export const buildMessages = (
           if (r !== undefined) buf.reasoning = r;
         }
         group.parts
-          .filter((p: UIMessagePart): boolean => p.type === 'text' || p.type === 'image')
+          .filter((p: UIMessagePart): boolean => p.type === 'text' || p.type === 'image' || p.type === 'crossDeviceCard')
           .forEach((p: UIMessagePart): void => { buf.content.push(p); });
       } else {
         const assistantMessage = buildAssistantMessageJson(

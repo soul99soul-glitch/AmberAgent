@@ -12,10 +12,11 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
-  MessageRole, UIMessage, UIMessagePart, UIMessagePartImage, UIMessagePartReasoning,
+  MessageRole, UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage, UIMessagePartReasoning,
   UIMessagePartTool, UIMessagePartText,
 } from './message.ts';
 import { isValidToUpload } from './message.ts';
+import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
 import type {
   ChatModel, CustomBody, ProviderSettingOpenAI, ReasoningLevel, TextGenerationParams,
 } from './provider_model.ts';
@@ -106,7 +107,7 @@ export interface BuildResponsesRequestOpts {
 // ===== helpers =====
 
 const isOnlyTextParts = (parts: UIMessagePart[]): boolean => {
-  const gonnaSend = parts.filter((p: UIMessagePart): boolean => p.type === 'text' || p.type === 'image');
+  const gonnaSend = parts.filter((p: UIMessagePart): boolean => p.type === 'text' || p.type === 'image' || p.type === 'crossDeviceCard');
   const texts = parts.filter((p: UIMessagePart): boolean => p.type === 'text');
   return gonnaSend.length === texts.length && texts.length === 1;
 };
@@ -136,6 +137,11 @@ const addContentItem = (
       content.push({
         type: 'input_text',
         text: part.text,
+      });
+    } else if (part.type === 'crossDeviceCard') {
+      content.push({
+        type: 'input_text',
+        text: formatCrossDeviceCardForModel(part as UIMessagePartCrossDeviceCard),
       });
     } else if (part.type === 'image') {
       const img = part as UIMessagePartImage;

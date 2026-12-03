@@ -242,6 +242,14 @@ export const groupMessageParts = (parts: UIMessagePart[]): MessagePartBlock[] =>
     } else if (part.type === 'tool') {
       flushText();
       currentThinkingSteps.push({ kind: 'tool', tool: part });
+      // 工具输出里携带的 crossDeviceCard 直接提升为独立 ContentBlock，确保在主对话流直接呈现
+      for (let oi: number = 0; oi < part.output.length; oi++) {
+        const outPart: UIMessagePart = part.output[oi];
+        if (outPart.type === 'crossDeviceCard') {
+          flushThinkingSteps();
+          result.push({ kind: 'content', part: outPart, index: index * 1000 + oi + 1 });
+        }
+      }
     } else if (part.type === 'text') {
       flushThinkingSteps();
       if (pendingText === null) {

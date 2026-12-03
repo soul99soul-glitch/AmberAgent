@@ -18,9 +18,10 @@
 
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
-  UIMessage, UIMessagePart, UIMessagePartImage, UIMessagePartTool,
+  UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage, UIMessagePartTool,
 } from './message.ts';
 import { isValidToUpload, toolInputAsJson } from './message.ts';
+import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
 import type { MessageRole } from './message.ts';
 import type { TextGenerationParams } from './provider_model.ts';
 import { reasoningLevelBudgetTokens } from './provider_model.ts';
@@ -144,6 +145,9 @@ export const toGooglePart = (
 ): JsonObject | null => {
   if (part.type === 'text') {
     return { text: part.text };
+  }
+  if (part.type === 'crossDeviceCard') {
+    return { text: formatCrossDeviceCardForModel(part as UIMessagePartCrossDeviceCard) };
   }
   if (part.type === 'image') {
     // getOrThrow 语义:失败即抛

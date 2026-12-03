@@ -5,11 +5,13 @@
 //   #5 PersonalTodo + Memory + /v2/rules + /v2/soul 统一同步协调
 //   #7 远程看屏（Android 虚拟屏截图预览）+ 一键对话接力（Conversation Handoff）
 
-import { batteryInfo } from '@kit.BasicServicesKit';
+import { batteryInfo, deviceInfo } from '@kit.BasicServicesKit';
 import { connection } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
+import { fileIo } from '@kit.CoreFileKit';
+import type { common } from '@kit.AbilityKit';
 import type {
   KeyValueStore,
   RemoteGatewaySlot,
@@ -31,6 +33,11 @@ import type {
   ConversationHandoffItem,
   ConversationHandoffListResponse,
   AmberRelayItemDetail,
+  AmberRelayItemMeta,
+  CrossDeviceApiFeature,
+  CrossDeviceApiSupportState,
+  CrossDeviceInboxResponse,
+  CrossDeviceCallReceipt,
 } from '@amber/chat-domain';
 import {
   isPendingApprovalExpired,
@@ -47,6 +54,10 @@ import {
   mergePersonalTodosLww,
   formatUnifiedSyncHumanSummary,
   pickLatestIncomingHandoff,
+  defaultCrossDeviceApiSupport,
+  markCrossDeviceFeatureUnsupported,
+  isCrossDeviceEndpointUnsupportedStatus,
+  newId,
 } from '@amber/chat-domain';
 import { getChatKvStore } from '../di/AppContainer.ets';
 import { getPersonalTodoStore } from './PersonalTodoRuntime.ets';
@@ -71,10 +82,61 @@ const TODO_SYNC_BATCH_ITEMS: number = 80;
 
 export const APP_STORAGE_UNIFIED_SYNC_SUMMARY: string = 'crossDeviceUnifiedSyncSummary';
 export const APP_STORAGE_UNIFIED_SYNC_TIME_MS: string = 'crossDeviceUnifiedSyncTimeMs';
+export const APP_STORAGE_XDEV_API_INBOX_SUPPORTED: string = 'xdevApiInboxSupported';
+export const APP_STORAGE_XDEV_API_CALLS_SUPPORTED: string = 'xdevApiCallsSupported';
+export const APP_STORAGE_XDEV_API_PEEK_SUPPORTED: string = 'xdevApiPeekSupported';
+export const APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED: string = 'xdevApiHandoffSupported';
+export const APP_STORAGE_XDEV_API_RELAY_SUPPORTED: string = 'xdevApiRelaySupported';
+
+let apiSupportState: CrossDeviceApiSupportState = defaultCrossDeviceApiSupport();
+let apiSupportGatewayKey: string = '';
+
+const publishApiSupportToAppStorage = (): void => {
+  try {
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_INBOX_SUPPORTED, apiSupportState.inbox);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_CALLS_SUPPORTED, apiSupportState.deviceCalls);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_PEEK_SUPPORTED, apiSupportState.screenPeek);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED, apiSupportState.handoff);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_RELAY_SUPPORTED, apiSupportState.relay);
+  } catch (_e) {
+    // 非 UI 环境忽略
+  }
+};
+
+export const getCrossDeviceApiSupport = (): CrossDeviceApiSupportState => ({
+  inbox: apiSupportState.inbox,
+  deviceCalls: apiSupportState.deviceCalls,
+  screenPeek: apiSupportState.screenPeek,
+  handoff: apiSupportState.handoff,
+  relay: apiSupportState.relay,
+});
+
+export const resetCrossDeviceApiSupport = (gatewayKey: string = ''): void => {
+  apiSupportGatewayKey = gatewayKey;
+  apiSupportState = defaultCrossDeviceApiSupport();
+  publishApiSupportToAppStorage();
+};
+
+const syncApiSupportGatewayKey = (conn: MacGatewayConnection | null): void => {
+  const nextKey: string = conn !== null ? `${conn.gatewayId}:${conn.deviceId}` : '';
+  if (nextKey !== apiSupportGatewayKey) {
+    resetCrossDeviceApiSupport(nextKey);
+  }
+};
+
+export const markCrossDeviceApiFeatureUnsupported = (feature: CrossDeviceApiFeature): void => {
+  apiSupportState = markCrossDeviceFeatureUnsupported(apiSupportState, feature);
+  publishApiSupportToAppStorage();
+};
+
+export const localHarmonyDeviceName = (): string => {
+  const name: string = (deviceInfo.marketName ?? '').trim();
+  return name.length > 0 ? name : '鸿蒙设备';
+};
 
 const isUnsupportedStatus = (err: Error): boolean =>
   err instanceof MacGatewayError
-  && (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501);
+  && isCrossDeviceEndpointUnsupportedStatus(err.statusCode ?? 0);
 
 const isUnauthorizedError = (err: Error): boolean =>
   err instanceof MacGatewayError && (err.kind === 'unauthorized' || err.statusCode === 401);
@@ -141,11 +203,12 @@ export const resolveCrossDeviceApproval = async (
   reason?: string,
   kv?: KeyValueStore,
   byVoice: boolean = false,
+  biometricVerified: boolean = false,
 ): Promise<ApprovalResolveResponse> => {
   if (closedApprovals.has(item.id) || isPendingApprovalExpired(item, Date.now())) {
     return { resolved: true, id: item.id, status: 'already_resolved' };
   }
-  const validationError: string | null = validateApprovalResolveAction(item, decision, answer);
+  const validationError: string | null = validateApprovalResolveAction(item, decision, answer, biometricVerified);
   if (validationError !== null) {
     throw new Error(validationError);
   }
@@ -584,8 +647,7 @@ export const sendConversationHandoff = async (
 ): Promise<ConversationHandoffItem> => {
   const store: KeyValueStore = kv ?? getChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
-  const conn: MacGatewayConnection | null = req.host === 'mac' ? cfg.mac
-    : (req.host === 'cloud' ? cfg.cloud : (cfg.cloud ?? cfg.mac));
+  const conn: MacGatewayConnection | null = cfg.cloud ?? cfg.mac;
   if (conn === null) {
     throw new Error('请先在「Amber 多终端」配对云端或 Mac 终端后再使用对话接力');
   }
@@ -597,6 +659,7 @@ export const sendConversationHandoff = async (
       await clearRevokedGatewayPairing(store, conn);
     }
     if (isUnsupportedStatus(err)) {
+      markCrossDeviceApiFeatureUnsupported('handoff');
       throw new Error('当前连接的终端版本暂不支持对话接力，请升级后重试');
     }
     throw err;
@@ -700,10 +763,212 @@ export const dismissIncomingHandoff = async (
   }
 };
 
+export interface CrossDeviceInboxPollResult {
+  now: number;
+  approvals: PendingApprovalItem[];
+  handoffs: ConversationHandoffItem[];
+  relayItems: AmberRelayItemMeta[];
+  callReceipts: CrossDeviceCallReceipt[];
+  usedUnifiedInbox: boolean;
+}
+
+/**
+ * §2.4 跨设备事件汇总拉取：优先调 GET /v2/cross-device/inbox?since=...；
+ * 若旧版云端返回 404，则静默标记 inbox 不支持（不报错）并回退拉取 /v2/approvals/pending 与 /v2/handoff/latest。
+ */
+export const fetchCrossDeviceInbox = async (
+  sinceMs?: number,
+  kv?: KeyValueStore,
+): Promise<CrossDeviceInboxPollResult> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  const primary: MacGatewayConnection | null = cfg.cloud ?? cfg.mac;
+  syncApiSupportGatewayKey(cfg.cloud);
+  if (primary === null) {
+    return { now: 0, approvals: [], handoffs: [], relayItems: [], callReceipts: [], usedUnifiedInbox: false };
+  }
+
+  const selfDeviceIds: string[] = [];
+  if (cfg.cloud !== null && cfg.cloud.deviceId.length > 0) selfDeviceIds.push(cfg.cloud.deviceId);
+  if (cfg.mac !== null && cfg.mac.deviceId.length > 0 && selfDeviceIds.indexOf(cfg.mac.deviceId) < 0) {
+    selfDeviceIds.push(cfg.mac.deviceId);
+  }
+  const dismissed: Set<string> = await loadDismissedHandoffs(store);
+  const nowLocal: number = Date.now();
+  closedApprovals.forEach((until: number, id: string): void => {
+    if (until <= nowLocal) closedApprovals.delete(id);
+  });
+
+  if (cfg.cloud !== null && apiSupportState.inbox) {
+    try {
+      const inbox: CrossDeviceInboxResponse = await MacGatewayClient.of(cfg.cloud).getCrossDeviceInbox(sinceMs, 'cloud');
+      const receivedAt: number = Date.now();
+      const approvals: PendingApprovalItem[] = [];
+      for (let i: number = 0; i < inbox.approvals.length; i++) {
+        const a: PendingApprovalItem = inbox.approvals[i];
+        if (closedApprovals.has(a.id)) continue;
+        a.gatewayId = cfg.cloud.gatewayId;
+        a.pairedDeviceId = cfg.cloud.deviceId;
+        if (a.expiresAtMs !== undefined && inbox.now > 0) {
+          a.localExpiresAtMs = receivedAt + a.expiresAtMs - inbox.now;
+        }
+        if (!isPendingApprovalExpired(a, receivedAt)) approvals.push(a);
+      }
+      const handoffs: ConversationHandoffItem[] = [];
+      for (let i: number = 0; i < inbox.handoffs.length; i++) {
+        const h: ConversationHandoffItem = inbox.handoffs[i];
+        h.gatewayId = cfg.cloud.gatewayId;
+        h.pairedDeviceId = cfg.cloud.deviceId;
+        if (inbox.now > 0) h.localExpiresAtMs = receivedAt + h.expiresAtMs - inbox.now;
+        if (dismissed.has(h.id)) continue;
+        if (receivedAt >= (h.localExpiresAtMs ?? h.expiresAtMs)) continue;
+        if (h.sourceDeviceId.length > 0 && selfDeviceIds.indexOf(h.sourceDeviceId) >= 0) continue;
+        if (h.targetDeviceId !== undefined && selfDeviceIds.indexOf(h.targetDeviceId) < 0) continue;
+        handoffs.push(h);
+      }
+      const relayItems: AmberRelayItemMeta[] = inbox.relayItems.filter(
+        (r: AmberRelayItemMeta): boolean => selfDeviceIds.indexOf(r.sourceDeviceId) < 0,
+      );
+      // 若同时配对了独立 Mac 槽位，补充拉取 Mac 待批项合并
+      if (cfg.mac !== null) {
+        const macOnly: PendingApprovalItem[] = [];
+        try {
+          const macRes = await MacGatewayClient.of(cfg.mac).getPendingApprovals('mac');
+          for (let i: number = 0; i < macRes.items.length; i++) {
+            const m: PendingApprovalItem = macRes.items[i];
+            if (closedApprovals.has(m.id)) continue;
+            m.gatewayId = cfg.mac.gatewayId;
+            m.pairedDeviceId = cfg.mac.deviceId;
+            if (m.expiresAtMs !== undefined && macRes.serverTimeMs > 0) {
+              m.localExpiresAtMs = receivedAt + m.expiresAtMs - macRes.serverTimeMs;
+            }
+            macOnly.push(m);
+          }
+        } catch (_e) {
+          // Mac 离线不阻塞云端 inbox
+        }
+        const mergedApprovals: PendingApprovalItem[] = mergeDualSlotPendingApprovals(approvals, macOnly, receivedAt)
+          .filter((a: PendingApprovalItem): boolean => !closedApprovals.has(a.id));
+        return {
+          now: inbox.now > 0 ? inbox.now : receivedAt,
+          approvals: mergedApprovals,
+          handoffs,
+          relayItems,
+          callReceipts: inbox.callReceipts,
+          usedUnifiedInbox: true,
+        };
+      }
+      return {
+        now: inbox.now > 0 ? inbox.now : receivedAt,
+        approvals,
+        handoffs,
+        relayItems,
+        callReceipts: inbox.callReceipts,
+        usedUnifiedInbox: true,
+      };
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(String(e));
+      if (isUnauthorizedError(err)) {
+        await clearRevokedGatewayPairing(store, cfg.cloud);
+        return { now: 0, approvals: [], handoffs: [], relayItems: [], callReceipts: [], usedUnifiedInbox: false };
+      }
+      if (isUnsupportedStatus(err)) {
+        markCrossDeviceApiFeatureUnsupported('inbox');
+      } else {
+        hilog.warn(DOMAIN, TAG, 'unified inbox fetch skipped: %{public}s', err.message);
+      }
+    }
+  }
+
+  // 404 或仅配 Mac 时的静默降级路径：回退至既有待批 + 接力接口（不报错）
+  const fallback = await Promise.all([
+    fetchDualSlotPendingApprovals(store),
+    fetchLatestIncomingHandoff(store),
+  ]);
+  return {
+    now: Date.now(),
+    approvals: fallback[0],
+    handoffs: fallback[1] !== null ? [fallback[1]] : [],
+    relayItems: [],
+    callReceipts: [],
+    usedUnifiedInbox: false,
+  };
+};
+
 export interface RemoteScreenPeekResult {
-  status: 'ok' | 'unpaired' | 'no_android_online' | 'error';
+  status: 'ok' | 'unpaired' | 'no_device_online' | 'no_android_online' | 'unsupported' | 'error';
   message: string;
+  deviceId?: string;
+  deviceName?: string;
+  relayId?: string;
+  imageUrl?: string;
   pixelMap?: image.PixelMap;
+}
+
+const extensionForMime = (mime: string, fallbackName: string = ''): string => {
+  const lower: string = mime.trim().toLowerCase();
+  if (lower === 'image/png') return 'png';
+  if (lower === 'image/webp') return 'webp';
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
+  if (lower === 'application/pdf') return 'pdf';
+  if (lower === 'text/plain') return 'txt';
+  if (lower === 'application/json') return 'json';
+  const dot: number = fallbackName.lastIndexOf('.');
+  if (dot > 0 && dot < fallbackName.length - 1) {
+    const ext: string = fallbackName.substring(dot + 1).replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+    if (ext.length > 0 && ext.length <= 8) return ext;
+  }
+  return 'bin';
+};
+
+const sanitizeLocalFilename = (name: string, fallbackExt: string): string => {
+  const clean: string = name.replace(/[\\/:\*\?"<>\|]/g, '_').trim();
+  if (clean.length > 0) return clean.substring(0, 80);
+  return `file_${Date.now()}.${fallbackExt}`;
+};
+
+export const saveBase64MediaToLocalFile = async (
+  base64: string,
+  mime: string,
+  kind: 'image' | 'file',
+  filename?: string,
+  conversationId: string = 'cross_device',
+): Promise<string> => {
+  const ctx: common.UIAbilityContext | undefined = AppStorage.get<common.UIAbilityContext>('abilityContext');
+  if (ctx === undefined || ctx.filesDir.length === 0) {
+    throw new Error('本地存储目录未就绪');
+  }
+  const bytes: Uint8Array = await new util.Base64Helper().decode(base64);
+  if (bytes.byteLength === 0 || bytes.byteLength > AMBER_RELAY_MAX_BYTES) {
+    throw new Error('内容为空或超过 8 MB 大小限制');
+  }
+  const safeConv: string = conversationId.replace(/[^A-Za-z0-9_-]/g, '_').substring(0, 48) || 'cross_device';
+  const folder: string = kind === 'image' ? `chat_images/${safeConv}` : `relay_files/${safeConv}`;
+  const parentDir: string = `${ctx.filesDir}/${kind === 'image' ? 'chat_images' : 'relay_files'}`;
+  const targetDir: string = `${ctx.filesDir}/${folder}`;
+  try { fileIo.mkdirSync(parentDir); } catch (_e) {}
+  try { fileIo.mkdirSync(targetDir); } catch (_e) {}
+  const ext: string = extensionForMime(mime, filename ?? '');
+  const baseName: string = filename !== undefined && filename.trim().length > 0
+    ? `${Date.now()}_${sanitizeLocalFilename(filename, ext)}`
+    : `xdev_${Date.now()}_${newId().substring(0, 8)}.${ext}`;
+  const fullPath: string = `${targetDir}/${baseName}`;
+  const file: fileIo.File = fileIo.openSync(fullPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+  try {
+    const ab: ArrayBuffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer as ArrayBuffer
+      : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    fileIo.writeSync(file.fd, ab);
+  } finally {
+    fileIo.closeSync(file);
+  }
+  return kind === 'image' ? `file://${fullPath}` : fullPath;
+};
+
+export interface RemoteScreenPeekOptions {
+  saveToFile?: boolean;
+  conversationId?: string;
+  decodePixelMap?: boolean;
 }
 
 const decodeScreenPeekImage = async (base64: string, mime: string): Promise<image.PixelMap> => {
@@ -737,29 +1002,32 @@ const decodeScreenPeekImage = async (base64: string, mime: string): Promise<imag
   }
 };
 
-export const requestAndroidRemoteScreenPeek = async (
+export const requestRemoteScreenPeek = async (
+  targetDeviceId?: string,
   kv?: KeyValueStore,
+  options?: RemoteScreenPeekOptions,
 ): Promise<RemoteScreenPeekResult> => {
   const store: KeyValueStore = kv ?? getChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   const conn: MacGatewayConnection | null = cfg.cloud;
+  syncApiSupportGatewayKey(conn);
   if (conn === null) {
     return {
       status: 'unpaired',
-      message: '请先配对云端终端，才能查看在线 Android 的虚拟屏画面。',
+      message: '请先在「设置 › Amber 多终端 › 云端」完成连接，才能查看其他设备的屏幕画面。',
     };
   }
   const client: MacGatewayClient = MacGatewayClient.of(conn);
   try {
-    const response: RemoteScreenPeekResponse = await client.requestScreenPeek();
+    const response: RemoteScreenPeekResponse = await client.requestScreenPeek(targetDeviceId, true);
     if (response.status === 'offline') {
       return {
-        status: 'no_android_online',
-        message: '当前没有在线且已授权虚拟屏截图的 Android 设备。',
+        status: 'no_device_online',
+        message: '目标设备当前不在线或尚未允许查看屏幕。',
       };
     }
     if (response.status === 'error') {
-      return { status: 'error', message: response.message || 'Android 端暂时无法截取虚拟屏画面。' };
+      return { status: 'error', message: response.message || '目标设备暂时无法提供屏幕画面。' };
     }
     if (typeof response.deviceId !== 'string' || response.deviceId.trim().length === 0) {
       throw new Error('远端画面缺少设备来源');
@@ -769,28 +1037,49 @@ export const requestAndroidRemoteScreenPeek = async (
     const relayId: string = response.relayId?.trim() ?? '';
     if (relayId.length > 0) {
       const detail: AmberRelayItemDetail = await client.getRelayItem(relayId);
-      if (detail.kind !== 'image' || detail.sourcePlatform !== 'android'
-        || detail.sourceDeviceId !== response.deviceId || detail.byteSize > AMBER_RELAY_MAX_BYTES) {
-        throw new Error('远端画面来源或大小无效');
+      // §2.2 去掉“仅 Android”硬编码：任意声明 screen.snapshot 的在线设备均可被看
+      if (detail.kind !== 'image' || detail.byteSize > AMBER_RELAY_MAX_BYTES) {
+        throw new Error('远端画面格式或大小无效');
       }
       base64 = detail.dataBase64 ?? '';
       mime = detail.mimeType;
     }
     const latest: DualSlotGatewayConfig = await loadDualSlotGateways(store);
     if (!sameGatewaySlotPairing(latest.cloud, conn)) {
-      return { status: 'unpaired', message: '云端配对已变更，请重新请求画面。' };
+      return { status: 'unpaired', message: '云端连接已变更，请重新尝试。' };
     }
-    const pixelMap: image.PixelMap = await decodeScreenPeekImage(base64, mime);
-    return { status: 'ok', pixelMap, message: `已获取 ${response.deviceName || 'Android'} 的虚拟屏画面` };
+    let imageUrl: string | undefined = undefined;
+    if (options?.saveToFile === true) {
+      imageUrl = await saveBase64MediaToLocalFile(base64, mime, 'image', undefined, options.conversationId);
+    }
+    let pixelMap: image.PixelMap | undefined = undefined;
+    if (options?.decodePixelMap !== false) {
+      pixelMap = await decodeScreenPeekImage(base64, mime);
+    }
+    const devName: string = response.deviceName || '远端设备';
+    return {
+      status: 'ok',
+      deviceId: response.deviceId,
+      deviceName: devName,
+      relayId: relayId.length > 0 ? relayId : undefined,
+      imageUrl,
+      pixelMap,
+      message: `已获取 ${devName} 的屏幕画面`,
+    };
   } catch (e) {
     const err: Error = e instanceof Error ? e : new Error(String(e));
     if (isUnauthorizedError(err)) {
       await clearRevokedGatewayPairing(store, conn).catch((): void => {});
-      return { status: 'unpaired', message: '云端配对已失效，请重新配对。' };
+      return { status: 'unpaired', message: '云端连接已失效，请重新连接。' };
     }
     if (isUnsupportedStatus(err)) {
-      return { status: 'error', message: '云端尚未支持远程看屏，请更新云端终端后重试。' };
+      markCrossDeviceApiFeatureUnsupported('screenPeek');
+      return { status: 'unsupported', message: '当前云端版本暂不支持远程查看屏幕。' };
     }
-    return { status: 'error', message: `无法获取虚拟屏画面：${err.message}` };
+    return { status: 'error', message: `暂时无法获取屏幕画面，请稍后重试。` };
   }
 };
+
+export const requestAndroidRemoteScreenPeek = async (
+  kv?: KeyValueStore,
+): Promise<RemoteScreenPeekResult> => requestRemoteScreenPeek(undefined, kv);

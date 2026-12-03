@@ -29,6 +29,7 @@ import { createRunToolCatalog } from '../platform_impl/RunToolCatalog.ets';
 import { createEntryHealthReadPort } from '../platform_impl/HealthReadPort.ets';
 import { createEntryVoiceCallTool } from '../platform_impl/voice/VoiceCallTools.ets';
 import { createEntryAmberDropTools } from '../platform_impl/AmberDropRuntime.ets';
+import { createEntryCrossDeviceTools } from '../platform_impl/CrossDeviceToolsRuntime.ets';
 import { getMemoryToolDeps } from '../platform_impl/MemoryStore.ets';
 import type { WebMountSession } from '../platform_impl/WebMountSession.ets';
 import { getWebMountSession } from '../platform_impl/WebMountSession.ets';
@@ -339,6 +340,12 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             createRunPlanUpdateTool(), createHealthSummaryTool(createEntryHealthReadPort()),
             ...(seed.specialistBot == null ? [createEntryVoiceCallTool(ctx.conversationId, ports.getChatKvStore())] : []),
             ...(seed.specialistBot == null ? createEntryAmberDropTools(ports.getChatKvStore()) : []),
+            ...createEntryCrossDeviceTools({
+                conversationId: ctx.conversationId,
+                kv: ports.getChatKvStore(),
+                workspace: ports.getWorkspaceManager(),
+                getConversation: (): Conversation => ctx.activeConversation(),
+            }),
             ...ports.createSoulTools().filter((t: AgentTool): boolean =>
                 seed.specialistBot === null || seed.specialistBot === undefined || t.name !== 'agent_soul_update'),
             ...(ports.createBotTools !== undefined

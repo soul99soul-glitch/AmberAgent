@@ -222,6 +222,21 @@ export const canApprovePendingRemotely = (item: PendingApprovalItem): boolean =>
 };
 
 /**
+ * 具备前台未锁屏 + 生物识别认证时，允许远程批准 L2 高风险操作；
+ * 需要本机决定的操作（requiresLocalApproval 或 L3）始终禁止远程批准。
+ */
+export const canApprovePendingWithBiometrics = (item: PendingApprovalItem): boolean => {
+  if (item.kind === 'ask_user') return true;
+  return !item.requiresLocalApproval && item.riskLevel !== 'L3';
+};
+
+export const needsBiometricForPendingApproval = (item: PendingApprovalItem): boolean => {
+  if (item.kind !== 'tool_approval') return false;
+  if (item.requiresLocalApproval || item.riskLevel === 'L3') return false;
+  return item.highRisk || item.riskLevel === 'L2';
+};
+
+/**
  * 语音通话口头批准边界：高风险、需本机审批或非 L1 一律禁止口头放行，只允许口头拒绝或引导屏幕确认。
  */
 export const canApprovePendingByVoice = (item: PendingApprovalItem): boolean => {
@@ -255,10 +270,16 @@ export const validateApprovalResolveAction = (
   item: PendingApprovalItem,
   decision: ApprovalResolveDecision,
   answer?: string,
+  biometricVerified: boolean = false,
 ): string | null => {
   if (decision === 'approve') {
     if (item.kind !== 'tool_approval') return '该待办需要作答，请填写或选择回复';
-    if (!canApprovePendingRemotely(item)) return '此高风险操作仅限在发起设备上确认，远程仅支持拒绝';
+    if (item.requiresLocalApproval || item.riskLevel === 'L3') {
+      return `请到 ${pendingApprovalSourceLabel(item)} 上处理`;
+    }
+    if (!biometricVerified && !canApprovePendingRemotely(item)) {
+      return '此高风险操作仅限在发起设备上确认，远程仅支持拒绝';
+    }
     return null;
   }
   if (decision === 'answer') {

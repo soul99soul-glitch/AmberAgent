@@ -393,7 +393,7 @@ export struct ChatDrawer {
                 Divider().color(LINE).strokeWidth(0.5).margin({ left: 46 })
                 this.SpaceCardRow('clock', '主动与定时任务', '本机定时与提醒', this.onOpenCronTasks)
                 Divider().color(LINE).strokeWidth(0.5).margin({ left: 46 })
-                this.SpaceCardRow('ph_laptop', '配对网关', this.gatewaySummaryText, this.onOpenGatewaySettings)
+                this.SpaceCardRow('ph_laptop', 'Amber 多终端', this.gatewaySummaryText, this.onOpenGatewaySettings)
                 Divider().color(LINE).strokeWidth(0.5).margin({ left: 46 })
                 this.SpaceCardRow('box', '对话产物', '图片、文档与产物架', this.onOpenArtifactShelf)
               }

@@ -5,6 +5,7 @@ import { ChatConversationPresentation } from '../../platform_impl/chat/ChatConve
 import { ChatSmartUiSession } from '../../platform_impl/chat/ChatSmartUiSession.ets';
 import { AgentMessageRow } from '../AgentMessageRow.ets';
 import type { AgentMessageRowHostCapabilities } from '../AgentMessageRow.ets';
+import type { CrossDeviceCardAction } from '../CrossDeviceCardView.ets';
 import { ChatEpisodeDivider } from './ChatEpisodeDivider.ets';
 import { VoiceCallSummaryCard } from '../voice/VoiceCallSummaryCard.ets';
 import { FONT_SANS } from '../../design/fonts.ets';
@@ -72,6 +73,8 @@ export struct ChatTimelineMessageItem {
   onToggleUserReaction: (row: MsgRow, emoji: string | null) => void = (_row: MsgRow, _e: string | null): void => {};
   onReactionAnimationConsumed: (messageId: string) => void = (_id: string): void => {};
   onOpenVoiceCall: (card: VoiceCallCardModel) => void = (_card: VoiceCallCardModel): void => {};
+  @Prop busyCrossDeviceCardId: string = '';
+  onCrossDeviceCardAction: (action: CrossDeviceCardAction) => void = (_action: CrossDeviceCardAction): void => {};
 
   @Builder
   private CompactMarker(): void {
@@ -228,6 +231,8 @@ export struct ChatTimelineMessageItem {
         onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.onLocateReplyTarget(reply),
         onToggleUserReaction: (emoji: string | null): void => { this.onToggleUserReaction(this.item.row, emoji); },
         onReactionAnimationConsumed: (): void => { this.onReactionAnimationConsumed(this.item.message.id); },
+        busyCrossDeviceCardId: this.busyCrossDeviceCardId,
+        onCrossDeviceCardAction: (action: CrossDeviceCardAction): void => { this.onCrossDeviceCardAction(action); },
       })
     }
   }

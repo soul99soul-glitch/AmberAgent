@@ -1,5 +1,5 @@
 import type {
-  Conversation, MessageNode, UIMessage, UIMessagePart, KeyValueStore, JsonObject,
+  Conversation, MessageNode, UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard, KeyValueStore, JsonObject,
   MacDecisionTrustContext, CloudDialogueCardModel, CloudConfigViewDto, CloudExecutionTarget,
   MessageOriginRef, MessageReplyTo, MessageReactions, MessageReactionActor,
   CloudDialogueFeatureSupport, CloudDialogueAttachmentInput,
@@ -8,7 +8,7 @@ import type {
   CloudDialogueReplyRefInput, CloudDialogueReactionResult,
   ComposerReplyDraft, FoldedReactionEntry, CloudProactiveCardItem,
 } from '@amber/chat-domain';
-import { deriveNoteTitleFromBody } from '@amber/chat-domain';
+import { deriveNoteTitleFromBody, makeResultCrossDeviceCard } from '@amber/chat-domain';
 import {
   makeUIMessage, makeMessageNode, toMessageNode,
   patchConversation, newId, nowIso,
@@ -1159,8 +1159,25 @@ export class ChatCloudDialogueSession {
         const ref: MessageOriginRef = { conversationId: owner, originLedgerId: ledger, eventId: ev.id };
         const kind: string = ev.kind === 'assistant_reply' ? 'reply' : 'result';
         const body: string = ev.text || (ev.outcome === 'cancelled' ? '远端任务已取消' : '远端任务已结束');
+        const slot: RemoteGatewaySlot = conn.slot ?? 'cloud';
+        const targetLabel: string = slot === 'mac' ? 'Mac' : '云端';
+        const resultCard: UIMessagePartCrossDeviceCard | undefined = ev.kind === 'task_result'
+          ? makeResultCrossDeviceCard({
+            cardId: `result-${ev.id || `${slot}-${Date.now()}`}`,
+            sourceDeviceId: conn.gatewayId,
+            sourceDeviceName: conn.name || targetLabel,
+            title: `${targetLabel}执行结果`,
+            status: ev.outcome === 'failed' || ev.outcome === 'cancelled' ? 'failed' : 'done',
+            createdAt: ev.createdAtMs ?? Date.now(),
+            targetLabel,
+            summary: body.length > 120 ? `${body.substring(0, 119).trimEnd()}…` : body,
+            detailText: body,
+            attachments: [],
+          })
+          : undefined;
         await this.appendOrUpdateConversationMessage(owner, cloudBubbleId(kind, ledger, ev.id), 'assistant',
-          body, null, conn.slot ?? 'cloud', ref, ev.replyTo ?? undefined, undefined, ev.createdAtMs ?? undefined);
+          body, null, slot, ref, ev.replyTo ?? undefined, undefined, ev.createdAtMs ?? undefined,
+          resultCard !== undefined ? [resultCard] : undefined);
         if (ev.kind === 'task_result' && (ev.outcome === 'completed' || ev.outcome === 'failed' || ev.outcome === 'cancelled')) {
           terminal = true;
         }
@@ -2479,8 +2496,24 @@ export class ChatCloudDialogueSession {
       const resultCreatedAtMs: number | undefined = typeof ev.createdAtMs === 'number' && Number.isFinite(ev.createdAtMs) && ev.createdAtMs > 0
         ? Math.floor(ev.createdAtMs)
         : undefined;
+      const targetLabel: string = remoteSource === 'mac' ? 'Mac' : '云端';
+      const detailText: string = ev.text.trim().length > 0 ? ev.text.trim() : `${taskTitle} · ${statusLabel}`;
+      const summaryText: string = detailText.length > 120 ? `${detailText.substring(0, 119).trimEnd()}…` : detailText;
+      const resultCard: UIMessagePartCrossDeviceCard = makeResultCrossDeviceCard({
+        cardId: `result-${ev.id || `${remoteSource}-${Date.now()}`}`,
+        sourceDeviceId: this.connection?.gatewayId ?? remoteSource,
+        sourceDeviceName: this.connection?.name ?? targetLabel,
+        title: taskTitle,
+        status: finalStatus === 'failed' || finalStatus === 'cancelled' ? 'failed' : (finalStatus === 'completed' ? 'done' : 'running'),
+        createdAt: resultCreatedAtMs ?? Date.now(),
+        targetLabel,
+        summary: summaryText,
+        detailText,
+        attachments: [],
+      });
       await this.appendOrUpdateConversationMessage(
         owner, msgId, 'assistant', body, meta, remoteSource, originRef, ev.replyTo ?? undefined, folded, resultCreatedAtMs,
+        card === null ? [resultCard] : undefined,
       );
       if (finalStatus === 'completed') this.emitSuggestionEvent(ev, owner);
     }
@@ -2671,6 +2704,7 @@ export class ChatCloudDialogueSession {
     replyTo?: MessageReplyTo,
     foldedReactions?: MessageReactions,
     createdAtMs?: number,
+    overrideParts?: UIMessagePart[],
   ): Promise<void> {
     if (this.ports === null) return;
     if (convId.length === 0) return;
@@ -2687,7 +2721,9 @@ export class ChatCloudDialogueSession {
           const prevMeta: JsonObject | null = oldMsg.parts.length > 0 && oldMsg.parts[0].type === 'text'
             ? oldMsg.parts[0].metadata
             : null;
-          const updatedParts: UIMessagePart[] = [{ type: 'text', text: text, metadata: metadata ?? prevMeta }];
+          const updatedParts: UIMessagePart[] = overrideParts !== undefined
+            ? overrideParts
+            : [{ type: 'text', text: text, metadata: metadata ?? prevMeta }];
           const nextOrigin: MessageOriginRef | undefined = originRef ?? oldMsg.originRef;
           const nextReplyTo: MessageReplyTo | undefined = replyTo ?? oldMsg.replyTo;
           const nextReactions: MessageReactions | undefined = mergeReactionsWithFolded(oldMsg.reactions, foldedReactions);
@@ -2710,7 +2746,9 @@ export class ChatCloudDialogueSession {
         }
       }
       appendedNew = true;
-      const newParts: UIMessagePart[] = [{ type: 'text', text: text, metadata: metadata }];
+      const newParts: UIMessagePart[] = overrideParts !== undefined
+        ? overrideParts
+        : [{ type: 'text', text: text, metadata: metadata }];
       const createdAtIso: string = typeof createdAtMs === 'number' && Number.isFinite(createdAtMs) && createdAtMs > 0
         ? new Date(Math.floor(createdAtMs)).toISOString()
         : nowIso();

@@ -40,6 +40,8 @@ const partSignature = (part: UIMessagePart): string => {
     case 'document': return `d:${bounded(part.url)}:${part.fileName}:${part.mime}`;
     case 'mini_app':
       return `m:${part.appId}:${part.title}:${part.description}:${part.version}:${jsonSignature(part.metadata)}`;
+    case 'crossDeviceCard':
+      return `xc:${part.kind}:${part.cardId}:${part.status}:${part.title}:${part.createdAt}:${jsonSignature(part.payload)}`;
     case 'tool': {
       const output: string = part.output.map((child: UIMessagePart): string => partSignature(child)).join(',');
       return `x:${part.toolCallId}:${part.toolName}:${bounded(part.input)}:${jsonSignature(part.approvalState)}:${output}`;

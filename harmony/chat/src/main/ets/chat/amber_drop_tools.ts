@@ -3,7 +3,7 @@
 import type { JsonObject, JsonValue } from './json.ts';
 import type { AgentTool, InputSchemaObj } from './tool.ts';
 import { makeAgentTool, makeInputSchemaObj } from './tool.ts';
-import type { UIMessagePart } from './message.ts';
+import type { UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage } from './message.ts';
 import type {
   AmberRelayCreateRequest,
   AmberRelayDeleteResponse,
@@ -15,6 +15,12 @@ import type {
 } from './cloud_dialogue_contract.ts';
 import { validateRelayCreateRequest } from './cloud_dialogue_contract.ts';
 import type { DeviceCapabilitiesSnapshot } from './device_tool_mailbox.ts';
+import { makeFileCrossDeviceCard } from './cross_device_card.ts';
+
+export interface AmberDropBinaryMaterialized {
+  imageUrl?: string;
+  localPath?: string;
+}
 
 export interface AmberDropToolPort {
   isPaired: () => Promise<boolean>;
@@ -25,6 +31,7 @@ export interface AmberDropToolPort {
   getOnlineDevices: () => Promise<DeviceCapabilitiesSnapshot[]>;
   readLocalClipboard?: () => Promise<string>;
   writeLocalClipboard?: (text: string) => Promise<void>;
+  materializeBinaryItem?: (detail: AmberRelayItemDetail) => Promise<AmberDropBinaryMaterialized>;
 }
 
 const asInputObject = (input: JsonValue): JsonObject => {
@@ -214,7 +221,33 @@ export const createAmberDropTools = (port: AmberDropToolPort): AgentTool[] => {
         };
         if (detail.filename !== undefined) out['filename'] = detail.filename;
         if (detail.text !== undefined) out['text'] = detail.text;
-        if (detail.dataBase64 !== undefined) out['hasBinaryData'] = true;
+        if (detail.dataBase64 !== undefined) {
+          out['hasBinaryData'] = true;
+          if (port.materializeBinaryItem !== undefined) {
+            const mat: AmberDropBinaryMaterialized = await port.materializeBinaryItem(detail);
+            if (detail.kind === 'image' && mat.imageUrl !== undefined && mat.imageUrl.length > 0) {
+              const imgPart: UIMessagePartImage = { type: 'image', url: mat.imageUrl, metadata: null };
+              return [imgPart, textJsonPart(out)];
+            }
+            if (detail.kind === 'file') {
+              if (mat.localPath !== undefined && mat.localPath.length > 0) out['localPath'] = mat.localPath;
+              const fileCard: UIMessagePartCrossDeviceCard = makeFileCrossDeviceCard({
+                cardId: `file-${detail.id}`,
+                sourceDeviceId: detail.sourceDeviceId,
+                sourceDeviceName: detail.sourceDeviceName,
+                title: detail.filename ?? '跨端文件',
+                status: 'done',
+                name: detail.filename ?? '跨端文件',
+                mimeType: detail.mimeType,
+                sizeBytes: detail.byteSize,
+                relayId: detail.id,
+                localPath: mat.localPath,
+                direction: 'in',
+              });
+              return [fileCard, textJsonPart(out)];
+            }
+          }
+        }
         return [textJsonPart(out)];
       } catch (e) {
         return [textJsonPart({ ok: false, error: 'relay_failed', message: e instanceof Error ? e.message : String(e) })];

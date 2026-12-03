@@ -12,6 +12,7 @@ import {
 import { FONT_MONO, FONT_SANS } from '../../design/fonts.ets';
 import { AmberPersonaMedallion } from './AmberPersonaMedallion.ets';
 import { Icon } from '../ui/Icon.ets';
+import { APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED } from '../../platform_impl/CrossDeviceWave2Runtime.ets';
 
 export interface TopBarNoticeItem {
   id: string;
@@ -27,6 +28,7 @@ export struct ChatTopBarOverlay {
   @StorageProp('statusBarHeight') statusBarHeight: number = 44;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @StorageProp('appBackgrounded') appBackgrounded: boolean = false;
+  @StorageProp(APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED) handoffSupported: boolean = true;
   @Prop twoPane: boolean = false;
   @Prop title: string = '新对话';
   @Prop episodeTitle: string = '';
@@ -219,8 +221,10 @@ export struct ChatTopBarOverlay {
     Menu() {
       MenuItem({ content: '✦ 新话题（当前对话分段）' })
         .onClick((): void => { this.onNewTopic(); })
-      MenuItem({ content: '接力到其他终端' })
-        .onClick((): void => { this.onHandoffChat(); })
+      if (this.handoffSupported) {
+        MenuItem({ content: '接力到其他终端' })
+          .onClick((): void => { this.onHandoffChat(); })
+      }
       MenuItem({ content: '导出当前对话…' })
         .onClick((): void => { this.onExportChat(); })
       MenuItem({ content: '新建空白对话' })

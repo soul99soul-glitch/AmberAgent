@@ -23,10 +23,11 @@
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
   MessageRole, UIMessage, UIMessagePart, UIMessagePartAudio,
-  UIMessagePartDocument, UIMessagePartImage, UIMessagePartMiniApp,
+  UIMessagePartCrossDeviceCard, UIMessagePartDocument, UIMessagePartImage, UIMessagePartMiniApp,
   UIMessagePartReasoning, UIMessagePartText, UIMessagePartTool,
   UIMessagePartVideo,
 } from './message.ts';
+import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
 import { makeSystemMessage } from './message.ts';
 import { maskSensitiveJsonInline } from './conversation_export.ts';
 import type { MessageNode } from './conversation.ts';
@@ -130,6 +131,10 @@ export const partEstimatedChars = (p: UIMessagePart): number => {
       const m = p as UIMessagePartMiniApp;
       return weightedTokenChars(m.title) + weightedTokenChars(m.description) + 120;
     }
+    case 'crossDeviceCard': {
+      const c = p as UIMessagePartCrossDeviceCard;
+      return weightedTokenChars(formatCrossDeviceCardForModel(c)) + 40;
+    }
     default: return 0;
   }
 };
@@ -153,6 +158,10 @@ export const partInputFootprintChars = (p: UIMessagePart): number => {
     case 'mini_app': {
       const m = p as UIMessagePartMiniApp;
       return weightedTokenChars(m.title) + weightedTokenChars(m.description) + 120;
+    }
+    case 'crossDeviceCard': {
+      const c = p as UIMessagePartCrossDeviceCard;
+      return weightedTokenChars(formatCrossDeviceCardForModel(c)) + 40;
     }
     default: return 0;
   }
@@ -227,6 +236,9 @@ export const partSummaryLine = (p: UIMessagePart): string => {
     case 'mini_app': {
       const m = p as UIMessagePartMiniApp;
       return `mini_app: ${m.title} id=${m.appId}`;
+    }
+    case 'crossDeviceCard': {
+      return formatCrossDeviceCardForModel(p as UIMessagePartCrossDeviceCard);
     }
     default: return '';
   }

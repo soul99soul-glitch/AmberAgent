@@ -379,6 +379,17 @@ export class ChatComposerSession {
     promptAction.showToast({ message: `已作为文件附件(${text.length} 字符)`, duration: 1800 });
   }
 
+  attachCrossDeviceFile(base64: string, fileName: string, mime: string): void {
+    const cleanMime: string = mime.trim().length > 0 ? mime.trim() : 'application/octet-stream';
+    const dataUrl: string = `data:${cleanMime};base64,${base64}`;
+    if (cleanMime.startsWith('image/')) {
+      this.pendingImages = [...this.pendingImages, dataUrl];
+    } else {
+      this.pendingDocs = [...this.pendingDocs,
+        { url: dataUrl, fileName: fileName || 'attachment', mime: cleanMime } as PendingDoc];
+    }
+  }
+
   modifyGeneratedImage(url: string): void {
     loadAttachDataUrl(url).then((dataUrl: string | null): void => {
       if (!this.pageAlive) return;

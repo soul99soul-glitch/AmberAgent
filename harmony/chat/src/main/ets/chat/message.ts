@@ -3,8 +3,9 @@
 
 export type {
   MessageRole, StreamTransportState, ToolApprovalState,
+  CrossDeviceCardKind, CrossDeviceCardStatus,
   UIMessagePart, UIMessagePartText, UIMessagePartImage, UIMessagePartVideo,
-  UIMessagePartAudio, UIMessagePartDocument, UIMessagePartMiniApp,
+  UIMessagePartAudio, UIMessagePartDocument, UIMessagePartMiniApp, UIMessagePartCrossDeviceCard,
   UIMessagePartReasoning, UIMessagePartTool,
   UIMessageUrlContextAnnotation, UIMessageGoogleSearchSuggestionsAnnotation,
   UIMessageAnnotation,

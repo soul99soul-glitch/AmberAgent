@@ -85,6 +85,11 @@ import type {
   RawConversationHandoffItem,
   RawConversationHandoffListResponse,
   RawConversationHandoffDeleteResponse,
+  CrossDeviceCallRequest,
+  CrossDeviceCallResponse,
+  RawCrossDeviceCallResponse,
+  CrossDeviceInboxResponse,
+  RawCrossDeviceInboxResponse,
 } from '@amber/chat-domain';
 import {
   normalizePendingApproval,
@@ -136,6 +141,9 @@ import {
   normalizeConversationHandoffItem,
   normalizeConversationHandoffListResponse,
   validateHandoffCreateRequest,
+  serializeHandoffWirePayload,
+  normalizeCrossDeviceCallResponse,
+  normalizeCrossDeviceInboxResponse,
 } from '@amber/chat-domain';
 
 export {
@@ -495,6 +503,8 @@ interface RemoteScreenPeekImage {
 
 interface RemoteScreenPeekRequest {
   maxEdgePx: number;
+  targetDeviceId?: string;
+  uploadToRelay?: boolean;
 }
 
 const normalizeOutgoingAttachments = (
@@ -1243,7 +1253,8 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     if (errMsg !== null) {
       throw new MacGatewayError('server', errMsg, 400, 'invalid_request');
     }
-    const text: string = await this.send('POST', '/v2/handoff', JSON.stringify(req));
+    const wireBody: string = serializeHandoffWirePayload(req, deviceInfo.marketName || '鸿蒙设备');
+    const text: string = await this.send('POST', '/v2/handoff', wireBody);
     const parsed: RawConversationHandoffItem = this.parseJson<RawConversationHandoffItem>(text);
     const item: ConversationHandoffItem | null = normalizeConversationHandoffItem(parsed, slot);
     if (item === null) {
@@ -1275,8 +1286,69 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     return { deleted: true, id: cleanId };
   }
 
-  async requestScreenPeek(): Promise<RemoteScreenPeekResponse> {
+  // ── §2.1 客户端发起设备调用 (/v2/devices/{targetDeviceId}/calls) ──
+
+  async createDeviceCall(
+    targetDeviceId: string,
+    req: CrossDeviceCallRequest,
+  ): Promise<CrossDeviceCallResponse> {
+    const cleanTarget: string = targetDeviceId.trim();
+    if (cleanTarget.length === 0) {
+      throw new MacGatewayError('server', '缺少目标设备', 400, 'invalid_request');
+    }
+    const safeWait: number = req.waitSeconds !== undefined && Number.isFinite(req.waitSeconds)
+      ? Math.max(0, Math.min(25, Math.floor(req.waitSeconds)))
+      : 25;
+    const timeoutMs: number = Math.max(30000, (safeWait + 10) * 1000);
+    const payload: CrossDeviceCallRequest = {
+      tool: req.tool,
+      arguments: req.arguments,
+      waitSeconds: safeWait,
+    };
+    if (req.conversationId !== undefined && req.conversationId.trim().length > 0) {
+      payload.conversationId = req.conversationId.trim();
+    }
+    const response: SendResponse = await this.sendWithResponse(
+      'POST',
+      `/v2/devices/${encodeURIComponent(cleanTarget)}/calls`,
+      JSON.stringify(payload),
+      undefined,
+      undefined,
+      undefined,
+      timeoutMs,
+    );
+    const parsed: RawCrossDeviceCallResponse = this.parseJson<RawCrossDeviceCallResponse>(response.text);
+    const normalized: CrossDeviceCallResponse | null = normalizeCrossDeviceCallResponse(parsed);
+    if (normalized === null) {
+      throw new MacGatewayError('invalid', '远端设备返回了无法识别的结果');
+    }
+    return normalized;
+  }
+
+  async getDeviceCall(callId: string): Promise<CrossDeviceCallResponse> {
+    const cleanId: string = callId.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', '缺少调用编号', 400, 'invalid_request');
+    }
+    const text: string = await this.send('GET', `/v2/devices/calls/${encodeURIComponent(cleanId)}`, undefined);
+    const parsed: RawCrossDeviceCallResponse = this.parseJson<RawCrossDeviceCallResponse>(text);
+    const normalized: CrossDeviceCallResponse | null = normalizeCrossDeviceCallResponse(parsed);
+    if (normalized === null) {
+      throw new MacGatewayError('invalid', '远端设备返回了无法识别的结果');
+    }
+    return normalized;
+  }
+
+  // ── §2.2 远程看屏 (/v2/devices/screen-peek，放开跨平台，支持 uploadToRelay) ──
+
+  async requestScreenPeek(targetDeviceId?: string, uploadToRelay: boolean = true): Promise<RemoteScreenPeekResponse> {
     const body: RemoteScreenPeekRequest = { maxEdgePx: 1280 };
+    if (targetDeviceId !== undefined && targetDeviceId.trim().length > 0) {
+      body.targetDeviceId = targetDeviceId.trim();
+    }
+    if (uploadToRelay) {
+      body.uploadToRelay = true;
+    }
     const response: SendResponse = await this.sendWithResponse(
       'POST', '/v2/devices/screen-peek', JSON.stringify(body), undefined, undefined, undefined, 30000, undefined, 1024 * 1024,
     );
@@ -1285,6 +1357,20 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       throw new MacGatewayError('invalid', 'invalid screen peek response');
     }
     return result;
+  }
+
+  // ── §2.4 跨设备事件汇总 (/v2/cross-device/inbox) ──
+
+  async getCrossDeviceInbox(sinceMs?: number, slot: RemoteGatewaySlot = 'cloud'): Promise<CrossDeviceInboxResponse> {
+    const query: string = sinceMs !== undefined && Number.isFinite(sinceMs) && sinceMs > 0
+      ? `?since=${Math.floor(sinceMs)}`
+      : '';
+    const text: string = await this.send('GET', `/v2/cross-device/inbox${query}`, undefined);
+    if (text.trim().length === 0) {
+      return { now: 0, approvals: [], handoffs: [], relayItems: [], callReceipts: [] };
+    }
+    const parsed: RawCrossDeviceInboxResponse = this.parseJson<RawCrossDeviceInboxResponse>(text);
+    return normalizeCrossDeviceInboxResponse(parsed, slot);
   }
 
   private parseJson<T>(raw: string): T {

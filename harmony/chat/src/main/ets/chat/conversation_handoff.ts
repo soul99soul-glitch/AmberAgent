@@ -1,41 +1,63 @@
-// conversation_handoff.ts — #7 一键对话接力（Conversation Handoff）纯逻辑
-// 严格遵循 ArkTS strict mode：无 any/unknown、无未声明类型对象字面量、零 SDK 依赖。
+// conversation_handoff.ts — 对话接力（Conversation Handoff，严格对齐 §2.3 统一合同）纯逻辑
+// 严格遵循 ArkTS strict mode：无 any/unknown、无未声明类型对象字面量、无对象解构、零 SDK 依赖。
 
 import type { AmberRelayTargetPlatform } from './cloud_dialogue_contract.ts';
 import type { RemoteGatewaySlot } from './gateway_slots.ts';
-import type { UIMessage } from './message.ts';
-import { toText } from './message.ts';
+import type { JsonObject, JsonValue } from './json.ts';
+import type { UIMessage, UIMessagePart } from './message.ts';
+import { makeAssistantMessage, makeSystemMessage, makeUIMessage, makeUserMessage, toText } from './message.ts';
+import type { Conversation, MessageNode } from './conversation.ts';
+import { makeConversation, toMessageNode } from './conversation.ts';
+import { utf8ByteLength } from './memory_sync.ts';
+import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
 
-export const HANDOFF_MAX_RECENT_MESSAGES: number = 6;
-export const HANDOFF_MAX_SUMMARY_CHARS: number = 600;
-export const HANDOFF_MAX_MESSAGE_CHARS: number = 400;
+export const HANDOFF_MAX_RECENT_MESSAGES: number = 30;
+export const HANDOFF_MAX_SUMMARY_CHARS: number = 800;
+export const HANDOFF_MAX_MESSAGE_CHARS: number = 4000;
+export const HANDOFF_MAX_PAYLOAD_BYTES: number = 256 * 1024;
 
 export type HandoffHost = 'cloud' | 'mac' | 'local';
 
+export interface HandoffMessageAttachment {
+  relayId: string;
+  mimeType: string;
+  name: string;
+}
+
 export interface HandoffRecentMessage {
-  role: string;
+  role: 'user' | 'assistant';
   text: string;
+  attachments?: HandoffMessageAttachment[];
 }
 
 export interface ConversationHandoffCreateRequest {
+  // §2.3 冻结字段
+  targetDeviceId?: string;
+  sourceDeviceName?: string;
+  sourceConversationId?: string;
+  title?: string;
+  summary: string;
+  messages?: HandoffRecentMessage[];
+  pendingTask?: string;
+  // 向后兼容字段（供旧测试/旧服务端兼容）
   conversationId?: string;
   workItemId?: string;
   host: HandoffHost;
-  title?: string;
-  summary: string;
   recentMessages?: HandoffRecentMessage[];
-  targetDeviceId?: string;
   targetPlatform?: AmberRelayTargetPlatform;
 }
 
 export interface ConversationHandoffItem {
   id: string;
+  sourceConversationId?: string;
   conversationId?: string;
   workItemId?: string;
   host: HandoffHost;
   title?: string;
   summary: string;
+  messages: HandoffRecentMessage[];
   recentMessages: HandoffRecentMessage[];
+  pendingTask?: string;
   sourceDeviceId: string;
   sourceDeviceName: string;
   sourcePlatform: string;
@@ -59,26 +81,39 @@ export interface ConversationHandoffDeleteResponse {
   id: string;
 }
 
+export interface RawHandoffMessageAttachment {
+  relayId?: string;
+  mimeType?: string;
+  name?: string;
+}
+
 export interface RawHandoffRecentMessage {
   role?: string;
   text?: string;
+  attachments?: RawHandoffMessageAttachment[];
 }
 
 export interface RawConversationHandoffItem {
   id?: string;
+  handoffId?: string;
+  sourceConversationId?: string;
   conversationId?: string;
   workItemId?: string;
   host?: string;
   title?: string;
   summary?: string;
+  messages?: RawHandoffRecentMessage[];
   recentMessages?: RawHandoffRecentMessage[];
+  pendingTask?: string;
   sourceDeviceId?: string;
   sourceDeviceName?: string;
   sourcePlatform?: string;
   targetDeviceId?: string;
   targetPlatform?: string;
   createdAtMs?: number;
+  createdAt?: number;
   expiresAtMs?: number;
+  expiresAt?: number;
 }
 
 export interface RawConversationHandoffListResponse {
@@ -103,20 +138,42 @@ const clipText = (raw: string, maxChars: number): string => {
   return `${clean.substring(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 };
 
+const normalizeAttachments = (raw: RawHandoffMessageAttachment[] | undefined): HandoffMessageAttachment[] | undefined => {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: HandoffMessageAttachment[] = [];
+  for (let i: number = 0; i < raw.length; i++) {
+    const entry: RawHandoffMessageAttachment = raw[i];
+    if (entry === null || entry === undefined || typeof entry !== 'object') continue;
+    const relayId: string = typeof entry.relayId === 'string' ? entry.relayId.trim() : '';
+    if (relayId.length === 0) continue;
+    const mimeType: string = typeof entry.mimeType === 'string' && entry.mimeType.trim().length > 0
+      ? entry.mimeType.trim()
+      : 'application/octet-stream';
+    const name: string = typeof entry.name === 'string' && entry.name.trim().length > 0
+      ? entry.name.trim()
+      : '附件';
+    out.push({ relayId, mimeType, name });
+  }
+  return out.length > 0 ? out : undefined;
+};
+
 export const normalizeHandoffRecentMessages = (
   raw: RawHandoffRecentMessage[] | undefined,
 ): HandoffRecentMessage[] => {
   if (!Array.isArray(raw)) return [];
+  const startIdx: number = Math.max(0, raw.length - HANDOFF_MAX_RECENT_MESSAGES);
   const out: HandoffRecentMessage[] = [];
-  for (let i: number = 0; i < raw.length && out.length < HANDOFF_MAX_RECENT_MESSAGES; i++) {
+  for (let i: number = startIdx; i < raw.length; i++) {
     const entry: RawHandoffRecentMessage = raw[i];
     if (entry === null || entry === undefined || typeof entry !== 'object') continue;
-    const role: string = typeof entry.role === 'string' && entry.role.trim().length > 0
-      ? entry.role.trim().toLowerCase()
-      : 'user';
+    const rawRole: string = typeof entry.role === 'string' ? entry.role.trim().toLowerCase() : 'user';
+    const role: 'user' | 'assistant' = rawRole === 'assistant' ? 'assistant' : 'user';
     const text: string = typeof entry.text === 'string' ? clipText(entry.text, HANDOFF_MAX_MESSAGE_CHARS) : '';
-    if (text.length === 0) continue;
-    out.push({ role, text });
+    const attachments: HandoffMessageAttachment[] | undefined = normalizeAttachments(entry.attachments);
+    if (text.length === 0 && attachments === undefined) continue;
+    const item: HandoffRecentMessage = { role, text };
+    if (attachments !== undefined) item.attachments = attachments;
+    out.push(item);
   }
   return out;
 };
@@ -126,17 +183,34 @@ export const normalizeConversationHandoffItem = (
   slot?: RemoteGatewaySlot,
 ): ConversationHandoffItem | null => {
   if (raw === null || raw === undefined || typeof raw !== 'object') return null;
-  const id: string = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const id: string = typeof raw.id === 'string' && raw.id.trim().length > 0
+    ? raw.id.trim()
+    : (typeof raw.handoffId === 'string' ? raw.handoffId.trim() : '');
   const summary: string = typeof raw.summary === 'string' ? clipText(raw.summary, HANDOFF_MAX_SUMMARY_CHARS) : '';
-  const host: string = typeof raw.host === 'string' ? raw.host.trim().toLowerCase() : '';
-  if (id.length === 0 || summary.length === 0 || (host !== 'cloud' && host !== 'mac' && host !== 'local')) return null;
-  if (typeof raw.expiresAtMs !== 'number' || !Number.isFinite(raw.expiresAtMs) || raw.expiresAtMs <= 0) return null;
+  const hostRaw: string = typeof raw.host === 'string' ? raw.host.trim().toLowerCase() : '';
+  const host: HandoffHost = hostRaw === 'cloud' || hostRaw === 'mac' || hostRaw === 'local'
+    ? hostRaw
+    : (slot === 'mac' ? 'mac' : 'cloud');
+  const expiresRaw: number | undefined = raw.expiresAtMs ?? raw.expiresAt;
+  if (id.length === 0 || summary.length === 0) return null;
+  const createdRaw: number | undefined = raw.createdAtMs ?? raw.createdAt;
+  const createdAtMs: number = typeof createdRaw === 'number' && Number.isFinite(createdRaw) && createdRaw >= 0
+    ? Math.floor(createdRaw) : 0;
+  const expiresAtMs: number = typeof expiresRaw === 'number' && Number.isFinite(expiresRaw) && expiresRaw > 0
+    ? Math.floor(expiresRaw)
+    : (createdAtMs > 0 ? createdAtMs + 15 * 60 * 1000 : Date.now() + 15 * 60 * 1000);
+  if (raw.expiresAtMs !== undefined && (!Number.isFinite(raw.expiresAtMs) || raw.expiresAtMs <= 0)) return null;
+
+  const normalizedMsgs: HandoffRecentMessage[] = normalizeHandoffRecentMessages(
+    Array.isArray(raw.messages) && raw.messages.length > 0 ? raw.messages : raw.recentMessages,
+  );
 
   const item: ConversationHandoffItem = {
     id,
     host,
     summary,
-    recentMessages: normalizeHandoffRecentMessages(raw.recentMessages),
+    messages: normalizedMsgs,
+    recentMessages: normalizedMsgs,
     sourceDeviceId: typeof raw.sourceDeviceId === 'string' ? raw.sourceDeviceId.trim() : '',
     sourceDeviceName: typeof raw.sourceDeviceName === 'string' && raw.sourceDeviceName.trim().length > 0
       ? raw.sourceDeviceName.trim()
@@ -144,16 +218,20 @@ export const normalizeConversationHandoffItem = (
     sourcePlatform: typeof raw.sourcePlatform === 'string' && raw.sourcePlatform.trim().length > 0
       ? raw.sourcePlatform.trim().toLowerCase()
       : 'unknown',
-    createdAtMs: typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs) && raw.createdAtMs >= 0
-      ? Math.floor(raw.createdAtMs) : 0,
-    expiresAtMs: Math.floor(raw.expiresAtMs),
+    createdAtMs,
+    expiresAtMs,
   };
-  const convId: string | undefined = trimOptional(raw.conversationId);
-  if (convId !== undefined) item.conversationId = convId;
+  const srcConvId: string | undefined = trimOptional(raw.sourceConversationId) ?? trimOptional(raw.conversationId);
+  if (srcConvId !== undefined) {
+    item.sourceConversationId = srcConvId;
+    item.conversationId = srcConvId;
+  }
   const workItemId: string | undefined = trimOptional(raw.workItemId);
   if (workItemId !== undefined) item.workItemId = workItemId;
   const title: string | undefined = trimOptional(raw.title);
   if (title !== undefined) item.title = title;
+  const pendingTask: string | undefined = trimOptional(raw.pendingTask);
+  if (pendingTask !== undefined) item.pendingTask = pendingTask;
   const targetDeviceId: string | undefined = trimOptional(raw.targetDeviceId);
   if (targetDeviceId !== undefined) item.targetDeviceId = targetDeviceId;
   const targetPlatform: string | undefined = trimOptional(raw.targetPlatform);
@@ -191,6 +269,25 @@ export const validateHandoffCreateRequest = (req: ConversationHandoffCreateReque
   return null;
 };
 
+const messageTextForHandoff = (m: UIMessage): string => {
+  const chunks: string[] = [];
+  const plain: string = toText(m).trim();
+  if (plain.length > 0) chunks.push(plain);
+  for (let i: number = 0; i < m.parts.length; i++) {
+    const part: UIMessagePart = m.parts[i];
+    if (part.type === 'crossDeviceCard') {
+      chunks.push(formatCrossDeviceCardForModel(part));
+    }
+  }
+  return clipText(chunks.join('\n'), HANDOFF_MAX_MESSAGE_CHARS);
+};
+
+export interface HandoffBuildOptions {
+  sourceDeviceName?: string;
+  pendingTask?: string;
+  attachmentsByMessageId?: Record<string, HandoffMessageAttachment[]>;
+}
+
 export const buildHandoffCreateRequestFromMessages = (
   conversationId: string,
   title: string,
@@ -199,33 +296,106 @@ export const buildHandoffCreateRequestFromMessages = (
   workItemId?: string,
   targetPlatform?: AmberRelayTargetPlatform,
   targetDeviceId?: string,
+  options?: HandoffBuildOptions,
 ): ConversationHandoffCreateRequest => {
-  const recent: HandoffRecentMessage[] = [];
-  const startIdx: number = Math.max(0, messages.length - HANDOFF_MAX_RECENT_MESSAGES);
-  for (let i: number = startIdx; i < messages.length; i++) {
+  const eligible: HandoffRecentMessage[] = [];
+  for (let i: number = 0; i < messages.length; i++) {
     const m: UIMessage = messages[i];
     if (m.role !== 'user' && m.role !== 'assistant') continue;
-    const text: string = clipText(toText(m), HANDOFF_MAX_MESSAGE_CHARS);
-    if (text.length === 0) continue;
-    recent.push({ role: m.role, text });
+    const text: string = messageTextForHandoff(m);
+    const atts: HandoffMessageAttachment[] | undefined = options?.attachmentsByMessageId?.[m.id];
+    if (text.length === 0 && (atts === undefined || atts.length === 0)) continue;
+    const entry: HandoffRecentMessage = { role: m.role, text };
+    if (atts !== undefined && atts.length > 0) entry.attachments = atts.slice();
+    eligible.push(entry);
   }
+  // 最多 30 条，从新到旧截断（保留最新的 30 条）
+  const recent: HandoffRecentMessage[] = eligible.length > HANDOFF_MAX_RECENT_MESSAGES
+    ? eligible.slice(eligible.length - HANDOFF_MAX_RECENT_MESSAGES)
+    : eligible;
+
   const cleanTitle: string = clipText(title, 160) || '当前对话';
   let summary: string = cleanTitle;
   if (recent.length > 0) {
-    const lastText: string = recent[recent.length - 1].text.replace(/\s+/g, ' ');
-    summary = clipText(`${cleanTitle}：${lastText}`, HANDOFF_MAX_SUMMARY_CHARS);
+    const tailParts: string[] = [];
+    const previewStart: number = Math.max(0, recent.length - 4);
+    for (let i: number = previewStart; i < recent.length; i++) {
+      const prefix: string = recent[i].role === 'assistant' ? 'Amber' : '我';
+      const compact: string = recent[i].text.replace(/\s+/g, ' ').trim();
+      if (compact.length > 0) tailParts.push(`${prefix}：${compact}`);
+    }
+    const joined: string = tailParts.join(' / ');
+    summary = clipText(joined.length > 0 ? `${cleanTitle}：${joined}` : cleanTitle, HANDOFF_MAX_SUMMARY_CHARS);
   }
+  const cleanConvId: string = conversationId.trim();
+  const cleanSourceName: string = (options?.sourceDeviceName ?? '').trim() || '鸿蒙设备';
   const req: ConversationHandoffCreateRequest = {
     host,
+    sourceDeviceName: cleanSourceName,
+    sourceConversationId: cleanConvId,
     title: cleanTitle,
     summary,
+    messages: recent,
+    recentMessages: recent,
   };
-  if (conversationId.trim().length > 0) req.conversationId = conversationId.trim();
+  if (cleanConvId.length > 0) req.conversationId = cleanConvId;
   if (workItemId !== undefined && workItemId.trim().length > 0) req.workItemId = workItemId.trim();
-  if (recent.length > 0) req.recentMessages = recent;
   if (targetPlatform !== undefined) req.targetPlatform = targetPlatform;
   if (targetDeviceId !== undefined && targetDeviceId.trim().length > 0) req.targetDeviceId = targetDeviceId.trim();
+  if (options?.pendingTask !== undefined && options.pendingTask.trim().length > 0) {
+    req.pendingTask = clipText(options.pendingTask, 400);
+  }
   return req;
+};
+
+const serializeHandoffMessage = (m: HandoffRecentMessage): JsonObject => {
+  const row: JsonObject = { role: m.role, text: m.text };
+  if (m.attachments !== undefined && m.attachments.length > 0) {
+    const attRows: JsonValue[] = [];
+    for (let i: number = 0; i < m.attachments.length; i++) {
+      const a: HandoffMessageAttachment = m.attachments[i];
+      attRows.push({ relayId: a.relayId, mimeType: a.mimeType, name: a.name });
+    }
+    row['attachments'] = attRows;
+  }
+  return row;
+};
+
+/**
+ * 按 §2.3 冻结字段生成 POST /v2/handoff 请求体，并保证 UTF-8 字节数 ≤ 256 KiB（超限时从最旧消息起裁剪）。
+ */
+export const serializeHandoffWirePayload = (
+  req: ConversationHandoffCreateRequest,
+  fallbackDeviceName: string = '鸿蒙设备',
+): string => {
+  const srcMessages: HandoffRecentMessage[] = (req.messages ?? req.recentMessages ?? []).slice();
+  const kept: HandoffRecentMessage[] = srcMessages.length > HANDOFF_MAX_RECENT_MESSAGES
+    ? srcMessages.slice(srcMessages.length - HANDOFF_MAX_RECENT_MESSAGES)
+    : srcMessages;
+
+  const buildObj = (msgs: HandoffRecentMessage[]): JsonObject => {
+    const obj: JsonObject = {
+      sourceDeviceName: (req.sourceDeviceName ?? '').trim() || fallbackDeviceName,
+      sourceConversationId: (req.sourceConversationId ?? req.conversationId ?? '').trim(),
+      title: (req.title ?? '').trim() || '当前对话',
+      summary: clipText(req.summary, HANDOFF_MAX_SUMMARY_CHARS),
+      messages: msgs.map(serializeHandoffMessage),
+    };
+    if (req.targetDeviceId !== undefined && req.targetDeviceId.trim().length > 0) {
+      obj['targetDeviceId'] = req.targetDeviceId.trim();
+    }
+    if (req.pendingTask !== undefined && req.pendingTask.trim().length > 0) {
+      obj['pendingTask'] = req.pendingTask.trim();
+    }
+    return obj;
+  };
+
+  let serialized: string = JSON.stringify(buildObj(kept));
+  while (utf8ByteLength(serialized) > HANDOFF_MAX_PAYLOAD_BYTES && kept.length > 0) {
+    kept.shift();
+    serialized = JSON.stringify(buildObj(kept));
+  }
+  return serialized;
 };
 
 export const pickLatestIncomingHandoff = (
@@ -258,8 +428,9 @@ export const buildHandoffContinuationDraft = (item: ConversationHandoffItem): st
   const titleLabel: string = item.title !== undefined && item.title.length > 0 ? `「${item.title}」` : '这段对话';
   lines.push(`继续来自 ${item.sourceDeviceName} 的${titleLabel}：`);
   lines.push(item.summary);
-  if (item.recentMessages.length > 0) {
-    const tail: HandoffRecentMessage[] = item.recentMessages.slice(Math.max(0, item.recentMessages.length - 3));
+  const list: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
+  if (list.length > 0) {
+    const tail: HandoffRecentMessage[] = list.slice(Math.max(0, list.length - 3));
     lines.push('');
     for (let i: number = 0; i < tail.length; i++) {
       if (tail[i].role !== 'user' && tail[i].role !== 'assistant') continue;
@@ -268,4 +439,67 @@ export const buildHandoffContinuationDraft = (item: ConversationHandoffItem): st
     }
   }
   return lines.join('\n');
+};
+
+/**
+ * §0.4 接力接收端创建带完整上下文的新本地会话：
+ * - 标注「从 <设备名> 接力」来源
+ * - 注入来源摘要、未完成任务与最近消息（最多 30 条），用户可直接继续对话。
+ */
+export const buildHandoffContinuationConversation = (
+  item: ConversationHandoffItem,
+  newConversationId: string,
+  assistantId?: string,
+): Conversation => {
+  const sourceName: string = item.sourceDeviceName.trim() || '其他设备';
+  const rawTitle: string = (item.title ?? '').trim();
+  const convTitle: string = rawTitle.length > 0
+    ? `从 ${sourceName} 接力 · ${clipText(rawTitle, 28)}`
+    : `从 ${sourceName} 接力`;
+
+  const nodes: MessageNode[] = [];
+  const contextLines: string[] = [
+    `[从 ${sourceName} 接力的对话上下文]`,
+    `来源摘要：${item.summary}`,
+  ];
+  if (item.pendingTask !== undefined && item.pendingTask.trim().length > 0) {
+    contextLines.push(`待继续事项：${item.pendingTask.trim()}`);
+  }
+  const sysMsg: UIMessage = makeSystemMessage(contextLines.join('\n'));
+  nodes.push(toMessageNode(sysMsg));
+
+  const list: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
+  const maxCopy: HandoffRecentMessage[] = list.length > HANDOFF_MAX_RECENT_MESSAGES
+    ? list.slice(list.length - HANDOFF_MAX_RECENT_MESSAGES)
+    : list;
+  for (let i: number = 0; i < maxCopy.length; i++) {
+    const entry: HandoffRecentMessage = maxCopy[i];
+    let body: string = entry.text;
+    if (entry.attachments !== undefined && entry.attachments.length > 0) {
+      const names: string[] = entry.attachments.map((a: HandoffMessageAttachment): string => a.name);
+      body = body.length > 0 ? `${body}\n[附带文件：${names.join('、')}]` : `[附带文件：${names.join('、')}]`;
+    }
+    if (body.trim().length === 0) continue;
+    const msg: UIMessage = entry.role === 'assistant'
+      ? makeAssistantMessage(body)
+      : makeUserMessage(body);
+    nodes.push(toMessageNode(msg));
+  }
+
+  const openingLines: string[] = [`已从 ${sourceName} 接力这段对话。`, `摘要：${item.summary}`];
+  if (item.pendingTask !== undefined && item.pendingTask.trim().length > 0) {
+    openingLines.push(`未完成事项：${item.pendingTask.trim()}`);
+  }
+  openingLines.push('你可以直接继续说，我会接着上面的上下文推进。');
+  const introMsg: UIMessage = makeUIMessage('assistant', [{
+    type: 'text',
+    text: openingLines.join('\n'),
+    metadata: { handoffSourceDevice: sourceName, handoffId: item.id },
+  }]);
+  nodes.push(toMessageNode(introMsg));
+
+  return makeConversation(newConversationId, nodes, {
+    title: convTitle,
+    assistantId,
+  });
 };

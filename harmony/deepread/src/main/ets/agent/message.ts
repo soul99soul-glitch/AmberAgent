@@ -89,6 +89,22 @@ export interface UIMessagePartTool {
   metadata: JsonObject | null;
 }
 
+export type CrossDeviceCardKind = 'screen' | 'result' | 'file' | 'approval' | 'handoff';
+export type CrossDeviceCardStatus = 'pending' | 'running' | 'done' | 'failed' | 'expired';
+
+export interface UIMessagePartCrossDeviceCard {
+  type: 'crossDeviceCard';
+  kind: CrossDeviceCardKind;
+  cardId: string;
+  sourceDeviceId: string;
+  sourceDeviceName: string;
+  title: string;
+  status: CrossDeviceCardStatus;
+  createdAt: number;
+  payload: JsonObject;
+  metadata: JsonObject | null;
+}
+
 export type UIMessagePart =
   | UIMessagePartText
   | UIMessagePartImage
@@ -96,6 +112,7 @@ export type UIMessagePart =
   | UIMessagePartAudio
   | UIMessagePartDocument
   | UIMessagePartMiniApp
+  | UIMessagePartCrossDeviceCard
   | UIMessagePartReasoning
   | UIMessagePartTool;
 
@@ -310,6 +327,7 @@ export const isEmptyInputMessage = (parts: UIMessagePart[]): boolean => {
       case 'document': return part.url.trim().length === 0;
       case 'video': return part.url.trim().length === 0;
       case 'audio': return part.url.trim().length === 0;
+      case 'crossDeviceCard': return false;
       default: return true;
     }
   });
@@ -325,6 +343,7 @@ export const isEmptyUIMessage = (parts: UIMessagePart[]): boolean => {
       case 'reasoning': return part.reasoning.trim().length === 0;
       case 'video': return part.url.trim().length === 0;
       case 'audio': return part.url.trim().length === 0;
+      case 'crossDeviceCard': return false;
       default: return true;
     }
   });

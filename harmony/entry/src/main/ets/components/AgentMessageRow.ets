@@ -7,9 +7,11 @@ import type {
   UIMessagePartDocument, UIMessagePartReasoning, UIMessagePartTool,
 } from '@amber/chat-domain';
 import {
-  ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
+  ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, formatCrossDeviceCardAttribution, groupMessageParts, mightContainMiniApp,
   miniAppStatusProjection, parseAskUserQuestions, streamToolIndex,
 } from '@amber/chat-domain';
+import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
+import { CrossDeviceCardView, type CrossDeviceCardAction } from './CrossDeviceCardView.ets';
 import {
   splitCompletedExplicitAssistantBubbles,
   splitExplicitAssistantBubbles,
@@ -299,6 +301,8 @@ export struct AgentMessageRow {
   onRejectCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onReviseCloudCard: (card: CloudDialogueCardModel) => void = (_card: CloudDialogueCardModel): void => {};
   onOpenTaskCenter: () => void = (): void => {};
+  @Prop busyCrossDeviceCardId: string = '';
+  onCrossDeviceCardAction: (action: CrossDeviceCardAction) => void = (_action: CrossDeviceCardAction): void => {};
   @Prop highlighted: boolean = false;
   @Prop animateReaction: boolean = false;
   @Prop canReact: boolean = true;
@@ -1175,6 +1179,18 @@ export struct AgentMessageRow {
           })
         } else if (block.part.type === 'mini_app' && !this.isMergedMiniAppPart(this.getBlocks(), bi)) {
           this.MiniAppCard(bi)
+        } else if (block.part.type === 'crossDeviceCard') {
+          CrossDeviceCardView({
+            card: block.part as UIMessagePartCrossDeviceCard,
+            busyCardId: this.busyCrossDeviceCardId,
+            onAction: (action: CrossDeviceCardAction): void => {
+              if (action.type === 'preview_image' && action.imageUrl !== undefined && action.imageUrl.length > 0) {
+                this.openImagePreview(action.imageUrl);
+                return;
+              }
+              this.onCrossDeviceCardAction(action);
+            },
+          })
         }
       } else if (block.kind === 'subagent') {
         ChatMessageSubAgentStep({
@@ -1238,7 +1254,11 @@ export struct AgentMessageRow {
         showModelName: this.showModelName,
         showModelIcon: this.showModelIcon,
         isAssistantContinuation: this.isAssistantContinuation,
-        senderDisplayNameOverride: this.specialistBotEmoji.trim().length > 0 ? this.agentDisplayName : '',
+        senderDisplayNameOverride: this.specialistBotEmoji.trim().length > 0
+          ? this.agentDisplayName
+          : ((this.message.modelId === 'mac-gateway' || this.message.modelId === 'cloud-gateway')
+            ? formatCrossDeviceCardAttribution(this.agentDisplayName, this.message.modelId)
+            : ''),
       })
       if (!this.paragraphBubbleMode && this.turnRole === 'head' && this.turnHeadline.length > 0) {
         ChatTurnProgressRow({

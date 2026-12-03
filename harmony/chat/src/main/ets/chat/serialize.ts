@@ -12,12 +12,14 @@
 import { newId, nowIso } from './ids.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import type {
+  CrossDeviceCardKind, CrossDeviceCardStatus,
   MessageOriginRef, MessageReactionValue, MessageReactions, MessageReplyTo,
   MessageRole, ToolApprovalState, UIMessage, UIMessageAnnotation,
-  UIMessagePart, UIMessagePartTool,
+  UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartTool,
 } from './message.ts';
 import type { TokenUsage } from './usage.ts';
 import { redactStoredToolInput } from './tool_input_redaction.ts';
+import { normalizeCrossDeviceCardKind, normalizeCrossDeviceCardStatus } from './cross_device_card.ts';
 
 // ===== 窄化助手 =====
 
@@ -75,6 +77,21 @@ export const serializePart = (p: UIMessagePart): JsonObject => {
       if (p.htmlHash !== null) obj['htmlHash'] = p.htmlHash;
       obj['version'] = p.version;
       return withMetadata(obj, p.metadata);
+    }
+    case 'crossDeviceCard': {
+      const c: UIMessagePartCrossDeviceCard = p as UIMessagePartCrossDeviceCard;
+      const obj: JsonObject = {
+        type: 'crossDeviceCard',
+        kind: c.kind,
+        cardId: c.cardId,
+        sourceDeviceId: c.sourceDeviceId,
+        sourceDeviceName: c.sourceDeviceName,
+        title: c.title,
+        status: c.status,
+        createdAt: c.createdAt,
+        payload: c.payload,
+      };
+      return withMetadata(obj, c.metadata);
     }
     case 'reasoning': {
       const obj: JsonObject = { type: 'reasoning', reasoning: p.reasoning, createdAt: p.createdAt };
@@ -228,6 +245,26 @@ export const parsePart = (v: JsonValue, now: () => string): UIMessagePart => {
           : [],
         htmlHash: typeof v['htmlHash'] === 'string' ? v['htmlHash'] : null,
         version: intOr(v['version'], 1),
+        metadata,
+      };
+    }
+    case 'crossDeviceCard': {
+      const rawKind: string = reqStr(v, 'kind');
+      const kind: CrossDeviceCardKind | null = normalizeCrossDeviceCardKind(rawKind);
+      if (kind === null) throw new Error(`unknown crossDeviceCard kind: ${rawKind}`);
+      const status: CrossDeviceCardStatus = normalizeCrossDeviceCardStatus(strOr(v['status'], 'done'));
+      const rawPayload: JsonValue | undefined = v['payload'];
+      const payload: JsonObject = isObj(rawPayload) ? rawPayload : {};
+      return {
+        type: 'crossDeviceCard',
+        kind,
+        cardId: reqStr(v, 'cardId'),
+        sourceDeviceId: strOr(v['sourceDeviceId'], ''),
+        sourceDeviceName: strOr(v['sourceDeviceName'], ''),
+        title: strOr(v['title'], ''),
+        status,
+        createdAt: intOr(v['createdAt'], 0),
+        payload,
         metadata,
       };
     }

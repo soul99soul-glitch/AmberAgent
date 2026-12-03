@@ -13,8 +13,9 @@ export { nativeTokenizerForModel, countNativeContextFootprint, estimateImageToke
 
 export type {
   MessageRole, StreamTransportState, ToolApprovalState,
+  CrossDeviceCardKind, CrossDeviceCardStatus,
   UIMessagePart, UIMessagePartText, UIMessagePartImage, UIMessagePartVideo,
-  UIMessagePartAudio, UIMessagePartDocument, UIMessagePartMiniApp,
+  UIMessagePartAudio, UIMessagePartDocument, UIMessagePartMiniApp, UIMessagePartCrossDeviceCard,
   UIMessagePartReasoning, UIMessagePartTool,
   UIMessageUrlContextAnnotation, UIMessageGoogleSearchSuggestionsAnnotation,
   UIMessageAnnotation,
@@ -1908,7 +1909,7 @@ export type {
 } from './chat/device_tool_mailbox.ts';
 
 export { createAmberDropTools } from './chat/amber_drop_tools.ts';
-export type { AmberDropToolPort } from './chat/amber_drop_tools.ts';
+export type { AmberDropToolPort, AmberDropBinaryMaterialized } from './chat/amber_drop_tools.ts';
 
 export {
   VOICE_RECONNECT_BACKOFF_DELAYS_MS, VOICE_DEFAULT_MEMORY_BUDGET_CHARS,
@@ -1930,7 +1931,8 @@ export type {
 // ===== Cross-Device Wave 2 (#3 Approve Anywhere / #4 DeviceContext / #5 Todo+Rules Sync / #7 Peek+Handoff) =====
 export {
   normalizePendingApprovalItem, normalizePendingApprovalsResponse, normalizeApprovalResolveResponse,
-  isPendingApprovalExpired, canApprovePendingRemotely, canApprovePendingByVoice,
+  isPendingApprovalExpired, canApprovePendingRemotely, canApprovePendingWithBiometrics,
+  needsBiometricForPendingApproval, canApprovePendingByVoice,
   buildApprovalResolveRequest, validateApprovalResolveAction, mergeDualSlotPendingApprovals,
   pendingApprovalSourceLabel, pendingApprovalToVoiceInteraction,
 } from './chat/cross_device_approvals.ts';
@@ -1966,14 +1968,53 @@ export type {
 } from './chat/personal_todo_sync.ts';
 
 export {
-  HANDOFF_MAX_RECENT_MESSAGES, HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_MESSAGE_CHARS,
+  HANDOFF_MAX_RECENT_MESSAGES, HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_MESSAGE_CHARS, HANDOFF_MAX_PAYLOAD_BYTES,
   normalizeHandoffRecentMessages, normalizeConversationHandoffItem, normalizeConversationHandoffListResponse,
-  validateHandoffCreateRequest, buildHandoffCreateRequestFromMessages,
-  pickLatestIncomingHandoff, buildHandoffContinuationDraft,
+  validateHandoffCreateRequest, buildHandoffCreateRequestFromMessages, serializeHandoffWirePayload,
+  pickLatestIncomingHandoff, buildHandoffContinuationDraft, buildHandoffContinuationConversation,
 } from './chat/conversation_handoff.ts';
 export type {
-  HandoffHost, HandoffRecentMessage, ConversationHandoffCreateRequest, ConversationHandoffItem,
+  HandoffHost, HandoffMessageAttachment, HandoffRecentMessage, HandoffBuildOptions,
+  ConversationHandoffCreateRequest, ConversationHandoffItem,
   ConversationHandoffListResponse, ConversationHandoffDeleteResponse,
-  RawHandoffRecentMessage, RawConversationHandoffItem, RawConversationHandoffListResponse,
-  RawConversationHandoffDeleteResponse,
+  RawHandoffMessageAttachment, RawHandoffRecentMessage, RawConversationHandoffItem,
+  RawConversationHandoffListResponse, RawConversationHandoffDeleteResponse,
 } from './chat/conversation_handoff.ts';
+
+// ===== Cross-Device Unified Contract (2026-12-03 P0) =====
+export {
+  CROSS_DEVICE_CARD_KINDS, CROSS_DEVICE_CARD_STATUSES,
+  normalizeCrossDeviceCardKind, normalizeCrossDeviceCardStatus,
+  makeCrossDeviceCard, makeScreenCrossDeviceCard, makeResultCrossDeviceCard,
+  makeFileCrossDeviceCard, makeApprovalCrossDeviceCard, makeHandoffCrossDeviceCard,
+  serializeCardAttachments,
+  readScreenCardPayload, readResultCardPayload, readFileCardPayload,
+  readApprovalCardPayload, readHandoffCardPayload,
+  updateCrossDeviceCardStatus, formatCrossDeviceCardForModel, formatCrossDeviceCardAttribution,
+  findCrossDeviceCardInConversation, upsertCrossDeviceCardInConversation,
+} from './chat/cross_device_card.ts';
+export type {
+  CrossDeviceCardAttachment, ScreenCardPayload, ResultCardPayload, FileCardPayload,
+  ApprovalCardPayload, HandoffCardPayload, CrossDeviceCardInit,
+  ScreenCardInput, ResultCardInput, FileCardInput, ApprovalCardInput, HandoffCardInput,
+  UpsertCrossDeviceCardOptions,
+} from './chat/cross_device_card.ts';
+
+export {
+  normalizeCrossDeviceCallResponse, normalizeCrossDeviceCallReceipt, normalizeCrossDeviceInboxResponse,
+  defaultCrossDeviceApiSupport, isCrossDeviceEndpointUnsupportedStatus, markCrossDeviceFeatureUnsupported,
+  deviceSupportsScreenPeek, deviceSupportsSendFile, deviceSupportsHandoff,
+  humanCapabilityLabel, humanPlatformLabel, buildRecentCrossDeviceActivities,
+} from './chat/cross_device_contract.ts';
+export type {
+  CrossDeviceCallStatus, CrossDeviceCallRequest, CrossDeviceCallError, CrossDeviceCallResponse,
+  RawCrossDeviceCallError, RawCrossDeviceCallResponse, CrossDeviceCallReceipt, RawCrossDeviceCallReceipt,
+  RawCrossDeviceInboxResponse, CrossDeviceInboxResponse,
+  CrossDeviceApiFeature, CrossDeviceApiSupportState, CrossDeviceActivityKind, CrossDeviceActivityItem,
+} from './chat/cross_device_contract.ts';
+
+export { createCrossDeviceTools } from './chat/cross_device_tools.ts';
+export type {
+  CrossDeviceScreenSnapshotOutcome, CrossDeviceSendFileOutcome, CrossDeviceHandoffOutcome,
+  CrossDeviceDelegateOutcome, CrossDeviceRelayReceiveOutcome, CrossDeviceToolPort,
+} from './chat/cross_device_tools.ts';

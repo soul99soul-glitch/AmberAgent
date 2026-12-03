@@ -2,8 +2,9 @@
 // overhead keep the same estimates as context_compact.ts.
 import type {
   UIMessage, UIMessagePart, UIMessagePartText, UIMessagePartReasoning,
-  UIMessagePartTool, UIMessagePartDocument, UIMessagePartMiniApp, UIMessagePartImage,
+  UIMessagePartTool, UIMessagePartDocument, UIMessagePartMiniApp, UIMessagePartImage, UIMessagePartCrossDeviceCard,
 } from './message.ts';
+import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
 import { CHAT_BLOB_MISSING_URL, CHAT_BLOB_MISSING_DATA_URL } from './conversation_blobs.ts';
 import { makeSystemMessage } from './message.ts';
 import type { ConversationCompact } from './context_compact.ts';
@@ -121,6 +122,10 @@ const collectPart = (part: UIMessagePart, texts: string[]): number => {
       const app: UIMessagePartMiniApp = part as UIMessagePartMiniApp;
       texts.push(app.title, app.description);
       return 120;
+    }
+    case 'crossDeviceCard': {
+      texts.push(formatCrossDeviceCardForModel(part as UIMessagePartCrossDeviceCard));
+      return 40;
     }
     default: return 0;
   }

@@ -217,6 +217,8 @@ export const toolCategory = (name: string): string => {
   if (name.startsWith('zhihu_')) return 'webmount_zhihu';
   if (name.startsWith('screen_') || name === 'vlm_task') return 'screen';
   if (['amber_drop_send', 'amber_drop_inbox', 'cross_device_list',
+    'device_list', 'device_call', 'device_screen_snapshot', 'device_send_file',
+    'handoff_to_device', 'delegate_to', 'relay_send_file', 'relay_receive_item',
     'device_status', 'device_clipboard_read', 'device_clipboard_write',
     'device_media_search', 'device_media_latest', 'device_media_read'].includes(name)) return 'cross_device';
   if (name.startsWith('sms_') || name.startsWith('contacts_') || name.startsWith('calendar_')
@@ -285,6 +287,7 @@ export const toolMutatesState = (name: string): boolean => {
   if (name === 'memory_tool') return true;
   if (name === 'deep_read_open') return true;
   if (name === 'run_plan_update' || name === 'health_summary' || name === 'cross_device_list'
+    || name === 'device_list' || name === 'handoff_to_device' || name === 'delegate_to' || name === 'relay_receive_item'
     || name === 'soul_preview' || name === 'device_status' || name === 'device_clipboard_read'
     || name === 'device_media_search' || name === 'device_media_latest' || name === 'device_media_read') return false;
   if (['soul_import', 'soul_rollback', 'generate_image', 'javascript_execute',
@@ -349,11 +352,13 @@ export const toolRiskProfile = (name: string): RiskProfile => {
   if (name === 'theme_pack_import') return { risk: 'high', explicit: true };
   if (name === 'voice_call') return { risk: 'normal', explicit: true };
   if (name === 'health_summary' || name === 'weather_read' || name === 'cross_device_list'
+    || name === 'device_list' || name === 'handoff_to_device' || name === 'delegate_to' || name === 'relay_receive_item'
     || name === 'device_status' || name === 'device_media_search' || name === 'device_media_latest'
     || name === 'device_media_read' || name === 'soul_preview') {
     return { risk: 'normal', explicit: true };
   }
-  if (['amber_drop_send', 'device_clipboard_read', 'device_clipboard_write'].includes(name)) {
+  if (['amber_drop_send', 'device_screen_snapshot', 'device_send_file', 'relay_send_file',
+    'device_clipboard_read', 'device_clipboard_write'].includes(name)) {
     return { risk: 'sensitive', explicit: true };
   }
   if (L1_WORKSPACE_WRITE_TOOLS.includes(name)) return { risk: 'normal', explicit: true };
@@ -787,6 +792,44 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     needsApproval = !readOnly;
     autoApprovable = true;
     concurrencySafe = readOnly;
+  } else if (name === 'device_screen_snapshot') {
+    mutates = true;
+    risk = 'sensitive';
+    riskExplicit = true;
+    needsApproval = true;
+    autoApprovable = false;
+    mandatoryApprovalEffective = true;
+    concurrencySafe = false;
+  } else if (name === 'device_send_file' || name === 'relay_send_file') {
+    mutates = true;
+    risk = 'sensitive';
+    riskExplicit = true;
+    needsApproval = true;
+    autoApprovable = false;
+    concurrencySafe = false;
+  } else if (name === 'device_list' || name === 'handoff_to_device' || name === 'delegate_to' || name === 'relay_receive_item') {
+    mutates = false;
+    risk = 'normal';
+    riskExplicit = true;
+    needsApproval = false;
+    autoApprovable = true;
+    concurrencySafe = name === 'device_list';
+  } else if (name === 'device_call') {
+    const remoteTool: string = (inputStringValue(input, 'tool') ?? '').trim();
+    const knownReadOnlyRemote: boolean = ['device_status', 'device_media_search', 'device_media_latest', 'device_media_read']
+      .includes(remoteTool);
+    const remoteProfile: RiskProfile = remoteTool.length === 0
+      ? { risk: 'sensitive', explicit: true }
+      : (knownReadOnlyRemote ? { risk: 'normal', explicit: true } : toolRiskProfile(remoteTool));
+    const effectiveRisk: ToolRisk = knownReadOnlyRemote
+      ? 'normal'
+      : (remoteProfile.explicit ? remoteProfile.risk : 'sensitive');
+    mutates = !knownReadOnlyRemote;
+    risk = effectiveRisk;
+    riskExplicit = true;
+    needsApproval = !knownReadOnlyRemote;
+    autoApprovable = knownReadOnlyRemote;
+    concurrencySafe = knownReadOnlyRemote;
   } else if (name === 'theme_pack_import') {
     mutates = true;
     risk = 'high';

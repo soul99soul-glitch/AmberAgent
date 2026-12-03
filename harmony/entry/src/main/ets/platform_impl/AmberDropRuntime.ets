@@ -1,7 +1,7 @@
 // AmberDropRuntime.ets — 鸿蒙 Amber Drop 跨端接力服务与 Agent 工具端口装配
 
 import type {
-  KeyValueStore, AgentTool, AmberDropToolPort,
+  KeyValueStore, AgentTool, AmberDropToolPort, AmberDropBinaryMaterialized,
   AmberRelayCreateRequest, AmberRelayDeleteResponse, AmberRelayItemDetail,
   AmberRelayItemMeta, AmberRelayListResponse, AmberRelayTargetPlatform,
   DeviceCapabilitiesSnapshot,
@@ -10,6 +10,7 @@ import { createAmberDropTools } from '@amber/chat-domain';
 import { getChatKvStore } from '../di/AppContainer.ets';
 import { createEntryClipboardPort } from './EntryLocalToolPorts.ets';
 import { getDeviceToolMailboxRuntime } from './DeviceToolMailboxRuntime.ets';
+import { saveBase64MediaToLocalFile } from './CrossDeviceWave2Runtime.ets';
 import {
   MacGatewayClient,
   loadDualSlotGateways,
@@ -117,6 +118,28 @@ export const createEntryAmberDropTools = (kv?: KeyValueStore): AgentTool[] => {
     writeLocalClipboard: async (text: string): Promise<void> => {
       await requireClipboardConsent();
       await clipboardPort.writeText(text);
+    },
+    materializeBinaryItem: async (detail: AmberRelayItemDetail): Promise<AmberDropBinaryMaterialized> => {
+      if (detail.dataBase64 === undefined || detail.dataBase64.length === 0) return {};
+      if (detail.kind === 'image') {
+        const imageUrl: string = await saveBase64MediaToLocalFile(
+          detail.dataBase64,
+          detail.mimeType,
+          'image',
+          detail.filename ?? 'image.jpg',
+        );
+        return { imageUrl };
+      }
+      if (detail.kind === 'file') {
+        const localPath: string = await saveBase64MediaToLocalFile(
+          detail.dataBase64,
+          detail.mimeType,
+          'file',
+          detail.filename ?? 'file.bin',
+        );
+        return { localPath };
+      }
+      return {};
     },
   };
   return createAmberDropTools(port);
