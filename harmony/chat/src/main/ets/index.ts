@@ -1987,11 +1987,11 @@ export {
   normalizeCrossDeviceCardKind, normalizeCrossDeviceCardStatus,
   makeCrossDeviceCard, makeScreenCrossDeviceCard, makeResultCrossDeviceCard,
   makeFileCrossDeviceCard, makeApprovalCrossDeviceCard, makeHandoffCrossDeviceCard,
-  serializeCardAttachments,
+  serializeCardAttachments, crossDeviceResultMessageParts,
   readScreenCardPayload, readResultCardPayload, readFileCardPayload,
   readApprovalCardPayload, readHandoffCardPayload,
   updateCrossDeviceCardStatus, formatCrossDeviceCardForModel, formatCrossDeviceCardAttribution,
-  findCrossDeviceCardInConversation, upsertCrossDeviceCardInConversation,
+  findCrossDeviceCardInConversation, upsertCrossDeviceCardInConversation, preserveCrossDeviceCardWrites,
 } from './chat/cross_device_card.ts';
 export type {
   CrossDeviceCardAttachment, ScreenCardPayload, ResultCardPayload, FileCardPayload,

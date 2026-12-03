@@ -8,7 +8,7 @@ import type {
   CloudDialogueReplyRefInput, CloudDialogueReactionResult,
   ComposerReplyDraft, FoldedReactionEntry, CloudProactiveCardItem,
 } from '@amber/chat-domain';
-import { deriveNoteTitleFromBody, makeResultCrossDeviceCard } from '@amber/chat-domain';
+import { deriveNoteTitleFromBody, makeResultCrossDeviceCard, crossDeviceResultMessageParts } from '@amber/chat-domain';
 import {
   makeUIMessage, makeMessageNode, toMessageNode,
   patchConversation, newId, nowIso,
@@ -42,6 +42,7 @@ import {
   type MacGatewayConnection, type CloudDialogueInputState,
   type CloudDialogueReceipt, type CloudDialogueEvent, type CloudDialogueEventsPage,
 } from '../MacGatewayClient.ets';
+import { loadDialogueResultAttachments } from '../CrossDeviceWave2Runtime.ets';
 import type {
   ConversationTaskRunner, LocalTaskRecord, LocalTaskInputRecord,
 } from '../ConversationTaskRunner.ets';
@@ -696,6 +697,9 @@ export class ChatCloudDialogueSession {
       if (nextEnabled) {
         this.refreshCloudConfiguration(false).catch((): void => {});
       }
+      await this.restoreInactiveDialogue(nextMac, revision);
+      await this.restoreInactiveDialogue(nextCloud, revision);
+      if (revision !== this.configRevision) return;
       if (this.shouldPollCloud() || this.oneOffDialogues.length > 0) {
         this.ensurePolling();
         await this.pollOnce();
@@ -704,6 +708,32 @@ export class ChatCloudDialogueSession {
       }
     } catch (_e) {
       // 配置读取异常不阻塞页面
+    }
+  }
+
+  private async restoreInactiveDialogue(connection: MacGatewayConnection | null, revision: number): Promise<void> {
+    if (connection === null || this.isCurrentPairing(connection) || this.ports === null) return;
+    const raw: string | null = await this.ports.kvStore.get(dialogueStateKeyForGateway(connection));
+    if (raw === null || revision !== this.configRevision) return;
+    const state: PersistedCloudDialogueSlice = JSON.parse(raw) as PersistedCloudDialogueSlice;
+    if (state.scopeKey !== this.scopeKey(connection)) return;
+    const client: CloudDialogueClientLike = this.clientForConnection(connection);
+    for (const input of state.inputs) {
+      const owner: string = input.conversationId ?? state.boundConversationId;
+      if (!owner || input.kind !== 'message' || input.state === 'cancelled') continue;
+      const pendingTask: boolean = state.tasks.some((task: CloudDialogueTaskRecord): boolean =>
+        task.workItemId === input.workItemId && ['queued', 'running', 'blocked', 'unknown'].includes(task.status));
+      const pendingReply: boolean = input.workItemId.length === 0
+        && (input.state === 'received' || Date.now() - input.updatedAt < 15000);
+      if (!pendingTask && !pendingReply) continue;
+      await this.followOneOffDialogue(connection, client, owner, {
+        requestId: input.requestId,
+        eventId: input.eventId,
+        topicId: input.topicId,
+        workItemIds: input.workItemId.length > 0 ? [input.workItemId] : [],
+        state: input.state,
+        replayed: true,
+      });
     }
   }
 
@@ -1172,13 +1202,14 @@ export class ChatCloudDialogueSession {
             targetLabel,
             summary: body.length > 120 ? `${body.substring(0, 119).trimEnd()}…` : body,
             detailText: body,
-            attachments: [],
+            attachments: await loadDialogueResultAttachments(ev, MacGatewayClient.of(conn), owner),
           })
           : undefined;
         await this.appendOrUpdateConversationMessage(owner, cloudBubbleId(kind, ledger, ev.id), 'assistant',
           body, null, slot, ref, ev.replyTo ?? undefined, undefined, ev.createdAtMs ?? undefined,
-          resultCard !== undefined ? [resultCard] : undefined);
-        if (ev.kind === 'task_result' && (ev.outcome === 'completed' || ev.outcome === 'failed' || ev.outcome === 'cancelled')) {
+          resultCard !== undefined ? crossDeviceResultMessageParts(resultCard) : undefined);
+        if ((ev.kind === 'assistant_reply' && receipt.workItemIds.length === 0)
+          || (ev.kind === 'task_result' && (ev.outcome === 'completed' || ev.outcome === 'failed' || ev.outcome === 'cancelled'))) {
           terminal = true;
         }
       }
@@ -2509,11 +2540,12 @@ export class ChatCloudDialogueSession {
         targetLabel,
         summary: summaryText,
         detailText,
-        attachments: [],
+        attachments: this.connection !== null
+          ? await loadDialogueResultAttachments(ev, MacGatewayClient.of(this.connection), owner) : [],
       });
       await this.appendOrUpdateConversationMessage(
         owner, msgId, 'assistant', body, meta, remoteSource, originRef, ev.replyTo ?? undefined, folded, resultCreatedAtMs,
-        card === null ? [resultCard] : undefined,
+        card === null ? crossDeviceResultMessageParts(resultCard) : undefined,
       );
       if (finalStatus === 'completed') this.emitSuggestionEvent(ev, owner);
     }

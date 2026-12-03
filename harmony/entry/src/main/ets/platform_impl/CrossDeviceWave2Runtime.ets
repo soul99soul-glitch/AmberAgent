@@ -29,6 +29,8 @@ import type {
   TodoSyncBatchResponse,
   ProceduralRuleItem,
   ProceduralRuleListResponse,
+  CloudDialogueEvent,
+  CrossDeviceCardAttachment,
   ConversationHandoffCreateRequest,
   ConversationHandoffItem,
   ConversationHandoffListResponse,
@@ -644,12 +646,17 @@ const loadDismissedHandoffs = async (store: KeyValueStore): Promise<Set<string>>
 export const sendConversationHandoff = async (
   req: ConversationHandoffCreateRequest,
   kv?: KeyValueStore,
+  source?: MacGatewayConnection,
 ): Promise<ConversationHandoffItem> => {
   const store: KeyValueStore = kv ?? getChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
-  const conn: MacGatewayConnection | null = cfg.cloud ?? cfg.mac;
+  const conn: MacGatewayConnection | null = cfg.cloud;
+  syncApiSupportGatewayKey(conn);
   if (conn === null) {
-    throw new Error('请先在「Amber 多终端」配对云端或 Mac 终端后再使用对话接力');
+    throw new Error('请先在「Amber 多终端」连接 Amber 云端后再使用对话接力');
+  }
+  if (source !== undefined && !sameGatewaySlotPairing(conn, source)) {
+    throw new Error('云端连接已变更，请重新发起接力。');
   }
   try {
     return await MacGatewayClient.of(conn).createHandoff(req, conn.slot);
@@ -660,7 +667,7 @@ export const sendConversationHandoff = async (
     }
     if (isUnsupportedStatus(err)) {
       markCrossDeviceApiFeatureUnsupported('handoff');
-      throw new Error('当前连接的终端版本暂不支持对话接力，请升级后重试');
+      throw err;
     }
     throw err;
   }
@@ -702,10 +709,7 @@ export const fetchLatestIncomingHandoff = async (
     }
   };
 
-  await Promise.all([
-    querySlot(cfg.cloud, 'cloud'),
-    querySlot(cfg.mac, 'mac'),
-  ]);
+  await querySlot(cfg.cloud, 'cloud');
   const dismissed: Set<string> = await loadDismissedHandoffs(store);
   return pickLatestIncomingHandoff(collected, selfDeviceIds, Date.now(), dismissed);
 };
@@ -886,7 +890,7 @@ export const fetchCrossDeviceInbox = async (
     fetchLatestIncomingHandoff(store),
   ]);
   return {
-    now: Date.now(),
+    now: 0,
     approvals: fallback[0],
     handoffs: fallback[1] !== null ? [fallback[1]] : [],
     relayItems: [],
@@ -1017,9 +1021,22 @@ export const requestRemoteScreenPeek = async (
       message: '请先在「设置 › Amber 多终端 › 云端」完成连接，才能查看其他设备的屏幕画面。',
     };
   }
+  if (!apiSupportState.screenPeek) {
+    return { status: 'unsupported', message: '当前云端版本暂不支持远程查看屏幕。' };
+  }
   const client: MacGatewayClient = MacGatewayClient.of(conn);
   try {
-    const response: RemoteScreenPeekResponse = await client.requestScreenPeek(targetDeviceId, true);
+    let response: RemoteScreenPeekResponse;
+    try {
+      response = await client.requestScreenPeek(targetDeviceId, true);
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(String(e));
+      if (!(err instanceof MacGatewayError && err.statusCode === 400 && err.errorCode === 'invalid_screen_peek_request')) {
+        throw err;
+      }
+      // Wave 2 gateways reject the new option before dispatching any screen request.
+      response = await client.requestScreenPeek(targetDeviceId, false);
+    }
     if (response.status === 'offline') {
       return {
         status: 'no_device_online',
@@ -1027,18 +1044,19 @@ export const requestRemoteScreenPeek = async (
       };
     }
     if (response.status === 'error') {
-      return { status: 'error', message: response.message || '目标设备暂时无法提供屏幕画面。' };
+      return { status: 'error', message: '目标设备暂时无法提供屏幕画面。' };
     }
     if (typeof response.deviceId !== 'string' || response.deviceId.trim().length === 0) {
       throw new Error('远端画面缺少设备来源');
     }
+    if (targetDeviceId && response.deviceId !== targetDeviceId) throw new Error('远端画面来源不一致');
     let base64: string = response.dataBase64 ?? response.result?.thumbnailBase64 ?? '';
     let mime: string = response.mimeType ?? 'image/jpeg';
     const relayId: string = response.relayId?.trim() ?? '';
     if (relayId.length > 0) {
       const detail: AmberRelayItemDetail = await client.getRelayItem(relayId);
       // §2.2 去掉“仅 Android”硬编码：任意声明 screen.snapshot 的在线设备均可被看
-      if (detail.kind !== 'image' || detail.byteSize > AMBER_RELAY_MAX_BYTES) {
+      if (detail.kind !== 'image' || detail.sourceDeviceId !== response.deviceId || detail.byteSize > AMBER_RELAY_MAX_BYTES) {
         throw new Error('远端画面格式或大小无效');
       }
       base64 = detail.dataBase64 ?? '';
@@ -1078,6 +1096,36 @@ export const requestRemoteScreenPeek = async (
     }
     return { status: 'error', message: `暂时无法获取屏幕画面，请稍后重试。` };
   }
+};
+
+export const loadDialogueResultAttachments = async (
+  event: CloudDialogueEvent,
+  client: MacGatewayClient,
+  conversationId: string,
+): Promise<CrossDeviceCardAttachment[]> => {
+  const attachments: CrossDeviceCardAttachment[] = [];
+  for (const item of event.attachments ?? []) {
+    if (!item.relayId || !item.mimeType) continue;
+    const attachment: CrossDeviceCardAttachment = {
+      name: item.filename || '附件',
+      mimeType: item.mimeType,
+      relayId: item.relayId,
+      sizeBytes: item.byteSize,
+    };
+    if (item.mimeType.startsWith('image/')) {
+      try {
+        const detail: AmberRelayItemDetail = await client.getRelayItem(item.relayId);
+        if (detail.kind === 'image' && detail.dataBase64 && detail.byteSize <= AMBER_RELAY_MAX_BYTES) {
+          attachment.url = await saveBase64MediaToLocalFile(
+            detail.dataBase64, detail.mimeType, 'image', attachment.name, conversationId);
+        }
+      } catch (_e) {
+        // 文件卡仍保留引用，用户可点开重试。
+      }
+    }
+    attachments.push(attachment);
+  }
+  return attachments;
 };
 
 export const requestAndroidRemoteScreenPeek = async (

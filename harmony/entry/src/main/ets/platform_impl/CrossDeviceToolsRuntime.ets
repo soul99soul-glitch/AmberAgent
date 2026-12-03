@@ -12,7 +12,10 @@ import type {
   CloudDialogueEvent,
   CloudDialogueEventsPage,
   CloudDialogueReceipt,
+  UIMessagePartCrossDeviceCard,
   Conversation,
+  ConversationHandoffItem,
+  ConversationHandoffCreateRequest,
   CrossDeviceCallResponse,
   CrossDeviceCardAttachment,
   CrossDeviceDelegateOutcome,
@@ -34,14 +37,17 @@ import {
   AMBER_RELAY_MAX_BYTES,
   buildHandoffCreateRequestFromMessages,
   createCrossDeviceTools,
+  makeResultCrossDeviceCard,
+  upsertCrossDeviceCardInConversation,
   currentMessages,
   isUpfrontCloudAcknowledgement,
   newId,
   normalizeCloudDialogueReceipt,
   normalizeWorkspacePath,
   sortCloudDialogueEventsAscending,
+  sameGatewaySlotPairing,
 } from '@amber/chat-domain';
-import { getChatKvStore } from '../di/AppContainer.ets';
+import { getChatKvStore, getConversationRunService } from '../di/AppContainer.ets';
 import {
   MacGatewayClient,
   MacGatewayError,
@@ -50,6 +56,7 @@ import {
 } from './MacGatewayClient.ets';
 import {
   localHarmonyDeviceName,
+  loadDialogueResultAttachments,
   markCrossDeviceApiFeatureUnsupported,
   requestRemoteScreenPeek,
   saveBase64MediaToLocalFile,
@@ -57,6 +64,150 @@ import {
   type RemoteScreenPeekResult,
 } from './CrossDeviceWave2Runtime.ets';
 import { mimeByName, readUriBytes } from './chat/ChatAttachmentIO.ets';
+
+export interface DeviceCallOwner {
+  conversationId: string;
+  deviceId: string;
+  deviceName: string;
+}
+
+export const deviceCallOwnerKey = (connection: MacGatewayConnection, callId: string): string =>
+  `cross_device_call_v1/${connection.gatewayId}/${connection.deviceId}/${callId}`;
+
+const PENDING_DELEGATIONS_KEY: string = 'cross_device_pending_delegations_v1';
+
+interface PendingDelegation {
+  conversationId: string;
+  target: 'mac' | 'cloud';
+  gatewayId: string;
+  deviceId: string;
+  cardId: string;
+  receipt: CloudDialogueReceipt;
+  cursor: number;
+}
+
+let delegationWrites: Promise<void> = Promise.resolve();
+let delegationRefreshInFlight: boolean = false;
+
+const readPendingDelegations = async (kv: KeyValueStore): Promise<PendingDelegation[]> => {
+  const raw: string | null = await kv.get(PENDING_DELEGATIONS_KEY);
+  return raw === null ? [] : JSON.parse(raw) as PendingDelegation[];
+};
+
+const savePendingDelegation = (kv: KeyValueStore, pending: PendingDelegation, finished: boolean): Promise<void> => {
+  const write: Promise<void> = delegationWrites.then(async (): Promise<void> => {
+    const entries: PendingDelegation[] = (await readPendingDelegations(kv))
+      .filter((item: PendingDelegation): boolean => item.cardId !== pending.cardId);
+    if (!finished) entries.push(pending);
+    await kv.put(PENDING_DELEGATIONS_KEY, JSON.stringify(entries));
+  });
+  delegationWrites = write.catch((): void => {});
+  return write;
+};
+
+const matchesDelegation = (event: CloudDialogueEvent, pending: PendingDelegation): boolean => {
+  if (event.conversationId && event.conversationId !== pending.conversationId) return false;
+  const receipt: CloudDialogueReceipt = pending.receipt;
+  if (event.causedByInputId || event.causedByRequestId) {
+    return event.causedByInputId === receipt.eventId || event.causedByRequestId === receipt.requestId;
+  }
+  return (typeof event.workItemId === 'string' && receipt.workItemIds.includes(event.workItemId))
+    || (typeof event.topicId === 'string' && event.topicId.length > 0 && event.topicId === receipt.topicId);
+};
+
+const readDelegationOutcome = async (
+  pending: PendingDelegation,
+  connection: MacGatewayConnection,
+): Promise<CrossDeviceDelegateOutcome> => {
+  const client: MacGatewayClient = MacGatewayClient.of(connection);
+  const page: CloudDialogueEventsPage = await client.events(pending.cursor, 100, pending.conversationId);
+  const targetLabel: string = pending.target === 'mac' ? 'Mac' : '云端';
+  let status: 'done' | 'running' | 'failed' = 'running';
+  let detailText: string = '';
+  let attachments: CrossDeviceCardAttachment[] = [];
+  for (const event of sortCloudDialogueEventsAscending(page.items)) {
+    if (!matchesDelegation(event, pending)) continue;
+    const directReply: boolean = event.kind === 'assistant_reply' && !isUpfrontCloudAcknowledgement(event)
+      && pending.receipt.workItemIds.length === 0;
+    const terminalTask: boolean = event.kind === 'task_result'
+      && (event.outcome === 'completed' || event.outcome === 'failed' || event.outcome === 'cancelled');
+    if (!directReply && !terminalTask && event.kind !== 'input_cancelled') continue;
+    status = event.outcome === 'failed' || event.outcome === 'cancelled' || event.kind === 'input_cancelled'
+      ? 'failed' : 'done';
+    detailText = event.text.trim();
+    attachments = await loadDialogueResultAttachments(event, client, pending.conversationId);
+  }
+  pending.cursor = Math.max(pending.cursor, page.nextCursor);
+  if (detailText.length === 0) {
+    detailText = status === 'done' ? `${targetLabel}已完成处理。` : (status === 'failed'
+      ? `${targetLabel}未完成这项任务。` : `已交给 ${targetLabel} 处理，结果会回到本对话。`);
+  }
+  return {
+    ok: status !== 'failed',
+    target: pending.target,
+    targetLabel,
+    cardId: pending.cardId,
+    title: `${targetLabel}执行结果`,
+    summary: detailText.length > 120 ? `${detailText.substring(0, 119).trimEnd()}…` : detailText,
+    detailText,
+    status,
+    attachments,
+    sourceDeviceId: connection.gatewayId,
+    sourceDeviceName: connection.name || targetLabel,
+  };
+};
+
+export const refreshPendingCrossDeviceDelegations = async (kv: KeyValueStore, isForeground: () => boolean): Promise<void> => {
+  if (delegationRefreshInFlight) return;
+  delegationRefreshInFlight = true;
+  try {
+    const runService = getConversationRunService();
+    const pending: PendingDelegation[] = await readPendingDelegations(kv);
+    if (pending.length === 0 || !isForeground()) return;
+    const config: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+    for (const item of pending) {
+      if (!isForeground()) break;
+      const connection: MacGatewayConnection | null = item.target === 'mac' ? config.mac : config.cloud;
+      if (connection === null || connection.gatewayId !== item.gatewayId || connection.deviceId !== item.deviceId
+        || runService.isBusy(item.conversationId)) continue;
+      try {
+        const outcome: CrossDeviceDelegateOutcome = await readDelegationOutcome(item, connection);
+        if (!isForeground()) break;
+        const latest: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+        if (!sameGatewaySlotPairing(item.target === 'mac' ? latest.mac : latest.cloud, connection)) continue;
+        if (outcome.status === 'running') {
+          await savePendingDelegation(kv, item, false);
+          continue;
+        }
+        const card: UIMessagePartCrossDeviceCard = makeResultCrossDeviceCard({
+          cardId: item.cardId,
+          sourceDeviceId: connection.gatewayId,
+          sourceDeviceName: outcome.sourceDeviceName ?? outcome.targetLabel,
+          title: outcome.title,
+          status: outcome.status,
+          targetLabel: outcome.targetLabel,
+          summary: outcome.summary,
+          detailText: outcome.detailText,
+          attachments: outcome.attachments ?? [],
+        });
+        let busy: boolean = false;
+        await runService.mutateStoredConversation(item.conversationId, (conversation: Conversation): Conversation | null => {
+          busy = runService.isBusy(item.conversationId);
+          if (busy) return null;
+          return upsertCrossDeviceCardInConversation(conversation, card, {
+            modelId: item.target === 'mac' ? 'mac-gateway' : 'cloud-gateway',
+          });
+        });
+        if (!busy) await savePendingDelegation(kv, item, true);
+      } catch (_e) {
+        // Retain the accepted request for the next foreground poll.
+      }
+    }
+  } finally {
+    delegationRefreshInFlight = false;
+  }
+};
+
 
 export interface CrossDeviceToolsContext {
   conversationId: string;
@@ -152,8 +303,104 @@ const findAttachmentInConversation = (
   return null;
 };
 
+export const sendStoredConversationHandoff = async (
+  conv: Conversation,
+  kv: KeyValueStore,
+  deviceId?: string,
+  pendingTask?: string,
+): Promise<ConversationHandoffItem> => {
+  const msgs: UIMessage[] = currentMessages(conv).filter((message: UIMessage): boolean =>
+    message.role === 'user' || message.role === 'assistant').slice(-30);
+  const conn: MacGatewayConnection | null = (await loadDualSlotGateways(kv)).cloud;
+  const attachmentsByMessageId: Record<string, HandoffMessageAttachment[]> = {};
+  // 尽最大努力把最近 30 条消息里的本地附件上传为 relayId，确保 §2.3 完整上下文
+  if (conn !== null) {
+    const client: MacGatewayClient = MacGatewayClient.of(conn);
+    for (const m of msgs) {
+      const uploaded: HandoffMessageAttachment[] = [];
+      for (let j: number = 0; j < m.parts.length && uploaded.length < 10; j++) {
+        const p: UIMessagePart = m.parts[j];
+        if (p.type !== 'document' && p.type !== 'image') continue;
+        if (!p.url.startsWith('file://')) continue;
+        try {
+          const bytes: Uint8Array = readUriBytes(p.url);
+          if (bytes.byteLength === 0 || bytes.byteLength > AMBER_RELAY_MAX_BYTES) continue;
+          const name: string = p.type === 'document'
+            ? (p.fileName || basenameOf(p.url) || 'file.bin')
+            : (basenameOf(p.url) || 'image.jpg');
+          const mimeType: string = p.type === 'document'
+            ? (p.mime || mimeByName(name))
+            : (mimeByName(name) || 'image/jpeg');
+          const dataBase64: string = await new util.Base64Helper().encodeToString(bytes);
+          const meta: AmberRelayItemMeta = await client.createRelayItem({
+            kind: p.type === 'image' ? 'image' : 'file',
+            mimeType,
+            filename: name,
+            dataBase64,
+            targetDeviceId: deviceId,
+            ttlSeconds: 900,
+          });
+          uploaded.push({ relayId: meta.id, mimeType: meta.mimeType, name: meta.filename ?? name });
+        } catch (_e) {
+          // 单个附件上传失败不阻断文本接力
+        }
+      }
+      if (uploaded.length > 0) attachmentsByMessageId[m.id] = uploaded;
+    }
+  }
+  const req: ConversationHandoffCreateRequest = buildHandoffCreateRequestFromMessages(
+    conv.id,
+    conv.title || '当前对话',
+    'local',
+    msgs,
+    undefined,
+    undefined,
+    deviceId,
+    {
+      sourceDeviceName: localHarmonyDeviceName(),
+      pendingTask,
+      attachmentsByMessageId,
+    },
+  );
+  return sendConversationHandoff(req, kv, conn ?? undefined);
+};
+
+export const downloadHandoffAttachments = async (
+  item: ConversationHandoffItem,
+  kv: KeyValueStore,
+  conversationId: string,
+): Promise<Map<string, UIMessagePart>> => {
+  const loaded: Map<string, UIMessagePart> = new Map<string, UIMessagePart>();
+  const connection: MacGatewayConnection | null = (await loadDualSlotGateways(kv)).cloud;
+  if (connection === null || connection.gatewayId !== item.gatewayId || connection.deviceId !== item.pairedDeviceId) {
+    return loaded;
+  }
+  const client: MacGatewayClient = MacGatewayClient.of(connection);
+  for (const message of item.messages) {
+    for (const attachment of message.attachments ?? []) {
+      if (loaded.has(attachment.relayId)) continue;
+      try {
+        const detail: AmberRelayItemDetail = await client.getRelayItem(attachment.relayId);
+        if (!detail.dataBase64 || detail.byteSize > AMBER_RELAY_MAX_BYTES) continue;
+        const kind: 'image' | 'file' = detail.kind === 'image' ? 'image' : 'file';
+        const url: string = await saveBase64MediaToLocalFile(
+          detail.dataBase64, detail.mimeType, kind, attachment.name, conversationId);
+        const part: UIMessagePart = kind === 'image'
+          ? { type: 'image', url, metadata: null }
+          : { type: 'document', url, fileName: attachment.name, mime: detail.mimeType, metadata: null };
+        loaded.set(attachment.relayId, part);
+      } catch (_e) {
+        // 过期或无法读取的附件仍在来源消息里显示名称。
+      }
+    }
+  }
+  return loaded;
+};
+
 export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): AgentTool[] => {
   const kvStore = (): KeyValueStore => ctx.kv ?? getChatKvStore();
+
+  let knownDevices: DeviceCapabilitiesSnapshot[] = [];
 
   const resolveCloudConn = async (): Promise<MacGatewayConnection | null> => {
     const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kvStore());
@@ -178,7 +425,8 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
     listDevices: async (): Promise<DeviceCapabilitiesSnapshot[]> => {
       const conn: MacGatewayConnection | null = await resolveCloudConn();
       if (conn === null) return [];
-      return await MacGatewayClient.of(conn).getDeviceCapabilities();
+      knownDevices = await MacGatewayClient.of(conn).getDeviceCapabilities();
+      return knownDevices;
     },
 
     callDevice: async (
@@ -204,6 +452,16 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
           waitSeconds,
           conversationId: ctx.conversationId,
         });
+        if (resp.callId.length > 0 && resp.status === 'pending') {
+          const device: DeviceCapabilitiesSnapshot | undefined = knownDevices.find(
+            (item: DeviceCapabilitiesSnapshot): boolean => item.deviceId === deviceId);
+          const owner: DeviceCallOwner = {
+            conversationId: ctx.conversationId,
+            deviceId,
+            deviceName: device?.deviceName ?? '远端设备',
+          };
+          await kvStore().put(deviceCallOwnerKey(conn, resp.callId), JSON.stringify(owner));
+        }
         // 若仍在处理中，补查最多 3 次
         let attempts: number = 0;
         while (resp.status === 'pending' && resp.callId.length > 0 && attempts < 3) {
@@ -344,68 +602,13 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       pendingTask?: string,
     ): Promise<CrossDeviceHandoffOutcome> => {
       const conv: Conversation = ctx.getConversation();
-      const msgs: UIMessage[] = currentMessages(conv);
-      const conn: MacGatewayConnection | null = await resolveCloudConn();
-      const attachmentsByMessageId: Record<string, HandoffMessageAttachment[]> = {};
-      // 尽最大努力把最近 30 条消息里的本地附件上传为 relayId，确保 §2.3 完整上下文
-      if (conn !== null) {
-        const client: MacGatewayClient = MacGatewayClient.of(conn);
-        const startIdx: number = Math.max(0, msgs.length - 30);
-        for (let i: number = startIdx; i < msgs.length; i++) {
-          const m: UIMessage = msgs[i];
-          if (m.role !== 'user' && m.role !== 'assistant') continue;
-          const uploaded: HandoffMessageAttachment[] = [];
-          for (let j: number = 0; j < m.parts.length; j++) {
-            const p: UIMessagePart = m.parts[j];
-            if (p.type !== 'document' && p.type !== 'image') continue;
-            if (!p.url.startsWith('file://')) continue;
-            try {
-              const bytes: Uint8Array = readUriBytes(p.url);
-              if (bytes.byteLength === 0 || bytes.byteLength > AMBER_RELAY_MAX_BYTES) continue;
-              const name: string = p.type === 'document'
-                ? (p.fileName || basenameOf(p.url) || 'file.bin')
-                : (basenameOf(p.url) || 'image.jpg');
-              const mimeType: string = p.type === 'document'
-                ? (p.mime || mimeByName(name))
-                : (mimeByName(name) || 'image/jpeg');
-              const dataBase64: string = await new util.Base64Helper().encodeToString(bytes);
-              const meta: AmberRelayItemMeta = await client.createRelayItem({
-                kind: p.type === 'image' ? 'image' : 'file',
-                mimeType,
-                filename: name,
-                dataBase64,
-                targetDeviceId: deviceId,
-                ttlSeconds: 900,
-              });
-              uploaded.push({ relayId: meta.id, mimeType: meta.mimeType, name: meta.filename ?? name });
-            } catch (_e) {
-              // 单个附件上传失败不阻断文本接力
-            }
-          }
-          if (uploaded.length > 0) attachmentsByMessageId[m.id] = uploaded;
-        }
-      }
-      const req = buildHandoffCreateRequestFromMessages(
-        conv.id,
-        conv.title || '当前对话',
-        'local',
-        msgs,
-        undefined,
-        undefined,
-        deviceId,
-        {
-          sourceDeviceName: localHarmonyDeviceName(),
-          pendingTask,
-          attachmentsByMessageId,
-        },
-      );
-      const item = await sendConversationHandoff(req, kvStore());
+      const item: ConversationHandoffItem = await sendStoredConversationHandoff(conv, kvStore(), deviceId, pendingTask);
       return {
         ok: true,
         handoffId: item.id,
         title: item.title ?? (conv.title || '当前对话'),
         summary: item.summary,
-        messageCount: (req.messages ?? []).length,
+        messageCount: item.messages.length,
         sourceConversationId: conv.id,
         pendingTask,
       };
@@ -433,74 +636,42 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       }
       const client: MacGatewayClient = MacGatewayClient.of(conn);
       const reqId: string = `delegate-${Date.now()}-${newId().substring(0, 10)}`;
-      let cursor: number = 0;
-      try {
-        const baseline: CloudDialogueEventsPage = await client.events(0, 1, ctx.conversationId);
-        cursor = baseline.nextCursor;
-      } catch (_e) {
-        cursor = 0;
-      }
       const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(
         await client.messages(reqId, task, ctx.conversationId),
       );
+      const pending: PendingDelegation = {
+        conversationId: ctx.conversationId,
+        target,
+        gatewayId: conn.gatewayId,
+        deviceId: conn.deviceId,
+        cardId: `result-${reqId}`,
+        receipt,
+        cursor: 0,
+      };
+      await savePendingDelegation(kvStore(), pending, false);
       const deadlineMs: number = Date.now() + 35_000;
-      let latestReplyText: string = '';
-      let terminalStatus: 'done' | 'running' | 'failed' = 'running';
-      const attachments: CrossDeviceCardAttachment[] = [];
-
-      while (Date.now() < deadlineMs) {
-        await sleepMs(1200);
-        try {
-          const page: CloudDialogueEventsPage = await client.events(cursor, 100, ctx.conversationId);
-          const sorted: CloudDialogueEvent[] = sortCloudDialogueEventsAscending(page.items);
-          for (let i: number = 0; i < sorted.length; i++) {
-            const ev: CloudDialogueEvent = sorted[i];
-            if (ev.conversationId && ev.conversationId !== ctx.conversationId) continue;
-            const matches: boolean = ev.causedByInputId || ev.causedByRequestId
-              ? ev.causedByInputId === receipt.eventId || ev.causedByRequestId === receipt.requestId
-              : (typeof ev.workItemId === 'string' && receipt.workItemIds.includes(ev.workItemId))
-                || (typeof ev.topicId === 'string' && ev.topicId.length > 0 && ev.topicId === receipt.topicId);
-            if (!matches) continue;
-            if (ev.kind === 'assistant_reply' && !isUpfrontCloudAcknowledgement(ev)) {
-              if (ev.text.trim().length > 0) latestReplyText = ev.text.trim();
-            } else if (ev.kind === 'task_result') {
-              if (ev.text.trim().length > 0) latestReplyText = ev.text.trim();
-              if (ev.outcome === 'failed' || ev.outcome === 'cancelled') {
-                terminalStatus = 'failed';
-              } else {
-                terminalStatus = 'done';
-              }
-            }
-          }
-          cursor = Math.max(cursor, page.nextCursor);
-          if (terminalStatus === 'done' || terminalStatus === 'failed') break;
-          if (latestReplyText.length > 0 && receipt.workItemIds.length === 0) {
-            terminalStatus = 'done';
-            break;
-          }
-        } catch (_e) {
-          // 瞬时网络波动继续等到超时
-        }
-      }
-
-      const detailText: string = latestReplyText.length > 0
-        ? latestReplyText
-        : `已将任务交给 ${targetLabel} 处理中，稍后结果会自动同步回本对话。`;
-      const summary: string = detailText.length > 120
-        ? `${detailText.substring(0, 119).trimEnd()}…`
-        : detailText;
-      return {
-        ok: terminalStatus !== 'failed',
+      const initial = (): CrossDeviceDelegateOutcome => ({
+        ok: true,
         target,
         targetLabel,
+        cardId: pending.cardId,
         title: `${targetLabel}执行结果`,
-        summary,
-        detailText,
-        status: terminalStatus,
-        attachments,
+        summary: `已交给 ${targetLabel} 处理`,
+        detailText: `已交给 ${targetLabel} 处理，结果会回到本对话。`,
+        status: 'running',
         sourceDeviceId: conn.gatewayId,
         sourceDeviceName: conn.name || targetLabel,
-      };
+      });
+      while (Date.now() < deadlineMs) {
+        try {
+          const outcome: CrossDeviceDelegateOutcome = await readDelegationOutcome(pending, conn);
+          if (outcome.status !== 'running') return outcome;
+        } catch (_e) {
+          break;
+        }
+        await sleepMs(1200);
+      }
+      return initial();
     },
 
     receiveRelayItem: async (relayId: string): Promise<CrossDeviceRelayReceiveOutcome> => {

@@ -264,7 +264,7 @@ export const groupMessageParts = (parts: UIMessagePart[]): MessagePartBlock[] =>
           pendingText = { type: 'text', text: pendingText.text, metadata: part.metadata };
         }
       }
-    } else {
+    } else if (part.type !== 'image' || part.metadata?.['crossDeviceResultAttachment'] !== true) {
       // image/video/audio/document/mini_app → 独立 ContentBlock
       flushText();
       flushThinkingSteps();

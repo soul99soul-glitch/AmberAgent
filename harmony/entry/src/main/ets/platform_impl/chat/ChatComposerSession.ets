@@ -379,14 +379,32 @@ export class ChatComposerSession {
     promptAction.showToast({ message: `已作为文件附件(${text.length} 字符)`, duration: 1800 });
   }
 
-  attachCrossDeviceFile(base64: string, fileName: string, mime: string): void {
-    const cleanMime: string = mime.trim().length > 0 ? mime.trim() : 'application/octet-stream';
-    const dataUrl: string = `data:${cleanMime};base64,${base64}`;
-    if (cleanMime.startsWith('image/')) {
-      this.pendingImages = [...this.pendingImages, dataUrl];
-    } else {
-      this.pendingDocs = [...this.pendingDocs,
-        { url: dataUrl, fileName: fileName || 'attachment', mime: cleanMime } as PendingDoc];
+  async sendCrossDeviceFile(base64: string, fileName: string, mime: string): Promise<boolean> {
+    if (this.conversation === null || this.sendPrechecking) return false;
+    const owner: string = this.conversation.id;
+    const mimeType: string = mime.trim() || 'application/octet-stream';
+    const text: string = '请处理这个文件。';
+    const url: string = `data:${mimeType};base64,${base64}`;
+    const cloud: ChatCloudDialogueSession | null = this.deps.cloudDialogue?.() ?? null;
+    if (cloud?.switchingMode) return false;
+    if (cloud?.isActiveMode()) {
+      return cloud.submitComposerText(text, null, [{ mimeType, filename: fileName, dataBase64: base64 }]);
+    }
+    const attachment: UIMessagePart = mimeType.startsWith('image/')
+      ? { type: 'image', url, metadata: null }
+      : { type: 'document', url, fileName, mime: mimeType, metadata: null };
+    const parts: UIMessagePart[] = [{ type: 'text', text, metadata: null }, attachment];
+    this.sendPrechecking = true;
+    const sequence: number = ++this.sendPreflightSeq;
+    try {
+      if (!await this.prepareComposerSend(parts, owner, sequence)) return false;
+      if (this.deps.runService.isBusy(owner)) {
+        await this.enqueuePendingParts(parts, true, 'FOLLOWUP');
+        return true;
+      }
+      return this.sendParts(parts);
+    } finally {
+      this.finishComposerPreflight(sequence);
     }
   }
 

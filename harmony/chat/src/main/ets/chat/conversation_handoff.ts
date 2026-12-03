@@ -5,7 +5,7 @@ import type { AmberRelayTargetPlatform } from './cloud_dialogue_contract.ts';
 import type { RemoteGatewaySlot } from './gateway_slots.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessage, UIMessagePart } from './message.ts';
-import { makeAssistantMessage, makeSystemMessage, makeUIMessage, makeUserMessage, toText } from './message.ts';
+import { makeSystemMessage, makeUIMessage, toText } from './message.ts';
 import type { Conversation, MessageNode } from './conversation.ts';
 import { makeConversation, toMessageNode } from './conversation.ts';
 import { utf8ByteLength } from './memory_sync.ts';
@@ -167,7 +167,8 @@ export const normalizeHandoffRecentMessages = (
     const entry: RawHandoffRecentMessage = raw[i];
     if (entry === null || entry === undefined || typeof entry !== 'object') continue;
     const rawRole: string = typeof entry.role === 'string' ? entry.role.trim().toLowerCase() : 'user';
-    const role: 'user' | 'assistant' = rawRole === 'assistant' ? 'assistant' : 'user';
+    if (rawRole !== 'user' && rawRole !== 'assistant') continue;
+    const role: 'user' | 'assistant' = rawRole;
     const text: string = typeof entry.text === 'string' ? clipText(entry.text, HANDOFF_MAX_MESSAGE_CHARS) : '';
     const attachments: HandoffMessageAttachment[] | undefined = normalizeAttachments(entry.attachments);
     if (text.length === 0 && attachments === undefined) continue;
@@ -463,6 +464,7 @@ export const buildHandoffContinuationConversation = (
   item: ConversationHandoffItem,
   newConversationId: string,
   assistantId?: string,
+  attachmentsByRelayId?: ReadonlyMap<string, UIMessagePart>,
 ): Conversation => {
   const sourceName: string = item.sourceDeviceName.trim() || '其他设备';
   const rawTitle: string = (item.title ?? '').trim();
@@ -488,14 +490,19 @@ export const buildHandoffContinuationConversation = (
   for (let i: number = 0; i < maxCopy.length; i++) {
     const entry: HandoffRecentMessage = maxCopy[i];
     let body: string = entry.text;
-    if (entry.attachments !== undefined && entry.attachments.length > 0) {
-      const names: string[] = entry.attachments.map((a: HandoffMessageAttachment): string => a.name);
-      body = body.length > 0 ? `${body}\n[附带文件：${names.join('、')}]` : `[附带文件：${names.join('、')}]`;
+    const parts: UIMessagePart[] = [];
+    const missing: string[] = [];
+    for (const attachment of entry.attachments ?? []) {
+      const part: UIMessagePart | undefined = attachmentsByRelayId?.get(attachment.relayId);
+      if (part !== undefined) parts.push(part);
+      else missing.push(attachment.name);
     }
-    if (body.trim().length === 0) continue;
-    const msg: UIMessage = entry.role === 'assistant'
-      ? makeAssistantMessage(body)
-      : makeUserMessage(body);
+    if (missing.length > 0) {
+      body = body.length > 0 ? `${body}\n[附带文件：${missing.join('、')}]` : `[附带文件：${missing.join('、')}]`;
+    }
+    if (body.trim().length > 0) parts.unshift({ type: 'text', text: body, metadata: null });
+    if (parts.length === 0) continue;
+    const msg: UIMessage = makeUIMessage(entry.role, parts);
     nodes.push(toMessageNode(msg));
   }
 

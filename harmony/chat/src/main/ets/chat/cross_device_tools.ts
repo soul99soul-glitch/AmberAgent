@@ -12,6 +12,7 @@ import type { CrossDeviceCallResponse } from './cross_device_contract.ts';
 import type { CrossDeviceCardAttachment } from './cross_device_card.ts';
 import {
   makeFileCrossDeviceCard,
+  crossDeviceResultMessageParts,
   makeHandoffCrossDeviceCard,
   makeResultCrossDeviceCard,
   makeScreenCrossDeviceCard,
@@ -54,6 +55,7 @@ export interface CrossDeviceHandoffOutcome {
 }
 
 export interface CrossDeviceDelegateOutcome {
+  cardId?: string;
   ok: boolean;
   target: 'mac' | 'cloud';
   targetLabel: string;
@@ -147,6 +149,9 @@ const textPart = (payload: JsonValue): UIMessagePart => ({
 const errorTextPart = (code: string, message: string): UIMessagePart =>
   textPart({ ok: false, error: { code, message } });
 
+const deviceCallErrorPart = (code: string, message: string): UIMessagePart =>
+  textPart({ callId: '', status: 'failed', result: null, error: { code, message } });
+
 interface StatusCodeErrorLike {
   statusCode?: number;
 }
@@ -172,7 +177,7 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
           deviceId: d.deviceId,
           name: d.deviceName,
           platform: d.platform,
-          online: d.online !== false,
+          online: d.online === true,
           lastActiveAt: d.lastSeenAtMs ?? 0,
           capabilities: d.tools.slice(),
         }));
@@ -195,16 +200,16 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
       deviceId: { type: 'string', description: '目标设备的 deviceId（来自 device_list）' },
       tool: { type: 'string', description: '目标设备 capabilities 中已声明的工具名' },
       arguments: { type: 'object', description: '传给目标工具的参数对象' },
-    }, ['deviceId', 'tool']),
+    }, ['deviceId', 'tool', 'arguments']),
     execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
       if (!(await port.isCloudPaired())) {
-        return [errorTextPart('cloud_not_paired', '需要先在「设置 › Amber 多终端 › 云端」连接云端，才能调用其他设备。')];
+        return [deviceCallErrorPart('cloud_not_paired', '需要先在「设置 › Amber 多终端 › 云端」连接云端，才能调用其他设备。')];
       }
       const obj: JsonObject = asInputObject(input);
       const deviceId: string | null = readStringArg(obj, 'deviceId');
       const toolName: string | null = readStringArg(obj, 'tool');
       if (deviceId === null || toolName === null) {
-        return [errorTextPart('invalid_request', '请提供目标设备的 deviceId 和要调用的 tool 名称。')];
+        return [deviceCallErrorPart('invalid_request', '请指定目标设备和要调用的能力。')];
       }
       const args: JsonObject = readObjectArg(obj, 'arguments');
       try {
@@ -512,7 +517,7 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
         const outcome: CrossDeviceDelegateOutcome = await port.delegateTask(target, task);
         const targetLabel: string = outcome.targetLabel || (target === 'mac' ? 'Mac' : '云端');
         const card: UIMessagePartCrossDeviceCard = makeResultCrossDeviceCard({
-          cardId: `result-${target}-${newId()}`,
+          cardId: outcome.cardId ?? `result-${target}-${newId()}`,
           sourceDeviceId: outcome.sourceDeviceId ?? target,
           sourceDeviceName: outcome.sourceDeviceName ?? targetLabel,
           title: outcome.title || `${targetLabel}执行结果`,
@@ -539,15 +544,7 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
         };
         if (outcome.errorCode !== undefined) outJson['errorCode'] = outcome.errorCode;
         if (outcome.message !== undefined) outJson['message'] = outcome.message;
-        const parts: UIMessagePart[] = [card];
-        if (outcome.attachments !== undefined) {
-          for (let i: number = 0; i < outcome.attachments.length; i++) {
-            const att: CrossDeviceCardAttachment = outcome.attachments[i];
-            if (att.mimeType.startsWith('image/') && att.url !== undefined && att.url.length > 0) {
-              parts.push({ type: 'image', url: att.url, metadata: null });
-            }
-          }
-        }
+        const parts: UIMessagePart[] = crossDeviceResultMessageParts(card);
         parts.push(textPart(outJson));
         return parts;
       } catch (e) {

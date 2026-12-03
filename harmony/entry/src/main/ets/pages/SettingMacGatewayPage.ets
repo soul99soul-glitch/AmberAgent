@@ -30,7 +30,7 @@ import {
   CenteredTitleBar, PlainSection, CardGroup, FooterNote, NavRow, ToggleRow, BtnFill, BtnGhost, PageSpacer,
 } from '../components/PageTemplate.ets';
 import { Icon } from '../components/ui/Icon.ets';
-import { getChatKvStore, getChatRepository } from '../di/AppContainer.ets';
+import { getChatKvStore, getChatRepository, getConversationRunService } from '../di/AppContainer.ets';
 import type {
   CloudConfigViewDto, CloudConfigViewModelDto, CloudConfigCredentialsPatch,
   ProviderSetting, ProviderSettingOpenAIVariant, ProviderSettingClaude,
@@ -45,10 +45,11 @@ import {
   loadProviders, newId, normalizedCloudModelBaseUrl,
   mapLocalProviderTypeToCloudKind,
   defaultDeviceToolConsent, validateRelayCreateRequest, sameGatewaySlotPairing, AMBER_RELAY_MAX_BYTES,
-  buildHandoffCreateRequestFromMessages, currentMessages,
+  makeHandoffCrossDeviceCard, upsertCrossDeviceCardInConversation, isCrossDeviceEndpointUnsupportedStatus,
   buildRecentCrossDeviceActivities, deviceSupportsScreenPeek, deviceSupportsSendFile, deviceSupportsHandoff,
   humanCapabilityLabel, humanPlatformLabel,
 } from '@amber/chat-domain';
+import { sendStoredConversationHandoff } from '../platform_impl/CrossDeviceToolsRuntime.ets';
 import {
   APP_STORAGE_UNIFIED_SYNC_SUMMARY,
   APP_STORAGE_XDEV_API_INBOX_SUPPORTED,
@@ -61,7 +62,6 @@ import {
   setDeviceContextReportEnabled,
   reportHarmonyDeviceContext,
   syncAllCrossDeviceState,
-  sendConversationHandoff,
   requestRemoteScreenPeek,
   localHarmonyDeviceName,
   resetCrossDeviceApiSupport,
@@ -612,7 +612,7 @@ struct SettingMacGatewayPage {
     } catch (e) {
       if (!this.disposed && this.cloudConnection === conn) {
         const err: Error = e as Error;
-        if (!(err instanceof MacGatewayError && (err.statusCode === 404 || err.statusCode === 405))) {
+        if (!(err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode))) {
           await this.forgetSlotIfRevoked('cloud', conn, err);
         }
       }
@@ -722,7 +722,7 @@ struct SettingMacGatewayPage {
 
   private async sendFileToSelectedDevice(): Promise<void> {
     const dev: DeviceCapabilitiesSnapshot | null = this.selectedDevice;
-    const conn: MacGatewayConnection | null = this.cloudConnection ?? this.macConnection;
+    const conn: MacGatewayConnection | null = this.cloudConnection;
     if (dev === null || conn === null || this.deviceActionBusy) return;
     this.deviceActionBusy = true;
     try {
@@ -750,7 +750,7 @@ struct SettingMacGatewayPage {
       this.refreshDropInbox();
     } catch (e) {
       const err: Error = e as Error;
-      if (err instanceof MacGatewayError && (err.statusCode === 404 || err.statusCode === 405)) {
+      if (err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode)) {
         markCrossDeviceApiFeatureUnsupported('relay');
       } else {
         this.showNotice(friendlyGatewayError(err), true, (): void => { this.sendFileToSelectedDevice(); });
@@ -775,23 +775,27 @@ struct SettingMacGatewayPage {
         this.showNotice('当前还没有可接力的对话记录。', true);
         return;
       }
-      const req = buildHandoffCreateRequestFromMessages(
-        conv.id,
-        conv.title || '当前对话',
-        'local',
-        currentMessages(conv),
-        undefined,
-        undefined,
-        dev.deviceId,
-        { sourceDeviceName: localHarmonyDeviceName() },
-      );
-      await sendConversationHandoff(req, getChatKvStore());
+      const item: ConversationHandoffItem = await sendStoredConversationHandoff(conv, getChatKvStore(), dev.deviceId);
+      const card = makeHandoffCrossDeviceCard({
+        cardId: `handoff-out-${item.id}`,
+        sourceDeviceId: item.sourceDeviceId,
+        sourceDeviceName: localHarmonyDeviceName(),
+        title: item.title ?? (conv.title || '当前对话'),
+        direction: 'out',
+        handoffId: item.id,
+        summary: item.summary,
+        messageCount: item.messages.length,
+        targetDeviceName: dev.deviceName,
+        sourceConversationId: conv.id,
+      });
+      await getConversationRunService().mutateStoredConversation(conv.id, (latest: Conversation): Conversation =>
+        upsertCrossDeviceCardInConversation(latest, card));
       this.closeDeviceSheet();
       this.showNotice(`已将对话接力给 ${dev.deviceName}`, false);
       this.refreshRecentActivities();
     } catch (e) {
       const err: Error = e as Error;
-      if (!(err instanceof MacGatewayError && (err.statusCode === 404 || err.statusCode === 405))) {
+      if (!(err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode))) {
         this.showNotice(friendlyGatewayError(err), true, (): void => { this.handoffToSelectedDevice(); });
       }
     } finally {
@@ -867,7 +871,7 @@ struct SettingMacGatewayPage {
     } catch (e) {
       if (!this.disposed && this.configOwnerConnection() === conn) {
         const err: Error = e as Error;
-        if (err instanceof MacGatewayError && (err.statusCode === 404 || err.statusCode === 405)) {
+        if (err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode)) {
           markCrossDeviceApiFeatureUnsupported('relay');
         } else {
           await this.forgetSlotIfRevoked(conn.slot ?? 'mac', conn, err);
@@ -1220,35 +1224,16 @@ struct SettingMacGatewayPage {
         Column()
           .width(8).height(8).borderRadius(999)
           .backgroundColor(this.localEnabledCapabilityCount() > 0 ? SUCCESS_FG : INK3)
-        Column({ space: 2 }) {
-          Text(localHarmonyDeviceName())
-            .fontSize(14.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.localEnabledCapabilityCount() > 0
-            ? `已开启 ${this.localEnabledCapabilityCount()} 项跨设备能力`
-            : '尚未向其他设备开放能力')
-            .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
-        }
-        .layoutWeight(1).alignItems(HorizontalAlign.Start)
-
-        Text(this.cloudConnection !== null ? '同步能力' : '去连接')
+        Text(`${localHarmonyDeviceName()} · ${this.slotStatusSummary('cloud')}`)
+          .fontSize(14.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        Text(this.slotPrimaryActionLabel('cloud'))
           .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM)
-          .fontColor(this.cloudConnection !== null ? this.accentColorStore : ACCENT_INK)
+          .fontColor(this.cloudConnection === null ? ACCENT_INK : this.accentColorStore)
           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
           .borderRadius(999)
-          .backgroundColor(this.cloudConnection !== null ? accentSoftBg(this.accentColorStore) : this.accentColorStore)
-          .onClick((): void => {
-            if (this.cloudConnection === null) {
-              this.activeTab = 'cloud';
-              this.openConnectSheet('cloud');
-            } else {
-              getDeviceToolMailboxRuntime().refreshAndSync().then((): void => {
-                if (!this.disposed) this.showNotice('已同步本机开放的能力', false);
-              }).catch((): void => {
-                if (!this.disposed) this.showNotice('同步失败，请重试。', true);
-              });
-            }
-          })
+          .backgroundColor(this.cloudConnection === null ? this.accentColorStore : accentSoftBg(this.accentColorStore))
+          .onClick((): void => { this.handleSlotPrimaryAction('cloud'); })
       }
       .width('100%')
       .padding({ left: 14, right: 14, top: 13, bottom: 13 })
@@ -1301,21 +1286,10 @@ struct SettingMacGatewayPage {
       label: 'Amber 图片',
       desc: '允许其他设备读取 Amber 中已保存的图片',
       checked: this.mailboxConsent.mediaBridge,
+      isLast: true,
       onToggle: (): void => { this.toggleMailboxConsent('mediaBridge'); },
     })
-    ToggleRow({
-      label: '同步本机活跃状态',
-      desc: '同步前后台与电量，便于把提醒优先送到你正在用的设备',
-      checked: this.deviceContextEnabled,
-      onToggle: (): void => { this.toggleDeviceContextReporting(); },
-    })
-    ToggleRow({
-      label: '系统通知提醒',
-      desc: '开启时立即申请通知权限，用于接收跨设备提醒',
-      checked: this.notificationsEnabled,
-      isLast: true,
-      onToggle: (): void => { this.toggleNotificationsPermission(); },
-    })
+
   }
 
   // 2. 在线设备列表
@@ -1459,12 +1433,39 @@ struct SettingMacGatewayPage {
         label: '手动刷新设备与连接状态',
         linkText: '刷新',
         showChevron: false,
-        isLast: this.activeTab === 'local',
         onRowClick: (): void => {
           this.refreshAll();
           this.showNotice('正在刷新状态…', false);
         },
       })
+
+      if (this.activeTab === 'local') {
+        if (this.cloudConnection !== null) {
+          NavRow({
+            label: '同步本机权限',
+            linkText: '同步',
+            showChevron: false,
+            onRowClick: (): void => {
+              getDeviceToolMailboxRuntime().refreshAndSync().catch((): void => {
+                if (!this.disposed) this.showNotice('同步失败，请重试。', true);
+              });
+            },
+          })
+        }
+        ToggleRow({
+          label: '同步本机活跃状态',
+          desc: '同步前后台与电量，便于把提醒优先送到你正在用的设备',
+          checked: this.deviceContextEnabled,
+          onToggle: (): void => { this.toggleDeviceContextReporting(); },
+        })
+        ToggleRow({
+          label: '系统通知提醒',
+          desc: '开启时立即申请通知权限，用于接收跨设备提醒',
+          checked: this.notificationsEnabled,
+          isLast: true,
+          onToggle: (): void => { this.toggleNotificationsPermission(); },
+        })
+      }
 
       if (this.activeTab === 'cloud' && this.cloudConnection !== null) {
         NavRow({
@@ -1707,7 +1708,7 @@ struct SettingMacGatewayPage {
 
       // 三项操作按钮（不支持的能力或云端 404 时隐藏对应按钮）
       Row({ space: 10 }) {
-        if (this.selectedDevice !== null
+        if (this.cloudConnection !== null && this.selectedDevice !== null && this.selectedDevice.online === true
           && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport())) {
           Text(this.peekLoading ? '获取中…' : '看屏幕')
             .fontSize(13).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
@@ -1716,7 +1717,7 @@ struct SettingMacGatewayPage {
             .backgroundColor(SURFACE2).border({ width: 0.75, color: LINE })
             .onClick((): void => { this.peekSelectedDeviceScreen(); })
         }
-        if (deviceSupportsSendFile(this.currentApiSupport())) {
+        if (this.cloudConnection !== null && deviceSupportsSendFile(this.currentApiSupport())) {
           Text(this.deviceActionBusy ? '处理中…' : '发文件')
             .fontSize(13).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
             .layoutWeight(1).textAlign(TextAlign.Center)
@@ -1724,7 +1725,7 @@ struct SettingMacGatewayPage {
             .backgroundColor(SURFACE2).border({ width: 0.75, color: LINE })
             .onClick((): void => { this.sendFileToSelectedDevice(); })
         }
-        if (deviceSupportsHandoff(this.currentApiSupport())) {
+        if (this.cloudConnection !== null && deviceSupportsHandoff(this.currentApiSupport())) {
           Text(this.deviceActionBusy ? '接力中…' : '接力到这台')
             .fontSize(13).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
             .layoutWeight(1).textAlign(TextAlign.Center)

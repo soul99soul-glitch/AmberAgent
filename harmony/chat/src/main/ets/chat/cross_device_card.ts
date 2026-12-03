@@ -91,6 +91,7 @@ export interface HandoffCardPayload {
   gatewayId: string;
   pairedDeviceId: string;
   messagesJson: string;
+  expiresAt: number;
 }
 
 const isObj = (v: JsonValue | undefined): v is JsonObject =>
@@ -356,6 +357,7 @@ export interface HandoffCardInput {
   gatewayId?: string;
   pairedDeviceId?: string;
   messagesJson?: string;
+  expiresAt?: number;
 }
 
 export const makeHandoffCrossDeviceCard = (input: HandoffCardInput): UIMessagePartCrossDeviceCard => {
@@ -382,6 +384,7 @@ export const makeHandoffCrossDeviceCard = (input: HandoffCardInput): UIMessagePa
   if (input.pairedDeviceId !== undefined && input.pairedDeviceId.length > 0) {
     payload['pairedDeviceId'] = input.pairedDeviceId;
   }
+  if (input.expiresAt !== undefined) payload['expiresAt'] = input.expiresAt;
   if (input.messagesJson !== undefined && input.messagesJson.length > 0) {
     payload['messagesJson'] = input.messagesJson;
   }
@@ -488,6 +491,7 @@ export const readHandoffCardPayload = (card: UIMessagePartCrossDeviceCard): Hand
     gatewayId: readStr(card.payload, 'gatewayId', ''),
     pairedDeviceId: readStr(card.payload, 'pairedDeviceId', ''),
     messagesJson: readStr(card.payload, 'messagesJson', ''),
+  expiresAt: readNum(card.payload, 'expiresAt', card.createdAt + 15 * 60 * 1000),
   };
 };
 
@@ -572,6 +576,17 @@ export const formatCrossDeviceCardAttribution = (
   return base;
 };
 
+export const crossDeviceResultMessageParts = (card: UIMessagePartCrossDeviceCard): UIMessagePart[] => {
+  const parts: UIMessagePart[] = [card];
+  if (card.kind !== 'result') return parts;
+  for (const attachment of readResultCardPayload(card).attachments) {
+    if (attachment.mimeType.startsWith('image/') && attachment.url) {
+      parts.push({ type: 'image', url: attachment.url, metadata: { crossDeviceResultAttachment: true } });
+    }
+  }
+  return parts;
+};
+
 // ── Conversation persistence helpers (按 cardId 幂等写入/更新，不重复落盘) ──
 
 export const findCrossDeviceCardInConversation = (
@@ -619,7 +634,7 @@ export const upsertCrossDeviceCardInConversation = (
     for (let j: number = 0; j < node.messages.length; j++) {
       const msg: UIMessage = node.messages[j];
       let replaced: boolean = false;
-      const nextParts: UIMessagePart[] = msg.parts.map((part: UIMessagePart): UIMessagePart => {
+      let nextParts: UIMessagePart[] = msg.parts.map((part: UIMessagePart): UIMessagePart => {
         if (part.type === 'crossDeviceCard' && part.cardId === card.cardId) {
           replaced = true;
           return card;
@@ -640,7 +655,11 @@ export const upsertCrossDeviceCardInConversation = (
               toolCallId: part.toolCallId,
               toolName: part.toolName,
               input: part.input,
-              output: nextOut,
+              output: card.kind === 'result'
+                ? nextOut.filter((part: UIMessagePart): boolean =>
+                  part.type !== 'image' || part.metadata?.['crossDeviceResultAttachment'] !== true)
+                  .concat(crossDeviceResultMessageParts(card).slice(1))
+                : nextOut,
               approvalState: part.approvalState,
               metadata: part.metadata,
             };
@@ -649,6 +668,12 @@ export const upsertCrossDeviceCardInConversation = (
         return part;
       });
       if (replaced) {
+        if (card.kind === 'result' && msg.parts.some((part: UIMessagePart): boolean =>
+          part.type === 'crossDeviceCard' && part.cardId === card.cardId)) {
+          nextParts = nextParts.filter((part: UIMessagePart): boolean =>
+            part.type !== 'image' || part.metadata?.['crossDeviceResultAttachment'] !== true)
+            .concat(crossDeviceResultMessageParts(card).slice(1));
+        }
         const nextMsg: UIMessage = makeUIMessage(msg.role, nextParts, {
           id: msg.id,
           createdAt: msg.createdAt,
@@ -670,8 +695,8 @@ export const upsertCrossDeviceCardInConversation = (
   }
 
   const parts: UIMessagePart[] = opts?.extraParts !== undefined
-    ? [card, ...opts.extraParts]
-    : [card];
+    ? crossDeviceResultMessageParts(card).concat(opts.extraParts)
+    : crossDeviceResultMessageParts(card);
   const createdAtIso: string = card.createdAt > 0
     ? new Date(card.createdAt).toISOString()
     : nowIso();
@@ -683,4 +708,33 @@ export const upsertCrossDeviceCardInConversation = (
   });
   nodes.push(toMessageNode(created));
   return patchConversation(conversation, { messageNodes: nodes });
+};
+
+/** Inbox and remote-result nodes written during generation must survive its older message snapshot. */
+export const preserveCrossDeviceCardWrites = (
+  target: Conversation,
+  latest: Conversation | null,
+  branchBase: Conversation | null,
+): Conversation => {
+  if (latest === null) return target;
+  const baselineIds: Set<string> = new Set<string>(branchBase?.messageNodes.map((node: MessageNode): string => node.id) ?? []);
+  const incoming: Map<string, MessageNode> = new Map<string, MessageNode>();
+  for (const node of latest.messageNodes) {
+    if (node.messages.length !== 1) continue;
+    const message: UIMessage = node.messages[0];
+    if ((message.id.startsWith('xdev-card-') || message.originRef !== undefined)
+      && message.parts.some((part: UIMessagePart): boolean => part.type === 'crossDeviceCard')) {
+      incoming.set(node.id, node);
+    }
+  }
+  if (incoming.size === 0) return target;
+  const nodes: MessageNode[] = target.messageNodes.map((node: MessageNode): MessageNode => {
+    const saved: MessageNode | undefined = incoming.get(node.id);
+    incoming.delete(node.id);
+    return saved ?? node;
+  });
+  for (const node of incoming.values()) {
+    if (!baselineIds.has(node.id)) nodes.push(node);
+  }
+  return patchConversation(target, { messageNodes: nodes });
 };

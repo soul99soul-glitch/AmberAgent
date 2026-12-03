@@ -503,7 +503,7 @@ interface RemoteScreenPeekImage {
 
 interface RemoteScreenPeekRequest {
   maxEdgePx: number;
-  targetDeviceId?: string;
+  deviceId?: string;
   uploadToRelay?: boolean;
 }
 
@@ -1344,7 +1344,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   async requestScreenPeek(targetDeviceId?: string, uploadToRelay: boolean = true): Promise<RemoteScreenPeekResponse> {
     const body: RemoteScreenPeekRequest = { maxEdgePx: 1280 };
     if (targetDeviceId !== undefined && targetDeviceId.trim().length > 0) {
-      body.targetDeviceId = targetDeviceId.trim();
+      body.deviceId = targetDeviceId.trim();
     }
     if (uploadToRelay) {
       body.uploadToRelay = true;

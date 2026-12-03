@@ -30,6 +30,7 @@ export struct ChatTopBarOverlay {
   @StorageProp('appBackgrounded') appBackgrounded: boolean = false;
   @StorageProp(APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED) handoffSupported: boolean = true;
   @Prop twoPane: boolean = false;
+  @Prop cloudPaired: boolean = false;
   @Prop title: string = '新对话';
   @Prop episodeTitle: string = '';
   @Prop editingTitle: boolean = false;
@@ -221,7 +222,7 @@ export struct ChatTopBarOverlay {
     Menu() {
       MenuItem({ content: '✦ 新话题（当前对话分段）' })
         .onClick((): void => { this.onNewTopic(); })
-      if (this.handoffSupported) {
+      if (this.cloudPaired && this.handoffSupported) {
         MenuItem({ content: '接力到其他终端' })
           .onClick((): void => { this.onHandoffChat(); })
       }

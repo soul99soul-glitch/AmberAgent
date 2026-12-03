@@ -86,6 +86,7 @@ function loadGatewayAndSession(rcpFetchImpl) {
   new Function('exports', 'require', 'Observed', sessionCode)(sessionExports, (name) => {
     if (name === '@amber/chat-domain') return domain;
     if (name === '../MacGatewayClient.ets') return gatewayExports;
+    if (name === '../CrossDeviceWave2Runtime.ets') return { loadDialogueResultAttachments: async () => [] };
     throw new Error(`Unexpected session import: ${name}`);
   }, (cls) => cls);
 
@@ -342,7 +343,10 @@ test('Entry ChatCloudDialogueSession: one-off results, slot switching and recipi
   macEvents.push({ seq: 1, id: 'mac-result', kind: 'task_result', role: 'assistant', text: 'Mac 已完成单测',
     conversationId: 'conv-dual', causedByRequestId: 'req-mac-once', outcome: 'completed' });
   await session.pollOnce();
-  assert.ok(domain.currentMessages(conv).some(message => domain.toText(message).includes('Mac 已完成单测')));
+  const result = domain.findCrossDeviceCardInConversation(conv, 'result-mac-result');
+  assert.equal(result?.status, 'done');
+  assert.equal(domain.readResultCardPayload(result).detailText, 'Mac 已完成单测');
+  assert.ok(domain.formatCrossDeviceCardForModel(result).includes('Mac 已完成单测'));
   assert.equal(session.activeHost, 'cloud');
 
   // 2. Large (>512KB) attachment auto-uploads via /v2/relay/items and sends relayId

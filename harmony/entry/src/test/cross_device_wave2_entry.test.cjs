@@ -112,6 +112,7 @@ function loadGatewayAndWave2(rcpFetchImpl, kvStore) {
     }
     if (name === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {}, info() {}, error() {} } };
     if (name === '@kit.ArkTS') return { util: utilMock };
+    if (name === '@kit.CoreFileKit') return { fileIo: {} };
     if (name === '@kit.ImageKit') {
       return { image: {
         createImageSource(bytes) {
@@ -223,7 +224,10 @@ test('Entry MacGatewayClient: Wave 2 routes (#3 approvals, #4 device-context, #5
     }
     if (req.method === 'POST' && url.pathname === '/v2/handoff') {
       const body = JSON.parse(req.body);
-      assert.equal(body.host, 'cloud');
+      assert.deepEqual(body, {
+        sourceDeviceName: 'HUAWEI Pura X', sourceConversationId: '', title: '当前对话',
+        summary: '接力摘要', messages: [],
+      });
       return createJsonResponse(201, {
         id: 'ho-1', host: 'cloud', summary: body.summary,
         sourceDeviceId: 'dev-hm-01', sourceDeviceName: 'Pura X', sourcePlatform: 'harmony',
@@ -327,7 +331,10 @@ test('Entry CrossDeviceWave2Runtime: dual-slot 404 degradation, unified sync & r
       });
     }
     if (url.pathname === '/v2/devices/screen-peek' && req.method === 'POST') {
-      assert.deepEqual(JSON.parse(req.body), { maxEdgePx: 1280 });
+      const request = JSON.parse(req.body);
+      assert.deepEqual(request, androidOnline
+        ? { maxEdgePx: 1280, deviceId: 'dev-android-1', uploadToRelay: true }
+        : { maxEdgePx: 1280, uploadToRelay: true });
       return createJsonResponse(200, androidOnline
         ? { status: 'ok', deviceId: 'dev-android-1', deviceName: 'Xiaomi M261DB', relayId: 'rel-shot-1' }
         : { status: 'offline' });
@@ -373,19 +380,19 @@ test('Entry CrossDeviceWave2Runtime: dual-slot 404 degradation, unified sync & r
 
   // #7 Remote screen peek: gentle notice when no Android online
   const noAndroid = await wave2Exports.requestAndroidRemoteScreenPeek(kv);
-  assert.equal(noAndroid.status, 'no_android_online');
+  assert.equal(noAndroid.status, 'no_device_online');
 
   // #7 Remote screen peek: fetches relay screenshot when Android is online
   androidOnline = true;
-  const peekOk = await wave2Exports.requestAndroidRemoteScreenPeek(kv);
+  const peekOk = await wave2Exports.requestRemoteScreenPeek('dev-android-1', kv);
   assert.equal(peekOk.status, 'ok');
   assert.deepEqual(peekOk.pixelMap.opts.desiredSize, { width: 1280, height: 640 });
   assert.ok(rcpCalls.every(req => !['/v2/dialogue/messages', '/v2/relay/items'].includes(new URL(req.url).pathname)));
   screenshotOwner = 'another-android';
-  assert.equal((await wave2Exports.requestAndroidRemoteScreenPeek(kv)).status, 'error');
+  assert.equal((await wave2Exports.requestRemoteScreenPeek('dev-android-1', kv)).status, 'error');
   screenshotOwner = 'dev-android-1';
   setPeekWidth(10_000);
-  assert.equal((await wave2Exports.requestAndroidRemoteScreenPeek(kv)).status, 'error');
+  assert.equal((await wave2Exports.requestRemoteScreenPeek('dev-android-1', kv)).status, 'error');
 });
 
 test('Approvals keep their origin on stale or revoked pairings and apply the voice risk gate', async () => {
@@ -459,9 +466,9 @@ test('Handoff dismissal survives an offline delete and does not use a replacemen
   });
   const respond = async (req) => {
     if (req.method === 'DELETE') return createJsonResponse(503, { error: 'temporary_error' });
-    if (new URL(req.url).hostname !== 'office-mac.local') return createJsonResponse(200, { items: [] });
+    if (new URL(req.url).hostname === 'office-mac.local') return createJsonResponse(200, { items: [] });
     return createJsonResponse(200, { items: [{
-      id: 'mac-handoff', host: 'mac', summary: '继续对话', sourceDeviceId: 'mac-device', sourcePlatform: 'macos',
+      id: 'incoming-handoff', host: 'cloud', summary: '继续对话', sourceDeviceId: 'mac-device', sourcePlatform: 'macos',
       createdAtMs: 1000, expiresAtMs: 901000,
     }], serverTimeMs: 1100 });
   };
@@ -469,11 +476,76 @@ test('Handoff dismissal survives an offline delete and does not use a replacemen
   const handoff = await wave2Exports.fetchLatestIncomingHandoff(kv);
   assert.equal(await wave2Exports.canAcceptIncomingHandoff(handoff, kv), true);
   await wave2Exports.dismissIncomingHandoff(handoff, kv);
-  assert.equal(new URL(rcpCalls.at(-1).url).hostname, 'office-mac.local');
+  assert.notEqual(new URL(rcpCalls.at(-1).url).hostname, 'office-mac.local');
   const restarted = loadGatewayAndWave2(respond, kv);
   assert.equal(await restarted.wave2Exports.fetchLatestIncomingHandoff(kv), null);
-  await kv.delete(domain.MAC_GATEWAY_SLOT_KEY);
+  await kv.delete(domain.CLOUD_GATEWAY_SLOT_KEY);
   assert.equal(await wave2Exports.canAcceptIncomingHandoff(handoff, kv), false);
   await wave2Exports.dismissIncomingHandoff(handoff, kv);
   assert.equal(rcpCalls.filter(req => req.method === 'DELETE').length, 1);
+});
+
+test('delegate_to resumes an accepted request after restart and updates its original card', async () => {
+  const kv = createMemoryKv({ [domain.MAC_GATEWAY_SLOT_KEY]: JSON.stringify(MAC_CONN) });
+  let acceptedRequestId = '';
+  let finished = false;
+  const { gatewayExports, wave2Exports, rcpCalls } = loadGatewayAndWave2(async (req) => {
+    const { pathname } = new URL(req.url);
+    if (pathname === '/v2/dialogue/messages') {
+      acceptedRequestId = JSON.parse(req.body).requestId;
+      return createJsonResponse(200, { requestId: acceptedRequestId, eventId: 'remote-input',
+        state: 'received', workItemIds: ['remote-task'] });
+    }
+    if (pathname === '/v2/dialogue/events') {
+      return createJsonResponse(200, { nextCursor: finished ? 1 : 0, items: finished ? [{
+        id: 'remote-result', seq: 1, role: 'assistant', kind: 'task_result', outcome: 'completed',
+        conversationId: 'original-conversation', causedByRequestId: acceptedRequestId, text: 'Mac 执行完毕',
+      }] : [] });
+    }
+    throw new Error(`Unhandled: ${req.method} ${req.url}`);
+  }, kv);
+  let savedConversation = domain.makeConversation('original-conversation', []);
+  const runService = {
+    isBusy() { return false; },
+    async mutateStoredConversation(id, update) {
+      assert.equal(id, 'original-conversation');
+      savedConversation = update(savedConversation) ?? savedConversation;
+      return savedConversation;
+    },
+  };
+  const loadRuntime = () => {
+    const code = transpileEts('../main/ets/platform_impl/CrossDeviceToolsRuntime.ets');
+    const runtime = {};
+    let timestamp = Date.now();
+    const clock = { now() { timestamp += 40_000; return timestamp; } };
+    new Function('exports', 'require', 'Date', code)(runtime, (name) => {
+      if (name === '@amber/chat-domain') return domain;
+      if (name === '@kit.ArkTS' || name === '@kit.CoreFileKit' || name === './chat/ChatAttachmentIO.ets') return {};
+      if (name === '../di/AppContainer.ets') return {
+        getChatKvStore: () => kv, getConversationRunService: () => runService,
+      };
+      if (name === './MacGatewayClient.ets') return gatewayExports;
+      if (name === './CrossDeviceWave2Runtime.ets') return wave2Exports;
+      throw new Error(`Unexpected runtime import: ${name}`);
+    }, clock);
+    return runtime;
+  };
+  const tools = loadRuntime().createEntryCrossDeviceTools({
+    conversationId: 'original-conversation', kv, getConversation: () => savedConversation,
+  });
+  const [card] = await tools.find(tool => tool.name === 'delegate_to').execute({ target: 'mac', task: '执行单测' });
+  assert.equal(card.status, 'running');
+  savedConversation = domain.upsertCrossDeviceCardInConversation(savedConversation, card);
+  finished = true;
+  const restarted = loadRuntime();
+  await restarted.refreshPendingCrossDeviceDelegations(kv, () => false);
+  assert.equal(domain.findCrossDeviceCardInConversation(savedConversation, card.cardId).status, 'running');
+  await restarted.refreshPendingCrossDeviceDelegations(kv, () => true);
+  const result = domain.findCrossDeviceCardInConversation(savedConversation, card.cardId);
+  assert.equal(result.status, 'done');
+  assert.ok(domain.formatCrossDeviceCardForModel(result).includes('Mac 执行完毕'));
+  assert.equal(savedConversation.messageNodes.length, 1);
+  await restarted.refreshPendingCrossDeviceDelegations(kv, () => true);
+  assert.equal(rcpCalls.filter(req => new URL(req.url).pathname === '/v2/dialogue/events').length, 1);
+  assert.equal(rcpCalls.filter(req => new URL(req.url).pathname === '/v2/dialogue/messages').length, 1);
 });

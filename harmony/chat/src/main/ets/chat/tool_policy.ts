@@ -800,12 +800,14 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     autoApprovable = false;
     mandatoryApprovalEffective = true;
     concurrencySafe = false;
-  } else if (name === 'device_send_file' || name === 'relay_send_file') {
+  } else if (name === 'device_send_file' || name === 'relay_send_file' || (name === 'amber_drop_send'
+    && ['file', 'image'].includes(inputStringValue(input, 'kind') ?? ''))) {
     mutates = true;
     risk = 'sensitive';
     riskExplicit = true;
     needsApproval = true;
     autoApprovable = false;
+    mandatoryApprovalEffective = true;
     concurrencySafe = false;
   } else if (name === 'device_list' || name === 'handoff_to_device' || name === 'delegate_to' || name === 'relay_receive_item') {
     mutates = false;
@@ -829,6 +831,7 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     riskExplicit = true;
     needsApproval = !knownReadOnlyRemote;
     autoApprovable = knownReadOnlyRemote;
+    mandatoryApprovalEffective = remoteTool === 'screen.snapshot' || remoteTool === 'android_virtual_screen_screenshot';
     concurrencySafe = knownReadOnlyRemote;
   } else if (name === 'theme_pack_import') {
     mutates = true;

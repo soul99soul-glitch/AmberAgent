@@ -14,7 +14,7 @@ import {
   newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage,
   patchConversation, applyStopGeneration, streamContentLength, shouldCheckpoint,
   checkpointConversationTail, checkpointRegenerateConversation,
-  extractRelayHopFromParts, preserveExistingReactionsOnConversation, preserveLocalProactiveResults,
+  extractRelayHopFromParts, preserveExistingReactionsOnConversation, preserveLocalProactiveResults, preserveCrossDeviceCardWrites,
   runChatTurnWithTools, runVoiceDelegationWithTools, runRegenerateAtWithTools, runToolLoopContinuation,
   runAppendUserMessage, runAssistantReply, editMessage, applyToolApprovalToConversation,
   conversationHasPendingTools, isToolExecuted, isToolPending,
@@ -710,7 +710,8 @@ export class ConversationRunService {
       // Message/state changes belong to the engine; field mutations and mid-turn reactions share the same session tail.
       const latest: Conversation | null = session.latest;
       const mergedReactions: Conversation = preserveExistingReactionsOnConversation(conversation, latest);
-      const merged: Conversation = preserveLocalProactiveResults(mergedReactions, latest);
+      const withProactiveResults: Conversation = preserveLocalProactiveResults(mergedReactions, latest);
+      const merged: Conversation = preserveCrossDeviceCardWrites(withProactiveResults, latest, record.branchBase);
       const effective: Conversation = latest === null ? merged : patchConversation(merged, {
         title: latest.title, chatSuggestions: latest.chatSuggestions, isPinned: latest.isPinned,
       });

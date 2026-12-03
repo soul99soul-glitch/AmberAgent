@@ -172,7 +172,7 @@ import { ChatComposerSession } from '../platform_impl/chat/ChatComposerSession.e
 import type { PendingDoc } from '../platform_impl/chat/ChatComposerSession.ets';
 import { ChatCloudDialogueSession, shortWorkItemId } from '../platform_impl/chat/ChatCloudDialogueSession.ets';
 import {
-  MacGatewayClient, loadDualSlotGateways, sameApprovalPairing,
+  MacGatewayClient, MacGatewayError, loadDualSlotGateways, sameApprovalPairing, setActiveDialogueHost,
   type CloudDialogueEvent, type MacGatewaySession, type DualSlotGatewayConfig, type MacGatewayConnection,
 } from '../platform_impl/MacGatewayClient.ets';
 import type { CloudDialogueCardModel, MacDecisionTrustContext } from '@amber/chat-domain';
@@ -230,6 +230,10 @@ import {
   fetchVoiceRemotePendingApprovals,
   resolveVoiceRemotePendingApproval,
 } from '../platform_impl/voice/VoiceCallHostWiring.ets';
+import {
+  downloadHandoffAttachments, refreshPendingCrossDeviceDelegations, sendStoredConversationHandoff,
+  deviceCallOwnerKey, type DeviceCallOwner,
+} from '../platform_impl/CrossDeviceToolsRuntime.ets';
 import type {
   PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
   ConversationHandoffItem, UIMessagePartCrossDeviceCard, HandoffRecentMessage,
@@ -237,19 +241,18 @@ import type {
 } from '@amber/chat-domain';
 import {
   canApprovePendingWithBiometrics, needsBiometricForPendingApproval,
-  pendingApprovalSourceLabel,
-  buildHandoffCreateRequestFromMessages, buildHandoffContinuationConversation,
+  pendingApprovalSourceLabel, isCrossDeviceEndpointUnsupportedStatus,
+  buildHandoffContinuationConversation,
   makeApprovalCrossDeviceCard, makeFileCrossDeviceCard, makeHandoffCrossDeviceCard, makeResultCrossDeviceCard,
   readApprovalCardPayload, readFileCardPayload, readHandoffCardPayload, readScreenCardPayload,
   updateCrossDeviceCardStatus, upsertCrossDeviceCardInConversation, findCrossDeviceCardInConversation,
-  CrossDeviceInboxDeduper,
+  CrossDeviceInboxDeduper, sameGatewaySlotPairing,
 } from '@amber/chat-domain';
 import {
   fetchCrossDeviceInbox,
   resolveCrossDeviceApproval,
   reportHarmonyDeviceContext,
-  sendConversationHandoff,
-  dismissIncomingHandoff,
+  dismissIncomingHandoff, canAcceptIncomingHandoff,
   requestRemoteScreenPeek,
   saveBase64MediaToLocalFile,
   localHarmonyDeviceName,
@@ -292,6 +295,14 @@ interface PendingRequeueHolder {
 interface KernelRunOutcome {
   conversation: Conversation;
   result: InteractiveTurnRunResult | null;
+}
+
+// Replacing ChatPage can overlap the previous page's last network request.
+let crossDeviceInboxTail: Promise<void> = Promise.resolve();
+
+interface CrossDeviceInboxCheckpoint {
+  since: number;
+  eventKeys: string[];
 }
 
 @Entry
@@ -392,8 +403,7 @@ struct ChatPage {
   private crossDevicePollTimer: number = -1;
   private crossDeviceRefreshInFlight: boolean = false;
   private crossDevicePollEpoch: number = 0;
-  private crossDeviceInboxSinceMs: number = 0;
-  private crossDeviceInboxDeduper: CrossDeviceInboxDeduper = new CrossDeviceInboxDeduper();
+  private crossDeviceRefreshOnResume: boolean = false;
   private handoffBusy: boolean = false;
   @State private busyCloudCardKey: string = '';
   @State private busyCloudCardAction: string = '';
@@ -516,8 +526,9 @@ struct ChatPage {
 
   private startCrossDevicePolling(): void {
     if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
-    this.refreshCrossDeviceInbox();
     if (this.crossDevicePollTimer !== -1) return;
+    if (this.crossDeviceRefreshInFlight) this.crossDeviceRefreshOnResume = true;
+    else this.refreshCrossDeviceInbox();
     this.crossDevicePollTimer = setInterval((): void => {
       if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
       this.refreshCrossDeviceInbox();
@@ -526,25 +537,20 @@ struct ChatPage {
 
   private stopCrossDevicePolling(): void {
     this.crossDevicePollEpoch++;
-    this.crossDeviceRefreshInFlight = false;
+    this.crossDeviceRefreshOnResume = false;
     if (this.crossDevicePollTimer !== -1) {
       clearInterval(this.crossDevicePollTimer);
       this.crossDevicePollTimer = -1;
     }
   }
 
-  private async upsertCrossDeviceCardsToActiveConversation(
+  private async upsertCrossDeviceCards(
+    conv: Conversation,
     cards: UIMessagePartCrossDeviceCard[],
     modelIds?: (string | null)[],
   ): Promise<void> {
-    if (cards.length === 0 || !this.pageAlive) return;
-    const conv: Conversation | null = this.presentation.conversation;
-    if (conv === null) return;
+    if (cards.length === 0) return;
     const convId: string = conv.id;
-    const existingStored: Conversation | null = await getChatRepository().getById(convId);
-    if (existingStored === null) {
-      await getChatRepository().save(conv);
-    }
     await getConversationRunService().mutateStoredConversation(convId, (latest: Conversation): Conversation | null => {
       let cur: Conversation = latest;
       let changed: boolean = false;
@@ -568,14 +574,34 @@ struct ChatPage {
 
   private refreshCrossDeviceInbox(): void {
     if (this.crossDeviceRefreshInFlight || !this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+    const conv: Conversation | null = this.presentation.conversation;
+    if (conv === null) return;
     this.crossDeviceRefreshInFlight = true;
     const epoch: number = this.crossDevicePollEpoch;
     const kv = getChatKvStore();
-    const since: number | undefined = this.crossDeviceInboxSinceMs > 0 ? this.crossDeviceInboxSinceMs : undefined;
-    fetchCrossDeviceInbox(since, kv).then(async (rawRes: CrossDeviceInboxPollResult): Promise<void> => {
-      if (epoch !== this.crossDevicePollEpoch || !this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
-      if (rawRes.now > 0) this.crossDeviceInboxSinceMs = Math.max(this.crossDeviceInboxSinceMs, rawRes.now);
-      const res = this.crossDeviceInboxDeduper.filterNewEvents(rawRes);
+    const current = (): boolean => epoch === this.crossDevicePollEpoch && this.pageAlive && this.pageVisible
+      && !this.appBackgrounded && this.presentation.conversation?.id === conv.id;
+    const refresh = async (): Promise<void> => {
+      const config: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+      if (!current()) return;
+      const cloud: MacGatewayConnection | null = config.cloud;
+      const mac: MacGatewayConnection | null = config.mac;
+      if (cloud === null && mac === null) return;
+      const scope: string = JSON.stringify([cloud?.gatewayId, cloud?.deviceId, mac?.gatewayId, mac?.deviceId]);
+      const checkpointKey: string = `cross_device_inbox_v1/${scope}`;
+      const rawCheckpoint: string | null = await kv.get(checkpointKey);
+      const checkpoint: CrossDeviceInboxCheckpoint = rawCheckpoint === null
+        ? { since: 0, eventKeys: [] }
+        : JSON.parse(rawCheckpoint) as CrossDeviceInboxCheckpoint;
+      if (!current()) return;
+      const rawRes: CrossDeviceInboxPollResult = await fetchCrossDeviceInbox(checkpoint.since || undefined, kv);
+      if (!current()) return;
+      const latest: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+      const sameCloud: boolean = cloud === null ? latest.cloud === null : sameGatewaySlotPairing(latest.cloud, cloud);
+      const sameMac: boolean = mac === null ? latest.mac === null : sameGatewaySlotPairing(latest.mac, mac);
+      if (!current() || !sameCloud || !sameMac) return;
+      const deduper = new CrossDeviceInboxDeduper(512, checkpoint.eventKeys);
+      const res = deduper.filterNewEvents(rawRes);
       const cards: UIMessagePartCrossDeviceCard[] = [];
       const modelIds: (string | null)[] = [];
 
@@ -586,11 +612,11 @@ struct ChatPage {
           cardId: `approval-${a.id}`,
           sourceDeviceId: a.sourceDeviceId ?? (a.slot ?? 'cloud'),
           sourceDeviceName: srcLabel,
-          title: a.kind === 'ask_user' ? '等你回答' : a.toolName,
+          title: a.kind === 'ask_user' ? '等你回答' : (toolStaticLabel(a.toolName) ?? '需要你确认'),
           status: 'pending',
           createdAt: a.createdAtMs > 0 ? a.createdAtMs : Date.now(),
           requestId: a.id,
-          actionSummary: a.question ?? (a.detail || a.toolName),
+          actionSummary: a.question ?? (a.detail || toolStaticLabel(a.toolName) || '请查看这项操作'),
           riskLevel: a.riskLevel,
           expiresAt: a.localExpiresAtMs ?? a.expiresAtMs ?? 0,
           requiresLocalApproval: a.requiresLocalApproval,
@@ -622,6 +648,7 @@ struct ChatPage {
           messageCount: msgList.length,
           sourceConversationId: h.sourceConversationId ?? h.conversationId ?? '',
           pendingTask: h.pendingTask,
+          expiresAt: h.localExpiresAtMs ?? h.expiresAtMs,
           slot: h.slot ?? 'cloud',
           gatewayId: h.gatewayId ?? '',
           pairedDeviceId: h.pairedDeviceId ?? '',
@@ -649,44 +676,74 @@ struct ChatPage {
         modelIds.push('cloud-gateway');
       }
 
-      for (let i: number = 0; i < res.callReceipts.length; i++) {
-        const c = res.callReceipts[i];
-        const detail: string = c.error !== null
-          ? c.error.message
-          : (c.result !== null ? (typeof c.result === 'string' ? c.result : JSON.stringify(c.result)) : '已完成');
-        cards.push(makeResultCrossDeviceCard({
-          cardId: `call-receipt-${c.callId}`,
-          sourceDeviceId: c.targetDeviceId || 'cloud',
-          sourceDeviceName: c.targetDeviceName,
-          title: `${c.targetDeviceName}执行结果`,
-          status: c.status === 'failed' ? 'failed' : (c.status === 'pending' ? 'running' : 'done'),
-          createdAt: c.createdAtMs,
-          targetLabel: c.targetDeviceName,
-          summary: detail.length > 120 ? `${detail.substring(0, 119)}…` : detail,
-          detailText: detail,
-          attachments: [],
-        }));
-        modelIds.push('cloud-gateway');
+      // 收件箱回执只带 callId，必须按发起时记下的本机会话归属投递。
+      for (const receipt of res.callReceipts) {
+        if (!current()) return;
+        if (cloud === null) break;
+        const ownerKey: string = deviceCallOwnerKey(cloud, receipt.callId);
+        const rawOwner: string | null = await kv.get(ownerKey);
+        if (rawOwner === null) continue;
+        const owner: DeviceCallOwner = JSON.parse(rawOwner) as DeviceCallOwner;
+        const destination: Conversation | null = await getChatRepository().getById(owner.conversationId);
+        if (destination !== null) {
+          const detail: string = receipt.error !== null
+            ? receipt.error.message
+            : (typeof receipt.result === 'string' ? receipt.result : JSON.stringify(receipt.result ?? {}));
+          const result: UIMessagePartCrossDeviceCard = makeResultCrossDeviceCard({
+            cardId: `call-receipt-${receipt.callId}`,
+            sourceDeviceId: owner.deviceId,
+            sourceDeviceName: owner.deviceName,
+            title: `${owner.deviceName}执行结果`,
+            status: receipt.status === 'failed' ? 'failed' : (receipt.status === 'pending' ? 'running' : 'done'),
+            createdAt: receipt.createdAtMs,
+            targetLabel: owner.deviceName,
+            summary: detail.length > 120 ? `${detail.substring(0, 119)}…` : detail,
+            detailText: detail,
+            attachments: [],
+          });
+          await this.upsertCrossDeviceCards(destination, [result], ['cloud-gateway']);
+        }
+        if (receipt.status !== 'pending') await kv.delete(ownerKey);
       }
 
       if (cards.length > 0) {
-        await this.upsertCrossDeviceCardsToActiveConversation(cards, modelIds);
+        if (await getChatRepository().getById(conv.id) === null) {
+          if (!current()) return;
+          await getChatRepository().save(conv);
+        }
+        if (!current()) return;
+        await this.upsertCrossDeviceCards(conv, cards, modelIds);
       }
-    }).catch((): void => {
-      // 跨设备收件箱刷新失败静默降级，不打断用户
-    }).finally((): void => {
-      if (epoch === this.crossDevicePollEpoch) this.crossDeviceRefreshInFlight = false;
+      const since: number = Math.max(checkpoint.since, rawRes.now);
+      if (since !== checkpoint.since || cards.length > 0) {
+        const saved: CrossDeviceInboxCheckpoint = { since, eventKeys: deduper.eventKeys() };
+        await kv.put(checkpointKey, JSON.stringify(saved));
+      }
+    };
+    crossDeviceInboxTail = crossDeviceInboxTail.then(refresh).catch((): void => {
+      // 下一轮从最后一次已写入的游标继续。
+    });
+    Promise.all([
+      crossDeviceInboxTail,
+      refreshPendingCrossDeviceDelegations(kv, current).catch((): void => {}),
+    ]).finally((): void => {
+      this.crossDeviceRefreshInFlight = false;
+      if (this.crossDeviceRefreshOnResume) {
+        this.crossDeviceRefreshOnResume = false;
+        this.refreshCrossDeviceInbox();
+      }
     });
     reportHarmonyDeviceContext('active', this.voiceCall.isCallActive() ? 'voice' : 'chat', false, kv).catch((): void => {});
   }
 
   private async updatePersistedCardStatus(
+    conversation: Conversation,
     card: UIMessagePartCrossDeviceCard,
     status: CrossDeviceCardStatus,
     payloadPatch?: JsonObject,
   ): Promise<void> {
     const updated: UIMessagePartCrossDeviceCard = updateCrossDeviceCardStatus(card, status, payloadPatch);
-    await this.upsertCrossDeviceCardsToActiveConversation([updated]);
+    await this.upsertCrossDeviceCards(conversation, [updated]);
   }
 
   private handleHandoffCurrentConversation(): void {
@@ -696,37 +753,27 @@ struct ChatPage {
       promptAction.showToast({ message: '当前没有可接力的对话', duration: 1800 });
       return;
     }
-    const msgs: UIMessage[] = currentMessages(conv);
-    const req = buildHandoffCreateRequestFromMessages(
-      conv.id,
-      this.presentation.title || conv.title || '当前对话',
-      this.cloudDialogue.effectiveDialogueHost(),
-      msgs,
-      this.cloudDialogue.followupTargetWorkItemId || undefined,
-      undefined,
-      undefined,
-      { sourceDeviceName: localHarmonyDeviceName() },
-    );
     this.handoffBusy = true;
-    sendConversationHandoff(req, getChatKvStore()).then(async (item: ConversationHandoffItem): Promise<void> => {
-      if (!this.pageAlive) return;
+    sendStoredConversationHandoff(conv, getChatKvStore()).then(async (item: ConversationHandoffItem): Promise<void> => {
       const outCard: UIMessagePartCrossDeviceCard = makeHandoffCrossDeviceCard({
         cardId: `handoff-out-${item.id}`,
         sourceDeviceId: item.sourceDeviceId || 'harmony-local',
         sourceDeviceName: localHarmonyDeviceName(),
-        title: item.title ?? (this.presentation.title || '当前对话'),
+        title: item.title ?? (conv.title || '当前对话'),
         status: 'done',
         handoffId: item.id,
         direction: 'out',
         summary: item.summary,
-        messageCount: (req.messages ?? []).length,
+        messageCount: item.messages.length,
         sourceConversationId: conv.id,
       });
-      await this.upsertCrossDeviceCardsToActiveConversation([outCard]);
+      await this.upsertCrossDeviceCards(conv, [outCard]);
+      if (!this.pageAlive || !this.pageVisible) return;
       promptAction.showToast({ message: '已发出接力，其他已连接设备可直接继续', duration: 2200 });
     }).catch((err: Error): void => {
       if (!this.pageAlive) return;
-      promptAction.showToast({ message: err.message || '发起对话接力失败', duration: 2200 });
+      if (err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode)) return;
+      promptAction.showToast({ message: '发起对话接力失败，请检查云端连接后重试。', duration: 2200 });
     }).finally((): void => {
       this.handoffBusy = false;
     });
@@ -734,13 +781,14 @@ struct ChatPage {
 
   private async handleCrossDeviceCardAction(action: CrossDeviceCardAction): Promise<void> {
     const card: UIMessagePartCrossDeviceCard = action.card;
-    if (this.busyCrossDeviceCardId.length > 0) return;
+    const conversation: Conversation | null = this.presentation.conversation;
+    if (conversation === null || this.busyCrossDeviceCardId.length > 0 || this.appBackgrounded) return;
     this.busyCrossDeviceCardId = card.cardId;
     const kv = getChatKvStore();
     try {
       if (action.type === 'peek_again') {
         const p = readScreenCardPayload(card);
-        const convId: string = this.presentation.conversation?.id ?? 'cross_device';
+        const convId: string = conversation.id;
         const res: RemoteScreenPeekResult = await requestRemoteScreenPeek(p.targetDeviceId || undefined, kv, {
           saveToFile: true,
           conversationId: convId,
@@ -748,7 +796,7 @@ struct ChatPage {
         });
         if (!this.pageAlive) return;
         if (res.status === 'ok' && res.imageUrl !== undefined) {
-          await this.updatePersistedCardStatus(card, 'done', { imageRef: res.imageUrl });
+          await this.updatePersistedCardStatus(conversation, card, 'done', { imageRef: res.imageUrl });
         } else if (res.status !== 'unsupported') {
           promptAction.showToast({ message: res.message, duration: 2000 });
         }
@@ -765,7 +813,7 @@ struct ChatPage {
 
         if (localPath.length === 0 && relayId.length > 0) {
           const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
-          const conn: MacGatewayConnection | null = cfg.cloud ?? cfg.mac;
+          const conn: MacGatewayConnection | null = cfg.cloud;
           if (conn === null) {
             promptAction.showToast({ message: '请先连接 Amber 云端后再获取文件', duration: 2000 });
             return;
@@ -784,10 +832,10 @@ struct ChatPage {
               mime,
               mime.startsWith('image/') ? 'image' : 'file',
               name,
-              this.presentation.conversation?.id ?? 'cross_device',
+              conversation.id,
             );
             localPath = saved.startsWith('file://') ? saved.substring(7) : saved;
-            await this.updatePersistedCardStatus(card, 'done', { localPath });
+            if (card.kind === 'file') await this.updatePersistedCardStatus(conversation, card, 'done', { localPath });
           }
         } else if (localPath.length > 0 && action.type === 'send_file_to_agent') {
           const plain: string = localPath.startsWith('file://') ? localPath.substring(7) : localPath;
@@ -821,9 +869,9 @@ struct ChatPage {
             promptAction.showToast({ message: '无法读取文件内容', duration: 1800 });
             return;
           }
-          this.composer.attachCrossDeviceFile(base64Data, name, mime);
-          try { focusControl.requestFocus('chat_composer_textarea'); } catch (_e) {}
-          promptAction.showToast({ message: `已将「${name}」附入当前对话，发送即可交给 Agent 处理`, duration: 2200 });
+          if (!this.pageVisible || this.appBackgrounded || this.presentation.conversation?.id !== conversation.id) return;
+          const sent: boolean = await this.composer.sendCrossDeviceFile(base64Data, name, mime);
+          if (sent) promptAction.showToast({ message: `已将「${name}」交给 Agent 处理`, duration: 2200 });
         }
         return;
       }
@@ -868,14 +916,15 @@ struct ChatPage {
             biometricVerified = true;
           }
         }
+        if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
         const res: ApprovalResolveResponse = await resolveCrossDeviceApproval(
           item, decision, action.answerText, undefined, kv, false, biometricVerified,
         );
-        if (!this.pageAlive) return;
         const nextStatus: CrossDeviceCardStatus = res.status === 'already_resolved'
           ? 'expired'
           : (decision === 'deny' ? 'failed' : 'done');
-        await this.updatePersistedCardStatus(card, nextStatus);
+        await this.updatePersistedCardStatus(conversation, card, nextStatus);
+        if (!this.pageAlive || !this.pageVisible) return;
         const toastMsg: string = res.status === 'already_resolved'
           ? '这条确认已结束'
           : (decision === 'approve' ? '已批准远程操作' : (decision === 'deny' ? '已拒绝远程操作' : '已提交回复'));
@@ -906,26 +955,39 @@ struct ChatPage {
           sourceDeviceName: card.sourceDeviceName || '其他设备',
           sourcePlatform: 'unknown',
           createdAtMs: card.createdAt,
-          expiresAtMs: card.createdAt + 15 * 60 * 1000,
+          expiresAtMs: hp.expiresAt,
           slot: hp.slot === 'mac' ? 'mac' : 'cloud',
           gatewayId: hp.gatewayId || undefined,
           pairedDeviceId: hp.pairedDeviceId || undefined,
         };
         if (action.type === 'dismiss_handoff') {
-          await this.updatePersistedCardStatus(card, 'expired');
+          await this.updatePersistedCardStatus(conversation, card, 'expired');
           dismissIncomingHandoff(handoffItem, kv).catch((): void => {});
+          return;
+        }
+        if (!await canAcceptIncomingHandoff(handoffItem, kv)) {
+          await this.updatePersistedCardStatus(conversation, card, 'expired');
+          promptAction.showToast({ message: '这条接力已结束，请从来源设备重新发起。', duration: 2200 });
           return;
         }
         // §0.4 接力「继续」：新建带完整上下文的本地会话并直接进入，不再只填输入框草稿
         const newConvId: string = newId();
         const currentAssistantId: string | undefined = this.presentation.conversation?.assistantId;
+        const attachments: Map<string, UIMessagePart> = await downloadHandoffAttachments(handoffItem, kv, newConvId);
+        if (!await canAcceptIncomingHandoff(handoffItem, kv)) {
+          await this.updatePersistedCardStatus(conversation, card, 'expired');
+          return;
+        }
         const newConv: Conversation = buildHandoffContinuationConversation(
           handoffItem,
           newConvId,
           currentAssistantId,
+          attachments,
         );
+        if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
         await getChatRepository().save(newConv);
-        await this.updatePersistedCardStatus(card, 'done');
+        await setActiveDialogueHost('local', kv);
+        await this.updatePersistedCardStatus(conversation, card, 'done');
         dismissIncomingHandoff(handoffItem, kv).catch((): void => {});
         if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
         this.composer.flushInputDraft();
@@ -936,7 +998,7 @@ struct ChatPage {
       }
     } catch (e) {
       if (this.pageAlive && this.pageVisible) {
-        promptAction.showToast({ message: (e as Error).message || '操作未能完成，请重试', duration: 2200 });
+        promptAction.showToast({ message: '操作未能完成，请重试', duration: 2200 });
       }
     } finally {
       if (this.pageAlive) this.busyCrossDeviceCardId = '';
@@ -976,7 +1038,6 @@ struct ChatPage {
     this.pageVisible = true;
     setVoiceCallPageVisible(this.voiceCall, true);
     this.syncMacTaskPolling();
-    this.startCrossDevicePolling();
     this.homePaneVisible = true;
     markWantRoutingReady(this.getUIContext().getRouter());
     this.syncStreamingFrameRate();
@@ -1562,6 +1623,7 @@ struct ChatPage {
         .then((): Promise<Conversation | null> => this.presentation.ensureFullConversationLoaded(convId))
         .then(async (loaded: Conversation | null): Promise<void> => {
           let full: Conversation | null = loaded;
+          this.refreshCrossDeviceInbox();
           if (!this.pageAlive || this.presentation.serviceOwnsConversation(convId)) return;
           this.presentation.conversationLoaded = true;
           if (full === null) {
@@ -2821,6 +2883,7 @@ struct ChatPage {
       // 上层 overlay 居中悬垂岛（76vp 形象 + 32vp 胶囊 + 左右玻璃圆钮，正文触控透明穿透）
       ChatTopBarOverlay({
         twoPane: this.twoPane(),
+        cloudPaired: this.cloudDialogue.cloudPaired,
         title: this.presentation.title,
         episodeTitle: this.episodeHeaderTitle,
         editingTitle: this.presentation.editingTitle,

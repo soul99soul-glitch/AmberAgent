@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   createCrossDeviceTools,
+  PermissionDecisionResolver,
+  preserveCrossDeviceCardWrites,
   type CrossDeviceToolPort,
   type DeviceCapabilitiesSnapshot,
   type CrossDeviceCallResponse,
@@ -335,6 +337,7 @@ test('§4 five crossDeviceCard kinds persist round-trip, deduplicate, group, and
   // Persist in conversation, update status idempotently, and reload via JSON message list
   let conv: Conversation = makeConversation('conv-persist', []);
   conv = upsertCrossDeviceCardInConversation(conv, cards[1], { modelId: 'mac-gateway' });
+  const beforeInboxWrite: Conversation = conv;
   conv = upsertCrossDeviceCardInConversation(conv, cards[3], { modelId: 'mac-gateway' });
   assert.equal(conv.messageNodes.length, 2);
 
@@ -344,6 +347,8 @@ test('§4 five crossDeviceCard kinds persist round-trip, deduplicate, group, and
   assert.equal(conv.messageNodes.length, 2);
   const found = findCrossDeviceCardInConversation(conv, 'c-approval');
   assert.equal(found?.status, 'done');
+  const checkpointed = preserveCrossDeviceCardWrites(beforeInboxWrite, conv, null);
+  assert.equal(findCrossDeviceCardInConversation(checkpointed, 'c-approval')?.status, 'done');
 
   // Reloading persisted messages preserves cards & local LLM providers can read them
   const rawJson: string = serializeMessageList(conv.messageNodes.map((n) => n.messages[0]));
@@ -414,7 +419,8 @@ test('§2.3 handoff packages <=30 newest messages within 256 KiB and creates new
     title: '长任务讨论',
     summary: '已讨论 30 轮，待完成回归测试',
     messages: [
-      { role: 'user', text: '把方案发给 Mac 接着改' },
+      { role: 'user', text: '把方案发给 Mac 接着改',
+        attachments: [{ relayId: 'rel-doc', name: 'spec.pdf', mimeType: 'application/pdf' }] },
       { role: 'assistant', text: '好的，已完成第一阶段修改' },
     ],
     recentMessages: [],
@@ -424,7 +430,9 @@ test('§2.3 handoff packages <=30 newest messages within 256 KiB and creates new
     sourcePlatform: 'ios',
     createdAtMs: 1_700_000_000_000,
     expiresAtMs: 1_700_000_900_000,
-  }, 'conv-new-local', 'assistant-1');
+  }, 'conv-new-local', 'assistant-1', new Map<string, UIMessagePart>([
+    ['rel-doc', { type: 'document', url: 'file:///handoff/spec.pdf', fileName: 'spec.pdf', mime: 'application/pdf', metadata: null }],
+  ]));
 
   assert.equal(newConv.id, 'conv-new-local');
   assert.ok(newConv.title.includes('从 iPhone 18 Pro 接力'));
@@ -432,6 +440,7 @@ test('§2.3 handoff packages <=30 newest messages within 256 KiB and creates new
   const sysText = (newConv.messageNodes[0].messages[0].parts[0] as { text: string }).text;
   assert.ok(sysText.includes('iPhone 18 Pro'));
   assert.ok(sysText.includes('完成最终回归测试'));
+  assert.equal(newConv.messageNodes[1].messages[0].parts[1].type, 'document');
 });
 
 test('§2.4 inbox normalization, L2 biometric vs L3 local-only approval, and 404 graceful degradation', async () => {
@@ -631,4 +640,21 @@ test('2026-12-03 changelog: inbox event-ID dedup across boundary-ms replays & ha
   assert.ok(wire.messages.every((m) => m.role === 'user' || m.role === 'assistant'));
   assert.equal(wire.messages[0].text, 'msg-6');
   assert.equal(wire.messages[29].text, 'msg-35');
+});
+
+
+test('cross-device screen and file permissions require the current invocation approval in full auto', () => {
+  const resolver = new PermissionDecisionResolver();
+  const tools = createCrossDeviceTools(makeMockPort());
+  for (const [name, input] of [
+    ['device_screen_snapshot', { deviceId: 'phone' }],
+    ['device_call', { deviceId: 'phone', tool: 'screen.snapshot', arguments: {} }],
+    ['device_send_file', { deviceId: 'phone', path: 'report.pdf' }],
+    ['relay_send_file', { deviceId: 'phone', path: 'report.pdf' }],
+  ] as const) {
+    const tool = findTool(tools, name);
+    const part = { type: 'tool' as const, toolName: name, toolCallId: 'call', input: JSON.stringify(input),
+      output: [], approvalState: { type: 'auto' as const }, metadata: null };
+    assert.equal(resolver.resolve(tool, part, true, true, [name], 'normal', { [name]: 'allow' }).action, 'ask');
+  }
 });

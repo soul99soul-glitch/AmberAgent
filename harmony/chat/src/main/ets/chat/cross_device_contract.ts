@@ -200,8 +200,13 @@ export class CrossDeviceInboxDeduper {
   private seenKeys: string[] = [];
   private seenSet: Set<string> = new Set<string>();
 
-  constructor(maxEntries: number = 512) {
+  constructor(maxEntries: number = 512, seenKeys: string[] = []) {
     this.maxEntries = Math.max(32, Math.floor(maxEntries));
+    for (const key of seenKeys.slice(-this.maxEntries)) this.remember(key);
+  }
+
+  eventKeys(): string[] {
+    return this.seenKeys.slice();
   }
 
   reset(): void {
@@ -224,7 +229,7 @@ export class CrossDeviceInboxDeduper {
     const approvals: PendingApprovalItem[] = [];
     for (let i: number = 0; i < inbox.approvals.length; i++) {
       const a: PendingApprovalItem = inbox.approvals[i];
-      if (this.remember(`approval:${a.id}`)) approvals.push(a);
+      if (this.remember(`approval:${a.slot ?? 'cloud'}:${a.id}`)) approvals.push(a);
     }
     const handoffs: ConversationHandoffItem[] = [];
     for (let i: number = 0; i < inbox.handoffs.length; i++) {
@@ -316,7 +321,7 @@ export const humanCapabilityLabel = (capability: string): string => {
   if (clean === 'android_virtual_screen_run') return '虚拟屏操作';
   if (clean === 'mac_run_task') return '执行电脑任务';
   if (clean === 'mac_open_url') return '打开网页';
-  return clean;
+  return '其他能力';
 };
 
 export const humanPlatformLabel = (platform: string): string => {

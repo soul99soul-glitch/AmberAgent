@@ -207,12 +207,20 @@ export interface CloudDialogueReceipt {
   reason?: string | null;
 }
 
+export interface CloudDialogueAttachmentMeta {
+  relayId?: string;
+  mimeType: string;
+  filename?: string;
+  byteSize?: number;
+}
+
 export interface CloudDialogueEvent {
   seq: number;
   id: string;
   kind: CloudDialogueEventKind;
   role: CloudDialogueEventRole;
   text: string;
+  attachments?: CloudDialogueAttachmentMeta[] | null;
   topicId?: string | null;
   workItemId?: string | null;
   outcome?: string | null;
@@ -809,6 +817,7 @@ export const normalizeCloudDialogueEvent = (raw: Partial<CloudDialogueEvent>): C
     workItemId: raw.workItemId ?? null,
     outcome: raw.outcome ?? null,
   };
+  if (Array.isArray(raw.attachments)) ev.attachments = raw.attachments;
   const conversationId: string | undefined = readOptionalString(raw.conversationId);
   if (conversationId !== undefined) ev.conversationId = conversationId;
   const originLedgerId: string | undefined = readOptionalString(raw.originLedgerId) ?? readOptionalString(raw.ledgerId);
