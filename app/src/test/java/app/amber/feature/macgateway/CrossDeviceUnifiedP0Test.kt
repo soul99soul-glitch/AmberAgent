@@ -647,6 +647,157 @@ class CrossDeviceUnifiedP0Test {
     }
 
     // -----------------------------------------------------------------------
+    // 5. Cloud Review Delta Requirements (2026-12-03 22:30 Changelog)
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun capabilitiesConsentExplicitlyDeclaresAndRevokesScreenSnapshotWithVirtualScreenToggle() {
+        val enabledState = DeviceToolConsentState(enabled = true, virtualScreen = true)
+        val enabledMap = enabledState.toConsentMap()
+        assertEquals(true, enabledMap[DeviceToolContract.CONSENT_SCREEN_SNAPSHOT])
+        assertEquals(true, enabledMap[DeviceToolContract.CONSENT_VIRTUAL_SCREEN])
+        assertTrue(DeviceToolContract.TOOL_SCREEN_SNAPSHOT in enabledState.announcedTools())
+
+        val disabledVirtual = enabledState.copy(virtualScreen = false)
+        assertEquals(false, disabledVirtual.toConsentMap()[DeviceToolContract.CONSENT_SCREEN_SNAPSHOT])
+        assertFalse(DeviceToolContract.TOOL_SCREEN_SNAPSHOT in disabledVirtual.announcedTools())
+
+        val disabledAll = DeviceToolConsentState(enabled = false, virtualScreen = true)
+        assertEquals(false, disabledAll.toConsentMap()[DeviceToolContract.CONSENT_SCREEN_SNAPSHOT])
+        assertTrue(disabledAll.announcedTools().isEmpty())
+    }
+
+    @Test
+    fun legacyVirtualScreenScreenshotWithUploadToRelayReturnsInlineOnlyWithoutClientRelayUpload() = runBlocking {
+        var relayUploadInvoked = false
+        var receivedUploaderWasNull = false
+        val executor = AndroidDeviceToolExecutor(
+            consentProvider = { DeviceToolConsentState(enabled = true, virtualScreen = true) },
+            delegate = object : AndroidDeviceToolDelegate {
+                override suspend fun readDeviceStatus(isForeground: Boolean) = JsonObject(emptyMap())
+                override suspend fun readClipboard(isForeground: Boolean, maxChars: Int) =
+                    DeviceToolExecutionOutcome(DeviceToolContract.STATUS_OK, JsonObject(emptyMap()))
+                override suspend fun writeClipboard(text: String) =
+                    DeviceToolExecutionOutcome(DeviceToolContract.STATUS_OK, JsonObject(emptyMap()))
+                override suspend fun searchMedia(type: String, query: String, limit: Int, screenshotsOnly: Boolean) =
+                    DeviceToolExecutionOutcome(DeviceToolContract.STATUS_OK, JsonObject(emptyMap()))
+                override suspend fun readMedia(
+                    path: String,
+                    maxEdgePx: Int,
+                    uploadToRelay: Boolean,
+                    relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+                ) = DeviceToolExecutionOutcome(DeviceToolContract.STATUS_OK, JsonObject(emptyMap()))
+                override suspend fun virtualScreenScreenshot(
+                    runId: String?,
+                    displayId: Int?,
+                    maxEdgePx: Int,
+                    timeoutMs: Long,
+                    relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+                ): DeviceToolExecutionOutcome {
+                    receivedUploaderWasNull = (relayUploader == null)
+                    return DeviceToolExecutionOutcome(
+                        DeviceToolContract.STATUS_OK,
+                        buildJsonObject {
+                            put("available", true)
+                            put("dataBase64", Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3)))
+                        },
+                    )
+                }
+                override suspend fun virtualScreenRun(
+                    args: JsonObject,
+                    timeoutMs: Long,
+                    relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+                ) = DeviceToolExecutionOutcome(DeviceToolContract.STATUS_OK, JsonObject(emptyMap()))
+            },
+        )
+        val result = executor.execute(
+            item = DeviceCallPollItem(
+                callId = "call-shot-1",
+                tool = DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
+                args = buildJsonObject { put("uploadToRelay", true) },
+                deadlineAt = System.currentTimeMillis() + 30_000L,
+            ),
+            relayUploader = {
+                relayUploadInvoked = true
+                RelayItemMeta(id = "should-not-happen", kind = RelayContract.KIND_IMAGE)
+            },
+        )
+        assertEquals(DeviceToolContract.STATUS_OK, result.status)
+        assertTrue("Expected relayUploader to be suppressed for legacy android_virtual_screen_screenshot with uploadToRelay", receivedUploaderWasNull)
+        assertFalse("Client must not upload relay item directly when uploadToRelay is passed on legacy tool", relayUploadInvoked)
+    }
+
+    @Test
+    fun inboxPollingDeduplicatesCursorMillisecondReplayedEventsById() = runBlocking {
+        val tempDir = Files.createTempDirectory("xdev-inbox-dedup").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val pollCount = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.rawPath
+            val (status, body) = when {
+                exchange.requestMethod == "POST" && path == "/v1/pair" ->
+                    200 to """{"deviceId":"android-1","token":"tok-dedup","gatewayId":"gw-dedup","gatewayName":"Cloud"}"""
+                exchange.requestMethod == "GET" && path == "/v1/status" ->
+                    200 to """{"gateway":{"id":"gw-dedup","name":"Cloud"},"device":{"id":"android-1","name":"Android","pushRegistered":false},"serverTime":1000.0,"sessions":[]}"""
+                exchange.requestMethod == "GET" && path == "/v2/cross-device/inbox" -> {
+                    val n = pollCount.incrementAndGet()
+                    // Both polls replay identical events at cursor ms 50000; poll 2 adds one new receipt.
+                    val extraReceipt = if (n >= 2) {
+                        """,{"callId":"call-2","targetDeviceId":"mac-1","targetDeviceName":"Mac","tool":"mac_run_task","status":"completed","summary":"第二条","createdAtMs":50001}"""
+                    } else ""
+                    200 to """{"now":50000,"approvals":[{"id":"apr-dup","kind":"tool_approval","toolCallId":"tc-1","toolName":"shell","detail":"操作1","riskLevel":"L1","sourcePlatform":"macos","createdAtMs":50000,"expiresAtMs":9999999999999},{"id":"apr-dup","kind":"tool_approval","toolCallId":"tc-1","toolName":"shell","detail":"操作1","riskLevel":"L1","sourcePlatform":"macos","createdAtMs":50000,"expiresAtMs":9999999999999}],"handoffs":[{"id":"ho-dup","sourceDeviceId":"mac-1","sourceDeviceName":"Mac","sourcePlatform":"macos","title":"接力","summary":"摘要","createdAtMs":50000,"expiresAtMs":9999999999999}],"relayItems":[{"id":"rel-dup","kind":"file","sourceDeviceId":"mac-1","sourceDeviceName":"Mac","sourcePlatform":"macos","mimeType":"application/pdf","filename":"a.pdf","byteSize":100,"createdAtMs":50000,"expiresAtMs":9999999999999}],"callReceipts":[{"callId":"call-1","targetDeviceId":"mac-1","targetDeviceName":"Mac","tool":"mac_run_task","status":"completed","summary":"第一条","createdAtMs":50000}$extraReceipt]}"""
+                }
+                else -> 404 to """{"error":"not_found"}"""
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val dataStore = PreferenceDataStoreFactory.create(scope = scope) {
+                File(tempDir, "prefs.preferences_pb")
+            }
+            val repo = MacGatewayRepository(
+                context = ContextWrapper(null),
+                appScope = scope,
+                secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher()),
+                dataStore = dataStore,
+                clientFactory = { conn, token ->
+                    MacGatewayClient(conn.addrs, conn.port, conn.fingerprint, token, scheme = "http", endpointRole = conn.role)
+                },
+            )
+            repo.pair(
+                MacGatewayPairingPayload(
+                    v = 1,
+                    id = "gw-dedup",
+                    name = "Cloud",
+                    addrs = listOf("127.0.0.1"),
+                    port = server.address.port,
+                    fp = "fp-dedup",
+                    s = "sec",
+                    role = GatewayEndpointRole.CLOUD,
+                ),
+            )
+            val cloud = repo.slot(GatewayEndpointRole.CLOUD)
+            cloud.pollCrossDeviceInbox()
+            cloud.pollCrossDeviceInbox()
+
+            assertEquals(1, repo.crossDeviceApprovals.value.size)
+            assertEquals(1, repo.crossDeviceHandoffs.value.size)
+            assertEquals(1, repo.incomingRelayItems.value.size)
+            assertEquals(2, repo.incomingCallReceipts.value.size)
+            assertEquals(5, repo.recentCrossDeviceActivities.value.size)
+        } finally {
+            scope.cancel()
+            server.stop(0)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 4. Virtual Display Lifecycle Decoupling (5 min idle, user stop, app exit)
     // -----------------------------------------------------------------------
 

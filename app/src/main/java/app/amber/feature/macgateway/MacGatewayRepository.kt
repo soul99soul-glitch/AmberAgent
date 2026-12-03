@@ -1816,19 +1816,60 @@ class MacGatewayRepository(
                         }
                         _approvalsSupported.value = true
                         _handoffSupported.value = true
-                        _pendingApprovals.value = response.approvals
+                        val prevApprovals = _pendingApprovals.value
                             .filterNot { it.isExpiredAt(serverNow) }
-                            .sortedByDescending { it.createdAtMs }
-                        _latestHandoffs.value = response.handoffs
+                            .associateBy { it.id }
+                        val mergedApprovals = LinkedHashMap<String, PendingApprovalItem>(prevApprovals)
+                        response.approvals
+                            .distinctBy { it.id }
+                            .filterNot { it.isExpiredAt(serverNow) }
+                            .forEach { mergedApprovals[it.id] = it }
+
+                        val prevHandoffs = _latestHandoffs.value
                             .filterNot { it.isExpiredAt(serverNow) || it.id in dismissed || it.sourceDeviceId == connection.deviceId }
+                            .associateBy { it.id }
+                        val mergedHandoffs = LinkedHashMap<String, ConversationHandoffItem>(prevHandoffs)
+                        response.handoffs
+                            .distinctBy { it.id }
+                            .filterNot { it.isExpiredAt(serverNow) || it.id in dismissed || it.sourceDeviceId == connection.deviceId }
+                            .forEach { mergedHandoffs[it.id] = it }
+
+                        val prevRelay = _slotRelayItems.value
+                            .filterNot { it.expiresAtMs > 0L && serverNow >= it.expiresAtMs }
+                            .associateBy { it.id }
+                        val mergedRelay = LinkedHashMap<String, RelayItemMeta>(prevRelay)
+                        response.relayItems
+                            .distinctBy { it.id }
+                            .filterNot { it.expiresAtMs > 0L && serverNow >= it.expiresAtMs }
+                            .forEach { mergedRelay[it.id] = it }
+
+                        fun receiptKey(r: CrossDeviceCallReceipt): String =
+                            r.callId.trim().ifEmpty { "${r.tool}:${r.createdAtMs}" }
+                        val mergedReceipts = LinkedHashMap<String, CrossDeviceCallReceipt>(
+                            _slotCallReceipts.value.associateBy(::receiptKey),
+                        )
+                        response.callReceipts
+                            .distinctBy(::receiptKey)
+                            .forEach { mergedReceipts[receiptKey(it)] = it }
+
+                        _pendingApprovals.value = mergedApprovals.values
                             .sortedByDescending { it.createdAtMs }
-                        _slotRelayItems.value = response.relayItems
+                        _latestHandoffs.value = mergedHandoffs.values
                             .sortedByDescending { it.createdAtMs }
-                        _slotCallReceipts.value = response.callReceipts
+                        _slotRelayItems.value = mergedRelay.values
                             .sortedByDescending { it.createdAtMs }
+                            .take(50)
+                        _slotCallReceipts.value = mergedReceipts.values
+                            .sortedByDescending { it.createdAtMs }
+                            .take(50)
                         rebuildAggregatedWave2Inboxes()
                     }
-                    return response
+                    return response.copy(
+                        approvals = response.approvals.distinctBy { it.id },
+                        handoffs = response.handoffs.distinctBy { it.id },
+                        relayItems = response.relayItems.distinctBy { it.id },
+                        callReceipts = response.callReceipts.distinctBy { it.callId.trim().ifEmpty { "${it.tool}:${it.createdAtMs}" } },
+                    )
                 }
             }
             // Fallback when cloud daemon returns 404 for /v2/cross-device/inbox:

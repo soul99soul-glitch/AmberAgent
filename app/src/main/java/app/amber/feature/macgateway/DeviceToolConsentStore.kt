@@ -28,6 +28,7 @@ data class DeviceToolConsentState(
         DeviceToolContract.CONSENT_CLIPBOARD to (enabled && clipboard),
         DeviceToolContract.CONSENT_MEDIA_BRIDGE to (enabled && mediaBridge),
         DeviceToolContract.CONSENT_VIRTUAL_SCREEN to (enabled && virtualScreen),
+        DeviceToolContract.CONSENT_SCREEN_SNAPSHOT to (enabled && virtualScreen),
     )
 
     fun isAllowed(consentKey: String): Boolean = toConsentMap()[consentKey] == true
