@@ -2540,9 +2540,9 @@ struct ChatPage {
     if (this.cloudDialogue.uiTick < 0) return '';
     if (this.cloudDialogue.paired) {
       const name: string = this.cloudDialogue.gatewayName.trim();
-      return name.length > 0 ? `已连接 ${name}` : '已连接 Mac Gateway';
+      return name.length > 0 ? `已连接 ${name}` : '已连接其他设备';
     }
-    return '未配对网关';
+    return '未连接';
   }
 
   private openPrimaryMainConversation(): void {

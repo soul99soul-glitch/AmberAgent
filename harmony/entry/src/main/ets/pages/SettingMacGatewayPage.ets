@@ -23,11 +23,11 @@ import { util } from '@kit.ArkTS';
 import { image } from '@kit.ImageKit';
 import { FONT_SANS, FONT_SANS_MEDIUM, FONT_SANS_SEMIBOLD } from '../design/fonts.ets';
 import {
-  ACCENT, ACCENT_INK, accentSoftBg, BG, INK, INK2, INK3, ERROR, LABEL, LINE, META,
-  SURFACE, SURFACE2, SUCCESS_FG, TEXT_STYLES, lineHeightForSize,
+  ACCENT, ACCENT_INK, accentSoftBg, BG, INK, INK2, INK3, INK4, ERROR, ERROR_BG, LINE, LINE2, META,
+  RAISED, SURFACE, SURFACE2, SUCCESS_FG, WARNING_FG, lineHeightForSize,
 } from '../design/tokens.ets';
 import {
-  CenteredTitleBar, PlainSection, CardGroup, FooterNote, NavRow, ToggleRow, BtnFill, BtnGhost, PageSpacer,
+  CenteredTitleBar, PlainSection, CardGroup, FooterNote, NavRow, PaperSeparator, ToggleRow, BtnFill, BtnGhost, PageSpacer,
 } from '../components/PageTemplate.ets';
 import { Icon } from '../components/ui/Icon.ets';
 import { getChatKvStore, getChatRepository, getConversationRunService } from '../di/AppContainer.ets';
@@ -1084,15 +1084,6 @@ struct SettingMacGatewayPage {
 
   // ── 文案与图标辅助 ──
 
-  private slotStatusSummary(slot: RemoteGatewaySlot): string {
-    const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
-    if (conn === null) return slot === 'cloud' ? '未连接 Amber 云端' : '未连接 Mac';
-    const reach: number = slot === 'cloud' ? this.cloudReachable : this.macReachable;
-    if (reach === 0) return `${conn.name} · 正在检查连接…`;
-    if (reach < 0) return `${conn.name} · 暂时无法连接`;
-    return `${conn.name} · 已连接`;
-  }
-
   private slotPrimaryActionLabel(slot: RemoteGatewaySlot): string {
     const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
     if (conn === null) return '连接';
@@ -1114,16 +1105,6 @@ struct SettingMacGatewayPage {
     }
   }
 
-  private localEnabledCapabilityCount(): number {
-    let count: number = 0;
-    if (this.mailboxConsent.deviceStatus) count++;
-    if (this.mailboxConsent.clipboard) count++;
-    if (this.mailboxConsent.mediaBridge) count++;
-    if (this.deviceContextEnabled) count++;
-    if (this.notificationsEnabled) count++;
-    return count;
-  }
-
   private macHealth(): MacGatewayHealth | undefined {
     return this.macStatus?.health;
   }
@@ -1136,8 +1117,77 @@ struct SettingMacGatewayPage {
   private platformIconName(platform: string): string {
     const lower: string = platform.trim().toLowerCase();
     if (lower === 'macos') return 'ph_laptop';
-    if (lower === 'ios' || lower === 'android' || lower === 'harmony') return 'ph_phone';
+    if (lower === 'ios' || lower === 'android' || lower === 'harmony') return 'ph_cpu';
     return 'ph_globe';
+  }
+
+  private tabIconName(tab: SettingsTabKey): string {
+    if (tab === 'cloud') return 'ph_globe';
+    if (tab === 'mac') return 'ph_laptop';
+    return 'ph_cpu';
+  }
+
+  private statusCardTitle(): string {
+    if (this.activeTab === 'local') return localHarmonyDeviceName();
+    const slot: RemoteGatewaySlot = this.activeTab === 'mac' ? 'mac' : 'cloud';
+    const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (conn !== null && conn.name.trim().length > 0) return conn.name.trim();
+    return slot === 'cloud' ? 'Amber 云端' : 'Mac';
+  }
+
+  private statusCardSubtitle(): string {
+    const slot: RemoteGatewaySlot = this.activeTab === 'mac' ? 'mac' : 'cloud';
+    const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (conn === null) {
+      if (this.activeTab === 'local') return '未连接 Amber 云端';
+      return '未连接';
+    }
+    const reach: number = slot === 'cloud' ? this.cloudReachable : this.macReachable;
+    if (reach === 0) return '正在检查连接…';
+    if (reach < 0) return '暂时无法连接';
+    return this.activeTab === 'local' ? '已连接 Amber 云端' : '已连接';
+  }
+
+  private slotStatusDotColor(slot: RemoteGatewaySlot): string {
+    const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (conn === null) return INK3;
+    const reach: number = slot === 'cloud' ? this.cloudReachable : this.macReachable;
+    if (reach > 0) return SUCCESS_FG;
+    if (reach < 0) return ERROR;
+    return WARNING_FG;
+  }
+
+  private deduplicatedCapabilityLabels(tools: string[]): string[] {
+    const seen: Set<string> = new Set<string>();
+    const out: string[] = [];
+    for (let i: number = 0; i < tools.length; i++) {
+      const label: string = humanCapabilityLabel(tools[i]);
+      if (label.length > 0 && !seen.has(label)) {
+        seen.add(label);
+        out.push(label);
+      }
+    }
+    return out;
+  }
+
+  private formatProviderDisplay(provider: string): string {
+    const clean: string = provider.trim().toLowerCase();
+    if (clean === 'openai') return 'OpenAI';
+    if (clean === 'claude') return 'Claude';
+    return provider;
+  }
+
+  private hasAdvancedTrailingRows(): boolean {
+    if (this.activeTab === 'local') return true;
+    if (this.activeTab === 'cloud' && this.cloudConnection !== null) return true;
+    if (this.activeTab === 'mac' && this.macConnection !== null) return true;
+    return false;
+  }
+
+  private canSwitchCloudModel(): boolean {
+    return !this.cloudImporting
+      && this.cloudModelDraft.trim().length > 0
+      && this.cloudModelDraft.trim() !== (this.cloudConfig?.model.modelId ?? '');
   }
 
   // ── UI Builders ──
@@ -1155,8 +1205,8 @@ struct SettingMacGatewayPage {
     .layoutWeight(1)
     .height(36)
     .borderRadius(999)
-    .backgroundColor(this.activeTab === key ? SURFACE : Color.Transparent)
-    .border({ width: this.activeTab === key ? 0.5 : 0, color: LINE })
+    .backgroundColor(this.activeTab === key ? RAISED : Color.Transparent)
+    .border({ width: this.activeTab === key ? 0.75 : 0, color: LINE2 })
     .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
     .onClick((): void => {
@@ -1174,7 +1224,7 @@ struct SettingMacGatewayPage {
       this.SegmentTabItem('local', '本机')
     }
     .width('100%')
-    .padding(4)
+    .padding(3)
     .borderRadius(999)
     .backgroundColor(SURFACE2)
     .border({ width: 0.5, color: LINE })
@@ -1183,15 +1233,24 @@ struct SettingMacGatewayPage {
   // §0.1 只配对了 Mac、没接云端时的顶部提示
   @Builder
   MacNeedsCloudBannerCard(): void {
-    Row({ space: 10 }) {
-      Column({ space: 2 }) {
+    Row({ space: 12 }) {
+      Row() {
+        Icon({ name: 'ph_globe', iconSize: 17, color: this.accentColorStore })
+      }
+      .width(34).height(34).borderRadius(10)
+      .backgroundColor(accentSoftBg(this.accentColorStore))
+      .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+
+      Column({ space: 3 }) {
         Text('跨设备接力、看屏、快传需要连接 Amber 云端')
-          .fontSize(13)
+          .fontSize(13.5)
+          .lineHeight(19)
           .fontFamily(FONT_SANS_MEDIUM)
           .fontColor(INK)
           .width('100%')
         Text('连接后可在各设备间接力对话、远程查看屏幕和发送文件。')
-          .fontSize(11.5)
+          .fontSize(12)
+          .lineHeight(17)
           .fontFamily(FONT_SANS)
           .fontColor(INK3)
           .width('100%')
@@ -1201,9 +1260,11 @@ struct SettingMacGatewayPage {
 
       Text('去连接')
         .fontSize(12.5)
+        .lineHeight(lineHeightForSize(12.5))
         .fontFamily(FONT_SANS_MEDIUM)
         .fontColor(ACCENT_INK)
-        .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+        .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+        .constraintSize({ minHeight: 32 })
         .borderRadius(999)
         .backgroundColor(this.accentColorStore)
         .onClick((): void => {
@@ -1212,59 +1273,53 @@ struct SettingMacGatewayPage {
         })
     }
     .width('100%')
-    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+    .padding({ left: 14, right: 14, top: 13, bottom: 13 })
     .alignItems(VerticalAlign.Center)
   }
 
   // 1. 状态卡（单行：连接状态 + 唯一主操作）
   @Builder
   StatusCardContent(): void {
-    if (this.activeTab === 'local') {
-      Row({ space: 10 }) {
-        Column()
-          .width(8).height(8).borderRadius(999)
-          .backgroundColor(this.localEnabledCapabilityCount() > 0 ? SUCCESS_FG : INK3)
-        Text(`${localHarmonyDeviceName()} · ${this.slotStatusSummary('cloud')}`)
-          .fontSize(14.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-        Text(this.slotPrimaryActionLabel('cloud'))
-          .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM)
-          .fontColor(this.cloudConnection === null ? ACCENT_INK : this.accentColorStore)
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-          .borderRadius(999)
-          .backgroundColor(this.cloudConnection === null ? this.accentColorStore : accentSoftBg(this.accentColorStore))
-          .onClick((): void => { this.handleSlotPrimaryAction('cloud'); })
+    Row({ space: 12 }) {
+      Row() {
+        Icon({ name: this.tabIconName(this.activeTab), iconSize: 18, color: this.accentColorStore })
       }
-      .width('100%')
-      .padding({ left: 14, right: 14, top: 13, bottom: 13 })
-      .alignItems(VerticalAlign.Center)
-    } else {
-      Row({ space: 10 }) {
-        Column()
-          .width(8).height(8).borderRadius(999)
-          .backgroundColor(this.connectionForSlot(this.activeTab as RemoteGatewaySlot) === null
-            ? INK3
-            : ((this.activeTab === 'cloud' ? this.cloudReachable : this.macReachable) > 0 ? SUCCESS_FG : ERROR))
-        Text(this.slotStatusSummary(this.activeTab as RemoteGatewaySlot))
-          .fontSize(14).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-          .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.slotPrimaryActionLabel(this.activeTab as RemoteGatewaySlot))
-          .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM)
-          .fontColor(this.slotPrimaryActionLabel(this.activeTab as RemoteGatewaySlot) === '断开' ? ERROR : ACCENT_INK)
-          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-          .borderRadius(999)
-          .backgroundColor(this.slotPrimaryActionLabel(this.activeTab as RemoteGatewaySlot) === '断开'
-            ? SURFACE2 : this.accentColorStore)
-          .border({
-            width: this.slotPrimaryActionLabel(this.activeTab as RemoteGatewaySlot) === '断开' ? 0.75 : 0,
-            color: LINE,
-          })
-          .onClick((): void => { this.handleSlotPrimaryAction(this.activeTab as RemoteGatewaySlot); })
+      .width(38).height(38).borderRadius(10)
+      .backgroundColor(accentSoftBg(this.accentColorStore))
+      .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+
+      Column({ space: 3 }) {
+        Text(this.statusCardTitle())
+          .fontSize(15).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK)
+          .lineHeight(lineHeightForSize(15))
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 6 }) {
+          Column()
+            .width(7).height(7).borderRadius(999)
+            .backgroundColor(this.slotStatusDotColor(this.activeTab === 'mac' ? 'mac' : 'cloud'))
+          Text(this.statusCardSubtitle())
+            .fontSize(12.5).fontFamily(FONT_SANS).fontColor(INK3)
+            .lineHeight(lineHeightForSize(12.5))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(VerticalAlign.Center)
       }
-      .width('100%')
-      .padding({ left: 14, right: 14, top: 13, bottom: 13 })
-      .alignItems(VerticalAlign.Center)
+      .layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+      Text(this.slotPrimaryActionLabel(this.activeTab === 'mac' ? 'mac' : 'cloud'))
+        .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM)
+        .lineHeight(lineHeightForSize(12.5))
+        .fontColor(this.slotPrimaryActionLabel(this.activeTab === 'mac' ? 'mac' : 'cloud') === '断开' ? ERROR : ACCENT_INK)
+        .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+        .constraintSize({ minHeight: 32 })
+        .borderRadius(999)
+        .backgroundColor(this.slotPrimaryActionLabel(this.activeTab === 'mac' ? 'mac' : 'cloud') === '断开'
+          ? ERROR_BG : this.accentColorStore)
+        .onClick((): void => { this.handleSlotPrimaryAction(this.activeTab === 'mac' ? 'mac' : 'cloud'); })
     }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+    .alignItems(VerticalAlign.Center)
   }
 
   // 「本机」Tab 合并的跨设备权限开关卡
@@ -1289,79 +1344,140 @@ struct SettingMacGatewayPage {
       isLast: true,
       onToggle: (): void => { this.toggleMailboxConsent('mediaBridge'); },
     })
-
   }
 
   // 2. 在线设备列表
   @Builder
   OnlineDevicesCard(): void {
     if (this.devicesForCurrentTab().length === 0) {
-      NavRow({
-        label: this.onlineDevicesLoading ? '正在获取在线设备…' : '暂无在线设备',
-        desc: this.cloudConnection === null ? '连接 Amber 云端后可查看其他在线设备' : '其他已登录同一账号的设备在线后会显示在这里',
-        showChevron: false,
-        isLast: true,
-      })
+      Row({ space: 12 }) {
+        Row() {
+          Icon({ name: 'ph_laptop', iconSize: 17, color: INK3 })
+        }
+        .width(34).height(34).borderRadius(10)
+        .backgroundColor(SURFACE2)
+        .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+
+        Column({ space: 2 }) {
+          Text(this.onlineDevicesLoading ? '正在获取在线设备…' : '暂无在线设备')
+            .fontSize(14.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+            .lineHeight(lineHeightForSize(14.5))
+          Text(this.cloudConnection === null ? '连接 Amber 云端后可查看其他在线设备' : '其他已登录同一账号的设备在线后会显示在这里')
+            .fontSize(12.5).fontFamily(FONT_SANS).fontColor(INK3)
+            .lineHeight(18)
+        }
+        .layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 14, bottom: 14 })
+      .alignItems(VerticalAlign.Center)
     } else {
       ForEach(this.devicesForCurrentTab(), (dev: DeviceCapabilitiesSnapshot, idx: number): void => {
-        Row({ space: 12 }) {
-          Row() {
-            Icon({ name: this.platformIconName(dev.platform), iconSize: 18, color: this.accentColorStore })
-          }
-          .width(34).height(34).borderRadius(9)
-          .backgroundColor(accentSoftBg(this.accentColorStore))
-          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-
-          Column({ space: 2 }) {
-            Row({ space: 6 }) {
-              Text(dev.deviceName)
-                .fontSize(14).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(humanPlatformLabel(dev.platform))
-                .fontSize(11).fontFamily(FONT_SANS).fontColor(INK3)
+        Column() {
+          Row({ space: 12 }) {
+            Row() {
+              Icon({ name: this.platformIconName(dev.platform), iconSize: 18, color: this.accentColorStore })
             }
-            Text(dev.lastSeenAtMs !== undefined && dev.lastSeenAtMs > 0
-              ? `${dev.online === false ? '离线' : '在线'} · ${relativeTime(dev.lastSeenAtMs / 1000)}`
-              : (dev.online === false ? '离线' : '在线'))
-              .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
-          }
-          .layoutWeight(1).alignItems(HorizontalAlign.Start)
+            .width(34).height(34).borderRadius(9)
+            .backgroundColor(accentSoftBg(this.accentColorStore))
+            .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
 
-          Column()
-            .width(7).height(7).borderRadius(999)
-            .backgroundColor(dev.online === false ? INK3 : SUCCESS_FG)
-          Text('›').fontSize(18).fontColor(INK3)
+            Column({ space: 3 }) {
+              Row({ space: 6 }) {
+                Text(dev.deviceName)
+                  .fontSize(14.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                  .lineHeight(lineHeightForSize(14.5))
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ maxWidth: '72%' })
+                Text(humanPlatformLabel(dev.platform))
+                  .fontSize(11).fontFamily(FONT_SANS_MEDIUM).fontColor(INK3)
+                  .lineHeight(lineHeightForSize(11))
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .borderRadius(6).backgroundColor(SURFACE2)
+              }
+              .alignItems(VerticalAlign.Center)
+
+              Row({ space: 5 }) {
+                Column()
+                  .width(6).height(6).borderRadius(999)
+                  .backgroundColor(dev.online === false ? INK3 : SUCCESS_FG)
+                Text(dev.online === false ? '离线' : '在线')
+                  .fontSize(12).fontFamily(FONT_SANS).fontColor(dev.online === false ? INK3 : SUCCESS_FG)
+                if (dev.lastSeenAtMs !== undefined && dev.lastSeenAtMs > 0) {
+                  Text(`· ${relativeTime(dev.lastSeenAtMs / 1000)}`)
+                    .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
+                }
+              }
+              .alignItems(VerticalAlign.Center)
+            }
+            .layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+            Icon({ name: 'chevron_right', iconSize: 16, color: INK4 })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+          .alignItems(VerticalAlign.Center)
+          .onClick((): void => { this.openDeviceSheet(dev); })
+
+          if (idx < this.devicesForCurrentTab().length - 1) {
+            Row() {
+              Row().width('100%').height(0.5).backgroundColor(LINE)
+            }
+            .width('100%').padding({ left: 60, right: 14 })
+          }
         }
         .width('100%')
-        .padding({ left: 14, right: 14, top: 11, bottom: 11 })
-        .border({ width: { bottom: idx === this.devicesForCurrentTab().length - 1 ? 0 : 0.5 }, color: LINE })
-        .alignItems(VerticalAlign.Center)
-        .onClick((): void => { this.openDeviceSheet(dev); })
       }, (dev: DeviceCapabilitiesSnapshot): string => `${dev.deviceId}-${dev.online}-${dev.lastSeenAtMs}-${dev.tools.join(',')}`)
     }
   }
 
-  // 3. 最近跨设备活动（默认折叠，最多 5 条）
+  // 3. 最近跨设备活动（默认折叠，最多 5 条；直读 @State 避免 @Builder 传值不响应）
   @Builder
   RecentActivityCard(): void {
-    NavRow({
-      label: '最近跨设备活动',
-      valueText: this.activityExpanded ? '收起' : `${this.recentActivities().length} 条`,
-      desc: '审批、接力、快传与远程调用记录',
-      showChevron: true,
-      isLast: !this.activityExpanded,
-      onRowClick: (): void => {
+    Column() {
+      Row({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text('最近跨设备活动')
+            .fontSize(15).fontWeight(600).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK)
+            .lineHeight(lineHeightForSize(15))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('审批、接力、快传与远程调用记录')
+            .fontSize(12.5).fontFamily(FONT_SANS).fontColor(INK3)
+            .lineHeight(18)
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+        Row({ space: 6 }) {
+          Text(this.activityExpanded ? '收起' : `${this.recentActivities().length} 条`)
+            .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK3)
+            .lineHeight(lineHeightForSize(12.5))
+          Icon({ name: 'chevron_down', iconSize: 14, color: INK3 })
+            .rotate({ angle: this.activityExpanded ? 180 : 0 })
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 58 })
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      .alignItems(VerticalAlign.Center)
+      .onClick((): void => {
         this.activityExpanded = !this.activityExpanded;
         if (this.activityExpanded) this.refreshRecentActivities();
-      },
-    })
+      })
+
+      if (this.activityExpanded) {
+        PaperSeparator()
+      }
+    }
+    .width('100%')
     if (this.activityExpanded) {
       if (this.recentActivities().length === 0) {
-        NavRow({
-          label: '近期没有跨设备活动',
-          showChevron: false,
-          isLast: true,
-        })
+        Row() {
+          Text('近期没有跨设备活动')
+            .fontSize(13).fontFamily(FONT_SANS).fontColor(INK3)
+        }
+        .width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
       } else {
         ForEach(this.recentActivities(), (act: CrossDeviceActivityItem, idx: number): void => {
           NavRow({
@@ -1382,8 +1498,10 @@ struct SettingMacGatewayPage {
     Text(label)
       .fontSize(12.5).fontFamily(FONT_SANS)
       .fontWeight(this.activeHost === host ? FontWeight.Medium : FontWeight.Normal)
+      .lineHeight(lineHeightForSize(12.5))
       .fontColor(this.activeHost === host ? this.accentColorStore : (host === 'local' || this.connectionForSlot(host) !== null ? INK2 : INK3))
-      .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+      .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+      .constraintSize({ minHeight: 32 })
       .borderRadius(999)
       .backgroundColor(this.activeHost === host ? accentSoftBg(this.accentColorStore) : SURFACE2)
       .border({
@@ -1396,28 +1514,57 @@ struct SettingMacGatewayPage {
 
   @Builder
   AdvancedCard(): void {
-    NavRow({
-      label: '高级',
-      valueText: this.advancedExpanded ? '收起' : '展开',
-      desc: '同步、手动刷新、默认对话位置与其他选项',
-      showChevron: true,
-      isLast: !this.advancedExpanded,
-      onRowClick: (): void => { this.advancedExpanded = !this.advancedExpanded; },
-    })
-    if (this.advancedExpanded) {
-      Column({ space: 8 }) {
-        Text('默认对话位置')
-          .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2).width('100%')
-        Row({ space: 8 }) {
-          this.HostChip('local', '本机')
-          this.HostChip('mac', 'Mac')
-          this.HostChip('cloud', '云端')
+    Column() {
+      Row({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text('高级')
+            .fontSize(15).fontWeight(600).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK)
+            .lineHeight(lineHeightForSize(15))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('同步、手动刷新、默认对话位置与其他选项')
+            .fontSize(12.5).fontFamily(FONT_SANS).fontColor(INK3)
+            .lineHeight(18)
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        .width('100%')
+        .layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+        Row({ space: 6 }) {
+          Text(this.advancedExpanded ? '收起' : '展开')
+            .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK3)
+            .lineHeight(lineHeightForSize(12.5))
+          Icon({ name: 'chevron_down', iconSize: 14, color: INK3 })
+            .rotate({ angle: this.advancedExpanded ? 180 : 0 })
+        }
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-      .border({ width: { bottom: 0.5 }, color: LINE })
+      .constraintSize({ minHeight: 58 })
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      .alignItems(VerticalAlign.Center)
+      .onClick((): void => { this.advancedExpanded = !this.advancedExpanded; })
+
+      if (this.advancedExpanded) {
+        PaperSeparator()
+      }
+    }
+    .width('100%')
+    if (this.advancedExpanded) {
+      Column() {
+        Column({ space: 10 }) {
+          Text('默认对话位置')
+            .fontSize(13).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2).width('100%')
+          Row({ space: 8 }) {
+            this.HostChip('local', '本机')
+            this.HostChip('mac', 'Mac')
+            this.HostChip('cloud', '云端')
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+        PaperSeparator()
+      }
+      .width('100%')
 
       if (this.hasAnyPaired()) {
         NavRow({
@@ -1433,6 +1580,7 @@ struct SettingMacGatewayPage {
         label: '手动刷新设备与连接状态',
         linkText: '刷新',
         showChevron: false,
+        isLast: !this.hasAdvancedTrailingRows(),
         onRowClick: (): void => {
           this.refreshAll();
           this.showNotice('正在刷新状态…', false);
@@ -1473,6 +1621,7 @@ struct SettingMacGatewayPage {
           desc: this.cloudStatus === null ? '—' : (this.pushRegisteredFor('cloud') ? '已开启' : '未开启'),
           linkText: this.cloudStatus === null ? '' : (this.pushRegisteredFor('cloud') ? '测试' : '开启'),
           showChevron: false,
+          isLast: !this.apiRelaySupported && this.cloudConfigUnsupported,
           onRowClick: (): void => {
             if (this.cloudStatus === null) return;
             if (this.pushRegisteredFor('cloud')) this.testPushForSlot('cloud');
@@ -1490,15 +1639,17 @@ struct SettingMacGatewayPage {
             label: this.dropSending ? '发送中…' : '快传相册图片',
             desc: '从相册选择一张图片发给其他设备',
             iconName: 'hi_camera',
+            isLast: this.dropItems.length === 0 && this.cloudConfigUnsupported,
             onRowClick: (): void => { this.sendPickedImageDrop(); },
           })
           if (this.dropItems.length > 0) {
-            ForEach(this.dropItems.slice(0, 5), (item: AmberRelayItemMeta): void => {
+            ForEach(this.dropItems.slice(0, 5), (item: AmberRelayItemMeta, idx: number): void => {
               NavRow({
                 label: item.textPreview ?? item.filename ?? (item.kind === 'image' ? '收到图片' : '收到文件'),
                 desc: `来自 ${item.sourceDeviceName} · ${formatCompactSize(item.byteSize)}`,
                 linkText: item.kind === 'clipboard' ? '复制' : '保存',
                 showChevron: false,
+                isLast: this.cloudConfigUnsupported && idx === Math.min(this.dropItems.length, 5) - 1,
                 onRowClick: (): void => { this.receiveDropItem(item); },
               })
             }, (item: AmberRelayItemMeta): string => `adv-drop-${item.id}`)
@@ -1516,21 +1667,41 @@ struct SettingMacGatewayPage {
             NavRow({
               label: '当前云端模型',
               valueText: this.cloudConfig.model.modelId.length > 0
-                ? `${this.cloudConfig.model.provider} · ${this.cloudConfig.model.modelId}` : '未配置',
+                ? `${this.formatProviderDisplay(this.cloudConfig.model.provider)} · ${this.cloudConfig.model.modelId}` : '未配置',
               showChevron: false,
-              isLast: this.localImportOptions.length === 0 && !this.importKeyChanged,
+              isLast: (this.cloudConfig.model.provider === 'openai' || this.cloudConfig.model.provider === 'claude')
+                || (this.localImportOptions.length === 0 && !this.importKeyChanged),
             })
             if (this.cloudConfig.model.provider === 'openai' || this.cloudConfig.model.provider === 'claude') {
-              Row({ space: 8 }) {
-                TextInput({ text: this.cloudModelDraft, placeholder: '输入要切换的模型名' })
-                  .layoutWeight(1)
-                  .onChange((val: string): void => { this.cloudModelDraft = val; })
-                Button('切换')
-                  .enabled(!this.cloudImporting && this.cloudModelDraft.trim().length > 0
-                    && this.cloudModelDraft.trim() !== this.cloudConfig?.model.modelId)
-                  .onClick((): void => { this.changeCloudModelId(); })
+              Column() {
+                Row({ space: 8 }) {
+                  TextInput({ text: this.cloudModelDraft, placeholder: '输入要切换的模型名' })
+                    .fontSize(13.5).fontColor(INK).placeholderColor(INK3)
+                    .backgroundColor(SURFACE2)
+                    .border({ width: 0.75, color: LINE })
+                    .borderRadius(10)
+                    .padding({ left: 12, right: 12 })
+                    .height(38).layoutWeight(1)
+                    .onChange((val: string): void => { this.cloudModelDraft = val; })
+                  Text(this.cloudImporting ? '切换中…' : '切换')
+                    .fontSize(13).fontFamily(FONT_SANS_MEDIUM)
+                    .fontColor(this.canSwitchCloudModel() ? ACCENT_INK : INK3)
+                    .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+                    .constraintSize({ minHeight: 38 })
+                    .borderRadius(10)
+                    .backgroundColor(this.canSwitchCloudModel() ? this.accentColorStore : SURFACE2)
+                    .opacity(this.canSwitchCloudModel() ? 1 : 0.6)
+                    .onClick((): void => {
+                      if (this.canSwitchCloudModel()) this.changeCloudModelId();
+                    })
+                }
+                .width('100%').padding({ left: 16, right: 16, top: 2, bottom: 12 })
+                .alignItems(VerticalAlign.Center)
+                if (this.importKeyChanged || this.localImportOptions.length > 0) {
+                  PaperSeparator()
+                }
               }
-              .padding({ left: 14, right: 14, bottom: 8 })
+              .width('100%')
             }
             if (this.importKeyChanged) {
               NavRow({
@@ -1591,64 +1762,97 @@ struct SettingMacGatewayPage {
 
   @Builder
   ConnectSheetBuilder(): void {
-    Column({ space: 14 }) {
-      Row() {
-        Text(this.pending !== null
-          ? `确认连接${this.connectSheetSlot === 'cloud' ? '云端' : 'Mac'}`
-          : `连接${this.connectSheetSlot === 'cloud' ? ' Amber 云端' : ' Mac'}`)
-          .fontSize(17).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK).layoutWeight(1)
-        Row() {
-          Icon({ name: 'close', iconSize: 15, color: INK2 })
-        }
-        .width(30).height(30).borderRadius(999).backgroundColor(SURFACE2)
-        .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-        .onClick((): void => { this.closeConnectSheet(); })
-      }
-      .width('100%').padding({ left: 20, right: 16, top: 16 })
-
-      if (this.pending !== null) {
-        Column({ space: 6 }) {
-          Text(this.pending.name || (this.connectSheetSlot === 'cloud' ? 'Amber 云端' : 'Mac'))
-            .fontSize(15).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-          Text(`安全指纹：${this.pending.fp}`)
-            .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
-        }
-        .width('100%').padding(14).borderRadius(14).backgroundColor(SURFACE2)
-        .margin({ left: 16, right: 16 })
-        .alignItems(HorizontalAlign.Start)
-
-        Row({ space: 10 }) {
-          BtnGhost({ label: '取消', onTap: (): void => { this.pending = null; } })
-          Blank()
-          BtnFill({ label: this.busy ? '连接中…' : '确认连接', onTap: (): void => { this.confirmPairing(); } })
-        }
-        .width('100%').padding({ left: 16, right: 16, bottom: 20 })
-      } else {
-        Column({ space: 10 }) {
-          Row({ space: 12 }) {
-            Icon({ name: 'hi_camera', iconSize: 20, color: this.accentColorStore })
-            Column({ space: 2 }) {
-              Text('扫码连接').fontSize(15).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-              Text(`扫描${this.connectSheetSlot === 'cloud' ? '云端' : ' Mac '}页面上的配对二维码`)
-                .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+    Column() {
+      ForEach([this.themeEpoch], (_e: number): void => {
+        Column({ space: 14 }) {
+          Row() {
+            Text(this.pending !== null
+              ? `确认连接${this.connectSheetSlot === 'cloud' ? '云端' : ' Mac'}`
+              : `连接${this.connectSheetSlot === 'cloud' ? ' Amber 云端' : ' Mac'}`)
+              .fontSize(17).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK).layoutWeight(1)
+            Row() {
+              Icon({ name: 'close', iconSize: 14, color: INK2 })
+            }
+            .width(34).height(34).borderRadius(17)
+            .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+            .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+            .accessibilityText('关闭')
+            .onClick((): void => { this.closeConnectSheet(); })
           }
-          .width('100%').padding(14).borderRadius(14).backgroundColor(SURFACE2)
-          .onClick((): void => { this.scanForSlot(this.connectSheetSlot); })
+          .width('100%').padding({ left: 20, right: 16, top: 10 })
+          .alignItems(VerticalAlign.Center)
 
-          Row({ space: 12 }) {
-            Icon({ name: 'clipboard', iconSize: 20, color: this.accentColorStore })
-            Column({ space: 2 }) {
-              Text('粘贴配对链接').fontSize(15).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-              Text('从剪贴板读取配对链接完成连接')
-                .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          if (this.pending !== null) {
+            Column() {
+              Column({ space: 6 }) {
+                Text(this.pending.name || (this.connectSheetSlot === 'cloud' ? 'Amber 云端' : 'Mac'))
+                  .fontSize(15).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK)
+                Text(`安全指纹：${this.pending.fp}`)
+                  .fontSize(12).lineHeight(18).fontFamily(FONT_SANS).fontColor(INK3)
+              }
+              .width('100%').padding(14).borderRadius(16)
+              .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+              .alignItems(HorizontalAlign.Start)
+            }
+            .width('100%').padding({ left: 16, right: 16 })
+
+            Row({ space: 10 }) {
+              BtnGhost({ label: '取消', onTap: (): void => { this.pending = null; } })
+              Blank()
+              BtnFill({ label: this.busy ? '连接中…' : '确认连接', onTap: (): void => { this.confirmPairing(); } })
+            }
+            .width('100%').padding({ left: 16, right: 16, bottom: 28 })
+          } else {
+            Column({ space: 10 }) {
+              Row({ space: 12 }) {
+                Row() {
+                  Icon({ name: 'hi_camera', iconSize: 19, color: this.accentColorStore })
+                }
+                .width(38).height(38).borderRadius(10)
+                .backgroundColor(accentSoftBg(this.accentColorStore))
+                .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+
+                Column({ space: 3 }) {
+                  Text('扫码连接')
+                    .fontSize(15).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK)
+                  Text(`扫描${this.connectSheetSlot === 'cloud' ? '云端' : ' Mac '}页面上的配对二维码`)
+                    .fontSize(12.5).lineHeight(17).fontFamily(FONT_SANS).fontColor(INK3)
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+                Icon({ name: 'chevron_right', iconSize: 16, color: INK4 })
+              }
+              .width('100%').padding(14).borderRadius(16)
+              .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+              .alignItems(VerticalAlign.Center)
+              .onClick((): void => { this.scanForSlot(this.connectSheetSlot); })
+
+              Row({ space: 12 }) {
+                Row() {
+                  Icon({ name: 'clipboard', iconSize: 19, color: this.accentColorStore })
+                }
+                .width(38).height(38).borderRadius(10)
+                .backgroundColor(accentSoftBg(this.accentColorStore))
+                .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+
+                Column({ space: 3 }) {
+                  Text('粘贴配对链接')
+                    .fontSize(15).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK)
+                  Text('从剪贴板读取配对链接完成连接')
+                    .fontSize(12.5).lineHeight(17).fontFamily(FONT_SANS).fontColor(INK3)
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+                Icon({ name: 'chevron_right', iconSize: 16, color: INK4 })
+              }
+              .width('100%').padding(14).borderRadius(16)
+              .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+              .alignItems(VerticalAlign.Center)
+              .onClick((): void => { this.pasteForSlot(this.connectSheetSlot); })
+            }
+            .width('100%').padding({ left: 16, right: 16, bottom: 28 })
           }
-          .width('100%').padding(14).borderRadius(14).backgroundColor(SURFACE2)
-          .onClick((): void => { this.pasteForSlot(this.connectSheetSlot); })
         }
-        .width('100%').padding({ left: 16, right: 16, bottom: 24 })
-      }
+        .width('100%').backgroundColor(BG)
+      }, (e: number): string => `connect-sheet-theme-${e}`)
     }
     .width('100%').backgroundColor(BG)
   }
@@ -1657,86 +1861,128 @@ struct SettingMacGatewayPage {
 
   @Builder
   DeviceDetailSheetBuilder(): void {
-    Column({ space: 14 }) {
-      Row() {
-        Column({ space: 2 }) {
-          Text(this.selectedDevice?.deviceName ?? '设备')
-            .fontSize(17).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK)
-          Text(`${humanPlatformLabel(this.selectedDevice?.platform ?? '')} · ${this.selectedDevice?.online === false ? '离线' : '在线'}`)
-            .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
-        }
-        .layoutWeight(1).alignItems(HorizontalAlign.Start)
+    Column() {
+      ForEach([this.themeEpoch], (_e: number): void => {
+        Column({ space: 14 }) {
+          Row({ space: 10 }) {
+            Row() {
+              Icon({ name: this.platformIconName(this.selectedDevice?.platform ?? ''), iconSize: 18, color: this.accentColorStore })
+            }
+            .width(36).height(36).borderRadius(10)
+            .backgroundColor(accentSoftBg(this.accentColorStore))
+            .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
 
-        Row() {
-          Icon({ name: 'close', iconSize: 15, color: INK2 })
-        }
-        .width(30).height(30).borderRadius(999).backgroundColor(SURFACE2)
-        .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-        .onClick((): void => { this.closeDeviceSheet(); })
-      }
-      .width('100%').padding({ left: 20, right: 16, top: 16 })
+            Column({ space: 2 }) {
+              Text(this.selectedDevice?.deviceName ?? '设备')
+                .fontSize(17).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Row({ space: 5 }) {
+                Column()
+                  .width(6).height(6).borderRadius(999)
+                  .backgroundColor(this.selectedDevice?.online === false ? INK3 : SUCCESS_FG)
+                Text(`${humanPlatformLabel(this.selectedDevice?.platform ?? '')} · ${this.selectedDevice?.online === false ? '离线' : '在线'}`)
+                  .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
+              }
+              .alignItems(VerticalAlign.Center)
+            }
+            .layoutWeight(1).alignItems(HorizontalAlign.Start)
 
-      // 已开放能力标签
-      if ((this.selectedDevice?.tools.length ?? 0) > 0) {
-        Column({ space: 6 }) {
-          Text('可用能力').fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(INK3)
-          Flex({ wrap: FlexWrap.Wrap }) {
-            ForEach(this.selectedDevice?.tools ?? [], (cap: string): void => {
-              Text(humanCapabilityLabel(cap))
-                .fontSize(12).fontFamily(FONT_SANS).fontColor(INK2)
-                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                .margin({ right: 6, bottom: 6 })
-                .borderRadius(999).backgroundColor(SURFACE2)
-            }, (cap: string): string => cap)
+            Row() {
+              Icon({ name: 'close', iconSize: 14, color: INK2 })
+            }
+            .width(34).height(34).borderRadius(17)
+            .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+            .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+            .accessibilityText('关闭')
+            .onClick((): void => { this.closeDeviceSheet(); })
           }
-          .width('100%')
-        }
-        .width('100%').padding({ left: 20, right: 20 }).alignItems(HorizontalAlign.Start)
-      }
+          .width('100%').padding({ left: 20, right: 16, top: 10 })
+          .alignItems(VerticalAlign.Center)
 
-      // 屏幕预览（点「看屏幕」后呈现）
-      if (this.peekImage !== undefined) {
-        Column({ space: 6 }) {
-          Image(this.peekImage)
-            .width('100%').height(220).objectFit(ImageFit.Contain)
-            .borderRadius(12).backgroundColor(SURFACE2)
-          Text(this.peekCaption || '屏幕画面')
-            .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
-        }
-        .width('100%').padding({ left: 16, right: 16 })
-      }
+          Scroll() {
+            Column({ space: 14 }) {
+              // 已开放能力标签（去重展示）
+              if (this.deduplicatedCapabilityLabels(this.selectedDevice?.tools ?? []).length > 0) {
+                Column({ space: 8 }) {
+                  Text('可用能力').fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(INK3)
+                  Flex({ wrap: FlexWrap.Wrap }) {
+                    ForEach(this.deduplicatedCapabilityLabels(this.selectedDevice?.tools ?? []), (label: string): void => {
+                      Text(label)
+                        .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
+                        .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+                        .margin({ right: 8, bottom: 8 })
+                        .borderRadius(999).backgroundColor(SURFACE).border({ width: 0.5, color: LINE })
+                    }, (label: string): string => label)
+                  }
+                  .width('100%')
+                }
+                .width('100%').padding({ left: 20, right: 20 }).alignItems(HorizontalAlign.Start)
+              }
 
-      // 三项操作按钮（不支持的能力或云端 404 时隐藏对应按钮）
-      Row({ space: 10 }) {
-        if (this.cloudConnection !== null && this.selectedDevice !== null && this.selectedDevice.online === true
-          && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport())) {
-          Text(this.peekLoading ? '获取中…' : '看屏幕')
-            .fontSize(13).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-            .layoutWeight(1).textAlign(TextAlign.Center)
-            .padding({ top: 10, bottom: 10 }).borderRadius(12)
-            .backgroundColor(SURFACE2).border({ width: 0.75, color: LINE })
-            .onClick((): void => { this.peekSelectedDeviceScreen(); })
+              // 屏幕预览（点「看屏幕」后呈现）
+              if (this.peekImage !== undefined) {
+                Column({ space: 6 }) {
+                  Image(this.peekImage)
+                    .width('100%').height(220).objectFit(ImageFit.Contain)
+                    .borderRadius(12).backgroundColor(SURFACE).border({ width: 0.5, color: LINE })
+                  Text(this.peekCaption || '屏幕画面')
+                    .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
+                }
+                .width('100%').padding({ left: 16, right: 16 })
+              }
+
+              // 三项操作按钮（不支持的能力或云端 404 时隐藏对应按钮）
+              if (this.cloudConnection !== null && (
+                (this.selectedDevice !== null && this.selectedDevice.online === true
+                  && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport()))
+                || deviceSupportsSendFile(this.currentApiSupport())
+                || deviceSupportsHandoff(this.currentApiSupport())
+              )) {
+                Row({ space: 10 }) {
+                  if (this.selectedDevice !== null && this.selectedDevice.online === true
+                    && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport())) {
+                    Text(this.peekLoading ? '获取中…' : '看屏幕')
+                      .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                      .layoutWeight(1).textAlign(TextAlign.Center)
+                      .constraintSize({ minHeight: 42 })
+                      .padding({ top: 10, bottom: 10 }).borderRadius(12)
+                      .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+                      .onClick((): void => { this.peekSelectedDeviceScreen(); })
+                  }
+                  if (deviceSupportsSendFile(this.currentApiSupport())) {
+                    Text(this.deviceActionBusy ? '处理中…' : '发文件')
+                      .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                      .layoutWeight(1).textAlign(TextAlign.Center)
+                      .constraintSize({ minHeight: 42 })
+                      .padding({ top: 10, bottom: 10 }).borderRadius(12)
+                      .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+                      .onClick((): void => { this.sendFileToSelectedDevice(); })
+                  }
+                  if (deviceSupportsHandoff(this.currentApiSupport())) {
+                    Text(this.deviceActionBusy ? '接力中…' : '接力到这台')
+                      .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
+                      .layoutWeight(1).textAlign(TextAlign.Center)
+                      .constraintSize({ minHeight: 42 })
+                      .padding({ top: 10, bottom: 10 }).borderRadius(12)
+                      .backgroundColor(this.accentColorStore)
+                      .onClick((): void => { this.handoffToSelectedDevice(); })
+                  }
+                }
+                .width('100%').padding({ left: 16, right: 16, bottom: 28 })
+              } else {
+                Text(this.cloudConnection === null ? '连接 Amber 云端后可使用跨设备看屏幕、发文件与接力。' : '当前设备暂不支持更多远端操作。')
+                  .fontSize(12.5).lineHeight(18).fontFamily(FONT_SANS).fontColor(INK3)
+                  .width('100%').padding({ left: 20, right: 20, bottom: 28 })
+              }
+            }
+            .width('100%')
+          }
+          .layoutWeight(1).align(Alignment.TopStart)
         }
-        if (this.cloudConnection !== null && deviceSupportsSendFile(this.currentApiSupport())) {
-          Text(this.deviceActionBusy ? '处理中…' : '发文件')
-            .fontSize(13).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-            .layoutWeight(1).textAlign(TextAlign.Center)
-            .padding({ top: 10, bottom: 10 }).borderRadius(12)
-            .backgroundColor(SURFACE2).border({ width: 0.75, color: LINE })
-            .onClick((): void => { this.sendFileToSelectedDevice(); })
-        }
-        if (this.cloudConnection !== null && deviceSupportsHandoff(this.currentApiSupport())) {
-          Text(this.deviceActionBusy ? '接力中…' : '接力到这台')
-            .fontSize(13).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
-            .layoutWeight(1).textAlign(TextAlign.Center)
-            .padding({ top: 10, bottom: 10 }).borderRadius(12)
-            .backgroundColor(this.accentColorStore)
-            .onClick((): void => { this.handoffToSelectedDevice(); })
-        }
-      }
-      .width('100%').padding({ left: 16, right: 16, bottom: 24 })
+        .width('100%').height('100%').backgroundColor(BG)
+      }, (e: number): string => `device-sheet-theme-${e}`)
     }
-    .width('100%').backgroundColor(BG)
+    .width('100%').height('100%').backgroundColor(BG)
   }
 
   build(): void {
@@ -1750,39 +1996,51 @@ struct SettingMacGatewayPage {
           Column() {
             this.SegmentedTabBar()
           }
-          .width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 })
+          .width('100%').padding({ left: 16, right: 16, top: 4, bottom: 10 })
 
           Scroll() {
             Column({ space: 0 }) {
               if (this.notice.length > 0) {
-                Row({ space: 8 }) {
-                  Text(this.notice)
-                    .fontSize(LABEL).lineHeight(TEXT_STYLES.meta.lineHeight).fontFamily(FONT_SANS)
-                    .fontColor(this.noticeIsError ? ERROR : INK3)
-                    .layoutWeight(1)
-                  if (this.noticeIsError && this.retryAction !== null) {
-                    Text('重试')
-                      .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(this.accentColorStore)
-                      .padding({ left: 8, right: 4, top: 2, bottom: 2 })
-                      .onClick((): void => {
-                        const fn: (() => void) | null = this.retryAction;
-                        if (fn !== null) fn();
-                      })
+                Column() {
+                  Row({ space: 10 }) {
+                    Icon({
+                      name: this.noticeIsError ? 'info' : 'check_circle',
+                      iconSize: 16,
+                      color: this.noticeIsError ? ERROR : SUCCESS_FG,
+                    })
+                    Text(this.notice)
+                      .fontSize(13).lineHeight(19).fontFamily(FONT_SANS)
+                      .fontColor(this.noticeIsError ? INK : INK2)
+                      .layoutWeight(1)
+                    if (this.noticeIsError && this.retryAction !== null) {
+                      Text('重试')
+                        .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(this.accentColorStore)
+                        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                        .borderRadius(999).backgroundColor(accentSoftBg(this.accentColorStore))
+                        .onClick((): void => {
+                          const fn: (() => void) | null = this.retryAction;
+                          if (fn !== null) fn();
+                        })
+                    }
                   }
+                  .width('100%').padding({ left: 14, right: 14, top: 10, bottom: 10 })
+                  .borderRadius(14)
+                  .backgroundColor(this.noticeIsError ? ERROR_BG : SURFACE)
+                  .border({ width: 0.75, color: this.noticeIsError ? ERROR : LINE })
+                  .alignItems(VerticalAlign.Center)
                 }
-                .width('100%').padding({ left: 16, right: 16, top: 6, bottom: 4 })
+                .width('100%').padding({ left: 16, right: 16, top: 4, bottom: 6 })
               }
 
               // §0.1 只配对 Mac、没接云端时在 Mac tab 顶部提示
               if (this.activeTab === 'mac' && this.macConnection !== null && this.cloudConnection === null) {
                 CardGroup({ radius: 18, stroke: true, content: (): void => { this.MacNeedsCloudBannerCard(); } })
-                  .margin({ left: 16, right: 16, top: 8 })
+                  .margin({ left: 16, right: 16, top: 6, bottom: 6 })
               }
 
               // 1. 状态卡（单行）
-              PlainSection({ label: this.activeTab === 'cloud' ? '云端连接' : (this.activeTab === 'mac' ? 'Mac 连接' : '本机状态') })
               CardGroup({ radius: 18, stroke: true, content: (): void => { this.StatusCardContent(); } })
-                .margin({ left: 16, right: 16 })
+                .margin({ left: 16, right: 16, top: 6 })
 
               // 「本机」Tab：合并后的跨设备权限开关卡
               if (this.activeTab === 'local') {
@@ -1798,14 +2056,12 @@ struct SettingMacGatewayPage {
                 .margin({ left: 16, right: 16 })
 
               // 3. 最近跨设备活动（默认折叠，最多 5 条）
-              PlainSection({ label: '活动记录' })
               CardGroup({ radius: 18, stroke: true, content: (): void => { this.RecentActivityCard(); } })
-                .margin({ left: 16, right: 16 })
+                .margin({ left: 16, right: 16, top: 14 })
 
               // 4. 高级（默认折叠）
-              PlainSection({ label: '更多设置' })
               CardGroup({ radius: 18, stroke: true, content: (): void => { this.AdvancedCard(); } })
-                .margin({ left: 16, right: 16 })
+                .margin({ left: 16, right: 16, top: 12 })
 
               PageSpacer()
             }
@@ -1827,8 +2083,9 @@ struct SettingMacGatewayPage {
     }
     .opacity(this.themeEpoch >= 0 ? 1 : 1)
     .width('100%').height('100%').backgroundColor(BG)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .bindSheet($$this.connectSheetOpen, this.ConnectSheetBuilder(), {
-      detents: [SheetSize.MEDIUM],
+      height: SheetSize.FIT_CONTENT,
       dragBar: true,
       showClose: false,
       backgroundColor: BG,

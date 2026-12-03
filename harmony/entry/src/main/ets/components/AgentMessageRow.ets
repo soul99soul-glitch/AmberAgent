@@ -7,7 +7,7 @@ import type {
   UIMessagePartDocument, UIMessagePartReasoning, UIMessagePartTool,
 } from '@amber/chat-domain';
 import {
-  ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, formatCrossDeviceCardAttribution, groupMessageParts, mightContainMiniApp,
+  ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
   miniAppStatusProjection, parseAskUserQuestions, streamToolIndex,
 } from '@amber/chat-domain';
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
@@ -1254,11 +1254,7 @@ export struct AgentMessageRow {
         showModelName: this.showModelName,
         showModelIcon: this.showModelIcon,
         isAssistantContinuation: this.isAssistantContinuation,
-        senderDisplayNameOverride: this.specialistBotEmoji.trim().length > 0
-          ? this.agentDisplayName
-          : ((this.message.modelId === 'mac-gateway' || this.message.modelId === 'cloud-gateway')
-            ? formatCrossDeviceCardAttribution(this.agentDisplayName, this.message.modelId)
-            : ''),
+        senderDisplayNameOverride: this.specialistBotEmoji.trim().length > 0 ? this.agentDisplayName : '',
       })
       if (!this.paragraphBubbleMode && this.turnRole === 'head' && this.turnHeadline.length > 0) {
         ChatTurnProgressRow({
