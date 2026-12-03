@@ -61,6 +61,9 @@ class ScreenAutomationTools(
     private val flow = ScreenFlowTools(settingsStore, operations)
     private val collection = ScreenListCollection(operations)
 
+    internal suspend fun captureVirtualFrame(session: app.amber.core.automation.display.PhoneDisplaySession) =
+        scope.buildVirtualScreenshotProvider(session)("remote_virtual_screen")
+
     fun getTools(runId: String? = null): List<Tool> {
         return listOf(
             scope.screenStatusTool(runId),

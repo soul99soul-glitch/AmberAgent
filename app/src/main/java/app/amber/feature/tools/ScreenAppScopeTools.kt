@@ -363,13 +363,18 @@ internal class ScreenAppScopeTools(
                         screenActionResult(true)
                     }
                     PhoneDisplayMode.VIRTUAL -> if (runId.isNullOrBlank()) displayUnavailableJson(pkg, raw, "no_run_scope")
-                        else openSharedDisplay(runId, pkg, raw)
+                        else openSharedDisplay(runId, pkg, raw, input.booleanOrNull("screen_off") != false)
                 }
             }
         },
     )
 
-    private suspend fun openSharedDisplay(id: String, pkg: String, mode: String): List<UIMessagePart> {
+    private suspend fun openSharedDisplay(
+        id: String,
+        pkg: String,
+        mode: String,
+        allowScreenOff: Boolean,
+    ): List<UIMessagePart> {
         SharedScreenDisplays.reserve(id)
         SharedScreenDisplays.close(id, "replace_target")
         if (pkg !in allowedPackages()) return textJson {
@@ -427,7 +432,7 @@ internal class ScreenAppScopeTools(
             if (operations.isStopped(id)) return screenFault("SAFE_PAUSED", "screen_stop")
             onVirtualRunStarted(id)
             virtualDisplayRunNotifier?.showRunning(live)
-            val screenOffOutcome = tryEnableMainDisplayPowerOff(session)
+            val screenOffOutcome = if (allowScreenOff) tryEnableMainDisplayPowerOff(session) else null
             published = true
             return textJson {
                 put("status", "opened")
@@ -537,6 +542,7 @@ internal class ScreenAppScopeTools(
                         ocrMode = ocrMode,
                         requestedModeRaw = requestedDisplayModeRaw,
                         proposeNextAction = proposeNextAction,
+                        allowScreenOff = input.booleanOrNull("screen_off") != false,
                     )
                 }
 
@@ -588,6 +594,7 @@ internal class ScreenAppScopeTools(
         ocrMode: app.amber.core.automation.ScreenOcrMode,
         requestedModeRaw: String,
         proposeNextAction: Boolean,
+        allowScreenOff: Boolean,
     ): List<UIMessagePart> {
         if (!virtualDisplayAllowedProvider()) {
             return displayUnavailableJson(packageName, requestedModeRaw, "virtual_display_disabled_by_build")
@@ -694,7 +701,7 @@ internal class ScreenAppScopeTools(
                     return virtualFaultJson(status, packageName, session, reason)
                 }
                 onVirtualRunStarted(ownerRun)
-                tryEnableMainDisplayPowerOff(session)
+                if (allowScreenOff) tryEnableMainDisplayPowerOff(session)
             }
 
             virtualSessionFault(session)?.let { (faultStatus, faultReason) ->

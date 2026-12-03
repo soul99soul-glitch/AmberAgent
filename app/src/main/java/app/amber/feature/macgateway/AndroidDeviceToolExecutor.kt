@@ -1,0 +1,805 @@
+package app.amber.feature.macgateway
+
+import android.Manifest
+import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
+import app.amber.core.automation.display.VirtualDisplayRunRegistry
+import app.amber.feature.tools.MediaSourceKind
+import app.amber.feature.tools.SafeMediaSourceResolver
+import app.amber.feature.tools.VirtualScreenRemoteBridge
+import app.amber.feature.tools.VirtualScreenRemoteResult
+import app.amber.feature.tools.VirtualScreenScreenshotData
+import java.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+
+/**
+ * Local provider contract so [AndroidDeviceToolExecutor] can be unit-tested on JVM without Robolectric
+ * while binding directly to real Android system services in production.
+ */
+interface AndroidDeviceToolDelegate {
+    suspend fun readDeviceStatus(isForeground: Boolean): JsonObject
+    suspend fun readClipboard(isForeground: Boolean, maxChars: Int): DeviceToolExecutionOutcome
+    suspend fun writeClipboard(text: String): DeviceToolExecutionOutcome
+    suspend fun searchMedia(
+        type: String,
+        query: String,
+        limit: Int,
+        screenshotsOnly: Boolean,
+    ): DeviceToolExecutionOutcome
+    suspend fun readMedia(
+        path: String,
+        maxEdgePx: Int,
+        uploadToRelay: Boolean,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome
+    suspend fun virtualScreenScreenshot(
+        runId: String?,
+        displayId: Int?,
+        maxEdgePx: Int,
+        timeoutMs: Long,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome
+    suspend fun virtualScreenRun(
+        args: JsonObject,
+        timeoutMs: Long,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome
+    suspend fun closeRemoteVirtualScreen() = Unit
+
+}
+
+data class DeviceToolExecutionOutcome(
+    val status: String,
+    val result: JsonElement,
+)
+
+/**
+ * Executes inbound `DeviceToolMailbox` calls on Android with strict local consent enforcement,
+ * safe media allow-list resolution, graceful background/lockscreen handling, and hard <= 64 KB
+ * result payload capping (uploading large images via `/v2/relay/items` to return `relayId`).
+ */
+class AndroidDeviceToolExecutor(
+    private val consentProvider: () -> DeviceToolConsentState,
+    private val delegate: AndroidDeviceToolDelegate,
+    private val isForegroundProvider: () -> Boolean = { true },
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    fun buildCapabilitiesRequest(appVersion: String): DeviceCapabilitiesRequest {
+        val consent = consentProvider()
+        return DeviceCapabilitiesRequest(
+            protocol = DeviceToolContract.PROTOCOL_VERSION,
+            appVersion = appVersion.trim().ifEmpty { "1.0" },
+            platform = DeviceToolContract.PLATFORM_ANDROID,
+            tools = consent.announcedTools(),
+            consent = consent.toConsentMap(),
+        )
+    }
+
+    suspend fun execute(
+        item: DeviceCallPollItem,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? = null,
+    ): DeviceCallResultRequest {
+        currentCoroutineContext().ensureActive()
+        val startedAt = nowMs()
+        val tool = item.tool.trim()
+        val consentKey = DeviceToolContract.consentKeyForTool(tool)
+            ?: return failure(DeviceToolContract.STATUS_UNSUPPORTED, "unsupported_tool", startedAt)
+        if (!consentProvider().isAllowed(consentKey)) return denied(startedAt)
+
+        val remaining = if (item.deadlineAt > 0L) item.deadlineAt - startedAt else 30_000L
+        if (remaining <= 0L) return failure(DeviceToolContract.STATUS_ERROR, "call_expired", startedAt)
+        val budget = (remaining - minOf(remaining / 4, 1_500L)).coerceAtMost(45_000L)
+        val authorizedUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? = relayUploader?.let { upload ->
+            { request ->
+                if (!consentProvider().isAllowed(consentKey)) throw SecurityException()
+                upload(request)
+            }
+        }
+        val outcome = try {
+            withTimeoutOrNull(budget) {
+                if (!consentProvider().isAllowed(consentKey)) throw SecurityException()
+                when (tool) {
+                    DeviceToolContract.TOOL_DEVICE_STATUS -> DeviceToolExecutionOutcome(
+                        DeviceToolContract.STATUS_OK,
+                        delegate.readDeviceStatus(isForegroundProvider()),
+                    )
+                    DeviceToolContract.TOOL_CLIPBOARD_READ ->
+                        delegate.readClipboard(isForegroundProvider(), (item.args.int("maxChars") ?: 4_000).coerceIn(1, 16_000))
+                    DeviceToolContract.TOOL_CLIPBOARD_WRITE -> {
+                        val text = item.args.string("text")
+                        when {
+                            text.isNullOrEmpty() -> errorOutcome("missing_text")
+                            text.length > 16_000 -> errorOutcome("clipboard_text_too_large")
+                            else -> delegate.writeClipboard(text)
+                        }
+                    }
+                    DeviceToolContract.TOOL_MEDIA_SEARCH, DeviceToolContract.TOOL_MEDIA_LATEST -> {
+                        val latest = tool == DeviceToolContract.TOOL_MEDIA_LATEST
+                        val type = when ((item.args.string("mediaType") ?: item.args.string("type"))?.lowercase()) {
+                            "video" -> "video"
+                            "audio" -> "audio"
+                            "all" -> "all"
+                            null -> if (latest) "images" else "all"
+                            else -> "images"
+                        }
+                        val limit = (item.args.int("limit") ?: if (latest) 3 else 10).coerceIn(1, if (latest) 10 else 20)
+                        val query = if (latest) "" else item.args.string("query").orEmpty().trim().take(200)
+                        val screenshotsOnly = item.args.flag("screenshotsOnly") ?: item.args.flag("screenshots_only") ?: false
+                        val found = delegate.searchMedia(type, query, limit, screenshotsOnly)
+                        if (latest && found.status == DeviceToolContract.STATUS_OK) {
+                            enrichLatestMedia(
+                                found,
+                                includeThumbnail = item.args.flag("includeThumbnail") == true,
+                                relayUploader = authorizedUploader.takeIf { item.args.flag("uploadToRelay") == true },
+                            )
+                        } else {
+                            found
+                        }
+                    }
+                    DeviceToolContract.TOOL_MEDIA_READ -> {
+                        val path = (item.args.string("mediaId") ?: item.args.string("uri") ?:
+                            item.args.string("id") ?: item.args.string("path"))?.trim()
+                        if (path.isNullOrBlank()) {
+                            errorOutcome("missing_path")
+                        } else {
+                            val maxEdge = (item.args.int("maxEdgePx") ?: item.args.int("max_edge_px") ?: 1280).coerceIn(128, 2048)
+                            val upload = item.args.flag("uploadToRelay") ?: item.args.flag("upload_to_relay") ?: true
+                            delegate.readMedia(path, maxEdge, upload, authorizedUploader)
+                        }
+                    }
+                    DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT ->
+                        delegate.virtualScreenScreenshot(
+                            runId = (item.args.string("runId") ?: item.args.string("run_id"))?.trim(),
+                            displayId = item.args.int("displayId"),
+                            maxEdgePx = (item.args.int("maxEdgePx") ?: 1280).coerceIn(256, 2048),
+                            timeoutMs = budget,
+                            relayUploader = authorizedUploader.takeUnless { item.args.flag("uploadToRelay") == false },
+                        )
+                    DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> {
+                        val timeout = item.args.int("timeoutSeconds")?.coerceIn(5, 60)?.times(1_000L) ?: budget
+                        delegate.virtualScreenRun(item.args, minOf(budget, timeout), authorizedUploader)
+                    }
+                    else -> errorOutcome("unsupported_tool")
+                }
+            } ?: run {
+                if (tool == DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN) delegate.closeRemoteVirtualScreen()
+                errorOutcome("call_timeout")
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            throw auth
+        } catch (_: SecurityException) {
+            DeviceToolExecutionOutcome(DeviceToolContract.STATUS_DENIED, buildJsonObject { put("error", "access_denied") })
+        } catch (_: IllegalArgumentException) {
+            errorOutcome("invalid_arguments_or_media")
+        } catch (_: Exception) {
+            errorOutcome("tool_execution_failed")
+        }
+        return recheckConsent(item, finalizeResult(outcome.status, outcome.result, startedAt))
+    }
+
+    private suspend fun enrichLatestMedia(
+        found: DeviceToolExecutionOutcome,
+        includeThumbnail: Boolean,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome {
+        if (!includeThumbnail && relayUploader == null) return found
+        val result = found.result as? JsonObject ?: return found
+        val items = result["items"] as? JsonArray ?: return found
+        var inlineBudget = 36 * 1024
+        val enriched = items.map { value ->
+            val item = value as? JsonObject ?: return@map value
+            val uri = item.string("uri") ?: return@map value
+            if (relayUploader == null && item.string("type") != "image") return@map value
+            val media = try {
+                delegate.readMedia(uri, 384, relayUploader != null, relayUploader)
+            } catch (_: IllegalArgumentException) {
+                return@map value
+            }
+            val details = media.result as? JsonObject ?: return@map value
+            val thumbnail = details.string("thumbnailBase64")
+            buildJsonObject {
+                item.forEach { (key, entry) -> put(key, entry) }
+                for (key in listOf("relayId", "relayExpiresAtMs")) {
+                    details[key]?.let { put(key, it) }
+                }
+                if (includeThumbnail && thumbnail != null && thumbnail.length <= inlineBudget) {
+                    inlineBudget -= thumbnail.length
+                    for (key in listOf("thumbnailBase64", "thumbnailWidth", "thumbnailHeight", "thumbnailMimeType")) {
+                        details[key]?.let { put(key, it) }
+                    }
+                }
+            }
+        }
+        return found.copy(result = JsonObject(result + ("items" to JsonArray(enriched))))
+    }
+
+    suspend fun closeRemoteVirtualScreen() = delegate.closeRemoteVirtualScreen()
+
+    fun virtualScreenBusy(item: DeviceCallPollItem): DeviceCallResultRequest = recheckConsent(
+        item,
+        DeviceCallResultRequest(DeviceToolContract.STATUS_ERROR, buildJsonObject { put("reason", "device_busy") }, 0L),
+    )
+
+    fun recheckConsent(item: DeviceCallPollItem, result: DeviceCallResultRequest): DeviceCallResultRequest {
+        val key = DeviceToolContract.consentKeyForTool(item.tool) ?: return result
+        return if (consentProvider().isAllowed(key)) result else denied(nowMs())
+    }
+
+    private fun denied(startedAt: Long): DeviceCallResultRequest =
+        failure(DeviceToolContract.STATUS_DENIED, "consent_denied", startedAt)
+
+    private fun failure(status: String, reason: String, startedAt: Long) =
+        finalizeResult(status, buildJsonObject { put("error", reason) }, startedAt)
+
+    private fun errorOutcome(reason: String) =
+        DeviceToolExecutionOutcome(DeviceToolContract.STATUS_ERROR, buildJsonObject { put("error", reason) })
+
+    private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+    private fun JsonObject.int(key: String) = (get(key) as? JsonPrimitive)?.intOrNull
+    private fun JsonObject.flag(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+
+    private fun finalizeResult(
+        status: String,
+        result: JsonElement,
+        startedAt: Long,
+    ): DeviceCallResultRequest {
+        val duration = (nowMs() - startedAt).coerceAtLeast(0L)
+        val bounded = enforcePayloadSizeCap(status, result, duration)
+        return DeviceCallResultRequest(
+            status = status,
+            result = bounded,
+            durationMs = duration,
+        )
+    }
+
+    companion object {
+        internal const val MAX_INLINE_THUMBNAIL_BYTES = 24 * 1024
+
+        internal fun enforcePayloadSizeCap(
+            status: String,
+            result: JsonElement,
+            durationMs: Long,
+            maxBytes: Int = DeviceToolContract.SAFE_RESULT_PAYLOAD_BYTES,
+        ): JsonElement {
+            val candidate = DeviceCallResultRequest(status = status, result = result, durationMs = durationMs)
+            val encodedSize = MacGatewayWireJson.encodeToString(DeviceCallResultRequest.serializer(), candidate)
+                .toByteArray(Charsets.UTF_8).size
+            if (encodedSize <= maxBytes) return result
+
+            if (result is JsonObject) {
+                // First strip large inline binary fields (e.g. thumbnailBase64) while preserving relayId/metadata.
+                val stripped = buildJsonObject {
+                    result.forEach { (key, value) ->
+                        if (key !in setOf("thumbnailBase64", "dataBase64", "rawText")) {
+                            put(key, value)
+                        }
+                    }
+                    put("truncated", true)
+                }
+                val strippedSize = MacGatewayWireJson.encodeToString(
+                    DeviceCallResultRequest.serializer(),
+                    DeviceCallResultRequest(status = status, result = stripped, durationMs = durationMs),
+                ).toByteArray(Charsets.UTF_8).size
+                if (strippedSize <= maxBytes) return stripped
+
+                // Next trim long string values and arrays cleanly.
+                val compact = buildJsonObject {
+                    stripped.forEach { (key, value) ->
+                        when (value) {
+                            is JsonPrimitive -> {
+                                if (value.isString && value.content.length > 2048) {
+                                    put(key, value.content.take(2048))
+                                } else {
+                                    put(key, value)
+                                }
+                            }
+                            is JsonArray -> {
+                                put(key, JsonArray(value.take(15)))
+                            }
+                            else -> put(key, value)
+                        }
+                    }
+                    put("truncated", true)
+                }
+                val compactSize = MacGatewayWireJson.encodeToString(
+                    DeviceCallResultRequest.serializer(),
+                    DeviceCallResultRequest(status = status, result = compact, durationMs = durationMs),
+                ).toByteArray(Charsets.UTF_8).size
+                if (compactSize <= maxBytes) return compact
+            }
+
+            return buildJsonObject {
+                put("truncated", true)
+                put("summary", result.toString().take(4096))
+            }
+        }
+    }
+}
+
+/**
+ * Production Android implementation of [AndroidDeviceToolDelegate].
+ */
+class SystemAndroidDeviceToolDelegate(
+    private val context: Context,
+    private val mediaResolver: SafeMediaSourceResolver,
+    private val virtualScreenBridgeProvider: () -> VirtualScreenRemoteBridge?,
+) : AndroidDeviceToolDelegate {
+    private var remoteBridge: VirtualScreenRemoteBridge? = null
+
+    private fun virtualScreenBridge(): VirtualScreenRemoteBridge? =
+        remoteBridge ?: virtualScreenBridgeProvider()?.also { remoteBridge = it }
+
+    override suspend fun readDeviceStatus(isForeground: Boolean): JsonObject = withContext(Dispatchers.IO) {
+        val batteryIntent = runCatching {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val batteryPercent = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else null
+        val batteryStatus = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = batteryStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
+            batteryStatus == BatteryManager.BATTERY_STATUS_FULL
+
+        val networkType = resolveNetworkType()
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        val deviceLocked = runCatching { keyguard?.isDeviceLocked == true }.getOrDefault(false)
+        val keyguardLocked = runCatching { keyguard?.isKeyguardLocked == true }.getOrDefault(false)
+
+        val modelName = listOfNotNull(
+            Build.MANUFACTURER?.trim()?.takeIf { it.isNotEmpty() },
+            Build.MODEL?.trim()?.takeIf { it.isNotEmpty() },
+        ).distinct().joinToString(" ").ifBlank { "Android" }
+
+        val activeRuns = VirtualDisplayRunRegistry.activeRuns.value
+        buildJsonObject {
+            put("platform", DeviceToolContract.PLATFORM_ANDROID)
+            put("deviceModel", modelName)
+            put("androidVersion", Build.VERSION.RELEASE ?: "")
+            put("sdkInt", Build.VERSION.SDK_INT)
+            batteryPercent?.let { put("batteryPercent", it) }
+            put("charging", charging)
+            put("network", networkType)
+            put("deviceLocked", deviceLocked)
+            put("keyguardLocked", keyguardLocked)
+            put("foreground", isForeground)
+            put("activeVirtualScreenCount", activeRuns.size)
+            activeRuns.values.firstOrNull()?.let { run ->
+                put("activeVirtualScreenRunId", run.runId)
+                put("activeVirtualScreenPackage", run.packageName)
+            }
+        }
+    }
+
+    override suspend fun readClipboard(isForeground: Boolean, maxChars: Int): DeviceToolExecutionOutcome =
+        withContext(Dispatchers.Main.immediate) {
+            if (isDeviceLocked()) return@withContext deviceLocked()
+            if (!isForeground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                return@withContext DeviceToolExecutionOutcome(
+                    DeviceToolContract.STATUS_DENIED,
+                    buildJsonObject { put("error", "clipboard_unavailable_in_background") },
+                )
+            }
+            val manager = context.getSystemService(ClipboardManager::class.java)
+                ?: return@withContext DeviceToolExecutionOutcome(
+                    DeviceToolContract.STATUS_ERROR,
+                    buildJsonObject { put("error", "clipboard_service_unavailable") },
+                )
+            val clip = manager.primaryClip
+            val rawText = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).text?.toString().orEmpty() else ""
+            val end = rawText.offsetByCodePoints(0, minOf(rawText.codePointCount(0, rawText.length), maxChars))
+            DeviceToolExecutionOutcome(
+                DeviceToolContract.STATUS_OK,
+                buildJsonObject {
+                    put("text", rawText.substring(0, end))
+                    put("length", rawText.length)
+                    put("truncated", end < rawText.length)
+                },
+            )
+        }
+
+    override suspend fun writeClipboard(text: String): DeviceToolExecutionOutcome =
+        withContext(Dispatchers.Main.immediate) {
+            if (isDeviceLocked()) return@withContext deviceLocked()
+            val manager = context.getSystemService(ClipboardManager::class.java)
+                ?: return@withContext DeviceToolExecutionOutcome(
+                    DeviceToolContract.STATUS_ERROR,
+                    buildJsonObject { put("error", "clipboard_service_unavailable") },
+                )
+            manager.setPrimaryClip(ClipData.newPlainText("Amber", text))
+            DeviceToolExecutionOutcome(
+                DeviceToolContract.STATUS_OK,
+                buildJsonObject { put("written", true) },
+            )
+        }
+
+    override suspend fun searchMedia(
+        type: String,
+        query: String,
+        limit: Int,
+        screenshotsOnly: Boolean,
+    ): DeviceToolExecutionOutcome = withContext(Dispatchers.IO) {
+        if (isDeviceLocked()) return@withContext deviceLocked()
+        val mediaTypes = when (type) {
+            "images" -> listOf("image" to MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            "video" -> listOf("video" to MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            "audio" -> listOf("audio" to MediaStore.Audio.Media.EXTERNAL_CONTENT_URI)
+            else -> listOf(
+                "image" to MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                "video" to MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                "audio" to MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            )
+        }
+        val targets = mediaTypes.filter { (kind, _) -> hasMediaReadPermission(kind) }
+        if (targets.isEmpty()) return@withContext DeviceToolExecutionOutcome(
+            DeviceToolContract.STATUS_DENIED,
+            buildJsonObject { put("error", "permission_required") },
+        )
+        val items = mutableListOf<Pair<Long, JsonObject>>()
+        for ((kind, uri) in targets) {
+            val clauses = mutableListOf<String>()
+            val selectionArgs = mutableListOf<String>()
+            if (query.isNotBlank()) {
+                clauses += "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+                selectionArgs += "%$query%"
+            }
+            if (screenshotsOnly) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    clauses += "(${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? OR ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?)"
+                    selectionArgs += "%Screenshot%"
+                    selectionArgs += "%Screenshot%"
+                } else {
+                    clauses += "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+                    selectionArgs += "%Screenshot%"
+                }
+            }
+            val selection = clauses.takeIf { it.isNotEmpty() }?.joinToString(" AND ")
+            val args = selectionArgs.takeIf { it.isNotEmpty() }?.toTypedArray()
+
+            context.contentResolver.query(
+                uri,
+                arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.MIME_TYPE,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.DATE_MODIFIED,
+                ),
+                selection,
+                args,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                val modIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+                var count = 0
+                while (count++ < limit && cursor.moveToNext()) {
+                    currentCoroutineContext().ensureActive()
+                    val id = cursor.getLong(idIdx)
+                    val modified = cursor.getLong(modIdx)
+                    val contentUri = ContentUris.withAppendedId(uri, id).toString()
+                    items += modified to buildJsonObject {
+                        put("type", kind)
+                        put("uri", contentUri)
+                        put("mediaId", contentUri)
+                        put("name", cursor.getString(nameIdx).orEmpty())
+                        put("mimeType", cursor.getString(mimeIdx).orEmpty())
+                        put("byteSize", cursor.getLong(sizeIdx))
+                        put("modifiedAtSeconds", modified)
+                    }
+                }
+            }
+        }
+        val latest = items.sortedByDescending { it.first }.take(limit)
+        DeviceToolExecutionOutcome(
+            DeviceToolContract.STATUS_OK,
+            buildJsonObject {
+                put("count", latest.size)
+                put("items", buildJsonArray { latest.forEach { add(it.second) } })
+            },
+        )
+    }
+
+    override suspend fun readMedia(
+        path: String,
+        maxEdgePx: Int,
+        uploadToRelay: Boolean,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome = withContext(Dispatchers.IO) {
+        if (isDeviceLocked()) return@withContext deviceLocked()
+        if (path.startsWith("content:", ignoreCase = true)) {
+            val uri = Uri.parse(path)
+            val segments = uri.pathSegments
+            if (uri.authority != "media" || segments.size != 4 ||
+                segments[1] !in setOf("images", "video", "audio") || segments[2] != "media" ||
+                segments[3].toLongOrNull() == null || uri.query != null || uri.fragment != null
+            ) throw SecurityException()
+            if (!hasMediaReadPermission(segments[1].removeSuffix("s"))) throw SecurityException()
+        } else if (!path.startsWith("/") && !path.startsWith("file:", ignoreCase = true)) {
+            throw SecurityException()
+        }
+        val resolved = mediaResolver.resolve(path)
+        if (resolved.sourceKind !in REMOTE_MEDIA_SOURCES) throw SecurityException()
+        val rawBytes = resolved.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
+
+        val relayMeta = if (uploadToRelay && relayUploader != null) {
+            try {
+                val uploadBytes = if (resolved.isImage && rawBytes.size > 2 * 1024 * 1024) {
+                    VirtualScreenRemoteBridge.encodeScaledJpeg(rawBytes, maxEdgePx = maxEdgePx.coerceAtMost(1920), quality = 84)
+                        ?.first ?: rawBytes
+                } else {
+                    rawBytes
+                }
+                val uploadMime = if (uploadBytes !== rawBytes) "image/jpeg" else resolved.mimeType
+                relayUploader(
+                    RelayItemCreateRequest(
+                        kind = if (resolved.isImage) RelayContract.KIND_IMAGE else RelayContract.KIND_FILE,
+                        mimeType = uploadMime,
+                        filename = if (uploadBytes !== rawBytes) resolved.displayName.substringBeforeLast('.') + ".jpg" else resolved.displayName,
+                        dataBase64 = Base64.getEncoder().encodeToString(uploadBytes),
+                    ),
+                )
+            } catch (_: MacGatewayException.NotFound) {
+                null
+            }
+        } else {
+            null
+        }
+
+        val thumbnail = if (resolved.isImage) {
+            VirtualScreenRemoteBridge.encodeScaledJpeg(
+                rawBytes = rawBytes,
+                maxEdgePx = maxEdgePx.coerceAtMost(384),
+                quality = 62,
+            )?.takeIf { it.first.size <= AndroidDeviceToolExecutor.MAX_INLINE_THUMBNAIL_BYTES }
+        } else {
+            null
+        }
+
+        val canPreviewText = resolved.mimeType.startsWith("text/", ignoreCase = true)
+        if (relayMeta == null && thumbnail == null && !canPreviewText) {
+            return@withContext DeviceToolExecutionOutcome(
+                DeviceToolContract.STATUS_ERROR,
+                buildJsonObject { put("error", "media_content_unavailable") },
+            )
+        }
+        DeviceToolExecutionOutcome(
+            DeviceToolContract.STATUS_OK,
+            buildJsonObject {
+                put("filename", resolved.displayName)
+                put("mimeType", resolved.mimeType)
+                put("byteSize", rawBytes.size)
+                put("sourceKind", resolved.sourceKind.wireName)
+                if (relayMeta != null) {
+                    put("relayId", relayMeta.id)
+                    put("relayExpiresAtMs", relayMeta.expiresAtMs)
+                }
+                if (thumbnail != null) {
+                    put("thumbnailWidth", thumbnail.second)
+                    put("thumbnailHeight", thumbnail.third)
+                    put("thumbnailMimeType", "image/jpeg")
+                    put("thumbnailBase64", Base64.getEncoder().encodeToString(thumbnail.first))
+                }
+                if (relayMeta == null && canPreviewText) {
+                    val preview = rawBytes.decodeToString().take(8192)
+                    put("textPreview", preview)
+                }
+            },
+        )
+    }
+
+    override suspend fun virtualScreenScreenshot(
+        runId: String?,
+        displayId: Int?,
+        maxEdgePx: Int,
+        timeoutMs: Long,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome {
+        val bridge = virtualScreenBridge()
+            ?: return DeviceToolExecutionOutcome(
+                DeviceToolContract.STATUS_UNSUPPORTED,
+                buildJsonObject { put("error", "virtual_screen_bridge_unavailable") },
+            )
+        if (isDeviceLocked()) return deviceLocked()
+        return when (val outcome = bridge.captureScreenshot(runId, displayId, timeoutMs)) {
+            is VirtualScreenRemoteResult.Screenshot -> {
+                screenshotOutcome(outcome.data, relayUploader, maxEdgePx)
+            }
+            is VirtualScreenRemoteResult.JsonOutcome -> {
+                DeviceToolExecutionOutcome(outcome.status, outcome.payload)
+            }
+        }
+    }
+
+    override suspend fun virtualScreenRun(
+        args: JsonObject,
+        timeoutMs: Long,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+    ): DeviceToolExecutionOutcome {
+        val bridge = virtualScreenBridge()
+            ?: return DeviceToolExecutionOutcome(
+                DeviceToolContract.STATUS_UNSUPPORTED,
+                buildJsonObject { put("error", "virtual_screen_bridge_unavailable") },
+            )
+        val action = (args["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+        if (action != "status" && action != "stop" && isDeviceLocked()) return deviceLocked()
+        return when (val outcome = bridge.runVirtualScreenTask(args, timeoutMs)) {
+            is VirtualScreenRemoteResult.Screenshot -> {
+                screenshotOutcome(outcome.data, relayUploader)
+            }
+            is VirtualScreenRemoteResult.JsonOutcome -> {
+                val merged = if (outcome.screenshot != null) {
+                    val shotJson = packageScreenshotPayload(outcome.screenshot, relayUploader)
+                    buildJsonObject {
+                        outcome.payload.forEach { (k, v) -> put(k, v) }
+                        put("screenshot", shotJson)
+                    }
+                } else {
+                    outcome.payload
+                }
+                DeviceToolExecutionOutcome(outcome.status, merged)
+            }
+        }
+    }
+
+    override suspend fun closeRemoteVirtualScreen() {
+        remoteBridge?.closeRemoteScreen()
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        return keyguard?.isDeviceLocked == true || keyguard?.isKeyguardLocked == true
+    }
+
+    private fun deviceLocked() = DeviceToolExecutionOutcome(
+        DeviceToolContract.STATUS_DEVICE_LOCKED,
+        buildJsonObject { put("reason", "device_locked") },
+    )
+
+    private suspend fun screenshotOutcome(
+        data: VirtualScreenScreenshotData,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+        maxEdgePx: Int = 2048,
+    ): DeviceToolExecutionOutcome {
+        val payload = packageScreenshotPayload(data, relayUploader, maxEdgePx, inlineDataKey = "dataBase64")
+        val status = if ("relayId" in payload || "dataBase64" in payload) {
+            DeviceToolContract.STATUS_OK
+        } else {
+            DeviceToolContract.STATUS_ERROR
+        }
+        return DeviceToolExecutionOutcome(status, payload)
+    }
+
+    private suspend fun packageScreenshotPayload(
+        data: VirtualScreenScreenshotData,
+        relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
+        maxEdgePx: Int = 2048,
+        inlineDataKey: String = "thumbnailBase64",
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val scaled = if (maxOf(data.width, data.height) > maxEdgePx || data.jpegBytes.size > RelayContract.MAX_DECODED_BYTES) {
+            VirtualScreenRemoteBridge.encodeScaledJpeg(data.jpegBytes, maxEdgePx, 82)
+        } else {
+            Triple(data.jpegBytes, data.width, data.height)
+        }
+        if (isDeviceLocked()) throw SecurityException("device_locked")
+        val relayMeta = if (relayUploader != null && scaled != null && scaled.first.size <= RelayContract.MAX_DECODED_BYTES) {
+            try {
+                relayUploader(
+                    RelayItemCreateRequest(
+                        kind = RelayContract.KIND_IMAGE,
+                        mimeType = data.mimeType,
+                        filename = data.filename,
+                        dataBase64 = Base64.getEncoder().encodeToString(scaled.first),
+                    ),
+                )
+            } catch (_: MacGatewayException.NotFound) {
+                null
+            }
+        } else {
+            null
+        }
+        val thumb = if (relayMeta == null) VirtualScreenRemoteBridge.encodeScaledJpeg(
+            rawBytes = data.jpegBytes,
+            maxEdgePx = minOf(360, maxEdgePx),
+            quality = 60,
+        )?.takeIf { it.first.size <= AndroidDeviceToolExecutor.MAX_INLINE_THUMBNAIL_BYTES } else null
+        if (thumb != null && isDeviceLocked()) throw SecurityException("device_locked")
+
+        val width = scaled?.second ?: data.width
+        val height = scaled?.third ?: data.height
+        val summary = buildString {
+            append("Android 虚拟屏截图")
+            data.packageName.takeIf { it.isNotBlank() }?.let { append("（").append(it).append("）") }
+            if (width > 0 && height > 0) append(" ${width}×${height}")
+            if (relayMeta != null) append("，已上传接力中转")
+        }
+
+        buildJsonObject {
+            put("available", relayMeta != null || thumb != null)
+            if (relayMeta == null && thumb == null) put("reason", "image_transfer_unavailable")
+            put("runId", data.runId)
+            put("packageName", data.packageName)
+            put("width", width)
+            put("height", height)
+            put("mimeType", data.mimeType)
+            put("byteSize", scaled?.first?.size ?: data.jpegBytes.size)
+            put("summary", summary)
+            if (relayMeta != null) {
+                put("relayId", relayMeta.id)
+                put("relayExpiresAtMs", relayMeta.expiresAtMs)
+            }
+            if (thumb != null && relayMeta == null) {
+                put("thumbnailWidth", thumb.second)
+                put("thumbnailHeight", thumb.third)
+                put(inlineDataKey, Base64.getEncoder().encodeToString(thumb.first))
+            }
+        }
+    }
+
+    private fun resolveNetworkType(): String {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return "unknown"
+        val caps = runCatching { cm.getNetworkCapabilities(cm.activeNetwork) }.getOrNull() ?: return "offline"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            else -> "other"
+        }
+    }
+
+    private fun hasMediaReadPermission(type: String): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            when (type) {
+                "video" -> Manifest.permission.READ_MEDIA_VIDEO
+                "audio" -> Manifest.permission.READ_MEDIA_AUDIO
+                else -> Manifest.permission.READ_MEDIA_IMAGES
+            }
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED ||
+            (type != "audio" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
+    }
+
+    companion object {
+        private val REMOTE_MEDIA_SOURCES = setOf(
+            MediaSourceKind.SYSTEM_MEDIA,
+            MediaSourceKind.VIRTUAL_SCREEN_CAPTURE,
+            MediaSourceKind.PHYSICAL_SCREEN_CAPTURE,
+            MediaSourceKind.WEBVIEW_SCREENSHOT,
+        )
+    }
+}

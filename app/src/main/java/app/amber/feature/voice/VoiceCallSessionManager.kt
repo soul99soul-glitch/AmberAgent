@@ -24,6 +24,8 @@ import app.amber.core.service.ChatService
 import app.amber.core.service.VoiceDelegationTaskHandle
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.feature.macgateway.dialogueSourceKey
+import app.amber.feature.macgateway.CrossDeviceApprovalEntry
+import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.CloudDialogueSubmission
 import app.amber.feature.macgateway.CloudInputDisposition
@@ -42,6 +44,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -601,8 +604,16 @@ class VoiceCallSessionManager(
     private var announcedPendingTool: UIMessagePart.Tool? = null
     private var highRiskPromptedTool: UIMessagePart.Tool? = null
     private var submittedVoiceDecision: UIMessagePart.Tool? = null
+    private var currentCrossDeviceApproval: CrossDeviceApprovalEntry? = null
+    private var announcedCrossDeviceApproval: CrossDeviceApprovalEntry? = null
+    private var highRiskPromptedCrossDeviceApproval: CrossDeviceApprovalEntry? = null
+    private var crossDeviceDecisionJob: Job? = null
     private var speechTargetCaptured = false
     private var pendingToolAtSpeechStart: UIMessagePart.Tool? = null
+    private var crossDeviceApprovalAtSpeechStart: CrossDeviceApprovalEntry? = null
+    private var crossDeviceConfirmationAtSpeechStart = false
+    private val hasPendingApprovalInteraction: Boolean
+        get() = currentPendingTool != null || currentCrossDeviceApproval != null
     private var pushToTalkFinalTranscript: String? = null
     private val cascadedTranscriptLines = mutableListOf<VoiceCallTranscriptLine>()
     private val cascadedAssistantBuffer = StringBuilder()
@@ -785,10 +796,12 @@ class VoiceCallSessionManager(
             val finalized = pushToTalkFinalTranscript
             pushToTalkFinalTranscript = null
             val conversationId = activeConversationId ?: return
-            if (currentPendingTool != null || pendingToolAtSpeechStart != null) {
+            if (hasPendingApprovalInteraction || pendingToolAtSpeechStart != null || crossDeviceApprovalAtSpeechStart != null) {
                 if (finalized != null) tryHandleVoicePendingInteraction(conversationId, finalized)
                 speechTargetCaptured = false
                 pendingToolAtSpeechStart = null
+                crossDeviceApprovalAtSpeechStart = null
+                crossDeviceConfirmationAtSpeechStart = false
                 _uiState.update {
                     it.copy(
                         phase = if (it.phase == VoiceCallPhase.HEARING) VoiceCallPhase.LISTENING else it.phase,
@@ -805,6 +818,7 @@ class VoiceCallSessionManager(
             if (state.phase == VoiceCallPhase.SPEAKING) {
                 interruptAndListen()
             }
+            if (currentCrossDeviceApproval != null) capturePendingSpeechTarget()
             _uiState.update { it.copy(isPushToTalkActive = true, phase = VoiceCallPhase.LISTENING) }
             speechRecognizer?.resumeListening()
         }
@@ -1356,8 +1370,12 @@ class VoiceCallSessionManager(
         pendingAnnouncementJob?.cancel()
         announcedPendingTool = null
         highRiskPromptedTool = null
+        announcedCrossDeviceApproval = null
+        highRiskPromptedCrossDeviceApproval = null
         speechTargetCaptured = false
         pendingToolAtSpeechStart = null
+        crossDeviceApprovalAtSpeechStart = null
+        crossDeviceConfirmationAtSpeechStart = false
         timerJob?.cancel()
         timerJob = null
 
@@ -1491,7 +1509,8 @@ class VoiceCallSessionManager(
                 val latest = _uiState.value.liveUserTranscript.trim()
                 // A partial and its final result must never count as two approval turns.
                 if (latest.isNotEmpty() && _uiState.value.phase == VoiceCallPhase.HEARING &&
-                    pendingToolAtSpeechStart == null && currentPendingTool == null
+                    pendingToolAtSpeechStart == null && crossDeviceApprovalAtSpeechStart == null &&
+                    !hasPendingApprovalInteraction
                 ) {
                     commitCascadedUserUtterance(latest)
                 }
@@ -1567,7 +1586,7 @@ class VoiceCallSessionManager(
     private fun commitCascadedUserUtterance(utterance: String) {
         endpointJob?.cancel()
         endpointJob = null
-        if (currentPendingTool != null) return
+        if (hasPendingApprovalInteraction) return
         val transport = activeTransport ?: return
         recordCascadedTranscript(MessageRole.USER, utterance)
         cascadedAssistantBuffer.clear()
@@ -1667,8 +1686,15 @@ class VoiceCallSessionManager(
         announcedPendingTool = null
         highRiskPromptedTool = null
         submittedVoiceDecision = null
+        currentCrossDeviceApproval = null
+        announcedCrossDeviceApproval = null
+        highRiskPromptedCrossDeviceApproval = null
+        crossDeviceDecisionJob?.cancel()
+        crossDeviceDecisionJob = null
         speechTargetCaptured = false
         pendingToolAtSpeechStart = null
+        crossDeviceApprovalAtSpeechStart = null
+        crossDeviceConfirmationAtSpeechStart = false
         pushToTalkFinalTranscript = null
         cascadedTranscriptLines.clear()
         cascadedAssistantBuffer.clear()
@@ -1696,25 +1722,44 @@ class VoiceCallSessionManager(
     private fun observePendingInteractions(conversationId: Uuid, generation: Long) {
         pendingInteractionJob?.cancel()
         pendingInteractionJob = scope.launch {
-            chatService.getConversationFlow(conversationId).collect { conversation ->
-                if (callGeneration != generation || !_uiState.value.phase.isActive) return@collect
-                val pending = localPendingTools(conversation)
-                // Keep the spoken target stable while other tools arrive in parallel.
-                val target = currentPendingTool?.takeIf { it in pending } ?: pending.firstOrNull()?.copy()
-                if (target != currentPendingTool) {
-                    pendingAnnouncementJob?.cancel()
-                    currentPendingTool = target
-                    announcedPendingTool = null
-                    highRiskPromptedTool = null
-                    _uiState.update { state ->
-                        val wasApproval = state.activeStatusLine?.let {
-                            it.startsWith("等待确认：") || it.startsWith("等待回答：") || it.startsWith("高风险操作，")
-                        } == true
-                        if (wasApproval) state.copy(activeStatusLine = null) else state
+            launch { runCatching { macGatewayRepository.refreshAllPendingApprovals() } }
+            combine(
+                chatService.getConversationFlow(conversationId),
+                macGatewayRepository.crossDeviceApprovals,
+            ) { conversation, remoteApprovals -> conversation to remoteApprovals }
+                .collect { (conversation, remoteApprovals) ->
+                    if (callGeneration != generation || !_uiState.value.phase.isActive) return@collect
+                    val pending = localPendingTools(conversation)
+                    // Keep the spoken target stable while other tools arrive in parallel.
+                    val target = currentPendingTool?.takeIf { it in pending } ?: pending.firstOrNull()?.copy()
+                    val remoteTarget = if (target != null) {
+                        null
+                    } else {
+                        currentCrossDeviceApproval?.let { current ->
+                            remoteApprovals.firstOrNull { it.key == current.key }
+                        } ?: remoteApprovals.firstOrNull()
                     }
+                    if (target != currentPendingTool || remoteTarget != currentCrossDeviceApproval) {
+                        pendingAnnouncementJob?.cancel()
+                        if (target != currentPendingTool) {
+                            currentPendingTool = target
+                            announcedPendingTool = null
+                            highRiskPromptedTool = null
+                        }
+                        if (remoteTarget != currentCrossDeviceApproval) {
+                            currentCrossDeviceApproval = remoteTarget
+                            announcedCrossDeviceApproval = null
+                            highRiskPromptedCrossDeviceApproval = null
+                        }
+                        _uiState.update { state ->
+                            val wasApproval = state.activeStatusLine?.let {
+                                it.startsWith("等待确认：") || it.startsWith("等待回答：") || it.startsWith("高风险操作，")
+                            } == true
+                            if (wasApproval) state.copy(activeStatusLine = null) else state
+                        }
+                    }
+                    announcePendingInteraction()
                 }
-                announcePendingInteraction()
-            }
         }
     }
 
@@ -1727,100 +1772,229 @@ class VoiceCallSessionManager(
             .toList()
 
     private fun announcePendingInteraction() {
-        val tool = currentPendingTool ?: return
-        if (tool == announcedPendingTool || pendingAnnouncementJob?.isActive == true) return
-        if (_uiState.value.phase.isConnecting) return
-        val interaction = VoiceInteractiveDecisionMatcher.extractPendingInteraction(tool) ?: return
-        val (statusHint, cascadedPrompt) = when (interaction) {
-            is PendingVoiceInteraction.ToolApproval -> {
-                val phrase = if (interaction.isHighRisk) {
-                    "「${interaction.naturalTitle}」是高风险操作。可以先说同意，再做一次确认，也可以说取消。"
-                } else {
-                    "要执行「${interaction.naturalTitle}」吗？可以说同意或取消。"
-                }
-                "等待确认：${interaction.naturalTitle}" to phrase
+        val tool = currentPendingTool
+        if (tool != null) {
+            if (tool == announcedPendingTool || pendingAnnouncementJob?.isActive == true) return
+            if (_uiState.value.phase.isConnecting) return
+            val interaction = VoiceInteractiveDecisionMatcher.extractPendingInteraction(tool) ?: return
+            val (statusHint, cascadedPrompt) = formatVoicePromptPair(interaction, mustApproveLocally = false)
+            _uiState.update { it.copy(activeStatusLine = statusHint) }
+            pendingAnnouncementJob = scope.launch {
+                val sent = deliverSpokenRelay(VoiceInteractiveDecisionMatcher.formatAnnouncement(interaction), cascadedPrompt)
+                if (sent && currentPendingTool == tool) announcedPendingTool = tool
             }
-            is PendingVoiceInteraction.AskUser -> {
-                val first = interaction.questions.singleOrNull()
-                if (first == null) {
-                    "等待回答：请在屏幕上填写" to "主脑有几项问题，请在屏幕上填写后一起提交。"
-                } else {
-                    val options = first.options.take(4).mapIndexed { i, option -> "第${i + 1}个，$option" }
-                    val prompt = if (options.isEmpty()) "${first.question}，请直接告诉我。"
-                        else "${first.question}。${options.joinToString("，")}。"
-                    "等待回答：${first.question.take(28)}" to prompt
-                }
-            }
+            return
         }
+
+        val remote = currentCrossDeviceApproval ?: return
+        if (remote == announcedCrossDeviceApproval || pendingAnnouncementJob?.isActive == true) return
+        if (_uiState.value.phase.isConnecting) return
+        val interaction = VoiceInteractiveDecisionMatcher.extractPendingCrossDeviceInteraction(remote.item)
+        val (statusHint, cascadedPrompt) = formatVoicePromptPair(
+            interaction,
+            mustApproveLocally = remote.item.mustApproveLocally,
+            needsBiometric = remote.item.highRisk,
+        )
         _uiState.update { it.copy(activeStatusLine = statusHint) }
         pendingAnnouncementJob = scope.launch {
-            val sent = deliverSpokenRelay(VoiceInteractiveDecisionMatcher.formatAnnouncement(interaction), cascadedPrompt)
-            if (sent && currentPendingTool == tool) announcedPendingTool = tool
+            val sent = deliverSpokenRelay(
+                VoiceInteractiveDecisionMatcher.formatCrossDeviceAnnouncement(remote.item, interaction),
+                cascadedPrompt,
+            )
+            if (sent && currentCrossDeviceApproval == remote) announcedCrossDeviceApproval = remote
+        }
+    }
+
+    private fun formatVoicePromptPair(
+        interaction: PendingVoiceInteraction,
+        mustApproveLocally: Boolean,
+        needsBiometric: Boolean = false,
+    ): Pair<String, String> = when (interaction) {
+        is PendingVoiceInteraction.ToolApproval -> {
+            val phrase = when {
+                mustApproveLocally ->
+                    "「${interaction.naturalTitle}」是高风险操作，需在原设备亲自确认，或者你可以直接说取消来拒绝。"
+                needsBiometric ->
+                    "「${interaction.naturalTitle}」需要在手机屏幕上完成生物识别后批准，也可以说取消。"
+                interaction.isHighRisk ->
+                    "「${interaction.naturalTitle}」是高风险操作。可以先说同意，再做一次确认，也可以说取消。"
+                else ->
+                    "要执行「${interaction.naturalTitle}」吗？可以说同意或取消。"
+            }
+            "等待确认：${interaction.naturalTitle}" to phrase
+        }
+        is PendingVoiceInteraction.AskUser -> {
+            val first = interaction.questions.singleOrNull()
+            if (first == null) {
+                "等待回答：请在屏幕上填写" to "主脑有几项问题，请在屏幕上填写后一起提交。"
+            } else {
+                val options = first.options.take(4).mapIndexed { i, option -> "第${i + 1}个，$option" }
+                val prompt = if (options.isEmpty()) "${first.question}，请直接告诉我。"
+                    else "${first.question}。${options.joinToString("，")}。"
+                "等待回答：${first.question.take(28)}" to prompt
+            }
         }
     }
 
     private fun capturePendingSpeechTarget() {
         if (speechTargetCaptured) return
         speechTargetCaptured = true
-        pendingToolAtSpeechStart = announcedPendingTool.takeIf { _uiState.value.outputLevel <= 0.04f }
+        val quietOutput = _uiState.value.outputLevel <= 0.04f
+        pendingToolAtSpeechStart = announcedPendingTool.takeIf { quietOutput }
+        crossDeviceApprovalAtSpeechStart = announcedCrossDeviceApproval.takeIf { quietOutput && pendingToolAtSpeechStart == null }
+        crossDeviceConfirmationAtSpeechStart = crossDeviceApprovalAtSpeechStart != null &&
+            crossDeviceApprovalAtSpeechStart == highRiskPromptedCrossDeviceApproval && pendingAnnouncementJob?.isActive != true
     }
 
     private fun tryHandleVoicePendingInteraction(conversationId: Uuid, utterance: String): Boolean {
-        val expected = if (speechTargetCaptured) pendingToolAtSpeechStart
+        val expectedLocal = if (speechTargetCaptured) pendingToolAtSpeechStart
             else announcedPendingTool.takeIf { _uiState.value.outputLevel <= 0.04f }
+        val expectedRemote = if (speechTargetCaptured) crossDeviceApprovalAtSpeechStart
+            else announcedCrossDeviceApproval.takeIf { _uiState.value.outputLevel <= 0.04f }
+        val crossDeviceConfirmation = speechTargetCaptured && crossDeviceConfirmationAtSpeechStart
         speechTargetCaptured = false
         pendingToolAtSpeechStart = null
+        crossDeviceApprovalAtSpeechStart = null
+        crossDeviceConfirmationAtSpeechStart = false
+
         val livePending = localPendingTools(chatService.getConversationFlow(conversationId).value)
-        if (expected == null || expected != currentPendingTool || livePending.count { it == expected } != 1) {
-            // Do not forward a stale voice approval to the text continuation path.
-            return expected != null || livePending.isNotEmpty()
+        if (expectedLocal != null || livePending.isNotEmpty()) {
+            if (expectedLocal == null || expectedLocal != currentPendingTool || livePending.count { it == expectedLocal } != 1) {
+                // Do not forward a stale voice approval to the text continuation path.
+                return expectedLocal != null || livePending.isNotEmpty()
+            }
+            if (submittedVoiceDecision != null) return true
+            val interaction = VoiceInteractiveDecisionMatcher.extractPendingInteraction(expectedLocal) ?: return true
+            val promptedIds = if (highRiskPromptedTool == expectedLocal) setOf(expectedLocal.toolCallId) else emptySet()
+            val decision = VoiceInteractiveDecisionMatcher.match(utterance, interaction, promptedIds)
+            if (decision == VoiceDecisionMatch.Unmatched) return true
+            val generation = callGeneration
+            if (decision is VoiceDecisionMatch.RequireExplicitConfirm) {
+                _uiState.update { it.copy(activeStatusLine = "高风险操作，请再次明确确认或屏幕点击") }
+                pendingAnnouncementJob = scope.launch {
+                    val sent = deliverSpokenRelay("【安全二次确认】${decision.prompt}", decision.prompt)
+                    if (sent && callGeneration == generation && currentPendingTool == expectedLocal) {
+                        highRiskPromptedTool = expectedLocal
+                    }
+                }
+                return true
+            }
+
+            val approved = decision !is VoiceDecisionMatch.Deny
+            val confirmation = when (decision) {
+                is VoiceDecisionMatch.Approve -> decision.spokenConfirmation
+                is VoiceDecisionMatch.Deny -> decision.spokenConfirmation
+                is VoiceDecisionMatch.AnswerAskUser -> decision.spokenConfirmation
+            }
+            submittedVoiceDecision = expectedLocal
+            highRiskPromptedTool = null
+            chatService.handleToolApproval(
+                conversationId = conversationId,
+                toolCallId = expectedLocal.toolCallId,
+                approved = approved,
+                reason = (decision as? VoiceDecisionMatch.Deny)?.reason.orEmpty(),
+                answer = (decision as? VoiceDecisionMatch.AnswerAskUser)?.answerJson,
+                onResult = { applied ->
+                    if (callGeneration == generation && _uiState.value.phase.isActive) {
+                        submittedVoiceDecision = null
+                        if (applied) {
+                            scope.launch {
+                                deliverSpokenRelay("【口头确认处理结果】$confirmation", confirmation)
+                            }
+                        } else if (currentPendingTool == expectedLocal) {
+                            showTransientFallbackNotice("这项操作的状态已变化，请查看屏幕。")
+                        }
+                    }
+                },
+                matchesPending = { callGeneration == generation && it == expectedLocal },
+            )
+            return true
         }
-        if (submittedVoiceDecision != null) return true
-        val interaction = VoiceInteractiveDecisionMatcher.extractPendingInteraction(expected) ?: return true
-        val promptedIds = if (highRiskPromptedTool == expected) setOf(expected.toolCallId) else emptySet()
-        val decision = VoiceInteractiveDecisionMatcher.match(utterance, interaction, promptedIds)
+
+        // Cross-device approval / ask_user voice resolution.
+        val liveRemote = macGatewayRepository.crossDeviceApprovals.value
+        val activeRemote = expectedRemote?.takeIf { e ->
+            e == currentCrossDeviceApproval && e in liveRemote
+        }
+        if (activeRemote == null) {
+            return expectedRemote != null || currentCrossDeviceApproval != null
+        }
+        if (crossDeviceDecisionJob?.isActive == true || _uiState.value.phase.isConnecting) return true
+        val promptedIds = if (crossDeviceConfirmation && highRiskPromptedCrossDeviceApproval == activeRemote) {
+            setOf(activeRemote.item.id)
+        } else emptySet()
+        val decision = VoiceInteractiveDecisionMatcher.matchCrossDevice(utterance, activeRemote.item, promptedIds)
         if (decision == VoiceDecisionMatch.Unmatched) return true
         val generation = callGeneration
         if (decision is VoiceDecisionMatch.RequireExplicitConfirm) {
-            _uiState.update { it.copy(activeStatusLine = "高风险操作，请再次明确确认或屏幕点击") }
+            if (pendingAnnouncementJob?.isActive == true) return true
+            val prompt = when {
+                activeRemote.item.mustApproveLocally -> "高风险操作，请在原设备确认"
+                activeRemote.item.highRisk -> "高风险操作，请在手机前台完成生物识别"
+                else -> "高风险操作，请再次明确确认"
+            }
+            _uiState.update { it.copy(activeStatusLine = prompt) }
             pendingAnnouncementJob = scope.launch {
                 val sent = deliverSpokenRelay("【安全二次确认】${decision.prompt}", decision.prompt)
-                if (sent && callGeneration == generation && currentPendingTool == expected) {
-                    highRiskPromptedTool = expected
+                if (sent && callGeneration == generation && currentCrossDeviceApproval == activeRemote &&
+                    !activeRemote.item.mustApproveLocally && !activeRemote.item.highRisk
+                ) {
+                    highRiskPromptedCrossDeviceApproval = activeRemote
                 }
             }
             return true
         }
 
-        val approved = decision !is VoiceDecisionMatch.Deny
-        val confirmation = when (decision) {
-            is VoiceDecisionMatch.Approve -> decision.spokenConfirmation
-            is VoiceDecisionMatch.Deny -> decision.spokenConfirmation
-            is VoiceDecisionMatch.AnswerAskUser -> decision.spokenConfirmation
-            else -> return true
+        val wireDecision: String
+        val answerText: String?
+        val reasonText: String?
+        val confirmation: String
+        when (decision) {
+            is VoiceDecisionMatch.Approve -> {
+                wireDecision = CrossDeviceWave2Contract.DECISION_APPROVE
+                answerText = null
+                reasonText = null
+                confirmation = decision.spokenConfirmation
+            }
+            is VoiceDecisionMatch.Deny -> {
+                wireDecision = CrossDeviceWave2Contract.DECISION_DENY
+                answerText = null
+                reasonText = decision.reason
+                confirmation = decision.spokenConfirmation
+            }
+            is VoiceDecisionMatch.AnswerAskUser -> {
+                wireDecision = CrossDeviceWave2Contract.DECISION_ANSWER
+                answerText = VoiceInteractiveDecisionMatcher.extractPlainAnswerText(decision.answerJson)
+                reasonText = null
+                confirmation = decision.spokenConfirmation
+            }
+            is VoiceDecisionMatch.RequireExplicitConfirm,
+            VoiceDecisionMatch.Unmatched -> return true
         }
-        submittedVoiceDecision = expected
-        highRiskPromptedTool = null
-        chatService.handleToolApproval(
-            conversationId = conversationId,
-            toolCallId = expected.toolCallId,
-            approved = approved,
-            reason = (decision as? VoiceDecisionMatch.Deny)?.reason.orEmpty(),
-            answer = (decision as? VoiceDecisionMatch.AnswerAskUser)?.answerJson,
-            onResult = { applied ->
+        highRiskPromptedCrossDeviceApproval = null
+        crossDeviceDecisionJob = scope.launch {
+            if (callGeneration != generation || !_uiState.value.phase.isActive) return@launch
+            try {
+                val outcome = macGatewayRepository.resolveCrossDeviceApproval(
+                    entry = activeRemote,
+                    decision = wireDecision,
+                    answer = answerText,
+                    reason = reasonText,
+                )
                 if (callGeneration == generation && _uiState.value.phase.isActive) {
-                    submittedVoiceDecision = null
-                    if (applied) {
-                        scope.launch {
-                            deliverSpokenRelay("【口头确认处理结果】$confirmation", confirmation)
-                        }
-                    } else if (currentPendingTool == expected) {
-                        showTransientFallbackNotice("这项操作的状态已变化，请查看屏幕。")
-                    }
+                    val spoken = if (outcome.status == CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED) {
+                        "这项确认已在其他设备处理。"
+                    } else confirmation
+                    deliverSpokenRelay("【跨端确认处理结果】$spoken", spoken)
                 }
-            },
-            matchesPending = { callGeneration == generation && it == expected },
-        )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (callGeneration == generation && _uiState.value.phase.isActive) {
+                    showTransientFallbackNotice("跨端审批提交失败，请在屏幕上查看。")
+                }
+            }
+        }
         return true
     }
 
@@ -1851,10 +2025,12 @@ class VoiceCallSessionManager(
         val apiKey = voiceSettingsStore.resolvedTtsApiKey(profile, providers)
         val baseUrl = voiceSettingsStore.resolvedTtsBaseUrl(profile, providers)
         val notice = ++cascadedNoticeGeneration
-        cascadedApprovalPromptPlaying = currentPendingTool != null
+        cascadedApprovalPromptPlaying = hasPendingApprovalInteraction
         if (cascadedApprovalPromptPlaying) {
             speechTargetCaptured = false
             pendingToolAtSpeechStart = null
+            crossDeviceApprovalAtSpeechStart = null
+            crossDeviceConfirmationAtSpeechStart = false
             speechRecognizer?.pauseListening()
         }
         _uiState.update { it.copy(phase = VoiceCallPhase.SPEAKING, liveAgentCaption = clean.take(240)) }

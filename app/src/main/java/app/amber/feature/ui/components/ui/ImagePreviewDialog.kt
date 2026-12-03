@@ -48,7 +48,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import app.amber.feature.macgateway.GatewayEndpointRole
 import coil3.compose.rememberAsyncImagePainter
 import com.dokar.sonner.ToastType
 import com.jvziyaoyao.scale.image.pager.ImagePager
@@ -58,11 +60,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
+import app.amber.feature.macgateway.MacGatewayRepository
+import app.amber.feature.macgateway.RelayContract
+import app.amber.feature.macgateway.RelayItemCreateRequest
 import app.amber.feature.tools.SafeMediaSourceResolver
+import app.amber.feature.tools.VirtualScreenRemoteBridge
 import app.amber.feature.tools.cacheResolvedFileForSharing
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Download
+import com.composables.icons.lucide.Send
 import com.composables.icons.lucide.Share2
+import java.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import app.amber.agent.R
 import app.amber.core.files.FilesManager
 import app.amber.feature.ui.context.LocalToaster
@@ -93,6 +103,18 @@ fun ImagePreviewDialog(
 ) {
     val context = LocalContext.current
     val filesManager: FilesManager = koinInject()
+    val macGatewayRepository: MacGatewayRepository = koinInject()
+    val cloudGatewayState by macGatewayRepository.slot(GatewayEndpointRole.CLOUD).state.collectAsStateWithLifecycle()
+    val macGatewayState by macGatewayRepository.slot(GatewayEndpointRole.MAC).state.collectAsStateWithLifecycle()
+    val relaySlot = remember(cloudGatewayState.connection, macGatewayState.connection) {
+        macGatewayRepository.preferredRelaySlot()
+    }
+    val relayGeneration = if (relaySlot === macGatewayRepository.slot(GatewayEndpointRole.CLOUD)) {
+        cloudGatewayState.generation
+    } else {
+        macGatewayState.generation
+    }
+    var sendingToDevices by remember { mutableStateOf(false) }
     val state = rememberZoomablePagerState(initialPage) { images.size }
     val toaster = LocalToaster.current
     val savingMessage = stringResource(R.string.generated_image_saving)
@@ -333,6 +355,35 @@ fun ImagePreviewDialog(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
+                            if (relaySlot != null) {
+                                IconButton(
+                                    enabled = !sendingToDevices,
+                                    onClick = {
+                                        val imageUrl = images[state.currentPage]
+                                        sendingToDevices = true
+                                        lifecycleOwner.lifecycleScope.launch {
+                                            try {
+                                                toaster.show("正在发到其他设备…")
+                                                sendPreviewImageToOtherDevice(context, imageUrl, relaySlot, relayGeneration)
+                                                toaster.show("已发送到其他设备", type = ToastType.Success)
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (_: Exception) {
+                                                toaster.show("图片发送失败，请重试", type = ToastType.Error)
+                                            } finally {
+                                                sendingToDevices = false
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Lucide.Send,
+                                        contentDescription = "发到已配对设备",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -382,6 +433,58 @@ internal suspend fun sharePreviewImage(context: Context, rawUrl: String) {
     val chooser = Intent.createChooser(intent, context.getString(R.string.share))
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     context.startActivity(chooser)
+}
+
+internal suspend fun sendPreviewImageToOtherDevice(
+    context: Context,
+    rawUrl: String,
+    gateway: MacGatewayRepository,
+    expectedGeneration: Long,
+) = withContext(Dispatchers.IO) {
+    val trimmed = rawUrl.trim()
+    val inferredConversationId = inferChatMediaConversationId(context, trimmed)
+    val resolver = SafeMediaSourceResolver(context, workspaceManager = null)
+    val resolved = resolver.resolve(trimmed, conversationId = inferredConversationId)
+    require(resolved.isImage) { "仅支持发送图片到其他设备" }
+    val overLimit = (resolved.sizeBytes ?: 0L) > RelayContract.MAX_DECODED_BYTES
+    val bytes = if (overLimit) {
+        val raw = resolved.readBytesCapped(32 * 1024 * 1024)
+        VirtualScreenRemoteBridge.encodeScaledJpeg(raw, maxEdgePx = 2048, quality = 84)?.first
+            ?: error("图片过大且压缩后仍超过 8 MB 限制")
+    } else {
+        resolved.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
+    }
+    require(bytes.size <= RelayContract.MAX_DECODED_BYTES) { "图片超过 8 MB 大小限制" }
+    gateway.createRelayItem(
+        RelayItemCreateRequest(
+            kind = RelayContract.KIND_IMAGE,
+            mimeType = if (overLimit) "image/jpeg" else resolved.mimeType,
+            filename = if (overLimit) resolved.displayName.substringBeforeLast('.') + ".jpg" else resolved.displayName,
+            dataBase64 = Base64.getEncoder().encodeToString(bytes),
+        ),
+        expectedGeneration = expectedGeneration,
+    )
+}
+
+private val PREVIEW_CONV_ID_REGEX = Regex("^[A-Za-z0-9_-]{8,64}$")
+
+private fun inferChatMediaConversationId(context: Context, rawUrl: String): String? {
+    val file = when {
+        rawUrl.startsWith("file:", ignoreCase = true) -> SafeMediaSourceResolver.parseFileUri(rawUrl)
+        rawUrl.startsWith("/") -> File(rawUrl)
+        else -> null
+    } ?: return null
+    val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return null
+    val filesRoot = runCatching { context.filesDir.canonicalFile }.getOrNull() ?: return null
+    for (dirName in listOf("chat_images", "chat_media")) {
+        val base = File(filesRoot, dirName)
+        val prefix = base.path.trimEnd(File.separatorChar) + File.separatorChar
+        if (canonical.path.startsWith(prefix)) {
+            val firstSegment = canonical.path.removePrefix(prefix).substringBefore(File.separatorChar)
+            if (PREVIEW_CONV_ID_REGEX.matches(firstSegment)) return firstSegment
+        }
+    }
+    return null
 }
 
 // `Offset.VectorConverter` comes from androidx.compose.animation.core; the

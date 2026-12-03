@@ -190,7 +190,7 @@ private fun GatewayEndpointSettings(
                     fromMacBoard = fromMacBoard,
                     verifyForeground = activity?.let { host ->
                         {
-                            val verified = host.verifyGatewayApproval(approval)
+                            val verified = host.verifyGatewayApproval(approval.riskLevel, approval.tool)
                             if (!verified) biometricCancelled = true
                             verified
                         }
@@ -384,9 +384,34 @@ private fun GatewayEndpointSettings(
                         } else null,
                     )
                 }
-                if (role == GatewayEndpointRole.CLOUD && active) {
-                    item { CloudGatewayHeartbeatSettingsHost(repository, state) }
-                    item { CloudEndpointDetail(repository, state, MacGatewayClient::requestCloudDetail) }
+                if (active) {
+                    item { CrossDeviceApprovalsSettingsSection(repository, role, state) }
+                    item {
+                        ConversationHandoffSettingsSection(
+                            repository = repository,
+                            role = role,
+                            state = state,
+                            onContinueHandoff = { entry ->
+                                perform {
+                                    if (repository.acceptHandoff(entry)) {
+                                        navController.navigate(app.amber.feature.ui.pages.chat.handoffChatRoute(entry)) {
+                                            launchSingleTop = true
+                                        }
+                                    } else {
+                                        notice = Notice("接力已失效或对话主机未连接", error = true)
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    item { AmberDropRelaySettingsSection(repository, state) }
+                    if (role == GatewayEndpointRole.CLOUD) {
+                        item { DeviceContextSnapshotSettingsSection(repository, state) }
+                        item { CrossDeviceUnifiedSyncSettingsSection(repository, state) }
+                        item { DeviceToolCapabilitySettingsSection(repository, state) }
+                        item { CloudGatewayHeartbeatSettingsHost(repository, state) }
+                        item { CloudEndpointDetail(repository, state, MacGatewayClient::requestCloudDetail) }
+                    }
                 }
                 if (state.reachable == true) {
                     status?.health?.let { health ->
@@ -898,14 +923,14 @@ private fun relativeTime(secondsSince1970: Double): String {
     return DateUtils.getRelativeTimeSpanString(then, now, DateUtils.MINUTE_IN_MILLIS).toString()
 }
 
-private suspend fun FragmentActivity.verifyGatewayApproval(approval: MacGatewayStatus.PendingApproval): Boolean {
+internal suspend fun FragmentActivity.verifyGatewayApproval(riskLevel: String?, toolName: String): Boolean {
     val keyguard = getSystemService(KeyguardManager::class.java)
     fun isUnlockedForeground() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
         keyguard != null && !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked
     if (!isUnlockedForeground()) return false
     val subtitle = listOfNotNull(
-        approval.riskLevel?.takeIf { it.isNotBlank() },
-        approval.tool.takeIf { it.isNotBlank() }?.take(48),
+        riskLevel?.takeIf { it.isNotBlank() },
+        toolName.takeIf { it.isNotBlank() }?.take(48),
     ).joinToString(" · ").ifBlank { getString(R.string.mac_gateway_approval_biometric_hint) }
     return suspendCancellableCoroutine { continuation ->
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
@@ -945,10 +970,10 @@ internal fun Throwable.describe(context: Context): String = when (this) {
         "schedule_changed", "gateway_approval_changed" -> context.getString(R.string.mac_gateway_task_changed)
         else -> code
     }
-    is MacGatewayException.Forbidden -> if (requiresLocalApproval) {
-        context.getString(R.string.mac_gateway_approval_high_risk_hint)
-    } else {
-        code
+    is MacGatewayException.Forbidden -> when {
+        code == "local_approval_required" -> "请在原设备上确认"
+        requiresLocalApproval -> context.getString(R.string.mac_gateway_approval_high_risk_hint)
+        else -> code
     }
     is MacGatewayException.InvalidResponse -> context.getString(R.string.mac_gateway_error_invalid_response)
     is MacGatewayException.MutationUnconfirmed -> context.getString(R.string.mac_gateway_schedule_unconfirmed)

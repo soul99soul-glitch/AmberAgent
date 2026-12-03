@@ -1,5 +1,6 @@
 package app.amber.feature.macgateway
 
+import java.io.IOException
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -15,14 +16,18 @@ import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
+import app.amber.agent.BuildConfig
 import app.amber.agent.data.db.entity.ProactiveCardEntity
 import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.MessageReplyTo
+import app.amber.ai.ui.UIMessagePart
+import app.amber.core.files.FilesManager
 import app.amber.core.memory.store.MemoryRepository
 import app.amber.core.settings.secret.SecretStore
 import app.amber.core.settings.secret.createAndroidSecretStore
 import app.amber.feature.prompts.AgentSoulState
 import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.todo.PersonalTodoStore
 import com.google.firebase.messaging.FirebaseMessaging
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.ContinuationInterceptor
@@ -54,6 +59,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 
 private val Context.macGatewayDataStore by preferencesDataStore(name = "mac_gateway")
 
@@ -349,6 +357,14 @@ class MacGatewayRepository(
     private val endpointRole: GatewayEndpointRole = GatewayEndpointRole.CLOUD,
     private val root: MacGatewayRepository? = null,
     private val backgroundDispatcher: CoroutineDispatcher? = null,
+    deviceToolConsentStore: DeviceToolConsentStore? = null,
+    private val deviceToolDelegate: AndroidDeviceToolDelegate? = null,
+    private val appVersion: String = BuildConfig.VERSION_NAME,
+    private val filesManager: FilesManager? = null,
+    private val personalTodoStore: PersonalTodoStore? = null,
+    deviceContextCollector: DeviceContextPresenceCollector? = null,
+    deviceContextPrefStore: DeviceContextPreferenceStore? = null,
+    todoSyncStateStore: TodoSyncStateStore? = null,
 ) {
     data class State(
         val loaded: Boolean = false,
@@ -374,6 +390,8 @@ class MacGatewayRepository(
             get() = negotiatedDialogueFeatures?.contains(CloudDialogueContract.FEATURE_REPLY_REF_V1) == true
         val supportsReaction: Boolean
             get() = negotiatedDialogueFeatures?.contains(CloudDialogueContract.FEATURE_REACTION_V1) == true
+        val supportsAttachments: Boolean
+            get() = negotiatedDialogueFeatures?.contains(CloudDialogueContract.FEATURE_ATTACHMENTS_V1) == true
     }
 
     private val tokenVault = GatewayTokenVault(secretStore)
@@ -439,6 +457,7 @@ class MacGatewayRepository(
             endpointRole = GatewayEndpointRole.MAC,
             root = this,
             backgroundDispatcher = backgroundDispatcher,
+            filesManager = filesManager,
         )
     }
 
@@ -454,6 +473,42 @@ class MacGatewayRepository(
     }
 
     private val memorySyncStateStore: MemorySyncStateStore = DataStoreMemorySyncStateStore(dataStore)
+
+    private val effectiveDeviceToolConsentStore: DeviceToolConsentStore =
+        root?.effectiveDeviceToolConsentStore
+            ?: deviceToolConsentStore
+            ?: DataStoreDeviceToolConsentStore(dataStore)
+
+    val deviceToolConsent: StateFlow<DeviceToolConsentState>
+        get() = effectiveDeviceToolConsentStore.state
+
+    private val deviceToolLoop: CloudDeviceToolLoop? =
+        if (endpointRole == GatewayEndpointRole.CLOUD && deviceToolDelegate != null) {
+            CloudDeviceToolLoop(
+                scope = backgroundScope,
+                executor = AndroidDeviceToolExecutor(
+                    consentProvider = { effectiveDeviceToolConsentStore.state.value },
+                    delegate = deviceToolDelegate,
+                    isForegroundProvider = { isForeground.value },
+                    nowMs = nowMs,
+                ),
+                consentStore = effectiveDeviceToolConsentStore,
+                appVersion = appVersion,
+                onUnauthorized = { transport ->
+                    val rejectedClient = (transport as? MacGatewayClientDeviceToolTransport)?.client
+                    if (rejectedClient != null) {
+                        forget(rejectedClient, MacGatewayException.Unauthorized())
+                    }
+                },
+                nowMs = nowMs,
+            )
+        } else {
+            null
+        }
+
+    private val emptyDeviceToolLoopState = MutableStateFlow(CloudDeviceToolLoopState())
+    val deviceToolLoopState: StateFlow<CloudDeviceToolLoopState>
+        get() = deviceToolLoop?.state ?: root?.deviceToolLoopState ?: emptyDeviceToolLoopState
 
     private val soulSyncCoordinator: AgentSoulCloudSyncCoordinator? =
         agentSoulStore?.let { store ->
@@ -480,6 +535,91 @@ class MacGatewayRepository(
                 nowMs = nowMs,
             )
         }
+
+    // -----------------------------------------------------------------------
+    // Cross-Device Wave 2 state & coordinators (#3 Approvals, #4 Context, #5 Sync, #7 Handoff)
+    // -----------------------------------------------------------------------
+
+    private val approvalMutex = Mutex()
+    private var approvalClockOffsetMs = 0L
+    private val _pendingApprovals = MutableStateFlow<List<PendingApprovalItem>>(emptyList())
+    val pendingApprovals: StateFlow<List<PendingApprovalItem>> = _pendingApprovals.asStateFlow()
+
+    private val _approvalsSupported = MutableStateFlow(true)
+    val approvalsSupported: StateFlow<Boolean> = _approvalsSupported.asStateFlow()
+
+    private val _crossDeviceApprovals: MutableStateFlow<List<CrossDeviceApprovalEntry>> =
+        root?._crossDeviceApprovals ?: MutableStateFlow(emptyList())
+    val crossDeviceApprovals: StateFlow<List<CrossDeviceApprovalEntry>> = _crossDeviceApprovals.asStateFlow()
+
+    private val handoffRefreshMutex = Mutex()
+    private var handoffClockOffsetMs = 0L
+    private val _latestHandoffs = MutableStateFlow<List<ConversationHandoffItem>>(emptyList())
+    val latestHandoffs: StateFlow<List<ConversationHandoffItem>> = _latestHandoffs.asStateFlow()
+
+    private val _handoffSupported = MutableStateFlow(true)
+    val handoffSupported: StateFlow<Boolean> = _handoffSupported.asStateFlow()
+
+    private val _crossDeviceHandoffs: MutableStateFlow<List<CrossDeviceHandoffEntry>> =
+        root?._crossDeviceHandoffs ?: MutableStateFlow(emptyList())
+    val crossDeviceHandoffs: StateFlow<List<CrossDeviceHandoffEntry>> = _crossDeviceHandoffs.asStateFlow()
+
+    private val crossDeviceSyncMutex = Mutex()
+    private val _crossDeviceSyncSummary = MutableStateFlow(CrossDeviceSyncSummary())
+    val crossDeviceSyncSummary: StateFlow<CrossDeviceSyncSummary> = _crossDeviceSyncSummary.asStateFlow()
+
+    private val effectiveTodoSyncStateStore: TodoSyncStateStore =
+        todoSyncStateStore ?: DataStoreTodoSyncStateStore(dataStore)
+
+    private val todoSyncCoordinator: PersonalTodoCloudSyncCoordinator? =
+        if (endpointRole == GatewayEndpointRole.CLOUD && personalTodoStore != null) {
+            PersonalTodoCloudSyncCoordinator(
+                store = personalTodoStore,
+                stateStore = effectiveTodoSyncStateStore,
+                scope = backgroundScope,
+                targetProvider = { activeTodoSyncTarget() },
+                applyForTarget = { target, apply ->
+                    // A re-pair must finish either before or after applying the old gateway's response.
+                    pairingMutex.withLock {
+                        val source = (target.transport as? MacGatewayClientTodoSyncTransport)?.client ?: return@withLock false
+                        if (client !== source) return@withLock false
+                        apply()
+                        true
+                    }
+                },
+                onAuthFailure = { rejectedTransport, error ->
+                    val rejectedClient = (rejectedTransport as? MacGatewayClientTodoSyncTransport)?.client
+                    if (rejectedClient != null) forget(rejectedClient, error)
+                },
+                nowMs = nowMs,
+            )
+        } else {
+            null
+        }
+
+    private val deviceContextReporter: DeviceContextSnapshotReporter? =
+        if (endpointRole == GatewayEndpointRole.CLOUD) {
+            DeviceContextSnapshotReporter(
+                collector = deviceContextCollector ?: AndroidDeviceContextPresenceCollector(context),
+                prefStore = deviceContextPrefStore ?: DataStoreDeviceContextPreferenceStore(dataStore),
+                transportProvider = { activeClient()?.let(::MacGatewayClientDeviceContextTransport) },
+                isForegroundProvider = { isForeground.value },
+                onUnauthorized = { rejectedTransport ->
+                    val rejectedClient = (rejectedTransport as? MacGatewayClientDeviceContextTransport)?.client
+                    if (rejectedClient != null) forget(rejectedClient, MacGatewayException.Unauthorized())
+                },
+                nowMs = nowMs,
+            )
+        } else {
+            null
+        }
+
+    private val emptyDeviceContextState = MutableStateFlow(DeviceContextReportState())
+    val deviceContextState: StateFlow<DeviceContextReportState>
+        get() = deviceContextReporter?.state ?: root?.deviceContextState ?: emptyDeviceContextState
+
+    private val wave2ForegroundLock = Any()
+    private var wave2ForegroundLoopJob: Job? = null
 
     private val cloudCoordinator: CloudDialogueCoordinator = CloudDialogueCoordinator(
         clientProvider = { activeClient() },
@@ -513,6 +653,11 @@ class MacGatewayRepository(
             memorySyncCoordinator?.onRemoteMemoryRev(rev, source)
         },
         persistScope = backgroundScope,
+        loadAttachments = { source, conversationId, gatewayId, attachments ->
+            filesManager?.let {
+                receiveCloudDialogueAttachments(source, it, conversationId, gatewayId, attachments)
+            }.orEmpty()
+        },
     )
 
     init {
@@ -535,6 +680,7 @@ class MacGatewayRepository(
                 previousForeground = foreground
                 if (foreground) {
                     requestImmediatePoll(REASON_FOREGROUND)
+                    deviceToolLoop?.onForeground()
                     if (soulSyncCoordinator != null) {
                         backgroundScope.launch {
                             ready.await()
@@ -547,13 +693,31 @@ class MacGatewayRepository(
                             memorySyncCoordinator.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_FOREGROUND)
                         }
                     }
+                    if (todoSyncCoordinator != null) {
+                        backgroundScope.launch {
+                            ready.await()
+                            todoSyncCoordinator.syncTodos(PersonalTodoCloudSyncCoordinator.TRIGGER_FOREGROUND)
+                        }
+                    }
+                    backgroundScope.launch {
+                        ready.await()
+                        deviceContextReporter?.reportIfNeeded(stateTransition = true)
+                        refreshPendingApprovals()
+                        refreshLatestHandoffs()
+                    }
+                    reconcileWave2ForegroundWatcher()
                 } else {
                     reconcileCloudPolling()
+                    reconcileWave2ForegroundWatcher()
+                    backgroundScope.launch {
+                        ready.await()
+                        deviceContextReporter?.reportIfNeeded(stateTransition = true)
+                    }
                 }
             }
         }
 
-        if (soulSyncCoordinator != null || memorySyncCoordinator != null) {
+        if (soulSyncCoordinator != null || memorySyncCoordinator != null || todoSyncCoordinator != null) {
             registerSoulNetworkRecoveryObserver()
         }
 
@@ -580,6 +744,24 @@ class MacGatewayRepository(
             }
             if (connection != null && token != null) client = clientFactory(connection, token)
             val activeConnection = connection.takeIf { client != null }
+            if (deviceToolLoop != null) {
+                try {
+                    effectiveDeviceToolConsentStore.load()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    Log.w(TAG, "failed to load device tool consent")
+                }
+            }
+            if (deviceContextReporter != null) {
+                try {
+                    deviceContextReporter.loadPreference()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    Log.w(TAG, "failed to load device context preference")
+                }
+            }
             agentSoulStore?.bindActiveGateway(activeConnection?.gatewayId, restoreLegacyPairing = true)
             cloudCoordinator.restore(
                 enabled = cloudEnabled && activeConnection != null,
@@ -596,11 +778,23 @@ class MacGatewayRepository(
                 cloudDialogueEnabled = cloudEnabled && activeConnection != null,
                 cloudMemorySyncEnabled = memorySyncEnabled,
             )
+            client?.let { activeClient ->
+                deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(activeClient))
+            }
             ready.complete(Unit)
             reconcileCloudPolling()
+            reconcileWave2ForegroundWatcher()
             if (activeConnection != null) {
+                if (isForeground.value) {
+                    backgroundScope.launch {
+                        deviceContextReporter?.reportIfNeeded()
+                        refreshPendingApprovals()
+                        refreshLatestHandoffs()
+                    }
+                }
                 soulSyncCoordinator?.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_COLD_START)
                 memorySyncCoordinator?.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_COLD_START)
+                todoSyncCoordinator?.syncTodos(PersonalTodoCloudSyncCoordinator.TRIGGER_COLD_START)
             }
         }.invokeOnCompletion { failure ->
             if (failure != null) {
@@ -642,6 +836,14 @@ class MacGatewayRepository(
             trigger = MemoryCloudSyncCoordinator.TRIGGER_PAIRING,
             source = pairedClient,
         )
+        todoSyncCoordinator?.syncTodos(
+            trigger = PersonalTodoCloudSyncCoordinator.TRIGGER_PAIRING,
+            source = MacGatewayClientTodoSyncTransport(pairedClient),
+        )
+        deviceContextReporter?.reportIfNeeded(force = true)
+        refreshPendingApprovals()
+        refreshLatestHandoffs()
+        reconcileWave2ForegroundWatcher()
     }
 
     private suspend fun establishPairing(payload: MacGatewayPairingPayload): MacGatewayClient {
@@ -678,6 +880,7 @@ class MacGatewayRepository(
                     runCatching { tokenVault.delete(credential) }
                     throw failure
                 }
+                deviceToolLoop?.detach()
                 val enabled = _selectedDialogueRole.value == endpointRole
                 val memorySyncEnabled = memorySyncStateStore.isEnabledFor(connection.gatewayId)
                 cloudCoordinator.restore(enabled = enabled, connection = connection, persisted = null) {
@@ -687,6 +890,16 @@ class MacGatewayRepository(
                     agentSoulStore?.bindActiveGateway(connection.gatewayId)
                     soulSyncCoordinator?.resetConnectionSession()
                     memorySyncCoordinator?.resetConnectionSession()
+                    todoSyncCoordinator?.resetConnectionSession()
+                    deviceContextReporter?.resetConnectionSession()
+                    _pendingApprovals.value = emptyList()
+                    _approvalsSupported.value = true
+                    approvalClockOffsetMs = 0L
+                    _latestHandoffs.value = emptyList()
+                    _handoffSupported.value = true
+                    handoffClockOffsetMs = 0L
+                    _crossDeviceSyncSummary.value = CrossDeviceSyncSummary()
+                    rebuildAggregatedWave2Inboxes()
                     _state.value = State(
                         loaded = true,
                         generation = next,
@@ -695,6 +908,7 @@ class MacGatewayRepository(
                         cloudMemorySyncEnabled = memorySyncEnabled,
                     )
                 }
+                deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(pairedClient))
                 previousCredential?.let { runCatching { tokenVault.delete(it) } }
             }
         }
@@ -792,6 +1006,8 @@ class MacGatewayRepository(
         replyTo: MessageReplyTo? = null,
         expectedConnectionGeneration: Long? = null,
         voiceDelegationItemId: String? = null,
+        attachments: List<DialogueAttachmentWire> = emptyList(),
+        localParts: List<UIMessagePart>? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         ready.await()
@@ -803,6 +1019,8 @@ class MacGatewayRepository(
             replyTo = replyTo,
             expectedConnectionGeneration = expectedConnectionGeneration,
             voiceDelegationItemId = voiceDelegationItemId,
+            attachments = attachments,
+            localParts = localParts,
             onLocalEcho = onLocalEcho,
         )
         reconcileCloudPolling()
@@ -817,6 +1035,8 @@ class MacGatewayRepository(
         requestId: String = Uuid.random().toString(),
         replyTo: MessageReplyTo? = null,
         expectedConnectionGeneration: Long? = null,
+        attachments: List<DialogueAttachmentWire> = emptyList(),
+        localParts: List<UIMessagePart>? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         ready.await()
@@ -828,11 +1048,556 @@ class MacGatewayRepository(
             requestId = requestId,
             replyTo = replyTo,
             expectedConnectionGeneration = expectedConnectionGeneration,
+            attachments = attachments,
+            localParts = localParts,
             onLocalEcho = onLocalEcho,
         )
         reconcileCloudPolling()
         requestImmediatePoll("send_followup")
         return sub
+    }
+
+    suspend fun requireCloudDialogueAttachments(conversationId: String, expectedGeneration: Long?) {
+        val activeClient = requireClient(expectedGeneration)
+        try {
+            activeClient.requireDialogueAttachments(conversationId)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+        if (requireClient(expectedGeneration) !== activeClient) {
+            throw MacGatewayException.Conflict("gateway_pairing_changed")
+        }
+    }
+
+    suspend fun updateDeviceToolConsent(
+        transform: (DeviceToolConsentState) -> DeviceToolConsentState,
+    ): DeviceToolConsentState {
+        val cloudRoot = root ?: this
+        cloudRoot.ready.await()
+        return withContext(NonCancellable) {
+            cloudRoot.effectiveDeviceToolConsentStore.update(transform).also {
+                cloudRoot.deviceToolLoop?.onConsentChanged()
+            }
+        }
+    }
+
+    suspend fun listPairedDeviceCapabilities(expectedGeneration: Long? = null): List<DeviceCapabilitiesSnapshot> {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            val devices = activeClient.listDeviceCapabilities()
+            deviceToolLoop?.updatePairedDevices(activeClient, devices)
+            devices
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+    }
+
+    suspend fun createRelayItem(
+        request: RelayItemCreateRequest,
+        expectedGeneration: Long? = null,
+    ): RelayItemMeta {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            activeClient.createRelayItem(request)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+    }
+
+    suspend fun listRelayItems(
+        sinceMs: Long? = null,
+        targetSelf: Boolean = true,
+        expectedGeneration: Long? = null,
+    ): RelayItemListResponse {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            activeClient.listRelayItems(sinceMs = sinceMs, targetSelf = targetSelf)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+    }
+
+    suspend fun getRelayItem(
+        id: String,
+        expectedGeneration: Long? = null,
+    ): RelayItemDetail {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            activeClient.getRelayItem(id)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+    }
+
+    suspend fun deleteRelayItem(
+        id: String,
+        expectedGeneration: Long? = null,
+    ): RelayItemDeleteResponse {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            activeClient.deleteRelayItem(id)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+    }
+
+    /**
+     * Picks the best paired gateway slot for Amber Drop operations:
+     * prefers CLOUD (reaches all paired devices), falling back to MAC when only Mac is paired.
+     */
+    fun preferredRelaySlot(preferRole: GatewayEndpointRole? = null): MacGatewayRepository? {
+        if (preferRole != null) {
+            val preferred = slot(preferRole)
+            if (preferred.state.value.connection != null) return preferred
+        }
+        val cloudSlot = slot(GatewayEndpointRole.CLOUD)
+        if (cloudSlot.state.value.connection != null) return cloudSlot
+        val macSlotRef = slot(GatewayEndpointRole.MAC)
+        if (macSlotRef.state.value.connection != null) return macSlotRef
+        return null
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-Device Wave 2 API (#3 Approvals, #4 Context, #5 Sync, #7 Handoff)
+    // -----------------------------------------------------------------------
+
+    suspend fun refreshPendingApprovals(expectedGeneration: Long? = null): List<PendingApprovalItem> {
+        ready.await()
+        return approvalMutex.withLock {
+            val source = pairingMutex.withLock {
+                if (expectedGeneration != null && expectedGeneration != _connectionGeneration.value) return _pendingApprovals.value
+                client ?: return emptyList()
+            }
+            val response = try {
+                source.getPendingApprovals()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (auth: MacGatewayException.Unauthorized) {
+                forget(source, auth)
+                return emptyList()
+            } catch (error: Exception) {
+                pairingMutex.withLock {
+                    if (client !== source) return emptyList()
+                    if (error is MacGatewayException.NotFound ||
+                        (error is MacGatewayException.Server && error.statusCode == 501)
+                    ) {
+                        _approvalsSupported.value = false
+                        _pendingApprovals.value = emptyList()
+                    } else {
+                        _pendingApprovals.update { items -> items.filterNot { it.isExpiredAt(nowMs() + approvalClockOffsetMs) } }
+                    }
+                    rebuildAggregatedWave2Inboxes()
+                }
+                return _pendingApprovals.value
+            }
+            pairingMutex.withLock {
+                if (client !== source) return emptyList()
+                val now = nowMs()
+                val serverNow = response.serverTimeMs.takeIf { it > 0L } ?: now
+                approvalClockOffsetMs = serverNow - now
+                val active = response.items.filterNot { it.isExpiredAt(serverNow) }.sortedByDescending { it.createdAtMs }
+                _approvalsSupported.value = true
+                _pendingApprovals.value = active
+                rebuildAggregatedWave2Inboxes()
+                active
+            }
+        }
+    }
+
+    suspend fun refreshAllPendingApprovals(): List<CrossDeviceApprovalEntry> = coroutineScope {
+        val cloud = async { slot(GatewayEndpointRole.CLOUD).refreshPendingApprovals() }
+        val mac = async { slot(GatewayEndpointRole.MAC).refreshPendingApprovals() }
+        cloud.await()
+        mac.await()
+        crossDeviceApprovals.value
+    }
+
+    private fun requireCurrentApprovalLocked(entry: CrossDeviceApprovalEntry): MacGatewayClient {
+        val source = requireClientLocked(entry.connectionGeneration)
+        if (entry.item !in _pendingApprovals.value || entry.item.isExpiredAt(nowMs() + approvalClockOffsetMs)) {
+            throw MacGatewayException.Conflict("gateway_approval_changed")
+        }
+        return source
+    }
+
+    suspend fun resolveCrossDeviceApproval(
+        entry: CrossDeviceApprovalEntry,
+        decision: String,
+        answer: String? = null,
+        reason: String? = null,
+        verifyForeground: (suspend () -> Boolean)? = null,
+    ): ApprovalResolveResponse {
+        val target = slot(entry.slotRole)
+        target.ready.await()
+        val normalized = decision.trim().lowercase()
+        if (normalized != CrossDeviceWave2Contract.DECISION_DENY && entry.item.mustApproveLocally) {
+            throw MacGatewayException.Forbidden("local_approval_required", requiresLocalApproval = true, riskLevel = entry.item.riskLevel)
+        }
+        require(normalized == CrossDeviceWave2Contract.DECISION_DENY ||
+            (normalized == CrossDeviceWave2Contract.DECISION_ANSWER && entry.item.isAskUser) ||
+            (normalized == CrossDeviceWave2Contract.DECISION_APPROVE &&
+                entry.item.kind == CrossDeviceWave2Contract.APPROVAL_KIND_TOOL)
+        ) { "Invalid decision for this approval" }
+
+        val needsBiometric = normalized == CrossDeviceWave2Contract.DECISION_APPROVE && entry.item.highRisk
+        if (needsBiometric) {
+            pairingMutex.withLock { target.requireCurrentApprovalLocked(entry) }
+            if (verifyForeground?.invoke() != true) {
+                throw MacGatewayException.Forbidden("请在手机前台完成生物识别后批准")
+            }
+        }
+        return target.approvalMutex.withLock {
+            val (source, deviceId) = pairingMutex.withLock {
+                val paired = target.requireCurrentApprovalLocked(entry)
+                if (needsBiometric && !target.isForeground.value) {
+                    throw MacGatewayException.Forbidden("请在手机前台完成生物识别后批准")
+                }
+                paired to target._state.value.connection?.deviceId
+            }
+            val response = try {
+                source.resolvePendingApproval(
+                    id = entry.item.id,
+                    request = ApprovalResolveRequest(
+                        decision = normalized,
+                        answer = answer,
+                        reason = reason,
+                        actorDeviceId = deviceId,
+                    ),
+                    trustedForeground = needsBiometric,
+                )
+            } catch (auth: MacGatewayException.Unauthorized) {
+                target.forget(source, auth)
+                throw auth
+            } catch (missing: MacGatewayException.NotFound) {
+                pairingMutex.withLock { target.removeApprovalLocked(source, entry.item.id) }
+                throw missing
+            }
+            pairingMutex.withLock { target.removeApprovalLocked(source, entry.item.id) }
+            response
+        }
+    }
+
+    private fun removeApprovalLocked(source: MacGatewayClient, id: String) {
+        if (client !== source) return
+        _pendingApprovals.update { list -> list.filterNot { it.id == id } }
+        rebuildAggregatedWave2Inboxes()
+    }
+
+    suspend fun setDeviceContextSnapshotEnabled(enabled: Boolean) {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.ready.await()
+        cloud.deviceContextReporter?.setEnabled(enabled)
+    }
+
+    suspend fun reportDeviceContextSnapshot(
+        force: Boolean = false,
+        stateTransition: Boolean = false,
+    ): Boolean {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.ready.await()
+        return cloud.deviceContextReporter?.reportIfNeeded(force = force, stateTransition = stateTransition) ?: false
+    }
+
+    suspend fun refreshDeviceContextSnapshot(): DeviceContextSnapshotResponse? {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.ready.await()
+        return cloud.deviceContextReporter?.refreshSnapshot()
+    }
+
+    /** Triggers an incremental PersonalTodo sync against the paired cloud gateway. */
+    fun syncTodosWithCloud() {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.backgroundScope.launch {
+            cloud.ready.await()
+            cloud.todoSyncCoordinator?.syncTodos(PersonalTodoCloudSyncCoordinator.TRIGGER_MANUAL)
+        }
+    }
+
+    /**
+     * Runs a unified cross-device sync across Soul (`/v2/soul`), Memory (`/v2/memory/changes` and
+     * `/v2/memory/batch`), PersonalTodo (`/v2/todos`), and Rules (`/v2/rules`) on the Cloud slot
+     * and updates [crossDeviceSyncSummary] with a human-readable snapshot.
+     */
+    suspend fun syncAllCrossDeviceData(expectedGeneration: Long? = null): CrossDeviceSyncSummary {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        cloud.ready.await()
+        return cloud.crossDeviceSyncMutex.withLock {
+            val (activeClient, previous, memoryEnabled) = pairingMutex.withLock {
+                val snapshot = cloud._state.value
+                if (expectedGeneration != null && expectedGeneration != snapshot.generation) {
+                    return cloud._crossDeviceSyncSummary.value
+                }
+                val source = cloud.client ?: return CrossDeviceSyncSummary(lastError = "未连接到云端")
+                val previous = cloud._crossDeviceSyncSummary.value
+                cloud._crossDeviceSyncSummary.value = previous.copy(syncing = true, lastError = null)
+                Triple(source, previous, snapshot.cloudMemorySyncEnabled)
+            }
+
+            suspend fun attemptSync(sync: suspend () -> Boolean): Boolean = try {
+                sync()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+
+            try {
+                val soulOk = cloud.soulSyncCoordinator?.let {
+                    attemptSync { it.reconcile(AgentSoulCloudSyncCoordinator.TRIGGER_SYNC_ONCE, source = activeClient) != null }
+                }
+                val memoryOk = cloud.memorySyncCoordinator?.takeIf { memoryEnabled }?.let {
+                    attemptSync { it.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_MANUAL, source = activeClient) }
+                }
+                val todoOutcome = cloud.todoSyncCoordinator?.syncTodos(
+                    trigger = PersonalTodoCloudSyncCoordinator.TRIGGER_MANUAL,
+                    source = MacGatewayClientTodoSyncTransport(activeClient),
+                )
+                var rules: List<CloudDetailRule>? = null
+                var rulesOk: Boolean? = null
+                var rulesSupported = true
+                if (cloud.client === activeClient) {
+                    try {
+                        rules = activeClient.getRules().rules
+                        rulesOk = true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (auth: MacGatewayException.Unauthorized) {
+                        cloud.forget(activeClient, auth)
+                    } catch (_: MacGatewayException.NotFound) {
+                        rulesSupported = false
+                    } catch (server: MacGatewayException.Server) {
+                        if (server.statusCode == 501) rulesSupported = false else rulesOk = false
+                    } catch (_: Exception) {
+                        rulesOk = false
+                    }
+                }
+
+                val failures = buildList {
+                    if (soulOk == false) add("人设")
+                    if (memoryOk == false) add("记忆")
+                    if (todoOutcome?.synced == false && todoOutcome.supported) add("待办")
+                    if (rulesOk == false) add("规则")
+                }
+                pairingMutex.withLock {
+                    if (cloud.client !== activeClient) return CrossDeviceSyncSummary(lastError = "云端连接已变化")
+                    val summary = CrossDeviceSyncSummary(
+                        lastSyncAtMs = if (failures.isEmpty()) cloud.nowMs() else previous.lastSyncAtMs,
+                        soulSynced = soulOk,
+                        memorySynced = memoryOk,
+                        todoSynced = todoOutcome?.synced,
+                        todoSupported = todoOutcome?.supported ?: true,
+                        rulesSynced = rulesOk,
+                        rulesSupported = rulesSupported,
+                        rulesCount = rules?.size,
+                        activeRulesCount = rules?.count { it.status.equals("active", ignoreCase = true) },
+                        lastError = failures.takeIf { it.isNotEmpty() }?.joinToString("、", prefix = "未能同步", postfix = "，请稍后重试"),
+                    )
+                    cloud._crossDeviceSyncSummary.value = summary
+                    summary
+                }
+            } finally {
+                cloud._crossDeviceSyncSummary.update { if (cloud.client === activeClient) it.copy(syncing = false) else it }
+            }
+        }
+    }
+
+    /** Picks the preferred paired gateway slot for Conversation Handoff (prefers active remote slot, then Cloud, then Mac). */
+    fun preferredHandoffSlot(preferRole: GatewayEndpointRole? = null): MacGatewayRepository? =
+        if (preferRole != null) slot(preferRole).takeIf { it.state.value.connection != null } else preferredRelaySlot()
+
+    suspend fun createHandoff(
+        request: ConversationHandoffCreateRequest,
+        expectedGeneration: Long? = null,
+    ): ConversationHandoffItem {
+        val activeClient = requireClient(expectedGeneration)
+        return try {
+            activeClient.createHandoff(request)
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(activeClient, auth)
+            throw auth
+        }
+    }
+
+    suspend fun refreshLatestHandoffs(
+        sinceMs: Long? = null,
+        expectedGeneration: Long? = null,
+    ): List<ConversationHandoffItem> {
+        ready.await()
+        return handoffRefreshMutex.withLock {
+            val (source, connection) = pairingMutex.withLock {
+                if (expectedGeneration != null && expectedGeneration != _connectionGeneration.value) return _latestHandoffs.value
+                val paired = client ?: return emptyList()
+                paired to (_state.value.connection ?: return emptyList())
+            }
+            val response = try {
+                source.listLatestHandoffs(sinceMs)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (auth: MacGatewayException.Unauthorized) {
+                forget(source, auth)
+                return emptyList()
+            } catch (error: Exception) {
+                pairingMutex.withLock {
+                    if (client !== source) return emptyList()
+                    if (error is MacGatewayException.NotFound ||
+                        (error is MacGatewayException.Server && error.statusCode == 501)
+                    ) {
+                        _handoffSupported.value = false
+                        _latestHandoffs.value = emptyList()
+                    } else {
+                        _latestHandoffs.update { items -> items.filterNot { it.isExpiredAt(nowMs() + handoffClockOffsetMs) } }
+                    }
+                    rebuildAggregatedWave2Inboxes()
+                }
+                return _latestHandoffs.value
+            }
+
+            pairingMutex.withLock {
+                if (client !== source) return emptyList()
+                val now = nowMs()
+                val serverNow = response.serverTimeMs.takeIf { it > 0L } ?: now
+                handoffClockOffsetMs = serverNow - now
+                val dismissed = readHandoffDismissals(dataStore.data.first(), handoffDismissalsKey(connection), serverNow)
+                val filtered = response.items
+                    .filterNot { it.isExpiredAt(serverNow) || it.sourceDeviceId == connection.deviceId || it.id in dismissed }
+                    .sortedByDescending { it.createdAtMs }
+                _handoffSupported.value = true
+                _latestHandoffs.value = filtered
+                rebuildAggregatedWave2Inboxes()
+                filtered
+            }
+        }
+    }
+
+    suspend fun refreshAllLatestHandoffs(): List<CrossDeviceHandoffEntry> = coroutineScope {
+        val cloud = async { slot(GatewayEndpointRole.CLOUD).refreshLatestHandoffs() }
+        val mac = async { slot(GatewayEndpointRole.MAC).refreshLatestHandoffs() }
+        cloud.await()
+        mac.await()
+        crossDeviceHandoffs.value
+    }
+
+    /** Select the requested dialogue host before consuming the inbox item. */
+    suspend fun acceptHandoff(entry: CrossDeviceHandoffEntry): Boolean {
+        val source = slot(entry.slotRole)
+        source.ready.await()
+        if (pairingMutex.withLock { source.currentHandoffClientLocked(entry) } == null) return false
+        val host = when (entry.item.host) {
+            CrossDeviceWave2Contract.HANDOFF_HOST_CLOUD -> GatewayEndpointRole.CLOUD
+            CrossDeviceWave2Contract.HANDOFF_HOST_MAC -> GatewayEndpointRole.MAC
+            CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL -> null
+            else -> return false
+        }
+        val target = (host ?: _selectedDialogueRole.value)?.let(::slot)
+        if (target != null) {
+            val generation = if (target === source) entry.connectionGeneration else target.state.value.generation
+            if (!target.setCloudDialogueEnabled(host != null, generation)) return false
+        }
+        return dismissHandoff(entry) && _selectedDialogueRole.value == host
+    }
+
+    suspend fun dismissHandoff(entry: CrossDeviceHandoffEntry): Boolean {
+        val target = slot(entry.slotRole)
+        target.ready.await()
+        val source = pairingMutex.withLock {
+            val paired = target.currentHandoffClientLocked(entry) ?: return false
+            val connection = target._state.value.connection ?: return false
+            val key = target.handoffDismissalsKey(connection)
+            target.dataStore.edit { prefs ->
+                val now = target.nowMs() + target.handoffClockOffsetMs
+                val dismissed = target.readHandoffDismissals(prefs, key, now) +
+                    (entry.item.id to entry.item.expiresAtMs)
+                prefs[key] = JsonObject(dismissed.mapValues { JsonPrimitive(it.value) }).toString()
+            }
+            target._latestHandoffs.update { list -> list.filterNot { it.id == entry.item.id } }
+            target.rebuildAggregatedWave2Inboxes()
+            paired
+        }
+
+        try {
+            source.deleteHandoff(entry.item.id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            target.forget(source, auth)
+        } catch (_: Exception) {
+            // Keep the local receipt through the item's TTL if the remote delete could not commit.
+        }
+        return true
+    }
+
+    private fun currentHandoffClientLocked(entry: CrossDeviceHandoffEntry): MacGatewayClient? =
+        client?.takeIf {
+            entry.connectionGeneration == _connectionGeneration.value &&
+                entry.item in _latestHandoffs.value && !entry.item.isExpiredAt(nowMs() + handoffClockOffsetMs)
+        }
+
+    private fun handoffDismissalsKey(connection: MacGatewayConnection) =
+        stringPreferencesKey("${prefix}handoff_dismissed_${connection.gatewayId}:${connection.deviceId}")
+
+    private fun readHandoffDismissals(
+        prefs: Preferences,
+        key: Preferences.Key<String>,
+        serverNowMs: Long,
+    ): Map<String, Long> {
+        val raw = prefs[key] ?: return emptyMap()
+        val objectValue = runCatching { MacGatewayJson.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            ?: return emptyMap()
+        return objectValue.mapNotNull { (id, value) ->
+            (value as? JsonPrimitive)?.longOrNull?.takeIf { it > serverNowMs }?.let { id to it }
+        }.toMap()
+    }
+
+    // Both slots publish under the shared pairingMutex, including connection resets.
+    private fun rebuildAggregatedWave2Inboxes() {
+        val owner = root ?: this
+        val slots = if (root != null) listOf(owner, this)
+            else if (_state.value.loaded) listOf(this, slot(GatewayEndpointRole.MAC))
+            else listOf(this)
+
+        owner._crossDeviceApprovals.value = slots.flatMap { slot ->
+            val connection = slot._state.value.connection ?: return@flatMap emptyList()
+            val now = slot.nowMs() + slot.approvalClockOffsetMs
+            slot._pendingApprovals.value
+                .filterNot { it.isExpiredAt(now) }
+                .map { CrossDeviceApprovalEntry(slot.endpointRole, connection.name, it, slot._connectionGeneration.value) }
+        }.sortedByDescending { it.item.createdAtMs }
+
+        owner._crossDeviceHandoffs.value = slots.flatMap { slot ->
+            val connection = slot._state.value.connection ?: return@flatMap emptyList()
+            val now = slot.nowMs() + slot.handoffClockOffsetMs
+            slot._latestHandoffs.value
+                .filterNot { it.isExpiredAt(now) }
+                .map { CrossDeviceHandoffEntry(slot.endpointRole, connection.name, it, slot._connectionGeneration.value) }
+        }.sortedByDescending { it.item.createdAtMs }
+    }
+
+    private fun reconcileWave2ForegroundWatcher() {
+        synchronized(wave2ForegroundLock) {
+            val shouldRun = isForeground.value && _state.value.connection != null
+            if (!shouldRun) {
+                wave2ForegroundLoopJob?.cancel()
+                wave2ForegroundLoopJob = null
+                return
+            }
+            if (wave2ForegroundLoopJob?.isActive == true) return
+            wave2ForegroundLoopJob = backgroundScope.launch {
+                while (isActive && isForeground.value && _state.value.connection != null) {
+                    delay(WAVE2_FOREGROUND_POLL_INTERVAL_MS)
+                    if (!isForeground.value || _state.value.connection == null) break
+                    // Finish an in-flight PUT before a lifecycle transition issues its next PUT.
+                    withContext(NonCancellable) { deviceContextReporter?.reportIfNeeded() }
+                    refreshPendingApprovals()
+                    refreshLatestHandoffs()
+                }
+            }
+        }
     }
 
     suspend fun setCloudMessageReaction(
@@ -936,6 +1701,10 @@ class MacGatewayRepository(
                 serverMemoryRev = status.memoryRev,
                 source = client,
             )
+            backgroundScope.launch {
+                refreshPendingApprovals()
+                refreshLatestHandoffs()
+            }
         } catch (error: MacGatewayException.Unauthorized) {
             forget(client, error)
         } catch (error: MacGatewayException) {
@@ -1079,10 +1848,19 @@ class MacGatewayRepository(
     }
 
     internal fun onNetworkAvailableForMemorySync() {
-        val coordinator = memorySyncCoordinator ?: return
-        backgroundScope.launch {
-            ready.await()
-            coordinator.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
+        val coordinator = memorySyncCoordinator
+        if (coordinator != null) {
+            backgroundScope.launch {
+                ready.await()
+                coordinator.syncMemory(MemoryCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
+            }
+        }
+        val todos = todoSyncCoordinator
+        if (todos != null) {
+            backgroundScope.launch {
+                ready.await()
+                todos.syncTodos(PersonalTodoCloudSyncCoordinator.TRIGGER_NETWORK_RECOVERED)
+            }
         }
     }
 
@@ -1246,12 +2024,19 @@ class MacGatewayRepository(
             if (expectedGeneration != null && expectedGeneration != _connectionGeneration.value) {
                 throw MacGatewayException.Conflict("gateway_pairing_changed")
             }
-            client
+            client.also { deviceToolLoop?.detach() }
         }
         val acknowledged = try {
             client?.unpair()
             true
         } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                pairingMutex.withLock {
+                    if (client != null && this@MacGatewayRepository.client === client) {
+                        deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(client))
+                    }
+                }
+            }
             throw cancelled
         } catch (_: MacGatewayException) {
             false
@@ -1426,6 +2211,19 @@ class MacGatewayRepository(
         }
     }
 
+    private suspend fun activeTodoSyncTarget(): TodoSyncTarget? {
+        ready.await()
+        return pairingMutex.withLock {
+            val activeClient = client ?: return@withLock null
+            val connection = _state.value.connection ?: return@withLock null
+            TodoSyncTarget(
+                gatewayId = connection.gatewayId,
+                deviceId = connection.deviceId,
+                transport = MacGatewayClientTodoSyncTransport(activeClient),
+            )
+        }
+    }
+
     private suspend fun updateStateFor(source: MacGatewayClient, change: (State) -> State) {
         pairingMutex.withLock {
             if (client === source) _state.update(change)
@@ -1476,6 +2274,7 @@ class MacGatewayRepository(
         withContext(NonCancellable) {
             pairingMutex.withLock {
                 if (client !== expectedClient) return@withLock
+                deviceToolLoop?.detach()
                 val credential = storedCredential(dataStore.data.first())
                 dataStore.edit { clearPairing(it) }
                 cloudCoordinator.restore(enabled = false, connection = null, persisted = null) {
@@ -1487,6 +2286,16 @@ class MacGatewayRepository(
                     agentSoulStore?.bindActiveGateway(null)
                     soulSyncCoordinator?.resetConnectionSession()
                     memorySyncCoordinator?.resetConnectionSession()
+                    todoSyncCoordinator?.resetConnectionSession()
+                    deviceContextReporter?.resetConnectionSession()
+                    _pendingApprovals.value = emptyList()
+                    _approvalsSupported.value = true
+                    approvalClockOffsetMs = 0L
+                    _latestHandoffs.value = emptyList()
+                    _handoffSupported.value = true
+                    handoffClockOffsetMs = 0L
+                    _crossDeviceSyncSummary.value = CrossDeviceSyncSummary()
+                    rebuildAggregatedWave2Inboxes()
                     _state.value = State(loaded = true, generation = next, error = reason)
                     _cloudConfigurationState.value = CloudConfigurationUiState()
                     if (_selectedDialogueRole.value == endpointRole) _selectedDialogueRole.value = null
@@ -1494,6 +2303,7 @@ class MacGatewayRepository(
                 credential?.let { runCatching { tokenVault.delete(it) } }
             }
             pollWakeup.trySend(Unit)
+            reconcileWave2ForegroundWatcher()
             Unit
         }
 
@@ -1677,6 +2487,7 @@ class MacGatewayRepository(
     private companion object {
         const val TAG = "MacGateway"
         const val REASON_FOREGROUND = "foreground"
+        const val WAVE2_FOREGROUND_POLL_INTERVAL_MS = 60_000L
 
         fun resolveBackgroundDispatcher(appScope: CoroutineScope): CoroutineDispatcher {
             val interceptor = appScope.coroutineContext[ContinuationInterceptor]

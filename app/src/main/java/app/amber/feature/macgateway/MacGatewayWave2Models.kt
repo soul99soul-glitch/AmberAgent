@@ -1,0 +1,317 @@
+package app.amber.feature.macgateway
+
+import kotlinx.serialization.Serializable
+
+/**
+ * Locked cross-device Wave 2 wire contracts (#3 Approvals, #4 DeviceContextSnapshot,
+ * #5 Todo/Memory/Rules/Soul unified sync, #7 Conversation Handoff).
+ */
+object CrossDeviceWave2Contract {
+    const val PLATFORM_ANDROID = "android"
+
+    // #3 Approvals
+    const val APPROVAL_KIND_TOOL = "tool_approval"
+    const val APPROVAL_KIND_ASK_USER = "ask_user"
+    const val DECISION_APPROVE = "approve"
+    const val DECISION_DENY = "deny"
+    const val DECISION_ANSWER = "answer"
+    const val STATUS_APPROVED = "approved"
+    const val STATUS_DENIED = "denied"
+    const val STATUS_ANSWERED = "answered"
+    const val STATUS_ALREADY_RESOLVED = "already_resolved"
+
+    // #4 DeviceContextSnapshot
+    const val FOREGROUND_ACTIVE = "active"
+    const val FOREGROUND_BACKGROUND = "background"
+    const val FOREGROUND_LOCKED = "locked"
+    const val NETWORK_WIFI = "wifi"
+    const val NETWORK_CELLULAR = "cellular"
+    const val NETWORK_ETHERNET = "ethernet"
+    const val NETWORK_OFFLINE = "offline"
+    const val MIN_CONTEXT_UPLOAD_INTERVAL_MS = 60_000L
+
+    // #5 Todo Sync
+    const val TODO_STATUS_OPEN = "open"
+    const val TODO_STATUS_DONE = "done"
+    const val TODO_STATUS_ARCHIVED = "archived"
+
+    // #7 Conversation Handoff
+    const val HANDOFF_HOST_CLOUD = "cloud"
+    const val HANDOFF_HOST_MAC = "mac"
+    const val HANDOFF_HOST_LOCAL = "local"
+    const val HANDOFF_TTL_SECONDS = 900
+    const val MAX_HANDOFF_SUMMARY_CHARS = 600
+    const val MAX_HANDOFF_TITLE_CHARS = 120
+    const val MAX_HANDOFF_SNIPPETS = 6
+    const val MAX_HANDOFF_SNIPPET_CHARS = 400
+
+    val ALLOWED_DECISIONS: Set<String> = setOf(DECISION_APPROVE, DECISION_DENY, DECISION_ANSWER)
+    val ALLOWED_FOREGROUND_STATES: Set<String> = setOf(FOREGROUND_ACTIVE, FOREGROUND_BACKGROUND, FOREGROUND_LOCKED)
+    val ALLOWED_NETWORK_TYPES: Set<String> = setOf(NETWORK_WIFI, NETWORK_CELLULAR, NETWORK_ETHERNET, NETWORK_OFFLINE)
+    val ALLOWED_TODO_STATUSES: Set<String> = setOf(TODO_STATUS_OPEN, TODO_STATUS_DONE, TODO_STATUS_ARCHIVED)
+    val ALLOWED_HANDOFF_HOSTS: Set<String> = setOf(HANDOFF_HOST_CLOUD, HANDOFF_HOST_MAC, HANDOFF_HOST_LOCAL)
+
+    fun sanitizeActiveSummary(raw: String?): String? = raw?.trim()?.takeIf {
+        it in setOf("虚拟屏任务运行中", "正在使用 Amber", "设备已锁屏", "Amber 在后台待命")
+    }
+
+    fun normalizeNetworkType(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        NETWORK_WIFI -> NETWORK_WIFI
+        NETWORK_CELLULAR, "mobile", "lte", "5g", "4g" -> NETWORK_CELLULAR
+        NETWORK_ETHERNET -> NETWORK_ETHERNET
+        else -> NETWORK_OFFLINE
+    }
+
+    fun normalizeForegroundState(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        FOREGROUND_ACTIVE -> FOREGROUND_ACTIVE
+        FOREGROUND_LOCKED -> FOREGROUND_LOCKED
+        else -> FOREGROUND_BACKGROUND
+    }
+
+    fun normalizeHandoffHost(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        HANDOFF_HOST_CLOUD -> HANDOFF_HOST_CLOUD
+        HANDOFF_HOST_MAC -> HANDOFF_HOST_MAC
+        else -> HANDOFF_HOST_LOCAL
+    }
+
+    fun formatPlatformLabel(platform: String?): String = when (platform?.trim()?.lowercase()) {
+        "macos", "mac" -> "Mac"
+        "ios" -> "iPhone"
+        "android" -> "Android"
+        "harmony", "harmonyos" -> "鸿蒙"
+        "cloud" -> "云端"
+        else -> platform?.trim()?.takeIf { it.isNotEmpty() } ?: "其他设备"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #3 Approve Anywhere (`/v2/approvals/pending` & `/v2/approvals/{id}/resolve`)
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class PendingApprovalItem(
+    val id: String,
+    val kind: String = CrossDeviceWave2Contract.APPROVAL_KIND_TOOL,
+    val sessionId: String? = null,
+    val workItemId: String? = null,
+    val toolCallId: String = "",
+    val toolName: String = "",
+    val detail: String = "",
+    val highRisk: Boolean = false,
+    val riskLevel: String = "L3",
+    val requiresLocalApproval: Boolean = false,
+    val sourceDeviceId: String? = null,
+    val sourcePlatform: String? = null,
+    val question: String? = null,
+    val options: List<String>? = null,
+    val createdAtMs: Long = 0L,
+    val expiresAtMs: Long? = null,
+) {
+    val isAskUser: Boolean
+        get() = kind.equals(CrossDeviceWave2Contract.APPROVAL_KIND_ASK_USER, ignoreCase = true)
+
+    /**
+     * Local-only safety boundary: L3 or explicit `requiresLocalApproval` may NEVER be approved remotely
+     * (only denied or completed on the source device).
+     */
+    val mustApproveLocally: Boolean
+        get() = requiresLocalApproval || riskLevel.trim().uppercase() !in setOf("L1", "L2")
+
+    fun isExpiredAt(nowMs: Long): Boolean = expiresAtMs != null && expiresAtMs > 0L && nowMs >= expiresAtMs
+}
+
+@Serializable
+data class PendingApprovalsResponse(
+    val items: List<PendingApprovalItem> = emptyList(),
+    val serverTimeMs: Long = 0L,
+)
+
+@Serializable
+data class ApprovalResolveRequest(
+    val decision: String,
+    val answer: String? = null,
+    val reason: String? = null,
+    val actorDeviceId: String? = null,
+    val actorPlatform: String? = CrossDeviceWave2Contract.PLATFORM_ANDROID,
+)
+
+@Serializable
+data class ApprovalResolveResponse(
+    val resolved: Boolean,
+    val id: String,
+    val status: String,
+)
+
+data class CrossDeviceApprovalEntry(
+    val slotRole: GatewayEndpointRole,
+    val gatewayName: String,
+    val item: PendingApprovalItem,
+    val connectionGeneration: Long,
+) {
+    val key: String get() = "${slotRole.name}:$connectionGeneration:${item.id}"
+}
+
+// ---------------------------------------------------------------------------
+// #4 DeviceContextSnapshot (`/v2/device-context/snapshot`)
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class DeviceContextSnapshotUpload(
+    val capturedAtEpochMs: Long,
+    val platform: String = CrossDeviceWave2Contract.PLATFORM_ANDROID,
+    val foregroundState: String = CrossDeviceWave2Contract.FOREGROUND_ACTIVE,
+    val batteryPercent: Int? = null,
+    val charging: Boolean? = null,
+    val networkType: String = CrossDeviceWave2Contract.NETWORK_OFFLINE,
+    val lastActiveAtMs: Long? = null,
+    val activeSummary: String? = null,
+)
+
+@Serializable
+data class RemoteDevicePresenceSnapshot(
+    val deviceId: String? = null,
+    val deviceName: String? = null,
+    val platform: String? = null,
+    val foregroundState: String? = null,
+    val batteryPercent: Int? = null,
+    val charging: Boolean? = null,
+    val networkType: String? = null,
+    val lastActiveAtMs: Long? = null,
+    val activeSummary: String? = null,
+)
+
+@Serializable
+data class DeviceContextSnapshotResponse(
+    val status: String? = null,
+    val deviceId: String? = null,
+    val platform: String? = null,
+    val foregroundState: String? = null,
+    val batteryPercent: Int? = null,
+    val charging: Boolean? = null,
+    val networkType: String? = null,
+    val lastActiveAtMs: Long? = null,
+    val activeSummary: String? = null,
+    val capturedAtEpochMs: Long? = null,
+    val ttlSeconds: Long? = null,
+    val expiresAtEpochMs: Long? = null,
+    val devices: List<RemoteDevicePresenceSnapshot> = emptyList(),
+)
+
+// ---------------------------------------------------------------------------
+// #5 PersonalTodo Sync (`/v2/todos?since=<ms>` & `POST /v2/todos/batch`)
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class SyncTodoItem(
+    val id: String,
+    val title: String,
+    val notes: String? = null,
+    val status: String = CrossDeviceWave2Contract.TODO_STATUS_OPEN,
+    val dueAtMs: Long? = null,
+    val priority: Int? = null,
+    val sourceDeviceId: String? = null,
+    val updatedAtMs: Long = 0L,
+    val deletedAtMs: Long? = null,
+)
+
+@Serializable
+data class TodoSyncListResponse(
+    val items: List<SyncTodoItem> = emptyList(),
+    val serverTimeMs: Long = 0L,
+)
+
+@Serializable
+data class TodoSyncBatchRequest(
+    val items: List<SyncTodoItem>,
+)
+
+@Serializable
+data class TodoSyncBatchResponse(
+    val items: List<SyncTodoItem> = emptyList(),
+    val mergedCount: Int = 0,
+    val serverTimeMs: Long = 0L,
+)
+
+/**
+ * Human-readable unified sync status surfaced in "Amber 多终端".
+ */
+data class CrossDeviceSyncSummary(
+    val syncing: Boolean = false,
+    val lastSyncAtMs: Long? = null,
+    val soulSynced: Boolean? = null,
+    val memorySynced: Boolean? = null,
+    val todoSynced: Boolean? = null,
+    val todoSupported: Boolean = true,
+    val rulesSynced: Boolean? = null,
+    val rulesSupported: Boolean = true,
+    val rulesCount: Int? = null,
+    val activeRulesCount: Int? = null,
+    val lastError: String? = null,
+)
+
+// ---------------------------------------------------------------------------
+// #7 Conversation Handoff (`/v2/handoff`, `/v2/handoff/latest`, `/v2/handoff/{id}`)
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class HandoffMessageSnippet(
+    val role: String,
+    val text: String,
+)
+
+@Serializable
+data class ConversationHandoffCreateRequest(
+    val conversationId: String? = null,
+    val workItemId: String? = null,
+    val host: String = CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL,
+    val title: String? = null,
+    val summary: String,
+    val recentMessages: List<HandoffMessageSnippet>? = null,
+    val targetDeviceId: String? = null,
+    val targetPlatform: String? = null,
+)
+
+@Serializable
+data class ConversationHandoffItem(
+    val id: String,
+    val conversationId: String? = null,
+    val workItemId: String? = null,
+    val host: String = CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL,
+    val title: String? = null,
+    val summary: String = "",
+    val recentMessages: List<HandoffMessageSnippet> = emptyList(),
+    val sourceDeviceId: String = "",
+    val sourceDeviceName: String = "",
+    val sourcePlatform: String = "",
+    val targetDeviceId: String? = null,
+    val targetPlatform: String? = null,
+    val createdAtMs: Long,
+    val expiresAtMs: Long,
+) {
+    fun isExpiredAt(nowMs: Long): Boolean = nowMs >= expiresAtMs
+
+    fun sourceLabel(): String =
+        sourceDeviceName.trim().takeIf { it.isNotEmpty() }
+            ?: CrossDeviceWave2Contract.formatPlatformLabel(sourcePlatform)
+}
+
+@Serializable
+data class ConversationHandoffListResponse(
+    val items: List<ConversationHandoffItem> = emptyList(),
+    val serverTimeMs: Long = 0L,
+)
+
+@Serializable
+data class ConversationHandoffDeleteResponse(
+    val deleted: Boolean = true,
+    val id: String = "",
+)
+
+data class CrossDeviceHandoffEntry(
+    val slotRole: GatewayEndpointRole,
+    val gatewayName: String,
+    val item: ConversationHandoffItem,
+    val connectionGeneration: Long,
+) {
+    val key: String get() = "${slotRole.name}:$connectionGeneration:${item.id}"
+}

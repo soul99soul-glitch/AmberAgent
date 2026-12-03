@@ -81,6 +81,7 @@ data class PersonalAgentStage(
         onDismiss: () -> Unit,
         onToggleShelf: () -> Unit,
         onOpenAgentSoul: () -> Unit,
+        onHandoffConversation: (() -> Unit)?,
     ) -> Unit,
     val dialogueRole: GatewayEndpointRole? = null,
     val dialogueGeneration: Long? = null,

@@ -35,22 +35,23 @@ fun Context.readClipboardText(): String {
         getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
     val clip = clipboardManager.primaryClip ?: return ""
     val item = clip.getItemAt(0) ?: return ""
-    return item.text.toString()
+    return item.text?.toString().orEmpty()
 }
 
 
 /**
  * Write text into clipboard
  */
-fun Context.writeClipboardText(text: String) {
+fun Context.writeClipboardText(text: String): Boolean {
     val clipboardManager =
         getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-    runCatching {
+    return try {
         clipboardManager.setPrimaryClip(android.content.ClipData.newPlainText("text", text))
-        Log.i(TAG, "writeClipboardText: $text")
-    }.onFailure {
-        Log.e(TAG, "writeClipboardText: $text", it)
+        true
+    } catch (_: Exception) {
+        Log.w(TAG, "Clipboard write failed")
         Toast.makeText(this, "Failed to write text into clipboard", Toast.LENGTH_SHORT).show()
+        false
     }
 }
 

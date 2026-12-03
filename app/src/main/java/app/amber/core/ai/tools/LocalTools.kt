@@ -5,6 +5,7 @@ import app.amber.ai.core.Tool
 import app.amber.core.model.LocalToolOption
 import app.amber.feature.system.AgentPermissionBroker
 import app.amber.feature.tools.AgentCronTools
+import app.amber.feature.tools.AmberDropTools
 import app.amber.feature.tools.LocalHeartbeatTools
 import app.amber.feature.tools.ICloudDriveTools
 import app.amber.feature.tools.ExternalFileTools
@@ -48,6 +49,7 @@ class LocalTools(
     private val sshProfileTools: SshProfileTools,
     private val sshKeyTools: SshKeyTools,
     private val mediaBridgeTools: MediaBridgeTools,
+    private val amberDropTools: AmberDropTools? = null,
 ) {
     val javascriptTool by lazy { createJavascriptTool() }
 
@@ -160,6 +162,7 @@ class LocalTools(
         tools.add(agentPromptConfigTool)
 
         tools.addAll(mediaBridgeTools.getTools(conversationId))
+        amberDropTools?.let { tools.addAll(it.getTools(conversationId)) }
 
         imageGenerationTools.getTool(conversationId)?.let(tools::add)
 

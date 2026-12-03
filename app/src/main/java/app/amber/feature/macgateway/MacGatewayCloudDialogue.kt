@@ -9,8 +9,10 @@ import app.amber.ai.ui.MESSAGE_REACTION_ACTOR_USER
 import app.amber.ai.ui.MessageOriginRef
 import app.amber.ai.ui.MessageReactionState
 import app.amber.ai.ui.MessageReplyTo
+import app.amber.ai.ui.UIMessagePart
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,8 +44,14 @@ object CloudDialogueContract {
     const val FEATURES_HEADER = "X-Amber-Dialogue-Features"
     const val FEATURE_REPLY_REF_V1 = "reply-ref-v1"
     const val FEATURE_REACTION_V1 = "reaction-v1"
-    val CLIENT_SUPPORTED_FEATURES: Set<String> = setOf(FEATURE_REPLY_REF_V1, FEATURE_REACTION_V1)
-    const val CLIENT_SUPPORTED_FEATURES_HEADER = "$FEATURE_REPLY_REF_V1,$FEATURE_REACTION_V1"
+    const val FEATURE_ATTACHMENTS_V1 = "attachments-v1"
+    val CLIENT_SUPPORTED_FEATURES: Set<String> = setOf(
+        FEATURE_REPLY_REF_V1,
+        FEATURE_REACTION_V1,
+        FEATURE_ATTACHMENTS_V1,
+    )
+    const val CLIENT_SUPPORTED_FEATURES_HEADER =
+        "$FEATURE_REPLY_REF_V1,$FEATURE_REACTION_V1,$FEATURE_ATTACHMENTS_V1"
     const val CONVERSATION_HEADER = "X-Amber-Conversation-Id"
     private val REQUEST_ID_REGEX = Regex("^[A-Za-z0-9._:-]{1,128}$")
     const val MAX_TEXT_LENGTH = 24_000
@@ -290,6 +298,7 @@ data class CloudDialogueEvent(
     val emoji: String? = "",
     val createdAtMs: Long? = null,
     val updatedAtMs: Long? = null,
+    val attachments: List<DialogueAttachmentWire>? = null,
 ) {
     internal fun resolvedLedgerId(default: String = DEFAULT_CLOUD_ORIGIN_LEDGER_ID): String =
         originLedgerId?.trim()?.takeIf { it.isNotEmpty() }
@@ -360,6 +369,7 @@ data class CloudDialogueSubmission(
     val originRef: MessageOriginRef? = null,
     val replyTo: MessageReplyTo? = null,
     val finalReplyRef: MessageOriginRef? = null,
+    val hasAttachments: Boolean = false,
 )
 
 /**
@@ -427,6 +437,9 @@ data class CloudDialogueUiState(
 
     val supportsReaction: Boolean
         get() = negotiatedFeatures?.contains(CloudDialogueContract.FEATURE_REACTION_V1) == true
+
+    val supportsAttachments: Boolean
+        get() = negotiatedFeatures?.contains(CloudDialogueContract.FEATURE_ATTACHMENTS_V1) == true
     fun tasksForConversation(conversationId: String): List<CloudTaskSession> =
         tasks.filter { it.conversationId == conversationId }
 
@@ -472,6 +485,8 @@ class CloudDialogueCoordinator(
     private val onDiagnostic: (String) -> Unit = { message ->
         runCatching { android.util.Log.w("CloudDialogue", message) }
     },
+    private val loadAttachments: suspend (MacGatewayClient, String, String?, List<DialogueAttachmentWire>) -> List<UIMessagePart> =
+        { _, _, _, _ -> emptyList() },
 ) {
     private data class PendingPersist(
         val sessionEpoch: Long,
@@ -673,6 +688,8 @@ class CloudDialogueCoordinator(
         expectedConnectionGeneration: Long? = null,
         replyTo: MessageReplyTo? = null,
         voiceDelegationItemId: String? = null,
+        attachments: List<DialogueAttachmentWire> = emptyList(),
+        localParts: List<UIMessagePart>? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         if (replyTo != null) {
@@ -684,6 +701,14 @@ class CloudDialogueCoordinator(
         val generation = mutex.withLock { captureSendGenerationLocked(expectedConnectionGeneration) }
         val client = clientProvider() ?: throw MacGatewayException.Unreachable()
         if (replyTo != null) requireFeature(client, CloudDialogueContract.FEATURE_REPLY_REF_V1, generation)
+        if (attachments.isNotEmpty()) {
+            try {
+                client.requireDialogueAttachments(conversationId)
+            } catch (auth: MacGatewayException.Unauthorized) {
+                if (isGenerationCurrentFast(generation)) onUnauthorized(client)
+                throw auth
+            }
+        }
         val now = System.currentTimeMillis()
         val (initialSubmission, initialPending) = mutex.withLock {
             requireCurrentSession(generation)
@@ -702,6 +727,7 @@ class CloudDialogueCoordinator(
                 state = CloudInputDisposition.RECEIVED,
                 createdAtMs = now,
                 replyTo = effectiveReplyTo,
+                hasAttachments = attachments.isNotEmpty(),
             )).copy(
                 localEchoed = true,
                 updatedAtMs = now,
@@ -709,13 +735,14 @@ class CloudDialogueCoordinator(
                 replyTo = effectiveReplyTo,
             )
             val localMsgId = if (!echoed) {
-                richTimelineSink?.appendLocalUserMessageWithMeta(
+                richTimelineSink?.appendLocalUserMessageWithParts(
                     conversationId = conversationId,
                     text = text,
                     eventId = sub.eventId,
                     requestId = requestId,
                     voiceDelegationItemId = voiceDelegationItemId,
                     replyTo = effectiveReplyTo,
+                    parts = localParts,
                 ) ?: run {
                     timelineSink.appendLocalUserMessage(conversationId, text, sub.eventId, requestId)
                     requestId
@@ -740,6 +767,7 @@ class CloudDialogueCoordinator(
                 text = initialSubmission.text,
                 conversationId = conversationId,
                 replyTo = initialSubmission.replyTo?.toOriginRef(),
+                attachments = attachments,
             )
             client.negotiatedDialogueFeatures?.let { features ->
                 recordClientFeatures(client, features, generation)
@@ -758,6 +786,8 @@ class CloudDialogueCoordinator(
         requestId: String,
         expectedConnectionGeneration: Long? = null,
         replyTo: MessageReplyTo? = null,
+        attachments: List<DialogueAttachmentWire> = emptyList(),
+        localParts: List<UIMessagePart>? = null,
         onLocalEcho: () -> Unit = {},
     ): CloudDialogueSubmission {
         if (replyTo != null) {
@@ -769,6 +799,14 @@ class CloudDialogueCoordinator(
         val generation = mutex.withLock { captureSendGenerationLocked(expectedConnectionGeneration) }
         val client = clientProvider() ?: throw MacGatewayException.Unreachable()
         if (replyTo != null) requireFeature(client, CloudDialogueContract.FEATURE_REPLY_REF_V1, generation)
+        if (attachments.isNotEmpty()) {
+            try {
+                client.requireDialogueAttachments(conversationId)
+            } catch (auth: MacGatewayException.Unauthorized) {
+                if (isGenerationCurrentFast(generation)) onUnauthorized(client)
+                throw auth
+            }
+        }
         val now = System.currentTimeMillis()
         val (initialSubmission, initialPending) = mutex.withLock {
             requireCurrentSession(generation)
@@ -798,6 +836,7 @@ class CloudDialogueCoordinator(
                 state = CloudInputDisposition.RECEIVED,
                 createdAtMs = now,
                 replyTo = effectiveReplyTo,
+                hasAttachments = attachments.isNotEmpty(),
             )).copy(
                 localEchoed = true,
                 updatedAtMs = now,
@@ -805,12 +844,13 @@ class CloudDialogueCoordinator(
                 replyTo = effectiveReplyTo,
             )
             val localMsgId = if (!echoed) {
-                richTimelineSink?.appendLocalUserMessageWithMeta(
+                richTimelineSink?.appendLocalUserMessageWithParts(
                     conversationId = targetConv,
                     text = text,
                     eventId = sub.eventId,
                     requestId = requestId,
                     replyTo = effectiveReplyTo,
+                    parts = localParts,
                 ) ?: run {
                     timelineSink.appendLocalUserMessage(targetConv, text, sub.eventId, requestId)
                     requestId
@@ -839,6 +879,7 @@ class CloudDialogueCoordinator(
                 text = initialSubmission.text,
                 conversationId = initialSubmission.conversationId,
                 replyTo = initialSubmission.replyTo?.toOriginRef(),
+                attachments = attachments,
             )
             client.negotiatedDialogueFeatures?.let { features ->
                 recordClientFeatures(client, features, generation)
@@ -1103,6 +1144,7 @@ class CloudDialogueCoordinator(
             val original = messages.firstOrNull { workItemId in it.workItemIds }
                 ?: messages.singleOrNull { it.topicId == task.topicId }
                 ?: error("找不到原始任务指令，请在对话中重新发送")
+            check(!original.hasAttachments) { "请从对话中重新发送原消息和附件" }
             // A lost HTTP response or a second tap must replay the same server request.
             var pending: PendingPersist? = null
             val id = task.retryRequestId ?: requestId.also {
@@ -1198,6 +1240,7 @@ class CloudDialogueCoordinator(
                     acceptMessageReceipt(sub, receipt, pollGen)
                 }
             }
+            val attachments = loadPageAttachments(client, page.items, pollGen)
             val pageResult = mutex.withLock {
                 if (!isGenerationCurrentLocked(pollGen)) {
                     return@withLock PollPageResult(
@@ -1223,7 +1266,7 @@ class CloudDialogueCoordinator(
                         if (event.seq > lastAppliedSeq) lastAppliedSeq = event.seq
                         continue
                     }
-                    when (val outcome = applyEventLocked(event, pollGen)) {
+                    when (val outcome = applyEventLocked(event, pollGen, attachments[key].orEmpty())) {
                         ApplyEventOutcome.Applied -> {
                             seenEventIds.add(key)
                             if (event.seq > lastAppliedSeq) lastAppliedSeq = event.seq
@@ -1405,6 +1448,9 @@ class CloudDialogueCoordinator(
         val after = if (wantsReactions) minOf(privateAfter, reactionAfter) else privateAfter
         val page = client.events(after, limit = 100, conversationId = conversationId, scoped = true)
         val includesReactions = wantsReactions && client.supportsDialogueFeature(CloudDialogueContract.FEATURE_REACTION_V1)
+        val attachments = loadPageAttachments(
+            client, page.items.filter { it.privateAudienceOnly && it.conversationId == conversationId && it.seq > privateAfter }, generation,
+        )
         val pending = mutex.withLock {
             if (!isGenerationCurrentLocked(generation) || activeConversationId != conversationId ||
                 (privateCursors[conversationId] ?: 0L) != privateAfter ||
@@ -1420,7 +1466,7 @@ class CloudDialogueCoordinator(
                 } else if (!event.privateAudienceOnly || event.seq <= privateAfter) continue
                 val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
                 if (key in seenEventIds) continue
-                val applied = if (reaction) handleReactionEventLocked(event, animate = false) else applyEventLocked(event, generation)
+                val applied = if (reaction) handleReactionEventLocked(event, animate = false) else applyEventLocked(event, generation, attachments[key].orEmpty())
                 when (applied) {
                     ApplyEventOutcome.StaleGeneration -> return
                     is ApplyEventOutcome.ProactivePersistFailed -> throw applied.error
@@ -1434,6 +1480,32 @@ class CloudDialogueCoordinator(
             snapshot
         }
         commitPersist(pending, immediate = true)
+    }
+
+    private suspend fun loadPageAttachments(
+        client: MacGatewayClient,
+        events: List<CloudDialogueEvent>,
+        generation: PollGeneration,
+    ): Map<String, List<UIMessagePart>> {
+        val pending = mutex.withLock {
+            if (!isGenerationCurrentLocked(generation)) return emptyMap()
+            events.filter { event ->
+                val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
+                !event.attachments.isNullOrEmpty() &&
+                    (event.kind == "user_message" || event.kind == "followup") &&
+                    event.conversationId != null && key !in seenEventIds && key !in localEchoedEventIds &&
+                    causalSubmissionLocked(event) == null
+            }
+        }
+        return pending.associate { event ->
+            requireCurrentSession(generation)
+            val key = eventKey(event.resolvedLedgerId(defaultOriginLedgerId), event.id)
+            val conversationId = requireNotNull(event.conversationId)
+            val parts = if (runCatching { Uuid.parse(conversationId) }.isSuccess) {
+                loadAttachments(client, conversationId, generation.gatewayId, event.attachments.orEmpty())
+            } else emptyList()
+            key to parts
+        }
     }
 
     private fun CloudDialogueSubmission.withReceipt(receipt: CloudDialogueReceipt): CloudDialogueSubmission {
@@ -1455,6 +1527,7 @@ class CloudDialogueCoordinator(
     private suspend fun applyEventLocked(
         event: CloudDialogueEvent,
         pollGen: PollGeneration,
+        attachments: List<UIMessagePart>,
     ): ApplyEventOutcome {
         // Intercept proactive_message before any causal submission, conversation resolution,
         // topic mapping, timeline sink, receipt consumption, waiting state, or soul handling.
@@ -1502,16 +1575,21 @@ class CloudDialogueCoordinator(
                         replyTo = mergedReplyTo,
                         foldedReactions = foldedReactionMapForTargetLocked(originRef),
                     )
-                } else if (eventKey(resolvedLedger, event.id) !in localEchoedEventIds && resolvedConvId != null && event.text.isNotBlank()) {
+                } else if (eventKey(resolvedLedger, event.id) !in localEchoedEventIds && resolvedConvId != null &&
+                    (event.text.isNotBlank() || attachments.isNotEmpty())
+                ) {
                     localEchoedEventIds.add(eventKey(resolvedLedger, event.id))
                     val originRef = provenConversation?.let { MessageOriginRef(it, resolvedLedger, event.id) }
-                    richTimelineSink?.appendUserMessageWithMeta(
+                    richTimelineSink?.appendUserMessageWithParts(
                         conversationId = resolvedConvId,
                         text = event.text,
                         eventId = event.id,
                         originRef = originRef,
                         replyTo = resolvedReplyTo,
                         initialReactions = foldedReactionMapForTargetLocked(originRef),
+                        parts = attachments.takeIf { it.isNotEmpty() }?.let {
+                            listOfNotNull(event.text.takeIf(String::isNotBlank)?.let { text -> UIMessagePart.Text(text) }) + it
+                        },
                     ) ?: timelineSink.appendUserMessage(resolvedConvId, event.text, event.id)
                 }
             }

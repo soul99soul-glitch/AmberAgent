@@ -100,6 +100,16 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
         initialReactions: Map<String, MessageReactionState> = emptyMap(),
     )
 
+    suspend fun appendUserMessageWithParts(
+        conversationId: String,
+        text: String,
+        eventId: String?,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+        initialReactions: Map<String, MessageReactionState>,
+        parts: List<UIMessagePart>?,
+    ) = appendUserMessageWithMeta(conversationId, text, eventId, originRef, replyTo, initialReactions)
+
     suspend fun appendLocalUserMessageWithMeta(
         conversationId: String,
         text: String,
@@ -109,6 +119,25 @@ interface RichCloudDialogueTimelineSink : CloudDialogueTimelineSink {
         replyTo: MessageReplyTo? = null,
         voiceDelegationItemId: String? = null,
     ): String
+
+    suspend fun appendLocalUserMessageWithParts(
+        conversationId: String,
+        text: String,
+        eventId: String?,
+        requestId: String,
+        originRef: MessageOriginRef? = null,
+        replyTo: MessageReplyTo? = null,
+        voiceDelegationItemId: String? = null,
+        parts: List<UIMessagePart>? = null,
+    ): String = appendLocalUserMessageWithMeta(
+        conversationId = conversationId,
+        text = text,
+        eventId = eventId,
+        requestId = requestId,
+        originRef = originRef,
+        replyTo = replyTo,
+        voiceDelegationItemId = voiceDelegationItemId,
+    )
 
     suspend fun appendAssistantReplyWithMeta(
         conversationId: String,
@@ -199,6 +228,16 @@ class ConversationStoreCloudDialogueSink(
         originRef: MessageOriginRef?,
         replyTo: MessageReplyTo?,
         initialReactions: Map<String, MessageReactionState>,
+    ) = appendUserMessageWithParts(conversationId, text, eventId, originRef, replyTo, initialReactions, null)
+
+    override suspend fun appendUserMessageWithParts(
+        conversationId: String,
+        text: String,
+        eventId: String?,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+        initialReactions: Map<String, MessageReactionState>,
+        parts: List<UIMessagePart>?,
     ) {
         val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
         val messageId = deterministicEventMessageId("user", eventId, originRef?.originLedgerId)
@@ -209,6 +248,7 @@ class ConversationStoreCloudDialogueSink(
             originRef = originRef,
             replyTo = replyTo,
             initialReactions = initialReactions,
+            parts = parts,
         )
     }
 
@@ -224,6 +264,26 @@ class ConversationStoreCloudDialogueSink(
         originRef: MessageOriginRef?,
         replyTo: MessageReplyTo?,
         voiceDelegationItemId: String?,
+    ): String = appendLocalUserMessageWithParts(
+        conversationId = conversationId,
+        text = text,
+        eventId = eventId,
+        requestId = requestId,
+        originRef = originRef,
+        replyTo = replyTo,
+        voiceDelegationItemId = voiceDelegationItemId,
+        parts = null,
+    )
+
+    override suspend fun appendLocalUserMessageWithParts(
+        conversationId: String,
+        text: String,
+        eventId: String?,
+        requestId: String,
+        originRef: MessageOriginRef?,
+        replyTo: MessageReplyTo?,
+        voiceDelegationItemId: String?,
+        parts: List<UIMessagePart>?,
     ): String {
         val messageId = runCatching { Uuid.parse(requestId) }.getOrElse {
             deterministicEventMessageId("local-user", requestId.ifBlank { eventId }, originRef?.originLedgerId)
@@ -237,6 +297,7 @@ class ConversationStoreCloudDialogueSink(
                 originRef = originRef,
                 voiceDelegationItemId = voiceDelegationItemId,
                 replyTo = replyTo,
+                parts = parts,
             ),
         ) {
             "The conversation changed before the message could be saved."
@@ -252,11 +313,13 @@ class ConversationStoreCloudDialogueSink(
         replyTo: MessageReplyTo? = null,
         initialReactions: Map<String, MessageReactionState> = emptyMap(),
         voiceDelegationItemId: String? = null,
+        parts: List<UIMessagePart>? = null,
     ): Boolean {
+        val effectiveParts = parts?.takeIf { it.isNotEmpty() } ?: listOf(UIMessagePart.Text(text))
         val node = UIMessage(
             id = messageId,
             role = MessageRole.USER,
-            parts = listOf(UIMessagePart.Text(text)),
+            parts = effectiveParts,
             annotations = hostSourceAnnotations + listOfNotNull(voiceDelegationItemId?.let { UIMessageAnnotation.VoiceDelegation(it) }),
             originGatewayId = gatewayId,
             originRef = originRef,

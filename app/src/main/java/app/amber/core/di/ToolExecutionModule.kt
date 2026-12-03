@@ -3,6 +3,7 @@ package app.amber.core.di
 import android.content.Context
 import app.amber.core.ai.tools.LocalTools
 import app.amber.core.ai.tools.ImageGenerationLocalTools
+import app.amber.feature.tools.AmberDropTools
 import app.amber.feature.tools.MediaBridgeTools
 import app.amber.feature.tools.SshKeyTools
 import app.amber.feature.tools.SshProfileTools
@@ -40,6 +41,15 @@ val toolExecutionModule = module {
             activityStore = get(),
         )
     }
+    single {
+        AmberDropTools(
+            context = get(),
+            macGatewayRepository = get(),
+            workspaceManager = get(),
+            filesManager = get(),
+            activityStore = get(),
+        )
+    }
 
     single {
         LocalTools(
@@ -65,6 +75,7 @@ val toolExecutionModule = module {
             sshProfileTools = get(),
             sshKeyTools = get(),
             mediaBridgeTools = get(),
+            amberDropTools = get(),
         )
     }
 

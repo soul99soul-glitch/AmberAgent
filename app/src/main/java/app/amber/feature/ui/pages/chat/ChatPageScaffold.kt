@@ -4,6 +4,7 @@ import app.amber.feature.ui.utils.AmberTraceSection
 import app.amber.feature.ui.utils.ChatPerfCommandBridge
 import app.amber.feature.ui.utils.ChatPerfTrace
 import app.amber.feature.ui.utils.amberTraceMeasure
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -53,6 +54,7 @@ import androidx.compose.ui.res.stringResource
 import java.util.concurrent.atomic.AtomicLong
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.fragment.app.FragmentActivity
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -74,6 +76,10 @@ import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.ModelType
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.feature.macgateway.CloudDialogueAttachmentUploader
+import app.amber.feature.macgateway.CrossDeviceWave2Contract
+import app.amber.feature.macgateway.MacGatewayException
+import app.amber.feature.macgateway.PreparedCloudDialoguePayload
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.runtime.AgentToolActivityStore
@@ -102,6 +108,8 @@ import app.amber.agent.Screen
 import app.amber.feature.ui.context.LocalToaster
 import app.amber.feature.ui.context.Navigator
 import app.amber.feature.ui.hooks.ChatInputState
+import app.amber.feature.ui.pages.setting.describe
+import app.amber.feature.ui.pages.setting.verifyGatewayApproval
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
@@ -141,6 +149,7 @@ internal fun ChatPageScaffold(
 ) {
     val toaster = LocalToaster.current
     val context = LocalContext.current
+    val activity = LocalActivity.current as? FragmentActivity
     val resourceContext = context
     val localeTag = resourceContext.resources.configuration.locales.toLanguageTags()
     var previewMode by rememberSaveable { mutableStateOf(false) }
@@ -323,11 +332,10 @@ internal fun ChatPageScaffold(
             }
             val replyToPayload = activeReplyDraft?.replyTo
             if (remoteGateway != null) {
-                val text = parts
-                    .filterIsInstance<UIMessagePart.Text>()
-                    .joinToString("\n") { it.text }
-                    .trim()
-                if (text.isEmpty() || !remoteGateway.state.value.isCloudDialogueActive ||
+                val rawText = CloudDialogueAttachmentUploader.extractRawText(parts)
+                val hasAttachments = CloudDialogueAttachmentUploader.hasMediaAttachments(parts)
+                if ((rawText.isEmpty() && !hasAttachments) ||
+                    !remoteGateway.state.value.isCloudDialogueActive ||
                     composerGeneration != remoteGateway.connectionGeneration.value
                 ) {
                     null
@@ -338,30 +346,58 @@ internal fun ChatPageScaffold(
                     cloudScope.launch {
                         try {
                             if (dialogueRole != macGatewayRepository.selectedDialogueRole.value) return@launch
+                            val prepared = if (hasAttachments) {
+                                CloudDialogueAttachmentUploader.prepare(
+                                    context = context,
+                                    conversationId = conversationIdString,
+                                    parts = parts,
+                                    gateway = remoteGateway,
+                                    expectedGeneration = composerGeneration,
+                                )
+                            } else {
+                                PreparedCloudDialoguePayload(
+                                    effectiveText = rawText,
+                                    attachments = emptyList(),
+                                    localParts = parts,
+                                )
+                            }
+                            if (dialogueRole != macGatewayRepository.selectedDialogueRole.value) return@launch
                             if (followupTarget != null) {
                                 remoteGateway.sendCloudFollowup(
                                     conversationId = conversationIdString,
                                     workItemId = followupTarget.workItemId,
-                                    text = text,
+                                    text = prepared.effectiveText,
                                     requestId = messageId.toString(),
                                     replyTo = replyToPayload,
                                     expectedConnectionGeneration = composerGeneration,
+                                    attachments = prepared.attachments,
+                                    localParts = prepared.localParts.takeIf { hasAttachments },
                                     onLocalEcho = { admitted.complete(true) },
                                 )
                             } else {
                                 remoteGateway.sendCloudMessage(
                                     conversationId = conversationIdString,
-                                    text = text,
+                                    text = prepared.effectiveText,
                                     requestId = messageId.toString(),
                                     replyTo = replyToPayload,
                                     expectedConnectionGeneration = composerGeneration,
+                                    attachments = prepared.attachments,
+                                    localParts = prepared.localParts.takeIf { hasAttachments },
                                     onLocalEcho = { admitted.complete(true) },
                                 )
                             }
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
-                        } catch (_: Exception) {
-                            toaster.show(context.getString(app.amber.agent.R.string.error_title_send_message), type = ToastType.Error)
+                        } catch (error: Exception) {
+                            val fallback = context.getString(app.amber.agent.R.string.error_title_send_message)
+                            val message = when {
+                                !hasAttachments -> fallback
+                                error is MacGatewayException.Server && error.message == "dialogue_attachments_unavailable" ->
+                                    "当前对话主机还不支持附件"
+                                error is IllegalArgumentException -> error.message ?: fallback
+                                else -> "附件发送失败，请重试"
+                            }
+                            toaster.show(message, type = ToastType.Error)
                         }
                     }.invokeOnCompletion { admitted.complete(false) }
                     admitted
@@ -420,6 +456,9 @@ internal fun ChatPageScaffold(
     }
     val cloudGatewayState by cloudSlot.state.collectAsStateWithLifecycle()
     val cloudConfigState by cloudSlot.cloudConfigurationState.collectAsStateWithLifecycle()
+    val crossDeviceApprovals by macGatewayRepository.crossDeviceApprovals.collectAsStateWithLifecycle()
+    val crossDeviceHandoffs by macGatewayRepository.crossDeviceHandoffs.collectAsStateWithLifecycle()
+    var wave2OverlayBusy by remember { mutableStateOf(false) }
     val isCloudHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.CLOUD
     val isMacHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.MAC
     val effectiveModelDialogueRole = dialogueRole.takeUnless { inputState.isEditing() }
@@ -963,6 +1002,87 @@ internal fun ChatPageScaffold(
                             modifier = Modifier.align(Alignment.TopCenter),
                         )
 
+                        CrossDeviceWave2ChatOverlay(
+                            visible = !recapOpen && !shelfOpen && !modeOverlayOpen,
+                            approval = crossDeviceApprovals.firstOrNull(),
+                            handoff = crossDeviceHandoffs.firstOrNull(),
+                            busy = wave2OverlayBusy,
+                            onResolveApproval = { entry, decision, answer ->
+                                if (wave2OverlayBusy) return@CrossDeviceWave2ChatOverlay
+                                wave2OverlayBusy = true
+                                cloudScope.launch {
+                                    try {
+                                        val response = macGatewayRepository.resolveCrossDeviceApproval(
+                                            entry = entry,
+                                            decision = decision,
+                                            answer = answer,
+                                            reason = if (decision == CrossDeviceWave2Contract.DECISION_DENY) "用户在手机上拒绝" else null,
+                                            verifyForeground = activity?.let { host ->
+                                                { host.verifyGatewayApproval(entry.item.riskLevel, entry.item.toolName) }
+                                            },
+                                        )
+                                        val msg = when (response.status) {
+                                            CrossDeviceWave2Contract.STATUS_APPROVED -> "已批准跨端操作"
+                                            CrossDeviceWave2Contract.STATUS_ANSWERED -> "已提交你的回答"
+                                            CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED -> "这项确认已在其他设备处理"
+                                            else -> "已拒绝该操作"
+                                        }
+                                        toaster.show(msg)
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (error: Exception) {
+                                        toaster.show(error.describe(context), type = ToastType.Error)
+                                    } finally {
+                                        wave2OverlayBusy = false
+                                    }
+                                }
+                            },
+                            onContinueHandoff = { entry ->
+                                if (wave2OverlayBusy) return@CrossDeviceWave2ChatOverlay
+                                wave2OverlayBusy = true
+                                cloudScope.launch {
+                                    try {
+                                        if (!macGatewayRepository.acceptHandoff(entry)) {
+                                            toaster.show("接力已失效或对话主机未连接", type = ToastType.Error)
+                                            return@launch
+                                        }
+                                        val route = handoffChatRoute(entry)
+                                        if (route.id == conversation.id.toString() && !inputState.isEditing()) {
+                                            inputState.setMessageText(formatHandoffContinuationPrompt(entry))
+                                            suggestionFillPulseKey += 1
+                                        } else {
+                                            navController.navigate(route) { launchSingleTop = true }
+                                        }
+                                        toaster.show("已接续来自 ${entry.item.sourceLabel()} 的对话")
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        toaster.show("接续对话失败，请重试", type = ToastType.Error)
+                                    } finally {
+                                        wave2OverlayBusy = false
+                                    }
+                                }
+                            },
+                            onDismissHandoff = { entry ->
+                                if (wave2OverlayBusy) return@CrossDeviceWave2ChatOverlay
+                                wave2OverlayBusy = true
+                                cloudScope.launch {
+                                    try {
+                                        macGatewayRepository.dismissHandoff(entry)
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        toaster.show("关闭接力失败，请重试", type = ToastType.Error)
+                                    } finally {
+                                        wave2OverlayBusy = false
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = floatingTopInset),
+                        )
+
                         ChatRecapPanelHost(
                             conversationFlow = vm.conversation,
                             recapStateFlow = vm.recapState,
@@ -1172,6 +1292,33 @@ internal fun ChatPageScaffold(
                     closeHeaderPanels()
                     agentSoulSheetOpen = true
                 },
+                if (macGatewayRepository.preferredHandoffSlot(dialogueRole) != null) {
+                    {
+                        workspaceSheetOpen = false
+                        val handoffSlot = macGatewayRepository.preferredHandoffSlot(dialogueRole)
+                        if (handoffSlot == null) {
+                            toaster.show("请先在「Amber 多终端」中配对设备", type = ToastType.Error)
+                        } else {
+                            val generation = composerGeneration ?: handoffSlot.connectionGeneration.value
+                            cloudScope.launch {
+                                try {
+                                    val req = buildConversationHandoffRequest(
+                                        conversation = vm.conversation.value,
+                                        dialogueRole = dialogueRole,
+                                    )
+                                    handoffSlot.createHandoff(req, expectedGeneration = generation)
+                                    toaster.show("已发往其他设备，可在 Mac 或其他端一键继续")
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (_: MacGatewayException.NotFound) {
+                                    toaster.show("当前连接的服务端暂未开启对话接力", type = ToastType.Error)
+                                } catch (_: Exception) {
+                                    toaster.show("发起对话接力失败，请稍后重试", type = ToastType.Error)
+                                }
+                            }
+                        }
+                    }
+                } else null,
             )
 
             if (voiceCallState.phase.isActive &&

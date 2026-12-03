@@ -2,6 +2,8 @@ package app.amber.feature.voice
 
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.service.describeToolActivityNaturally
+import app.amber.feature.macgateway.CrossDeviceWave2Contract
+import app.amber.feature.macgateway.PendingApprovalItem
 import app.amber.feature.runtime.AgentLiveStatusNotifier
 import app.amber.feature.tools.ToolRisk
 import app.amber.feature.tools.capabilityForTool
@@ -154,6 +156,102 @@ object VoiceInteractiveDecisionMatcher {
             isHighRisk = isHighRiskTool(tool.toolName, tool.input) ||
                 AgentLiveStatusNotifier.requiresInAppApprovalOnly(tool),
         )
+    }
+
+    /**
+     * Maps a cross-device [PendingApprovalItem] (`/v2/approvals/pending`) into a [PendingVoiceInteraction]
+     * for spoken announcements and safe hands-free voice decisions.
+     */
+    fun extractPendingCrossDeviceInteraction(item: PendingApprovalItem): PendingVoiceInteraction {
+        val sourceLabel = CrossDeviceWave2Contract.formatPlatformLabel(item.sourcePlatform)
+        if (item.isAskUser && !item.mustApproveLocally) {
+            val questionText = item.question?.trim()?.takeIf { it.isNotEmpty() }
+                ?: item.detail.trim().takeIf { it.isNotEmpty() }
+                ?: "${sourceLabel}有提问需要你回答"
+            val opts = item.options.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+            return PendingVoiceInteraction.AskUser(
+                toolCallId = item.id,
+                questions = listOf(
+                    VoiceAskUserQuestion(
+                        id = item.id,
+                        question = questionText,
+                        options = opts,
+                        selectionType = if (opts.isEmpty()) "text" else "single",
+                    ),
+                ),
+            )
+        }
+        val baseTitle = item.detail.trim().takeIf { it.isNotEmpty() }
+            ?: runCatching {
+                describeToolActivityNaturally(item.toolName, "", isPendingApproval = false)
+            }.getOrNull()?.trim().orEmpty().ifEmpty { item.toolName.ifBlank { "跨端操作" } }
+        return PendingVoiceInteraction.ToolApproval(
+            toolCallId = item.id,
+            toolName = item.toolName,
+            naturalTitle = "${sourceLabel}上的${baseTitle.take(40)}",
+            isHighRisk = item.highRisk || item.mustApproveLocally || isHighRiskTool(item.toolName, item.detail),
+        )
+    }
+
+    fun formatCrossDeviceAnnouncement(
+        item: PendingApprovalItem,
+        interaction: PendingVoiceInteraction,
+    ): String {
+        if (item.mustApproveLocally && interaction is PendingVoiceInteraction.ToolApproval) {
+            return "【跨端高风险待确认】${interaction.naturalTitle} 需要你在原设备亲自确认。请简短提醒用户前往原设备确认，或者直接说「取消」来拒绝。"
+        }
+        if (item.highRisk && interaction is PendingVoiceInteraction.ToolApproval) {
+            return "【跨端高风险待确认】${interaction.naturalTitle} 需要在手机前台完成生物识别后批准。用户也可以说「取消」来拒绝。"
+        }
+        return formatAnnouncement(interaction)
+    }
+
+    /**
+     * Matches a voice utterance against a cross-device [PendingApprovalItem].
+     * Strictly enforces `mustApproveLocally` (`requiresLocalApproval` or `L3`): voice can NEVER approve it,
+     * only deny it or remind the user to confirm on the originating device.
+     */
+    fun matchCrossDevice(
+        utterance: String,
+        item: PendingApprovalItem,
+        highRiskPromptedIds: Set<String> = emptySet(),
+    ): VoiceDecisionMatch {
+        val interaction = extractPendingCrossDeviceInteraction(item)
+        val matched = match(utterance, interaction, highRiskPromptedIds)
+        if (item.mustApproveLocally) {
+            return when (matched) {
+                is VoiceDecisionMatch.Deny -> matched
+                is VoiceDecisionMatch.Approve,
+                is VoiceDecisionMatch.RequireExplicitConfirm -> VoiceDecisionMatch.RequireExplicitConfirm(
+                    toolCallId = item.id,
+                    prompt = "「${(interaction as? PendingVoiceInteraction.ToolApproval)?.naturalTitle ?: item.toolName}」属于高风险操作，必须在原设备上亲自确认；如果要拒绝，可以直接说「取消」。",
+                )
+                else -> VoiceDecisionMatch.Unmatched
+            }
+        }
+        if (item.highRisk && (matched is VoiceDecisionMatch.Approve || matched is VoiceDecisionMatch.RequireExplicitConfirm)) {
+            return VoiceDecisionMatch.RequireExplicitConfirm(
+                toolCallId = item.id,
+                prompt = "请在手机屏幕上完成生物识别后批准。你也可以说「取消」来拒绝。",
+            )
+        }
+        return matched
+    }
+
+    /** Extracts a clean plain-text answer from [VoiceDecisionMatch.AnswerAskUser.answerJson] for `/v2/approvals/{id}/resolve`. */
+    fun extractPlainAnswerText(answerJson: String): String {
+        val trimmed = answerJson.trim()
+        if (trimmed.isEmpty()) return ""
+        return runCatching {
+            val root = json.parseToJsonElement(trimmed).jsonObject
+            val answers = root["answers"]?.jsonObject ?: return@runCatching trimmed
+            answers.values.firstOrNull()?.let { el ->
+                when (el) {
+                    is JsonPrimitive -> el.contentOrNull
+                    else -> el.jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }.joinToString("、")
+                }
+            } ?: trimmed
+        }.getOrDefault(trimmed)
     }
 
     fun isHighRiskTool(toolName: String, input: String = ""): Boolean {

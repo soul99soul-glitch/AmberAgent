@@ -83,15 +83,36 @@ val appModule = module {
     }
 
     single {
-        val receipts = get<ProactiveDeliveryReceipts>()
-        MacGatewayRepository(
+        app.amber.feature.tools.VirtualScreenRemoteBridge(
             context = get(),
+            screenAutomationTools = get(),
+            settingsStore = getOrNull(),
+            probeStore = getOrNull(),
+        )
+    }
+
+    single {
+        val receipts = get<ProactiveDeliveryReceipts>()
+        val context: Context = get()
+        val delegate = app.amber.feature.macgateway.SystemAndroidDeviceToolDelegate(
+            context = context,
+            mediaResolver = app.amber.feature.tools.SafeMediaSourceResolver(
+                context = context,
+                workspaceManager = null,
+            ),
+            virtualScreenBridgeProvider = { getOrNull<app.amber.feature.tools.VirtualScreenRemoteBridge>() },
+        )
+        MacGatewayRepository(
+            context = context,
             appScope = get<AppScope>(),
             timelineSink = ConversationStoreCloudDialogueSink(get()),
             agentSoulStore = get<AgentSoulStore>(),
             memoryRepository = get<MemoryRepository>(),
             secretStore = get<SecretStore>(),
             onProactiveCard = receipts::insertEvent,
+            deviceToolDelegate = delegate,
+            filesManager = get(),
+            personalTodoStore = get(),
         )
     }
 

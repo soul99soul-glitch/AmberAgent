@@ -866,6 +866,43 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
         }
     }
 
+    @Test
+    fun pairedDeviceAttachmentIsProjectedOnceAlongsideItsUserMessage() = runBlocking {
+        val conversationId = Uuid.random().toString()
+        val image = UIMessagePart.Image("file:///saved-received-image.png")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v2/dialogue/events") { exchange ->
+            val body = """
+                {"items":[{"seq":1,"id":"paired-image","kind":"user_message","conversationId":"$conversationId",
+                "text":"看图","attachments":[{"relayId":"relay-photo","mimeType":"image/png"}]}],"nextCursor":1}
+            """.trimIndent().toByteArray()
+            exchange.responseHeaders.add(CloudDialogueContract.FEATURES_HEADER, "attachments-v1")
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val client = MacGatewayClient(listOf("127.0.0.1"), server.address.port, "fp", "tok", scheme = "http")
+            val sink = InMemoryM3TimelineSink()
+            val loadedRelayIds = mutableListOf<String?>()
+            val coordinator = CloudDialogueCoordinator(
+                clientProvider = { client },
+                timelineSink = sink,
+                persistState = {},
+                loadAttachments = { _, _, _, attachments ->
+                    loadedRelayIds += attachments.single().relayId
+                    listOf(image)
+                },
+            )
+            coordinator.restore(true, MacGatewayConnection("gw", "cloud", listOf("127.0.0.1"), server.address.port, "fp", "dev"), null)
+            repeat(2) { coordinator.pollOnce(reportFailure = true) }
+            assertEquals(listOf("relay-photo"), loadedRelayIds)
+            assertEquals(listOf(UIMessagePart.Text("看图"), image), sink.messages.single().parts)
+        } finally {
+            server.stop(0)
+        }
+    }
+
     private class InMemoryM3TimelineSink : RichCloudDialogueTimelineSink {
         val messages = mutableListOf<UIMessage>()
         private var gatewayId: String? = null
@@ -918,10 +955,20 @@ class CloudDialogueM3ReplyReactionHeartbeatTest {
             originRef: MessageOriginRef?,
             replyTo: MessageReplyTo?,
             initialReactions: Map<String, MessageReactionState>,
+        ) = appendUserMessageWithParts(conversationId, text, eventId, originRef, replyTo, initialReactions, null)
+
+        override suspend fun appendUserMessageWithParts(
+            conversationId: String,
+            text: String,
+            eventId: String?,
+            originRef: MessageOriginRef?,
+            replyTo: MessageReplyTo?,
+            initialReactions: Map<String, MessageReactionState>,
+            parts: List<UIMessagePart>?,
         ) {
             messages += UIMessage(
                 role = MessageRole.USER,
-                parts = listOf(UIMessagePart.Text(text)),
+                parts = parts ?: listOf(UIMessagePart.Text(text)),
                 originRef = originRef,
                 originGatewayId = gatewayId,
                 replyTo = replyTo,

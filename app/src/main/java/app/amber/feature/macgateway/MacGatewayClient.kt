@@ -8,27 +8,38 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import app.amber.ai.ui.PROACTIVE_MESSAGE_REACTION_WHITELIST
 import app.amber.ai.ui.MessageOriginRef
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
 
 internal val MacGatewayJson = Json {
@@ -269,6 +280,11 @@ class MacGatewayClient(
 
     private val fixedPeerHttp by lazy { http.newBuilder().followRedirects(false).build() }
     private val singleAttemptHttp by lazy { fixedPeerHttp.newBuilder().retryOnConnectionFailure(false).build() }
+    private val longPollHttp by lazy {
+        fixedPeerHttp.newBuilder()
+            .readTimeout(35, TimeUnit.SECONDS)
+            .build()
+    }
 
     @Volatile
     private var preferredAddress: String? = null
@@ -380,10 +396,12 @@ class MacGatewayClient(
         text: String,
         conversationId: String? = null,
         replyTo: MessageOriginRef? = null,
+        attachments: List<DialogueAttachmentWire> = emptyList(),
     ): CloudDialogueReceipt {
         CloudDialogueContract.requireValidRequestId(requestId)
         CloudDialogueContract.requireValidText(text)
         val normalizedConversationId = CloudDialogueContract.normalizeConversationId(conversationId)
+        if (attachments.isNotEmpty()) requireDialogueAttachments(normalizedConversationId)
         val payload = buildMap<String, Any> {
             put("requestId", requestId)
             put("text", text)
@@ -392,14 +410,22 @@ class MacGatewayClient(
                 require(ref.isValid() && !ref.isLocalLedger()) { "invalid cloud replyTo reference" }
                 put("replyTo", ref.toReplyRefWireJson())
             }
+            if (attachments.isNotEmpty()) {
+                put("attachments", JsonArray(attachments.map(DialogueAttachmentWire::toWireJson)))
+            }
         }
-        return sendAndDecode(
+        val receipt = sendAndDecode<CloudDialogueReceipt>(
             method = "POST",
             segments = listOf("v2", "dialogue", "messages"),
             body = payload,
             headers = dialogueHeaders(normalizedConversationId),
             recordDialogueFeatures = true,
+            requireFixedPeer = attachments.isNotEmpty(),
         )
+        if (attachments.isNotEmpty() && !supportsDialogueFeature(CloudDialogueContract.FEATURE_ATTACHMENTS_V1)) {
+            throw MacGatewayException.Server("dialogue_attachments_unavailable")
+        }
+        return receipt
     }
 
     /** `POST /v2/work-items/{id}/inputs` — append a followup input to a specific non-terminal task. */
@@ -409,11 +435,13 @@ class MacGatewayClient(
         text: String,
         conversationId: String? = null,
         replyTo: MessageOriginRef? = null,
+        attachments: List<DialogueAttachmentWire> = emptyList(),
     ): CloudDialogueReceipt {
         require(workItemId.isNotBlank()) { "workItemId must not be blank" }
         CloudDialogueContract.requireValidRequestId(requestId)
         CloudDialogueContract.requireValidText(text)
         val normalizedConversationId = CloudDialogueContract.normalizeConversationId(conversationId)
+        if (attachments.isNotEmpty()) requireDialogueAttachments(normalizedConversationId)
         val payload = buildMap<String, Any> {
             put("requestId", requestId)
             put("text", text)
@@ -422,14 +450,29 @@ class MacGatewayClient(
                 require(ref.isValid() && !ref.isLocalLedger()) { "invalid cloud replyTo reference" }
                 put("replyTo", ref.toReplyRefWireJson())
             }
+            if (attachments.isNotEmpty()) {
+                put("attachments", JsonArray(attachments.map(DialogueAttachmentWire::toWireJson)))
+            }
         }
-        return sendAndDecode(
+        val receipt = sendAndDecode<CloudDialogueReceipt>(
             method = "POST",
             segments = listOf("v2", "work-items", workItemId, "inputs"),
             body = payload,
             headers = dialogueHeaders(normalizedConversationId),
             recordDialogueFeatures = true,
+            requireFixedPeer = attachments.isNotEmpty(),
         )
+        if (attachments.isNotEmpty() && !supportsDialogueFeature(CloudDialogueContract.FEATURE_ATTACHMENTS_V1)) {
+            throw MacGatewayException.Server("dialogue_attachments_unavailable")
+        }
+        return receipt
+    }
+
+    suspend fun requireDialogueAttachments(conversationId: String?) {
+        if (negotiatedDialogueFeatures == null) events(after = 0L, limit = 1, conversationId = conversationId)
+        if (!supportsDialogueFeature(CloudDialogueContract.FEATURE_ATTACHMENTS_V1)) {
+            throw MacGatewayException.Server("dialogue_attachments_unavailable")
+        }
     }
 
     /** `POST /v2/work-items/{id}/stop` — physically stop and settle a running task. */
@@ -763,6 +806,345 @@ class MacGatewayClient(
         )
     }
 
+    /** `PUT /v2/devices/self/capabilities` — announce Android device capabilities and consent map. */
+    suspend fun putDeviceCapabilities(request: DeviceCapabilitiesRequest): DeviceCapabilitiesSnapshot =
+        sendAndDecode(
+            method = "PUT",
+            segments = listOf("v2", "devices", "self", "capabilities"),
+            requireFixedPeer = true,
+            rawJsonBodyProvider = {
+                MacGatewayWireJson.encodeToString(DeviceCapabilitiesRequest.serializer(), request)
+            },
+        )
+
+    /** `GET /v2/devices/self/calls?wait=0..25` — long-poll inbound cloud-to-device tool calls. */
+    suspend fun pollDeviceCalls(waitSeconds: Int = DeviceToolContract.MAX_LONG_POLL_SECONDS): List<DeviceCallPollItem> {
+        val clamped = waitSeconds.coerceIn(0, DeviceToolContract.MAX_LONG_POLL_SECONDS)
+        val body = send(
+            method = "GET",
+            segments = listOf("v2", "devices", "self", "calls"),
+            queryParameters = mapOf("wait" to clamped.toString()),
+            requireFixedPeer = true,
+            longPoll = clamped > 0,
+        )
+        return runCatching {
+            MacGatewayJson.decodeFromString(ListSerializer(DeviceCallPollItem.serializer()), body)
+        }.getOrElse { throw MacGatewayException.InvalidResponse() }
+    }
+
+    /** `POST /v2/devices/self/calls/{callId}/result` — submit bounded result (<= 64 KB) for a polled call. */
+    suspend fun submitDeviceCallResult(
+        callId: String,
+        request: DeviceCallResultRequest,
+    ): DeviceCallResultAck {
+        val validCallId = RelayContract.validateResourceId(callId)
+        val encoded = MacGatewayWireJson.encodeToString(DeviceCallResultRequest.serializer(), request)
+        require(encoded.toByteArray(Charsets.UTF_8).size <= DeviceToolContract.MAX_RESULT_PAYLOAD_BYTES) {
+            "Device call result payload exceeds ${DeviceToolContract.MAX_RESULT_PAYLOAD_BYTES} bytes"
+        }
+        return sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "devices", "self", "calls", validCallId, "result"),
+            rawJsonBody = encoded,
+            requireFixedPeer = true,
+        )
+    }
+
+    /** `GET /v2/devices/capabilities` — read paired device capability snapshots for UI/Agent awareness. */
+    suspend fun listDeviceCapabilities(): List<DeviceCapabilitiesSnapshot> {
+        val body = send(
+            method = "GET",
+            segments = listOf("v2", "devices", "capabilities"),
+            requireFixedPeer = true,
+        )
+        return runCatching {
+            val parsed = MacGatewayJson.parseToJsonElement(body)
+            val array = when (parsed) {
+                is JsonArray -> parsed
+                is JsonObject -> parsed["devices"]?.jsonArray
+                    ?: parsed["items"]?.jsonArray
+                    ?: throw MacGatewayException.InvalidResponse()
+                else -> throw MacGatewayException.InvalidResponse()
+            }
+            MacGatewayJson.decodeFromJsonElement(ListSerializer(DeviceCapabilitiesSnapshot.serializer()), array)
+        }.getOrElse { error ->
+            if (error is MacGatewayException) throw error
+            throw MacGatewayException.InvalidResponse()
+        }
+    }
+
+    /** `POST /v2/relay/items` — upload an Amber Drop clipboard/image/file relay item (decoded <= 8 MB). */
+    suspend fun createRelayItem(request: RelayItemCreateRequest): RelayItemMeta = withContext(Dispatchers.IO) {
+        val normalizedKind = RelayContract.normalizeKind(request.kind)
+        val normalizedPlatform = request.targetPlatform?.let { raw ->
+            RelayContract.normalizePlatformOrNull(raw)
+                ?: throw IllegalArgumentException("Unsupported targetPlatform: $raw")
+        }
+        val normalizedTtl = request.ttlSeconds?.coerceIn(1, RelayContract.MAX_TTL_SECONDS)
+        val hasText = request.text != null
+        val hasData = !request.dataBase64.isNullOrBlank()
+        require(if (normalizedKind == RelayContract.KIND_CLIPBOARD) hasText && !hasData else hasData && !hasText) {
+            "Relay item must contain the payload for its kind"
+        }
+        request.dataBase64?.let { b64 ->
+            require(RelayContract.estimateBase64DecodedBytes(b64) <= RelayContract.MAX_DECODED_BYTES) {
+                "Relay item exceeds ${RelayContract.MAX_DECODED_BYTES} byte limit"
+            }
+        }
+        request.text?.let { txt ->
+            require(txt.toByteArray(Charsets.UTF_8).size <= RelayContract.MAX_DECODED_BYTES) {
+                "Relay text exceeds ${RelayContract.MAX_DECODED_BYTES} byte limit"
+            }
+        }
+        val sanitized = request.copy(
+            kind = normalizedKind,
+            targetPlatform = normalizedPlatform,
+            ttlSeconds = normalizedTtl,
+        )
+        sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "relay", "items"),
+            requireFixedPeer = true,
+            singleAttempt = true,
+            rawJsonBodyProvider = {
+                MacGatewayWireJson.encodeToString(RelayItemCreateRequest.serializer(), sanitized).also {
+                    require(it.toByteArray(Charsets.UTF_8).size <= RelayContract.MAX_HTTP_BODY_BYTES) {
+                        "Relay request exceeds the gateway body limit"
+                    }
+                }
+            },
+        )
+    }
+
+    /** `GET /v2/relay/items?since=<ms>&targetSelf=true` — list Amber Drop inbox metadata. */
+    suspend fun listRelayItems(
+        sinceMs: Long? = null,
+        targetSelf: Boolean = true,
+    ): RelayItemListResponse =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "relay", "items"),
+            queryParameters = buildMap {
+                sinceMs?.takeIf { it > 0L }?.let { put("since", it.toString()) }
+                put("targetSelf", targetSelf.toString())
+            },
+            requireFixedPeer = true,
+        )
+
+    /** `GET /v2/relay/items/{id}` — download full Amber Drop item payload (decoded <= 8 MB). */
+    suspend fun getRelayItem(id: String): RelayItemDetail = withContext(Dispatchers.IO) {
+        val validId = RelayContract.validateResourceId(id)
+        val detail = sendAndDecode<RelayItemDetail>(
+            method = "GET",
+            segments = listOf("v2", "relay", "items", validId),
+            requireFixedPeer = true,
+            responseByteLimit = RelayContract.MAX_HTTP_BODY_BYTES,
+        )
+        val dataSize = detail.dataBase64?.let(RelayContract::estimateBase64DecodedBytes) ?: 0
+        val textSize = detail.text?.toByteArray(Charsets.UTF_8)?.size ?: 0
+        if (detail.id != validId || dataSize.toLong() + textSize > RelayContract.MAX_DECODED_BYTES) {
+            throw MacGatewayException.InvalidResponse()
+        }
+        detail
+    }
+
+    /** `DELETE /v2/relay/items/{id}` — remove an Amber Drop item after delivery or dismissal. */
+    suspend fun deleteRelayItem(id: String): RelayItemDeleteResponse {
+        val validId = RelayContract.validateResourceId(id)
+        return sendAndDecode(
+            method = "DELETE",
+            segments = listOf("v2", "relay", "items", validId),
+            requireFixedPeer = true,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-Device Wave 2 (#3 Approvals, #4 DeviceContextSnapshot, #5 Todos/Rules, #7 Handoff)
+    // -----------------------------------------------------------------------
+
+    /** `GET /v2/approvals/pending` — fetch unified cross-device pending approvals & ask_user prompts. */
+    suspend fun getPendingApprovals(): PendingApprovalsResponse =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "approvals", "pending"),
+            requireFixedPeer = true,
+        )
+
+    /** `POST /v2/approvals/{id}/resolve` — idempotently approve, deny, or answer a cross-device approval. */
+    suspend fun resolvePendingApproval(
+        id: String,
+        request: ApprovalResolveRequest,
+        trustedForeground: Boolean = false,
+    ): ApprovalResolveResponse {
+        val validId = id.trim()
+        require(
+            validId.length in 1..256 && validId !in setOf(".", "..") &&
+                validId.none { it == '/' || it == '\\' || it == '%' || it.isISOControl() },
+        ) { "Invalid approval id" }
+        val decision = request.decision.trim().lowercase()
+        require(decision in CrossDeviceWave2Contract.ALLOWED_DECISIONS) {
+            "Unsupported approval decision: ${request.decision}"
+        }
+        if (decision == CrossDeviceWave2Contract.DECISION_ANSWER) {
+            require(!request.answer.isNullOrBlank()) { "Approval answer must not be blank" }
+        }
+        val sanitized = request.copy(
+            decision = decision,
+            answer = request.answer?.trim()?.takeIf { it.isNotEmpty() },
+            reason = request.reason?.trim()?.takeIf { it.isNotEmpty() },
+            actorPlatform = request.actorPlatform ?: CrossDeviceWave2Contract.PLATFORM_ANDROID,
+        )
+        val response = sendAndDecode<ApprovalResolveResponse>(
+            method = "POST",
+            segments = listOf("v2", "approvals", validId, "resolve"),
+            requireFixedPeer = true,
+            headers = if (trustedForeground) {
+                mapOf(
+                    "X-Amber-Surface" to "app",
+                    "X-Amber-Trusted-Foreground" to "true",
+                    "X-Amber-Biometric-Verified" to "true",
+                )
+            } else {
+                emptyMap()
+            },
+            rawJsonBodyProvider = {
+                MacGatewayWireJson.encodeToString(ApprovalResolveRequest.serializer(), sanitized)
+            },
+        )
+        val expectedStatus = when (decision) {
+            CrossDeviceWave2Contract.DECISION_APPROVE -> CrossDeviceWave2Contract.STATUS_APPROVED
+            CrossDeviceWave2Contract.DECISION_DENY -> CrossDeviceWave2Contract.STATUS_DENIED
+            else -> CrossDeviceWave2Contract.STATUS_ANSWERED
+        }
+        if (!response.resolved || response.id != validId ||
+            response.status !in setOf(expectedStatus, CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED)
+        ) throw MacGatewayException.InvalidResponse()
+        return response
+    }
+
+    /** `PUT /v2/device-context/snapshot` — upload privacy-safe live Android presence snapshot. */
+    suspend fun putDeviceContextSnapshot(
+        request: DeviceContextSnapshotUpload,
+    ): DeviceContextSnapshotResponse {
+        val sanitized = request.copy(
+            platform = CrossDeviceWave2Contract.PLATFORM_ANDROID,
+            foregroundState = CrossDeviceWave2Contract.normalizeForegroundState(request.foregroundState),
+            batteryPercent = request.batteryPercent?.coerceIn(0, 100),
+            networkType = CrossDeviceWave2Contract.normalizeNetworkType(request.networkType),
+            activeSummary = CrossDeviceWave2Contract.sanitizeActiveSummary(request.activeSummary),
+        )
+        return sendAndDecode(
+            method = "PUT",
+            segments = listOf("v2", "device-context", "snapshot"),
+            requireFixedPeer = true,
+            singleAttempt = true,
+            rawJsonBodyProvider = {
+                MacGatewayWireJson.encodeToString(DeviceContextSnapshotUpload.serializer(), sanitized)
+            },
+        )
+    }
+
+    /** `GET /v2/device-context/snapshot` — fetch live device context snapshot metadata / peer presence. */
+    suspend fun getDeviceContextSnapshot(): DeviceContextSnapshotResponse =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "device-context", "snapshot"),
+            requireFixedPeer = true,
+        )
+
+    suspend fun deleteDeviceContextSnapshot() {
+        send(
+            method = "DELETE",
+            segments = listOf("v2", "device-context", "snapshot"),
+            requireFixedPeer = true,
+        )
+    }
+
+    /** `GET /v2/todos?since=<ms>` — incremental PersonalTodo pull (LWW + soft-delete). */
+    suspend fun getTodos(sinceMs: Long = 0L): TodoSyncListResponse =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "todos"),
+            queryParameters = mapOf("since" to sinceMs.coerceAtLeast(0L).toString()),
+            requireFixedPeer = true,
+        )
+
+    /** `POST /v2/todos/batch` — LWW batch merge for PersonalTodo items & tombstones. */
+    suspend fun postTodosBatch(request: TodoSyncBatchRequest): TodoSyncBatchResponse =
+        sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "todos", "batch"),
+            requireFixedPeer = true,
+            rawJsonBodyProvider = {
+                MacGatewayWireJson.encodeToString(TodoSyncBatchRequest.serializer(), request)
+            },
+        )
+
+    /** `GET /v2/rules` — fetch cloud rules snapshot for unified sync status & awareness. */
+    internal suspend fun getRules(): CloudDetailRules =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "rules"),
+            requireFixedPeer = true,
+        )
+
+    /** `POST /v2/handoff` — publish a one-tap conversation handoff to other paired devices (TTL 900s). */
+    suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem {
+        val summary = request.summary.trim().take(CrossDeviceWave2Contract.MAX_HANDOFF_SUMMARY_CHARS)
+        require(summary.isNotEmpty()) { "Handoff summary must not be blank" }
+        val normalizedPlatform = request.targetPlatform?.let { raw ->
+            RelayContract.normalizePlatformOrNull(raw)
+                ?: throw IllegalArgumentException("Unsupported targetPlatform: $raw")
+        }
+        val sanitized = request.copy(
+            host = CrossDeviceWave2Contract.normalizeHandoffHost(request.host),
+            title = request.title?.trim()?.take(CrossDeviceWave2Contract.MAX_HANDOFF_TITLE_CHARS)
+                ?.takeIf { it.isNotEmpty() },
+            summary = summary,
+            recentMessages = request.recentMessages
+                ?.takeLast(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPETS)
+                ?.mapNotNull { snippet ->
+                    val text = snippet.text.trim().take(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPET_CHARS)
+                    if (text.isEmpty()) null else snippet.copy(
+                        role = snippet.role.trim().lowercase().ifEmpty { "user" },
+                        text = text,
+                    )
+                }
+                ?.takeIf { it.isNotEmpty() },
+            targetPlatform = normalizedPlatform,
+        )
+        return sendAndDecode(
+            method = "POST",
+            segments = listOf("v2", "handoff"),
+            requireFixedPeer = true,
+            singleAttempt = true,
+            rawJsonBodyProvider = {
+                MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
+            },
+        )
+    }
+
+    /** `GET /v2/handoff/latest?since=<ms>` — poll incoming non-expired conversation handoffs. */
+    suspend fun listLatestHandoffs(sinceMs: Long? = null): ConversationHandoffListResponse =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "handoff", "latest"),
+            queryParameters = buildMap {
+                sinceMs?.takeIf { it > 0L }?.let { put("since", it.toString()) }
+            },
+            requireFixedPeer = true,
+        )
+
+    /** `DELETE /v2/handoff/{id}` — consume or dismiss a conversation handoff item. */
+    suspend fun deleteHandoff(id: String): ConversationHandoffDeleteResponse {
+        val validId = RelayContract.validateResourceId(id)
+        return sendAndDecode(
+            method = "DELETE",
+            segments = listOf("v2", "handoff", validId),
+            requireFixedPeer = true,
+        )
+    }
+
     internal suspend fun requestCloudDetail(
         method: String,
         segments: List<String>,
@@ -801,6 +1183,7 @@ class MacGatewayClient(
         runCatching { MacGatewayJson.decodeFromString<T>(text) }.getOrElse { throw MacGatewayException.InvalidResponse() }
 
     private data class HttpResponsePayload(
+        val code: Int,
         val body: String,
         val headers: okhttp3.Headers,
     )
@@ -816,6 +1199,7 @@ class MacGatewayClient(
         singleAttempt: Boolean = false,
         requireFixedPeer: Boolean = false,
         recordDialogueFeatures: Boolean = false,
+        responseByteLimit: Int? = null,
     ): T = sendWithHeaders(
         method = method,
         segments = segments,
@@ -826,6 +1210,7 @@ class MacGatewayClient(
         headers = headers,
         singleAttempt = singleAttempt,
         requireFixedPeer = requireFixedPeer,
+        responseByteLimit = responseByteLimit,
     ) { response ->
         if (recordDialogueFeatures) {
             recordNegotiatedDialogueFeatures(response.headers)
@@ -842,6 +1227,7 @@ class MacGatewayClient(
         headers: Map<String, String> = emptyMap(),
         singleAttempt: Boolean = false,
         requireFixedPeer: Boolean = false,
+        longPoll: Boolean = false,
     ): String = sendWithHeaders(
         method = method,
         segments = segments,
@@ -851,6 +1237,7 @@ class MacGatewayClient(
         headers = headers,
         singleAttempt = singleAttempt,
         requireFixedPeer = requireFixedPeer,
+        longPoll = longPoll,
     ) { it.body }
 
     private suspend fun <T> sendWithHeaders(
@@ -863,6 +1250,8 @@ class MacGatewayClient(
         headers: Map<String, String> = emptyMap(),
         singleAttempt: Boolean = false,
         requireFixedPeer: Boolean = false,
+        longPoll: Boolean = false,
+        responseByteLimit: Int? = null,
         onSuccess: (HttpResponsePayload) -> T,
     ): T =
         withContext(Dispatchers.IO) {
@@ -883,10 +1272,12 @@ class MacGatewayClient(
             // A lost response may follow a successful mutation. Do not replay it at another address.
             val transport = when {
                 singleAttempt -> singleAttemptHttp
+                longPoll -> longPollHttp
                 requireFixedPeer -> fixedPeerHttp
                 else -> http
             }
             for (address in if (singleAttempt) ordered.take(1) else ordered) {
+                currentCoroutineContext().ensureActive()
                 val url = HttpUrl.Builder().scheme(scheme).host(address).port(port)
                     .apply {
                         segments.forEach { addPathSegment(it) }
@@ -907,19 +1298,20 @@ class MacGatewayClient(
                         headers.forEach { (key, value) -> header(key, value) }
                     }
                     .build()
-                val (code, text, responseHeaders) = try {
-                    transport.newCall(request).execute().use { Triple(it.code, it.body.string(), it.headers) }
+                val response = try {
+                    transport.newCall(request).awaitPayload(responseByteLimit)
                 } catch (error: IOException) {
                     if (generateSequence<Throwable>(error) { it.cause }.any { it is PinMismatchException }) sawPinMismatch = true
                     continue
                 }
+                val (code, text, _) = response
                 preferredAddress = address
                 val errorJson = if (code !in 200..299) {
                     runCatching { MacGatewayJson.parseToJsonElement(text).jsonObject }.getOrNull()
                 } else null
-                val errorMessage = errorJson?.get("error")?.jsonPrimitive?.content
+                val errorMessage = (errorJson?.get("error") as? JsonPrimitive)?.content
                 when {
-                    code in 200..299 -> return@withContext onSuccess(HttpResponsePayload(text, responseHeaders))
+                    code in 200..299 -> return@withContext onSuccess(response)
                     code == 401 -> throw MacGatewayException.Unauthorized()
                     code == 403 -> throw MacGatewayException.Forbidden(
                         code = errorMessage ?: "HTTP 403",
@@ -941,4 +1333,30 @@ class MacGatewayClient(
                 else -> MacGatewayException.Unreachable()
             }
         }
+    private suspend fun Call.awaitPayload(byteLimit: Int?): HttpResponsePayload =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val payload = try {
+                        response.use {
+                            val body = it.body
+                            if (byteLimit != null && body.source().request(byteLimit.toLong() + 1)) {
+                                throw MacGatewayException.InvalidResponse()
+                            }
+                            HttpResponsePayload(it.code, body.string(), it.headers)
+                        }
+                    } catch (error: Exception) {
+                        continuation.resumeWithException(error)
+                        return
+                    }
+                    continuation.resume(payload)
+                }
+            })
+        }
+
 }

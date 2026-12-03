@@ -151,6 +151,9 @@ internal fun describeToolActivityNaturally(
         "send_to_chat" -> "正在把内容发给你"
         "save_to_gallery" -> "正在保存到相册"
         "save_to_downloads" -> "正在保存到下载目录"
+        "relay_send_to_device" -> "正在发给其他设备"
+        "relay_list_inbox" -> "正在查看跨端收件箱"
+        "relay_receive_item" -> "正在接收跨端内容"
         "view_image" -> "正在看看这张图"
         "ocr_image" -> "正在识别图片里的文字"
         "image_info",

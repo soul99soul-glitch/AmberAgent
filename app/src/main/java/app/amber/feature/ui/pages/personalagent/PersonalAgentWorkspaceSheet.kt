@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.ui.theme.LocalAmberTokens
+import com.composables.icons.lucide.ArrowRightLeft
 import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.Inbox
 import com.composables.icons.lucide.Layers
@@ -99,6 +100,7 @@ fun PersonalAgentWorkspaceSheet(
     onOpenProactiveCenter: () -> Unit,
     onOpenPairedGateway: () -> Unit,
     onToggleShelf: () -> Unit,
+    onHandoffConversation: (() -> Unit)? = null,
 ) {
     val tokens = LocalAmberTokens.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -304,6 +306,15 @@ fun PersonalAgentWorkspaceSheet(
                                     title = stringResource(R.string.personal_agent_drawer_shelf),
                                     subtitle = stringResource(R.string.personal_agent_drawer_shelf_desc),
                                     onClick = { closeThen(onToggleShelf) },
+                                )
+                            }
+                            if (hasMessages && !pairedGatewayName.isNullOrBlank() && onHandoffConversation != null) {
+                                DrawerHairline()
+                                DrawerFeatureRow(
+                                    icon = Lucide.ArrowRightLeft,
+                                    title = "接力到其他设备",
+                                    subtitle = "将当前对话发到 Mac、iPhone 或其他设备一键接着聊",
+                                    onClick = { closeThen(onHandoffConversation) },
                                 )
                             }
                         }

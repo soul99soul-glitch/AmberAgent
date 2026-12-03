@@ -83,7 +83,11 @@ data class PersonalTodoState(
     val pinnedExternalIds: Set<String> = emptySet(),
     val completedExternalIds: Set<String> = emptySet(),
     val dismissedExternalIds: Set<String> = emptySet(),
+    val pendingSyncDeletions: Map<String, PersonalTodoDeletion> = emptyMap(),
 )
+
+@Serializable
+data class PersonalTodoDeletion(val title: String, val deletedAtMs: Long)
 
 @Serializable
 private data class PersistedPersonalTodoEnvelope(
@@ -92,6 +96,7 @@ private data class PersistedPersonalTodoEnvelope(
     val pinnedExternalIds: List<String> = emptyList(),
     val completedExternalIds: List<String> = emptyList(),
     val dismissedExternalIds: List<String> = emptyList(),
+    val pendingSyncDeletions: Map<String, PersonalTodoDeletion> = emptyMap(),
 )
 
 /**
@@ -128,10 +133,21 @@ class PersonalTodoStore(
     private val _state: MutableStateFlow<PersonalTodoState>
     val state: StateFlow<PersonalTodoState>
 
+    @Volatile
+    private var localMutationListener: (() -> Unit)? = null
+
     init {
         val loaded = loadFromDisk()
         _state = MutableStateFlow(loaded)
         state = _state.asStateFlow()
+    }
+
+    fun setLocalMutationListener(listener: (() -> Unit)?) {
+        localMutationListener = listener
+    }
+
+    private fun notifyLocalMutation() {
+        localMutationListener?.invoke()
     }
 
     fun list(): List<PersonalTodoItem> = synchronized(lock) { _state.value.items }
@@ -178,7 +194,7 @@ class PersonalTodoStore(
         val nextItems = (listOf(item) + current.items).take(MAX_STORED_ITEMS)
         commitLocked(current.copy(items = nextItems))
         item
-    }
+    }.also { notifyLocalMutation() }
 
     fun setCompleted(
         id: String,
@@ -202,13 +218,13 @@ class PersonalTodoStore(
             kind = resolvedKind,
             completed = completed,
             resultSummary = resolvedSummary,
-            updatedAtMs = now,
+            updatedAtMs = existing.nextSyncTimestamp(now),
             completedAtMs = if (completed) now else null,
         )
         val nextItems = current.items.toMutableList().apply { set(index, updated) }
         commitLocked(current.copy(items = nextItems))
         updated
-    }
+    }?.also { notifyLocalMutation() }
 
     fun toggleCompleted(id: String): PersonalTodoItem? = synchronized(lock) {
         val existing = _state.value.items.firstOrNull { it.id == id } ?: return@synchronized null
@@ -242,12 +258,12 @@ class PersonalTodoStore(
         val existing = current.items[index]
         val updated = existing.copy(
             pinned = !existing.pinned,
-            updatedAtMs = clock(),
+            updatedAtMs = existing.nextSyncTimestamp(clock()),
         )
         val nextItems = current.items.toMutableList().apply { set(index, updated) }
         commitLocked(current.copy(items = nextItems))
         updated
-    }
+    }?.also { notifyLocalMutation() }
 
     /**
      * Adopts a [PersonalTodoKind.SUGGESTED] item (or links an unstarted todo) into active execution
@@ -270,19 +286,24 @@ class PersonalTodoStore(
             completedAtMs = null,
             conversationId = cleanConvId,
             sourceLabel = cleanSource ?: existing.sourceLabel,
-            updatedAtMs = clock(),
+            updatedAtMs = existing.nextSyncTimestamp(clock()),
         )
         val nextItems = current.items.toMutableList().apply { set(index, updated) }
         commitLocked(current.copy(items = nextItems))
         updated
-    }
+    }?.also { notifyLocalMutation() }
 
     fun delete(id: String): PersonalTodoItem? = synchronized(lock) {
         val current = _state.value
         val existing = current.items.firstOrNull { it.id == id } ?: return@synchronized null
-        commitLocked(current.copy(items = current.items.filterNot { it.id == id }))
+        commitLocked(
+            current.copy(
+                items = current.items.filterNot { it.id == id },
+                pendingSyncDeletions = current.pendingSyncDeletions + (id to existing.syncDeletion(clock())),
+            ),
+        )
         existing
-    }
+    }?.also { notifyLocalMutation() }
 
     fun toggleExternalPinned(externalId: String): Boolean = synchronized(lock) {
         val key = externalId.trim().takeIf { it.isNotEmpty() } ?: return@synchronized false
@@ -337,27 +358,134 @@ class PersonalTodoStore(
      * Removes all completed personal items and dismisses any completed external task IDs so
      * "清空已完成" cleans the entire recap section cleanly.
      */
-    fun clearCompleted(completedExternalIdsToDismiss: Set<String> = emptySet()): Int = synchronized(lock) {
-        val current = _state.value
-        val remainingItems = current.items.filterNot { it.isDoneBucket }
-        val removedPersonalCount = current.items.size - remainingItems.size
-        val toDismiss = (current.completedExternalIds + completedExternalIdsToDismiss)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toSet()
-        val newlyDismissed = toDismiss - current.dismissedExternalIds
-        if (removedPersonalCount == 0 && newlyDismissed.isEmpty() && current.completedExternalIds.isEmpty()) {
-            return@synchronized 0
+    fun clearCompleted(completedExternalIdsToDismiss: Set<String> = emptySet()): Int {
+        val (count, removedPersonal) = synchronized(lock) {
+            val current = _state.value
+            val (completedItems, remainingItems) = current.items.partition { it.isDoneBucket }
+            val removedPersonalCount = completedItems.size
+            val toDismiss = (current.completedExternalIds + completedExternalIdsToDismiss)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val newlyDismissed = toDismiss - current.dismissedExternalIds
+            if (removedPersonalCount == 0 && newlyDismissed.isEmpty() && current.completedExternalIds.isEmpty()) {
+                return@synchronized 0 to false
+            }
+            val now = clock()
+            commitLocked(
+                current.copy(
+                    items = remainingItems,
+                    pinnedExternalIds = current.pinnedExternalIds - toDismiss,
+                    completedExternalIds = emptySet(),
+                    dismissedExternalIds = capSet(current.dismissedExternalIds + toDismiss),
+                    pendingSyncDeletions = current.pendingSyncDeletions +
+                        completedItems.associate { it.id to it.syncDeletion(now) },
+                ),
+            )
+            (removedPersonalCount + newlyDismissed.size) to completedItems.isNotEmpty()
         }
+        if (removedPersonal) notifyLocalMutation()
+        return count
+    }
+
+    private fun PersonalTodoItem.nextSyncTimestamp(now: Long): Long =
+        maxOf(now, maxOf(updatedAtMs, createdAtMs).coerceAtMost(Long.MAX_VALUE - 1L) + 1L)
+
+    private fun PersonalTodoItem.syncDeletion(now: Long): PersonalTodoDeletion =
+        PersonalTodoDeletion(title, maxOf(now, updatedAtMs, createdAtMs))
+
+    /**
+     * Applies a remote LWW upsert from cross-device sync without invoking [localMutationListener].
+     * Returns `true` if the local state was created or updated.
+     */
+    fun applyRemoteUpsertFromSync(
+        id: String,
+        title: String,
+        note: String,
+        completed: Boolean,
+        updatedAtMs: Long,
+        sourceLabel: String? = null,
+        remoteVersions: Map<String, Long> = emptyMap(),
+    ): Boolean = synchronized(lock) {
+        val cleanId = id.trim()
+        val cleanTitle = sanitizeSingleLine(title, MAX_TITLE_LENGTH)
+        if (cleanId.isEmpty() || cleanTitle.isEmpty()) return@synchronized false
+        val cleanNote = sanitizeMultiLine(note, MAX_NOTE_LENGTH)
+        val cleanSource = sourceLabel?.trim()?.takeIf { it.isNotEmpty() }?.take(MAX_SOURCE_LABEL_LENGTH)
+        val current = _state.value
+        if (current.pendingSyncDeletions[cleanId]?.deletedAtMs?.let { it >= updatedAtMs } == true) {
+            return@synchronized false
+        }
+        val index = current.items.indexOfFirst { it.id == cleanId }
+        if (index >= 0) {
+            val existing = current.items[index]
+            if (maxOf(existing.updatedAtMs, existing.createdAtMs) > updatedAtMs) return@synchronized false
+            val resolvedKind = when {
+                !completed && existing.kind == PersonalTodoKind.DONE -> PersonalTodoKind.TODO
+                else -> existing.kind
+            }
+            val updated = existing.copy(
+                title = cleanTitle,
+                note = cleanNote,
+                kind = resolvedKind,
+                completed = completed,
+                updatedAtMs = updatedAtMs,
+                completedAtMs = if (completed) (existing.completedAtMs ?: updatedAtMs) else null,
+                sourceLabel = existing.sourceLabel ?: cleanSource,
+            )
+            if (updated == existing) return@synchronized false
+            val nextItems = current.items.toMutableList().apply { set(index, updated) }
+            commitLocked(current.copy(items = nextItems))
+            true
+        } else {
+            val created = PersonalTodoItem(
+                id = cleanId,
+                title = cleanTitle,
+                note = cleanNote,
+                kind = PersonalTodoKind.TODO,
+                completed = completed,
+                createdAtMs = updatedAtMs,
+                updatedAtMs = updatedAtMs,
+                completedAtMs = updatedAtMs.takeIf { completed },
+                sourceLabel = cleanSource,
+            )
+            val nextItems = (listOf(created) + current.items)
+                .sortedWith(
+                    compareByDescending<PersonalTodoItem> {
+                        val remoteVersion = remoteVersions[it.id] ?: -1L
+                        maxOf(it.updatedAtMs, it.createdAtMs) > remoteVersion
+                    }.thenByDescending { it.updatedAtMs },
+                )
+                .take(MAX_STORED_ITEMS)
+            if (nextItems.none { it.id == cleanId }) return@synchronized false
+            commitLocked(current.copy(items = nextItems, pendingSyncDeletions = current.pendingSyncDeletions - cleanId))
+            true
+        }
+    }
+
+    /**
+     * Applies a remote LWW soft-delete from cross-device sync without invoking [localMutationListener].
+     * Returns `true` if a local item was removed.
+     */
+    fun applyRemoteDeleteFromSync(
+        id: String,
+        effectiveDeletedAtMs: Long,
+    ): Boolean = synchronized(lock) {
+        val cleanId = id.trim()
+        if (cleanId.isEmpty()) return@synchronized false
+        val current = _state.value
+        val existing = current.items.firstOrNull { it.id == cleanId }
+        val pending = current.pendingSyncDeletions[cleanId]
+        if (existing == null && pending == null) return@synchronized false
+        if (existing != null && maxOf(existing.updatedAtMs, existing.createdAtMs) > effectiveDeletedAtMs) return@synchronized false
+        if (pending != null && pending.deletedAtMs > effectiveDeletedAtMs) return@synchronized false
         commitLocked(
             current.copy(
-                items = remainingItems,
-                pinnedExternalIds = current.pinnedExternalIds - toDismiss,
-                completedExternalIds = emptySet(),
-                dismissedExternalIds = capSet(current.dismissedExternalIds + toDismiss),
+                items = current.items.filterNot { it.id == cleanId },
+                pendingSyncDeletions = current.pendingSyncDeletions - cleanId,
             ),
         )
-        removedPersonalCount + newlyDismissed.size
+        true
     }
 
     private fun loadFromDisk(): PersonalTodoState {
@@ -376,6 +504,7 @@ class PersonalTodoStore(
                 pinnedExternalIds = capSet(envelope.pinnedExternalIds.filter { it.isNotBlank() }),
                 completedExternalIds = capSet(envelope.completedExternalIds.filter { it.isNotBlank() }),
                 dismissedExternalIds = capSet(envelope.dismissedExternalIds.filter { it.isNotBlank() }),
+                pendingSyncDeletions = envelope.pendingSyncDeletions,
             )
         }.getOrElse { error ->
             Log.w(TAG, "Could not load persisted personal todos", error)
@@ -446,6 +575,7 @@ class PersonalTodoStore(
                 pinnedExternalIds = next.pinnedExternalIds.toList(),
                 completedExternalIds = next.completedExternalIds.toList(),
                 dismissedExternalIds = next.dismissedExternalIds.toList(),
+                pendingSyncDeletions = next.pendingSyncDeletions,
             ),
         )
         val tmp = File.createTempFile("personal-todos-", ".tmp", directory)

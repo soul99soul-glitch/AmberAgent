@@ -317,8 +317,9 @@ fun PersonalAgentPage(
         onDismiss: () -> Unit,
         onToggleShelf: () -> Unit,
         onOpenAgentSoul: () -> Unit,
+        onHandoffConversation: (() -> Unit)?,
     ) -> Unit = remember(mainUuid, mainId, navController, proactiveBadgeCountState) {
-        { visible, hasMessages, soulDisplayName, onDismiss, onToggleShelf, onOpenAgentSoul ->
+        { visible, hasMessages, soulDisplayName, onDismiss, onToggleShelf, onOpenAgentSoul, onHandoffConversation ->
             if (visible) {
                 val activeConversationIds by koinInject<ChatService>().activeConversationIds.collectAsStateWithLifecycle()
                 PersonalAgentWorkspaceSheet(
@@ -367,6 +368,7 @@ fun PersonalAgentPage(
                     },
                     onOpenPairedGateway = { latestOpenGatewayPairing.value() },
                     onToggleShelf = onToggleShelf,
+                    onHandoffConversation = onHandoffConversation,
                 )
             }
         }
