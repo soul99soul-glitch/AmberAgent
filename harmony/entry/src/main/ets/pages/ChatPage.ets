@@ -227,7 +227,26 @@ import {
   readVoiceHostAvailability,
   dispatchVoiceRemoteHostPrompt,
   persistVoiceCallRecapItems,
+  fetchVoiceRemotePendingApprovals,
+  resolveVoiceRemotePendingApproval,
 } from '../platform_impl/voice/VoiceCallHostWiring.ets';
+import type {
+  PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
+  ConversationHandoffItem,
+} from '@amber/chat-domain';
+import {
+  canApprovePendingRemotely, pendingApprovalSourceLabel,
+  buildHandoffCreateRequestFromMessages, buildHandoffContinuationDraft,
+} from '@amber/chat-domain';
+import {
+  fetchDualSlotPendingApprovals,
+  resolveCrossDeviceApproval,
+  reportHarmonyDeviceContext,
+  sendConversationHandoff,
+  fetchLatestIncomingHandoff,
+  canAcceptIncomingHandoff,
+  dismissIncomingHandoff,
+} from '../platform_impl/CrossDeviceWave2Runtime.ets';
 import { setVoiceCallPageVisible, startVisibleVoiceCall, voiceCallOwnedByAnotherPage } from '../platform_impl/voice/VoiceCallTools.ets';
 import { VoiceWebRtcBridgeHost } from '../platform_impl/voice/WebRtcAudioBridge.ets';
 import { VoiceCallTranscriptSheet } from '../components/voice/VoiceCallTranscriptSheet.ets';
@@ -358,6 +377,15 @@ struct ChatPage {
   @State private macTaskSessions: MacGatewaySession[] = [];
   private macTaskPollTimer: number = -1;
   private macTaskRefreshInFlight: boolean = false;
+  @State private remotePendingApprovals: PendingApprovalItem[] = [];
+  @State private busyRemoteApprovalId: string = '';
+  @State private remoteApprovalAnswerId: string = '';
+  @State private remoteApprovalAnswerDraft: string = '';
+  @State private incomingHandoff: ConversationHandoffItem | null = null;
+  private crossDevicePollTimer: number = -1;
+  private crossDeviceRefreshInFlight: boolean = false;
+  private crossDevicePollEpoch: number = 0;
+  private handoffBusy: boolean = false;
   @State private busyCloudCardKey: string = '';
   @State private busyCloudCardAction: string = '';
   @State dismissedNoticeIds: string[] = [];
@@ -399,6 +427,7 @@ struct ChatPage {
     const conversationId: string | null = this.presentation.conversation?.id ?? null;
     if (this.appBackgrounded) {
       this.clearBotConversationViewed();
+      this.stopCrossDevicePolling();
     } else if (conversationId !== null) {
       this.markBotConversationViewed(conversationId);
     }
@@ -406,6 +435,7 @@ struct ChatPage {
     else {
       this.syncTopBarMood();
       this.tryAutoStartVoiceCall();
+      this.startCrossDevicePolling();
     }
   }
 
@@ -472,6 +502,283 @@ struct ChatPage {
     if (this.greetTimer !== -1) { clearInterval(this.greetTimer); this.greetTimer = -1; }
     if (this.cursorTimer !== -1) { clearInterval(this.cursorTimer); this.cursorTimer = -1; }
     if (this.highlightTimer !== -1) { clearTimeout(this.highlightTimer); this.highlightTimer = -1; }
+    this.stopCrossDevicePolling();
+  }
+
+  private startCrossDevicePolling(): void {
+    if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+    this.refreshCrossDeviceBanners();
+    if (this.crossDevicePollTimer !== -1) return;
+    this.crossDevicePollTimer = setInterval((): void => {
+      if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+      this.refreshCrossDeviceBanners();
+    }, 15000);
+  }
+
+  private stopCrossDevicePolling(): void {
+    this.crossDevicePollEpoch++;
+    this.crossDeviceRefreshInFlight = false;
+    if (this.crossDevicePollTimer !== -1) {
+      clearInterval(this.crossDevicePollTimer);
+      this.crossDevicePollTimer = -1;
+    }
+  }
+
+  private refreshCrossDeviceBanners(): void {
+    if (this.crossDeviceRefreshInFlight || !this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+    this.crossDeviceRefreshInFlight = true;
+    const epoch: number = this.crossDevicePollEpoch;
+    const kv = getChatKvStore();
+    Promise.all([
+      fetchDualSlotPendingApprovals(kv),
+      fetchLatestIncomingHandoff(kv),
+    ]).then((res: [PendingApprovalItem[], ConversationHandoffItem | null]): void => {
+      if (epoch !== this.crossDevicePollEpoch || !this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+      this.remotePendingApprovals = res[0];
+      this.incomingHandoff = res[1];
+    }).catch((): void => {
+      // 跨端横幅刷新失败静默降级
+    }).finally((): void => {
+      if (epoch === this.crossDevicePollEpoch) this.crossDeviceRefreshInFlight = false;
+    });
+    reportHarmonyDeviceContext('active', this.voiceCall.isCallActive() ? 'voice' : 'chat', false, kv).catch((): void => {});
+  }
+
+  private handleResolveRemoteApproval(
+    item: PendingApprovalItem,
+    decision: ApprovalResolveDecision,
+    answer?: string,
+  ): void {
+    if (this.busyRemoteApprovalId.length > 0) return;
+    this.busyRemoteApprovalId = item.id;
+    resolveCrossDeviceApproval(item, decision, answer, undefined, getChatKvStore())
+      .then((res: ApprovalResolveResponse): void => {
+        if (!this.pageAlive) return;
+        if (this.remoteApprovalAnswerId === item.id) {
+          this.remoteApprovalAnswerId = '';
+          this.remoteApprovalAnswerDraft = '';
+        }
+        this.remotePendingApprovals = this.remotePendingApprovals.filter(
+          (x: PendingApprovalItem): boolean => x.id !== item.id,
+        );
+        const msg: string = res.status === 'already_resolved'
+          ? '这条审批已结束'
+          : (decision === 'approve' ? '已批准远程操作' : (decision === 'deny' ? '已拒绝远程操作' : '已提交回答'));
+        promptAction.showToast({ message: msg, duration: 1800 });
+      })
+      .catch((err: Error): void => {
+        if (!this.pageAlive) return;
+        promptAction.showToast({ message: err.message || '审批提交失败', duration: 2200 });
+      })
+      .finally((): void => {
+        if (this.pageAlive) this.busyRemoteApprovalId = '';
+      });
+  }
+
+  private handleHandoffCurrentConversation(): void {
+    const conv: Conversation | null = this.presentation.conversation;
+    if (this.handoffBusy) return;
+    if (conv === null) {
+      promptAction.showToast({ message: '当前没有可接力的对话', duration: 1800 });
+      return;
+    }
+    const req = buildHandoffCreateRequestFromMessages(
+      conv.id,
+      this.presentation.title,
+      this.cloudDialogue.effectiveDialogueHost(),
+      currentMessages(conv),
+      this.cloudDialogue.followupTargetWorkItemId || undefined,
+    );
+    this.handoffBusy = true;
+    sendConversationHandoff(req, getChatKvStore()).then((): void => {
+      if (!this.pageAlive) return;
+      promptAction.showToast({ message: '已发出接力，配对到同一终端的设备可以接续', duration: 2200 });
+    }).catch((err: Error): void => {
+      if (!this.pageAlive) return;
+      promptAction.showToast({ message: err.message || '发起对话接力失败', duration: 2200 });
+    }).finally((): void => {
+      this.handoffBusy = false;
+    });
+  }
+
+  private async handleAcceptIncomingHandoff(item: ConversationHandoffItem): Promise<void> {
+    if (this.handoffBusy) return;
+    this.handoffBusy = true;
+    const kv = getChatKvStore();
+    try {
+      if (!await canAcceptIncomingHandoff(item, kv)) {
+        this.incomingHandoff = null;
+        throw new Error('这条对话接力已失效');
+      }
+      if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+      const current: Conversation | null = this.presentation.conversation;
+      const targetId: string = item.conversationId ?? '';
+      const draft: string = buildHandoffContinuationDraft(item);
+      // Only a matching transport can identify the original remote conversation.
+      if (item.host === item.slot && targetId.length > 0) {
+        if (this.cloudDialogue.effectiveDialogueHost() !== item.host) {
+          await this.cloudDialogue.setActiveHost(item.host);
+          if (this.cloudDialogue.effectiveDialogueHost() !== item.host) throw new Error('无法连接接力的对话位置');
+        }
+        if (targetId !== current?.id) {
+          this.composer.flushInputDraft();
+          const target: Conversation | null = await getChatRepository().getById(targetId);
+          if (target === null) {
+            await getChatRepository().save(makeConversation(targetId, [], {
+              title: item.title ?? '接力对话', assistantId: current?.assistantId,
+            }));
+          }
+          const key: string = `chat_input_draft/${targetId}`;
+          const existing: string = await kv.get(key) ?? '';
+          await kv.put(key, appendSmartUiDraft(existing, draft));
+          if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+          await router.replaceUrl({ url: 'pages/ChatPage', params: {
+            conversationId: targetId, handoffWorkItemId: item.workItemId ?? '',
+          } });
+          await dismissIncomingHandoff(item, kv);
+          return;
+        }
+        if (item.workItemId !== undefined && this.cloudDialogue.followupTargetWorkItemId !== item.workItemId) {
+          this.cloudDialogue.toggleFollowupTarget(item.workItemId);
+        }
+      }
+      if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+      this.composer.appendSmartUiDraft(draft);
+      this.incomingHandoff = null;
+      dismissIncomingHandoff(item, kv).catch((): void => {});
+      try { focusControl.requestFocus('chat_composer_textarea'); } catch (_e) {}
+      promptAction.showToast({ message: `已接入来自 ${item.sourceDeviceName} 的对话上下文`, duration: 2000 });
+    } catch (e) {
+      if (this.pageAlive && this.pageVisible) promptAction.showToast({ message: (e as Error).message, duration: 2000 });
+    } finally {
+      this.handoffBusy = false;
+    }
+  }
+
+  private handleDismissIncomingHandoff(item: ConversationHandoffItem): void {
+    if (this.handoffBusy) return;
+    this.incomingHandoff = null;
+    dismissIncomingHandoff(item, getChatKvStore()).catch((): void => {});
+  }
+
+  @Builder
+  private RemotePendingApprovalStrip(item: PendingApprovalItem): void {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        Column()
+          .width(7)
+          .height(7)
+          .borderRadius(999)
+          .backgroundColor(item.highRisk || item.requiresLocalApproval ? ERROR : STATUS_AMBER)
+        Text(`${pendingApprovalSourceLabel(item)} · ${item.kind === 'ask_user' ? '等你回答' : item.toolName}`)
+          .fontSize(12.5)
+          .fontFamily(FONT_SANS)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(INK)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.remotePendingApprovals.length > 1) {
+          Text(`共 ${this.remotePendingApprovals.length} 项`)
+            .fontSize(11)
+            .fontColor(INK3)
+        }
+      }
+      .width('100%')
+
+      if ((item.question ?? item.detail).length > 0) {
+        Text(item.question ?? item.detail)
+          .fontSize(11.5)
+          .fontFamily(FONT_SANS)
+          .fontColor(INK2)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+
+      if (item.kind === 'ask_user') {
+        if (item.options !== undefined && item.options.length > 0) {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(item.options, (opt: string): void => {
+              Text(opt)
+                .fontSize(11.5)
+                .fontColor(this.accentColorStore)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .margin({ right: 6, bottom: 4 })
+                .borderRadius(999)
+                .backgroundColor(SURFACE2)
+                .border({ width: 0.75, color: LINE })
+                .onClick((): void => {
+                  this.handleResolveRemoteApproval(item, 'answer', opt);
+                })
+            }, (opt: string): string => `${item.id}-opt-${opt}`)
+          }
+          .width('100%')
+        } else {
+          Row({ space: 6 }) {
+            TextInput({ text: this.remoteApprovalAnswerId === item.id ? this.remoteApprovalAnswerDraft : '', placeholder: '输入简短回复…' })
+              .fontSize(12)
+              .height(32)
+              .layoutWeight(1)
+              .onChange((val: string): void => {
+                this.remoteApprovalAnswerId = item.id;
+                this.remoteApprovalAnswerDraft = val;
+              })
+            Text(this.busyRemoteApprovalId === item.id ? '发送中…' : '回复')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ACCENT_INK)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .borderRadius(999)
+              .backgroundColor(this.accentColorStore)
+              .onClick((): void => {
+                if (this.remoteApprovalAnswerId !== item.id) return;
+                const ans: string = this.remoteApprovalAnswerDraft.trim();
+                if (ans.length === 0) return;
+                this.handleResolveRemoteApproval(item, 'answer', ans);
+              })
+            Text('跳过')
+              .fontSize(12)
+              .fontColor(INK3)
+              .padding({ left: 6, right: 4, top: 6, bottom: 6 })
+              .onClick((): void => { this.handleResolveRemoteApproval(item, 'deny'); })
+          }
+          .width('100%')
+        }
+      } else {
+        Row({ space: 8 }) {
+          if (canApprovePendingRemotely(item)) {
+            Text(this.busyRemoteApprovalId === item.id ? '处理中…' : '批准')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ACCENT_INK)
+              .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+              .borderRadius(999)
+              .backgroundColor(this.accentColorStore)
+              .onClick((): void => { this.handleResolveRemoteApproval(item, 'approve'); })
+          } else {
+            Text('高风险操作请在发起设备确认')
+              .fontSize(11)
+              .fontColor(ERROR)
+              .layoutWeight(1)
+          }
+          Text('拒绝')
+            .fontSize(12)
+            .fontColor(ERROR)
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .borderRadius(999)
+            .backgroundColor(SURFACE2)
+            .border({ width: 0.75, color: LINE })
+            .onClick((): void => { this.handleResolveRemoteApproval(item, 'deny'); })
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+    .borderRadius(14)
+    .backgroundColor(SURFACE)
+    .border({ width: 0.9, color: LINE })
   }
 
   private stopGreetTimer(): void {
@@ -507,6 +814,7 @@ struct ChatPage {
     this.pageVisible = true;
     setVoiceCallPageVisible(this.voiceCall, true);
     this.syncMacTaskPolling();
+    this.startCrossDevicePolling();
     this.homePaneVisible = true;
     markWantRoutingReady(this.getUIContext().getRouter());
     this.syncStreamingFrameRate();
@@ -563,6 +871,7 @@ struct ChatPage {
     this.clearComposerSuggestions();
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageVisible = false;
+    this.stopCrossDevicePolling();
     setVoiceCallPageVisible(this.voiceCall, false);
     this.syncMacTaskPolling();
     this.clearBotConversationViewed();
@@ -761,6 +1070,15 @@ struct ChatPage {
         recap: VoiceCallRecapResult,
       ): Promise<VoiceCallRecapPersistOutcome> =>
         persistVoiceCallRecapItems(getChatKvStore(), conversationId, recap),
+      fetchRemotePendingApprovals: (): Promise<PendingApprovalItem[]> =>
+        fetchVoiceRemotePendingApprovals(getChatKvStore()),
+      resolveRemotePendingApproval: (
+        item: PendingApprovalItem,
+        decision: ApprovalResolveDecision,
+        answer?: string,
+        reason?: string,
+      ): Promise<ApprovalResolveResponse> =>
+        resolveVoiceRemotePendingApproval(getChatKvStore(), item, decision, answer, reason),
     });
     this.messageActions.start({
       repository: getChatRepository(), runService: getConversationRunService(), compactStore: getCompactStore(),
@@ -1032,6 +1350,8 @@ struct ChatPage {
       this.pendingVoiceCallAllowsPermissionPrompt = voiceCallRoute === 'invite';
     }
     this.suspendedMainFollowupId = params ? (params['mainFollowupId'] ?? '') : '';
+    const handoffWorkItemId: string = params ? (params['handoffWorkItemId'] ?? '') : '';
+    if (convId.length > 0 && handoffWorkItemId.length > 0) this.cloudDialogue.toggleFollowupTarget(handoffWorkItemId);
     if (convId.length > 0 && convId === getMainConversationIdSync() && this.suspendedMainFollowupId.length > 0) {
       this.cloudDialogue.toggleFollowupTarget(this.suspendedMainFollowupId);
       this.suspendedMainFollowupId = '';
@@ -2367,10 +2687,71 @@ struct ChatPage {
         onNewTopic: (): void => { this.startNewTopicAction(); },
         onNewChat: (): void => { this.newChat(); },
         onExportChat: (): void => { this.messageActions.exportSheetOpen = true; },
+        onHandoffChat: (): void => { this.handleHandoffCurrentConversation(); },
         onOpenNotice: (notice: TopBarNoticeItem): void => { this.openTopBarNotice(notice); },
         onClearNotices: (): void => { this.clearTopBarNotices(); },
         onControlsHeightChange: (h: number): void => { this.chatHeaderHeight = h; },
       })
+
+      // Wave 2：跨端对话接力与待批轻量提示条（仅在有内容时展示，不阻挡对话正文滚动）
+      if (this.incomingHandoff !== null || this.remotePendingApprovals.length > 0) {
+        Column({ space: 6 }) {
+          if (this.incomingHandoff !== null) {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text(`继续来自 ${this.incomingHandoff.sourceDeviceName} 的对话`)
+                  .fontSize(12.5)
+                  .fontFamily(FONT_SANS)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(INK)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(this.incomingHandoff.summary)
+                  .fontSize(11.5)
+                  .fontFamily(FONT_SANS)
+                  .fontColor(INK3)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Text('接续')
+                .fontSize(12)
+                .fontFamily(FONT_SANS)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(ACCENT_INK)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .borderRadius(999)
+                .backgroundColor(this.accentColorStore)
+                .onClick((): void => {
+                  if (this.incomingHandoff !== null) this.handleAcceptIncomingHandoff(this.incomingHandoff).catch((): void => {});
+                })
+
+              Text('忽略')
+                .fontSize(12)
+                .fontFamily(FONT_SANS)
+                .fontColor(INK3)
+                .padding({ left: 6, right: 4, top: 5, bottom: 5 })
+                .onClick((): void => {
+                  if (this.incomingHandoff !== null) this.handleDismissIncomingHandoff(this.incomingHandoff);
+                })
+            }
+            .width('100%')
+            .padding({ left: 12, right: 10, top: 8, bottom: 8 })
+            .borderRadius(14)
+            .backgroundColor(SURFACE)
+            .border({ width: 0.9, color: LINE })
+          }
+
+          if (this.remotePendingApprovals.length > 0) {
+            this.RemotePendingApprovalStrip(this.remotePendingApprovals[0])
+          }
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14 })
+        .position({ left: 0, top: this.chatHeaderHeight + 4 })
+      }
 
       // 底部悬浮胶囊输入栏 + 原位双态底栏
       Column() {

@@ -1,8 +1,9 @@
-// AmberHostSwitcherPill — 底栏右侧「📱 本机 ⇄ ☁️ 云端」一键切换胶囊
+// AmberHostSwitcherPill — 底栏右侧「本机 / Mac / 云端」三端切换胶囊
 // 严格直连现有 ChatCloudDialogueSession（不新建并行状态机）。
 
+import type { CloudExecutionTarget } from '@amber/chat-domain';
 import {
-  ACCENT, BG_GLASS, HOME_GLASS_EDGE, INK, INK2, INK3, LINE, SURFACE, SURFACE2, accentEdge, accentSoftBg,
+  ACCENT, INK, INK2, INK3, LINE, SURFACE, accentEdge, accentSoftBg,
 } from '../../design/tokens.ets';
 import { FONT_SANS } from '../../design/fonts.ets';
 import { ChatCloudDialogueSession } from '../../platform_impl/chat/ChatCloudDialogueSession.ets';
@@ -20,8 +21,28 @@ export struct AmberHostSwitcherPill {
     return this.cloudDialogue.uiTick >= 0 && this.cloudDialogue.isCurrentConversationSpecialistBot();
   }
 
-  private isCloudActive(): boolean {
-    return this.cloudDialogue.uiTick >= 0 && this.cloudDialogue.isActiveMode();
+  private currentTarget(): CloudExecutionTarget {
+    if (this.cloudDialogue.uiTick < 0) return 'local';
+    return this.cloudDialogue.effectiveDialogueHost();
+  }
+
+  private isRemoteActive(): boolean {
+    const target: CloudExecutionTarget = this.currentTarget();
+    return target === 'cloud' || target === 'mac';
+  }
+
+  private targetLabel(): string {
+    const target: CloudExecutionTarget = this.currentTarget();
+    if (target === 'cloud') return '云端';
+    if (target === 'mac') return 'Mac';
+    return '本机';
+  }
+
+  private targetIconName(): string {
+    const target: CloudExecutionTarget = this.currentTarget();
+    if (target === 'cloud') return 'ph_globe';
+    if (target === 'mac') return 'ph_laptop';
+    return 'ph_cpu';
   }
 
   private handlePrimaryTap(): void {
@@ -30,24 +51,39 @@ export struct AmberHostSwitcherPill {
       this.onOpenGatewaySettings();
       return;
     }
-    this.cloudDialogue.setCloudModeEnabled(!this.cloudDialogue.enabled).catch((): void => {});
+    this.cloudDialogue.cycleActiveHost().catch((): void => {});
   }
 
   @Builder
   HostMenu(): void {
     Menu() {
-      MenuItem({ content: this.isCloudActive() ? '✓ 云端主对话' : '切换到云端主对话' })
-        .enabled(this.cloudDialogue.paired)
+      MenuItem({ content: this.currentTarget() === 'local' ? '✓ 本机直连' : '切到本机直连' })
         .onClick((): void => {
-          if (this.cloudDialogue.paired) {
-            this.cloudDialogue.setCloudModeEnabled(true).catch((): void => {});
+          this.cloudDialogue.setActiveHost('local').catch((): void => {});
+        })
+      MenuItem({
+        content: this.currentTarget() === 'mac'
+          ? '✓ Mac 终端'
+          : (this.cloudDialogue.macPaired ? '切到 Mac 终端' : 'Mac 终端（未配对）'),
+      })
+        .enabled(this.cloudDialogue.macPaired)
+        .onClick((): void => {
+          if (this.cloudDialogue.macPaired) {
+            this.cloudDialogue.setActiveHost('mac').catch((): void => {});
           }
         })
-      MenuItem({ content: !this.isCloudActive() ? '✓ 本机直连对话' : '切换到本机直连' })
+      MenuItem({
+        content: this.currentTarget() === 'cloud'
+          ? '✓ 云端终端'
+          : (this.cloudDialogue.cloudPaired ? '切到云端终端' : '云端终端（未配对）'),
+      })
+        .enabled(this.cloudDialogue.cloudPaired)
         .onClick((): void => {
-          this.cloudDialogue.setCloudModeEnabled(false).catch((): void => {});
+          if (this.cloudDialogue.cloudPaired) {
+            this.cloudDialogue.setActiveHost('cloud').catch((): void => {});
+          }
         })
-      MenuItem({ content: this.cloudDialogue.paired ? 'Mac Gateway 设置…' : '配对 Mac Gateway…' })
+      MenuItem({ content: 'Amber 多终端设置…' })
         .onClick((): void => {
           this.onOpenGatewaySettings();
         })
@@ -60,19 +96,19 @@ export struct AmberHostSwitcherPill {
         .width(7)
         .height(7)
         .borderRadius(999)
-        .backgroundColor(this.isCloudActive() ? this.accentColorStore : INK3)
+        .backgroundColor(this.isRemoteActive() ? this.accentColorStore : INK3)
 
       Icon({
-        name: this.isCloudActive() ? 'ph_globe' : 'ph_laptop',
+        name: this.targetIconName(),
         iconSize: 15,
-        color: this.isCloudActive() ? this.accentColorStore : INK2,
+        color: this.isRemoteActive() ? this.accentColorStore : INK2,
       })
 
-      Text(this.isCloudActive() ? '云端' : '本机')
+      Text(this.targetLabel())
         .fontSize(12)
         .fontFamily(FONT_SANS)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.isCloudActive() ? INK : INK2)
+        .fontColor(this.isRemoteActive() ? INK : INK2)
         .maxLines(1)
     }
     .opacity(this.themeEpoch >= 0 ? 1 : 1)
@@ -80,12 +116,12 @@ export struct AmberHostSwitcherPill {
     .constraintSize({ minWidth: 74 })
     .padding({ left: 11, right: 12 })
     .borderRadius(999)
-    .backgroundColor(this.isCloudActive()
+    .backgroundColor(this.isRemoteActive()
       ? accentSoftBg(this.accentColorStore)
       : SURFACE)
     .border({
       width: 0.9,
-      color: this.isCloudActive() ? accentEdge(this.accentColorStore) : LINE,
+      color: this.isRemoteActive() ? accentEdge(this.accentColorStore) : LINE,
     })
     .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
@@ -95,9 +131,9 @@ export struct AmberHostSwitcherPill {
     })
     .bindContextMenu(this.HostMenu(), ResponseType.LongPress)
     .accessibilityText(this.isSpecialistBot()
-      ? '专职 Bot 使用本机执行，切回主对话可恢复原云端设置'
-      : (this.isCloudActive()
-        ? '当前为云端主对话，点按切换本机，长按打开宿主菜单'
-        : (this.cloudDialogue.paired ? '当前为本机对话，点按切换云端，长按打开宿主菜单' : '未配对云端网关，点按前往配对')))
+      ? '专职 Bot 使用本机执行，切回主对话可恢复原终端设置'
+      : (this.cloudDialogue.paired
+        ? `当前为${this.targetLabel()}对话，点按切换终端，长按选择本机、Mac 或云端`
+        : '尚未配对多终端，点按前往配对'))
   }
 }

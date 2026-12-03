@@ -29,6 +29,22 @@ import type {
   CloudDialogueEvent,
   CloudDialogueEventsPage,
   CloudDialogueFeatureSupport,
+  CloudDialogueAttachmentInput,
+  AmberRelayItemKind,
+  AmberRelayTargetPlatform,
+  AmberRelayCreateRequest,
+  AmberRelayItemMeta,
+  AmberRelayListResponse,
+  AmberRelayItemDetail,
+  AmberRelayDeleteResponse,
+  RemoteGatewaySlot,
+  ActiveDialogueHost,
+  GatewaySlotConnection,
+  DualSlotGatewayConfig,
+  DeviceCapabilitiesRegisterRequest,
+  DeviceCallPollItem,
+  DeviceCallResultPayload,
+  DeviceCapabilitiesSnapshot,
   CloudDialogueReplyRefInput,
   CloudDialogueReactionRequest,
   CloudDialogueReactionResult,
@@ -43,6 +59,32 @@ import type {
   MemorySyncBatchRequest,
   MemorySyncBatchResultItem,
   MemorySyncBatchResponse,
+  PendingApprovalItem,
+  PendingApprovalsListResponse,
+  ApprovalResolveRequest,
+  ApprovalResolveResponse,
+  RawPendingApprovalsEnvelope,
+  RawApprovalResolveResponse,
+  DeviceContextSnapshotPutPayload,
+  DeviceContextSnapshotStatusResponse,
+  RawDeviceContextSnapshotStatus,
+  SyncTodoItem,
+  TodoSyncListResponse,
+  TodoSyncBatchRequest,
+  TodoSyncBatchResponse,
+  RawTodoSyncListResponse,
+  RawTodoSyncBatchResponse,
+  ProceduralRuleStatus,
+  ProceduralRuleItem,
+  ProceduralRuleListResponse,
+  RawProceduralRuleListResponse,
+  ConversationHandoffCreateRequest,
+  ConversationHandoffItem,
+  ConversationHandoffListResponse,
+  ConversationHandoffDeleteResponse,
+  RawConversationHandoffItem,
+  RawConversationHandoffListResponse,
+  RawConversationHandoffDeleteResponse,
 } from '@amber/chat-domain';
 import {
   normalizePendingApproval,
@@ -53,6 +95,7 @@ import {
   CLOUD_DIALOGUE_VERSION_HEADER,
   CLOUD_DIALOGUE_CONTRACT_VERSION,
   CLOUD_DIALOGUE_FEATURES_HEADER,
+  CLOUD_DIALOGUE_FEATURE_ATTACHMENTS,
   CLOUD_DIALOGUE_DEFAULT_FEATURES,
   CLOUD_LOCAL_APPROVAL_NOTICE,
   buildCloudDialogueHeaders,
@@ -60,20 +103,49 @@ import {
   normalizeCloudDialogueReceipt,
   normalizeCloudDialogueEvent,
   normalizeCloudDialogueReactionResult,
+  normalizeDialogueAttachmentInput,
+  validateRelayCreateRequest,
+  MAX_DIALOGUE_ATTACHMENTS,
+  normalizeRelayItemMeta,
+  normalizeRelayItemDetail,
+  normalizeRelayListResponse,
+  AMBER_RELAY_MAX_BYTES,
+  classifyGatewaySlot,
+  loadDualSlotGatewayConfig,
+  saveGatewaySlotConnection,
+  saveActiveDialogueHost,
+  removeGatewaySlotConnection,
+  primaryRemoteConnection,
+  sameGatewaySlotPairing,
+  normalizeDeviceCallPollItems,
+  normalizeDeviceCapabilitiesSnapshots,
+  DEVICE_TOOL_DEFAULT_POLL_WAIT_SECONDS,
+  DEVICE_TOOL_MAX_POLL_WAIT_SECONDS,
   buildProactiveRestraintPatch, normalizeProactiveSummary,
   MEMORY_SYNC_BATCH_MAX_OPS,
   MEMORY_SYNC_BATCH_MAX_BYTES,
   MEMORY_SYNC_CHANGES_MAX_LIMIT,
   utf8ByteLength,
   normalizeSyncMemory,
+  normalizePendingApprovalsResponse,
+  normalizeApprovalResolveResponse,
+  normalizeDeviceContextStatusResponse,
+  normalizeTodoSyncListResponse,
+  normalizeTodoSyncBatchResponse,
+  normalizeProceduralRuleListResponse,
+  normalizeConversationHandoffItem,
+  normalizeConversationHandoffListResponse,
+  validateHandoffCreateRequest,
 } from '@amber/chat-domain';
 
 export {
   CLOUD_DIALOGUE_VERSION_HEADER,
   CLOUD_DIALOGUE_CONTRACT_VERSION,
   CLOUD_DIALOGUE_FEATURES_HEADER,
+  CLOUD_DIALOGUE_FEATURE_ATTACHMENTS,
   CLOUD_DIALOGUE_DEFAULT_FEATURES,
   CLOUD_LOCAL_APPROVAL_NOTICE,
+  classifyGatewaySlot,
 };
 export type {
   CloudDialogueInputState,
@@ -83,6 +155,22 @@ export type {
   CloudDialogueEvent,
   CloudDialogueEventsPage,
   CloudDialogueFeatureSupport,
+  CloudDialogueAttachmentInput,
+  AmberRelayItemKind,
+  AmberRelayTargetPlatform,
+  AmberRelayCreateRequest,
+  AmberRelayItemMeta,
+  AmberRelayListResponse,
+  AmberRelayItemDetail,
+  AmberRelayDeleteResponse,
+  RemoteGatewaySlot,
+  ActiveDialogueHost,
+  GatewaySlotConnection,
+  DualSlotGatewayConfig,
+  DeviceCapabilitiesRegisterRequest,
+  DeviceCallPollItem,
+  DeviceCallResultPayload,
+  DeviceCapabilitiesSnapshot,
   CloudDialogueReplyRefInput,
   CloudDialogueReactionRequest,
   CloudDialogueReactionResult,
@@ -94,7 +182,6 @@ export type {
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'MacGateway';
-const CONNECTION_KEY: string = 'mac_gateway_connection_v1';
 export const CLOUD_DIALOGUE_ENABLED_KEY: string = 'mac_gateway_cloud_dialogue_enabled_v1';
 export const CLOUD_DIALOGUE_STATE_KEY: string = 'mac_gateway_cloud_dialogue_state_v1';
 const CLOUD_IMPORT_KID_KEY_PREFIX: string = 'mac_gateway_cloud_import_kid_v1:';
@@ -115,20 +202,13 @@ export interface MacGatewayPairingPayload {
   s: string;
 }
 
-export interface MacGatewayConnection {
-  gatewayId: string;
-  name: string;
-  addrs: string[];
-  port: number;
-  fingerprint: string;
-  deviceId: string;
-  token: string;
-}
+export type MacGatewayConnection = GatewaySlotConnection;
 
 export const sameApprovalPairing = (current: MacGatewayConnection | null, source: MacGatewayConnection): boolean =>
-  current !== null && source.gatewayId.length > 0 &&
-  current.gatewayId === source.gatewayId && current.deviceId === source.deviceId &&
-  current.fingerprint === source.fingerprint && current.token === source.token;
+  source.gatewayId.length > 0 && sameGatewaySlotPairing(current, source);
+
+export const dialogueStateKeyForGateway = (conn: MacGatewayConnection): string =>
+  `${CLOUD_DIALOGUE_STATE_KEY}:${conn.slot ?? classifyGatewaySlot(conn)}:${conn.gatewayId}:${conn.deviceId}`;
 
 export interface MacGatewayGateway {
   id: string;
@@ -177,6 +257,7 @@ export interface MacGatewayStatus {
   soulRevision?: number;
   // C-MEM-V1:可选的云端记忆高水位版本号（默认 0，兼容老服务端）
   memoryRev?: number;
+  reportsMemoryRev?: boolean;
 }
 
 export type CloudAgentSoulWriteSource = 'harmony_ui' | 'harmony_chat';
@@ -205,6 +286,9 @@ export interface CloudAgentSoulPayload {
   history: CloudAgentSoulHistoryItem[];
 }
 
+const isValidSoulPayload = (raw: CloudAgentSoulPayload | null): boolean =>
+  raw !== null && Number.isSafeInteger(raw.revision) && raw.revision >= 0 && typeof raw.displayName === 'string';
+
 export interface CloudAgentSoulPutRequest {
   displayName: string;
   tagline: string;
@@ -223,6 +307,7 @@ export interface CloudDialogueClientLike {
     text: string,
     conversationId?: string,
     replyTo?: CloudDialogueReplyRefInput,
+    attachments?: CloudDialogueAttachmentInput[],
   ): Promise<CloudDialogueReceipt>;
   inputs(
     workItemId: string,
@@ -230,6 +315,7 @@ export interface CloudDialogueClientLike {
     text: string,
     conversationId?: string,
     replyTo?: CloudDialogueReplyRefInput,
+    attachments?: CloudDialogueAttachmentInput[],
   ): Promise<CloudDialogueReceipt>;
   stop(workItemId: string, requestId: string, conversationId?: string): Promise<CloudDialogueReceipt>;
   receipts(requestId: string, conversationId?: string): Promise<CloudDialogueReceipt>;
@@ -261,6 +347,11 @@ export interface CloudDialogueClientLike {
   getMemoryChanges?(since?: number, limit?: number): Promise<MemorySyncChangesResponse>;
   postMemoryBatch?(req: MemorySyncBatchRequest): Promise<MemorySyncBatchResponse>;
   fetchCloudConfiguration?(): Promise<CloudConfigViewDto>;
+  createRelayItem?(req: AmberRelayCreateRequest): Promise<AmberRelayItemMeta>;
+  listRelayItems?(sinceMs?: number, targetSelf?: boolean): Promise<AmberRelayListResponse>;
+  getRelayItem?(id: string): Promise<AmberRelayItemDetail>;
+  deleteRelayItem?(id: string): Promise<AmberRelayDeleteResponse>;
+  getDeviceCapabilities?(): Promise<DeviceCapabilitiesSnapshot[]>;
 }
 
 export const isValidCloudRequestId = (requestId: string): boolean => {
@@ -315,19 +406,20 @@ export class MacGatewayError extends Error {
   }
 }
 
-export const describeMacGatewayError = (e: Error): string => {
+export const describeMacGatewayError = (e: Error | MacGatewayError): string => {
   if (!(e instanceof MacGatewayError)) return `操作失败：${e.message}`;
   switch (e.kind) {
-    case 'unreachable': return '无法连接 Mac：确认 Mac 未睡眠，且网络可达（同一局域网、Tailscale 或公网地址）';
-    case 'certificate': return 'Mac 的证书与配对时不一致（可能重装过 amber-gateway），请取消配对后重新扫码';
-    case 'unauthorized': return '此设备已在 Mac 上被吊销，请重新配对';
-    case 'invalid': return 'Mac Gateway 返回了无法识别的数据';
+    case 'unreachable': return '无法连接目标终端，请检查网络和终端是否在线';
+    case 'certificate': return '目标终端的证书与配对时不一致，请核对指纹后重新配对';
+    case 'unauthorized': return '此设备的配对已被目标终端吊销，请重新配对';
+    case 'invalid': return '目标终端返回了无法识别的数据';
     default:
       if (e.errorCode === 'request_id_conflict') return '请求 ID 冲突，请重新发送';
       if (e.errorCode === 'task_terminal') return '该云任务已结束，无法继续补充或停止';
       if (e.errorCode === 'task_not_found') return '未找到对应的云任务';
       if (e.errorCode === 'receipt_not_found') return '未找到对应的请求回执';
       if (e.errorCode === 'invalid_cursor') return '事件游标无效';
+      if (e.errorCode === 'attachments_unsupported') return '目标终端版本暂不支持附件。请更新终端，或切到本机发送。';
       if (e.errorCode === 'invalid_request') return '请求参数无效（请检查内容长度与格式）';
       if (e.errorCode === 'untrusted_device' || e.errorCode === 'envelope_expired'
         || e.errorCode === 'credential_action_required' || e.errorCode === 'import_key_changed'
@@ -383,7 +475,41 @@ interface CloudDialogueMessagePayload {
   text: string;
   conversationId?: string;
   replyTo?: CloudDialogueReplyRefInput;
+  attachments?: CloudDialogueAttachmentInput[];
 }
+
+export interface RemoteScreenPeekResponse {
+  status: 'ok' | 'offline' | 'error';
+  deviceId?: string;
+  deviceName?: string;
+  relayId?: string;
+  mimeType?: string;
+  dataBase64?: string;
+  message?: string;
+  result?: RemoteScreenPeekImage;
+}
+
+interface RemoteScreenPeekImage {
+  thumbnailBase64?: string;
+}
+
+interface RemoteScreenPeekRequest {
+  maxEdgePx: number;
+}
+
+const normalizeOutgoingAttachments = (
+  raw: CloudDialogueAttachmentInput[] | undefined,
+): CloudDialogueAttachmentInput[] => {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  if (raw.length > MAX_DIALOGUE_ATTACHMENTS) throw new Error('每条消息最多可发送 6 个附件');
+  const out: CloudDialogueAttachmentInput[] = [];
+  for (let i: number = 0; i < raw.length; i++) {
+    const normalized: CloudDialogueAttachmentInput | null = normalizeDialogueAttachmentInput(raw[i]);
+    if (normalized === null) throw new Error('附件内容无效，请重新选择');
+    out.push(normalized);
+  }
+  return out;
+};
 
 const readResponseHeaderCaseInsensitive = (
   headers: Record<string, string | string[] | undefined> | undefined,
@@ -406,10 +532,13 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   private fingerprint: string;
   private token: string | null;
   private preferred: string | null = null;
+  private mailboxPollEpoch: number = 0;
+  private mailboxPollSession: rcp.Session | null = null;
   private lastDialogueFeatures: CloudDialogueFeatureSupport = {
     negotiated: false,
     replyRef: false,
     reaction: false,
+    attachments: false,
     raw: [],
   };
 
@@ -429,10 +558,12 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     return JSON.parse(await this.send('POST', '/v1/pair', JSON.stringify(body))) as PairResponse;
   }
 
-  async status(): Promise<MacGatewayStatus> {
-    const text: string = await this.send('GET', '/v1/status', undefined);
+  async status(transferTimeoutMs: number = 25000): Promise<MacGatewayStatus> {
+    const resp: SendResponse = await this.sendWithResponse(
+      'GET', '/v1/status', undefined, undefined, undefined, undefined, transferTimeoutMs,
+    );
     try {
-      const parsed: MacGatewayStatus = JSON.parse(text) as MacGatewayStatus;
+      const parsed: MacGatewayStatus = JSON.parse(resp.text) as MacGatewayStatus;
       if (Array.isArray(parsed.sessions)) {
         parsed.sessions = parsed.sessions.map((s: MacGatewaySession): MacGatewaySession => {
           return {
@@ -443,8 +574,9 @@ export class MacGatewayClient implements CloudDialogueClientLike {
           };
         });
       }
-      parsed.memoryRev = typeof parsed.memoryRev === 'number' && Number.isFinite(parsed.memoryRev) && parsed.memoryRev >= 0
-        ? Math.floor(parsed.memoryRev) : 0;
+      const memoryRev: number | undefined = parsed.memoryRev;
+      parsed.reportsMemoryRev = typeof memoryRev === 'number' && Number.isFinite(memoryRev) && memoryRev >= 0;
+      parsed.memoryRev = parsed.reportsMemoryRev ? Math.floor(memoryRev ?? 0) : 0;
       return parsed;
     } catch (_e) {
       throw new MacGatewayError('invalid', 'invalid response');
@@ -474,6 +606,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       negotiated: this.lastDialogueFeatures.negotiated,
       replyRef: this.lastDialogueFeatures.replyRef,
       reaction: this.lastDialogueFeatures.reaction,
+      attachments: this.lastDialogueFeatures.attachments === true,
       raw: this.lastDialogueFeatures.raw.slice(),
     };
   }
@@ -488,18 +621,32 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     return parsed;
   }
 
+  private async requireDialogueAttachments(conversationId?: string): Promise<void> {
+    if (this.lastDialogueFeatures.attachments === true) return;
+    const page: CloudDialogueEventsPage = await this.events(0, 1, conversationId);
+    if (page.supportedFeatures?.attachments !== true) {
+      throw new MacGatewayError('server', 'attachments_unsupported', 0, 'attachments_unsupported');
+    }
+  }
+
   async messages(
     requestId: string,
     text: string,
     conversationId?: string,
     replyTo?: CloudDialogueReplyRefInput,
+    attachments?: CloudDialogueAttachmentInput[],
   ): Promise<CloudDialogueReceipt> {
     if (!isValidCloudRequestId(requestId)) {
       throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
     }
-    const textError: string | null = validateCloudDialogueText(text);
-    if (textError !== null) {
-      throw new MacGatewayError('server', textError, 400, 'invalid_request');
+    const cleanAttachments: CloudDialogueAttachmentInput[] = normalizeOutgoingAttachments(attachments);
+    if (cleanAttachments.length === 0) {
+      const textError: string | null = validateCloudDialogueText(text);
+      if (textError !== null) {
+        throw new MacGatewayError('server', textError, 400, 'invalid_request');
+      }
+    } else if (text.length > CLOUD_TEXT_MAX_LEN) {
+      throw new MacGatewayError('server', '消息长度超过上限（24000 字符）', 400, 'invalid_request');
     }
     const body: CloudDialogueMessagePayload = { requestId: requestId, text: text };
     const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
@@ -510,6 +657,10 @@ export class MacGatewayClient implements CloudDialogueClientLike {
         originLedgerId: replyTo.originLedgerId.trim(),
         eventId: replyTo.eventId.trim(),
       };
+    }
+    if (cleanAttachments.length > 0) {
+      await this.requireDialogueAttachments(conversationId);
+      body.attachments = cleanAttachments;
     }
     const resp: SendResponse = await this.sendWithResponse(
       'POST',
@@ -530,14 +681,20 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     text: string,
     conversationId?: string,
     replyTo?: CloudDialogueReplyRefInput,
+    attachments?: CloudDialogueAttachmentInput[],
   ): Promise<CloudDialogueReceipt> {
     const targetId: string = workItemId.trim();
     if (targetId.length === 0 || !isValidCloudRequestId(requestId)) {
       throw new MacGatewayError('server', 'invalid_request', 400, 'invalid_request');
     }
-    const textError: string | null = validateCloudDialogueText(text);
-    if (textError !== null) {
-      throw new MacGatewayError('server', textError, 400, 'invalid_request');
+    const cleanAttachments: CloudDialogueAttachmentInput[] = normalizeOutgoingAttachments(attachments);
+    if (cleanAttachments.length === 0) {
+      const textError: string | null = validateCloudDialogueText(text);
+      if (textError !== null) {
+        throw new MacGatewayError('server', textError, 400, 'invalid_request');
+      }
+    } else if (text.length > CLOUD_TEXT_MAX_LEN) {
+      throw new MacGatewayError('server', '消息长度超过上限（24000 字符）', 400, 'invalid_request');
     }
     const body: CloudDialogueMessagePayload = { requestId: requestId, text: text };
     const convId: string = typeof conversationId === 'string' ? conversationId.trim() : '';
@@ -548,6 +705,10 @@ export class MacGatewayClient implements CloudDialogueClientLike {
         originLedgerId: replyTo.originLedgerId.trim(),
         eventId: replyTo.eventId.trim(),
       };
+    }
+    if (cleanAttachments.length > 0) {
+      await this.requireDialogueAttachments(conversationId);
+      body.attachments = cleanAttachments;
     }
     const path: string = `/v2/work-items/${encodeURIComponent(targetId)}/inputs`;
     const resp: SendResponse = await this.sendWithResponse(
@@ -734,7 +895,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   }
 
   async getSoul(): Promise<CloudAgentSoulPayload> {
-    return this.parseJson<CloudAgentSoulPayload>(await this.send('GET', '/v2/soul', undefined));
+    return this.parseSoul(await this.send('GET', '/v2/soul', undefined));
   }
 
   async decide(
@@ -772,9 +933,13 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   }
 
   async putSoul(req: CloudAgentSoulPutRequest): Promise<CloudAgentSoulPayload> {
-    return this.parseJson<CloudAgentSoulPayload>(
-      await this.send('PUT', '/v2/soul', JSON.stringify(req)),
-    );
+    return this.parseSoul(await this.send('PUT', '/v2/soul', JSON.stringify(req)));
+  }
+
+  private parseSoul(text: string): CloudAgentSoulPayload {
+    const raw: CloudAgentSoulPayload = this.parseJson<CloudAgentSoulPayload>(text);
+    if (!isValidSoulPayload(raw)) throw new MacGatewayError('invalid', 'invalid soul response');
+    return raw;
   }
 
   async getMemoryChanges(
@@ -789,18 +954,21 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const raw: MemorySyncChangesResponse = this.parseJson<MemorySyncChangesResponse>(
       await this.send('GET', path, undefined),
     );
-    const items: SyncMemory[] = [];
-    if (Array.isArray(raw.items)) {
-      for (const entry of raw.items) {
-        const normalized: SyncMemory | null = normalizeSyncMemory(entry);
-        if (normalized !== null) items.push(normalized);
-      }
+    if (raw === null || !Array.isArray(raw.items) || !Number.isSafeInteger(raw.nextRev)
+      || raw.nextRev < 0 || typeof raw.hasMore !== 'boolean') {
+      throw new MacGatewayError('invalid', 'invalid memory changes response');
     }
-    const nextRev: number = typeof raw.nextRev === 'number' && Number.isFinite(raw.nextRev) && raw.nextRev >= 0
-      ? Math.floor(raw.nextRev) : safeSince;
+    const items: SyncMemory[] = [];
+    for (const entry of raw.items) {
+      const normalized: SyncMemory | null = normalizeSyncMemory(entry);
+      if (normalized === null || !Number.isSafeInteger(entry.rev) || entry.rev < 0 || typeof entry.content !== 'string') {
+        throw new MacGatewayError('invalid', 'invalid memory change item');
+      }
+      items.push(normalized);
+    }
     return {
       items,
-      nextRev,
+      nextRev: raw.nextRev,
       hasMore: raw.hasMore === true,
       resetRequired: raw.resetRequired === true,
     };
@@ -846,6 +1014,279 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     return { results, memoryRev };
   }
 
+  // ── DeviceToolMailbox (device-tool/1) ──
+
+  async putDeviceCapabilities(req: DeviceCapabilitiesRegisterRequest): Promise<void> {
+    await this.send('PUT', '/v2/devices/self/capabilities', JSON.stringify(req));
+  }
+
+  async pollDeviceCalls(waitSeconds: number = DEVICE_TOOL_DEFAULT_POLL_WAIT_SECONDS): Promise<DeviceCallPollItem[]> {
+    const safeWait: number = Number.isFinite(waitSeconds)
+      ? Math.max(0, Math.min(DEVICE_TOOL_MAX_POLL_WAIT_SECONDS, Math.floor(waitSeconds)))
+      : DEVICE_TOOL_DEFAULT_POLL_WAIT_SECONDS;
+    const timeoutMs: number = Math.max(30000, (safeWait + 10) * 1000);
+    const resp: SendResponse = await this.sendWithResponse(
+      'GET',
+      `/v2/devices/self/calls?wait=${safeWait}`,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      timeoutMs,
+      this.mailboxPollEpoch,
+    );
+    if (resp.text.trim().length === 0) return [];
+    const parsed: Partial<DeviceCallPollItem>[] = this.parseJson<Partial<DeviceCallPollItem>[]>(resp.text);
+    return normalizeDeviceCallPollItems(parsed);
+  }
+
+  cancelDeviceCallPoll(): void {
+    this.mailboxPollEpoch++;
+    try {
+      this.mailboxPollSession?.cancel();
+    } catch (_e) {
+      // 请求可能恰好已返回；当前代次的响应仍会被丢弃。
+    }
+  }
+
+  async postDeviceCallResult(callId: string, payload: DeviceCallResultPayload): Promise<void> {
+    const cleanId: string = callId.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', 'invalid_call_id', 400, 'invalid_request');
+    }
+    await this.send('POST', `/v2/devices/self/calls/${encodeURIComponent(cleanId)}/result`, JSON.stringify(payload));
+  }
+
+  async getDeviceCapabilities(): Promise<DeviceCapabilitiesSnapshot[]> {
+    const text: string = await this.send('GET', '/v2/devices/capabilities', undefined);
+    if (text.trim().length === 0) return [];
+    const parsed: Partial<DeviceCapabilitiesSnapshot>[] = this.parseJson<Partial<DeviceCapabilitiesSnapshot>[]>(text);
+    return normalizeDeviceCapabilitiesSnapshots(parsed);
+  }
+
+  // ── Amber Drop (/v2/relay/items) ──
+
+  async createRelayItem(req: AmberRelayCreateRequest): Promise<AmberRelayItemMeta> {
+    const errMsg: string | null = validateRelayCreateRequest(req);
+    if (errMsg !== null) {
+      throw new MacGatewayError('server', errMsg, 400, 'invalid_request');
+    }
+    const resp: SendResponse = await this.sendWithResponse(
+      'POST',
+      '/v2/relay/items',
+      JSON.stringify(req),
+      undefined,
+      undefined,
+      undefined,
+      60000,
+    );
+    const parsed: Partial<AmberRelayItemMeta> = this.parseJson<Partial<AmberRelayItemMeta>>(resp.text);
+    const meta: AmberRelayItemMeta | null = normalizeRelayItemMeta(parsed);
+    if (meta === null) {
+      throw new MacGatewayError('invalid', 'invalid relay item response');
+    }
+    return meta;
+  }
+
+  async listRelayItems(sinceMs?: number, targetSelf: boolean = true): Promise<AmberRelayListResponse> {
+    const queryParts: string[] = [];
+    if (sinceMs !== undefined && Number.isFinite(sinceMs) && sinceMs > 0) {
+      queryParts.push(`since=${Math.floor(sinceMs)}`);
+    }
+    if (targetSelf) {
+      queryParts.push('targetSelf=true');
+    }
+    const query: string = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+    const text: string = await this.send('GET', `/v2/relay/items${query}`, undefined);
+    const parsed: Partial<AmberRelayListResponse> = this.parseJson<Partial<AmberRelayListResponse>>(text);
+    return normalizeRelayListResponse(parsed);
+  }
+
+  async getRelayItem(id: string): Promise<AmberRelayItemDetail> {
+    const cleanId: string = id.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', 'invalid_relay_id', 400, 'invalid_request');
+    }
+    const resp: SendResponse = await this.sendWithResponse(
+      'GET',
+      `/v2/relay/items/${encodeURIComponent(cleanId)}`,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      60000,
+      undefined,
+      Math.ceil(AMBER_RELAY_MAX_BYTES / 3) * 4 + 4096,
+    );
+    const parsed: Partial<AmberRelayItemDetail> = this.parseJson<Partial<AmberRelayItemDetail>>(resp.text);
+    const detail: AmberRelayItemDetail | null = normalizeRelayItemDetail(parsed);
+    if (detail === null || detail.id !== cleanId) {
+      throw new MacGatewayError('invalid', 'invalid relay item detail');
+    }
+    return detail;
+  }
+
+  async deleteRelayItem(id: string): Promise<AmberRelayDeleteResponse> {
+    const cleanId: string = id.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', 'invalid_relay_id', 400, 'invalid_request');
+    }
+    const text: string = await this.send('DELETE', `/v2/relay/items/${encodeURIComponent(cleanId)}`, undefined);
+    const parsed: AmberRelayDeleteResponse = this.parseJson<AmberRelayDeleteResponse>(text);
+    if (parsed === null || typeof parsed.deleted !== 'boolean' || parsed.id !== cleanId) {
+      throw new MacGatewayError('invalid', 'invalid relay delete response');
+    }
+    return parsed;
+  }
+
+  // ── #3 Approve Anywhere (/v2/approvals) ──
+
+  async getPendingApprovals(slot?: RemoteGatewaySlot): Promise<PendingApprovalsListResponse> {
+    const text: string = await this.send('GET', '/v2/approvals/pending', undefined);
+    if (text.trim().length === 0) return { items: [], serverTimeMs: 0 };
+    const parsed: RawPendingApprovalsEnvelope = this.parseJson<RawPendingApprovalsEnvelope>(text);
+    return normalizePendingApprovalsResponse(parsed, slot);
+  }
+
+  async resolveApproval(
+    id: string, req: ApprovalResolveRequest, byVoice: boolean = false, canSend?: () => Promise<boolean>,
+  ): Promise<ApprovalResolveResponse> {
+    const cleanId: string = id.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', 'invalid_approval_id', 400, 'invalid_request');
+    }
+    const response: SendResponse = await this.sendWithResponse(
+      'POST',
+      `/v2/approvals/${encodeURIComponent(cleanId)}/resolve`,
+      JSON.stringify(req),
+      { 'X-Amber-Surface': byVoice ? 'voice' : 'app' },
+      canSend,
+    );
+    const parsed: RawApprovalResolveResponse = this.parseJson<RawApprovalResolveResponse>(response.text);
+    const normalized: ApprovalResolveResponse | null = normalizeApprovalResolveResponse(parsed, cleanId);
+    const expected: string = req.decision === 'approve' ? 'approved' : (req.decision === 'deny' ? 'denied' : 'answered');
+    if (normalized === null || (normalized.status !== 'already_resolved' && normalized.status !== expected)) {
+      throw new MacGatewayError('invalid', 'invalid approval resolve response');
+    }
+    return normalized;
+  }
+
+  // ── #4 DeviceContextSnapshot (/v2/device-context/snapshot) ──
+
+  async putDeviceContextSnapshot(
+    payload: DeviceContextSnapshotPutPayload,
+    canSend?: () => Promise<boolean>,
+  ): Promise<DeviceContextSnapshotStatusResponse> {
+    const response: SendResponse = await this.sendWithResponse(
+      'PUT', '/v2/device-context/snapshot', JSON.stringify(payload), undefined, canSend, undefined, 8000,
+    );
+    const parsed: RawDeviceContextSnapshotStatus = this.parseJson<RawDeviceContextSnapshotStatus>(response.text);
+    return normalizeDeviceContextStatusResponse(parsed);
+  }
+
+  async deleteDeviceContextSnapshot(): Promise<void> {
+    await this.sendWithResponse('DELETE', '/v2/device-context/snapshot', undefined, undefined, undefined, undefined, 8000);
+  }
+
+  async getDeviceContextSnapshot(): Promise<DeviceContextSnapshotStatusResponse> {
+    const text: string = await this.send('GET', '/v2/device-context/snapshot', undefined);
+    const parsed: RawDeviceContextSnapshotStatus = this.parseJson<RawDeviceContextSnapshotStatus>(text);
+    return normalizeDeviceContextStatusResponse(parsed);
+  }
+
+  // ── #5 PersonalTodo & Rules Sync (/v2/todos, /v2/rules) ──
+
+  async getTodos(sinceMs?: number): Promise<TodoSyncListResponse> {
+    const query: string = sinceMs !== undefined && Number.isFinite(sinceMs) && sinceMs > 0
+      ? `?since=${Math.floor(sinceMs)}`
+      : '';
+    const text: string = await this.send('GET', `/v2/todos${query}`, undefined);
+    const parsed: RawTodoSyncListResponse = this.parseJson<RawTodoSyncListResponse>(text);
+    const response: TodoSyncListResponse = normalizeTodoSyncListResponse(parsed);
+    if (parsed === null || !Array.isArray(parsed.items) || response.items.length !== parsed.items.length) {
+      throw new MacGatewayError('invalid', 'invalid todo sync list');
+    }
+    return response;
+  }
+
+  async postTodosBatch(req: TodoSyncBatchRequest): Promise<TodoSyncBatchResponse> {
+    const text: string = await this.send('POST', '/v2/todos/batch', JSON.stringify(req));
+    const parsed: RawTodoSyncBatchResponse = this.parseJson<RawTodoSyncBatchResponse>(text);
+    const response: TodoSyncBatchResponse = normalizeTodoSyncBatchResponse(parsed);
+    if (parsed === null || !Array.isArray(parsed.items) || response.items.length !== parsed.items.length) {
+      throw new MacGatewayError('invalid', 'invalid todo sync batch');
+    }
+    return response;
+  }
+
+  async getRules(status?: ProceduralRuleStatus, scope?: string): Promise<ProceduralRuleListResponse> {
+    const queryParts: string[] = [];
+    if (status !== undefined) queryParts.push(`status=${encodeURIComponent(status)}`);
+    if (scope !== undefined && scope.trim().length > 0) queryParts.push(`scope=${encodeURIComponent(scope.trim())}`);
+    const query: string = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+    const text: string = await this.send('GET', `/v2/rules${query}`, undefined);
+    const parsed: RawProceduralRuleListResponse = this.parseJson<RawProceduralRuleListResponse>(text);
+    const response: ProceduralRuleListResponse = normalizeProceduralRuleListResponse(parsed);
+    if (parsed === null || !Array.isArray(parsed.rules) || response.rules.length !== parsed.rules.length) {
+      throw new MacGatewayError('invalid', 'invalid procedural rule list');
+    }
+    return response;
+  }
+
+  // ── #7 Conversation Handoff (/v2/handoff) ──
+
+  async createHandoff(
+    req: ConversationHandoffCreateRequest,
+    slot?: RemoteGatewaySlot,
+  ): Promise<ConversationHandoffItem> {
+    const errMsg: string | null = validateHandoffCreateRequest(req);
+    if (errMsg !== null) {
+      throw new MacGatewayError('server', errMsg, 400, 'invalid_request');
+    }
+    const text: string = await this.send('POST', '/v2/handoff', JSON.stringify(req));
+    const parsed: RawConversationHandoffItem = this.parseJson<RawConversationHandoffItem>(text);
+    const item: ConversationHandoffItem | null = normalizeConversationHandoffItem(parsed, slot);
+    if (item === null) {
+      throw new MacGatewayError('invalid', 'invalid handoff response');
+    }
+    return item;
+  }
+
+  async getLatestHandoffs(sinceMs?: number, slot?: RemoteGatewaySlot): Promise<ConversationHandoffListResponse> {
+    const query: string = sinceMs !== undefined && Number.isFinite(sinceMs) && sinceMs > 0
+      ? `?since=${Math.floor(sinceMs)}`
+      : '';
+    const text: string = await this.send('GET', `/v2/handoff/latest${query}`, undefined);
+    if (text.trim().length === 0) return { items: [], serverTimeMs: 0 };
+    const parsed: RawConversationHandoffListResponse = this.parseJson<RawConversationHandoffListResponse>(text);
+    return normalizeConversationHandoffListResponse(parsed, slot);
+  }
+
+  async deleteHandoff(id: string): Promise<ConversationHandoffDeleteResponse> {
+    const cleanId: string = id.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', 'invalid_handoff_id', 400, 'invalid_request');
+    }
+    const text: string = await this.send('DELETE', `/v2/handoff/${encodeURIComponent(cleanId)}`, undefined);
+    const parsed: RawConversationHandoffDeleteResponse = this.parseJson<RawConversationHandoffDeleteResponse>(text);
+    if (parsed === null || parsed.deleted !== true || parsed.id !== cleanId) {
+      throw new MacGatewayError('invalid', 'invalid handoff delete response');
+    }
+    return { deleted: true, id: cleanId };
+  }
+
+  async requestScreenPeek(): Promise<RemoteScreenPeekResponse> {
+    const body: RemoteScreenPeekRequest = { maxEdgePx: 1280 };
+    const response: SendResponse = await this.sendWithResponse(
+      'POST', '/v2/devices/screen-peek', JSON.stringify(body), undefined, undefined, undefined, 30000, undefined, 1024 * 1024,
+    );
+    const result: RemoteScreenPeekResponse = this.parseJson<RemoteScreenPeekResponse>(response.text);
+    if (result === null || (result.status !== 'ok' && result.status !== 'offline' && result.status !== 'error')) {
+      throw new MacGatewayError('invalid', 'invalid screen peek response');
+    }
+    return result;
+  }
+
   private parseJson<T>(raw: string): T {
     try {
       return JSON.parse(raw) as T;
@@ -878,6 +1319,9 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     extraHeaders?: Record<string, string>,
     canSend?: () => Promise<boolean>,
     acceptedErrorCodes?: number[],
+    transferTimeoutMs: number = 25000,
+    mailboxPollEpoch?: number,
+    maxResponseBytes?: number,
   ): Promise<SendResponse> {
     const headers: rcp.RequestHeaders = { 'content-type': 'application/json' };
     if (this.token !== null) headers['authorization'] = `Bearer ${this.token}`;
@@ -891,28 +1335,36 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const config: rcp.Configuration = {
       security: { remoteValidation: 'skip', certificatePinning: pin },
       // test-push 在请求内等华为推送,Mac 20s 内必答;传输超时过短会换地址重发导致推送两次
-      transfer: { autoRedirect: false, timeout: { connectMs: 5000, transferMs: 25000 } },
+      transfer: { autoRedirect: false, timeout: { connectMs: 5000, transferMs: transferTimeoutMs } },
     };
     let sawPinMismatch: boolean = false;
     for (const address of this.ordered()) {
+      if (mailboxPollEpoch !== undefined && mailboxPollEpoch !== this.mailboxPollEpoch) break;
       if (canSend !== undefined && !await canSend()) {
-        throw new MacGatewayError('invalid', '前台或配对状态已变更，已取消发送批准');
+        throw new MacGatewayError('invalid', '前台或配对状态已变更，已取消操作');
       }
       const host: string = address.indexOf(':') >= 0 ? `[${address}]` : address;
       const session: rcp.Session = rcp.createSession();
+      if (mailboxPollEpoch !== undefined) this.mailboxPollSession = session;
       let response: rcp.Response;
       try {
         response = await session.fetch(new rcp.Request(`https://${host}:${this.port}${path}`, method, headers, body,
           undefined, undefined, config));
       } catch (e) {
+        if (mailboxPollEpoch !== undefined && mailboxPollEpoch !== this.mailboxPollEpoch) break;
         const err: BusinessError = e as BusinessError;
         hilog.warn(DOMAIN, TAG, 'request %{public}s failed: %{public}d %{public}s', address, err.code, err.message);
         if (err.code === PIN_MISMATCH_CODE) sawPinMismatch = true;
         continue;
       } finally {
+        if (this.mailboxPollSession === session) this.mailboxPollSession = null;
         session.close();
       }
+      if (mailboxPollEpoch !== undefined && mailboxPollEpoch !== this.mailboxPollEpoch) break;
       this.preferred = address;
+      if (maxResponseBytes !== undefined && response.body !== undefined && response.body.byteLength > maxResponseBytes) {
+        throw new MacGatewayError('invalid', '目标终端返回的内容超过大小上限');
+      }
       const text: string = response.body === undefined ? ''
         : util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(response.body));
       const respHeaders: Record<string, string | string[] | undefined> =
@@ -940,6 +1392,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
           && errorCode === 'soul_revision_conflict'
           && parsed.current !== undefined
           && parsed.current !== null
+          && isValidSoulPayload(parsed.current)
         ) {
           soulConflictCurrent = parsed.current;
         }
@@ -958,14 +1411,54 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   }
 }
 
-export const loadMacGatewayConnection = async (kv: KeyValueStore): Promise<MacGatewayConnection | null> => {
-  const raw: string | null = await kv.get(CONNECTION_KEY);
-  if (raw === null || raw.length === 0) return null;
-  try {
-    return JSON.parse(raw) as MacGatewayConnection;
-  } catch (_e) {
+export const loadDualSlotGateways = async (kv: KeyValueStore): Promise<DualSlotGatewayConfig> => {
+  return await loadDualSlotGatewayConfig(kv, async (conn: GatewaySlotConnection): Promise<RemoteGatewaySlot | null> => {
+    try {
+      const status: MacGatewayStatus = await MacGatewayClient.of(conn).status(2000);
+      if (status.gateway?.id === conn.gatewayId) return status.reportsMemoryRev === true ? 'cloud' : 'mac';
+    } catch (_e) {
+      // 旧终端离线时仍可用本地配对资料完成迁移。
+    }
     return null;
-  }
+  });
+};
+
+export const loadGatewayConnectionForSlot = async (
+  kv: KeyValueStore,
+  slot: RemoteGatewaySlot,
+): Promise<MacGatewayConnection | null> => {
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+  return slot === 'cloud' ? cfg.cloud : cfg.mac;
+};
+
+export const loadMacGatewayConnection = async (
+  kv: KeyValueStore,
+  slot?: RemoteGatewaySlot,
+): Promise<MacGatewayConnection | null> => {
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+  if (slot === 'mac') return cfg.mac;
+  if (slot === 'cloud') return cfg.cloud;
+  return primaryRemoteConnection(cfg);
+};
+
+export const loadCloudPreferredGatewayConnection = async (
+  kv: KeyValueStore,
+): Promise<MacGatewayConnection | null> => {
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+  return cfg.cloud ?? cfg.mac;
+};
+
+export const loadActiveDialogueHost = async (kv: KeyValueStore): Promise<ActiveDialogueHost> => {
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+  return cfg.activeHost;
+};
+
+export const setActiveDialogueHost = async (
+  host: ActiveDialogueHost,
+  kv: KeyValueStore,
+): Promise<ActiveDialogueHost> => {
+  await loadDualSlotGateways(kv);
+  return await saveActiveDialogueHost(kv, host);
 };
 
 export const resetCloudImportKeyTrust = async (kv: KeyValueStore, gatewayId: string): Promise<void> => {
@@ -1036,27 +1529,70 @@ export const applyCloudConfigurationWithJwe = async (
   }
 };
 
-export const forgetMacGatewayConnection = async (kv: KeyValueStore): Promise<void> => {
-  const existing = await loadMacGatewayConnection(kv);
-  if (existing !== null && existing.gatewayId.length > 0) {
-    await kv.delete(`${CLOUD_IMPORT_KID_KEY_PREFIX}${existing.gatewayId}`);
+export const forgetGatewaySlot = async (
+  kv: KeyValueStore,
+  slot: RemoteGatewaySlot,
+  expected?: MacGatewayConnection,
+): Promise<DualSlotGatewayConfig> => {
+  const removed = await removeGatewaySlotConnection(kv, slot, expected);
+  for (let i: number = 0; i < removed.removedGatewayIds.length; i++) {
+    const id: string = removed.removedGatewayIds[i];
+    if (removed.remaining.cloud?.gatewayId !== id && removed.remaining.mac?.gatewayId !== id) {
+      await kv.delete(`${CLOUD_IMPORT_KID_KEY_PREFIX}${id}`);
+    }
   }
-  await kv.delete(CONNECTION_KEY);
-  await kv.delete(CLOUD_DIALOGUE_ENABLED_KEY);
+  if (removed.removed && expected !== undefined) await kv.delete(dialogueStateKeyForGateway(expected));
+  if (removed.removed && removed.remaining.mac === null && removed.remaining.cloud === null) {
+    await kv.delete(CLOUD_DIALOGUE_STATE_KEY);
+  }
+  return removed.remaining;
+};
+
+export const clearRevokedGatewayPairing = async (
+  kv: KeyValueStore,
+  source: MacGatewayConnection,
+): Promise<void> => {
+  const slot: RemoteGatewaySlot = source.slot ?? classifyGatewaySlot(source);
+  await forgetGatewaySlot(kv, slot, source);
+};
+
+export const forgetMacGatewayConnection = async (kv: KeyValueStore): Promise<void> => {
+  const removed = await removeGatewaySlotConnection(kv);
+  for (let i: number = 0; i < removed.removedGatewayIds.length; i++) {
+    await kv.delete(`${CLOUD_IMPORT_KID_KEY_PREFIX}${removed.removedGatewayIds[i]}`);
+  }
   await kv.delete(CLOUD_DIALOGUE_STATE_KEY);
 };
 
 export const loadCloudDialogueEnabled = async (kv: KeyValueStore): Promise<boolean> => {
-  const raw: string | null = await kv.get(CLOUD_DIALOGUE_ENABLED_KEY);
-  return raw === 'true';
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+  return cfg.activeHost !== 'local';
 };
 
 export const setCloudDialogueEnabled = async (enabled: boolean, kv: KeyValueStore): Promise<void> => {
-  await kv.put(CLOUD_DIALOGUE_ENABLED_KEY, enabled ? 'true' : 'false');
+  if (!enabled) {
+    await setActiveDialogueHost('local', kv);
+    return;
+  }
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+  const preferred: ActiveDialogueHost = cfg.activeHost !== 'local' ? cfg.activeHost
+    : (cfg.cloud !== null ? 'cloud' : (cfg.mac !== null ? 'mac' : 'local'));
+  await saveActiveDialogueHost(kv, preferred);
 };
 
-export const pairMacGateway = async (p: MacGatewayPairingPayload, kv: KeyValueStore): Promise<MacGatewayConnection> => {
+export const pairGatewayForSlot = async (
+  p: MacGatewayPairingPayload,
+  kv: KeyValueStore,
+  explicitSlot?: RemoteGatewaySlot,
+): Promise<MacGatewayConnection> => {
   const response: PairResponse = await new MacGatewayClient(p.addrs, p.port, p.fp, null).pair(p.s, deviceInfo.marketName);
+  await loadDualSlotGateways(kv);
+  const slot: RemoteGatewaySlot = explicitSlot ?? classifyGatewaySlot({
+    gatewayId: response.gatewayId,
+    name: response.gatewayName,
+    addrs: p.addrs,
+    port: p.port,
+  });
   const connection: MacGatewayConnection = {
     gatewayId: response.gatewayId,
     name: response.gatewayName,
@@ -1065,9 +1601,17 @@ export const pairMacGateway = async (p: MacGatewayPairingPayload, kv: KeyValueSt
     fingerprint: p.fp,
     deviceId: response.deviceId,
     token: response.token,
+    slot,
   };
-  await kv.put(CONNECTION_KEY, JSON.stringify(connection));
-  return connection;
+  return await saveGatewaySlotConnection(kv, slot, connection);
+};
+
+export const pairMacGateway = async (
+  p: MacGatewayPairingPayload,
+  kv: KeyValueStore,
+  explicitSlot?: RemoteGatewaySlot,
+): Promise<MacGatewayConnection> => {
+  return await pairGatewayForSlot(p, kv, explicitSlot);
 };
 
 /** 需 AGC 开通推送服务并在 module.json5 配置 client_id,否则 getToken 报 1000900010 */
@@ -1086,8 +1630,18 @@ export const uploadMacGatewayPushToken = async (c: MacGatewayConnection): Promis
 
 /** 启动时补报(Push Token 可能因重装等变化);未配对或失败均静默 */
 export const syncMacGatewayPushTokenOnLaunch = (kv: KeyValueStore): void => {
-  loadMacGatewayConnection(kv).then((c: MacGatewayConnection | null): Promise<void> => {
-    return c === null ? Promise.resolve() : uploadMacGatewayPushToken(c);
+  loadDualSlotGateways(kv).then(async (cfg: DualSlotGatewayConfig): Promise<void> => {
+    const targets: MacGatewayConnection[] = [];
+    if (cfg.mac !== null) targets.push(cfg.mac);
+    if (cfg.cloud !== null) targets.push(cfg.cloud);
+    await Promise.all(targets.map(async (conn: MacGatewayConnection): Promise<void> => {
+      try {
+        await uploadMacGatewayPushToken(conn);
+      } catch (e) {
+        if (e instanceof MacGatewayError && e.kind === 'unauthorized') await clearRevokedGatewayPairing(kv, conn);
+        else hilog.warn(DOMAIN, TAG, 'push token sync on launch failed: %{public}s', (e as Error).message);
+      }
+    }));
   }).catch((e: Error): void => {
     hilog.warn(DOMAIN, TAG, 'push token sync on launch failed: %{public}s', e.message);
   });

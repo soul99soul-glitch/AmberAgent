@@ -5,8 +5,8 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { util } from '@kit.ArkTS';
 import type { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import type { ActiveTaskStatusSummary, Conversation, FastInterjectionClassifier, LiveInterjectionDecision, UIMessage, UIMessagePart, PendingUserMessage, PendingUserMessageMode, KeyValueStore, ChatTimelineRow, ImageGuardSettings, VisionModelHealth, DeepReadOpenEvent, MentionRoleItem, JevCompletionNotice, JevCompletionFacts, JevVerificationComposerAction, ComposerReplyDraft, MessageReplyTo } from '@amber/chat-domain';
-import { currentMessages, toText, loadSearchPrefs, SearchSettings, firstImageBlockingIssueForSend, inspectImageAttachment, imageAttachmentBlocksSend, appendSmartUiContinuation, isExplicitSmartUiContinuation, appendSmartUiDraft, jevUnverifiedChanges, jevVerificationComposerAction, resolveLiveInterjection, withInterjectionMetadata, makeUIMessage, toMessageNode, patchConversation, nowIso, buildLocalReplyToFromDraft } from '@amber/chat-domain';
+import type { ActiveTaskStatusSummary, Conversation, FastInterjectionClassifier, LiveInterjectionDecision, UIMessage, UIMessagePart, PendingUserMessage, PendingUserMessageMode, KeyValueStore, ChatTimelineRow, ImageGuardSettings, VisionModelHealth, DeepReadOpenEvent, MentionRoleItem, JevCompletionNotice, JevCompletionFacts, JevVerificationComposerAction, ComposerReplyDraft, MessageReplyTo, CloudDialogueAttachmentInput } from '@amber/chat-domain';
+import { currentMessages, toText, loadSearchPrefs, SearchSettings, firstImageBlockingIssueForSend, inspectImageAttachment, imageAttachmentBlocksSend, appendSmartUiContinuation, isExplicitSmartUiContinuation, appendSmartUiDraft, jevUnverifiedChanges, jevVerificationComposerAction, resolveLiveInterjection, withInterjectionMetadata, makeUIMessage, toMessageNode, patchConversation, nowIso, buildLocalReplyToFromDraft, AMBER_RELAY_MAX_BYTES, estimateBase64DecodedBytes } from '@amber/chat-domain';
 import type { ChatProviderChoice } from '../../di/ChatRuntimeContracts.ets';
 import type { ConversationRunService, ConversationRunCommand, ConversationRunSnapshot, ConversationEditCommand, ConversationSendCommand } from '../ConversationRunService.ets';
 import type { SmartUiContinuationCapture } from './ChatSmartUiSession.ets';
@@ -539,15 +539,73 @@ export class ChatComposerSession {
       (cloud?.isActiveMode() ?? false) === wasCloud && (cloud?.followupTargetWorkItemId ?? '') === followupId;
   }
 
+  private parseDataUrlToAttachment(
+    url: string,
+    fallbackMime: string,
+    filename?: string,
+  ): CloudDialogueAttachmentInput | null {
+    if (url.startsWith('data:')) {
+      const comma: number = url.indexOf(',');
+      if (comma < 0) return null;
+      const header: string = url.substring(5, comma);
+      if (!header.toLowerCase().endsWith(';base64')) return null;
+      const semi: number = header.indexOf(';');
+      const mimeType: string = (semi >= 0 ? header.substring(0, semi) : header).trim() || fallbackMime;
+      const dataBase64: string = url.substring(comma + 1).trim();
+      if (dataBase64.length === 0) return null;
+      if (estimateBase64DecodedBytes(dataBase64) > AMBER_RELAY_MAX_BYTES) {
+        throw new Error('单个附件不能超过 8 MB');
+      }
+      const item: CloudDialogueAttachmentInput = { mimeType, dataBase64 };
+      if (filename !== undefined && filename.trim().length > 0) item.filename = filename.trim();
+      return item;
+    }
+    if (url.startsWith('file://') || url.startsWith('/')) {
+      const bytes: Uint8Array = readUriBytes(url);
+      if (bytes.byteLength === 0) return null;
+      if (bytes.byteLength > AMBER_RELAY_MAX_BYTES) {
+        throw new Error('单个附件不能超过 8 MB');
+      }
+      const b64: string = new util.Base64Helper().encodeToStringSync(bytes);
+      const inferredName: string = filename !== undefined && filename.trim().length > 0
+        ? filename.trim()
+        : (url.substring(url.lastIndexOf('/') + 1) || 'attachment');
+      const mimeType: string = fallbackMime.trim().length > 0 ? fallbackMime.trim() : mimeByName(inferredName);
+      return { mimeType, filename: inferredName, dataBase64: b64 };
+    }
+    return null;
+  }
+
   private async sendCloudText(cloud: ChatCloudDialogueSession, text: string, owner: string,
     acceptedText: string, acceptedImages: string[], acceptedDocs: PendingDoc[],
     acceptedReplyDraft: ComposerReplyDraft | null): Promise<void> {
-    if (acceptedImages.length > 0 || acceptedDocs.length > 0) {
-      this.errorMsg = '云主对话暂不支持图片或文件附件';
-      return;
+    const attachments: CloudDialogueAttachmentInput[] = [];
+    for (let i: number = 0; i < acceptedImages.length; i++) {
+      const imgUrl: string = acceptedImages[i];
+      const encoded: CloudDialogueAttachmentInput | null = this.parseDataUrlToAttachment(
+        imgUrl,
+        'image/jpeg',
+        `image-${i + 1}.jpg`,
+      );
+      if (encoded === null) throw new Error('图片无法读取，请重新选择');
+      attachments.push(encoded);
+    }
+    for (let i: number = 0; i < acceptedDocs.length; i++) {
+      const doc: PendingDoc = acceptedDocs[i];
+      const encoded: CloudDialogueAttachmentInput | null = this.parseDataUrlToAttachment(
+        doc.url,
+        doc.mime || mimeByName(doc.fileName),
+        doc.fileName,
+      );
+      if (encoded === null) throw new Error(`文件「${doc.fileName}」无法读取，请重新选择`);
+      attachments.push(encoded);
     }
     this.deps.dismissKeyboard();
-    const sent: boolean = await cloud.submitComposerText(text, acceptedReplyDraft);
+    const sent: boolean = await cloud.submitComposerText(
+      text,
+      acceptedReplyDraft,
+      attachments.length > 0 ? attachments : undefined,
+    );
     if (sent && this.pageAlive && this.conversation?.id === owner) {
       this.clearAcceptedComposer(acceptedText, acceptedImages, acceptedDocs, acceptedReplyDraft);
     }

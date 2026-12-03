@@ -19,6 +19,7 @@ import type {
   PendingVoiceInteraction, VoiceInteractionDecision,
   VoiceHostAvailability, VoiceHostRoutePlan,
   VoiceCallRecapResult, VoiceCallTranscriptEntry,
+  PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
 } from '@amber/chat-domain';
 import {
   newId, nowIso, currentMessages, toText, makeUIMessage, cloneUIMessageWithParts,
@@ -35,10 +36,11 @@ import {
   readVoiceCallMeta, isVoiceCallMessage, buildVoiceCallTranscriptEntriesForCall,
   collectPendingVoiceInteractions, buildVoiceInteractionPrompt, buildVoiceInteractionSpokenLine,
   resolveSpokenInteractionDecision, VoiceInteractionTracker,
+  pendingApprovalToVoiceInteraction, parseAskedAnswers,
   buildVoiceDualTrackSummary, formatDelegationOutcomeForRealtime,
   classifyInFlightDelegationIntent, classifyDelegationCreatedWhileBusy,
   formatMilestoneContextHint, isVoiceHangupDelegation, isVoiceHangupUtterance, VoiceMilestoneAnnouncer,
-  resolveVoiceHostRoute, voiceHostDisplayName,
+  resolveVoiceHostRoute, resolveVoiceHostGatewayMeta, voiceHostDisplayName,
   VOICE_RECONNECT_BACKOFF_DELAYS_MS, VoiceReconnectPolicy,
   buildRecentConversationDigestForVoice, buildReconnectTranscriptDigest,
   extractVoiceCallRecap,
@@ -89,6 +91,13 @@ export interface VoiceCallHostPorts {
     conversationId: string,
     recap: VoiceCallRecapResult,
   ) => Promise<VoiceCallRecapPersistOutcome>;
+  fetchRemotePendingApprovals?: () => Promise<PendingApprovalItem[]>;
+  resolveRemotePendingApproval?: (
+    item: PendingApprovalItem,
+    decision: ApprovalResolveDecision,
+    answer?: string,
+    reason?: string,
+  ) => Promise<ApprovalResolveResponse>;
 }
 
 // A provider can change item IDs between deltas, or finalize an earlier speaker after a reply begins.
@@ -165,8 +174,12 @@ export class VoiceCallController {
   private reconnectTimer: number = -1;
   private pendingPartialText: string = '';
 
-  // Pending approval & ask_user watcher
+  // Pending approval & ask_user watcher (local + cross-device remote approvals)
   private unsubInteractionWatcher: (() => void) | null = null;
+  private remoteApprovalPollTimer: number = -1;
+  private remoteApprovalFetchInFlight: boolean = false;
+  private remoteApprovalsByKey: Map<string, PendingApprovalItem> = new Map<string, PendingApprovalItem>();
+  private remotePendingInteractions: PendingVoiceInteraction[] = [];
   private promptedInteraction: PendingVoiceInteraction | null = null;
   private cascadedInteractionAtSpeechStart: PendingVoiceInteraction | null | undefined = undefined;
   private voiceVerdictRunId: string = '';
@@ -497,7 +510,7 @@ export class VoiceCallController {
     const convId: string = this.activeConversationId;
     const parts: UIMessagePart[] = [];
     for (let i: number = 0; i < validUrls.length; i++) {
-      parts.push({ type: 'image', url: validUrls[i] });
+      parts.push({ type: 'image', url: validUrls[i], metadata: null });
     }
     parts.push({ type: 'text', text: caption, metadata: null });
 
@@ -657,6 +670,38 @@ export class VoiceCallController {
     if (current !== null) {
       this.inspectPendingInteractions(epoch, current);
     }
+    if (this.ports.fetchRemotePendingApprovals !== undefined) {
+      this.pollRemotePendingApprovals(epoch);
+      this.remoteApprovalPollTimer = setInterval((): void => {
+        this.pollRemotePendingApprovals(epoch);
+      }, 4500);
+    }
+  }
+
+  private pollRemotePendingApprovals(epoch: number): void {
+    if (this.callEpoch !== epoch || !this.callEstablished || this.ports === null
+      || this.ports.fetchRemotePendingApprovals === undefined || this.remoteApprovalFetchInFlight) {
+      return;
+    }
+    this.remoteApprovalFetchInFlight = true;
+    this.ports.fetchRemotePendingApprovals().then((items: PendingApprovalItem[]): void => {
+      if (this.callEpoch !== epoch || !this.callEstablished) return;
+      const nextMap: Map<string, PendingApprovalItem> = new Map<string, PendingApprovalItem>();
+      const nextInteractions: PendingVoiceInteraction[] = [];
+      for (let i: number = 0; i < items.length; i++) {
+        const projected: PendingVoiceInteraction = pendingApprovalToVoiceInteraction(items[i]);
+        nextMap.set(projected.key, items[i]);
+        nextInteractions.push(projected);
+      }
+      this.remoteApprovalsByKey = nextMap;
+      this.remotePendingInteractions = nextInteractions;
+      const conv: Conversation | null = this.latestConversationForVoice();
+      if (conv !== null) this.inspectPendingInteractions(epoch, conv);
+    }).catch((): void => {
+      // 跨端待批轮询失败静默降级，不打断语音通话
+    }).finally((): void => {
+      if (this.callEpoch === epoch) this.remoteApprovalFetchInFlight = false;
+    });
   }
 
   private stopInteractionWatcher(): void {
@@ -664,6 +709,13 @@ export class VoiceCallController {
       this.unsubInteractionWatcher();
       this.unsubInteractionWatcher = null;
     }
+    if (this.remoteApprovalPollTimer !== -1) {
+      clearInterval(this.remoteApprovalPollTimer);
+      this.remoteApprovalPollTimer = -1;
+    }
+    this.remoteApprovalFetchInFlight = false;
+    this.remoteApprovalsByKey.clear();
+    this.remotePendingInteractions = [];
     this.promptedInteraction = null;
     this.cascadedInteractionAtSpeechStart = undefined;
     this.voiceVerdictRunId = '';
@@ -672,7 +724,8 @@ export class VoiceCallController {
 
   private inspectPendingInteractions(epoch: number, conversation: Conversation): void {
     if (this.callEpoch !== epoch || !this.callEstablished || !this.isShowingConversation(conversation.id)) return;
-    const pending: PendingVoiceInteraction[] = collectPendingVoiceInteractions(conversation);
+    const localPending: PendingVoiceInteraction[] = collectPendingVoiceInteractions(conversation);
+    const pending: PendingVoiceInteraction[] = localPending.concat(this.remotePendingInteractions);
     const activeKeys: string[] = [];
     for (let i: number = 0; i < pending.length; i++) {
       activeKeys.push(pending[i].key);
@@ -706,9 +759,13 @@ export class VoiceCallController {
   ): boolean {
     if (target === null || this.ports === null || !this.callEstablished || this.muted
       || !this.isShowingConversation(this.activeConversationId) || isVoiceHangupUtterance(utterance)) return false;
-    const decision: VoiceInteractionDecision = resolveSpokenInteractionDecision(utterance, target);
+    const spokenDecision: VoiceInteractionDecision = resolveSpokenInteractionDecision(utterance, target);
+    if (spokenDecision.kind === 'none') return false;
+    const current: PendingVoiceInteraction | null = this.promptedInteraction;
+    if (current === null || current.key !== target.key || current.kind !== target.kind) return true;
+    if (current.kind === 'ask_user' && JSON.stringify(current.questions) !== JSON.stringify(target.questions)) return true;
+    const decision: VoiceInteractionDecision = resolveSpokenInteractionDecision(utterance, current);
     if (decision.kind === 'none') return false;
-    if (this.promptedInteraction?.key !== target.key) return true;
 
     if (decision.kind === 'needs_screen_confirmation') {
       this.stateMachine.setStatusLine('高风险操作请直接在屏幕点击确认', false);
@@ -723,7 +780,46 @@ export class VoiceCallController {
       return true;
     }
 
-    if (!this.interactionTracker.tryClaimResolution(target.key)) {
+    const remoteApproval: PendingApprovalItem | undefined = this.remoteApprovalsByKey.get(target.key);
+    if (target.key.startsWith('remote-approval:')
+      && (remoteApproval === undefined || this.ports.resolveRemotePendingApproval === undefined)) return true;
+    if (!this.interactionTracker.tryClaimResolution(target.key)) return true;
+    if (remoteApproval !== undefined && this.ports.resolveRemotePendingApproval !== undefined) {
+      const resolveDecision: ApprovalResolveDecision = decision.kind === 'approve'
+        ? 'approve'
+        : (decision.kind === 'deny' ? 'deny' : 'answer');
+      const picked = resolveDecision === 'answer' ? parseAskedAnswers(decision.answerPayload)?.[remoteApproval.id] : undefined;
+      const answerText: string | undefined = typeof picked === 'string' ? picked : undefined;
+      this.stateMachine.onAssistantActing('正在同步远程审批结果…');
+      this.syncFromStateMachine();
+      this.ports.resolveRemotePendingApproval(remoteApproval, resolveDecision, answerText, decision.reason)
+        .then((res: ApprovalResolveResponse): void => {
+          if (this.callEpoch !== epoch) return;
+          this.remoteApprovalsByKey.delete(target.key);
+          this.remotePendingInteractions = this.remotePendingInteractions.filter(
+            (x: PendingVoiceInteraction): boolean => x.key !== target.key,
+          );
+          if (this.promptedInteraction?.key === target.key) {
+            this.promptedInteraction = null;
+          }
+          this.stateMachine.settleToListening();
+          this.syncFromStateMachine();
+          const reply: string = res.status === 'already_resolved'
+            ? '这条审批已经结束。'
+            : decision.spokenReply;
+          if (this.engineMode === 'codex_realtime') {
+            this.signalingClient.sendSessionContextAppend(formatDelegationOutcomeForRealtime(reply)).catch((): void => {});
+          } else {
+            this.tts.speakMessage(newId(), reply, {}).catch((): void => {});
+          }
+        })
+        .catch((err: Error): void => {
+          if (this.callEpoch !== epoch) return;
+          this.interactionTracker.releaseResolution(target.key);
+          this.stateMachine.settleToListening();
+          this.syncFromStateMachine();
+          this.showTransientFallbackNotice(epoch, err.message || '远程审批提交失败，请在屏幕上查看');
+        });
       return true;
     }
 
@@ -946,12 +1042,13 @@ export class VoiceCallController {
     const routePlan: VoiceHostRoutePlan = resolveVoiceHostRoute(utterance, availability);
     if ((routePlan.effectiveTarget === 'mac' || routePlan.effectiveTarget === 'cloud')
       && this.ports.dispatchRemoteHostMessage !== undefined) {
+      const targetMeta = resolveVoiceHostGatewayMeta(routePlan.effectiveTarget, availability);
       this.saveSpokenTurn('user', utterance);
-      this.stateMachine.onAssistantActing(`正在交由 ${voiceHostDisplayName(routePlan.effectiveTarget, availability.gatewayName)} 处理…`);
+      this.stateMachine.onAssistantActing(`正在交由 ${voiceHostDisplayName(routePlan.effectiveTarget, targetMeta.gatewayName)} 处理…`);
       this.syncFromStateMachine();
       try {
         const remoteOutcome: string = await this.ports.dispatchRemoteHostMessage(
-          this.activeConversationId, routePlan.effectiveTarget, routePlan.promptForExecution, availability.gatewayId);
+          this.activeConversationId, routePlan.effectiveTarget, routePlan.promptForExecution, targetMeta.gatewayId);
         if (this.callEpoch !== epoch) return;
         const reply: string = remoteOutcome.trim().length > 0 ? remoteOutcome.trim() : '已交由远端处理完成。';
         this.stateMachine.onAssistantTurnCompleted(reply);
@@ -1394,12 +1491,13 @@ export class VoiceCallController {
       : resolveVoiceHostRoute(prompt, availability);
     if ((routePlan.effectiveTarget === 'mac' || routePlan.effectiveTarget === 'cloud')
       && this.ports.dispatchRemoteHostMessage !== undefined) {
-      const hostLabel: string = voiceHostDisplayName(routePlan.effectiveTarget, availability.gatewayName);
+      const targetMeta = resolveVoiceHostGatewayMeta(routePlan.effectiveTarget, availability);
+      const hostLabel: string = voiceHostDisplayName(routePlan.effectiveTarget, targetMeta.gatewayName);
       this.stateMachine.onAssistantActing(`正在交由 ${hostLabel} 处理…`);
       this.syncFromStateMachine();
       try {
         const remoteOutcome: string = await this.ports.dispatchRemoteHostMessage(
-          convId, routePlan.effectiveTarget, routePlan.promptForExecution, availability.gatewayId);
+          convId, routePlan.effectiveTarget, routePlan.promptForExecution, targetMeta.gatewayId);
         if (this.callEpoch !== epoch || this.activeDelegationItemId !== itemId) return;
         const payload: string = formatDelegationOutcomeForRealtime(remoteOutcome);
         this.finishActiveDelegation();

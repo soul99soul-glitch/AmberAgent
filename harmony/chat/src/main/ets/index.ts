@@ -1569,12 +1569,17 @@ export type {
 export {
   CLOUD_DIALOGUE_VERSION_HEADER, CLOUD_DIALOGUE_CONTRACT_VERSION,
   CLOUD_DIALOGUE_FEATURES_HEADER, CLOUD_DIALOGUE_FEATURE_REPLY_REF,
-  CLOUD_DIALOGUE_FEATURE_REACTION, CLOUD_DIALOGUE_DEFAULT_FEATURES,
+  CLOUD_DIALOGUE_FEATURE_REACTION, CLOUD_DIALOGUE_FEATURE_ATTACHMENTS, CLOUD_DIALOGUE_DEFAULT_FEATURES,
   CLOUD_LOCAL_APPROVAL_NOTICE, CLOUD_DIALOGUE_CARD_METADATA_KEY,
   PROACTIVE_SIGNAL_METADATA_KEY,
+  AMBER_RELAY_MAX_BYTES, AMBER_RELAY_DEFAULT_TTL_SECONDS, AMBER_RELAY_MAX_TTL_SECONDS,
+  MAX_DIALOGUE_ATTACHMENTS,
   isKnownCloudDialogueEventKind, buildCloudDialogueHeaders,
   parseNegotiatedDialogueFeatures, normalizeCloudDialogueReplyTo,
   normalizeCloudDialogueOriginRef, normalizeCloudDialogueReactionResult,
+  estimateBase64DecodedBytes, estimateUtf8Bytes, validateRelayCreateRequest,
+  normalizeDialogueAttachmentInput, normalizeRelayItemMeta, normalizeRelayItemDetail,
+  normalizeRelayListResponse,
   buildProactiveSignalMetadata, readProactiveSignalId,
   normalizeCloudDialogueRiskLevel, isRemoteApprovalForbidden,
   isStopTooLate, isOutcomeUnknown, extractCloudDialogueSources,
@@ -1587,7 +1592,11 @@ export {
 } from './chat/cloud_dialogue_contract.ts';
 export type {
   CloudExecutionTarget,
-  CloudDialogueFeatureSupport, CloudDialogueReplyRefInput,
+  CloudDialogueFeatureSupport, CloudDialogueAttachmentInput,
+  AmberRelayItemKind, AmberRelayTargetPlatform,
+  AmberRelayCreateRequest, AmberRelayItemMeta, AmberRelayListResponse,
+  AmberRelayItemDetail, AmberRelayDeleteResponse,
+  CloudDialogueReplyRefInput,
   CloudDialogueReactionRequest, CloudDialogueReactionResult,
   CloudDialogueInputState, CloudDialogueKnownEventKind, CloudDialogueEventKind,
   CloudDialogueEventRole, CloudDialogueRiskLevel, CloudDialogueSourceRefInput,
@@ -1858,10 +1867,46 @@ export type {
 
 export {
   detectRequestedVoiceHost, voiceHostDisplayName, resolveVoiceHostRoute,
+  resolveVoiceHostGatewayMeta,
 } from './voice/voice_host_router.ts';
 export type {
-  VoiceHostTarget, VoiceHostAvailability, VoiceHostRoutePlan,
+  VoiceHostTarget, VoiceHostAvailability, VoiceHostRoutePlan, VoiceHostTargetMeta,
 } from './voice/voice_host_router.ts';
+
+export {
+  MAC_GATEWAY_SLOT_KEY, CLOUD_GATEWAY_SLOT_KEY, ACTIVE_DIALOGUE_HOST_KEY,
+  LEGACY_GATEWAY_CONNECTION_KEY, LEGACY_CLOUD_DIALOGUE_ENABLED_KEY,
+  gatewaySlotStorageKey, gatewaySlotDisplayName, classifyGatewaySlot,
+  normalizeGatewaySlotConnection, parseActiveDialogueHost, resolveEffectiveDialogueHost,
+  connectionForDialogueHost, primaryRemoteConnection, nextCycledDialogueHost,
+  sameGatewaySlotPairing, loadDualSlotGatewayConfig, saveGatewaySlotConnection, saveActiveDialogueHost,
+  removeGatewaySlotConnection,
+} from './chat/gateway_slots.ts';
+export type {
+  RemoteGatewaySlot, ActiveDialogueHost, GatewaySlotConnection,
+  GatewaySlotClassificationHint, DualSlotGatewayConfig, RemoveGatewaySlotResult,
+} from './chat/gateway_slots.ts';
+
+export {
+  DEVICE_TOOL_PROTOCOL_VERSION, DEVICE_TOOL_PLATFORM_HARMONY,
+  DEVICE_TOOL_MAX_RESULT_BYTES, DEVICE_TOOL_DEFAULT_POLL_WAIT_SECONDS,
+  DEVICE_TOOL_MAX_POLL_WAIT_SECONDS, DEVICE_TOOL_MAILBOX_CONSENT_KEY,
+  HARMONY_DEVICE_TOOLS,
+  defaultDeviceToolConsent, normalizeDeviceToolConsent, hasAnyDeviceToolConsentEnabled,
+  requiredConsentForDeviceTool, isDeviceToolConsentGranted,
+  buildDeviceCapabilitiesRequest, normalizeDeviceCallPollItem, normalizeDeviceCallPollItems,
+  normalizeDeviceCapabilitiesSnapshot, normalizeDeviceCapabilitiesSnapshots,
+  clampDeviceToolResult, DeviceToolMailboxRunner,
+} from './chat/device_tool_mailbox.ts';
+export type {
+  DeviceToolConsentKey, DeviceToolCallStatus, DeviceToolConsentState,
+  DeviceCapabilitiesRegisterRequest, DeviceCallPollItem, DeviceCallResultPayload,
+  DeviceCapabilitiesSnapshot, DeviceToolExecutionOutcome, DeviceToolExecutorPort,
+  DeviceToolMailboxTransport, DeviceToolMailboxRunnerOptions,
+} from './chat/device_tool_mailbox.ts';
+
+export { createAmberDropTools } from './chat/amber_drop_tools.ts';
+export type { AmberDropToolPort } from './chat/amber_drop_tools.ts';
 
 export {
   VOICE_RECONNECT_BACKOFF_DELAYS_MS, VOICE_DEFAULT_MEMORY_BUDGET_CHARS,
@@ -1879,3 +1924,54 @@ export {
 export type {
   VoiceExtractedTodo, VoiceExtractedFact, VoiceCallRecapResult,
 } from './voice/voice_call_recap.ts';
+
+// ===== Cross-Device Wave 2 (#3 Approve Anywhere / #4 DeviceContext / #5 Todo+Rules Sync / #7 Peek+Handoff) =====
+export {
+  normalizePendingApprovalItem, normalizePendingApprovalsResponse, normalizeApprovalResolveResponse,
+  isPendingApprovalExpired, canApprovePendingRemotely, canApprovePendingByVoice,
+  buildApprovalResolveRequest, validateApprovalResolveAction, mergeDualSlotPendingApprovals,
+  pendingApprovalSourceLabel, pendingApprovalToVoiceInteraction,
+} from './chat/cross_device_approvals.ts';
+export type {
+  PendingApprovalKind, PendingApprovalRiskLevel, ApprovalResolveDecision, ApprovalResolveStatus,
+  PendingApprovalItem, PendingApprovalsListResponse, ApprovalResolveRequest, ApprovalResolveResponse,
+  RawPendingApprovalItem, RawPendingApprovalsEnvelope, RawApprovalResolveResponse,
+} from './chat/cross_device_approvals.ts';
+
+export {
+  DEVICE_CONTEXT_REPORT_ENABLED_KEY, DEVICE_CONTEXT_MIN_INTERVAL_MS,
+  DEVICE_CONTEXT_DEFAULT_TTL_SECONDS, DEVICE_CONTEXT_MAX_SUMMARY_CHARS,
+  normalizeDeviceNetworkType, normalizeDeviceForegroundState, sanitizeDeviceActiveSummary,
+  buildHarmonyDeviceContextPayload, normalizeDeviceContextStatusResponse,
+  DeviceContextThrottleGate,
+} from './chat/device_context_snapshot.ts';
+export type {
+  DeviceContextPlatform, DeviceForegroundState, DeviceNetworkType,
+  DeviceContextEmptyDomains, DeviceContextSnapshotPutPayload, DeviceContextSnapshotInput,
+  DeviceContextSnapshotStatusResponse, RawDeviceContextSnapshotStatus,
+} from './chat/device_context_snapshot.ts';
+
+export {
+  normalizeSyncTodoItem, normalizeTodoSyncListResponse, normalizeTodoSyncBatchResponse,
+  personalTodoToSyncItem, syncTodoToPersonalTodo, mergePersonalTodosLww,
+  normalizeProceduralRuleItem, normalizeProceduralRuleListResponse, formatUnifiedSyncHumanSummary,
+} from './chat/personal_todo_sync.ts';
+export type {
+  SyncTodoStatus, SyncTodoItem, TodoSyncListResponse, TodoSyncBatchRequest, TodoSyncBatchResponse,
+  RawSyncTodoItem, RawTodoSyncListResponse, RawTodoSyncBatchResponse, PersonalTodoLwwMergeResult,
+  ProceduralRuleStatus, ProceduralRuleItem, ProceduralRuleListResponse,
+  RawProceduralRuleItem, RawProceduralRuleListResponse, UnifiedSyncSummaryInput,
+} from './chat/personal_todo_sync.ts';
+
+export {
+  HANDOFF_MAX_RECENT_MESSAGES, HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_MESSAGE_CHARS,
+  normalizeHandoffRecentMessages, normalizeConversationHandoffItem, normalizeConversationHandoffListResponse,
+  validateHandoffCreateRequest, buildHandoffCreateRequestFromMessages,
+  pickLatestIncomingHandoff, buildHandoffContinuationDraft,
+} from './chat/conversation_handoff.ts';
+export type {
+  HandoffHost, HandoffRecentMessage, ConversationHandoffCreateRequest, ConversationHandoffItem,
+  ConversationHandoffListResponse, ConversationHandoffDeleteResponse,
+  RawHandoffRecentMessage, RawConversationHandoffItem, RawConversationHandoffListResponse,
+  RawConversationHandoffDeleteResponse,
+} from './chat/conversation_handoff.ts';

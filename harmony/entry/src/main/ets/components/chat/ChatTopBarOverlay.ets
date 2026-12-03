@@ -61,6 +61,7 @@ export struct ChatTopBarOverlay {
   onNewTopic: () => void = (): void => {};
   onNewChat: () => void = (): void => {};
   onExportChat: () => void = (): void => {};
+  onHandoffChat: () => void = (): void => {};
   onOpenNotice: (notice: TopBarNoticeItem) => void = (_n: TopBarNoticeItem): void => {};
   onClearNotices: () => void = (): void => {};
   onControlsHeightChange: (height: number) => void = (_h: number): void => {};
@@ -218,6 +219,8 @@ export struct ChatTopBarOverlay {
     Menu() {
       MenuItem({ content: '✦ 新话题（当前对话分段）' })
         .onClick((): void => { this.onNewTopic(); })
+      MenuItem({ content: '接力到其他终端' })
+        .onClick((): void => { this.onHandoffChat(); })
       MenuItem({ content: '导出当前对话…' })
         .onClick((): void => { this.onExportChat(); })
       MenuItem({ content: '新建空白对话' })

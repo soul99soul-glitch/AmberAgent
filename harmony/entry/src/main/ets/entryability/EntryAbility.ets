@@ -18,12 +18,18 @@ import { DeepReadMotionPreferences } from '../platform_impl/DeepReadMotionPrefer
 import { themePackStore, applyCurrentTheme, resolvePreferredDark } from '../design/theme_packs.ets';
 import { registerAmberFonts, registerAmberFontsFor } from '../design/fonts.ets';
 import { syncMacGatewayPushTokenOnLaunch } from '../platform_impl/MacGatewayClient.ets';
+import { getDeviceToolMailboxRuntime } from '../platform_impl/DeviceToolMailboxRuntime.ets';
 import { hydrateAgentSoulOnForeground, notifyAgentSoulNetworkRecovered } from '../platform_impl/AgentSoulSync.ets';
 import {
   ensureMemorySyncInitialized,
   notifyMemorySyncNetworkRecovered,
   syncMemoryOnForeground,
 } from '../platform_impl/MemorySync.ets';
+import {
+  reportHarmonyDeviceContext,
+  stopDeviceContextReporting,
+  syncPersonalTodosWithCloud,
+} from '../platform_impl/CrossDeviceWave2Runtime.ets';
 import { setGenerationKeepAliveBackground, disposeGenerationKeepAlive } from '../platform_impl/BackgroundGenerationKeepAlive.ets';
 import { disposeVoiceCallKeepAlive } from '../platform_impl/voice/VoiceCallKeepAlive.ets';
 import { bindVoiceCallRoute, consumeVoiceCallInvite, tryAcceptVoiceCallOnCurrentPage } from '../platform_impl/voice/VoiceCallTools.ets';
@@ -166,6 +172,10 @@ export default class EntryAbility extends UIAbility {
       netCon.on('netAvailable', (): void => {
         notifyAgentSoulNetworkRecovered();
         notifyMemorySyncNetworkRecovered();
+        syncPersonalTodosWithCloud(getChatKvStore()).catch((): void => {});
+        if (AppStorage.get<boolean>('appBackgrounded') !== true) {
+          reportHarmonyDeviceContext('active').catch((): void => {});
+        }
       });
       netCon.register((error: BusinessError): void => {
         if (error !== undefined && error !== null) {
@@ -433,6 +443,9 @@ export default class EntryAbility extends UIAbility {
       getMemoryTopicCoordinator().foreground();
       hydrateAgentSoulOnForeground();
       syncMemoryOnForeground();
+      syncPersonalTodosWithCloud(getChatKvStore()).catch((): void => {});
+      reportHarmonyDeviceContext('active').catch((): void => {});
+      getDeviceToolMailboxRuntime().onForeground();
     }
     // 后台生成保活对称释放(回到前台即不需要长时任务;desired 先行再串行停止)
     setGenerationKeepAliveBackground(this.context, false).catch((): void => {});
@@ -443,6 +456,8 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<boolean>('appBackgrounded', true);
     if (getProductKind() === 'agent') {
       getMemoryTopicCoordinator().background();
+      getDeviceToolMailboxRuntime().onBackground();
+      reportHarmonyDeviceContext('background').catch((): void => {});
       cancelNativePluginJsSessions();
       // E12:后台不保留 OAuth 等待 — 关闭 loopback 并使等待中的兑换失效
       getWebMountOAuthRuntime().cancelAll();
@@ -458,7 +473,9 @@ export default class EntryAbility extends UIAbility {
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'onDestroy — 清理后台任务与进度发布');
     this.stopSoulNetworkMonitor();
+    stopDeviceContextReporting();
     this.motionPreferences.stop();
+    getDeviceToolMailboxRuntime().onDestroy();
     disposeVoiceCallKeepAlive(this.context).catch((): void => {});
     disposeGenerationKeepAlive(this.context).catch((): void => {});
   }

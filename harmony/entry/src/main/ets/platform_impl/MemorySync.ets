@@ -38,8 +38,8 @@ import { getChatKvStore } from '../di/AppContainer.ets';
 import {
   MacGatewayClient,
   MacGatewayError,
-  forgetMacGatewayConnection,
-  loadMacGatewayConnection,
+  clearRevokedGatewayPairing,
+  loadCloudPreferredGatewayConnection,
   sameApprovalPairing,
   type MacGatewayConnection,
 } from './MacGatewayClient.ets';
@@ -129,7 +129,8 @@ interface PullLoopOutcome {
 }
 
 const isAuthRevokedError = (err: MacGatewayError): boolean =>
-  err.kind === 'unauthorized' || err.statusCode === 401 || err.statusCode === 403;
+  err.kind === 'unauthorized' || err.statusCode === 401
+  || (err.statusCode === 403 && err.errorCode === 'device_revoked');
 
 const isEndpointUnsupportedError = (err: MacGatewayError): boolean =>
   err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501;
@@ -668,10 +669,10 @@ export const getMemorySynchronizer = (): MemoryCloudSynchronizer => {
     defaultSynchronizer = new MemoryCloudSynchronizer({
       kvStore: kv,
       store: getMemorySyncStorePort(),
-      loadConnection: (): Promise<MacGatewayConnection | null> => loadMacGatewayConnection(kv),
+      loadConnection: (): Promise<MacGatewayConnection | null> => loadCloudPreferredGatewayConnection(kv),
       createClient: (conn: MacGatewayConnection): MemoryGatewayClientLike => MacGatewayClient.of(conn),
-      onGatewayRevoked: async (): Promise<void> => {
-        await forgetMacGatewayConnection(kv);
+      onGatewayRevoked: async (conn: MacGatewayConnection): Promise<void> => {
+        await clearRevokedGatewayPairing(kv, conn);
       },
     });
   }

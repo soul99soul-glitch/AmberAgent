@@ -1,0 +1,796 @@
+// CrossDeviceWave2Runtime.ets — 鸿蒙跨端大增强 Wave 2 平台运行时
+// 覆盖：
+//   #3 Approve Anywhere（双槽位待批拉取 + 安全决议）
+//   #4 DeviceContextSnapshot 活上下文节流上报（前后台切换 + ≥60s 节流，无隐私原文）
+//   #5 PersonalTodo + Memory + /v2/rules + /v2/soul 统一同步协调
+//   #7 远程看屏（Android 虚拟屏截图预览）+ 一键对话接力（Conversation Handoff）
+
+import { batteryInfo } from '@kit.BasicServicesKit';
+import { connection } from '@kit.NetworkKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { image } from '@kit.ImageKit';
+import { util } from '@kit.ArkTS';
+import type {
+  KeyValueStore,
+  RemoteGatewaySlot,
+  DualSlotGatewayConfig,
+  PendingApprovalItem,
+  ApprovalResolveDecision,
+  ApprovalResolveResponse,
+  DeviceForegroundState,
+  DeviceContextSnapshotPutPayload,
+  DeviceContextSnapshotStatusResponse,
+  PersonalTodoState,
+  PersonalTodoLwwMergeResult,
+  SyncTodoItem,
+  TodoSyncListResponse,
+  TodoSyncBatchResponse,
+  ProceduralRuleItem,
+  ProceduralRuleListResponse,
+  ConversationHandoffCreateRequest,
+  ConversationHandoffItem,
+  ConversationHandoffListResponse,
+  AmberRelayItemDetail,
+} from '@amber/chat-domain';
+import {
+  isPendingApprovalExpired,
+  canApprovePendingByVoice,
+  sameGatewaySlotPairing,
+  DEVICE_CONTEXT_REPORT_ENABLED_KEY,
+  DEVICE_CONTEXT_MIN_INTERVAL_MS,
+  DeviceContextThrottleGate,
+  buildHarmonyDeviceContextPayload,
+  AMBER_RELAY_MAX_BYTES,
+  buildApprovalResolveRequest,
+  validateApprovalResolveAction,
+  mergeDualSlotPendingApprovals,
+  mergePersonalTodosLww,
+  formatUnifiedSyncHumanSummary,
+  pickLatestIncomingHandoff,
+} from '@amber/chat-domain';
+import { getChatKvStore } from '../di/AppContainer.ets';
+import { getPersonalTodoStore } from './PersonalTodoRuntime.ets';
+import { syncMemoryNow, type MemorySyncRunResult } from './MemorySync.ets';
+import { getAgentSoulSynchronizer } from './AgentSoulSync.ets';
+import {
+  MacGatewayClient,
+  MacGatewayError,
+  clearRevokedGatewayPairing,
+  loadCloudPreferredGatewayConnection,
+  loadDualSlotGateways,
+  type MacGatewayConnection,
+  type RemoteScreenPeekResponse,
+} from './MacGatewayClient.ets';
+
+const DOMAIN: number = 0x0001;
+const TAG: string = 'Amber.Wave2';
+
+const RULES_CACHE_KEY_PREFIX: string = 'procedural_rules_cache_v1:';
+// The server limits a batch to 200 rows and 256 KiB; 80 fits the local title/note limits.
+const TODO_SYNC_BATCH_ITEMS: number = 80;
+
+export const APP_STORAGE_UNIFIED_SYNC_SUMMARY: string = 'crossDeviceUnifiedSyncSummary';
+export const APP_STORAGE_UNIFIED_SYNC_TIME_MS: string = 'crossDeviceUnifiedSyncTimeMs';
+
+const isUnsupportedStatus = (err: Error): boolean =>
+  err instanceof MacGatewayError
+  && (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501);
+
+const isUnauthorizedError = (err: Error): boolean =>
+  err instanceof MacGatewayError && (err.kind === 'unauthorized' || err.statusCode === 401);
+
+// ── #3 Approve Anywhere ──
+
+const closedApprovals: Map<string, number> = new Map<string, number>();
+const APPROVAL_CLOSE_GRACE_MS: number = 120_000;
+
+export const fetchDualSlotPendingApprovals = async (
+  kv?: KeyValueStore,
+): Promise<PendingApprovalItem[]> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  const cloudItems: PendingApprovalItem[] = [];
+  const macItems: PendingApprovalItem[] = [];
+
+  const fetchSlot = async (
+    conn: MacGatewayConnection | null,
+    slot: RemoteGatewaySlot,
+    target: PendingApprovalItem[],
+  ): Promise<void> => {
+    if (conn === null) return;
+    try {
+      const res = await MacGatewayClient.of(conn).getPendingApprovals(slot);
+      const receivedAt: number = Date.now();
+      for (let i: number = 0; i < res.items.length; i++) {
+        const item: PendingApprovalItem = res.items[i];
+        item.gatewayId = conn.gatewayId;
+        item.pairedDeviceId = conn.deviceId;
+        if (item.expiresAtMs !== undefined && res.serverTimeMs > 0) {
+          item.localExpiresAtMs = receivedAt + item.expiresAtMs - res.serverTimeMs;
+        }
+        target.push(item);
+      }
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(String(e));
+      if (isUnauthorizedError(err)) {
+        await clearRevokedGatewayPairing(store, conn);
+        return;
+      }
+      if (!isUnsupportedStatus(err)) {
+        hilog.warn(DOMAIN, TAG, 'fetch pending approvals (%{public}s) skipped: %{public}s', slot, err.message);
+      }
+    }
+  };
+
+  await Promise.all([
+    fetchSlot(cfg.cloud, 'cloud', cloudItems),
+    fetchSlot(cfg.mac, 'mac', macItems),
+  ]);
+  const now: number = Date.now();
+  closedApprovals.forEach((until: number, id: string): void => {
+    if (until <= now) closedApprovals.delete(id);
+  });
+  return mergeDualSlotPendingApprovals(cloudItems, macItems, now)
+    .filter((item: PendingApprovalItem): boolean => !closedApprovals.has(item.id));
+};
+
+export const resolveCrossDeviceApproval = async (
+  item: PendingApprovalItem,
+  decision: ApprovalResolveDecision,
+  answer?: string,
+  reason?: string,
+  kv?: KeyValueStore,
+  byVoice: boolean = false,
+): Promise<ApprovalResolveResponse> => {
+  if (closedApprovals.has(item.id) || isPendingApprovalExpired(item, Date.now())) {
+    return { resolved: true, id: item.id, status: 'already_resolved' };
+  }
+  const validationError: string | null = validateApprovalResolveAction(item, decision, answer);
+  if (validationError !== null) {
+    throw new Error(validationError);
+  }
+  if (byVoice && decision === 'approve' && !canApprovePendingByVoice(item)) {
+    throw new Error('此操作需要在屏幕上确认');
+  }
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  const conn: MacGatewayConnection | null = item.slot === 'mac' ? cfg.mac
+    : (item.slot === 'cloud' ? cfg.cloud : null);
+  if (conn === null || item.gatewayId !== conn.gatewayId || item.pairedDeviceId !== conn.deviceId) {
+    throw new Error('未配对目标终端，无法提交审批结果');
+  }
+  const req = buildApprovalResolveRequest(decision, conn.deviceId, answer, reason);
+  try {
+    const source: MacGatewayConnection = conn;
+    const result: ApprovalResolveResponse = await MacGatewayClient.of(source).resolveApproval(
+      item.id, req, byVoice, async (): Promise<boolean> => {
+        const latest: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+        return sameGatewaySlotPairing(item.slot === 'mac' ? latest.mac : latest.cloud, source)
+          && !isPendingApprovalExpired(item, Date.now());
+      },
+    );
+    closedApprovals.set(item.id, Date.now() + APPROVAL_CLOSE_GRACE_MS);
+    return result;
+  } catch (e) {
+    const err: Error = e instanceof Error ? e : new Error(String(e));
+    if (isUnauthorizedError(err)) {
+      await clearRevokedGatewayPairing(store, conn);
+    }
+    if (err instanceof MacGatewayError && err.statusCode === 404 && err.errorCode === 'approval_not_found') {
+      closedApprovals.set(item.id, Date.now() + APPROVAL_CLOSE_GRACE_MS);
+      return { resolved: true, id: item.id, status: 'already_resolved' };
+    }
+    throw err;
+  }
+};
+
+// ── #4 DeviceContextSnapshot 活上下文上报 ──
+
+interface HarmonyBatteryStatus {
+  percent?: number;
+  charging?: boolean;
+}
+
+const readHarmonyBatteryStatus = (): HarmonyBatteryStatus => {
+  try {
+    const soc: number = batteryInfo.batterySOC;
+    const cs: batteryInfo.BatteryChargeState = batteryInfo.chargingStatus;
+    const charging: boolean =
+      cs === batteryInfo.BatteryChargeState.ENABLE || cs === batteryInfo.BatteryChargeState.FULL;
+    return {
+      percent: soc >= 0 && soc <= 100 ? Math.floor(soc) : undefined,
+      charging,
+    };
+  } catch (_e) {
+    return {};
+  }
+};
+
+const readHarmonyNetworkType = (): string | undefined => {
+  try {
+    const net: connection.NetHandle = connection.getDefaultNetSync();
+    if (net.netId <= 0) return 'offline';
+    const caps: connection.NetCapabilities = connection.getNetCapabilitiesSync(net);
+    const bearers: Array<connection.NetBearType> = caps.bearerTypes;
+    if (bearers.indexOf(connection.NetBearType.BEARER_WIFI) >= 0) return 'wifi';
+    if (bearers.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0) return 'cellular';
+    if (bearers.indexOf(connection.NetBearType.BEARER_ETHERNET) >= 0) return 'ethernet';
+    return undefined;
+  } catch (_e) {
+    return undefined;
+  }
+};
+
+export const loadDeviceContextReportEnabled = async (kv?: KeyValueStore): Promise<boolean> => {
+  try {
+    const store: KeyValueStore = kv ?? getChatKvStore();
+    const raw: string | null = await store.get(DEVICE_CONTEXT_REPORT_ENABLED_KEY);
+    return raw !== 'false' && raw !== '0';
+  } catch (_e) {
+    return false;
+  }
+};
+
+export const setDeviceContextReportEnabled = async (
+  enabled: boolean,
+  kv?: KeyValueStore,
+): Promise<boolean> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  await store.put(DEVICE_CONTEXT_REPORT_ENABLED_KEY, enabled ? 'true' : 'false');
+  const inFlight: Promise<DeviceContextSnapshotStatusResponse | null> | null = deviceContextInFlight;
+  stopDeviceContextReporting();
+  if (!enabled) {
+    // Finish the in-flight PUT before deleting the server copy.
+    await inFlight?.catch((): null => null);
+    try {
+      const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+      if (cfg.cloud !== null && !await loadDeviceContextReportEnabled(store)) {
+        await MacGatewayClient.of(cfg.cloud).deleteDeviceContextSnapshot();
+      }
+    } catch (_e) {
+      // An offline or older server removes the old snapshot when its TTL expires.
+    }
+  }
+  return enabled;
+};
+
+const deviceContextGate: DeviceContextThrottleGate = new DeviceContextThrottleGate(DEVICE_CONTEXT_MIN_INTERVAL_MS);
+let deviceContextGatewayKey: string = '';
+let deviceContextUnsupported: boolean = false;
+let deviceContextEpoch: number = 0;
+let deviceContextLastActiveAtMs: number = 0;
+let deviceContextInFlight: Promise<DeviceContextSnapshotStatusResponse | null> | null = null;
+let pendingDeviceContext: DeviceContextReport | null = null;
+
+export type DeviceContextActivity = 'chat' | 'voice';
+
+interface DeviceContextReport {
+  foregroundState: DeviceForegroundState;
+  activity?: DeviceContextActivity;
+  force: boolean;
+  kv: KeyValueStore;
+  epoch: number;
+}
+
+export const stopDeviceContextReporting = (): void => {
+  deviceContextEpoch++;
+  pendingDeviceContext = null;
+  deviceContextGate.reset();
+};
+
+export const reportHarmonyDeviceContext = async (
+  foregroundState: DeviceForegroundState,
+  activity?: DeviceContextActivity,
+  force: boolean = false,
+  kv?: KeyValueStore,
+): Promise<DeviceContextSnapshotStatusResponse | null> => {
+  if (foregroundState === 'active') deviceContextLastActiveAtMs = Date.now();
+  const running: Promise<DeviceContextSnapshotStatusResponse | null> | null = deviceContextInFlight;
+  pendingDeviceContext = { foregroundState, activity, force, kv: kv ?? getChatKvStore(), epoch: deviceContextEpoch };
+  if (running !== null) return await running;
+  const drain: Promise<DeviceContextSnapshotStatusResponse | null> = drainDeviceContextReports();
+  deviceContextInFlight = drain;
+  return await drain;
+};
+
+const drainDeviceContextReports = async (): Promise<DeviceContextSnapshotStatusResponse | null> => {
+  let result: DeviceContextSnapshotStatusResponse | null = null;
+  try {
+    while (pendingDeviceContext !== null) {
+      const report: DeviceContextReport = pendingDeviceContext;
+      pendingDeviceContext = null;
+      result = await putDeviceContextReport(report);
+    }
+    return result;
+  } finally {
+    deviceContextInFlight = null;
+  }
+};
+
+const putDeviceContextReport = async (report: DeviceContextReport): Promise<DeviceContextSnapshotStatusResponse | null> => {
+  if (!await loadDeviceContextReportEnabled(report.kv)) return null;
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(report.kv);
+  const conn: MacGatewayConnection | null = cfg.cloud;
+  if (conn === null || report.epoch !== deviceContextEpoch || pendingDeviceContext !== null) return null;
+  const key: string = `${conn.gatewayId}:${conn.deviceId}`;
+  if (key !== deviceContextGatewayKey) {
+    deviceContextGatewayKey = key;
+    deviceContextUnsupported = false;
+    deviceContextGate.reset();
+  }
+  const nowMs: number = Date.now();
+  if (deviceContextUnsupported && !report.force) return null;
+  if (!deviceContextGate.shouldReport(report.foregroundState, nowMs, report.force)) return null;
+  deviceContextGate.markReported(report.foregroundState, nowMs);
+  try {
+    const battery = readHarmonyBatteryStatus();
+    const summary: string = report.foregroundState === 'active'
+      ? (report.activity === 'voice' ? '鸿蒙端语音通话中' : (report.activity === 'chat' ? '鸿蒙端对话中' : '鸿蒙端前台活跃'))
+      : (report.foregroundState === 'locked' ? '鸿蒙端已锁屏' : '鸿蒙端在后台待命');
+    const payload: DeviceContextSnapshotPutPayload = buildHarmonyDeviceContextPayload({
+      foregroundState: report.foregroundState,
+      batteryPercent: battery.percent,
+      charging: battery.charging,
+      networkType: readHarmonyNetworkType(),
+      lastActiveAtMs: deviceContextLastActiveAtMs,
+      activeSummary: summary,
+    }, nowMs);
+    const resp: DeviceContextSnapshotStatusResponse = await MacGatewayClient.of(conn).putDeviceContextSnapshot(
+      payload, (): Promise<boolean> => Promise.resolve(report.epoch === deviceContextEpoch),
+    );
+    deviceContextUnsupported = false;
+    return resp;
+  } catch (e) {
+    const err: Error = e instanceof Error ? e : new Error(String(e));
+    if (isUnauthorizedError(err)) {
+      await clearRevokedGatewayPairing(report.kv, conn);
+    } else if (report.epoch !== deviceContextEpoch) {
+      return null;
+    } else if (isUnsupportedStatus(err) || (err instanceof MacGatewayError && err.statusCode === 403)) {
+      // 老服务端未开放 /v2/device-context/snapshot 或未放开 harmony 平台时静默降级
+      deviceContextUnsupported = true;
+    } else {
+      hilog.warn(DOMAIN, TAG, 'device context report skipped: %{public}s', err.message);
+    }
+    return null;
+  }
+};
+
+// ── #5 PersonalTodo + Memory + Rules + Soul 四端统一同步 ──
+
+export interface TodoSyncRunResult {
+  status: 'synced' | 'unpaired' | 'unsupported' | 'error';
+  localCount: number;
+  pushedCount: number;
+  pulledCount: number;
+  errorMessage?: string;
+}
+
+export interface RulesSyncRunResult {
+  status: 'synced' | 'unpaired' | 'unsupported' | 'error';
+  rules: ProceduralRuleItem[];
+  activeCount: number;
+  proposedCount: number;
+  errorMessage?: string;
+}
+
+export interface UnifiedSyncRunResult {
+  syncedAtMs: number;
+  todos: TodoSyncRunResult;
+  memory: MemorySyncRunResult;
+  rules: RulesSyncRunResult;
+  soulOk: boolean;
+  soulDisplayName: string;
+  summaryText: string;
+}
+
+let todoSyncTail: Promise<void> = Promise.resolve();
+
+export const syncPersonalTodosWithCloud = (
+  kv?: KeyValueStore,
+  explicitConn?: MacGatewayConnection | null,
+): Promise<TodoSyncRunResult> => {
+  const run: Promise<TodoSyncRunResult> = todoSyncTail.then(
+    (): Promise<TodoSyncRunResult> => executePersonalTodoSync(kv, explicitConn),
+  );
+  todoSyncTail = run.then((): void => {}, (): void => {});
+  return run;
+};
+
+const executePersonalTodoSync = async (
+  kv?: KeyValueStore,
+  explicitConn?: MacGatewayConnection | null,
+): Promise<TodoSyncRunResult> => {
+  let conn: MacGatewayConnection | null = null;
+  let localCount: number = 0;
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  try {
+    const todoStore = getPersonalTodoStore();
+    localCount = (await todoStore.ensureLoaded()).items.length;
+    conn = explicitConn !== undefined ? explicitConn : await loadCloudPreferredGatewayConnection(store);
+    if (conn === null) {
+      return { status: 'unpaired', localCount, pushedCount: 0, pulledCount: 0 };
+    }
+    const client: MacGatewayClient = MacGatewayClient.of(conn);
+    // /v2/todos filters client wall-clock timestamps. A server time cursor can skip late writes.
+    const remoteList: TodoSyncListResponse = await client.getTodos();
+    const currentState: PersonalTodoState = await todoStore.ensureLoaded();
+    const merged: PersonalTodoLwwMergeResult = mergePersonalTodosLww(
+      currentState.items,
+      currentState.deletedItemTimestamps ?? {},
+      remoteList.items,
+      conn.deviceId,
+    );
+    let remoteItems: SyncTodoItem[] = remoteList.items;
+    let pushedCount: number = 0;
+    for (let i: number = 0; i < merged.toPush.length; i += TODO_SYNC_BATCH_ITEMS) {
+      if (!sameGatewaySlotPairing(await loadCloudPreferredGatewayConnection(store), conn)) {
+        return { status: 'unpaired', localCount, pushedCount, pulledCount: 0 };
+      }
+      const items: SyncTodoItem[] = merged.toPush.slice(i, i + TODO_SYNC_BATCH_ITEMS);
+      const batchResp: TodoSyncBatchResponse = await client.postTodosBatch({ items });
+      pushedCount += items.length;
+      remoteItems = batchResp.items;
+    }
+    if (!sameGatewaySlotPairing(await loadCloudPreferredGatewayConnection(store), conn)) {
+      return { status: 'unpaired', localCount, pushedCount, pulledCount: 0 };
+    }
+    const finalState: PersonalTodoState = await todoStore.applySyncedTodos(
+      (latest: PersonalTodoState): PersonalTodoLwwMergeResult =>
+        mergePersonalTodosLww(latest.items, latest.deletedItemTimestamps ?? {}, remoteItems),
+    );
+    return {
+      status: 'synced',
+      localCount: finalState.items.length,
+      pushedCount,
+      pulledCount: remoteList.items.length,
+    };
+  } catch (e) {
+    const err: Error = e instanceof Error ? e : new Error(String(e));
+    if (conn !== null && isUnauthorizedError(err)) {
+      await clearRevokedGatewayPairing(store, conn).catch((): void => {});
+      return { status: 'unpaired', localCount, pushedCount: 0, pulledCount: 0 };
+    }
+    if (isUnsupportedStatus(err)) {
+      return { status: 'unsupported', localCount, pushedCount: 0, pulledCount: 0 };
+    }
+    hilog.warn(DOMAIN, TAG, 'todo sync failed: %{public}s', err.message);
+    return {
+      status: 'error',
+      localCount,
+      pushedCount: 0,
+      pulledCount: 0,
+      errorMessage: err.message,
+    };
+  }
+};
+
+export const syncRulesWithCloud = async (
+  kv?: KeyValueStore,
+  explicitConn?: MacGatewayConnection | null,
+): Promise<RulesSyncRunResult> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  let conn: MacGatewayConnection | null = null;
+  try {
+    conn = explicitConn !== undefined ? explicitConn : await loadCloudPreferredGatewayConnection(store);
+    if (conn === null) {
+      return { status: 'unpaired', rules: [], activeCount: 0, proposedCount: 0 };
+    }
+    const resp: ProceduralRuleListResponse = await MacGatewayClient.of(conn).getRules();
+    if (!sameGatewaySlotPairing(await loadCloudPreferredGatewayConnection(store), conn)) {
+      return { status: 'unpaired', rules: [], activeCount: 0, proposedCount: 0 };
+    }
+    await store.put(`${RULES_CACHE_KEY_PREFIX}${conn.gatewayId}`, JSON.stringify(resp));
+    return {
+      status: 'synced',
+      rules: resp.rules,
+      activeCount: resp.activeCount,
+      proposedCount: resp.proposedCount,
+    };
+  } catch (e) {
+    const err: Error = e instanceof Error ? e : new Error(String(e));
+    if (conn !== null && isUnauthorizedError(err)) {
+      await clearRevokedGatewayPairing(store, conn).catch((): void => {});
+      return { status: 'unpaired', rules: [], activeCount: 0, proposedCount: 0 };
+    }
+    if (isUnsupportedStatus(err) || (err instanceof MacGatewayError && err.statusCode === 403)) {
+      return { status: 'unsupported', rules: [], activeCount: 0, proposedCount: 0 };
+    }
+    return {
+      status: 'error',
+      rules: [],
+      activeCount: 0,
+      proposedCount: 0,
+      errorMessage: err.message,
+    };
+  }
+};
+
+export const syncAllCrossDeviceState = async (kv?: KeyValueStore): Promise<UnifiedSyncRunResult> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const results = await Promise.all([
+    syncPersonalTodosWithCloud(store),
+    Promise.resolve().then((): Promise<MemorySyncRunResult> => syncMemoryNow('manual'))
+      .catch((): MemorySyncRunResult => ({
+        status: 'error', cursor: 0, pushedBatches: 0, pulledPages: 0, resetHandled: false, purgedTombstones: 0,
+      })),
+    syncRulesWithCloud(store),
+    Promise.resolve().then(() => getAgentSoulSynchronizer().reconcile('manual', undefined, undefined, true))
+      .catch((): null => null),
+  ]);
+  const todos: TodoSyncRunResult = results[0];
+  const memory: MemorySyncRunResult = results[1];
+  const rules: RulesSyncRunResult = results[2];
+  const soulState = results[3];
+  const soulOk: boolean = soulState !== null;
+  const soulDisplayName: string = soulState?.displayName ?? 'Amber';
+  const summaryText: string = formatUnifiedSyncHumanSummary({
+    todosOk: todos.status === 'synced',
+    todosUnsupported: todos.status === 'unsupported',
+    todoCount: todos.localCount,
+    memoryOk: memory.status === 'synced' || memory.status === 'noop',
+    rulesOk: rules.status === 'synced',
+    rulesUnsupported: rules.status === 'unsupported',
+    activeRulesCount: rules.activeCount,
+    soulOk,
+    soulDisplayName,
+  });
+  const syncedAtMs: number = Date.now();
+  try {
+    AppStorage.setOrCreate<string>(APP_STORAGE_UNIFIED_SYNC_SUMMARY, summaryText);
+    AppStorage.setOrCreate<number>(APP_STORAGE_UNIFIED_SYNC_TIME_MS, syncedAtMs);
+  } catch (_e) {
+    // 非 UI 测试环境忽略
+  }
+  return {
+    syncedAtMs,
+    todos,
+    memory,
+    rules,
+    soulOk,
+    soulDisplayName,
+    summaryText,
+  };
+};
+
+// ── #7 一键对话接力（Conversation Handoff）+ 远程看屏（Remote Screen Peek） ──
+
+const DISMISSED_HANDOFFS_KEY: string = 'dismissed_handoffs_v1';
+const dismissedHandoffs: Map<string, number> = new Map<string, number>();
+let handoffDismissWrites: Promise<void> = Promise.resolve();
+
+const loadDismissedHandoffs = async (store: KeyValueStore): Promise<Set<string>> => {
+  const raw: string | null = await store.get(DISMISSED_HANDOFFS_KEY).catch((): null => null);
+  const now: number = Date.now();
+  const remembered: Set<string> = new Set<string>();
+  if (raw !== null) {
+    try {
+      const entries: Record<string, number> = JSON.parse(raw) as Record<string, number>;
+      Object.keys(entries).forEach((id: string): void => {
+        if (entries[id] > now) remembered.add(id);
+      });
+    } catch (_e) {}
+  }
+  dismissedHandoffs.forEach((until: number, id: string): void => {
+    if (until <= now) dismissedHandoffs.delete(id);
+    else remembered.add(id);
+  });
+  return remembered;
+};
+
+export const sendConversationHandoff = async (
+  req: ConversationHandoffCreateRequest,
+  kv?: KeyValueStore,
+): Promise<ConversationHandoffItem> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  const conn: MacGatewayConnection | null = req.host === 'mac' ? cfg.mac
+    : (req.host === 'cloud' ? cfg.cloud : (cfg.cloud ?? cfg.mac));
+  if (conn === null) {
+    throw new Error('请先在「Amber 多终端」配对云端或 Mac 终端后再使用对话接力');
+  }
+  try {
+    return await MacGatewayClient.of(conn).createHandoff(req, conn.slot);
+  } catch (e) {
+    const err: Error = e instanceof Error ? e : new Error(String(e));
+    if (isUnauthorizedError(err)) {
+      await clearRevokedGatewayPairing(store, conn);
+    }
+    if (isUnsupportedStatus(err)) {
+      throw new Error('当前连接的终端版本暂不支持对话接力，请升级后重试');
+    }
+    throw err;
+  }
+};
+
+export const fetchLatestIncomingHandoff = async (
+  kv?: KeyValueStore,
+): Promise<ConversationHandoffItem | null> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  const collected: ConversationHandoffItem[] = [];
+  const selfDeviceIds: string[] = [];
+  if (cfg.cloud !== null && cfg.cloud.deviceId.length > 0) selfDeviceIds.push(cfg.cloud.deviceId);
+  if (cfg.mac !== null && cfg.mac.deviceId.length > 0 && selfDeviceIds.indexOf(cfg.mac.deviceId) < 0) {
+    selfDeviceIds.push(cfg.mac.deviceId);
+  }
+
+  const querySlot = async (conn: MacGatewayConnection | null, slot: RemoteGatewaySlot): Promise<void> => {
+    if (conn === null) return;
+    try {
+      const res: ConversationHandoffListResponse = await MacGatewayClient.of(conn).getLatestHandoffs(undefined, slot);
+      const receivedAt: number = Date.now();
+      for (let i: number = 0; i < res.items.length; i++) {
+        const item: ConversationHandoffItem = res.items[i];
+        item.gatewayId = conn.gatewayId;
+        item.pairedDeviceId = conn.deviceId;
+        if (res.serverTimeMs > 0) item.localExpiresAtMs = receivedAt + item.expiresAtMs - res.serverTimeMs;
+        collected.push(item);
+      }
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(String(e));
+      if (isUnauthorizedError(err)) {
+        await clearRevokedGatewayPairing(store, conn);
+        return;
+      }
+      if (!isUnsupportedStatus(err)) {
+        hilog.warn(DOMAIN, TAG, 'fetch handoff (%{public}s) skipped: %{public}s', slot, err.message);
+      }
+    }
+  };
+
+  await Promise.all([
+    querySlot(cfg.cloud, 'cloud'),
+    querySlot(cfg.mac, 'mac'),
+  ]);
+  const dismissed: Set<string> = await loadDismissedHandoffs(store);
+  return pickLatestIncomingHandoff(collected, selfDeviceIds, Date.now(), dismissed);
+};
+
+const handoffConnection = async (
+  store: KeyValueStore, item: ConversationHandoffItem,
+): Promise<MacGatewayConnection | null> => {
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  const conn: MacGatewayConnection | null = item.slot === 'mac' ? cfg.mac
+    : (item.slot === 'cloud' ? cfg.cloud : null);
+  if (conn === null || item.gatewayId !== conn.gatewayId || item.pairedDeviceId !== conn.deviceId) return null;
+  return conn;
+};
+
+export const canAcceptIncomingHandoff = async (item: ConversationHandoffItem, store: KeyValueStore): Promise<boolean> => {
+  const conn: MacGatewayConnection | null = await handoffConnection(store, item);
+  if (conn === null) return false;
+  const dismissed: Set<string> = await loadDismissedHandoffs(store);
+  return pickLatestIncomingHandoff([item], [conn.deviceId], Date.now(), dismissed) !== null;
+};
+
+export const dismissIncomingHandoff = async (
+  item: ConversationHandoffItem,
+  kv?: KeyValueStore,
+): Promise<void> => {
+  const until: number = item.localExpiresAtMs ?? item.expiresAtMs;
+  if (until <= Date.now()) return;
+  dismissedHandoffs.set(item.id, until);
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const saveDismissed: Promise<void> = handoffDismissWrites.then(async (): Promise<void> => {
+    const raw: string | null = await store.get(DISMISSED_HANDOFFS_KEY);
+    let entries: Record<string, number> = {};
+    if (raw !== null) {
+      try { entries = JSON.parse(raw) as Record<string, number> ?? {}; } catch (_e) {}
+    }
+    const now: number = Date.now();
+    const nextEntries: Record<string, number> = {};
+    Object.keys(entries).forEach((id: string): void => {
+      if (entries[id] > now) nextEntries[id] = entries[id];
+    });
+    nextEntries[item.id] = until;
+    await store.put(DISMISSED_HANDOFFS_KEY, JSON.stringify(nextEntries));
+  });
+  handoffDismissWrites = saveDismissed.catch((): void => {});
+  await handoffDismissWrites;
+  const conn: MacGatewayConnection | null = await handoffConnection(store, item);
+  if (conn === null) return;
+  try {
+    await MacGatewayClient.of(conn).deleteHandoff(item.id);
+  } catch (e) {
+    const err: Error = e instanceof Error ? e : new Error(String(e));
+    if (isUnauthorizedError(err)) {
+      await clearRevokedGatewayPairing(store, conn);
+    }
+  }
+};
+
+export interface RemoteScreenPeekResult {
+  status: 'ok' | 'unpaired' | 'no_android_online' | 'error';
+  message: string;
+  pixelMap?: image.PixelMap;
+}
+
+const decodeScreenPeekImage = async (base64: string, mime: string): Promise<image.PixelMap> => {
+  if (mime !== 'image/jpeg' && mime !== 'image/png' && mime !== 'image/webp') {
+    throw new Error('远端画面使用了不支持的图片格式');
+  }
+  if (base64.length === 0 || base64.length > Math.ceil(AMBER_RELAY_MAX_BYTES / 3) * 4) {
+    throw new Error('远端画面为空或超过大小上限');
+  }
+  const bytes: Uint8Array = await new util.Base64Helper().decode(base64);
+  if (bytes.byteLength === 0 || bytes.byteLength > AMBER_RELAY_MAX_BYTES) {
+    throw new Error('远端画面为空或超过大小上限');
+  }
+  const buffer: ArrayBuffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? bytes.buffer as ArrayBuffer
+    : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  const source: image.ImageSource = image.createImageSource(buffer);
+  try {
+    const info: image.ImageInfo = await source.getImageInfo();
+    const edge: number = Math.max(info.size.width, info.size.height);
+    if (info.size.width <= 0 || info.size.height <= 0 || edge > 2048) {
+      throw new Error('远端画面尺寸无效或超过上限');
+    }
+    const scale: number = Math.min(1, 1280 / edge);
+    return await source.createPixelMap({ desiredSize: {
+      width: Math.max(1, Math.round(info.size.width * scale)),
+      height: Math.max(1, Math.round(info.size.height * scale)),
+    } });
+  } finally {
+    await source.release().catch((): void => {});
+  }
+};
+
+export const requestAndroidRemoteScreenPeek = async (
+  kv?: KeyValueStore,
+): Promise<RemoteScreenPeekResult> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  const conn: MacGatewayConnection | null = cfg.cloud;
+  if (conn === null) {
+    return {
+      status: 'unpaired',
+      message: '请先配对云端终端，才能查看在线 Android 的虚拟屏画面。',
+    };
+  }
+  const client: MacGatewayClient = MacGatewayClient.of(conn);
+  try {
+    const response: RemoteScreenPeekResponse = await client.requestScreenPeek();
+    if (response.status === 'offline') {
+      return {
+        status: 'no_android_online',
+        message: '当前没有在线且已授权虚拟屏截图的 Android 设备。',
+      };
+    }
+    if (response.status === 'error') {
+      return { status: 'error', message: response.message || 'Android 端暂时无法截取虚拟屏画面。' };
+    }
+    if (typeof response.deviceId !== 'string' || response.deviceId.trim().length === 0) {
+      throw new Error('远端画面缺少设备来源');
+    }
+    let base64: string = response.dataBase64 ?? response.result?.thumbnailBase64 ?? '';
+    let mime: string = response.mimeType ?? 'image/jpeg';
+    const relayId: string = response.relayId?.trim() ?? '';
+    if (relayId.length > 0) {
+      const detail: AmberRelayItemDetail = await client.getRelayItem(relayId);
+      if (detail.kind !== 'image' || detail.sourcePlatform !== 'android'
+        || detail.sourceDeviceId !== response.deviceId || detail.byteSize > AMBER_RELAY_MAX_BYTES) {
+        throw new Error('远端画面来源或大小无效');
+      }
+      base64 = detail.dataBase64 ?? '';
+      mime = detail.mimeType;
+    }
+    const latest: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+    if (!sameGatewaySlotPairing(latest.cloud, conn)) {
+      return { status: 'unpaired', message: '云端配对已变更，请重新请求画面。' };
+    }
+    const pixelMap: image.PixelMap = await decodeScreenPeekImage(base64, mime);
+    return { status: 'ok', pixelMap, message: `已获取 ${response.deviceName || 'Android'} 的虚拟屏画面` };
+  } catch (e) {
+    const err: Error = e instanceof Error ? e : new Error(String(e));
+    if (isUnauthorizedError(err)) {
+      await clearRevokedGatewayPairing(store, conn).catch((): void => {});
+      return { status: 'unpaired', message: '云端配对已失效，请重新配对。' };
+    }
+    if (isUnsupportedStatus(err)) {
+      return { status: 'error', message: '云端尚未支持远程看屏，请更新云端终端后重试。' };
+    }
+    return { status: 'error', message: `无法获取虚拟屏画面：${err.message}` };
+  }
+};

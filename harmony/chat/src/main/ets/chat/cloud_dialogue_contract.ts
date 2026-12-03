@@ -2,6 +2,7 @@
 // 严格遵循 ArkTS V1 / strict mode 规范：无 any、无对象展开未知字段、API 12 兼容。
 
 import type { JsonObject } from '@amber/deepread-domain';
+import { utf8ByteLength } from './memory_sync.ts';
 import type {
   MessageOriginRef, MessageReactionActor, MessageReplyTo, UIMessage,
 } from './message.ts';
@@ -13,16 +14,77 @@ export const CLOUD_DIALOGUE_CONTRACT_VERSION: string = '1';
 export const CLOUD_DIALOGUE_FEATURES_HEADER: string = 'X-Amber-Dialogue-Features';
 export const CLOUD_DIALOGUE_FEATURE_REPLY_REF: string = 'reply-ref-v1';
 export const CLOUD_DIALOGUE_FEATURE_REACTION: string = 'reaction-v1';
-export const CLOUD_DIALOGUE_DEFAULT_FEATURES: string = `${CLOUD_DIALOGUE_FEATURE_REPLY_REF},${CLOUD_DIALOGUE_FEATURE_REACTION}`;
+export const CLOUD_DIALOGUE_FEATURE_ATTACHMENTS: string = 'attachments-v1';
+export const CLOUD_DIALOGUE_DEFAULT_FEATURES: string =
+  `${CLOUD_DIALOGUE_FEATURE_REPLY_REF},${CLOUD_DIALOGUE_FEATURE_REACTION},${CLOUD_DIALOGUE_FEATURE_ATTACHMENTS}`;
 export const CLOUD_LOCAL_APPROVAL_NOTICE: string = '此高危操作请在 Mac 上批准';
 export const CLOUD_DIALOGUE_CARD_METADATA_KEY: string = 'cloudDialogueCard';
 export const PROACTIVE_SIGNAL_METADATA_KEY: string = 'proactiveSignalId';
+
+export const AMBER_RELAY_MAX_BYTES: number = 8 * 1024 * 1024;
+export const AMBER_RELAY_DEFAULT_TTL_SECONDS: number = 900;
+export const AMBER_RELAY_MAX_TTL_SECONDS: number = 3600;
+export const MAX_DIALOGUE_ATTACHMENTS: number = 6;
 
 export interface CloudDialogueFeatureSupport {
   negotiated: boolean;
   replyRef: boolean;
   reaction: boolean;
+  attachments?: boolean;
   raw: string[];
+}
+
+export interface CloudDialogueAttachmentInput {
+  relayId?: string;
+  mimeType: string;
+  filename?: string;
+  dataBase64?: string;
+  caption?: string;
+}
+
+export type AmberRelayItemKind = 'clipboard' | 'image' | 'file';
+export type AmberRelayTargetPlatform = 'ios' | 'macos' | 'android' | 'harmony';
+
+export interface AmberRelayCreateRequest {
+  kind: AmberRelayItemKind;
+  targetDeviceId?: string;
+  targetPlatform?: AmberRelayTargetPlatform;
+  mimeType: string;
+  filename?: string;
+  text?: string;
+  dataBase64?: string;
+  ttlSeconds?: number;
+}
+
+export interface AmberRelayItemMeta {
+  id: string;
+  kind: AmberRelayItemKind;
+  sourceDeviceId: string;
+  sourceDeviceName: string;
+  sourcePlatform: string;
+  targetDeviceId?: string;
+  targetPlatform?: string;
+  mimeType: string;
+  filename?: string;
+  byteSize: number;
+  textPreview?: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface AmberRelayListResponse {
+  items: AmberRelayItemMeta[];
+  serverTimeMs: number;
+}
+
+export interface AmberRelayItemDetail extends AmberRelayItemMeta {
+  text?: string;
+  dataBase64?: string;
+}
+
+export interface AmberRelayDeleteResponse {
+  deleted: boolean;
+  id: string;
 }
 
 export interface CloudDialogueReplyRefInput {
@@ -288,7 +350,7 @@ export const parseNegotiatedDialogueFeatures = (
   }
   const trimmed: string = rawText.trim();
   if (trimmed.length === 0) {
-    return { negotiated: false, replyRef: false, reaction: false, raw: [] };
+    return { negotiated: false, replyRef: false, reaction: false, attachments: false, raw: [] };
   }
   const tokens: string[] = [];
   const seen: Set<string> = new Set<string>();
@@ -304,8 +366,144 @@ export const parseNegotiatedDialogueFeatures = (
     negotiated: true,
     replyRef: seen.has(CLOUD_DIALOGUE_FEATURE_REPLY_REF),
     reaction: seen.has(CLOUD_DIALOGUE_FEATURE_REACTION),
+    attachments: seen.has(CLOUD_DIALOGUE_FEATURE_ATTACHMENTS),
     raw: tokens,
   };
+};
+
+export const estimateBase64DecodedBytes = (b64: string): number => {
+  const clean: string = b64.replace(/[\r\n\s]/g, '');
+  if (clean.length === 0) return 0;
+  let pad: number = 0;
+  if (clean.endsWith('==')) pad = 2;
+  else if (clean.endsWith('=')) pad = 1;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
+};
+
+export const estimateUtf8Bytes = utf8ByteLength;
+
+export const validateRelayCreateRequest = (req: AmberRelayCreateRequest): string | null => {
+  if (req.kind !== 'clipboard' && req.kind !== 'image' && req.kind !== 'file') {
+    return '不支持的接力内容类型';
+  }
+  if (typeof req.mimeType !== 'string' || req.mimeType.trim().length === 0) {
+    return '缺少内容 MIME 类型';
+  }
+  const hasText: boolean = typeof req.text === 'string' && req.text.length > 0;
+  const base64: string = typeof req.dataBase64 === 'string' ? req.dataBase64.trim() : '';
+  const hasB64: boolean = base64.length > 0;
+  if (!hasText && !hasB64) {
+    return '接力内容不能为空';
+  }
+  if (hasB64 && (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 !== 0)) {
+    return 'Base64 内容格式无效';
+  }
+  const textBytes: number = hasText ? estimateUtf8Bytes(req.text ?? '') : 0;
+  const binBytes: number = hasB64 ? estimateBase64DecodedBytes(base64) : 0;
+  if (textBytes + binBytes > AMBER_RELAY_MAX_BYTES) {
+    return '接力内容超过 8 MB 上限';
+  }
+  if (req.ttlSeconds !== undefined) {
+    if (!Number.isInteger(req.ttlSeconds) || req.ttlSeconds <= 0 || req.ttlSeconds > AMBER_RELAY_MAX_TTL_SECONDS) {
+      return `有效期需在 1–${AMBER_RELAY_MAX_TTL_SECONDS} 秒之间`;
+    }
+  }
+  return null;
+};
+
+export const normalizeDialogueAttachmentInput = (
+  raw: CloudDialogueAttachmentInput | null | undefined,
+): CloudDialogueAttachmentInput | null => {
+  if (raw === undefined || raw === null) return null;
+  const mimeType: string = readTrimmedString(raw.mimeType);
+  if (mimeType.length === 0) return null;
+  const relayId: string | undefined = readOptionalString(raw.relayId);
+  const dataBase64: string | undefined = readOptionalString(raw.dataBase64);
+  if (relayId === undefined && dataBase64 === undefined) return null;
+  const out: CloudDialogueAttachmentInput = { mimeType };
+  if (relayId !== undefined) out.relayId = relayId;
+  else if (dataBase64 !== undefined) out.dataBase64 = dataBase64;
+  const filename: string | undefined = readOptionalString(raw.filename);
+  if (filename !== undefined) out.filename = filename;
+  const caption: string | undefined = readOptionalString(raw.caption);
+  if (caption !== undefined) out.caption = caption;
+  return out;
+};
+
+export const normalizeRelayItemMeta = (
+  raw: Partial<AmberRelayItemMeta> | null | undefined,
+): AmberRelayItemMeta | null => {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+  const id: string = readTrimmedString(raw.id);
+  if (id.length === 0) return null;
+  const kind: string = readTrimmedString(raw.kind).toLowerCase();
+  if (kind !== 'image' && kind !== 'file' && kind !== 'clipboard') return null;
+  const mimeType: string = readTrimmedString(raw.mimeType) || 'application/octet-stream';
+  const meta: AmberRelayItemMeta = {
+    id,
+    kind,
+    sourceDeviceId: readTrimmedString(raw.sourceDeviceId),
+    sourceDeviceName: readTrimmedString(raw.sourceDeviceName) || '其他设备',
+    sourcePlatform: readTrimmedString(raw.sourcePlatform) || 'unknown',
+    mimeType,
+    byteSize: typeof raw.byteSize === 'number' && Number.isFinite(raw.byteSize) && raw.byteSize >= 0
+      ? Math.floor(raw.byteSize) : 0,
+    createdAtMs: typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs) && raw.createdAtMs > 0
+      ? Math.floor(raw.createdAtMs) : 0,
+    expiresAtMs: typeof raw.expiresAtMs === 'number' && Number.isFinite(raw.expiresAtMs) && raw.expiresAtMs > 0
+      ? Math.floor(raw.expiresAtMs) : 0,
+  };
+  const targetDeviceId: string | undefined = readOptionalString(raw.targetDeviceId);
+  if (targetDeviceId !== undefined) meta.targetDeviceId = targetDeviceId;
+  const targetPlatform: string | undefined = readOptionalString(raw.targetPlatform);
+  if (targetPlatform !== undefined) meta.targetPlatform = targetPlatform;
+  const filename: string | undefined = readOptionalString(raw.filename);
+  if (filename !== undefined) meta.filename = filename;
+  const textPreview: string | undefined = readOptionalString(raw.textPreview);
+  if (textPreview !== undefined) meta.textPreview = textPreview;
+  return meta;
+};
+
+export const normalizeRelayItemDetail = (
+  raw: Partial<AmberRelayItemDetail> | null | undefined,
+): AmberRelayItemDetail | null => {
+  const meta: AmberRelayItemMeta | null = normalizeRelayItemMeta(raw);
+  if (meta === null || raw === null || raw === undefined) return null;
+  const detail: AmberRelayItemDetail = {
+    id: meta.id,
+    kind: meta.kind,
+    sourceDeviceId: meta.sourceDeviceId,
+    sourceDeviceName: meta.sourceDeviceName,
+    sourcePlatform: meta.sourcePlatform,
+    mimeType: meta.mimeType,
+    byteSize: meta.byteSize,
+    createdAtMs: meta.createdAtMs,
+    expiresAtMs: meta.expiresAtMs,
+  };
+  if (meta.targetDeviceId !== undefined) detail.targetDeviceId = meta.targetDeviceId;
+  if (meta.targetPlatform !== undefined) detail.targetPlatform = meta.targetPlatform;
+  if (meta.filename !== undefined) detail.filename = meta.filename;
+  if (meta.textPreview !== undefined) detail.textPreview = meta.textPreview;
+  if (typeof raw.text === 'string') detail.text = raw.text;
+  if (typeof raw.dataBase64 === 'string' && raw.dataBase64.length > 0) detail.dataBase64 = raw.dataBase64;
+  return detail;
+};
+
+export const normalizeRelayListResponse = (
+  raw: Partial<AmberRelayListResponse> | null | undefined,
+): AmberRelayListResponse => {
+  const items: AmberRelayItemMeta[] = [];
+  if (raw !== null && raw !== undefined && Array.isArray(raw.items)) {
+    for (let i: number = 0; i < raw.items.length; i++) {
+      const normalized: AmberRelayItemMeta | null = normalizeRelayItemMeta(raw.items[i]);
+      if (normalized !== null) items.push(normalized);
+    }
+  }
+  const serverTimeMs: number = raw !== null && raw !== undefined
+    && typeof raw.serverTimeMs === 'number' && Number.isFinite(raw.serverTimeMs) && raw.serverTimeMs > 0
+    ? Math.floor(raw.serverTimeMs)
+    : Date.now();
+  return { items, serverTimeMs };
 };
 
 export const normalizeCloudDialogueReplyTo = (

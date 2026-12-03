@@ -10,7 +10,7 @@
 //     200 → applyRemote(resp), pendingPush=false;
 //     409 soul_revision_conflict → 本地草稿进独立 conflictBackup 槽,应用云端,pendingPush=false,轻量不打断提示;
 //     400 → 清除 pendingPush 记日志防死循环;
-//     401/403 → 走现有吊销逻辑;
+//     401 / device_revoked → 走现有吊销逻辑;
 //   - applyRemote 不截断、不置 pendingPush、不触发回环 PUT(不变量 I1 / I4);
 //   - avatarPresetId 在本端不认识时显示默认头像('muse'),自定义图片与 sprite 仅本机保留不同步。
 
@@ -24,7 +24,7 @@ import {
 } from '@amber/chat-domain';
 import { getChatKvStore } from '../di/AppContainer.ets';
 import {
-  MacGatewayClient, MacGatewayError, forgetMacGatewayConnection, loadMacGatewayConnection,
+  MacGatewayClient, MacGatewayError, clearRevokedGatewayPairing, loadCloudPreferredGatewayConnection, sameApprovalPairing,
   type MacGatewayConnection, type CloudAgentSoulPayload,
   type CloudAgentSoulPutRequest, type CloudAgentSoulWriteSource,
 } from './MacGatewayClient.ets';
@@ -203,12 +203,14 @@ const normalizeWriteSource = (raw: string): CloudAgentSoulWriteSource =>
 
 const isAuthRevokedError = (err: Error): boolean =>
   err instanceof MacGatewayError
-  && (err.kind === 'unauthorized' || err.statusCode === 401 || err.statusCode === 403);
+  && (err.kind === 'unauthorized' || err.statusCode === 401
+    || (err.statusCode === 403 && err.errorCode === 'device_revoked'));
 
 interface QueuedReconcileRequest {
   epoch: number;
   hint?: number;
   explicitConn?: MacGatewayConnection | null;
+  requireRemote?: boolean;
 }
 
 export class AgentSoulCloudSynchronizer {
@@ -303,6 +305,7 @@ export class AgentSoulCloudSynchronizer {
     trigger: AgentSoulSyncTrigger,
     hint?: number,
     explicitConn?: MacGatewayConnection | null,
+    requireRemote: boolean = false,
   ): Promise<AgentSoulState> {
     // 显式触发 reconcile 时立即吸收尚未触发的本地防抖定时器
     if (trigger !== 'local_edit') {
@@ -319,6 +322,7 @@ export class AgentSoulCloudSynchronizer {
         hint: normalizedHint,
         explicitConn: explicitConn !== undefined || this.queuedRequest?.epoch !== this.pairingEpoch
           ? explicitConn : this.queuedRequest.explicitConn,
+        requireRemote: requireRemote || this.queuedRequest?.requireRemote === true,
       };
       this.queuedRequest = nextQueued;
       return await new Promise<AgentSoulState>((resolve): void => {
@@ -330,6 +334,7 @@ export class AgentSoulCloudSynchronizer {
       epoch: this.pairingEpoch,
       hint: normalizedHint,
       explicitConn,
+      requireRemote,
     });
     return this.activeReconcile;
   }
@@ -368,10 +373,15 @@ export class AgentSoulCloudSynchronizer {
 
   private async executeReconcileOnce(request: QueuedReconcileRequest): Promise<AgentSoulState> {
     const epoch: number = request.epoch;
-    if (epoch !== this.pairingEpoch) return this.deps.store.load();
+    const requireRemote: boolean = request.requireRemote === true;
+    if (epoch !== this.pairingEpoch) {
+      if (requireRemote) throw new Error('人设配对已变更');
+      return this.deps.store.load();
+    }
     const conn: MacGatewayConnection | null = await this.resolveConnection(request.explicitConn);
     const seqBefore: number = this.deps.store.getMutationSeq();
     const local: AgentSoulState = await this.deps.store.load();
+    if (requireRemote && (conn === null || epoch !== this.pairingEpoch)) throw new Error('人设同步连接不可用');
     if (epoch !== this.pairingEpoch) return local;
     if (conn === null) {
       this.publish(local);
@@ -386,7 +396,7 @@ export class AgentSoulCloudSynchronizer {
 
     // 已绑定当前网关且存在 pendingPush(且并非来自别的网关的人设):优先执行 PUT(baseRevision=syncedRevision)
     if (boundToCurrentGateway && local.pendingPush && !fromOtherGateway) {
-      return await this.pushPendingState(local, local.syncedRevision, conn, epoch, seqBefore);
+      return await this.pushPendingState(local, local.syncedRevision, conn, epoch, seqBefore, requireRemote);
     }
 
     // 稳态短路:已绑定当前网关、无 pendingPush 且 hint == syncedRevision → 0 请求直接结束
@@ -395,7 +405,7 @@ export class AgentSoulCloudSynchronizer {
     }
 
     // 其余情况(首次接入、切网关、冷启动/前台拉取、hint != syncedRevision):执行 GET /v2/soul 并套首次接入规则
-    return await this.pullAndApply(conn, epoch, seqBefore);
+    return await this.pullAndApply(conn, epoch, seqBefore, requireRemote);
   }
 
   private async pushPendingState(
@@ -404,6 +414,7 @@ export class AgentSoulCloudSynchronizer {
     conn: MacGatewayConnection,
     epoch: number,
     seqBefore: number,
+    requireRemote: boolean,
   ): Promise<AgentSoulState> {
     const client: SoulGatewayClientLike = this.deps.clientFactory(conn);
     const req: CloudAgentSoulPutRequest = {
@@ -419,7 +430,10 @@ export class AgentSoulCloudSynchronizer {
     };
     try {
       const remote: CloudAgentSoulPayload = await client.putSoul(req);
-      if (epoch !== this.pairingEpoch) return await this.deps.store.load();
+      if (epoch !== this.pairingEpoch) {
+        if (requireRemote) throw new Error('人设配对已变更');
+        return await this.deps.store.load();
+      }
       const synced: AgentSoulState = await this.deps.store.markSyncedFromPut(
         toRemotePayload(remote),
         conn.gatewayId,
@@ -433,7 +447,10 @@ export class AgentSoulCloudSynchronizer {
       return synced;
     } catch (e) {
       const err: Error = e as Error;
-      if (epoch !== this.pairingEpoch) return await this.deps.store.load();
+      if (epoch !== this.pairingEpoch) {
+        if (requireRemote) throw err;
+        return await this.deps.store.load();
+      }
 
       // 409 soul_revision_conflict: 本地草稿入 conflictBackup 独立槽,应用云端,清 pending,不自动重推
       if (err instanceof MacGatewayError && err.isSoulRevisionConflict) {
@@ -444,6 +461,7 @@ export class AgentSoulCloudSynchronizer {
           } catch (_fetchErr) {
             // 取不到 current 时保持 pendingPush 留待下次重调
             hilog.warn(DOMAIN, TAG, 'PUT /v2/soul 409 without current body and fallback GET failed');
+            if (requireRemote) throw err;
             return await this.deps.store.load();
           }
         }
@@ -456,9 +474,11 @@ export class AgentSoulCloudSynchronizer {
         return resolved;
       }
 
-      // 401/403: 走现有吊销逻辑
+      // Permission errors do not revoke a pairing unless the server says so.
       if (isAuthRevokedError(err)) {
-        return await this.handleRevoked(conn, err as MacGatewayError, epoch);
+        const state: AgentSoulState = await this.handleRevoked(conn, err as MacGatewayError, epoch);
+        if (requireRemote) throw err;
+        return state;
       }
 
       // 400: 清除 pendingPush 并记日志,防止死循环
@@ -466,12 +486,14 @@ export class AgentSoulCloudSynchronizer {
         hilog.warn(DOMAIN, TAG, 'PUT /v2/soul rejected with 400 (%{public}s); clearing pendingPush', err.errorCode || err.message);
         const cleared: AgentSoulState = await this.deps.store.clearPendingPush(seqBefore);
         this.publish(cleared);
+        if (requireRemote) throw err;
         return cleared;
       }
 
       // 404: 旧版网关无 /v2/soul,静默降级为纯本地模式
       if (err instanceof MacGatewayError && err.statusCode === 404) {
         hilog.info(DOMAIN, TAG, 'PUT /v2/soul returned 404; degraded to local-only');
+        if (requireRemote) throw err;
         return await this.deps.store.load();
       }
 
@@ -479,6 +501,7 @@ export class AgentSoulCloudSynchronizer {
       const kept: AgentSoulState = await this.deps.store.markPendingPush();
       this.publish(kept);
       hilog.warn(DOMAIN, TAG, 'PUT /v2/soul failed (pendingPush retained): %{public}s', err.message);
+      if (requireRemote) throw err;
       return kept;
     }
   }
@@ -487,6 +510,7 @@ export class AgentSoulCloudSynchronizer {
     conn: MacGatewayConnection,
     epoch: number,
     seqBefore: number,
+    requireRemote: boolean,
   ): Promise<AgentSoulState> {
     const local: AgentSoulState = await this.deps.store.load();
     if (epoch !== this.pairingEpoch) return local;
@@ -494,7 +518,10 @@ export class AgentSoulCloudSynchronizer {
     try {
       const client: SoulGatewayClientLike = this.deps.clientFactory(conn);
       const remoteRaw: CloudAgentSoulPayload = await client.getSoul();
-      if (epoch !== this.pairingEpoch) return await this.deps.store.load();
+      if (epoch !== this.pairingEpoch) {
+        if (requireRemote) throw new Error('人设配对已变更');
+        return await this.deps.store.load();
+      }
 
       // 若 GET 飞行期间本地发生了新编辑,绝不覆盖本地草稿,转交 pendingPush 推送
       if (this.deps.store.getMutationSeq() !== seqBefore) {
@@ -502,12 +529,13 @@ export class AgentSoulCloudSynchronizer {
         const latestLocal: AgentSoulState = await this.deps.store.load();
         if (epoch !== this.pairingEpoch) return latestLocal;
         if (latestLocal.pendingPush && latestLocal.syncedGatewayId === conn.gatewayId) {
-          return await this.pushPendingState(
+          return this.pushPendingState(
             latestLocal,
             latestLocal.syncedRevision,
             conn,
             epoch,
             latestSeq,
+            requireRemote,
           );
         }
         return latestLocal;
@@ -539,7 +567,7 @@ export class AgentSoulCloudSynchronizer {
         const seedSeq: number = this.deps.store.getMutationSeq();
         const seed: AgentSoulState = await this.deps.store.prepareForGateway(conn.gatewayId, true);
         if (epoch !== this.pairingEpoch) return this.deps.store.load();
-        return await this.pushPendingState(seed, 0, conn, epoch, seedSeq);
+        return this.pushPendingState(seed, 0, conn, epoch, seedSeq, requireRemote);
       }
 
       if (applyRes.applied || applyRes.conflictBackedUp) {
@@ -549,15 +577,21 @@ export class AgentSoulCloudSynchronizer {
       return applyRes.state;
     } catch (e) {
       const err: Error = e as Error;
-      if (epoch !== this.pairingEpoch) return await this.deps.store.load();
+      if (epoch !== this.pairingEpoch) {
+        if (requireRemote) throw err;
+        return await this.deps.store.load();
+      }
       if (isAuthRevokedError(err)) {
-        return await this.handleRevoked(conn, err as MacGatewayError, epoch);
+        const state: AgentSoulState = await this.handleRevoked(conn, err as MacGatewayError, epoch);
+        if (requireRemote) throw err;
+        return state;
       }
       if (err instanceof MacGatewayError && err.statusCode === 404) {
         hilog.info(DOMAIN, TAG, 'remote /v2/soul returned 404; staying local-only');
       } else {
         hilog.warn(DOMAIN, TAG, 'reconcile GET /v2/soul skipped: %{public}s', err.message);
       }
+      if (requireRemote) throw err;
       return local;
     }
   }
@@ -657,10 +691,10 @@ export const getAgentSoulSynchronizer = (): AgentSoulCloudSynchronizer => {
     singletonKvRef = kv;
     singletonSync = new AgentSoulCloudSynchronizer({
       store: new AgentSoulStore(kv),
-      loadConnection: (): Promise<MacGatewayConnection | null> => loadMacGatewayConnection(getChatKvStore()),
+      loadConnection: (): Promise<MacGatewayConnection | null> => loadCloudPreferredGatewayConnection(getChatKvStore()),
       clientFactory: (c: MacGatewayConnection): SoulGatewayClientLike => MacGatewayClient.of(c),
-      onGatewayRevoked: async (_c: MacGatewayConnection, _err: MacGatewayError): Promise<void> => {
-        await forgetMacGatewayConnection(getChatKvStore());
+      onGatewayRevoked: async (conn: MacGatewayConnection, _err: MacGatewayError): Promise<void> => {
+        await clearRevokedGatewayPairing(kv, conn);
       },
     });
   }
@@ -684,7 +718,14 @@ export const syncAgentSoulFromCloud = (
   conn?: MacGatewayConnection | null,
   trigger: AgentSoulSyncTrigger = 'manual',
 ): void => {
-  getAgentSoulSynchronizer().reconcile(trigger, undefined, conn).catch((): void => {});
+  const sync: AgentSoulCloudSynchronizer = getAgentSoulSynchronizer();
+  if (conn === undefined) {
+    sync.reconcile(trigger).catch((): void => {});
+  } else if (conn !== null) {
+    loadCloudPreferredGatewayConnection(getChatKvStore()).then((current: MacGatewayConnection | null): void => {
+      if (sameApprovalPairing(current, conn)) sync.reconcile(trigger, undefined, conn).catch((): void => {});
+    }).catch((): void => {});
+  }
 };
 
 export const handleAgentSoulGatewayUnpaired = (previousGatewayId?: string): Promise<AgentSoulState> =>
@@ -694,7 +735,15 @@ export const observeGatewaySoulRevision = (
   soulRevision: number | undefined,
   conn?: MacGatewayConnection | null,
 ): void => {
-  getAgentSoulSynchronizer().observeRemoteSoulRevision(soulRevision, conn).catch((): void => {});
+  if (conn === undefined) {
+    getAgentSoulSynchronizer().observeRemoteSoulRevision(soulRevision).catch((): void => {});
+  } else if (conn !== null) {
+    loadCloudPreferredGatewayConnection(getChatKvStore()).then((current: MacGatewayConnection | null): void => {
+      if (sameApprovalPairing(current, conn)) {
+        getAgentSoulSynchronizer().observeRemoteSoulRevision(soulRevision, conn).catch((): void => {});
+      }
+    }).catch((): void => {});
+  }
 };
 
 export const updateAgentSoulFromUi = (

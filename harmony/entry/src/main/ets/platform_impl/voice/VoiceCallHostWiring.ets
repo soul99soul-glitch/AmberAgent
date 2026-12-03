@@ -12,18 +12,23 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
   KeyValueStore, MemoryRecord, PersonalTodoItem, PersonalTodoState, UIMessage,
   VoiceCallRecapResult, VoiceHostAvailability, VoiceHostTarget,
+  PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse,
 } from '@amber/chat-domain';
 import {
   detectRequestedVoiceHost, newId, recallMemoryRecords,
   deduplicateVoiceTodos, deduplicateVoiceFacts, voiceHostDisplayName,
 } from '@amber/chat-domain';
+import {
+  fetchDualSlotPendingApprovals,
+  resolveCrossDeviceApproval,
+} from '../CrossDeviceWave2Runtime.ets';
 import { loadAgentRuntimeSnapshot, type AgentRuntimeSnapshot } from '../AgentRuntimePrefs.ets';
 import { compressImageAsDataUrl } from '../ImageCompress.ets';
 import { getMemoryLibraryOps, getMemoryReadRepository } from '../MemoryStore.ets';
 import { getPersonalTodoStore } from '../PersonalTodoRuntime.ets';
 import type { ChatCloudDialogueSession } from '../chat/ChatCloudDialogueSession.ets';
 import {
-  MacGatewayClient, sameApprovalPairing,
+  MacGatewayClient, MacGatewayError, sameApprovalPairing,
   type CloudDialogueReceipt, type MacGatewayConnection, type MacGatewayStatus,
 } from '../MacGatewayClient.ets';
 import type { VoiceCallRecapPersistOutcome } from './VoiceCallController.ets';
@@ -103,30 +108,42 @@ export const readVoiceHostAvailability = async (
   cloudDialogue: ChatCloudDialogueSession,
   prompt: string,
 ): Promise<VoiceHostAvailability> => {
-  const conn: MacGatewayConnection | null = cloudDialogue.currentConnection();
+  const macConn: MacGatewayConnection | null = cloudDialogue.connectionForSlot('mac');
+  const cloudConn: MacGatewayConnection | null = cloudDialogue.connectionForSlot('cloud');
   const requested: VoiceHostTarget | null = detectRequestedVoiceHost(prompt);
+  const defaultHost: VoiceHostTarget = cloudDialogue.effectiveDialogueHost();
   const local: VoiceHostAvailability = {
-    macPaired: false, cloudPaired: false, gatewayName: '', defaultHost: 'local',
+    macPaired: false,
+    cloudPaired: false,
+    gatewayName: '',
+    defaultHost: 'local',
   };
-  if (!cloudDialogue.paired || conn === null || requested === 'local'
-    || (requested === null && !cloudDialogue.isActiveMode())) return local;
-
+  const target: VoiceHostTarget = requested ?? defaultHost;
+  if (target === 'local') return local;
+  const conn: MacGatewayConnection | null = target === 'mac' ? macConn : cloudConn;
+  if (conn === null) return local;
   let status: MacGatewayStatus;
   try {
     status = await MacGatewayClient.of(conn).status();
-  } catch (_err) {
+  } catch (error) {
+    if (error instanceof MacGatewayError && error.kind === 'unauthorized') {
+      await cloudDialogue.handleRejectedPairing(conn);
+    }
     return local;
   }
-  if (!sameApprovalPairing(cloudDialogue.currentConnection(), conn) || status.gateway?.id !== conn.gatewayId) return local;
+  if (status.gateway?.id !== conn.gatewayId || !sameApprovalPairing(cloudDialogue.connectionForSlot(target), conn)
+    || (requested === null && cloudDialogue.effectiveDialogueHost() !== defaultHost)) return local;
 
-  // amberd's status includes the memory high-water mark, including revision zero.
-  const connectedHost: VoiceHostTarget = typeof status.memoryRev === 'number' ? 'cloud' : 'mac';
   return {
-    macPaired: connectedHost === 'mac',
-    cloudPaired: connectedHost === 'cloud',
+    macPaired: target === 'mac',
+    cloudPaired: target === 'cloud',
     gatewayName: status.gateway.name,
     gatewayId: conn.gatewayId,
-    defaultHost: cloudDialogue.isActiveMode() ? connectedHost : 'local',
+    macGatewayName: target === 'mac' ? status.gateway.name : macConn?.name,
+    macGatewayId: macConn?.gatewayId,
+    cloudGatewayName: target === 'cloud' ? status.gateway.name : cloudConn?.name,
+    cloudGatewayId: cloudConn?.gatewayId,
+    defaultHost,
   };
 };
 
@@ -137,14 +154,19 @@ export const dispatchVoiceRemoteHostPrompt = async (
   prompt: string,
   gatewayId?: string,
 ): Promise<string> => {
-  const conn: MacGatewayConnection | null = cloudDialogue.currentConnection();
-  if (!cloudDialogue.paired || conn === null || conn.gatewayId !== gatewayId) {
-    throw new Error('远端网关已切换，请重新发起');
+  const conn: MacGatewayConnection | null = cloudDialogue.connectionForSlot(target);
+  if (conn === null || (gatewayId !== undefined && gatewayId.length > 0 && conn.gatewayId !== gatewayId)) {
+    throw new Error('目标终端连接已变更，请重新发起');
   }
-  const hostLabel: string = voiceHostDisplayName(target, cloudDialogue.gatewayName);
-  const receipt: CloudDialogueReceipt = await cloudDialogue.sendMessage(prompt, newId(), conversationId);
+  const hostLabel: string = voiceHostDisplayName(target, conn.name);
+  const receipt: CloudDialogueReceipt = await cloudDialogue.sendMessageToSlot(
+    target,
+    prompt,
+    newId(),
+    conversationId,
+  );
   if (receipt.state === 'cancelled') throw new Error('远端已取消这次请求');
-  return `${hostLabel} 已收到请求，进度和结果会同步到对话里。`;
+  return `${hostLabel} 已收到请求，结果会同步到对话里。`;
 };
 
 export const persistVoiceCallRecapItems = (
@@ -216,3 +238,15 @@ const saveRecapItems = async (
     memoriesSaved: memoriesSaved,
   };
 };
+
+export const fetchVoiceRemotePendingApprovals = (
+  kvStore: KeyValueStore,
+): Promise<PendingApprovalItem[]> => fetchDualSlotPendingApprovals(kvStore);
+
+export const resolveVoiceRemotePendingApproval = (
+  kvStore: KeyValueStore,
+  item: PendingApprovalItem,
+  decision: ApprovalResolveDecision,
+  answer?: string,
+  reason?: string,
+): Promise<ApprovalResolveResponse> => resolveCrossDeviceApproval(item, decision, answer, reason, kvStore, true);

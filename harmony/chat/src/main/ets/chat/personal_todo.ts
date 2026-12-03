@@ -10,6 +10,7 @@ import type { AgentTool } from './tool.ts';
 import { makeAgentTool, makeInputSchemaObj } from './tool.ts';
 import { newId } from './ids.ts';
 import type { SpecialistBot } from './specialist_bot.ts';
+import type { PersonalTodoLwwMergeResult } from './personal_todo_sync.ts';
 
 export type PersonalTodoKind = 'todo' | 'suggested' | 'done';
 
@@ -33,6 +34,7 @@ export interface PersonalTodoState {
   pinnedExternalIds: string[];
   completedExternalIds: string[];
   dismissedExternalIds: string[];
+  deletedItemTimestamps?: Record<string, number>;
 }
 
 export interface PersonalTodoAddInput {
@@ -141,11 +143,26 @@ const cloneTodoItem = (item: PersonalTodoItem): PersonalTodoItem => ({
   sourceLabel: item.sourceLabel,
 });
 
+const cloneTombstones = (src?: Record<string, number>): Record<string, number> => {
+  const out: Record<string, number> = {};
+  if (src === undefined) return out;
+  const keys: string[] = Object.keys(src);
+  for (let i: number = 0; i < keys.length; i++) {
+    const k: string = keys[i];
+    const v: number = src[k];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      out[k] = Math.floor(v);
+    }
+  }
+  return out;
+};
+
 const cloneTodoState = (state: PersonalTodoState): PersonalTodoState => ({
   items: state.items.map((item: PersonalTodoItem): PersonalTodoItem => cloneTodoItem(item)),
   pinnedExternalIds: state.pinnedExternalIds.slice(),
   completedExternalIds: state.completedExternalIds.slice(),
   dismissedExternalIds: state.dismissedExternalIds.slice(),
+  deletedItemTimestamps: cloneTombstones(state.deletedItemTimestamps),
 });
 
 export const emptyPersonalTodoState = (): PersonalTodoState => ({
@@ -153,6 +170,7 @@ export const emptyPersonalTodoState = (): PersonalTodoState => ({
   pinnedExternalIds: [],
   completedExternalIds: [],
   dismissedExternalIds: [],
+  deletedItemTimestamps: {},
 });
 
 const readStringField = (obj: JsonObject, key: string): string => {
@@ -208,12 +226,21 @@ const todoItemToJson = (item: PersonalTodoItem): JsonObject => ({
 });
 
 export const serializePersonalTodoEnvelope = (state: PersonalTodoState): string => {
+  const tombs: JsonObject = {};
+  const srcTombs: Record<string, number> = state.deletedItemTimestamps ?? {};
+  const keys: string[] = Object.keys(srcTombs);
+  for (let i: number = 0; i < keys.length; i++) {
+    const k: string = keys[i];
+    const v: number = srcTombs[k];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) tombs[k] = Math.floor(v);
+  }
   const payload: JsonObject = {
     version: 1,
     items: state.items.map((item: PersonalTodoItem): JsonObject => todoItemToJson(item)),
     pinnedExternalIds: state.pinnedExternalIds,
     completedExternalIds: state.completedExternalIds,
     dismissedExternalIds: state.dismissedExternalIds,
+    deletedItemTimestamps: tombs,
   };
   return JSON.stringify(payload);
 };
@@ -257,11 +284,25 @@ export const parsePersonalTodoEnvelope = (raw: string | null): PersonalTodoState
       });
       if (items.length >= TODO_MAX_STORED_ITEMS) break;
     }
+    const deletedItemTimestamps: Record<string, number> = {};
+    const rawTombs: JsonValue | undefined = root['deletedItemTimestamps'];
+    if (rawTombs !== null && rawTombs !== undefined && typeof rawTombs === 'object' && !Array.isArray(rawTombs)) {
+      const tombObj: JsonObject = rawTombs as JsonObject;
+      const tKeys: string[] = Object.keys(tombObj);
+      for (let i: number = 0; i < tKeys.length; i++) {
+        const tk: string = tKeys[i].trim();
+        const tv: JsonValue | undefined = tombObj[tKeys[i]];
+        if (tk.length > 0 && typeof tv === 'number' && Number.isFinite(tv) && tv > 0) {
+          deletedItemTimestamps[tk] = Math.floor(tv);
+        }
+      }
+    }
     return {
       items,
       pinnedExternalIds: capDistinctIds(readStringArrayField(root, 'pinnedExternalIds')),
       completedExternalIds: capDistinctIds(readStringArrayField(root, 'completedExternalIds')),
       dismissedExternalIds: capDistinctIds(readStringArrayField(root, 'dismissedExternalIds')),
+      deletedItemTimestamps,
     };
   } catch {
     throw new Error('无法读取待办数据，已保留原文件');
@@ -411,7 +452,7 @@ export class PersonalTodoStore {
     const idx: number = this.stateValue.items.findIndex((item: PersonalTodoItem): boolean => item.id === id);
     if (idx < 0) return null;
     const existing: PersonalTodoItem = this.stateValue.items[idx];
-    const now: number = this.clock();
+    const now: number = this.nextItemTimestamp(existing);
     const cleanedSummary: string = typeof resultSummary === 'string'
       ? sanitizeTodoSingleLine(resultSummary, TODO_MAX_SUMMARY_LENGTH)
       : '';
@@ -493,7 +534,7 @@ export class PersonalTodoStore {
         pinned: !existing.pinned,
         resultSummary: existing.resultSummary,
         createdAtMs: existing.createdAtMs,
-        updatedAtMs: this.clock(),
+        updatedAtMs: this.nextItemTimestamp(existing),
         completedAtMs: existing.completedAtMs,
         conversationId: existing.conversationId,
         sourceLabel: existing.sourceLabel,
@@ -534,7 +575,7 @@ export class PersonalTodoStore {
         pinned: existing.pinned,
         resultSummary: existing.resultSummary,
         createdAtMs: existing.createdAtMs,
-        updatedAtMs: this.clock(),
+        updatedAtMs: this.nextItemTimestamp(existing),
         completedAtMs: null,
         conversationId: cleanConvId,
         sourceLabel: cleanSource,
@@ -561,11 +602,14 @@ export class PersonalTodoStore {
       const nextItems: PersonalTodoItem[] = this.stateValue.items.filter(
         (item: PersonalTodoItem): boolean => item.id !== id,
       );
+      const nextTombs: Record<string, number> = cloneTombstones(this.stateValue.deletedItemTimestamps);
+      nextTombs[id] = this.nextItemTimestamp(existing);
       await this.commitLocked({
         items: nextItems,
         pinnedExternalIds: this.stateValue.pinnedExternalIds,
         completedExternalIds: this.stateValue.completedExternalIds,
         dismissedExternalIds: this.stateValue.dismissedExternalIds,
+        deletedItemTimestamps: nextTombs,
       });
       return cloneTodoItem(existing);
     });
@@ -666,21 +710,58 @@ export class PersonalTodoStore {
       const nextPinned: string[] = this.stateValue.pinnedExternalIds.filter(
         (id: string): boolean => !dismissSet.has(id),
       );
+      const nextTombs: Record<string, number> = cloneTombstones(this.stateValue.deletedItemTimestamps);
+      for (const item of this.stateValue.items) {
+        if (isPersonalTodoDoneBucket(item)) {
+          nextTombs[item.id] = this.nextItemTimestamp(item);
+        }
+      }
       await this.commitLocked({
         items: remainingItems,
         pinnedExternalIds: nextPinned,
         completedExternalIds: [],
         dismissedExternalIds: nextDismissed,
+        deletedItemTimestamps: nextTombs,
       });
       return removedPersonal + newlyDismissed;
     });
   }
 
+  private nextItemTimestamp(item: PersonalTodoItem): number {
+    return Math.max(this.clock(), Math.max(item.createdAtMs, item.updatedAtMs) + 1);
+  }
+
+  async applySyncedTodos(merge: (state: PersonalTodoState) => PersonalTodoLwwMergeResult): Promise<PersonalTodoState> {
+    await this.ensureLoaded();
+    return this.mutex.withLock(async (): Promise<PersonalTodoState> => {
+      const resolved: PersonalTodoLwwMergeResult = merge(this.snapshot());
+      if (resolved.localChanged) {
+        await this.commitLocked({
+          items: resolved.mergedItems,
+          pinnedExternalIds: this.stateValue.pinnedExternalIds,
+          completedExternalIds: this.stateValue.completedExternalIds,
+          dismissedExternalIds: this.stateValue.dismissedExternalIds,
+          deletedItemTimestamps: resolved.mergedTombstones,
+        });
+      }
+      return this.snapshot();
+    });
+  }
+
   private async commitLocked(next: PersonalTodoState): Promise<void> {
+    const normalized: PersonalTodoState = {
+      items: next.items,
+      pinnedExternalIds: next.pinnedExternalIds,
+      completedExternalIds: next.completedExternalIds,
+      dismissedExternalIds: next.dismissedExternalIds,
+      deletedItemTimestamps: next.deletedItemTimestamps !== undefined
+        ? cloneTombstones(next.deletedItemTimestamps)
+        : cloneTombstones(this.stateValue.deletedItemTimestamps),
+    };
     if (this.persistence !== null) {
-      await this.persistence.writeAtomic(serializePersonalTodoEnvelope(next));
+      await this.persistence.writeAtomic(serializePersonalTodoEnvelope(normalized));
     }
-    this.stateValue = next;
+    this.stateValue = normalized;
     this.emit();
   }
 }

@@ -409,6 +409,8 @@ test('C-SOUL-V1 bidirectional sync: MacGatewayClient /v2/soul + anti-loopback pu
   // 4) Remote 404 silently degrades without throwing
   return404 = true;
   await assert.doesNotReject(() => syncSeed.syncFromCloudOnce(TEST_CONN));
+  await assert.rejects(syncSeed.reconcile('manual', undefined, TEST_CONN, true), { statusCode: 404 });
+  assert.equal((await storeSeed.load()).localLastSyncedRevision, 1);
   await assert.doesNotReject(async () => {
     await syncSeed.updateLocalAndSync({
       displayName: '离线降级角色',
@@ -497,7 +499,7 @@ test('first cloud message and re-paired followup wait for Soul, steady sends mak
   await session.sendMessage('第二条', 'req-2', 'conversation');
   assert.deepEqual(calls, ['PUT', '首条', '第二条']);
 
-  await kv.put('mac_gateway_connection_v1', JSON.stringify({ ...TEST_CONN, gatewayId: 'new-gateway' }));
+  await domain.saveGatewaySlotConnection(kv, session.activeHost, { ...TEST_CONN, gatewayId: 'new-gateway' });
   await session.refreshConfigAndStart();
   const followup = session.sendFollowup('task', '补充', 'req-3');
   await new Promise(resolve => setImmediate(resolve));

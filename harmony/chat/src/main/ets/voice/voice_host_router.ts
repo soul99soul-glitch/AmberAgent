@@ -10,8 +10,35 @@ export interface VoiceHostAvailability {
   cloudPaired: boolean;
   gatewayName: string;
   gatewayId?: string;
+  macGatewayName?: string;
+  macGatewayId?: string;
+  cloudGatewayName?: string;
+  cloudGatewayId?: string;
   defaultHost: VoiceHostTarget;
 }
+
+export interface VoiceHostTargetMeta {
+  gatewayId?: string;
+  gatewayName: string;
+}
+
+export const resolveVoiceHostGatewayMeta = (
+  target: 'mac' | 'cloud',
+  availability: VoiceHostAvailability,
+): VoiceHostTargetMeta => {
+  if (target === 'mac') {
+    const name: string = (availability.macGatewayName ?? '').trim() || availability.gatewayName.trim();
+    const id: string | undefined = (availability.macGatewayId ?? '').trim().length > 0
+      ? availability.macGatewayId?.trim()
+      : availability.gatewayId;
+    return { gatewayId: id, gatewayName: name };
+  }
+  const name: string = (availability.cloudGatewayName ?? '').trim() || availability.gatewayName.trim();
+  const id: string | undefined = (availability.cloudGatewayId ?? '').trim().length > 0
+    ? availability.cloudGatewayId?.trim()
+    : availability.gatewayId;
+  return { gatewayId: id, gatewayName: name };
+};
 
 export interface VoiceHostRoutePlan {
   requestedTarget: VoiceHostTarget | null;

@@ -303,6 +303,7 @@ function jsonRcpResponse(obj, statusCode = 200) {
 
 test('MacGatewayClient parses memoryRev (default 0) and calls C-MEM-V1 endpoints with batch limits', async () => {
   const kv = createMemoryKv();
+  let malformedPage = false;
   const { mod, rcpCalls } = loadMacGatewayModule(async (req) => {
     if (req.url.endsWith('/v1/status')) {
       return jsonRcpResponse({
@@ -319,6 +320,7 @@ test('MacGatewayClient parses memoryRev (default 0) and calls C-MEM-V1 endpoints
       return jsonRcpResponse({ items: [], nextCursor: 3 });
     }
     if (req.url.includes('/v2/memory/changes')) {
+      if (malformedPage) return jsonRcpResponse({ items: [{ uid: 'incomplete-item' }], nextRev: 55, hasMore: false });
       return jsonRcpResponse({
         items: [
           {
@@ -361,6 +363,8 @@ test('MacGatewayClient parses memoryRev (default 0) and calls C-MEM-V1 endpoints
   assert.equal(changes.items.length, 1);
   assert.equal(changes.items[0].uid, 'u-remote-1');
   assert.ok(rcpCalls.some(c => c.url.includes('/v2/memory/changes?since=12&limit=200')));
+  malformedPage = true;
+  await assert.rejects(client.getMemoryChanges(18), /invalid memory change item/);
 
   // POST /v2/memory/batch 正常发送
   const batchRes = await client.postMemoryBatch({

@@ -122,7 +122,7 @@ test('M3 协议协商：携带 X-Amber-Dialogue-Features，老服务端降级，
   responses.push(createJsonResponse(200, { items: [], nextCursor: 0 }));
   const legacyPage = await client.events(0, 50, 'conv-1');
   assert.equal(rcpCalls[0].headers['X-Amber-Dialogue-Version'], '1');
-  assert.equal(rcpCalls[0].headers['X-Amber-Dialogue-Features'], 'reply-ref-v1,reaction-v1');
+  assert.equal(rcpCalls[0].headers['X-Amber-Dialogue-Features'], 'reply-ref-v1,reaction-v1,attachments-v1');
   assert.equal(legacyPage.supportedFeatures.negotiated, false);
   assert.equal(legacyPage.supportedFeatures.replyRef, false);
   assert.equal(legacyPage.supportedFeatures.reaction, false);
@@ -402,7 +402,7 @@ test('M3 会话消费：反应先到折叠落盘、双账本同形 ID 隔离、�
   assert.equal(session.foldedReactions.length, 2);
   assert.equal(session.animatedReactionMessageIds.length, 0);
   assert.equal(suggestionCalls.length, 0);
-  const persistedAfter1 = JSON.parse(await kv.get(gatewayMod.CLOUD_DIALOGUE_STATE_KEY));
+  const persistedAfter1 = JSON.parse(await kv.get(gatewayMod.dialogueStateKeyForGateway(session.currentConnection())));
   assert.equal(persistedAfter1.cursor, 2);
   assert.equal(persistedAfter1.foldedReactions.length, 2);
 
@@ -489,8 +489,8 @@ function dialogueHarness(events, clientOverrides = {}) {
       ...clientOverrides,
     }),
   };
-  return Object.assign(harness, { session, stateKey: mod.CLOUD_DIALOGUE_STATE_KEY, messages: (id = harness.owner) =>
-    conversations.get(id).messageNodes.map(n => n.messages[0]) });
+  return Object.assign(harness, { session, stateKey: mod.dialogueStateKeyForGateway(SAMPLE_CONNECTION),
+    messages: (id = harness.owner) => conversations.get(id).messageNodes.map(n => n.messages[0]) });
 }
 
 test('cloud-main is the default ledger even for a Mac executor, and ACKs never capture an imported same-ID echo', async () => {
@@ -541,7 +541,7 @@ test('withdrawal survives reload and supplies the next CAS base, an older PUT re
     return { ...target, actor: 'user', seq: 1, emoji: '👍' };
   } });
   await h.session.refreshConfigAndStart();
-  await h.session.restorePersistedSlice('gw-m3:dev-harmony-m3');
+  h.session.restorePersistedSlice('gw-m3:dev-harmony-m3', await h.kv.get(h.stateKey));
   assert.equal(h.session.supportsCloudReaction(), false);
   await h.session.pollOnce();
   await h.session.setMessageReaction(h.messages()[0], '❤️');
@@ -640,7 +640,7 @@ test('re-pairing during the Soul wait cannot redirect a pending message to the n
   let releaseSoul;
   h.session.ports.beforeCloudMessage = () => new Promise(resolve => { releaseSoul = resolve; });
   const pending = h.session.sendMessage('old gateway only', 'req-old');
-  await h.kv.put('mac_gateway_connection_v1', JSON.stringify({ ...SAMPLE_CONNECTION, gatewayId: 'new-gateway' }));
+  await domain.saveGatewaySlotConnection(h.kv, h.session.activeHost, { ...SAMPLE_CONNECTION, gatewayId: 'new-gateway' });
   await h.session.refreshConfigAndStart();
   releaseSoul();
   await assert.rejects(pending, /云端连接已切换/);
@@ -719,7 +719,7 @@ test('proactive_message prefers server createdAtMs and Specialist Bot sessions s
   assert.equal(h.messages('c1').length, 1);
   assert.equal(h.messages('c1')[0].createdAt, new Date(serverMs).toISOString());
   assert.equal(h.session.isActiveMode(), true);
-  assert.equal(h.session.activeExecutionTarget(), 'cloud');
+  assert.equal(h.session.activeExecutionTarget(), 'mac');
 
   // Switching to Specialist Bot forces local execution while preserving main enabled=true
   h.owner = 'c2';
@@ -732,9 +732,9 @@ test('proactive_message prefers server createdAtMs and Specialist Bot sessions s
   assert.equal(h.messages('c1').length, 2);
   assert.equal(h.messages('c2').length, 0);
 
-  // Switching back to main conversation restores Cloud host
+  // Switching back to main conversation restores Mac/remote host
   h.owner = 'c1';
   assert.equal(h.session.isCurrentConversationSpecialistBot(), false);
   assert.equal(h.session.isActiveMode(), true);
-  assert.equal(h.session.activeExecutionTarget(), 'cloud');
+  assert.equal(h.session.activeExecutionTarget(), 'mac');
 });

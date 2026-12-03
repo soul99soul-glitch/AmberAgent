@@ -1,34 +1,59 @@
-// SettingMacGatewayPage — Mac Gateway:配对 Mac 上的 amber-gateway,接收 Claude Code / Codex 任务推送
+// SettingMacGatewayPage — Amber 多终端（独立 Mac 槽位 + 云端槽位、本机能力授权、Amber Drop 跨端接力）
 //
-// 语义对齐 iOS MacGatewaySettingsView / Android SettingExperimentalMacGatewayPage:
-//   未配对 → 扫码/粘贴 → 核对指纹确认 → 已配对(连接、推送、Mac 状态、任务开关、取消配对)。
-//   鸿蒙推送走华为 Push Kit(Mac 端 creds import huawei);配对/开启推送时申请通知授权,未授权不上报 token。
+// 严格遵循 ArkTS V1 + strict mode 铁律：
+// - 全量 @StorageProp('themeEpoch') + ForEach([this.themeEpoch]) 主题纪元重挂载；
+// - CardGroup 内全部经 @Builder 方法构造，禁止裸 lambda 直接 new 组件；
+// - 所有文案去工程化、人话表达。
 
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { image } from '@kit.ImageKit';
 import { FONT_SANS } from '../design/fonts.ets';
 import { ACCENT, accentSoftBg, BG, INK, INK2, INK3, ERROR, LABEL, LINE, META, SURFACE2, TEXT_STYLES } from '../design/tokens.ets';
 import { CenteredTitleBar, PlainSection, CardGroup, FooterNote, NavRow, ToggleRow, BtnFill, BtnGhost, PageSpacer } from '../components/PageTemplate.ets';
 import { getChatKvStore } from '../di/AppContainer.ets';
 import type {
-  CloudConfigViewDto, CloudConfigViewModelDto, CloudConfigCredentialsPatch, ProviderSetting, ProviderSettingOpenAIVariant, ProviderSettingClaude,
+  CloudConfigViewDto, CloudConfigViewModelDto, CloudConfigCredentialsPatch,
+  ProviderSetting, ProviderSettingOpenAIVariant, ProviderSettingClaude,
   ProactiveRestraintDraft, ProactiveRestraintSnapshot, ProactiveSummaryDto,
+  DeviceToolConsentState, DeviceCapabilitiesSnapshot,
+  AmberRelayCreateRequest, AmberRelayItemMeta, AmberRelayItemDetail, AmberRelayListResponse,
+  RemoteGatewaySlot, ActiveDialogueHost, DualSlotGatewayConfig,
+  PendingApprovalItem, ApprovalResolveDecision, ConversationHandoffItem,
 } from '@amber/chat-domain';
 import {
-  loadProviders, newId, normalizedCloudModelBaseUrl, isValidCloudModelBaseUrl,
+  loadProviders, newId, normalizedCloudModelBaseUrl,
   mapLocalProviderTypeToCloudKind,
   HEARTBEAT_INTERVAL_PRESETS, HEARTBEAT_RECOMMENDED_INTERVAL_MINUTES,
   buildProactiveRestraintPatch, formatHeartbeatIntervalLabel, validateHeartbeatIntervalInput,
+  defaultDeviceToolConsent, validateRelayCreateRequest, sameGatewaySlotPairing, AMBER_RELAY_MAX_BYTES,
+  canApprovePendingRemotely, pendingApprovalSourceLabel,
 } from '@amber/chat-domain';
 import {
-  MacGatewayClient, MacGatewayError, describeMacGatewayError, parsePairingLink, loadMacGatewayConnection,
-  forgetMacGatewayConnection, pairMacGateway, uploadMacGatewayPushToken,
-  loadCloudDialogueEnabled, setCloudDialogueEnabled,
-  applyCloudConfigurationWithJwe, resetCloudImportKeyTrust,
-  type MacGatewayConnection, type MacGatewayPairingPayload, type MacGatewayStatus, type MacGatewaySession,
-  type MacGatewayHealth,
+  APP_STORAGE_UNIFIED_SYNC_SUMMARY,
+  fetchDualSlotPendingApprovals,
+  resolveCrossDeviceApproval,
+  loadDeviceContextReportEnabled,
+  setDeviceContextReportEnabled,
+  reportHarmonyDeviceContext,
+  syncAllCrossDeviceState,
+  fetchLatestIncomingHandoff,
+  dismissIncomingHandoff,
+  requestAndroidRemoteScreenPeek,
+  type UnifiedSyncRunResult,
+  type RemoteScreenPeekResult,
+} from '../platform_impl/CrossDeviceWave2Runtime.ets';
+import {
+  MacGatewayClient, MacGatewayError, describeMacGatewayError, parsePairingLink,
+  loadDualSlotGateways, pairGatewayForSlot, forgetGatewaySlot, setActiveDialogueHost,
+  uploadMacGatewayPushToken, applyCloudConfigurationWithJwe, resetCloudImportKeyTrust,
+  type MacGatewayConnection, type MacGatewayPairingPayload, type MacGatewayStatus,
+  type MacGatewaySession, type MacGatewayHealth,
 } from '../platform_impl/MacGatewayClient.ets';
 import { createHarmonyCloudConfigCryptoPort } from '../platform_impl/MacGatewayTrustAuth.ets';
 import {
@@ -37,6 +62,14 @@ import {
 import {
   handleMemorySyncGatewayUnpaired, observeGatewayMemoryRev,
 } from '../platform_impl/MemorySync.ets';
+import {
+  getDeviceToolMailboxRuntime, loadDeviceToolConsent,
+} from '../platform_impl/DeviceToolMailboxRuntime.ets';
+import {
+  sendClipboardViaAmberDrop, sendImageDataUrlViaAmberDrop,
+} from '../platform_impl/AmberDropRuntime.ets';
+import { compressImageAsDataUrl } from '../platform_impl/ImageCompress.ets';
+import { mimeByName, readUriBytes } from '../platform_impl/chat/ChatAttachmentIO.ets';
 
 interface LocalCloudImportOption {
   id: string;
@@ -47,23 +80,56 @@ interface LocalCloudImportOption {
   apiKey: string;
 }
 
-const REFRESH_INTERVAL_MS: number = 10000;
+const REFRESH_INTERVAL_MS: number = 12000;
 const VISIBLE_TASK_LIMIT: number = 20;
 const SCAN_CANCELED: number = 1000500002;
-const NOTIFICATIONS_OFF: string = '未允许通知，无法接收推送。请在系统设置中允许 Amber 通知后再点「开启」';
+const NOTIFICATIONS_OFF: string = '未允许通知，无法接收提醒。请在系统设置中允许 Amber 通知后再试';
 
 @Entry
 @Component
 struct SettingMacGatewayPage {
   @StorageProp('themeEpoch') themeEpoch: number = 0; // 主题重建订阅(勿删):epoch 递增即重读令牌
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  @StorageProp('appBackgrounded') @Watch('syncWave2Visibility') private appBackgrounded: boolean = false;
   @State loaded: boolean = false;
-  @State connection: MacGatewayConnection | null = null;
-  @State status: MacGatewayStatus | null = null;
-  @State reachable: number = 0; // 0 连接中 · 1 在线 · -1 无法连接
+  @State activeHost: ActiveDialogueHost = 'local';
+  @State macConnection: MacGatewayConnection | null = null;
+  @State cloudConnection: MacGatewayConnection | null = null;
+  @State macStatus: MacGatewayStatus | null = null;
+  @State cloudStatus: MacGatewayStatus | null = null;
+  @State macReachable: number = 0; // 0 连接中 · 1 在线 · -1 无法连接
+  @State cloudReachable: number = 0;
   @State pending: MacGatewayPairingPayload | null = null;
+  @State pendingSlot: RemoteGatewaySlot = 'mac';
   @State busy: boolean = false;
-  @State cloudDialogueEnabled: boolean = false;
+
+  // DeviceToolMailbox（挂载云端槽位）
+  @State mailboxConsent: DeviceToolConsentState = defaultDeviceToolConsent();
+  @State onlineDevices: DeviceCapabilitiesSnapshot[] = [];
+  @State onlineDevicesLoading: boolean = false;
+
+  // Amber Drop 跨端接力
+  @State dropItems: AmberRelayItemMeta[] = [];
+  @State dropLoading: boolean = false;
+  @State dropSending: boolean = false;
+
+  // Wave 2：跨端待批、活上下文、统一同步、远程看屏与对话接力
+  @StorageProp(APP_STORAGE_UNIFIED_SYNC_SUMMARY) unifiedSyncSummaryStore: string = '';
+  @State pendingApprovals: PendingApprovalItem[] = [];
+  @State approvalsLoading: boolean = false;
+  @State resolvingApprovalId: string = '';
+  @State approvalAnswerId: string = '';
+  @State approvalAnswerDraft: string = '';
+  @State deviceContextEnabled: boolean = true;
+  @State deviceContextSaving: boolean = false;
+  @State unifiedSyncing: boolean = false;
+  @State unifiedSyncText: string = '同步待办、记忆、规则与人设';
+  @State peekLoading: boolean = false;
+  @State peekImage: image.PixelMap | undefined = undefined;
+  @State peekCaption: string = '';
+  @State incomingHandoff: ConversationHandoffItem | null = null;
+
+  // 云端模型配置与主动心跳（优先挂载云端槽位，若仅配 Mac 则回退 Mac 槽位）
   @State cloudConfig: CloudConfigViewDto | null = null;
   @State cloudConfigUnsupported: boolean = false;
   @State cloudConfigLoading: boolean = false;
@@ -80,47 +146,128 @@ struct SettingMacGatewayPage {
   @State private maxTokensDraft: string = '';
   @State private maxDeliveriesDraft: string = '';
   @State private proactiveAdvancedExpanded: boolean = false;
+
   @State notice: string = '';
   @State noticeIsError: boolean = false;
   private timer: number = -1;
+  private pageVisible: boolean = false;
+  private refreshingSlots: Set<RemoteGatewaySlot> = new Set<RemoteGatewaySlot>();
+  private mailboxConsentRevision: number = 0;
   private disposed: boolean = false;
+  private peekEpoch: number = 0;
+  private handoffsLoading: boolean = false;
 
   aboutToAppear(): void {
+    this.disposed = false;
+    this.pageVisible = true;
     const kv = getChatKvStore();
-    Promise.all([loadMacGatewayConnection(kv), loadCloudDialogueEnabled(kv)])
-      .then((res: [MacGatewayConnection | null, boolean]): void => {
-        this.connection = res[0];
-        this.cloudDialogueEnabled = res[0] !== null && res[1];
+    Promise.all([loadDualSlotGateways(kv), loadDeviceToolConsent(kv), loadDeviceContextReportEnabled(kv)])
+      .then((res: [DualSlotGatewayConfig, DeviceToolConsentState, boolean]): void => {
+        const cfg: DualSlotGatewayConfig = res[0];
+        if (this.disposed) return;
+        this.applyGatewayConfig(cfg);
+        this.mailboxConsent = res[1];
+        this.deviceContextEnabled = res[2];
+        if (this.unifiedSyncSummaryStore.trim().length > 0) {
+          this.unifiedSyncText = this.unifiedSyncSummaryStore;
+        }
         this.loaded = true;
         this.startPolling();
         this.loadLocalImportOptions();
-        if (res[0] !== null) {
+        if (this.configOwnerConnection() !== null) {
           this.refreshCloudConfig();
           this.refreshProactiveSummary();
+          this.refreshDropInbox();
+          this.refreshPendingApprovals();
+          this.refreshIncomingHandoff();
+        }
+        if (this.cloudConnection !== null) {
+          this.refreshOnlineDevices();
         }
       }).catch((): void => { this.loaded = true; });
   }
 
   onPageShow(): void {
-    loadCloudDialogueEnabled(getChatKvStore()).then((enabled: boolean): void => {
-      this.cloudDialogueEnabled = this.connection !== null && enabled;
+    this.pageVisible = true;
+    loadDualSlotGateways(getChatKvStore()).then((cfg: DualSlotGatewayConfig): void => {
+      if (this.disposed) return;
+      this.applyGatewayConfig(cfg);
+      this.startPolling();
+      this.refreshOnlineDevices();
     }).catch((): void => {});
     this.startPolling();
   }
 
   onPageHide(): void {
-    this.stopPolling();
+    this.pageVisible = false;
+    this.syncWave2Visibility();
   }
 
   aboutToDisappear(): void {
+    this.pageVisible = false;
     this.disposed = true;
-    this.stopPolling();
+    this.syncWave2Visibility();
+  }
+
+  private syncWave2Visibility(): void {
+    if (!this.pageVisible || this.appBackgrounded || this.disposed) {
+      this.stopPolling();
+      this.clearScreenPeek();
+    } else {
+      this.startPolling();
+    }
+  }
+
+  private hasAnyPaired(): boolean {
+    return this.macConnection !== null || this.cloudConnection !== null;
+  }
+
+  private configOwnerConnection(): MacGatewayConnection | null {
+    return this.cloudConnection ?? this.macConnection;
+  }
+
+  private connectionForSlot(slot: RemoteGatewaySlot): MacGatewayConnection | null {
+    return slot === 'cloud' ? this.cloudConnection : this.macConnection;
+  }
+
+  private applyGatewayConfig(cfg: DualSlotGatewayConfig): void {
+    const previousOwner: MacGatewayConnection | null = this.configOwnerConnection();
+    if (cfg.mac === null || !sameGatewaySlotPairing(this.macConnection, cfg.mac)) {
+      this.macConnection = cfg.mac;
+      this.macStatus = null;
+      this.macReachable = 0;
+    }
+    if (cfg.cloud === null || !sameGatewaySlotPairing(this.cloudConnection, cfg.cloud)) {
+      this.clearScreenPeek();
+      this.cloudConnection = cfg.cloud;
+      this.cloudStatus = null;
+      this.cloudReachable = 0;
+      this.onlineDevices = [];
+    }
+    this.activeHost = cfg.activeHost;
+    if (previousOwner !== this.configOwnerConnection()) {
+      this.cloudConfig = null;
+      this.cloudModelDraft = '';
+      this.cloudConfigLoading = false;
+      this.cloudConfigUnsupported = false;
+      this.cloudImporting = false;
+      this.importKeyChanged = false;
+      this.proactiveSummary = null;
+      this.proactiveLoading = false;
+      this.proactiveSaving = false;
+      this.proactiveUnsupported = false;
+      this.dropItems = [];
+      this.dropLoading = false;
+      this.refreshCloudConfig();
+      this.refreshProactiveSummary();
+      this.refreshDropInbox();
+    }
   }
 
   private startPolling(): void {
-    if (this.disposed || this.connection === null || this.timer >= 0) return;
-    this.refresh();
-    this.timer = setInterval((): void => { this.refresh(); }, REFRESH_INTERVAL_MS);
+    if (this.disposed || !this.pageVisible || this.appBackgrounded || !this.hasAnyPaired() || this.timer >= 0) return;
+    this.refreshAllSlots();
+    this.timer = setInterval((): void => { this.refreshAllSlots(); }, REFRESH_INTERVAL_MS);
   }
 
   private stopPolling(): void {
@@ -135,64 +282,566 @@ struct SettingMacGatewayPage {
     this.noticeIsError = isError;
   }
 
-  private async refresh(): Promise<void> {
-    const c: MacGatewayConnection | null = this.connection;
-    if (c === null) return;
+  private refreshAllSlots(): void {
+    if (this.macConnection !== null) this.refreshSlot('mac').catch((): void => {});
+    if (this.cloudConnection !== null) this.refreshSlot('cloud').catch((): void => {});
+    this.refreshPendingApprovals();
+    this.refreshIncomingHandoff();
+  }
+
+  private async refreshSlot(slot: RemoteGatewaySlot, showSuccessNotice: boolean = false): Promise<void> {
+    const c: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (c === null || this.refreshingSlots.has(slot)) return;
+    this.refreshingSlots.add(slot);
     try {
       const status: MacGatewayStatus = await MacGatewayClient.of(c).status();
-      if (this.connection !== c) return;
-      this.status = status;
-      this.reachable = 1;
-      observeGatewaySoulRevision(status.soulRevision, c);
-      observeGatewayMemoryRev(status.memoryRev, c);
+      if (this.connectionForSlot(slot) !== c || this.disposed || !this.pageVisible) return;
+      if (slot === 'cloud') {
+        this.cloudStatus = status;
+        this.cloudReachable = 1;
+      } else {
+        this.macStatus = status;
+        this.macReachable = 1;
+      }
+      if (this.configOwnerConnection() === c) {
+        observeGatewaySoulRevision(status.soulRevision, c);
+        observeGatewayMemoryRev(status.memoryRev, c);
+      }
+      if (showSuccessNotice) {
+        this.showNotice(`${slot === 'cloud' ? '云端终端' : 'Mac 终端'}连接正常`, false);
+      }
     } catch (e) {
-      // 请求期间已取消/重新配对:旧连接的结果(包括 401)不能作用到新状态上
-      if (this.connection !== c) return;
+      if (this.connectionForSlot(slot) !== c || this.disposed) return;
       const err: Error = e as Error;
-      if (await this.forgetIfRevoked(err)) return;
-      this.reachable = -1;
-      if (errorKind(err) === 'certificate') this.showNotice(describeMacGatewayError(err), true);
+      if (await this.forgetSlotIfRevoked(slot, c, err)) return;
+      if (slot === 'cloud') this.cloudReachable = -1;
+      else this.macReachable = -1;
+      if (showSuccessNotice || errorKind(err) === 'certificate') {
+        this.showNotice(describeMacGatewayError(err), true);
+      }
+    } finally {
+      this.refreshingSlots.delete(slot);
     }
   }
 
-  /** 401 = Mac 已吊销此设备:任一请求遇到都清除本地配对并给出同一说明 */
-  private async forgetIfRevoked(err: Error): Promise<boolean> {
+  private async forgetSlotIfRevoked(slot: RemoteGatewaySlot, source: MacGatewayConnection, err: Error): Promise<boolean> {
     if (errorKind(err) !== 'unauthorized') return false;
-    await this.forget();
+    await this.clearLocalSlot(slot, source);
     this.showNotice(describeMacGatewayError(err), true);
     return true;
   }
 
-  private async report(err: Error): Promise<void> {
-    if (!(await this.forgetIfRevoked(err))) this.showNotice(describeMacGatewayError(err), true);
+  private async clearLocalSlot(slot: RemoteGatewaySlot, source: MacGatewayConnection): Promise<void> {
+    const ownedSync: boolean = sameGatewaySlotPairing(this.configOwnerConnection(), source);
+    const remaining: DualSlotGatewayConfig = await forgetGatewaySlot(getChatKvStore(), slot, source);
+    if (ownedSync && remaining.mac?.gatewayId !== source.gatewayId && remaining.cloud?.gatewayId !== source.gatewayId) {
+      await handleAgentSoulGatewayUnpaired(source.gatewayId).catch((): void => {});
+      handleMemorySyncGatewayUnpaired(source.gatewayId);
+    }
+    if (!this.disposed) this.applyGatewayConfig(remaining);
+    if (slot === 'cloud') {
+      getDeviceToolMailboxRuntime().refreshAndSync().catch((): void => {});
+    }
+    if (!this.hasAnyPaired()) this.stopPolling();
   }
 
-  private async forget(): Promise<void> {
-    this.stopPolling();
-    try {
-      await forgetMacGatewayConnection(getChatKvStore());
-    } catch (_e) {
-      // 本地存储删除失败也要退出已配对界面;残留记录下次打开时会因 401 再次被清理
+  private selectDefaultHost(host: ActiveDialogueHost): void {
+    if (host === 'mac' && this.macConnection === null) {
+      this.showNotice('请先配对 Mac 终端', true);
+      return;
     }
-    await handleAgentSoulGatewayUnpaired(this.connection?.gatewayId).catch((): void => {});
-    handleMemorySyncGatewayUnpaired(this.connection?.gatewayId);
-    this.connection = null;
-    this.cloudDialogueEnabled = false;
-    this.cloudConfig = null;
-    this.cloudModelDraft = '';
-    this.cloudConfigUnsupported = false;
-    this.proactiveSummary = null;
-    this.proactiveUnsupported = false;
-    this.proactiveLoading = false;
-    this.proactiveSaving = false;
-    this.customHeartbeatMinutesDraft = '';
-    this.maxDigsDraft = '';
-    this.maxTokensDraft = '';
-    this.maxDeliveriesDraft = '';
-    this.importKeyChanged = false;
-    this.status = null;
-    this.reachable = 0;
+    if (host === 'cloud' && this.cloudConnection === null) {
+      this.showNotice('请先配对云端终端', true);
+      return;
+    }
+    setActiveDialogueHost(host, getChatKvStore()).then((effective: ActiveDialogueHost): void => {
+      this.activeHost = effective;
+      const label: string = effective === 'cloud' ? '云端' : (effective === 'mac' ? 'Mac' : '本机');
+      this.showNotice(`默认对话位置已切为「${label}」`, false);
+    }).catch((e: Error): void => {
+      this.showNotice(describeMacGatewayError(e), true);
+    });
   }
+
+  // ── 配对与解绑（双槽位互不覆盖） ──
+
+  private receiveLink(text: string, targetSlot: RemoteGatewaySlot): void {
+    this.pendingSlot = targetSlot;
+    this.pending = parsePairingLink(text);
+    if (this.pending === null) {
+      this.showNotice('配对链接无效，请重新生成配对二维码或链接', true);
+    } else {
+      this.showNotice('', false);
+    }
+  }
+
+  private scanForSlot(slot: RemoteGatewaySlot): void {
+    const options: scanBarcode.ScanOptions = {
+      scanTypes: [scanCore.ScanType.QR_CODE],
+      enableMultiMode: false,
+      enableAlbum: true,
+    };
+    try {
+      scanBarcode.startScanForResult(this.getUIContext().getHostContext(), options)
+        .then((r: scanBarcode.ScanResult): void => { this.receiveLink(r.originalValue, slot); })
+        .catch((err: BusinessError): void => {
+          if (err.code !== SCAN_CANCELED) this.showNotice(`扫码失败：${err.message}`, true);
+        });
+    } catch (e) {
+      this.showNotice(`扫码失败：${(e as BusinessError).message}`, true);
+    }
+  }
+
+  private pasteForSlot(slot: RemoteGatewaySlot): void {
+    try {
+      const board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+      this.receiveLink(board.hasDataSync() ? (board.getDataSync().getPrimaryText() ?? '') : '', slot);
+    } catch (_e) {
+      this.receiveLink('', slot);
+    }
+  }
+
+  private async confirmPairing(): Promise<void> {
+    const p: MacGatewayPairingPayload | null = this.pending;
+    const slot: RemoteGatewaySlot = this.pendingSlot;
+    if (p === null || this.busy) return;
+    this.busy = true;
+    try {
+      const c: MacGatewayConnection = await pairGatewayForSlot(p, getChatKvStore(), slot);
+      this.pending = null;
+      this.applyGatewayConfig(await loadDualSlotGateways(getChatKvStore()));
+      this.showNotice(`${slot === 'cloud' ? '云端终端' : 'Mac 终端'}配对成功`, false);
+      if (this.configOwnerConnection() !== null && sameGatewaySlotPairing(this.configOwnerConnection(), c)) {
+        syncAgentSoulFromCloud(c, 'pair');
+      }
+      if (await this.notificationsAllowed()) {
+        uploadMacGatewayPushToken(c).catch((): void => {});
+      }
+      this.startPolling();
+      this.refreshSlot(slot).catch((): void => {});
+      this.refreshCloudConfig();
+      this.refreshProactiveSummary();
+      this.refreshDropInbox();
+      if (slot === 'cloud') {
+        getDeviceToolMailboxRuntime().refreshAndSync().catch((): void => {});
+        this.refreshOnlineDevices();
+      }
+    } catch (e) {
+      this.showNotice(describeMacGatewayError(e as Error), true);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private confirmUnpairSlot(slot: RemoteGatewaySlot): void {
+    const label: string = slot === 'cloud' ? '云端终端' : 'Mac 终端';
+    AlertDialog.show({
+      title: `解绑${label}？`,
+      message: `解绑后将断开与${label}的连接，不会影响另一个已配对的终端。`,
+      primaryButton: { value: '保留', action: (): void => {} },
+      secondaryButton: {
+        value: '解绑',
+        fontColor: ERROR,
+        action: (): void => { this.unpairSlot(slot); },
+      },
+    });
+  }
+
+  private async unpairSlot(slot: RemoteGatewaySlot): Promise<void> {
+    const c: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (c === null || this.busy) return;
+    this.busy = true;
+    let reached: boolean = true;
+    try {
+      await MacGatewayClient.of(c).unpair();
+    } catch (e) {
+      reached = errorKind(e as Error) === 'unauthorized';
+    }
+    try {
+      await this.clearLocalSlot(slot, c);
+      const label: string = slot === 'cloud' ? '云端终端' : 'Mac 终端';
+      this.showNotice(reached ? `已解绑${label}` : `已在本机解绑${label}（对方当前离线）`, false);
+    } catch (e) {
+      this.showNotice(describeMacGatewayError(e as Error), true);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async notificationsAllowed(): Promise<boolean> {
+    try {
+      await notificationManager.requestEnableNotification(this.getUIContext().getHostContext() as common.UIAbilityContext);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  private async enablePushForSlot(slot: RemoteGatewaySlot): Promise<void> {
+    const c: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (c === null || this.busy) return;
+    this.busy = true;
+    try {
+      if (!(await this.notificationsAllowed())) {
+        this.showNotice(NOTIFICATIONS_OFF, true);
+        return;
+      }
+      await uploadMacGatewayPushToken(c);
+      await this.refreshSlot(slot);
+      this.showNotice('推送通知已开启', false);
+    } catch (e) {
+      const err: Error = e as Error;
+      if (!(await this.forgetSlotIfRevoked(slot, c, err))) {
+        this.showNotice(describeMacGatewayError(err), true);
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async testPushForSlot(slot: RemoteGatewaySlot): Promise<void> {
+    const c: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (c === null || this.busy) return;
+    this.busy = true;
+    try {
+      await MacGatewayClient.of(c).testPush();
+      this.showNotice('测试通知已发出，请留意通知栏', false);
+    } catch (e) {
+      const err: Error = e as Error;
+      if (!(await this.forgetSlotIfRevoked(slot, c, err))) {
+        this.showNotice(describeMacGatewayError(err), true);
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  // ── DeviceToolMailbox 授权与在线设备 ──
+
+  private toggleMailboxConsent(key: 'deviceStatus' | 'clipboard' | 'mediaBridge'): void {
+    const next: DeviceToolConsentState = {
+      deviceStatus: key === 'deviceStatus' ? !this.mailboxConsent.deviceStatus : this.mailboxConsent.deviceStatus,
+      clipboard: key === 'clipboard' ? !this.mailboxConsent.clipboard : this.mailboxConsent.clipboard,
+      mediaBridge: key === 'mediaBridge' ? !this.mailboxConsent.mediaBridge : this.mailboxConsent.mediaBridge,
+    };
+    const revision: number = ++this.mailboxConsentRevision;
+    this.mailboxConsent = next;
+    getDeviceToolMailboxRuntime().updateConsent(next, getChatKvStore()).then((saved: DeviceToolConsentState): void => {
+      if (this.disposed || revision !== this.mailboxConsentRevision) return;
+      this.mailboxConsent = saved;
+      this.showNotice('已更新本机能力授权', false);
+    }).catch(async (e: Error): Promise<void> => {
+      const saved: DeviceToolConsentState = await loadDeviceToolConsent(getChatKvStore());
+      if (this.disposed || revision !== this.mailboxConsentRevision) return;
+      this.mailboxConsent = saved;
+      this.showNotice(`授权同步失败：${e.message}`, true);
+    });
+  }
+
+  private async refreshOnlineDevices(): Promise<void> {
+    const conn: MacGatewayConnection | null = this.cloudConnection;
+    if (conn === null || this.onlineDevicesLoading) return;
+    this.onlineDevicesLoading = true;
+    try {
+      const list: DeviceCapabilitiesSnapshot[] = await MacGatewayClient.of(conn).getDeviceCapabilities();
+      if (!this.disposed && this.cloudConnection === conn) this.onlineDevices = list;
+    } catch (e) {
+      if (!this.disposed && this.cloudConnection === conn) {
+        this.onlineDevices = [];
+        await this.forgetSlotIfRevoked('cloud', conn, e as Error);
+      }
+    } finally {
+      if (!this.disposed) this.onlineDevicesLoading = false;
+    }
+  }
+
+  // ── Amber Drop 跨端接力 ──
+
+  private async refreshDropInbox(): Promise<void> {
+    const conn: MacGatewayConnection | null = this.configOwnerConnection();
+    if (conn === null || this.dropLoading) return;
+    this.dropLoading = true;
+    try {
+      const res: AmberRelayListResponse = await MacGatewayClient.of(conn).listRelayItems();
+      if (!this.disposed && this.configOwnerConnection() === conn) {
+        this.dropItems = res.items.filter((item: AmberRelayItemMeta): boolean => item.sourceDeviceId !== conn.deviceId);
+      }
+    } catch (e) {
+      if (!this.disposed && this.configOwnerConnection() === conn) {
+        this.dropItems = [];
+        await this.forgetSlotIfRevoked(conn.slot ?? 'mac', conn, e as Error);
+      }
+    } finally {
+      if (!this.disposed && this.configOwnerConnection() === conn) this.dropLoading = false;
+    }
+  }
+
+  private async sendLocalClipboardDrop(): Promise<void> {
+    if (this.dropSending) return;
+    let text: string = '';
+    try {
+      const board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+      text = board.hasDataSync() ? (board.getDataSync().getPrimaryText() ?? '') : '';
+    } catch (_e) {
+      text = '';
+    }
+    if (text.length === 0) {
+      this.showNotice('当前剪贴板里没有可发送的文字', true);
+      return;
+    }
+    this.dropSending = true;
+    try {
+      await sendClipboardViaAmberDrop(text, undefined, undefined, getChatKvStore());
+      this.showNotice('剪贴板内容已发出，其他终端可直接接收', false);
+      await this.refreshDropInbox();
+    } catch (e) {
+      this.showNotice(describeMacGatewayError(e as Error), true);
+    } finally {
+      this.dropSending = false;
+    }
+  }
+
+  private async sendPickedImageDrop(): Promise<void> {
+    if (this.dropSending) return;
+    this.dropSending = true;
+    try {
+      const options: photoAccessHelper.PhotoSelectOptions = new photoAccessHelper.PhotoSelectOptions();
+      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+      options.maxSelectNumber = 1;
+      const picker: photoAccessHelper.PhotoViewPicker = new photoAccessHelper.PhotoViewPicker();
+      const result: photoAccessHelper.PhotoSelectResult = await picker.select(options);
+      if (result.photoUris.length === 0) return;
+      const dataUrl: string = await compressImageAsDataUrl(result.photoUris[0], false);
+      await sendImageDataUrlViaAmberDrop(dataUrl, 'amber-drop.jpg', undefined, getChatKvStore());
+      this.showNotice('图片已通过 Amber Drop 发出', false);
+      await this.refreshDropInbox();
+    } catch (e) {
+      this.showNotice(`发送图片失败：${(e as Error).message}`, true);
+    } finally {
+      this.dropSending = false;
+    }
+  }
+
+  private async sendPickedFileDrop(): Promise<void> {
+    const conn: MacGatewayConnection | null = this.configOwnerConnection();
+    if (conn === null || this.dropSending) return;
+    this.dropSending = true;
+    try {
+      const documentPicker = new picker.DocumentViewPicker(this.getUIContext().getHostContext() as common.UIAbilityContext);
+      const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = 1;
+      const uris: string[] = await documentPicker.select(options);
+      if (uris.length === 0 || this.disposed || this.configOwnerConnection() !== conn) return;
+      const uri: string = uris[0];
+      const filename: string = uri.substring(uri.lastIndexOf('/') + 1) || 'attachment';
+      const bytes: Uint8Array = readUriBytes(uri);
+      if (bytes.byteLength > AMBER_RELAY_MAX_BYTES) throw new Error('文件超过 8 MB 上限');
+      const request: AmberRelayCreateRequest = {
+        kind: 'file',
+        filename,
+        mimeType: mimeByName(filename),
+        dataBase64: new util.Base64Helper().encodeToStringSync(bytes),
+      };
+      await MacGatewayClient.of(conn).createRelayItem(request);
+      this.showNotice('文件已通过 Amber Drop 发出', false);
+    } catch (e) {
+      await this.reportOperationError(conn, e as Error);
+    } finally {
+      this.dropSending = false;
+    }
+  }
+
+  private async receiveDropItem(item: AmberRelayItemMeta): Promise<void> {
+    const conn: MacGatewayConnection | null = this.configOwnerConnection();
+    if (conn === null) return;
+    try {
+      const detail: AmberRelayItemDetail = await MacGatewayClient.of(conn).getRelayItem(item.id);
+      if (this.disposed || !this.pageVisible || this.configOwnerConnection() !== conn) return;
+      if (detail.kind === 'clipboard' && detail.text !== undefined) {
+        const invalid: string | null = validateRelayCreateRequest({ kind: 'clipboard', mimeType: detail.mimeType, text: detail.text });
+        if (invalid !== null) throw new Error(invalid);
+        const board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+        board.setDataSync(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, detail.text));
+        this.showNotice('已复制到本机剪贴板', false);
+        return;
+      }
+      const invalid: string | null = validateRelayCreateRequest({
+        kind: detail.kind, mimeType: detail.mimeType, dataBase64: detail.dataBase64, text: detail.text,
+      });
+      if (invalid !== null) throw new Error(invalid);
+      const rawName: string = (detail.filename ?? '').replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '_').trim();
+      const filename: string = rawName.length > 0 && rawName !== '.' && rawName !== '..' ? rawName : 'amber-drop';
+      const documentPicker = new picker.DocumentViewPicker(this.getUIContext().getHostContext() as common.UIAbilityContext);
+      const uris: string[] = await documentPicker.save({ newFileNames: [filename] });
+      if (uris.length === 0 || uris[0].length === 0 || this.disposed || this.configOwnerConnection() !== conn) return;
+      const bytes: Uint8Array = detail.dataBase64 !== undefined
+        ? new util.Base64Helper().decodeSync(detail.dataBase64.trim())
+        : util.TextEncoder.create('utf-8').encodeInto(detail.text ?? '');
+      const file: fileIo.File = fileIo.openSync(uris[0],
+        fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      try {
+        if (fileIo.writeSync(file.fd, bytes.slice().buffer as ArrayBuffer) !== bytes.byteLength) {
+          throw new Error('文件写入不完整');
+        }
+      } finally {
+        fileIo.closeSync(file.fd);
+      }
+      this.showNotice(`已保存「${filename}」`, false);
+    } catch (e) {
+      await this.reportOperationError(conn, e as Error);
+    }
+  }
+
+  private async removeDropItem(item: AmberRelayItemMeta): Promise<void> {
+    const conn: MacGatewayConnection | null = this.configOwnerConnection();
+    if (conn === null) return;
+    try {
+      const result = await MacGatewayClient.of(conn).deleteRelayItem(item.id);
+      if (this.disposed || this.configOwnerConnection() !== conn) return;
+      if (!result.deleted) throw new Error('接力内容删除失败，请刷新后重试');
+      this.dropItems = this.dropItems.filter((x: AmberRelayItemMeta): boolean => x.id !== item.id);
+      this.showNotice('已删除该条跨端接力内容', false);
+    } catch (e) {
+      await this.reportOperationError(conn, e as Error);
+    }
+  }
+
+  private async reportOperationError(conn: MacGatewayConnection, error: Error): Promise<void> {
+    if (this.disposed || this.connectionForSlot(conn.slot ?? 'mac') !== conn) return;
+    if (!(await this.forgetSlotIfRevoked(conn.slot ?? 'mac', conn, error))) {
+      this.showNotice(describeMacGatewayError(error), true);
+    }
+  }
+
+  // ── Wave 2：跨端待批、活上下文开关、统一同步、远程看屏与接力 ──
+
+  private async refreshPendingApprovals(): Promise<void> {
+    if (!this.hasAnyPaired() || this.approvalsLoading || !this.pageVisible || this.appBackgrounded) return;
+    this.approvalsLoading = true;
+    try {
+      const items: PendingApprovalItem[] = await fetchDualSlotPendingApprovals(getChatKvStore());
+      if (!this.disposed && this.pageVisible && !this.appBackgrounded) this.pendingApprovals = items;
+    } catch (_e) {
+      if (!this.disposed) this.pendingApprovals = [];
+    } finally {
+      if (!this.disposed) this.approvalsLoading = false;
+    }
+  }
+
+  private async resolveApprovalFromSettings(
+    item: PendingApprovalItem,
+    decision: ApprovalResolveDecision,
+    answer?: string,
+  ): Promise<void> {
+    if (this.resolvingApprovalId.length > 0) return;
+    this.resolvingApprovalId = item.id;
+    try {
+      const res = await resolveCrossDeviceApproval(item, decision, answer, undefined, getChatKvStore());
+      if (this.disposed) return;
+      this.pendingApprovals = this.pendingApprovals.filter((x: PendingApprovalItem): boolean => x.id !== item.id);
+      if (this.approvalAnswerId === item.id) {
+        this.approvalAnswerId = '';
+        this.approvalAnswerDraft = '';
+      }
+      const label: string = res.status === 'already_resolved'
+        ? '这条审批已结束'
+        : (decision === 'approve' ? '已批准该跨端操作' : (decision === 'deny' ? '已拒绝该跨端操作' : '已提交回复'));
+      this.showNotice(label, false);
+    } catch (e) {
+      if (!this.disposed) this.showNotice((e as Error).message || '审批提交失败', true);
+    } finally {
+      if (!this.disposed) this.resolvingApprovalId = '';
+    }
+  }
+
+  private toggleDeviceContextReporting(): void {
+    if (this.deviceContextSaving) return;
+    this.deviceContextSaving = true;
+    const next: boolean = !this.deviceContextEnabled;
+    this.deviceContextEnabled = next;
+    setDeviceContextReportEnabled(next, getChatKvStore()).then((): void => {
+      if (this.disposed) return;
+      this.showNotice(next ? '已开启本机活跃状态同步' : '已关闭本机活跃状态同步', false);
+      if (next && !this.appBackgrounded) {
+        reportHarmonyDeviceContext('active', undefined, true, getChatKvStore()).catch((): void => {});
+      }
+    }).catch((e: Error): void => {
+      if (!this.disposed) {
+        this.deviceContextEnabled = !next;
+        this.showNotice(`设置保存失败：${e.message}`, true);
+      }
+    }).finally((): void => { this.deviceContextSaving = false; });
+  }
+
+  private async triggerUnifiedSyncNow(): Promise<void> {
+    if (this.unifiedSyncing || !this.hasAnyPaired()) return;
+    this.unifiedSyncing = true;
+    try {
+      const res: UnifiedSyncRunResult = await syncAllCrossDeviceState(getChatKvStore());
+      if (this.disposed) return;
+      this.unifiedSyncText = res.summaryText;
+      this.showNotice(res.summaryText, false);
+    } catch (e) {
+      if (!this.disposed) this.showNotice(`同步失败：${(e as Error).message}`, true);
+    } finally {
+      if (!this.disposed) this.unifiedSyncing = false;
+    }
+  }
+
+  private async refreshIncomingHandoff(): Promise<void> {
+    if (!this.hasAnyPaired() || this.handoffsLoading || !this.pageVisible || this.appBackgrounded) return;
+    this.handoffsLoading = true;
+    try {
+      const item: ConversationHandoffItem | null = await fetchLatestIncomingHandoff(getChatKvStore());
+      if (!this.disposed && this.pageVisible && !this.appBackgrounded) this.incomingHandoff = item;
+    } catch (_e) {
+      if (!this.disposed) this.incomingHandoff = null;
+    } finally {
+      this.handoffsLoading = false;
+    }
+  }
+
+  private async clearIncomingHandoff(item: ConversationHandoffItem): Promise<void> {
+    this.incomingHandoff = null;
+    await dismissIncomingHandoff(item, getChatKvStore()).catch((): void => {});
+    if (!this.disposed) this.showNotice('已忽略该条对话接力', false);
+  }
+
+  private async triggerRemoteScreenPeek(): Promise<void> {
+    if (this.peekLoading || this.appBackgrounded || !this.pageVisible) return;
+    this.clearScreenPeek();
+    const epoch: number = this.peekEpoch;
+    this.peekLoading = true;
+    try {
+      const res: RemoteScreenPeekResult = await requestAndroidRemoteScreenPeek(getChatKvStore());
+      if (this.disposed || this.peekEpoch !== epoch) {
+        await res.pixelMap?.release().catch((): void => {});
+        return;
+      }
+      if (res.status === 'ok' && res.pixelMap !== undefined) {
+        this.peekImage = res.pixelMap;
+        this.peekCaption = res.message;
+        this.showNotice(res.message, false);
+      } else {
+        this.showNotice(res.message, res.status === 'error');
+      }
+    } catch (e) {
+      if (!this.disposed && this.peekEpoch === epoch) this.showNotice(`远程看屏失败：${(e as Error).message}`, true);
+    } finally {
+      if (this.peekEpoch === epoch) this.peekLoading = false;
+    }
+  }
+
+  private clearScreenPeek(): void {
+    this.peekEpoch++;
+    this.peekLoading = false;
+    const previous: image.PixelMap | undefined = this.peekImage;
+    this.peekImage = undefined;
+    this.peekCaption = '';
+    previous?.release().catch((): void => {});
+  }
+
+  // ── 既有云端模型导入 / 主动心跳 / Mac 任务监控 ──
 
   private async loadLocalImportOptions(): Promise<void> {
     try {
@@ -244,12 +893,12 @@ struct SettingMacGatewayPage {
   }
 
   private async refreshProactiveSummary(): Promise<void> {
-    const c: MacGatewayConnection | null = this.connection;
+    const c: MacGatewayConnection | null = this.configOwnerConnection();
     if (c === null || this.proactiveLoading || this.proactiveSaving) return;
     this.proactiveLoading = true;
     try {
       const summary: ProactiveSummaryDto | null = await MacGatewayClient.of(c).getProactiveSummary();
-      if (this.connection !== c || this.disposed) return;
+      if (this.configOwnerConnection() !== c || this.disposed) return;
       if (summary === null) {
         this.proactiveSummary = null;
         this.proactiveUnsupported = true;
@@ -259,28 +908,26 @@ struct SettingMacGatewayPage {
         this.syncProactiveDraftsFromRestraint(summary.restraint);
       }
     } catch (e) {
-      if (this.connection !== c || this.disposed) return;
+      if (this.configOwnerConnection() !== c || this.disposed) return;
       const err: Error = e as Error;
       if (err instanceof MacGatewayError && err.statusCode === 404) {
         this.proactiveSummary = null;
         this.proactiveUnsupported = true;
       } else {
-        await this.report(err);
+        await this.reportOperationError(c, err);
       }
     } finally {
-      if (this.connection === c && !this.disposed) {
-        this.proactiveLoading = false;
-      }
+      if (!this.disposed && this.configOwnerConnection() === c) this.proactiveLoading = false;
     }
   }
 
   private async applyProactiveRestraintDraft(draft: ProactiveRestraintDraft, successMessage: string): Promise<void> {
-    const c: MacGatewayConnection | null = this.connection;
+    const c: MacGatewayConnection | null = this.configOwnerConnection();
     const summary: ProactiveSummaryDto | null = this.proactiveSummary;
     if (c === null || summary === null || this.proactiveLoading || this.proactiveSaving) return;
     const built = buildProactiveRestraintPatch(summary.restraint, draft);
     if (!built.ok) {
-      this.showNotice(built.error ?? '心跳设置参数无效', true);
+      this.showNotice(built.error ?? '巡检设置参数无效', true);
       return;
     }
     if (built.changedKeys.length === 0) {
@@ -290,7 +937,7 @@ struct SettingMacGatewayPage {
     this.proactiveSaving = true;
     try {
       const updated: ProactiveRestraintSnapshot = await MacGatewayClient.of(c).patchProactiveRestraint(built.patch);
-      if (this.connection !== c || this.disposed) return;
+      if (this.disposed || this.configOwnerConnection() !== c) return;
       this.proactiveSummary = {
         restraint: updated,
         monitorsCount: summary.monitorsCount,
@@ -301,27 +948,24 @@ struct SettingMacGatewayPage {
       this.syncProactiveDraftsFromRestraint(updated);
       this.showNotice(successMessage, false);
     } catch (e) {
-      if (this.connection !== c || this.disposed) return;
-      await this.report(e as Error);
+      await this.reportOperationError(c, e as Error);
     } finally {
-      if (this.connection === c && !this.disposed) {
-        this.proactiveSaving = false;
-      }
+      if (!this.disposed && this.configOwnerConnection() === c) this.proactiveSaving = false;
     }
   }
 
   private selectHeartbeatPreset(minutes: number): void {
-    const label: string = minutes === 0 ? '已关闭心跳检查' : `心跳检查间隔已设为 ${formatHeartbeatIntervalLabel(minutes)}`;
+    const label: string = minutes === 0 ? '已关闭定时巡检' : `巡检间隔已设为 ${formatHeartbeatIntervalLabel(minutes)}`;
     this.applyProactiveRestraintDraft({ heartbeatIntervalMinutes: minutes }, label).catch((): void => {});
   }
 
   private saveCustomHeartbeatInterval(): void {
     const check = validateHeartbeatIntervalInput(this.customHeartbeatMinutesDraft);
     if (!check.ok || check.value === undefined) {
-      this.showNotice(check.error ?? '心跳间隔须为 0 或 15–1440 的整数', true);
+      this.showNotice(check.error ?? '间隔须为 0 或 15–1440 的整数', true);
       return;
     }
-    const label: string = check.value === 0 ? '已关闭心跳检查' : `心跳检查间隔已设为 ${check.value} 分钟`;
+    const label: string = check.value === 0 ? '已关闭定时巡检' : `巡检间隔已设为 ${check.value} 分钟`;
     this.applyProactiveRestraintDraft({ heartbeatIntervalMinutes: check.value }, label).catch((): void => {});
   }
 
@@ -339,7 +983,7 @@ struct SettingMacGatewayPage {
       heartbeatMaxTokensPerDay: Number.parseInt(tokensTrimmed, 10),
       heartbeatMaxDeliveriesPerDay: Number.parseInt(delivTrimmed, 10),
     };
-    this.applyProactiveRestraintDraft(draft, '已更新每日心跳配额上限').catch((): void => {});
+    this.applyProactiveRestraintDraft(draft, '已更新每日配额上限').catch((): void => {});
   }
 
   private toggleQuietHours(): void {
@@ -358,35 +1002,37 @@ struct SettingMacGatewayPage {
     const next: boolean = !current.autoReactionsEnabled;
     this.applyProactiveRestraintDraft(
       { autoReactionsEnabled: next },
-      next ? '已开启 Agent 自动气泡表情（克制档）' : '已关闭 Agent 自动气泡表情',
+      next ? '已开启自动气泡表情' : '已关闭自动气泡表情',
     ).catch((): void => {});
   }
 
   private async refreshCloudConfig(): Promise<void> {
-    const c: MacGatewayConnection | null = this.connection;
+    const c: MacGatewayConnection | null = this.configOwnerConnection();
     if (c === null || this.cloudConfigLoading) return;
     this.cloudConfigLoading = true;
     try {
       const view: CloudConfigViewDto = await MacGatewayClient.of(c).fetchCloudConfiguration();
-      if (this.connection !== c) return;
+      if (this.configOwnerConnection() !== c || this.disposed) return;
       this.cloudConfig = view;
       this.cloudConfigUnsupported = false;
     } catch (e) {
-      if (this.connection !== c) return;
+      if (this.configOwnerConnection() !== c || this.disposed) return;
       const err: Error = e as Error;
       if (err instanceof MacGatewayError && err.statusCode === 404) {
         this.cloudConfig = null;
         this.cloudConfigUnsupported = true;
+      } else {
+        await this.reportOperationError(c, err);
       }
     } finally {
-      this.cloudConfigLoading = false;
+      if (!this.disposed && this.configOwnerConnection() === c) this.cloudConfigLoading = false;
     }
   }
 
   private importLocalOptionToCloud(opt: LocalCloudImportOption): void {
     this.applyCloudModel({
       provider: opt.providerKind, modelId: opt.modelId, baseUrl: opt.baseUrl,
-    }, { modelApiKey: { action: 'replace', value: opt.apiKey } }, `已加密导入 ${opt.label}`);
+    }, { modelApiKey: { action: 'replace', value: opt.apiKey } }, `已安全同步 ${opt.label}`);
   }
 
   private changeCloudModelId(): void {
@@ -399,12 +1045,12 @@ struct SettingMacGatewayPage {
   private async applyCloudModel(
     model: CloudConfigViewModelDto, credentials: CloudConfigCredentialsPatch | undefined, success: string,
   ): Promise<void> {
-    const c: MacGatewayConnection | null = this.connection;
+    const c: MacGatewayConnection | null = this.configOwnerConnection();
     const cfg: CloudConfigViewDto | null = this.cloudConfig;
     if (c === null || this.cloudImporting) return;
     if (cfg === null) {
       await this.refreshCloudConfig();
-      this.showNotice(this.cloudConfig === null ? '无法读取云端配置版本，请稍后重试' : '云端配置已刷新，请再次操作', true);
+      this.showNotice(this.cloudConfig === null ? '无法读取云端模型配置，请稍后重试' : '配置已刷新，请再试一次', true);
       return;
     }
     this.cloudImporting = true;
@@ -419,17 +1065,15 @@ struct SettingMacGatewayPage {
         credentials,
         createHarmonyCloudConfigCryptoPort(),
       );
-      if (this.connection !== c || this.disposed) return;
+      if (this.disposed || this.configOwnerConnection() !== c) return;
       this.cloudModelDraft = '';
       this.showNotice(
-        receipt.replayed
-          ? '云端已应用过该配置（重复请求已合并）'
-          : `${success}（v${receipt.currentRevision}），新任务生效`,
+        receipt.replayed ? '该配置已生效' : `${success}，新对话开始生效`,
         false,
       );
       await this.refreshCloudConfig();
     } catch (e) {
-      if (this.connection !== c || this.disposed) return;
+      if (this.disposed || this.configOwnerConnection() !== c) return;
       const err: Error = e as Error;
       if (err instanceof MacGatewayError && err.errorCode === 'import_key_changed') {
         this.importKeyChanged = true;
@@ -437,199 +1081,68 @@ struct SettingMacGatewayPage {
       if (err instanceof MacGatewayError && err.statusCode === 409) {
         await this.refreshCloudConfig();
       }
-      await this.report(err);
+      await this.reportOperationError(c, err);
     } finally {
-      this.cloudImporting = false;
+      if (!this.disposed && this.configOwnerConnection() === c) this.cloudImporting = false;
     }
   }
 
   private async resetImportTrust(): Promise<void> {
-    const c: MacGatewayConnection | null = this.connection;
+    const c: MacGatewayConnection | null = this.configOwnerConnection();
     if (c === null) return;
     await resetCloudImportKeyTrust(getChatKvStore(), c.gatewayId);
     this.importKeyChanged = false;
-    this.showNotice('已重置云端导入公钥信任，下次导入将重新固定指纹', false);
-  }
-
-  private receiveLink(text: string): void {
-    this.pending = parsePairingLink(text);
-    if (this.pending === null) this.showNotice('配对链接无效，请在 Mac 上重新运行 amber-gateway pair', true);
-    else this.showNotice('', false);
-  }
-
-  private scan(): void {
-    const options: scanBarcode.ScanOptions = { scanTypes: [scanCore.ScanType.QR_CODE], enableMultiMode: false, enableAlbum: true };
-    try {
-      scanBarcode.startScanForResult(this.getUIContext().getHostContext(), options)
-        .then((r: scanBarcode.ScanResult): void => { this.receiveLink(r.originalValue); })
-        .catch((err: BusinessError): void => {
-          if (err.code !== SCAN_CANCELED) this.showNotice(`扫码失败：${err.message}`, true);
-        });
-    } catch (e) {
-      this.showNotice(`扫码失败：${(e as BusinessError).message}`, true);
-    }
-  }
-
-  private paste(): void {
-    try {
-      const board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
-      this.receiveLink(board.hasDataSync() ? (board.getDataSync().getPrimaryText() ?? '') : '');
-    } catch (_e) {
-      this.receiveLink('');
-    }
-  }
-
-  private async confirmPairing(): Promise<void> {
-    const p: MacGatewayPairingPayload | null = this.pending;
-    if (p === null || this.busy) return;
-    this.busy = true;
-    try {
-      const c: MacGatewayConnection = await pairMacGateway(p, getChatKvStore());
-      this.pending = null;
-      this.connection = c;
-      this.showNotice('', false);
-      syncAgentSoulFromCloud(c, 'pair');
-      if (!(await this.notificationsAllowed())) {
-        this.showNotice(NOTIFICATIONS_OFF, true);
-      } else {
-        try {
-          await uploadMacGatewayPushToken(c);
-        } catch (e) {
-          this.showNotice(describeMacGatewayError(e as Error), true);
-        }
-      }
-      this.startPolling();
-      this.refreshCloudConfig();
-      this.refreshProactiveSummary();
-    } catch (e) {
-      this.showNotice(describeMacGatewayError(e as Error), true);
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  private async run(action: (c: MacGatewayConnection) => Promise<void>, success: string): Promise<void> {
-    const c: MacGatewayConnection | null = this.connection;
-    if (c === null || this.busy) return;
-    this.busy = true;
-    try {
-      await action(c);
-      this.showNotice(success, false);
-    } catch (e) {
-      await this.report(e as Error);
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  /** 已授权时直接成功;用户拒绝或系统通知开关关闭时失败 */
-  private async notificationsAllowed(): Promise<boolean> {
-    try {
-      await notificationManager.requestEnableNotification(this.getUIContext().getHostContext() as common.UIAbilityContext);
-      return true;
-    } catch (_e) {
-      return false;
-    }
-  }
-
-  private enablePush(): void {
-    this.run(async (c: MacGatewayConnection): Promise<void> => {
-      if (!(await this.notificationsAllowed())) throw new MacGatewayError('server', NOTIFICATIONS_OFF);
-      await uploadMacGatewayPushToken(c);
-      await this.refresh();
-    }, '');
-  }
-
-  private testPush(): void {
-    this.run((c: MacGatewayConnection): Promise<void> => MacGatewayClient.of(c).testPush(), '测试推送已发出，留意通知栏');
-  }
-
-  private toggleCloudDialogue(): void {
-    if (this.connection === null) return;
-    const next: boolean = !this.cloudDialogueEnabled;
-    this.cloudDialogueEnabled = next;
-    setCloudDialogueEnabled(next, getChatKvStore()).catch((e: Error): void => {
-      this.cloudDialogueEnabled = !next;
-      this.showNotice(describeMacGatewayError(e), true);
-    });
+    this.showNotice('已重新信任该终端密钥，请再次同步', false);
   }
 
   private toggleTask(s: MacGatewaySession): void {
-    const c: MacGatewayConnection | null = this.connection;
-    const status: MacGatewayStatus | null = this.status;
+    const c: MacGatewayConnection | null = this.macConnection;
+    const status: MacGatewayStatus | null = this.macStatus;
     if (c === null || status === null) return;
     const next: boolean = !s.monitored;
-    this.status = this.withMonitored(status, s.key, next);
-    MacGatewayClient.of(c).setMonitored(s.key, next).catch((e: Error): void => {
-      if (this.status !== null) this.status = this.withMonitored(this.status, s.key, !next);
-      this.report(e);
+    this.macStatus = this.withMonitored(status, s.key, next);
+    MacGatewayClient.of(c).setMonitored(s.key, next).catch(async (e: Error): Promise<void> => {
+      if (this.macConnection === c && this.macStatus !== null) this.macStatus = this.withMonitored(this.macStatus, s.key, !next);
+      await this.reportOperationError(c, e);
     });
   }
 
   private withMonitored(status: MacGatewayStatus, key: string, monitored: boolean): MacGatewayStatus {
     const sessions: MacGatewaySession[] = status.sessions.map((s: MacGatewaySession): MacGatewaySession => {
       if (s.key !== key) return s;
-      const copy: MacGatewaySession = {
+      return {
         key: s.key, agent: s.agent, subject: s.subject, origin: s.origin, host: s.host, state: s.state,
         waitReason: s.waitReason, abnormal: s.abnormal, monitored: monitored, updatedAt: s.updatedAt,
       };
-      return copy;
     });
-    const next: MacGatewayStatus = {
+    return {
       gateway: status.gateway, device: status.device, serverTime: status.serverTime, health: status.health,
-      synaraURL: status.synaraURL, sessions: sessions,
+      synaraURL: status.synaraURL, sessions: sessions, memoryRev: status.memoryRev, soulRevision: status.soulRevision,
     };
-    return next;
   }
 
-  private confirmUnpair(): void {
-    AlertDialog.show({
-      title: '取消与这台 Mac 的配对？',
-      message: '此设备将不再收到这台 Mac 的推送。',
-      primaryButton: { value: '保留', action: (): void => {} },
-      secondaryButton: {
-        value: '取消配对',
-        fontColor: ERROR,
-        action: (): void => { this.unpair(); },
-      },
-    });
-  }
+  // ── 文案辅助 ──
 
-  private async unpair(): Promise<void> {
-    const c: MacGatewayConnection | null = this.connection;
-    if (c === null || this.busy) return;
-    this.busy = true;
-    let reached: boolean = true;
-    try {
-      await MacGatewayClient.of(c).unpair();
-    } catch (e) {
-      // 401 说明 Mac 已删除此设备,正是取消配对想要的结果
-      reached = errorKind(e as Error) === 'unauthorized';
-    }
-    await this.forget();
-    this.busy = false;
-    this.showNotice(reached ? '' : '已在本机取消配对。Mac 当前不可达，可在 Mac 上运行 amber-gateway devices revoke 移除此设备', false);
-  }
-
-  // ── 文案 ──
-
-  private reachabilityText(): string {
-    if (this.reachable === 0) return '正在连接…';
-    if (this.reachable < 0) return '无法连接';
-    const health: MacGatewayHealth | undefined = this.status?.health;
+  private reachabilityTextFor(slot: RemoteGatewaySlot): string {
+    const reach: number = slot === 'cloud' ? this.cloudReachable : this.macReachable;
+    const st: MacGatewayStatus | null = slot === 'cloud' ? this.cloudStatus : this.macStatus;
+    if (reach === 0) return '正在检查连接…';
+    if (reach < 0) return '暂时无法连接';
+    const health: MacGatewayHealth | undefined = st?.health;
     return health === undefined ? '在线' : `在线 · 更新于 ${relativeTime(health.sampledAt)}`;
   }
 
-  private health(): MacGatewayHealth | undefined {
-    return this.status?.health;
+  private macHealth(): MacGatewayHealth | undefined {
+    return this.macStatus?.health;
   }
 
-  private sessions(): MacGatewaySession[] {
-    return this.status === null ? [] : this.status.sessions.slice(0, VISIBLE_TASK_LIMIT);
+  private macSessions(): MacGatewaySession[] {
+    return this.macStatus === null ? [] : this.macStatus.sessions.slice(0, VISIBLE_TASK_LIMIT);
   }
 
-  private pushRegistered(): boolean {
-    return this.status !== null && this.status.device.pushRegistered;
+  private pushRegisteredFor(slot: RemoteGatewaySlot): boolean {
+    const st: MacGatewayStatus | null = slot === 'cloud' ? this.cloudStatus : this.macStatus;
+    return st !== null && st.device.pushRegistered;
   }
 
   private taskDetail(s: MacGatewaySession): string {
@@ -646,116 +1159,496 @@ struct SettingMacGatewayPage {
   private openSynara(url: string): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     ctx.startAbility({ action: 'ohos.want.action.viewData', entities: ['entity.system.browsable'], uri: url })
-      .catch((e: Error): void => { this.report(e); });
+      .catch((e: Error): void => { this.showNotice(describeMacGatewayError(e), true); });
   }
 
-  // ── 分区 ──
+  // ── 分区 UI ──
 
   @Builder
-  PairCard(): void {
-    NavRow({ label: '扫码配对', desc: '在 Mac 终端运行 amber-gateway pair，扫描显示的二维码', iconName: 'hi_camera',
-      onRowClick: (): void => { this.scan(); } })
-    NavRow({ label: '粘贴配对链接', desc: '从其他设备复制的 amber:// 链接', iconName: 'clipboard', isLast: true,
-      onRowClick: (): void => { this.paste(); } })
+  HostChip(host: ActiveDialogueHost, label: string): void {
+    Text(label)
+      .fontSize(13)
+      .fontFamily(FONT_SANS)
+      .fontWeight(this.activeHost === host ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.activeHost === host ? this.accentColorStore : (host === 'local' || this.connectionForSlot(host) !== null ? INK2 : INK3))
+      .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+      .borderRadius(999)
+      .backgroundColor(this.activeHost === host ? accentSoftBg(this.accentColorStore) : SURFACE2)
+      .border({
+        width: this.activeHost === host ? 1 : 0.75,
+        color: this.activeHost === host ? this.accentColorStore : LINE,
+      })
+      .opacity(host === 'local' || this.connectionForSlot(host) !== null ? 1 : 0.45)
+      .onClick((): void => { this.selectDefaultHost(host); })
   }
 
   @Builder
-  PairSection(): void {
-    PlainSection({ label: '配对' })
-    CardGroup({ radius: 18, stroke: true, content: (): void => { this.PairCard(); } })
+  DefaultHostCard(): void {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        this.HostChip('local', '本机')
+        this.HostChip('mac', 'Mac')
+        this.HostChip('cloud', '云端')
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+  }
+
+  @Builder
+  DefaultHostSection(): void {
+    PlainSection({ label: '默认对话位置' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.DefaultHostCard(); } })
       .margin({ left: 16, right: 16 })
-    FooterNote({ text: '把 Mac 上 Claude Code / Codex 任务的状态推送到手机。推送只含项目名与状态，不含代码与对话内容。' })
+    FooterNote({ text: '主聊天默认由选中的终端回复；在聊天或语音中也可以随时点名切换，不会改写这里的默认项。' })
   }
 
-  // 分区 builder 一律从 this 读状态:@Builder 按值传参时,参数变化不会触发内部刷新
   @Builder
   ConfirmCard(): void {
-    NavRow({ label: this.pending?.name ?? '', desc: this.pending?.addrs.join(' · ') ?? '', showChevron: false })
-    NavRow({ label: '证书指纹', desc: this.pending?.fp ?? '', showChevron: false, isLast: true })
+    NavRow({
+      label: `${this.pendingSlot === 'cloud' ? '云端' : 'Mac'} · ${this.pending?.name ?? ''}`,
+      desc: this.pending?.addrs.join(' · ') ?? '',
+      showChevron: false,
+    })
+    NavRow({ label: '安全指纹', desc: this.pending?.fp ?? '', showChevron: false, isLast: true })
   }
 
   @Builder
   ConfirmSection(): void {
-    PlainSection({ label: '确认配对' })
+    PlainSection({ label: this.pendingSlot === 'cloud' ? '确认配对云端终端' : '确认配对 Mac 终端' })
     CardGroup({ radius: 18, stroke: true, content: (): void => { this.ConfirmCard(); } })
       .margin({ left: 16, right: 16 })
-    FooterNote({ text: '请核对与 Mac 终端显示的证书指纹一致。' })
+    FooterNote({ text: '请核对与配对页面显示的安全指纹一致后继续。' })
     Row() {
       BtnGhost({ label: '取消', onTap: (): void => { this.pending = null; } })
       Blank()
-      BtnFill({ label: this.busy ? '配对中…' : '配对', onTap: (): void => { this.confirmPairing(); } })
+      BtnFill({ label: this.busy ? '配对中…' : '确认配对', onTap: (): void => { this.confirmPairing(); } })
     }
     .width('100%').padding({ left: 16, right: 16, top: 12 })
   }
 
   @Builder
-  MacCard(): void {
-    NavRow({ label: this.connection?.name ?? '', desc: this.reachabilityText(), linkText: '刷新',
-      onRowClick: (): void => { this.refresh(); } })
-    NavRow({
-      label: '推送通知',
-      // 没拿到状态(Mac 睡眠)时推送状态未知,不能显示成"未开启"
-      desc: this.status === null ? '—' : (this.pushRegistered() ? '已开启，任务需要你时会通知' : '未开启'),
-      linkText: this.status === null ? '' : (this.pushRegistered() ? (this.busy ? '发送中…' : '测试') : (this.busy ? '开启中…' : '开启')),
-      showChevron: false,
-      isLast: true,
-      onRowClick: (): void => {
-        if (this.status === null) return;
-        if (this.pushRegistered()) this.testPush(); else this.enablePush();
-      },
-    })
-  }
-
-  @Builder
-  MacSection(): void {
-    PlainSection({ label: 'Mac' })
-    CardGroup({ radius: 18, stroke: true, content: (): void => { this.MacCard(); } })
-      .margin({ left: 16, right: 16 })
-    if (this.reachable < 0) {
-      FooterNote({ text: 'Mac 睡眠、合盖或断网时无法推送，也无法在这里查看状态。' })
+  MacSlotCard(): void {
+    if (this.macConnection === null) {
+      NavRow({
+        label: '扫码配对 Mac',
+        desc: '扫描 Mac 上 Amber 显示的配对二维码',
+        iconName: 'hi_camera',
+        onRowClick: (): void => { this.scanForSlot('mac'); },
+      })
+      NavRow({
+        label: '粘贴配对链接',
+        desc: '从剪贴板读取 Mac 配对链接',
+        iconName: 'clipboard',
+        isLast: true,
+        onRowClick: (): void => { this.pasteForSlot('mac'); },
+      })
+    } else {
+      NavRow({
+        label: this.macConnection.name,
+        desc: this.reachabilityTextFor('mac'),
+        linkText: '测试连通',
+        onRowClick: (): void => { this.refreshSlot('mac', true); },
+      })
+      NavRow({
+        label: '任务提醒推送',
+        desc: this.macStatus === null ? '—' : (this.pushRegisteredFor('mac') ? '已开启' : '未开启'),
+        linkText: this.macStatus === null ? '' : (this.pushRegisteredFor('mac') ? (this.busy ? '发送中…' : '测试') : (this.busy ? '开启中…' : '开启')),
+        showChevron: false,
+        onRowClick: (): void => {
+          if (this.macStatus === null) return;
+          if (this.pushRegisteredFor('mac')) this.testPushForSlot('mac');
+          else this.enablePushForSlot('mac');
+        },
+      })
+      NavRow({
+        label: '解绑 Mac 终端',
+        danger: true,
+        showChevron: false,
+        isLast: true,
+        onRowClick: (): void => { this.confirmUnpairSlot('mac'); },
+      })
     }
   }
 
   @Builder
-  CloudDialogueCard(): void {
+  MacSlotSection(): void {
+    PlainSection({ label: 'Mac 终端' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.MacSlotCard(); } })
+      .margin({ left: 16, right: 16 })
+    if (this.macConnection !== null && this.macReachable < 0) {
+      FooterNote({ text: 'Mac 休眠、合盖或离开网络时暂时无法连接。' })
+    }
+  }
+
+  @Builder
+  CloudSlotCard(): void {
+    if (this.cloudConnection === null) {
+      NavRow({
+        label: '扫码配对云端',
+        desc: '扫描云端 Amber 生成的配对二维码',
+        iconName: 'hi_camera',
+        onRowClick: (): void => { this.scanForSlot('cloud'); },
+      })
+      NavRow({
+        label: '粘贴配对链接',
+        desc: '从剪贴板读取云端配对链接',
+        iconName: 'clipboard',
+        isLast: true,
+        onRowClick: (): void => { this.pasteForSlot('cloud'); },
+      })
+    } else {
+      NavRow({
+        label: this.cloudConnection.name,
+        desc: this.reachabilityTextFor('cloud'),
+        linkText: '测试连通',
+        onRowClick: (): void => { this.refreshSlot('cloud', true); },
+      })
+      NavRow({
+        label: '云端消息提醒',
+        desc: this.cloudStatus === null ? '—' : (this.pushRegisteredFor('cloud') ? '已开启' : '未开启'),
+        linkText: this.cloudStatus === null ? '' : (this.pushRegisteredFor('cloud') ? (this.busy ? '发送中…' : '测试') : (this.busy ? '开启中…' : '开启')),
+        showChevron: false,
+        onRowClick: (): void => {
+          if (this.cloudStatus === null) return;
+          if (this.pushRegisteredFor('cloud')) this.testPushForSlot('cloud');
+          else this.enablePushForSlot('cloud');
+        },
+      })
+      NavRow({
+        label: '解绑云端终端',
+        danger: true,
+        showChevron: false,
+        isLast: true,
+        onRowClick: (): void => { this.confirmUnpairSlot('cloud'); },
+      })
+    }
+  }
+
+  @Builder
+  CloudSlotSection(): void {
+    PlainSection({ label: '云端终端' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.CloudSlotCard(); } })
+      .margin({ left: 16, right: 16 })
+    FooterNote({ text: 'Mac 与云端相互独立，可以同时配对，互不覆盖。' })
+  }
+
+  @Builder
+  MailboxConsentCard(): void {
     ToggleRow({
-      label: '云主对话',
-      desc: '开启后，主聊天发送的消息将通过已配对 Gateway 异步执行，支持长任务后台运行、追问、补充与停止',
-      checked: this.cloudDialogueEnabled,
+      label: '设备状态',
+      desc: '允许云端查询本机电量、网络类型与前后台状态',
+      checked: this.mailboxConsent.deviceStatus,
+      onToggle: (): void => { this.toggleMailboxConsent('deviceStatus'); },
+    })
+    ToggleRow({
+      label: '跨端剪贴板',
+      desc: '允许云端在应用前台时读取或写入本机剪贴板',
+      checked: this.mailboxConsent.clipboard,
+      onToggle: (): void => { this.toggleMailboxConsent('clipboard'); },
+    })
+    ToggleRow({
+      label: 'Amber 图片',
+      desc: '允许云端查询和读取 Amber 中已保存的图片',
+      checked: this.mailboxConsent.mediaBridge,
+      isLast: this.onlineDevices.length === 0,
+      onToggle: (): void => { this.toggleMailboxConsent('mediaBridge'); },
+    })
+    if (this.onlineDevices.length > 0) {
+      ForEach(this.onlineDevices, (dev: DeviceCapabilitiesSnapshot, idx: number): void => {
+        NavRow({
+          label: `${dev.deviceName} (${dev.platform})`,
+          valueText: dev.online === false ? '离线' : '在线',
+          desc: dev.tools.length > 0 ? `已开放 ${dev.tools.length} 项能力` : '未开放远程能力',
+          showChevron: false,
+          isLast: idx === this.onlineDevices.length - 1,
+        })
+      }, (dev: DeviceCapabilitiesSnapshot): string => `${dev.deviceId}-${dev.tools.join(',')}-${dev.online}`)
+    }
+  }
+
+  @Builder
+  MailboxConsentSection(): void {
+    PlainSection({ label: '跨端协作授权' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.MailboxConsentCard(); } })
+      .margin({ left: 16, right: 16 })
+    FooterNote({ text: '默认全部关闭；仅在开启后且应用位于前台时响应云端请求。' })
+  }
+
+  @Builder
+  DropItemMenu(item: AmberRelayItemMeta): void {
+    Menu() {
+      MenuItem({ content: '删除接力内容' })
+        .onClick((): void => { this.removeDropItem(item); })
+    }
+  }
+
+  @Builder
+  AmberDropCard(): void {
+    NavRow({
+      label: this.dropSending ? '发送中…' : '发送本机剪贴板',
+      desc: '把当前复制的文字接力到其他已配对终端',
+      iconName: 'clipboard',
+      onRowClick: (): void => { this.sendLocalClipboardDrop(); },
+    })
+    NavRow({
+      label: this.dropSending ? '发送中…' : '发送图片到其他终端',
+      desc: '从相册选择一张图片通过 Amber Drop 发送',
+      iconName: 'hi_camera',
+      onRowClick: (): void => { this.sendPickedImageDrop(); },
+    })
+    NavRow({
+      label: this.dropSending ? '发送中…' : '发送文件到其他终端',
+      desc: '从文件中选取要接力的内容',
+      iconName: 'ph_file',
+      onRowClick: (): void => { this.sendPickedFileDrop(); },
+    })
+    NavRow({
+      label: '跨端收件箱',
+      valueText: this.dropLoading ? '刷新中…' : `${this.dropItems.length} 条`,
+      linkText: '刷新',
+      showChevron: false,
+      isLast: this.dropItems.length === 0,
+      onRowClick: (): void => { this.refreshDropInbox(); },
+    })
+    if (this.dropItems.length > 0) {
+      ForEach(this.dropItems.slice(0, 8), (item: AmberRelayItemMeta, idx: number): void => {
+        NavRow({
+          label: item.textPreview ?? item.filename ?? (item.kind === 'image' ? '收到一张图片' : '跨端内容'),
+          desc: `来自 ${item.sourceDeviceName} · ${formatCompactSize(item.byteSize)}`,
+          linkText: item.kind === 'clipboard' ? '复制' : '保存',
+          showChevron: false,
+          isLast: idx === Math.min(this.dropItems.length, 8) - 1,
+          onRowClick: (): void => { this.receiveDropItem(item); },
+        })
+          .bindContextMenu(this.DropItemMenu(item), ResponseType.LongPress)
+      }, (item: AmberRelayItemMeta): string => `${item.id}-${item.createdAtMs}`)
+    }
+  }
+
+  @Builder
+  AmberDropSection(): void {
+    PlainSection({ label: 'Amber Drop 跨端接力' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.AmberDropCard(); } })
+      .margin({ left: 16, right: 16 })
+    FooterNote({ text: '单条内容支持最大 8 MB，默认保留 15 分钟后自动清理。' })
+  }
+
+  @Builder
+  PendingApprovalsCard(): void {
+    NavRow({
+      label: '待处理的跨端确认',
+      valueText: this.approvalsLoading ? '刷新中…' : `${this.pendingApprovals.length} 项`,
+      linkText: '刷新',
+      showChevron: false,
+      isLast: this.pendingApprovals.length === 0,
+      onRowClick: (): void => { this.refreshPendingApprovals(); },
+    })
+    if (this.pendingApprovals.length > 0) {
+      ForEach(this.pendingApprovals.slice(0, 6), (item: PendingApprovalItem, idx: number): void => {
+        Column({ space: 8 }) {
+          Row({ space: 6 }) {
+            Text(`${pendingApprovalSourceLabel(item)} · ${item.kind === 'ask_user' ? '等你回答' : item.toolName}`)
+              .fontSize(13.5)
+              .fontFamily(FONT_SANS)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(INK)
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (item.highRisk || item.requiresLocalApproval) {
+              Text('高风险')
+                .fontSize(11)
+                .fontColor(ERROR)
+            }
+          }
+          .width('100%')
+
+          if ((item.question ?? item.detail).length > 0) {
+            Text(item.question ?? item.detail)
+              .fontSize(12)
+              .fontFamily(FONT_SANS)
+              .fontColor(INK2)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+
+          if (item.kind === 'ask_user') {
+            if (item.options !== undefined && item.options.length > 0) {
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(item.options, (opt: string): void => {
+                  Text(opt)
+                    .fontSize(12)
+                    .fontColor(this.accentColorStore)
+                    .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                    .margin({ right: 6, bottom: 6 })
+                    .borderRadius(999)
+                    .backgroundColor(SURFACE2)
+                    .border({ width: 0.75, color: LINE })
+                    .onClick((): void => { this.resolveApprovalFromSettings(item, 'answer', opt); })
+                }, (opt: string): string => `${item.id}-set-opt-${opt}`)
+              }
+              .width('100%')
+            } else {
+              Row({ space: 8 }) {
+                TextInput({ text: this.approvalAnswerId === item.id ? this.approvalAnswerDraft : '', placeholder: '输入简短回复' })
+                  .layoutWeight(1)
+                  .onChange((val: string): void => {
+                    this.approvalAnswerId = item.id;
+                    this.approvalAnswerDraft = val;
+                  })
+                Button(this.resolvingApprovalId === item.id ? '发送中…' : '回复')
+                  .enabled(this.resolvingApprovalId.length === 0
+                    && this.approvalAnswerId === item.id && this.approvalAnswerDraft.trim().length > 0)
+                  .onClick((): void => {
+                    if (this.approvalAnswerId !== item.id) return;
+                    const ans: string = this.approvalAnswerDraft.trim();
+                    if (ans.length === 0) return;
+                    this.resolveApprovalFromSettings(item, 'answer', ans);
+                  })
+              }
+              .width('100%')
+            }
+          } else {
+            Row({ space: 10 }) {
+              if (canApprovePendingRemotely(item)) {
+                BtnFill({
+                  label: this.resolvingApprovalId === item.id ? '处理中…' : '批准',
+                  onTap: (): void => { this.resolveApprovalFromSettings(item, 'approve'); },
+                })
+              } else {
+                Text('仅限发起设备确认')
+                  .fontSize(12)
+                  .fontColor(ERROR)
+                  .layoutWeight(1)
+              }
+              BtnGhost({
+                label: '拒绝',
+                onTap: (): void => { this.resolveApprovalFromSettings(item, 'deny'); },
+              })
+            }
+            .width('100%')
+          }
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 10, bottom: 12 })
+        .border({ width: { bottom: idx === Math.min(this.pendingApprovals.length, 6) - 1 ? 0 : 0.5 }, color: LINE })
+      }, (item: PendingApprovalItem): string =>
+        `${item.id}-${item.createdAtMs}-${item.slot}-${item.riskLevel}-${item.highRisk}-${item.requiresLocalApproval}`)
+    }
+  }
+
+  @Builder
+  PendingApprovalsSection(): void {
+    PlainSection({ label: '跨端待批收件箱' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.PendingApprovalsCard(); } })
+      .margin({ left: 16, right: 16 })
+    FooterNote({ text: '来自云端或 Mac 的普通确认可直接在这里处理；高风险操作仍需回到原设备确认。' })
+  }
+
+  @Builder
+  UnifiedSyncCard(): void {
+    ToggleRow({
+      label: '同步本机活跃状态',
+      desc: '仅同步前后台、电量与网络类型，帮助 Amber 优先把提醒送到你正在用的设备',
+      checked: this.deviceContextEnabled,
+      onToggle: (): void => { this.toggleDeviceContextReporting(); },
+    })
+    NavRow({
+      label: '待办、记忆、规则与人设',
+      desc: this.unifiedSyncText,
+      linkText: this.unifiedSyncing ? '同步中…' : '立即同步',
+      showChevron: false,
       isLast: true,
-      onToggle: (): void => { this.toggleCloudDialogue(); },
+      onRowClick: (): void => { this.triggerUnifiedSyncNow(); },
     })
   }
 
   @Builder
-  CloudDialogueSection(): void {
-    PlainSection({ label: '云主对话' })
-    CardGroup({ radius: 18, stroke: true, content: (): void => { this.CloudDialogueCard(); } })
+  UnifiedSyncSection(): void {
+    PlainSection({ label: '跨端同步与状态' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.UnifiedSyncCard(); } })
       .margin({ left: 16, right: 16 })
-    FooterNote({ text: '关闭时保持本地模型对话不变，不会自动迁移或隐式切换。' })
+    FooterNote({ text: '活跃状态仅包含设备状态。开启记忆同步后，记忆内容会随设置同步。' })
+  }
+
+  @Builder
+  RemotePeekAndHandoffCard(): void {
+    NavRow({
+      label: this.peekLoading ? '正在获取虚拟屏画面…' : '查看 Android 虚拟屏',
+      desc: '通过云端请求在线 Android 截取当前虚拟屏画面并预览',
+      iconName: 'hi_camera',
+      isLast: this.peekImage === undefined && this.incomingHandoff === null,
+      onRowClick: (): void => { this.triggerRemoteScreenPeek(); },
+    })
+    if (this.peekImage !== undefined) {
+      Column({ space: 8 }) {
+        Image(this.peekImage)
+          .width('100%')
+          .height(220)
+          .objectFit(ImageFit.Contain)
+          .borderRadius(12)
+          .backgroundColor(SURFACE2)
+        Row() {
+          Text(this.peekCaption || 'Android 虚拟屏画面')
+            .fontSize(12)
+            .fontColor(INK3)
+            .layoutWeight(1)
+          Text('收起预览')
+            .fontSize(12)
+            .fontColor(this.accentColorStore)
+            .onClick((): void => { this.clearScreenPeek(); })
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 6, bottom: 12 })
+    }
+    if (this.incomingHandoff !== null) {
+      NavRow({
+        label: `待接续：来自 ${this.incomingHandoff.sourceDeviceName}`,
+        desc: this.incomingHandoff.summary,
+        linkText: '忽略',
+        showChevron: false,
+        isLast: true,
+        onRowClick: (): void => {
+          if (this.incomingHandoff !== null) this.clearIncomingHandoff(this.incomingHandoff);
+        },
+      })
+    }
+  }
+
+  @Builder
+  RemotePeekAndHandoffSection(): void {
+    PlainSection({ label: '远程看屏与对话接力' })
+    CardGroup({ radius: 18, stroke: true, content: (): void => { this.RemotePeekAndHandoffCard(); } })
+      .margin({ left: 16, right: 16 })
+    FooterNote({ text: '在聊天页右上角菜单可随时把当前对话一键接力给其他设备。' })
   }
 
   @Builder
   ProactiveHeartbeatCard(): void {
     if (this.proactiveUnsupported) {
       NavRow({
-        label: '心跳与自动表情设置',
-        desc: '当前网关版本尚未提供心跳配置',
+        label: '定时巡检与自动表情',
+        desc: '当前终端版本暂未开放该选项',
         showChevron: false,
         isLast: true,
       })
     } else if (this.proactiveSummary === null) {
       NavRow({
-        label: this.proactiveLoading ? '正在读取心跳配置与用量…' : '点击读取心跳配置与用量',
+        label: this.proactiveLoading ? '正在读取巡检设置…' : '点击读取巡检设置',
         showChevron: false,
         isLast: true,
         onRowClick: (): void => { this.refreshProactiveSummary(); },
       })
     } else {
       NavRow({
-        label: '心跳检查间隔',
+        label: '巡检检查间隔',
         valueText: formatHeartbeatIntervalLabel(this.proactiveSummary.restraint.heartbeatIntervalMinutes),
-        desc: '30 分钟为推荐检查资格间隔；0 表示关闭，不会强制每半小时读取邮箱',
+        desc: '推荐 30 分钟；关闭后不再定时主动检查',
         linkText: this.proactiveLoading ? '刷新中…' : '刷新',
         showChevron: false,
         onRowClick: (): void => { this.refreshProactiveSummary(); },
@@ -777,7 +1670,6 @@ struct SettingMacGatewayPage {
               width: this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes ? 1 : 0.75,
               color: this.proactiveSummary?.restraint.heartbeatIntervalMinutes === minutes ? this.accentColorStore : LINE,
             })
-            .accessibilityText(`设置心跳间隔为 ${formatHeartbeatIntervalLabel(minutes)}`)
             .onClick((): void => {
               if (!this.proactiveSaving) this.selectHeartbeatPreset(minutes);
             })
@@ -787,26 +1679,25 @@ struct SettingMacGatewayPage {
       .padding({ left: 14, right: 14, top: 2, bottom: 6 })
 
       ToggleRow({
-        label: '静默时段',
-        desc: `${this.proactiveSummary.restraint.quietHoursStart}–${this.proactiveSummary.restraint.quietHoursEnd}（静默期不打扰）`,
+        label: '夜间静默时段',
+        desc: `${this.proactiveSummary.restraint.quietHoursStart}–${this.proactiveSummary.restraint.quietHoursEnd} 不主动打扰`,
         checked: this.proactiveSummary.restraint.quietHoursEnabled,
         onToggle: (): void => { if (!this.proactiveSaving) this.toggleQuietHours(); },
       })
 
       if (this.proactiveSummary.restraint.autoReactionsSupportedByServer) {
         ToggleRow({
-          label: 'Agent 自动气泡表情',
-          desc: '允许 Amber 在已结束的云端文字对话中回应表情',
+          label: '自动回应表情',
+          desc: '允许 Amber 在合适的对话里轻轻点个表情',
           checked: this.proactiveSummary.restraint.autoReactionsEnabled,
           onToggle: (): void => { if (!this.proactiveSaving) this.toggleAutoReactions(); },
         })
       }
 
-      // 低频高级参数默认折叠，保持主动任务首页简洁易读
       NavRow({
         label: '更多节制设置',
         valueText: this.proactiveAdvancedExpanded ? '收起' : `每日上限 ${this.proactiveSummary.restraint.heartbeatMaxDeliveriesPerDay} 次`,
-        desc: '自定义检查间隔、每日用量与额度上限',
+        desc: '自定义巡检频率与每日额度',
         showChevron: true,
         isLast: !this.proactiveAdvancedExpanded,
         onRowClick: (): void => {
@@ -827,45 +1718,31 @@ struct SettingMacGatewayPage {
         .width('100%')
         .padding({ left: 14, right: 14, top: 4, bottom: 8 })
 
-        NavRow({
-          label: '今日巡检用量',
-          valueText: `检查 ${this.proactiveSummary.restraint.heartbeatDigsToday}/${this.proactiveSummary.restraint.heartbeatMaxDigsPerDay}`,
-          desc: `Token ${this.proactiveSummary.restraint.heartbeatTokensUsedToday}/${this.proactiveSummary.restraint.heartbeatMaxTokensPerDay} · 会话补充 ${this.proactiveSummary.restraint.heartbeatDeliveriesToday}/${this.proactiveSummary.restraint.heartbeatMaxDeliveriesPerDay}`,
-          showChevron: false,
-        })
-
         Column({ space: 8 }) {
           Row({ space: 8 }) {
             Column({ space: 2 }) {
-              Text('检查上限 (0-48)').fontSize(11).fontColor(INK3)
-              TextInput({ text: this.maxDigsDraft })
-                .type(InputType.Number)
+              Text('检查上限').fontSize(11).fontColor(INK3)
+              TextInput({ text: this.maxDigsDraft }).type(InputType.Number)
                 .onChange((v: string): void => { this.maxDigsDraft = v; })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
             Column({ space: 2 }) {
               Text('Token 上限').fontSize(11).fontColor(INK3)
-              TextInput({ text: this.maxTokensDraft })
-                .type(InputType.Number)
+              TextInput({ text: this.maxTokensDraft }).type(InputType.Number)
                 .onChange((v: string): void => { this.maxTokensDraft = v; })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
             Column({ space: 2 }) {
-              Text('补充上限 (0-5)').fontSize(11).fontColor(INK3)
-              TextInput({ text: this.maxDeliveriesDraft })
-                .type(InputType.Number)
+              Text('提醒上限').fontSize(11).fontColor(INK3)
+              TextInput({ text: this.maxDeliveriesDraft }).type(InputType.Number)
                 .onChange((v: string): void => { this.maxDeliveriesDraft = v; })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }
           .width('100%')
 
           Row() {
-            Text(`时区 ${this.proactiveSummary.restraint.zoneId}${this.proactiveSummary.restraint.heartbeatLastCheckAtMs !== null ? ` · 上次检查 ${relativeTime(Math.floor(this.proactiveSummary.restraint.heartbeatLastCheckAtMs / 1000))}` : ''}`)
-              .fontSize(11)
-              .fontColor(INK3)
-              .layoutWeight(1)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(`今日已检查 ${this.proactiveSummary.restraint.heartbeatDigsToday}/${this.proactiveSummary.restraint.heartbeatMaxDigsPerDay}`)
+              .fontSize(11).fontColor(INK3).layoutWeight(1)
             Button(this.proactiveSaving ? '保存中…' : '保存上限')
               .enabled(!this.proactiveSaving)
               .onClick((): void => { this.saveHeartbeatDailyCaps(); })
@@ -881,19 +1758,18 @@ struct SettingMacGatewayPage {
 
   @Builder
   ProactiveHeartbeatSection(): void {
-    PlainSection({ label: '主动心跳与气泡表情' })
+    PlainSection({ label: '主动巡检与表情' })
     CardGroup({ radius: 18, stroke: true, content: (): void => { this.ProactiveHeartbeatCard(); } })
       .margin({ left: 16, right: 16 })
-    FooterNote({ text: '仅提交有变动的字段至云端 PATCH /v2/proactive/restraint，本地不会覆盖你在其他设备上修改过的其余项。' })
   }
 
   @Builder
   CloudConfigCard(): void {
     if (this.cloudConfigUnsupported) {
-      NavRow({ label: '云端配置同步', desc: '接口待接入（当前 Gateway 版本暂未开放 /v2/configuration）', showChevron: false, isLast: true })
+      NavRow({ label: '云端模型同步', desc: '当前终端版本暂未开放远程模型配置', showChevron: false, isLast: true })
     } else if (this.cloudConfig === null) {
       NavRow({
-        label: this.cloudConfigLoading ? '正在读取云端配置…' : '点击读取云端配置',
+        label: this.cloudConfigLoading ? '正在读取云端模型…' : '点击读取云端模型',
         showChevron: false,
         isLast: true,
         onRowClick: (): void => { this.refreshCloudConfig(); },
@@ -904,25 +1780,25 @@ struct SettingMacGatewayPage {
         valueText: this.cloudConfig.model.modelId.length > 0
           ? `${this.cloudConfig.model.provider} · ${this.cloudConfig.model.modelId}`
           : '未配置',
-        desc: `v${this.cloudConfig.revision} · Key ${this.cloudConfig.credentials.modelApiKey.configured ? '已配置' : '未配置'} · 搜索 ${this.cloudConfig.search.sources.join('/') || '默认'}`,
+        desc: `密钥 ${this.cloudConfig.credentials.modelApiKey.configured ? '已配置' : '未配置'}`,
         showChevron: false,
       })
       if (this.cloudConfig.model.provider === 'openai' || this.cloudConfig.model.provider === 'claude') {
         Row({ space: 10 }) {
-          TextInput({ text: this.cloudModelDraft, placeholder: '新模型 ID' })
+          TextInput({ text: this.cloudModelDraft, placeholder: '输入要切换的模型名' })
             .layoutWeight(1)
             .onChange((value: string): void => { this.cloudModelDraft = value; })
           Button('切换模型')
-            .enabled(!this.cloudImporting && this.cloudModelDraft.trim().length > 0 &&
-              this.cloudModelDraft.trim() !== this.cloudConfig?.model.modelId)
+            .enabled(!this.cloudImporting && this.cloudModelDraft.trim().length > 0
+              && this.cloudModelDraft.trim() !== this.cloudConfig?.model.modelId)
             .onClick((): void => { this.changeCloudModelId(); })
         }
         .padding({ left: 14, right: 14, bottom: 8 })
       }
       if (this.importKeyChanged) {
         NavRow({
-          label: '重新信任导入公钥',
-          desc: '云端导入公钥 kid 已变化，确认 Mac 安全后轻点重新固定',
+          label: '重新信任终端密钥',
+          desc: '检测到对方密钥已变更，确认安全后点此重新信任',
           danger: true,
           showChevron: false,
           onRowClick: (): void => { this.resetImportTrust(); },
@@ -930,16 +1806,16 @@ struct SettingMacGatewayPage {
       }
       if (this.localImportOptions.length === 0) {
         NavRow({
-          label: '暂无可导出的本机模型',
-          desc: '仅已启用、含 API Key 且地址为 HTTPS 的 OpenAI/Claude 模型支持单向 JWE 加密导入',
+          label: '暂无可同步的本机模型',
+          desc: '在「服务商」里配置 OpenAI 或 Claude 后可一键加密同步到云端',
           showChevron: false,
           isLast: true,
         })
       } else {
         ForEach(this.localImportOptions, (opt: LocalCloudImportOption, idx: number): void => {
           NavRow({
-            label: this.cloudImporting ? '加密导入中…' : `导入 · ${opt.label}`,
-            desc: opt.baseUrl.length > 0 ? opt.baseUrl : '协议默认地址（RSA-OAEP-256 + A256GCM）',
+            label: this.cloudImporting ? '同步中…' : `同步 · ${opt.label}`,
+            desc: opt.baseUrl.length > 0 ? opt.baseUrl : '默认服务地址',
             isLast: idx === this.localImportOptions.length - 1,
             onRowClick: (): void => { this.importLocalOptionToCloud(opt); },
           })
@@ -950,23 +1826,26 @@ struct SettingMacGatewayPage {
 
   @Builder
   CloudConfigSection(): void {
-    PlainSection({ label: '云端配置（JWE 单向加密导入）' })
+    PlainSection({ label: '云端模型同步' })
     CardGroup({ radius: 18, stroke: true, content: (): void => { this.CloudConfigCard(); } })
       .margin({ left: 16, right: 16 })
-    FooterNote({ text: '密钥仅在本机内存中以 RSA-OAEP-256 + A256GCM 封装后直传 Mac Gateway，不落盘、不回显。' })
+    FooterNote({ text: '密钥仅在内存加密后发送，不在本机或中途留存明文。' })
   }
 
   @Builder
   HealthCard(): void {
-    if (this.health()?.diskFreeBytes !== undefined) {
-      NavRow({ label: '磁盘剩余', valueText: formatBytes(this.health()?.diskFreeBytes ?? 0), showChevron: false })
+    if (this.macHealth()?.diskFreeBytes !== undefined) {
+      NavRow({ label: '磁盘剩余', valueText: formatBytes(this.macHealth()?.diskFreeBytes ?? 0), showChevron: false })
     }
-    if (this.health()?.batteryPercent !== undefined) {
-      NavRow({ label: '电量', showChevron: false,
-        valueText: `${this.health()?.batteryPercent}%${this.health()?.onBattery === true ? '' : ' · 接电源'}` })
+    if (this.macHealth()?.batteryPercent !== undefined) {
+      NavRow({
+        label: '电量',
+        showChevron: false,
+        valueText: `${this.macHealth()?.batteryPercent}%${this.macHealth()?.onBattery === true ? '' : ' · 接电源'}`,
+      })
     }
-    NavRow({ label: '内存压力', valueText: levelLabel(this.health()?.memoryPressure ?? ''), showChevron: false })
-    NavRow({ label: '温度', valueText: levelLabel(this.health()?.thermal ?? ''), showChevron: false, isLast: true })
+    NavRow({ label: '内存压力', valueText: levelLabel(this.macHealth()?.memoryPressure ?? ''), showChevron: false })
+    NavRow({ label: '温度', valueText: levelLabel(this.macHealth()?.thermal ?? ''), showChevron: false, isLast: true })
   }
 
   @Builder
@@ -978,80 +1857,86 @@ struct SettingMacGatewayPage {
 
   @Builder
   TasksCard(): void {
-    if (this.status?.synaraURL !== undefined) {
-      NavRow({ label: '在 Synara 中回复或确认', desc: '在浏览器中打开 Synara，处理其中的任务', iconName: 'hi_message',
-        onRowClick: (): void => { this.openSynara(this.status?.synaraURL ?? ''); } })
+    if (this.macStatus?.synaraURL !== undefined) {
+      NavRow({
+        label: '在浏览器中处理 Mac 任务',
+        desc: '打开远端任务页查看与确认',
+        iconName: 'hi_message',
+        onRowClick: (): void => { this.openSynara(this.macStatus?.synaraURL ?? ''); },
+      })
     }
-    if (this.sessions().length === 0) {
-      NavRow({ label: '暂无任务', desc: '在 Mac 上使用 Claude Code 或 Codex 后会出现在这里', showChevron: false, isLast: true })
+    if (this.macSessions().length === 0) {
+      NavRow({ label: '暂无 Mac 任务', desc: 'Mac 上运行中的会话会显示在这里', showChevron: false, isLast: true })
     } else {
-      // key 带 serverTime:每次刷新重建行,相对时间才会更新
-      ForEach(this.sessions(), (s: MacGatewaySession, i: number): void => {
-        ToggleRow({ label: s.subject, desc: this.taskDetail(s), checked: s.monitored, isLast: i === this.sessions().length - 1,
-          onToggle: (): void => { this.toggleTask(s); } })
-      }, (s: MacGatewaySession): string => `${s.key}-${s.monitored}-${s.state}-${s.updatedAt}-${this.status?.serverTime}`)
+      ForEach(this.macSessions(), (s: MacGatewaySession, i: number): void => {
+        ToggleRow({
+          label: s.subject,
+          desc: this.taskDetail(s),
+          checked: s.monitored,
+          isLast: i === this.macSessions().length - 1,
+          onToggle: (): void => { this.toggleTask(s); },
+        })
+      }, (s: MacGatewaySession): string => `${s.key}-${s.monitored}-${s.state}-${s.updatedAt}-${this.macStatus?.serverTime}`)
     }
   }
 
   @Builder
   TasksSection(): void {
-    PlainSection({ label: '任务' })
+    PlainSection({ label: 'Mac 活跃任务' })
     CardGroup({ radius: 18, stroke: true, content: (): void => { this.TasksCard(); } })
       .margin({ left: 16, right: 16 })
-    if (this.sessions().length > 0) {
-      FooterNote({ text: '关闭开关后，该任务不再推送。' })
-    }
-  }
-
-  @Builder
-  UnpairCard(): void {
-    NavRow({ label: this.busy ? '处理中…' : '取消配对', danger: true, showChevron: false, isLast: true,
-      onRowClick: (): void => { this.confirmUnpair(); } })
   }
 
   build(): void {
     Column() {
       // 主题纪元重挂载(勿拆):epoch 变化 → 整页子树销毁重建,全量重读令牌
       ForEach([this.themeEpoch], (_e: number): void => {
-      CenteredTitleBar({ title: 'Mac Gateway' })
-      if (!this.loaded) {
-        Text('加载中…').fontSize(META).fontColor(INK3).padding({ top: 40 })
-      } else {
-        Scroll() {
-          Column() {
-            if (this.notice.length > 0) {
-              Text(this.notice)
-                .fontSize(LABEL).lineHeight(TEXT_STYLES.meta.lineHeight).fontFamily(FONT_SANS)
-                .fontColor(this.noticeIsError ? ERROR : INK3)
-                .width('100%').padding({ left: 16, right: 16, top: 12 })
-            }
-            if (this.pending !== null) {
-              this.ConfirmSection()
-            } else if (this.connection !== null) {
-              this.MacSection()
-              this.CloudDialogueSection()
-              this.ProactiveHeartbeatSection()
-              this.CloudConfigSection()
-              if (this.health() !== undefined) {
-                this.HealthSection()
+        CenteredTitleBar({ title: 'Amber 多终端' })
+        if (!this.loaded) {
+          Text('加载中…').fontSize(META).fontColor(INK3).padding({ top: 40 })
+        } else {
+          Scroll() {
+            Column() {
+              if (this.notice.length > 0) {
+                Text(this.notice)
+                  .fontSize(LABEL).lineHeight(TEXT_STYLES.meta.lineHeight).fontFamily(FONT_SANS)
+                  .fontColor(this.noticeIsError ? ERROR : INK3)
+                  .width('100%').padding({ left: 16, right: 16, top: 12 })
               }
-              this.TasksSection()
-              CardGroup({ radius: 18, stroke: true, content: (): void => { this.UnpairCard(); } })
-              .margin({ left: 16, right: 16, top: 20 })
-            } else {
-              this.PairSection()
+              if (this.pending !== null) {
+                this.ConfirmSection()
+              } else {
+                this.DefaultHostSection()
+                this.MacSlotSection()
+                this.CloudSlotSection()
+                if (this.cloudConnection !== null) {
+                  this.MailboxConsentSection()
+                }
+                if (this.hasAnyPaired()) {
+                  this.PendingApprovalsSection()
+                  this.UnifiedSyncSection()
+                  this.RemotePeekAndHandoffSection()
+                  this.AmberDropSection()
+                  this.ProactiveHeartbeatSection()
+                  this.CloudConfigSection()
+                }
+                if (this.macHealth() !== undefined) {
+                  this.HealthSection()
+                }
+                if (this.macConnection !== null) {
+                  this.TasksSection()
+                }
+              }
+              PageSpacer()
             }
-            PageSpacer()
+            .width('100%')
           }
-          .width('100%')
+          .align(Alignment.TopStart)
+          .layoutWeight(1)
         }
-        .align(Alignment.TopStart)
-        .layoutWeight(1)
-      }
-    
       }, (e: number): string => `theme-${e}`)
-}
-      .opacity(this.themeEpoch >= 0 ? 1 : 1)
+    }
+    .opacity(this.themeEpoch >= 0 ? 1 : 1)
     .width('100%').height('100%').backgroundColor(BG)
   }
 }
@@ -1067,6 +1952,12 @@ const relativeTime = (secondsSince1970: number): string => {
 const errorKind = (e: Error): string => e instanceof MacGatewayError ? (e as MacGatewayError).kind : '';
 
 const formatBytes = (bytes: number): string => `${(bytes / 1e9).toFixed(1)} GB`;
+
+const formatCompactSize = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
 
 const levelLabel = (level: string): string => {
   if (level === 'normal' || level === 'nominal') return '正常';

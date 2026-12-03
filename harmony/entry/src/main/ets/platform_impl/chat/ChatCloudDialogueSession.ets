@@ -2,7 +2,10 @@ import type {
   Conversation, MessageNode, UIMessage, UIMessagePart, KeyValueStore, JsonObject,
   MacDecisionTrustContext, CloudDialogueCardModel, CloudConfigViewDto, CloudExecutionTarget,
   MessageOriginRef, MessageReplyTo, MessageReactions, MessageReactionActor,
-  CloudDialogueFeatureSupport, CloudDialogueReplyRefInput, CloudDialogueReactionResult,
+  CloudDialogueFeatureSupport, CloudDialogueAttachmentInput,
+  AmberRelayCreateRequest, AmberRelayItemMeta,
+  RemoteGatewaySlot, ActiveDialogueHost, DualSlotGatewayConfig,
+  CloudDialogueReplyRefInput, CloudDialogueReactionResult,
   ComposerReplyDraft, FoldedReactionEntry, CloudProactiveCardItem,
 } from '@amber/chat-domain';
 import { deriveNoteTitleFromBody } from '@amber/chat-domain';
@@ -14,9 +17,12 @@ import {
   DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
   LOCAL_ORIGIN_LEDGER_ID,
   PROACTIVE_REACTION_WITHDRAW_NOTICE,
+  MAX_DIALOGUE_ATTACHMENTS, AMBER_RELAY_MAX_TTL_SECONDS,
   isKnownCloudDialogueEventKind, isRemoteApprovalForbidden,
   isStopTooLate, isOutcomeUnknown,
   normalizeCloudDialogueReceipt,
+  normalizeDialogueAttachmentInput,
+  nextCycledDialogueHost, primaryRemoteConnection, sameGatewaySlotPairing,
   extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
   updateCloudDialogueCardStatus, buildCloudDialogueCardMetadata, readCloudDialogueCardFromMetadata,
   buildProactiveSignalMetadata,
@@ -29,8 +35,9 @@ import {
 } from '@amber/chat-domain';
 import {
   MacGatewayClient, MacGatewayError, describeMacGatewayError, sameApprovalPairing,
-  CLOUD_DIALOGUE_ENABLED_KEY, CLOUD_DIALOGUE_STATE_KEY,
+  CLOUD_DIALOGUE_STATE_KEY,
   isValidCloudRequestId, validateCloudDialogueText,
+  loadDualSlotGateways, setActiveDialogueHost, clearRevokedGatewayPairing, dialogueStateKeyForGateway,
   type CloudDialogueClientLike,
   type MacGatewayConnection, type CloudDialogueInputState,
   type CloudDialogueReceipt, type CloudDialogueEvent, type CloudDialogueEventsPage,
@@ -41,7 +48,6 @@ import type {
 
 export type { CloudDialogueClientLike } from '../MacGatewayClient.ets';
 
-const CONNECTION_KEY: string = 'mac_gateway_connection_v1';
 const POLL_INTERVAL_MS: number = 1000;
 const MAX_SEEN_EVENT_IDS: number = 500;
 const MAX_STORED_INPUTS: number = 60;
@@ -63,6 +69,7 @@ export interface CloudDialogueInputRecord {
   conversationId?: string;
   causedByInputId?: string;
   causedByRequestId?: string;
+  hasAttachments?: boolean;
   updatedAt: number;
 }
 
@@ -92,7 +99,30 @@ export interface CloudDialoguePendingRetry {
   requestId: string;
   conversationId: string;
   replyKey?: string;
+  attachments?: CloudDialogueAttachmentInput[];
+  preparedAttachments?: CloudDialogueAttachmentInput[];
 }
+
+interface OneOffDialogue {
+  connection: MacGatewayConnection;
+  client: CloudDialogueClientLike;
+  conversationId: string;
+  receipt: CloudDialogueReceipt;
+  cursor: number;
+  retryAfterMs: number;
+}
+
+const sameAttachments = (
+  previous: CloudDialogueAttachmentInput[] | undefined,
+  next: CloudDialogueAttachmentInput[] | undefined,
+): boolean => {
+  if (previous === undefined || next === undefined) return previous === next;
+  return previous.length === next.length && previous.every((item: CloudDialogueAttachmentInput, i: number): boolean => {
+    const other: CloudDialogueAttachmentInput = next[i];
+    return item.relayId === other.relayId && item.dataBase64 === other.dataBase64
+      && item.mimeType === other.mimeType && item.filename === other.filename && item.caption === other.caption;
+  });
+};
 
 export interface SetMessageReactionOutcome {
   ok: boolean;
@@ -201,7 +231,12 @@ const formatUserCloudMessageText = (
 export class ChatCloudDialogueSession {
   enabled: boolean = false;
   paired: boolean = false;
+  macPaired: boolean = false;
+  cloudPaired: boolean = false;
+  activeHost: ActiveDialogueHost = 'local';
   gatewayName: string = '';
+  macGatewayName: string = '';
+  cloudGatewayName: string = '';
   submitting: boolean = false;
   switchingMode: boolean = false;
   cursor: number = 0;
@@ -225,6 +260,7 @@ export class ChatCloudDialogueSession {
     negotiated: false,
     replyRef: false,
     reaction: false,
+    attachments: false,
     raw: [],
   };
   foldedReactions: FoldedReactionEntry[] = [];
@@ -233,6 +269,8 @@ export class ChatCloudDialogueSession {
 
   private ports: ChatCloudDialoguePorts | null = null;
   private connection: MacGatewayConnection | null = null;
+  private macConnection: MacGatewayConnection | null = null;
+  private cloudConnection: MacGatewayConnection | null = null;
   private seenEventIds: string[] = [];
   private conversationCursors: DialogueCursor[] = [];
   private persistTail: Promise<void> = Promise.resolve();
@@ -243,6 +281,9 @@ export class ChatCloudDialogueSession {
   private pendingRetry: CloudDialoguePendingRetry | null = null;
   private pollTimer: number = -1;
   private pollInFlight: boolean = false;
+  private configRevision: number = 0;
+  private oneOffDialogues: OneOffDialogue[] = [];
+  private oneOffPollInFlight: boolean = false;
   private pageAlive: boolean = false;
   private pageVisible: boolean = false;
   private unsubLocalRunner: (() => void) | null = null;
@@ -271,6 +312,8 @@ export class ChatCloudDialogueSession {
     this.pageVisible = false;
     this.pageAlive = false;
     this.stopPolling();
+    this.configRevision++;
+    this.oneOffDialogues = [];
     if (this.unsubLocalRunner !== null) {
       this.unsubLocalRunner();
       this.unsubLocalRunner = null;
@@ -313,6 +356,18 @@ export class ChatCloudDialogueSession {
     return this.supportedFeatures.reaction;
   }
 
+  supportsCloudAttachments(): boolean {
+    return this.supportedFeatures.attachments === true;
+  }
+
+  connectionForSlot(slot: RemoteGatewaySlot): MacGatewayConnection | null {
+    return slot === 'cloud' ? this.cloudConnection : this.macConnection;
+  }
+
+  isSlotPaired(slot: RemoteGatewaySlot): boolean {
+    return this.connectionForSlot(slot) !== null;
+  }
+
   canQuoteMessageInCurrentMode(message: UIMessage): boolean {
     if (!this.isActiveMode()) return true;
     if (!this.supportsCloudReplyRef()) return false;
@@ -342,14 +397,18 @@ export class ChatCloudDialogueSession {
 
   private absorbSupportedFeatures(features: CloudDialogueFeatureSupport | undefined): void {
     if (features === undefined) return;
+    const nextAttach: boolean = features.attachments === true;
+    const curAttach: boolean = this.supportedFeatures.attachments === true;
     if (features.negotiated !== this.supportedFeatures.negotiated
       || features.replyRef !== this.supportedFeatures.replyRef
       || features.reaction !== this.supportedFeatures.reaction
+      || nextAttach !== curAttach
       || features.raw.join(',') !== this.supportedFeatures.raw.join(',')) {
       this.supportedFeatures = {
         negotiated: features.negotiated,
         replyRef: features.replyRef,
         reaction: features.reaction,
+        attachments: nextAttach,
         raw: features.raw.slice(),
       };
       this.uiTick++;
@@ -360,8 +419,17 @@ export class ChatCloudDialogueSession {
     return this.connection;
   }
 
+  effectiveDialogueHost(): ActiveDialogueHost {
+    return this.isActiveMode() ? this.activeHost : 'local';
+  }
+
+  private isCurrentPairing(conn: MacGatewayConnection): boolean {
+    return conn.slot === this.connection?.slot && sameGatewaySlotPairing(this.connection, conn);
+  }
+
   activeExecutionTarget(): CloudExecutionTarget {
     if (!this.isActiveMode()) return 'local';
+    if (this.activeHost === 'mac') return 'mac';
     const target: CloudDialogueTaskRecord | null = this.followupTargetTask();
     if (target !== null && isMacExecutorKind(target.executorKind)) return 'mac';
     return 'cloud';
@@ -392,14 +460,16 @@ export class ChatCloudDialogueSession {
     this.uiTick++;
     try {
       const view: CloudConfigViewDto = await cli.fetchCloudConfiguration();
-      if (this.connection !== conn) return;
+      if (!this.isCurrentPairing(conn)) return;
       this.cloudConfig = view;
       this.cloudConfigUnsupported = false;
       this.cloudConfigError = '';
     } catch (e) {
-      if (this.connection !== conn) return;
+      if (!this.isCurrentPairing(conn)) return;
       const err: Error = e as Error;
-      if (err instanceof MacGatewayError && err.statusCode === 404) {
+      if (err instanceof MacGatewayError && err.kind === 'unauthorized') {
+        await this.handleGatewayError(err, conn);
+      } else if (err instanceof MacGatewayError && err.statusCode === 404) {
         this.cloudConfig = null;
         this.cloudConfigUnsupported = true;
         this.cloudConfigError = '';
@@ -407,7 +477,7 @@ export class ChatCloudDialogueSession {
         this.cloudConfigError = describeMacGatewayError(err);
       }
     } finally {
-      if (this.connection === conn) {
+      if (this.isCurrentPairing(conn)) {
         this.cloudConfigLoading = false;
         this.uiTick++;
       }
@@ -425,7 +495,10 @@ export class ChatCloudDialogueSession {
   }
 
   modeHeaderLabel(): string {
-    if (this.isActiveMode()) return `云主对话 · ${this.gatewayName}`;
+    if (this.isActiveMode()) {
+      const prefix: string = this.activeHost === 'mac' ? 'Mac 对话' : '云端对话';
+      return `${prefix} · ${this.gatewayName}`;
+    }
     const runner: ConversationTaskRunner | null = this.localRunner();
     const convId: string = this.ports?.currentConversation()?.id ?? '';
     if (runner === null || convId.length === 0) return '本地异步执行';
@@ -547,13 +620,14 @@ export class ChatCloudDialogueSession {
     }
   }
 
-  async setCloudModeEnabled(enabled: boolean): Promise<void> {
+  async setActiveHost(host: ActiveDialogueHost): Promise<void> {
     if (this.ports === null || this.switchingMode) return;
-    if (enabled && !this.paired) return;
+    if (host === 'mac' && !this.macPaired) return;
+    if (host === 'cloud' && !this.cloudPaired) return;
     this.switchingMode = true;
     this.clearFollowupTarget();
     try {
-      await this.ports.kvStore.put(CLOUD_DIALOGUE_ENABLED_KEY, enabled ? 'true' : 'false');
+      await setActiveDialogueHost(host, this.ports.kvStore);
       await this.refreshConfigAndStart();
     } catch (error) {
       this.ports.error((error as Error).message);
@@ -562,44 +636,67 @@ export class ChatCloudDialogueSession {
     }
   }
 
+  async cycleActiveHost(): Promise<void> {
+    const next: ActiveDialogueHost = nextCycledDialogueHost(this.activeHost, this.macPaired, this.cloudPaired);
+    await this.setActiveHost(next);
+  }
+
+  async setCloudModeEnabled(enabled: boolean): Promise<void> {
+    if (!enabled) {
+      await this.setActiveHost('local');
+      return;
+    }
+    if (this.cloudPaired) {
+      await this.setActiveHost('cloud');
+    } else if (this.macPaired) {
+      await this.setActiveHost('mac');
+    }
+  }
+
   async refreshConfigAndStart(): Promise<void> {
     if (this.ports === null) return;
+    const revision: number = ++this.configRevision;
     try {
-      const rawConn: string | null = await this.ports.kvStore.get(CONNECTION_KEY);
-      const rawEnabled: string | null = await this.ports.kvStore.get(CLOUD_DIALOGUE_ENABLED_KEY);
-      let parsedConn: MacGatewayConnection | null = null;
-      if (rawConn !== null && rawConn.length > 0) {
-        try {
-          parsedConn = JSON.parse(rawConn) as MacGatewayConnection;
-        } catch (_e) {
-          parsedConn = null;
-        }
+      const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(this.ports.kvStore);
+      const nextMac: MacGatewayConnection | null = cfg.mac;
+      const nextCloud: MacGatewayConnection | null = cfg.cloud;
+      const nextHost: ActiveDialogueHost = cfg.activeHost;
+      const activeConn: MacGatewayConnection | null = nextHost === 'mac'
+        ? nextMac
+        : (nextHost === 'cloud' ? nextCloud : primaryRemoteConnection(cfg));
+      const nextPaired: boolean = nextMac !== null || nextCloud !== null;
+      const nextEnabled: boolean = nextHost !== 'local' && activeConn !== null;
+      const changedPairing: boolean = activeConn !== null
+        ? !this.isCurrentPairing(activeConn)
+        : this.connection !== null;
+      let rawSlice: string | null = null;
+      if (changedPairing && activeConn !== null) {
+        const key: string = dialogueStateKeyForGateway(activeConn);
+        rawSlice = await this.ports.kvStore.get(key) ?? await this.ports.kvStore.get(CLOUD_DIALOGUE_STATE_KEY);
       }
-      const nextPaired: boolean = parsedConn !== null;
-      const nextEnabled: boolean = nextPaired && rawEnabled === 'true';
-      const prevScope: string = this.scopeKey(this.connection);
-      const nextScope: string = this.scopeKey(parsedConn);
-      this.connection = parsedConn;
+      if (this.configRevision !== revision) return;
+      if (changedPairing) this.resetMemoryState();
+      this.macConnection = nextMac;
+      this.cloudConnection = nextCloud;
+      this.macPaired = nextMac !== null;
+      this.cloudPaired = nextCloud !== null;
+      this.macGatewayName = nextMac?.name ?? '';
+      this.cloudGatewayName = nextCloud?.name ?? '';
+      this.activeHost = nextEnabled ? nextHost : 'local';
+      this.connection = activeConn;
       this.paired = nextPaired;
-      this.gatewayName = parsedConn?.name ?? '';
+      this.gatewayName = activeConn?.name ?? '';
       this.enabled = nextEnabled;
-      if (parsedConn !== null && this.ports.onDialogueConnected !== undefined) {
-        this.ports.onDialogueConnected(parsedConn);
+      if (activeConn !== null && this.ports.onDialogueConnected !== undefined) {
+        this.ports.onDialogueConnected(activeConn);
       }
-      if (nextScope.length === 0) {
-        this.resetMemoryState();
-      } else if (prevScope !== nextScope) {
-        this.cloudConfig = null;
-        this.cloudConfigUnsupported = false;
-        this.cloudConfigError = '';
-        await this.restorePersistedSlice(nextScope);
-      }
+      if (changedPairing && activeConn !== null) this.restorePersistedSlice(this.scopeKey(activeConn), rawSlice);
       if (!nextEnabled) this.clearFollowupTarget();
       this.uiTick++;
       if (nextEnabled) {
         this.refreshCloudConfiguration(false).catch((): void => {});
       }
-      if (this.shouldPollCloud()) {
+      if (this.shouldPollCloud() || this.oneOffDialogues.length > 0) {
         this.ensurePolling();
         await this.pollOnce();
       } else {
@@ -615,19 +712,11 @@ export class ChatCloudDialogueSession {
     return `${conn.gatewayId}:${conn.deviceId}`;
   }
 
-  private async restorePersistedSlice(scopeKey: string): Promise<void> {
-    if (this.ports === null || scopeKey.length === 0) return;
-    const raw: string | null = await this.ports.kvStore.get(CLOUD_DIALOGUE_STATE_KEY);
-    if (raw === null || raw.length === 0) {
-      this.resetMemoryState();
-      return;
-    }
+  private restorePersistedSlice(scopeKey: string, raw: string | null): void {
+    if (raw === null || raw.length === 0) return;
     try {
       const slice: PersistedCloudDialogueSlice = JSON.parse(raw) as PersistedCloudDialogueSlice;
-      if (slice.scopeKey !== scopeKey) {
-        this.resetMemoryState();
-        return;
-      }
+      if (slice.scopeKey !== scopeKey) return;
       this.boundConversationId = typeof slice.boundConversationId === 'string' ? slice.boundConversationId : '';
       this.cursor = typeof slice.cursor === 'number' && slice.cursor >= 0 ? Math.floor(slice.cursor) : 0;
       this.conversationCursors = Array.isArray(slice.conversationCursors) ? slice.conversationCursors : [];
@@ -671,16 +760,16 @@ export class ChatCloudDialogueSession {
   }
 
   private persistSlice(checkpoint?: DialogueCheckpoint): Promise<void> {
-    const scope: string = this.scopeKey(this.connection);
+    const conn: MacGatewayConnection | null = this.connection;
     const write = this.persistTail.then(async (): Promise<void> => {
-      if (scope === this.scopeKey(this.connection)) await this.writeSlice(checkpoint);
+      if (conn !== null && this.isCurrentPairing(conn)) await this.writeSlice(conn, checkpoint);
     });
     this.persistTail = write.catch((): void => {});
     return write;
   }
 
-  private async writeSlice(checkpoint?: DialogueCheckpoint): Promise<void> {
-    if (this.ports === null || this.connection === null) return;
+  private async writeSlice(conn: MacGatewayConnection, checkpoint?: DialogueCheckpoint): Promise<void> {
+    if (this.ports === null) return;
     let cursors: DialogueCursor[] = this.conversationCursors;
     if (checkpoint !== undefined) {
       const position: DialogueCursor = { conversationId: checkpoint.conversationId, cursor: checkpoint.cursor,
@@ -688,7 +777,7 @@ export class ChatCloudDialogueSession {
       cursors = [...cursors.filter((item: DialogueCursor): boolean => item.conversationId !== position.conversationId), position];
     }
     const slice: PersistedCloudDialogueSlice = {
-      scopeKey: this.scopeKey(this.connection),
+      scopeKey: this.scopeKey(conn),
       boundConversationId: this.boundConversationId,
       cursor: checkpoint?.cursor ?? this.cursor,
       conversationCursors: cursors,
@@ -699,8 +788,8 @@ export class ChatCloudDialogueSession {
       proactiveCards: this.proactiveCards.slice(-MAX_STORED_PROACTIVE_CARDS),
       foldedReactions: this.foldedReactions,
     };
-    await this.ports.kvStore.put(CLOUD_DIALOGUE_STATE_KEY, JSON.stringify(slice));
-    if (checkpoint !== undefined && slice.scopeKey === this.scopeKey(this.connection)) {
+    await this.ports.kvStore.put(dialogueStateKeyForGateway(conn), JSON.stringify(slice));
+    if (checkpoint !== undefined && this.isCurrentPairing(conn)) {
       this.conversationCursors = cursors;
       this.cursor = checkpoint.cursor;
       this.seenEventIds = checkpoint.seenEventIds;
@@ -717,7 +806,8 @@ export class ChatCloudDialogueSession {
   }
 
   private ensurePolling(): void {
-    if (!this.pageAlive || !this.pageVisible || !this.shouldPollCloud() || this.pollTimer >= 0) return;
+    if (!this.pageAlive || !this.pageVisible || this.pollTimer >= 0
+      || (!this.shouldPollCloud() && this.oneOffDialogues.length === 0)) return;
     this.pollTimer = setInterval((): void => {
       this.pollOnce().catch((): void => {});
     }, POLL_INTERVAL_MS);
@@ -730,15 +820,81 @@ export class ChatCloudDialogueSession {
     }
   }
 
-  private client(): CloudDialogueClientLike {
-    const conn: MacGatewayConnection | null = this.connection;
-    if (conn === null) {
-      throw new MacGatewayError('unreachable', '未配对 Mac Gateway');
-    }
+  private clientForConnection(conn: MacGatewayConnection): CloudDialogueClientLike {
     if (this.ports !== null && this.ports.clientFactory !== undefined) {
       return this.ports.clientFactory(conn);
     }
     return MacGatewayClient.of(conn);
+  }
+
+  private client(): CloudDialogueClientLike {
+    const conn: MacGatewayConnection | null = this.connection;
+    if (conn === null) {
+      throw new MacGatewayError('unreachable', '未配对 Mac / 云端终端');
+    }
+    return this.clientForConnection(conn);
+  }
+
+  private normalizeAttachments(rawAttachments?: CloudDialogueAttachmentInput[]): CloudDialogueAttachmentInput[] | undefined {
+    if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return undefined;
+    if (rawAttachments.length > MAX_DIALOGUE_ATTACHMENTS) throw new Error('每条消息最多可发送 6 个附件');
+    return rawAttachments.map((raw: CloudDialogueAttachmentInput): CloudDialogueAttachmentInput => {
+      const item: CloudDialogueAttachmentInput | null = normalizeDialogueAttachmentInput(raw);
+      if (item === null) throw new Error('附件内容无效，请重新选择');
+      return item;
+    });
+  }
+
+  private async prepareAttachmentsForSend(
+    conn: MacGatewayConnection,
+    client: CloudDialogueClientLike,
+    conversationId: string,
+    requestId: string,
+    attachments?: CloudDialogueAttachmentInput[],
+  ): Promise<CloudDialogueAttachmentInput[] | undefined> {
+    if (attachments === undefined) return undefined;
+    const page: CloudDialogueEventsPage = await client.events(0, 1, conversationId);
+    if (page.supportedFeatures?.attachments !== true) {
+      throw new MacGatewayError('server', 'attachments_unsupported', 0, 'attachments_unsupported');
+    }
+    const matchingRetry: CloudDialoguePendingRetry | null =
+      this.pendingRetry?.requestId === requestId ? this.pendingRetry : null;
+    if (matchingRetry?.preparedAttachments !== undefined) return matchingRetry.preparedAttachments;
+    const out: CloudDialogueAttachmentInput[] = [];
+    for (const item of attachments) {
+      if (item.relayId === undefined && item.dataBase64 !== undefined) {
+        if (!conn.deviceId || client.createRelayItem === undefined) throw new Error('当前终端无法安全发送附件');
+        const isImage: boolean = item.mimeType.toLowerCase().startsWith('image/');
+        const relayReq: AmberRelayCreateRequest = {
+          kind: isImage ? 'image' : 'file',
+          mimeType: item.mimeType,
+          dataBase64: item.dataBase64,
+          targetDeviceId: conn.deviceId,
+          ttlSeconds: AMBER_RELAY_MAX_TTL_SECONDS,
+        };
+        if (item.filename !== undefined) relayReq.filename = item.filename;
+        const meta: AmberRelayItemMeta = await client.createRelayItem(relayReq);
+        const relayed: CloudDialogueAttachmentInput = {
+          relayId: meta.id,
+          mimeType: item.mimeType,
+        };
+        if (item.filename !== undefined) relayed.filename = item.filename;
+        if (item.caption !== undefined) relayed.caption = item.caption;
+        out.push(relayed);
+      } else {
+        out.push(item);
+      }
+    }
+    if (matchingRetry !== null) {
+      matchingRetry.preparedAttachments = out;
+    }
+    return out;
+  }
+
+  private attachmentDisplayText(text: string, attachments?: CloudDialogueAttachmentInput[]): string {
+    if (attachments === undefined) return text;
+    const label: string = `[附带 ${attachments.length} 个附件]`;
+    return text.length === 0 ? label : `${text}\n${label}`;
   }
 
   private resolveRequestId(
@@ -748,6 +904,7 @@ export class ChatCloudDialogueSession {
     conversationId: string,
     explicitId?: string,
     replyKey: string = '',
+    attachments?: CloudDialogueAttachmentInput[],
   ): string {
     if (explicitId !== undefined && explicitId.length > 0) return explicitId;
     const retry: CloudDialoguePendingRetry | null = this.pendingRetry;
@@ -756,7 +913,8 @@ export class ChatCloudDialogueSession {
       && retry.workItemId === workItemId
       && retry.text === text
       && retry.conversationId === conversationId
-      && (retry.replyKey ?? '') === replyKey) {
+      && (retry.replyKey ?? '') === replyKey
+      && sameAttachments(retry.attachments, attachments)) {
       return retry.requestId;
     }
     const prefix: string = kind === 'message' ? 'msg' : (kind === 'followup' ? 'inp' : 'stp');
@@ -768,6 +926,7 @@ export class ChatCloudDialogueSession {
       requestId: generated,
       conversationId: conversationId,
       replyKey: replyKey,
+      attachments,
     };
     return generated;
   }
@@ -783,23 +942,33 @@ export class ChatCloudDialogueSession {
    * - 若已选中补充目标任务（followupTargetWorkItemId）或使用显式前缀 `@task:<id> ` / `/followup <id> `，发送 `inputs`
    * - 否则作为新消息发送 `messages`（即使当前已有运行中云任务，也可直接提独立新问题 B）
    */
-  async submitComposerText(rawText: string, replyDraft: ComposerReplyDraft | null = null): Promise<boolean> {
+  async submitComposerText(
+    rawText: string,
+    replyDraft: ComposerReplyDraft | null = null,
+    attachments?: CloudDialogueAttachmentInput[],
+  ): Promise<boolean> {
     if (!this.isActiveMode() || this.ports === null) return false;
     const trimmed: string = rawText.trim();
-    const validationError: string | null = validateCloudDialogueText(trimmed);
-    if (validationError !== null) {
-      this.ports.error(validationError);
+    const hasAttachments: boolean = Array.isArray(attachments) && attachments.length > 0;
+    if (!hasAttachments) {
+      const validationError: string | null = validateCloudDialogueText(trimmed);
+      if (validationError !== null) {
+        this.ports.error(validationError);
+        return false;
+      }
+    } else if (trimmed.length > 24000) {
+      this.ports.error('消息长度超过上限（24000 字符）');
       return false;
     }
     const explicitFollowup = this.parseExplicitFollowupPrefix(trimmed);
     if (explicitFollowup !== null) {
-      return await this.submitFollowupInternal(explicitFollowup.workItemId, explicitFollowup.text, replyDraft);
+      return await this.submitFollowupInternal(explicitFollowup.workItemId, explicitFollowup.text, replyDraft, attachments);
     }
     const targetTask: CloudDialogueTaskRecord | null = this.followupTargetTask();
     if (targetTask !== null) {
-      return await this.submitFollowupInternal(targetTask.workItemId, trimmed, replyDraft);
+      return await this.submitFollowupInternal(targetTask.workItemId, trimmed, replyDraft, attachments);
     }
-    return await this.submitMessageInternal(trimmed, replyDraft);
+    return await this.submitMessageInternal(trimmed, replyDraft, attachments);
   }
 
   private parseExplicitFollowupPrefix(text: string): ExplicitFollowupTarget | null {
@@ -827,15 +996,13 @@ export class ChatCloudDialogueSession {
     return validation.cloudRef;
   }
 
-  private async clientForMessage(): Promise<CloudDialogueClientLike> {
-    const conn: MacGatewayConnection | null = this.connection;
+  private async clientForMessage(conn: MacGatewayConnection): Promise<CloudDialogueClientLike> {
     const enabled: boolean = this.enabled;
     await this.ports?.beforeCloudMessage?.();
-    if (this.scopeKey(conn) !== this.scopeKey(this.connection) || conn?.token !== this.connection?.token
-      || enabled !== this.enabled) {
+    if (!this.isCurrentPairing(conn) || enabled !== this.enabled) {
       throw new Error('云端连接已切换，请重新发送');
     }
-    return this.client();
+    return this.clientForConnection(conn);
   }
 
   async sendMessage(
@@ -843,22 +1010,172 @@ export class ChatCloudDialogueSession {
     explicitRequestId?: string,
     owner: string = '',
     replyDraft: ComposerReplyDraft | null = null,
+    attachments?: CloudDialogueAttachmentInput[],
   ): Promise<CloudDialogueReceipt> {
+    const conn: MacGatewayConnection | null = this.connection;
+    if (conn === null) throw new MacGatewayError('unreachable', '未配对远端终端');
+    const cleanAttachments: CloudDialogueAttachmentInput[] | undefined = this.normalizeAttachments(attachments);
     const trimmed: string = text.trim();
     const conversationId: string = this.resolveStableConversationId(owner);
     if (this.boundConversationId.length === 0 && conversationId.length > 0) this.boundConversationId = conversationId;
     const replyRef = this.cloudReplyRef(replyDraft, conversationId);
     const replyKey: string = replyRef !== undefined ? canonicalAnchorKey(replyRef) : '';
-    const reqId: string = this.resolveRequestId('message', '', trimmed, conversationId, explicitRequestId, replyKey);
-    const client: CloudDialogueClientLike = await this.clientForMessage();
-    const rawReceipt: CloudDialogueReceipt = await client.messages(reqId, trimmed, conversationId, replyRef);
+    const reqId: string = this.resolveRequestId('message', '', trimmed, conversationId, explicitRequestId, replyKey, cleanAttachments);
+    const client: CloudDialogueClientLike = await this.clientForMessage(conn);
+    const preparedAttachments: CloudDialogueAttachmentInput[] | undefined =
+      await this.prepareAttachmentsForSend(conn, client, conversationId, reqId, cleanAttachments);
+    if (!this.isCurrentPairing(conn)) throw new Error('对话终端已切换，请重新发送');
+    const rawReceipt: CloudDialogueReceipt = await client.messages(
+      reqId, trimmed, conversationId, replyRef, preparedAttachments,
+    );
     const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
+    if (!this.isCurrentPairing(conn)) {
+      await this.followOneOffDialogue(conn, client, conversationId, receipt, this.attachmentDisplayText(trimmed, preparedAttachments));
+      return receipt;
+    }
     this.absorbSupportedFeatures(receipt.supportedFeatures);
     this.clearPendingRetryIfMatched(reqId);
-    await this.recordInputReceipt('message', reqId, trimmed, '', receipt, conversationId);
+    const displayBody: string = this.attachmentDisplayText(trimmed, preparedAttachments);
+    await this.recordInputReceipt('message', reqId, displayBody, '', receipt, conversationId, conn, preparedAttachments !== undefined);
+    if (!this.isCurrentPairing(conn)) await this.followOneOffDialogue(conn, client, conversationId, receipt);
     this.ensurePolling();
     await this.pollOnce();
     return receipt;
+  }
+
+  /**
+   * 面向一通电话跨端调度等单次委派：向指定槽位（mac / cloud）直发消息，
+   * 绝不修改持久化 activeHost 默认宿主设置。
+   */
+  async sendMessageToSlot(
+    slot: RemoteGatewaySlot,
+    text: string,
+    explicitRequestId?: string,
+    owner: string = '',
+    replyDraft: ComposerReplyDraft | null = null,
+    attachments?: CloudDialogueAttachmentInput[],
+  ): Promise<CloudDialogueReceipt> {
+    const targetConn: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (targetConn === null) {
+      throw new MacGatewayError('unreachable', slot === 'cloud' ? '未配对云端终端' : '未配对 Mac 终端');
+    }
+    try {
+      if (this.isCurrentPairing(targetConn)) {
+        return await this.sendMessage(text, explicitRequestId, owner, replyDraft, attachments);
+      }
+      if (replyDraft !== null) throw new Error('请切到引用消息所在的终端后再发送');
+      const trimmed: string = text.trim();
+      const conversationId: string = this.resolveStableConversationId(owner);
+      const reqId: string = explicitRequestId || `msg-${Date.now()}-${newId().substring(0, 12)}`;
+      const client: CloudDialogueClientLike = this.clientForConnection(targetConn);
+      const cleanAttachments: CloudDialogueAttachmentInput[] | undefined = this.normalizeAttachments(attachments);
+      const prepared: CloudDialogueAttachmentInput[] | undefined =
+        await this.prepareAttachmentsForSend(targetConn, client, conversationId, reqId, cleanAttachments);
+      if (!sameGatewaySlotPairing(this.connectionForSlot(slot), targetConn)) {
+        throw new Error('目标终端连接已变更，请重新发起');
+      }
+      const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(
+        await client.messages(reqId, trimmed, conversationId, undefined, prepared),
+      );
+      await this.followOneOffDialogue(targetConn, client, conversationId, receipt);
+      return receipt;
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(String(e));
+      if (err instanceof MacGatewayError && err.kind === 'unauthorized') await this.handleGatewayError(err, targetConn);
+      throw err;
+    }
+  }
+
+  private async followOneOffDialogue(
+    connection: MacGatewayConnection,
+    client: CloudDialogueClientLike,
+    conversationId: string,
+    receipt: CloudDialogueReceipt,
+    acceptedText?: string,
+  ): Promise<void> {
+    const owner: string = receipt.conversationId || conversationId;
+    if (!this.pageAlive || owner.length === 0) return;
+    if (acceptedText !== undefined && receipt.eventId.length > 0) {
+      const ledger: string = receipt.originLedgerId || DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
+      const ref: MessageOriginRef = { conversationId: owner, originLedgerId: ledger, eventId: receipt.eventId };
+      await this.appendOrUpdateConversationMessage(owner, cloudBubbleId('input', ledger, receipt.eventId),
+        'user', acceptedText, null, connection.slot ?? 'cloud', ref, receipt.replyTo ?? undefined);
+    }
+    if (receipt.state === 'cancelled' || this.oneOffDialogues.some((pending: OneOffDialogue): boolean =>
+      pending.connection.slot === connection.slot && pending.receipt.requestId === receipt.requestId)) return;
+    const pending: OneOffDialogue = { connection, client, conversationId: owner, receipt, cursor: 0, retryAfterMs: 0 };
+    this.oneOffDialogues = [...this.oneOffDialogues, pending].slice(-MAX_STORED_TASKS);
+    this.ensurePolling();
+  }
+
+  private async pollOneOffDialogues(): Promise<void> {
+    if (this.oneOffPollInFlight || !this.pageVisible || this.oneOffDialogues.length === 0) return;
+    this.oneOffPollInFlight = true;
+    try {
+      await Promise.all(this.oneOffDialogues.map((pending: OneOffDialogue): Promise<void> => this.pollOneOffDialogue(pending)));
+    } finally {
+      this.oneOffPollInFlight = false;
+    }
+  }
+
+  private async pollOneOffDialogue(pending: OneOffDialogue): Promise<void> {
+    const conn: MacGatewayConnection = pending.connection;
+    const current = (): boolean => this.pageVisible && this.oneOffDialogues.includes(pending)
+      && conn.slot !== undefined && sameGatewaySlotPairing(this.connectionForSlot(conn.slot), conn);
+    const finish = (): void => {
+      this.oneOffDialogues = this.oneOffDialogues.filter((item: OneOffDialogue): boolean => item !== pending);
+    };
+    if (!current()) {
+      if (this.pageVisible) finish();
+      return;
+    }
+    if (Date.now() < pending.retryAfterMs) return;
+    try {
+      const owner: string = pending.conversationId;
+      if (pending.receipt.workItemIds.length === 0 && !pending.receipt.topicId) {
+        pending.receipt = normalizeCloudDialogueReceipt(await pending.client.receipts(pending.receipt.requestId, owner));
+        if (!current()) return;
+        if (pending.receipt.state === 'cancelled') {
+          finish();
+          return;
+        }
+      }
+      const page: CloudDialogueEventsPage = await pending.client.events(pending.cursor, 100, owner);
+      if (!current()) return;
+      let terminal: boolean = false;
+      for (const ev of sortCloudDialogueEventsAscending(page.items)) {
+        if (!current()) return;
+        if (ev.conversationId && ev.conversationId !== owner) continue;
+        const receipt: CloudDialogueReceipt = pending.receipt;
+        const matches: boolean = ev.causedByInputId || ev.causedByRequestId
+          ? ev.causedByInputId === receipt.eventId || ev.causedByRequestId === receipt.requestId
+          : (typeof ev.workItemId === 'string' && receipt.workItemIds.includes(ev.workItemId))
+            || (typeof ev.topicId === 'string' && ev.topicId.length > 0 && ev.topicId === receipt.topicId);
+        if (!matches) continue;
+        if (ev.kind === 'input_cancelled') terminal = true;
+        if (ev.kind !== 'assistant_reply' && ev.kind !== 'task_result') continue;
+        if (ev.kind === 'assistant_reply' && isUpfrontCloudAcknowledgement(ev)) continue;
+        const ledger: string = ev.originLedgerId || DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
+        const ref: MessageOriginRef = { conversationId: owner, originLedgerId: ledger, eventId: ev.id };
+        const kind: string = ev.kind === 'assistant_reply' ? 'reply' : 'result';
+        const body: string = ev.text || (ev.outcome === 'cancelled' ? '远端任务已取消' : '远端任务已结束');
+        await this.appendOrUpdateConversationMessage(owner, cloudBubbleId(kind, ledger, ev.id), 'assistant',
+          body, null, conn.slot ?? 'cloud', ref, ev.replyTo ?? undefined, undefined, ev.createdAtMs ?? undefined);
+        if (ev.kind === 'task_result' && (ev.outcome === 'completed' || ev.outcome === 'failed' || ev.outcome === 'cancelled')) {
+          terminal = true;
+        }
+      }
+      pending.cursor = Math.max(pending.cursor, page.nextCursor);
+      if (terminal) finish();
+    } catch (e) {
+      const error: Error = e as Error;
+      if (error instanceof MacGatewayError && error.kind === 'unauthorized') {
+        finish();
+        await this.handleGatewayError(error, conn);
+      } else {
+        pending.retryAfterMs = Date.now() + 5000;
+      }
+    }
   }
 
   async sendFollowup(
@@ -866,19 +1183,37 @@ export class ChatCloudDialogueSession {
     text: string,
     explicitRequestId?: string,
     replyDraft: ComposerReplyDraft | null = null,
+    attachments?: CloudDialogueAttachmentInput[],
   ): Promise<CloudDialogueReceipt> {
+    const conn: MacGatewayConnection | null = this.connection;
+    if (conn === null) throw new MacGatewayError('unreachable', '未配对远端终端');
+    const cleanAttachments: CloudDialogueAttachmentInput[] | undefined = this.normalizeAttachments(attachments);
     const trimmed: string = text.trim();
     const targetId: string = workItemId.trim();
     const conversationId: string = this.resolveStableConversationId(this.conversationIdForTask(targetId));
     const replyRef = this.cloudReplyRef(replyDraft, conversationId);
     const replyKey: string = replyRef !== undefined ? canonicalAnchorKey(replyRef) : '';
-    const reqId: string = this.resolveRequestId('followup', targetId, trimmed, conversationId, explicitRequestId, replyKey);
-    const client: CloudDialogueClientLike = await this.clientForMessage();
-    const rawReceipt: CloudDialogueReceipt = await client.inputs(targetId, reqId, trimmed, conversationId, replyRef);
+    const reqId: string = this.resolveRequestId('followup', targetId, trimmed, conversationId, explicitRequestId, replyKey, cleanAttachments);
+    const client: CloudDialogueClientLike = await this.clientForMessage(conn);
+    const preparedAttachments: CloudDialogueAttachmentInput[] | undefined =
+      await this.prepareAttachmentsForSend(conn, client, conversationId, reqId, cleanAttachments);
+    if (!this.isCurrentPairing(conn)) throw new Error('对话终端已切换，请重新发送');
+    const rawReceipt: CloudDialogueReceipt = await client.inputs(
+      targetId, reqId, trimmed, conversationId, replyRef, preparedAttachments,
+    );
     const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
+    if (!this.isCurrentPairing(conn)) {
+      await this.followOneOffDialogue(conn, client, conversationId, receipt, this.attachmentDisplayText(trimmed, preparedAttachments));
+      return receipt;
+    }
     this.absorbSupportedFeatures(receipt.supportedFeatures);
     this.clearPendingRetryIfMatched(reqId);
-    await this.recordInputReceipt('followup', reqId, trimmed, targetId, receipt, conversationId);
+    const displayBody: string = this.attachmentDisplayText(trimmed, preparedAttachments);
+    await this.recordInputReceipt('followup', reqId, displayBody, targetId, receipt, conversationId, conn, preparedAttachments !== undefined);
+    if (!this.isCurrentPairing(conn)) {
+      await this.followOneOffDialogue(conn, client, conversationId, receipt);
+      return receipt;
+    }
     if (this.followupTargetWorkItemId === targetId) {
       this.followupTargetWorkItemId = '';
     }
@@ -961,28 +1296,30 @@ export class ChatCloudDialogueSession {
 
   async stopCloudTask(workItemId: string, explicitRequestId?: string): Promise<CloudDialogueReceipt | null> {
     const targetId: string = workItemId.trim();
-    if (!this.paired || targetId.length === 0) return null;
+    const conn: MacGatewayConnection | null = this.connection;
+    if (!this.paired || conn === null || targetId.length === 0) return null;
     const conversationId: string = this.resolveStableConversationId(this.conversationIdForTask(targetId));
     const reqId: string = this.resolveRequestId('stop', targetId, '', conversationId, explicitRequestId);
     this.submitting = true;
     this.uiTick++;
     try {
-      const rawReceipt: CloudDialogueReceipt = await this.client().stop(targetId, reqId, conversationId);
+      const rawReceipt: CloudDialogueReceipt = await this.clientForConnection(conn).stop(targetId, reqId, conversationId);
       const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
+      if (!this.isCurrentPairing(conn)) return receipt;
       this.clearPendingRetryIfMatched(reqId);
       if (isStopTooLate(receipt)) {
         this.markTaskStopTooLate(targetId);
       } else {
         this.markTaskStopRequested(targetId);
       }
-      await this.recordInputReceipt('stop', reqId, '停止任务', targetId, receipt, conversationId);
+      await this.recordInputReceipt('stop', reqId, '停止任务', targetId, receipt, conversationId, conn);
       if (this.followupTargetWorkItemId === targetId) {
         this.followupTargetWorkItemId = '';
       }
       await this.pollOnce();
       return receipt;
     } catch (e) {
-      await this.handleGatewayError(e as Error);
+      await this.handleGatewayError(e as Error, conn);
       return null;
     } finally {
       this.submitting = false;
@@ -1014,7 +1351,8 @@ export class ChatCloudDialogueSession {
 
   async retryUnknownTask(workItemId: string): Promise<CloudDialogueReceipt | null> {
     const targetId: string = workItemId.trim();
-    if (!this.paired || targetId.length === 0) return null;
+    const conn: MacGatewayConnection | null = this.connection;
+    if (!this.paired || conn === null || targetId.length === 0) return null;
     const task = this.tasks.find((t: CloudDialogueTaskRecord): boolean => t.workItemId === targetId);
     if (task?.status !== 'unknown' || this.retryingTasks.has(targetId)) return null;
     const owner = this.conversationIdForTask(targetId, task.topicId);
@@ -1030,17 +1368,22 @@ export class ChatCloudDialogueSession {
       this.ports?.error('找不到原始请求，请在原对话中重新发送。');
       return null;
     }
+    if (source.hasAttachments === true) {
+      this.ports?.error('请重新选择附件，再从原对话发送。');
+      return null;
+    }
     this.retryingTasks.add(targetId);
     try {
       // Save the idempotency key before sending. A lost response can then be retried after restart.
       const requestId = task.retryRequestId ?? `retry-${newId()}`;
       task.retryRequestId = requestId;
       await this.persistSlice();
+      if (!this.isCurrentPairing(conn)) return null;
       const receipt = await this.sendMessage(source.text, requestId, owner);
-      await this.retireUnknownTask(targetId, 'failed');
+      if (this.isCurrentPairing(conn)) await this.retireUnknownTask(targetId, 'failed');
       return receipt;
     } catch (e) {
-      await this.handleGatewayError(e as Error);
+      await this.handleGatewayError(e as Error, conn);
       return null;
     } finally {
       this.retryingTasks.delete(targetId);
@@ -1100,7 +1443,9 @@ export class ChatCloudDialogueSession {
       this.ports?.error(CLOUD_LOCAL_APPROVAL_NOTICE);
       return false;
     }
-    const cl: CloudDialogueClientLike = this.client();
+    const conn: MacGatewayConnection | null = this.connection;
+    if (conn === null) return false;
+    const cl: CloudDialogueClientLike = this.clientForConnection(conn);
     if (cl.decide !== undefined && card.sessionKey.length > 0 && card.toolCallId.length > 0 && trustContext !== undefined) {
       try {
         await cl.decide(card.sessionKey, card.toolCallId, true, trustContext, canSendTrusted);
@@ -1109,13 +1454,14 @@ export class ChatCloudDialogueSession {
           await this.markSmartCardLocalOnlyBy403(card);
           return false;
         }
-        await this.handleGatewayError(e as Error);
+        await this.handleGatewayError(e as Error, conn);
         return false;
       }
     } else {
       this.ports?.error('请在任务中心打开对应的 Mac 待审批操作');
       return false;
     }
+    if (!this.isCurrentPairing(conn)) return false;
     const approved: CloudDialogueCardModel = updateCloudDialogueCardStatus(card, 'approved');
     await this.upsertSmartCardAndSyncMessage(approved);
     return true;
@@ -1135,7 +1481,9 @@ export class ChatCloudDialogueSession {
   async rejectSmartCard(cardId: string | CloudDialogueCardModel): Promise<boolean> {
     const card: CloudDialogueCardModel | null = this.findSmartCard(cardId);
     if (card === null || card.cardKind !== 'approval' || card.status !== 'pending') return false;
-    const cl: CloudDialogueClientLike = this.client();
+    const conn: MacGatewayConnection | null = this.connection;
+    if (conn === null) return false;
+    const cl: CloudDialogueClientLike = this.clientForConnection(conn);
     if (cl.decide !== undefined && card.sessionKey.length > 0 && card.toolCallId.length > 0) {
       const rejectTrust: MacDecisionTrustContext = {
         surface: 'app',
@@ -1146,13 +1494,14 @@ export class ChatCloudDialogueSession {
       try {
         await cl.decide(card.sessionKey, card.toolCallId, false, rejectTrust);
       } catch (e) {
-        await this.handleGatewayError(e as Error);
+        await this.handleGatewayError(e as Error, conn);
         return false;
       }
     } else {
       this.ports?.error('请在任务中心打开对应的 Mac 待审批操作');
       return false;
     }
+    if (!this.isCurrentPairing(conn)) return false;
     const rejected: CloudDialogueCardModel = updateCloudDialogueCardStatus(card, 'rejected');
     await this.upsertSmartCardAndSyncMessage(rejected);
     return true;
@@ -1174,14 +1523,19 @@ export class ChatCloudDialogueSession {
     return prompt;
   }
 
-  private async submitMessageInternal(text: string, replyDraft: ComposerReplyDraft | null = null): Promise<boolean> {
+  private async submitMessageInternal(
+    text: string,
+    replyDraft: ComposerReplyDraft | null = null,
+    attachments?: CloudDialogueAttachmentInput[],
+  ): Promise<boolean> {
+    const conn: MacGatewayConnection | null = this.connection;
     this.submitting = true;
     this.uiTick++;
     try {
-      await this.sendMessage(text, undefined, '', replyDraft);
+      await this.sendMessage(text, undefined, '', replyDraft, attachments);
       return true;
     } catch (e) {
-      await this.handleGatewayError(e as Error);
+      await this.handleGatewayError(e as Error, conn);
       return false;
     } finally {
       this.submitting = false;
@@ -1193,14 +1547,16 @@ export class ChatCloudDialogueSession {
     workItemId: string,
     text: string,
     replyDraft: ComposerReplyDraft | null = null,
+    attachments?: CloudDialogueAttachmentInput[],
   ): Promise<boolean> {
+    const conn: MacGatewayConnection | null = this.connection;
     this.submitting = true;
     this.uiTick++;
     try {
-      await this.sendFollowup(workItemId, text, undefined, replyDraft);
+      await this.sendFollowup(workItemId, text, undefined, replyDraft, attachments);
       return true;
     } catch (e) {
-      await this.handleGatewayError(e as Error);
+      await this.handleGatewayError(e as Error, conn);
       return false;
     } finally {
       this.submitting = false;
@@ -1215,6 +1571,8 @@ export class ChatCloudDialogueSession {
     explicitWorkItemId: string,
     receipt: CloudDialogueReceipt,
     conversationId: string = '',
+    source: MacGatewayConnection | null = this.connection,
+    hasAttachments: boolean = false,
   ): Promise<void> {
     const resolvedWorkItemId: string = explicitWorkItemId.length > 0
       ? explicitWorkItemId
@@ -1236,9 +1594,10 @@ export class ChatCloudDialogueSession {
       const replyTo: MessageReplyTo | undefined = receipt.replyTo ?? undefined;
       const folded: MessageReactions | undefined = projectFoldedReactionsForTarget(this.foldedReactions, originRef);
       await this.appendOrUpdateConversationMessage(
-        ownerId, messageId, 'user', display, null, 'cloud', originRef, replyTo, folded,
+        ownerId, messageId, 'user', display, null, source?.slot ?? 'cloud', originRef, replyTo, folded,
       );
     }
+    if (source === null || !this.isCurrentPairing(source)) return;
     const record: CloudDialogueInputRecord = {
       requestId: requestId,
       eventId: receipt.eventId,
@@ -1252,6 +1611,7 @@ export class ChatCloudDialogueSession {
       conversationId: ownerId,
       causedByInputId: receipt.causedByInputId ?? undefined,
       causedByRequestId: receipt.causedByRequestId ?? undefined,
+      hasAttachments,
       updatedAt: Date.now(),
     };
     if (existingIdx >= 0) {
@@ -1506,17 +1866,24 @@ export class ChatCloudDialogueSession {
   }
 
   async pollOnce(): Promise<void> {
-    if (!this.shouldPollCloud() || this.pollInFlight || this.ports === null) return;
+    const oneOff: Promise<void> = this.pollOneOffDialogues();
+    const conn: MacGatewayConnection | null = this.connection;
+    if (!this.shouldPollCloud() || this.pollInFlight || this.ports === null || conn === null) {
+      await oneOff;
+      if (!this.shouldPollCloud() && this.oneOffDialogues.length === 0) this.stopPolling();
+      return;
+    }
     this.pollInFlight = true;
+    const client: CloudDialogueClientLike = this.clientForConnection(conn);
     try {
-      await this.refreshPendingReceipts();
+      await this.refreshPendingReceipts(conn, client);
+      if (!this.isCurrentPairing(conn)) return;
       const convId: string = this.resolveStableConversationId();
       if (convId.length === 0 && this.isCurrentConversationSpecialistBot()) return;
-      const scope: string = this.scopeKey(this.connection);
       const saved = this.conversationCursors.find((c: DialogueCursor): boolean => c.conversationId === convId);
       const after: number = saved?.cursor ?? 0;
-      const page: CloudDialogueEventsPage = await this.client().events(after, 100, convId);
-      if (scope !== this.scopeKey(this.connection)) return;
+      const page: CloudDialogueEventsPage = await client.events(after, 100, convId);
+      if (!this.isCurrentPairing(conn)) return;
       this.absorbSupportedFeatures(page.supportedFeatures);
       if (typeof page.soulRevision === 'number' && this.connection !== null && this.ports.onSoulRevision !== undefined) {
         this.ports.onSoulRevision(page.soulRevision, this.connection);
@@ -1533,10 +1900,11 @@ export class ChatCloudDialogueSession {
         replayUntil = saved.replayUntil ?? after;
         if (replayAfter !== undefined) {
           // Rows previously filtered by the server can precede the text cursor. Process one history page per poll.
-          const archive = await this.client().events(replayAfter, 100, convId);
-          if (scope !== this.scopeKey(this.connection)) return;
+          const archive = await client.events(replayAfter, 100, convId);
+          if (!this.isCurrentPairing(conn)) return;
           for (const ev of sortCloudDialogueEventsAscending(archive.items)) {
             if (ev.seq <= replayUntil && ev.kind === 'message_reaction') await this.applyEvent(ev, false);
+            if (!this.isCurrentPairing(conn)) return;
           }
           replayAfter = archive.items.length < 100 || archive.nextCursor >= replayUntil ? undefined : archive.nextCursor;
         }
@@ -1554,6 +1922,7 @@ export class ChatCloudDialogueSession {
         });
         if (ev.id.length === 0 || seen.indexOf(key) < 0) {
           await this.applyEvent(ev, isLiveReactionPoll);
+          if (!this.isCurrentPairing(conn)) return;
           if (ev.id.length > 0) seen = [...seen, key].slice(-MAX_SEEN_EVENT_IDS);
         }
         cursor = Math.max(cursor, ev.seq);
@@ -1570,17 +1939,19 @@ export class ChatCloudDialogueSession {
       this.liveReactionConversation = convId;
       this.liveReactionAnimationArmed = page.items.length < 100;
     } catch (e) {
-      await this.handleGatewayError(e as Error);
+      await this.handleGatewayError(e as Error, conn);
     } finally {
       this.pollInFlight = false;
-      if (!this.shouldPollCloud()) this.stopPolling();
+      await oneOff;
+      if (!this.shouldPollCloud() && this.oneOffDialogues.length === 0) this.stopPolling();
     }
   }
 
-  private async refreshPendingReceipts(): Promise<void> {
+  private async refreshPendingReceipts(conn: MacGatewayConnection, client: CloudDialogueClientLike): Promise<void> {
     let changed: boolean = false;
     const now: number = Date.now();
     for (let i: number = 0; i < this.inputs.length; i++) {
+      if (!this.isCurrentPairing(conn)) return;
       const item: CloudDialogueInputRecord = this.inputs[i];
       const needsWorkItem: boolean = item.kind === 'message'
         && item.workItemId.length === 0
@@ -1590,7 +1961,8 @@ export class ChatCloudDialogueSession {
       if (!isValidCloudRequestId(item.requestId)) continue;
       try {
         const convId: string = this.resolveStableConversationId(item.conversationId ?? '');
-        const rawReceipt: CloudDialogueReceipt = await this.client().receipts(item.requestId, convId);
+        const rawReceipt: CloudDialogueReceipt = await client.receipts(item.requestId, convId);
+        if (!this.isCurrentPairing(conn)) return;
         const receipt: CloudDialogueReceipt = normalizeCloudDialogueReceipt(rawReceipt);
         const resolvedWid: string = item.workItemId.length > 0
           ? item.workItemId
@@ -1626,6 +1998,7 @@ export class ChatCloudDialogueSession {
             conversationId: resolvedConv.length > 0 ? resolvedConv : item.conversationId,
             causedByInputId: receipt.causedByInputId ?? item.causedByInputId,
             causedByRequestId: receipt.causedByRequestId ?? item.causedByRequestId,
+            hasAttachments: item.hasAttachments,
             updatedAt: Date.now(),
           };
           const nextInputs: CloudDialogueInputRecord[] = this.inputs.slice();
@@ -1640,11 +2013,12 @@ export class ChatCloudDialogueSession {
           }
           changed = true;
         }
-      } catch (_e) {
+      } catch (error) {
+        if (error instanceof MacGatewayError && error.kind === 'unauthorized') throw error;
         // 单条 receipt 查询失败不中断整体轮询
       }
     }
-    if (changed) {
+    if (changed && this.isCurrentPairing(conn)) {
       await this.persistSlice();
       this.uiTick++;
     }
@@ -1674,7 +2048,9 @@ export class ChatCloudDialogueSession {
 
     // 云端已锚定消息走 PUT /v2/dialogue/messages/{eventId}/reaction
     if (this.isActiveMode() && message.originRef !== undefined) {
-      const cli: CloudDialogueClientLike = this.client();
+      const conn: MacGatewayConnection | null = this.connection;
+      if (conn === null) return { ok: false };
+      const cli: CloudDialogueClientLike = this.clientForConnection(conn);
       if (cli.putMessageReaction === undefined) {
         this.ports.error('当前客户端未接入云端气泡表情接口');
         return { ok: false };
@@ -1694,6 +2070,7 @@ export class ChatCloudDialogueSession {
           baseSeq: baseSeq,
           emoji: effectiveEmoji,
         });
+        if (!this.isCurrentPairing(conn)) return { ok: false };
         const targetRef: MessageOriginRef = {
           conversationId: res.conversationId || ref.conversationId,
           originLedgerId: res.originLedgerId || ref.originLedgerId,
@@ -1721,7 +2098,7 @@ export class ChatCloudDialogueSession {
         this.uiTick++;
         return { ok: true, notice, conflict: res.conflict === true };
       } catch (e) {
-        await this.handleGatewayError(e as Error);
+        await this.handleGatewayError(e as Error, conn);
         return { ok: false };
       }
     }
@@ -2202,6 +2579,7 @@ export class ChatCloudDialogueSession {
       conversationId: cur.conversationId,
       causedByInputId: cur.causedByInputId,
       causedByRequestId: cur.causedByRequestId,
+      hasAttachments: cur.hasAttachments,
       updatedAt: Date.now(),
     };
     const nextInputs: CloudDialogueInputRecord[] = this.inputs.slice();
@@ -2426,22 +2804,20 @@ export class ChatCloudDialogueSession {
     }
   }
 
-  private async handleGatewayError(err: Error): Promise<void> {
+  private async handleGatewayError(err: Error | MacGatewayError, source: MacGatewayConnection | null): Promise<void> {
     if (this.ports === null) return;
-    const kind: string = err instanceof MacGatewayError ? (err as MacGatewayError).kind : '';
-    if (kind === 'unauthorized') {
-      this.stopPolling();
-      this.enabled = false;
-      this.paired = false;
-      this.connection = null;
-      this.followupTargetWorkItemId = '';
-      await this.ports.kvStore.delete(CONNECTION_KEY);
-      await this.ports.kvStore.delete(CLOUD_DIALOGUE_ENABLED_KEY);
-      await this.ports.kvStore.delete(CLOUD_DIALOGUE_STATE_KEY);
-      this.ports.error(describeMacGatewayError(err));
-      this.uiTick++;
-      return;
+    if (source !== null && err instanceof MacGatewayError && err.kind === 'unauthorized') {
+      await this.handleRejectedPairing(source);
+    }
+    if (err instanceof MacGatewayError && err.errorCode === 'attachment_relay_not_found') {
+      this.pendingRetry = null;
     }
     this.ports.error(describeMacGatewayError(err));
+  }
+
+  async handleRejectedPairing(source: MacGatewayConnection): Promise<void> {
+    if (this.ports === null) return;
+    await clearRevokedGatewayPairing(this.ports.kvStore, source);
+    await this.refreshConfigAndStart();
   }
 }
