@@ -139,10 +139,11 @@ export const applyToolApprovalToConversation = (
     const part: UIMessagePart | undefined = message?.parts[locator.partIndex];
     if (message === undefined || part === undefined || part.type !== 'tool') return conv;
     const located: UIMessagePartTool = part as UIMessagePartTool;
-    if (toolCallId.length > 0 && located.toolCallId !== toolCallId) return conv;
-  } else if (toolCallId.length === 0
-    || collectToolApprovalCandidates(conv, toolCallId).length !== 1) {
-    return conv;
+    if (!isToolPending(located) || (toolCallId.length > 0 && located.toolCallId !== toolCallId)) return conv;
+  } else {
+    if (toolCallId.length === 0) return conv;
+    const candidates: UIMessagePartTool[] = collectToolApprovalCandidates(conv, toolCallId);
+    if (candidates.length !== 1 || !isToolPending(candidates[0])) return conv;
   }
   const newState: ToolApprovalState = verdict.kind === 'answered'
     ? { type: 'answered', answer: verdict.answer }

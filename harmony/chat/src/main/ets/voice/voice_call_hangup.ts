@@ -29,6 +29,10 @@ export class VoiceCallHangup {
     this.completion = -1;
   }
 
+  isPending(generation: number): boolean {
+    return this.generation === generation;
+  }
+
   clear(): void {
     this.generation = -1;
     if (this.fallback !== -1) this.cancel(this.fallback);

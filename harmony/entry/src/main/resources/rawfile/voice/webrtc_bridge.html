@@ -17,6 +17,7 @@
       var localStream = null;
       var localTrack = null;
       var muted = false;
+      var peerGeneration = 0;
       var audioEl = document.getElementById('remoteAudio');
 
       function notify(eventObj) {
@@ -30,6 +31,7 @@
       }
 
       function closePeer() {
+        peerGeneration++;
         try {
           if (pc) {
             pc.oniceconnectionstatechange = null;
@@ -59,8 +61,10 @@
         } catch (_e4) {}
       }
 
-      async function createOffer(reqId) {
+      async function createOffer(reqId, initiallyMuted) {
         closePeer();
+        var generation = peerGeneration;
+        muted = Boolean(initiallyMuted);
         if (typeof RTCPeerConnection !== 'function') {
           notify({ type: 'offer_error', reqId: reqId, message: '当前设备 WebView 不支持 WebRTC（RTCPeerConnection 不可用）' });
           return;
@@ -70,8 +74,9 @@
           return;
         }
 
+        var stream;
         try {
-          localStream = await navigator.mediaDevices.getUserMedia({
+          stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               echoCancellation: true,
               noiseSuppression: true,
@@ -81,10 +86,16 @@
             video: false,
           });
         } catch (err) {
+          if (generation !== peerGeneration) return;
           var reason = err && err.message ? err.message : String(err);
           notify({ type: 'offer_error', reqId: reqId, message: '麦克风采集失败：' + reason });
           return;
         }
+        if (generation !== peerGeneration) {
+          stream.getTracks().forEach(function (track) { track.stop(); });
+          return;
+        }
+        localStream = stream;
 
         try {
           pc = new RTCPeerConnection({
@@ -136,7 +147,9 @@
             offerToReceiveAudio: true,
             offerToReceiveVideo: false,
           });
+          if (generation !== peerGeneration) return;
           await pc.setLocalDescription(offer);
+          if (generation !== peerGeneration) return;
 
           var sdp = (pc.localDescription && pc.localDescription.sdp) ? pc.localDescription.sdp : (offer.sdp || '');
           if (!sdp || sdp.indexOf('v=0') !== 0) {
@@ -144,6 +157,7 @@
           }
           notify({ type: 'offer_ok', reqId: reqId, sdp: sdp });
         } catch (err2) {
+          if (generation !== peerGeneration) return;
           closePeer();
           var msg = err2 && err2.message ? err2.message : String(err2);
           notify({ type: 'offer_error', reqId: reqId, message: 'WebRTC 初始化失败：' + msg });
@@ -171,10 +185,40 @@
         }
       }
 
+      function playSoftTone(kind) {
+        try {
+          var AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          var ctx = new AudioCtx();
+          setTimeout(function () {
+            try { ctx.close().catch(function () {}); } catch (_e) {}
+          }, 420);
+          if (ctx.state === 'suspended') ctx.resume().catch(function () {});
+          var now = ctx.currentTime;
+          var freqs = kind === 'reconnected' ? [523.25, 659.25] : [440, 392];
+          for (var i = 0; i < freqs.length; i++) {
+            var osc = ctx.createOscillator();
+            var gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freqs[i], now + i * 0.11);
+            gain.gain.setValueAtTime(0.0001, now + i * 0.11);
+            gain.gain.exponentialRampToValueAtTime(0.06, now + i * 0.11 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.10);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + i * 0.11);
+            osc.stop(now + i * 0.11 + 0.11);
+          }
+        } catch (_e2) {
+          // Graceful no-op if WebAudio is unavailable
+        }
+      }
+
       window.__amberRtc = {
         createOffer: createOffer,
         setRemoteAnswer: setRemoteAnswer,
         setMuted: setMuted,
+        playSoftTone: playSoftTone,
         close: closePeer,
       };
 

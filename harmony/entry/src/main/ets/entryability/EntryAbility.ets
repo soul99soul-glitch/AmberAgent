@@ -13,12 +13,9 @@ import { connection } from '@kit.NetworkKit';
 import BuildProfile from 'BuildProfile';
 import { getSkillManager, rescheduleCronTasksOnStartup, getChatKvStore, resetWorkspaceManager,
   interruptTerminalForBackground } from '../di/AppContainer.ets';
-import { loadDisplaySetting } from '@amber/chat-domain';
-import type { DisplaySetting } from '@amber/chat-domain';
-import { ACCENT, applyTheme, setAccentColor, BG } from '../design/tokens.ets';
+import { ACCENT, BG } from '../design/tokens.ets';
 import { DeepReadMotionPreferences } from '../platform_impl/DeepReadMotionPreferences.ets';
-import { themePackStore, applyCurrentTheme, resolveThemeDark } from '../design/theme_packs.ets';
-import type { ThemePack } from '../design/theme_packs.ets';
+import { themePackStore, applyCurrentTheme, resolvePreferredDark } from '../design/theme_packs.ets';
 import { registerAmberFonts, registerAmberFontsFor } from '../design/fonts.ets';
 import { syncMacGatewayPushTokenOnLaunch } from '../platform_impl/MacGatewayClient.ets';
 import { hydrateAgentSoulOnForeground, notifyAgentSoulNetworkRecovered } from '../platform_impl/AgentSoulSync.ets';
@@ -383,8 +380,10 @@ export default class EntryAbility extends UIAbility {
     };
     const kv = getChatKvStore();
     const hydrated = themePackStore.hydrate(kv);
-    const colorsReady = kv.get('ui_color_mode').then((mode: string | null): Promise<void> => {
-      const resolvedDark: boolean = mode === 'dark' || (mode !== 'light' && this.systemDarkMode);
+    const colorsReady = kv.get('ui_color_mode').catch((error: Error): null => {
+      hilog.error(DOMAIN, TAG, 'startup color mode failed: %{public}s', String(error));
+      return null;
+    }).then((mode: string | null): Promise<void> => {
       // D2-1:自选工作区目录 hydrate + 授权激活;完成后若目录非空,
       //   reset 可能已被竞态(cron 启动)用默认根创建的管理器单例
       hydrateWorkspaceCustomDir(kv)
@@ -393,33 +392,13 @@ export default class EntryAbility extends UIAbility {
           if (currentWorkspaceCustomDir().length > 0) resetWorkspaceManager();
         })
         .catch((): void => {});
-      // 主题包:先 hydrate(KV 选中包/导入库),再按包应用;applyCurrentTheme 内含 applyTheme 全套
-      const packReady: Promise<void> = hydrated.then((): void => {
-        const themeDark: boolean = resolveThemeDark(themePackStore.current(), resolvedDark);
-        applyCurrentTheme(themeDark);
-        AppStorage.setOrCreate<boolean>('darkMode', themeDark);
-        AppStorage.setOrCreate<string>('themePackId', themePackStore.current().id);
-        AppStorage.setOrCreate<boolean>('homeDotGrid', themePackStore.current().dotGrid);
-      }).catch((): void => {
-        applyTheme(resolvedDark);
+      return hydrated.then((): void => {
+        const preferredMode: string = mode === 'dark' || mode === 'light' ? mode : 'system';
+        AppStorage.setOrCreate<string>('uiColorMode', preferredMode);
+        applyCurrentTheme(resolvePreferredDark(preferredMode, this.systemDarkMode));
       });
-      AppStorage.setOrCreate<string>('uiColorMode', mode === 'dark' || mode === 'light' || mode === 'system' ? mode : 'system');
-      AppStorage.setOrCreate<boolean>('darkMode', resolvedDark);
-      return packReady;
     });
-    const displayReady = loadDisplaySetting(kv).catch((error: Error): null => {
-      hilog.error(DOMAIN, TAG, 'startup display preferences failed: %{public}s', String(error));
-      return null;
-    });
-    // Read display preferences in parallel, but restore the accent after the selected palette.
-    Promise.all([colorsReady, displayReady]).then((values): void => {
-      const s: DisplaySetting | null = values[1];
-      if (s === null) return;
-      const currentPack: ThemePack = themePackStore.current();
-      const accent: string = s.accentColor.length > 0 ? s.accentColor : ACCENT;
-      setAccentColor(accent, accent === currentPack.accent ? currentPack.accentInk : undefined);
-      AppStorage.setOrCreate<string>('accentColor', accent);
-    }).then(start, (error: Error): void => {
+    colorsReady.then(start, (error: Error): void => {
       hilog.error(DOMAIN, TAG, 'startup preferences failed: %{public}s', String(error));
       start();
     });
@@ -431,10 +410,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<boolean>('systemDarkMode', isDark);
     const mode: string = AppStorage.get<string>('uiColorMode') ?? 'system';
     if (mode === 'system') {
-      const themeDark: boolean = resolveThemeDark(themePackStore.current(), isDark);
-      applyCurrentTheme(themeDark);
-      AppStorage.setOrCreate<boolean>('darkMode', themeDark);
-      applyWindowTheme(themeDark);
+      applyWindowTheme(applyCurrentTheme(isDark));
     }
   }
 

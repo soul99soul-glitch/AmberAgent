@@ -1806,7 +1806,8 @@ export type {
   CodexRealtimeCreateCallRequestSpec, CodexRealtimeSidebandRequestSpec,
   CodexRealtimeCallCreationResult, CodexRealtimeTurnRole, CodexRealtimeContextAppendChannel,
   CodexRealtimeServerEvent,
-  BuildCreateCallRequestInput, CodexRealtimeHttpResponse, CodexRealtimeHttpTransport,
+  BuildCreateCallRequestInput, BuildCodexRealtimeInstructionsOptions,
+  CodexRealtimeHttpResponse, CodexRealtimeHttpTransport,
   CodexRealtimeWebSocketCallbacks, CodexRealtimeWebSocketConnection,
   CodexRealtimeWebSocketConnector, CodexRealtimeCredentialProvider,
   CodexRealtimeSignalingClientDeps,
@@ -1816,6 +1817,8 @@ export {
   VOICE_CALL_ID_METADATA_KEY, VOICE_CALL_KIND_METADATA_KEY,
   VOICE_CALL_DURATION_SEC_METADATA_KEY, VOICE_CALL_ENGINE_MODE_METADATA_KEY,
   VOICE_CALL_STARTED_AT_METADATA_KEY, VOICE_CALL_ENDED_AT_METADATA_KEY,
+  VOICE_CALL_RECAP_BULLETS_METADATA_KEY, VOICE_CALL_SAVED_TODOS_COUNT_METADATA_KEY,
+  VOICE_CALL_SAVED_MEMORIES_COUNT_METADATA_KEY,
   makeVoiceCallTranscriptMetadata, makeVoiceCallSummaryMetadata, makeVoiceCallSummaryText,
   tagVoiceCallTranscriptParts, readVoiceCallMeta,
   isVoiceCallTranscriptMessage, isVoiceCallSummaryMessage, isVoiceCallMessage,
@@ -1827,3 +1830,52 @@ export type {
   VoiceCallMessageKind, VoiceCallMessageMeta, VoiceCallSummaryMetaInput,
   VoiceCallTranscriptEntry, VoiceCallCardModel, VoiceCallTimelineProjection,
 } from './voice/voice_call_record.ts';
+
+export {
+  isVoiceApprovalHighRiskBlocked, collectPendingVoiceInteractions,
+  buildVoiceInteractionPrompt, buildVoiceInteractionSpokenLine,
+  resolveSpokenInteractionDecision, VoiceInteractionTracker,
+} from './voice/voice_interactive_decision.ts';
+export type {
+  PendingVoiceInteractionKind, PendingVoiceInteraction,
+  VoiceInteractionDecisionKind, VoiceInteractionDecision,
+} from './voice/voice_interactive_decision.ts';
+
+export {
+  VOICE_DUAL_TRACK_DEFAULT_MAX_CHARS,
+  buildVoiceDualTrackSummary, formatDelegationOutcomeForRealtime,
+} from './voice/voice_dual_track.ts';
+export type { VoiceDualTrackSummary } from './voice/voice_dual_track.ts';
+
+export {
+  VOICE_MILESTONE_MIN_INTERVAL_MS,
+  classifyInFlightDelegationIntent, classifyDelegationCreatedWhileBusy,
+  formatMilestoneContextHint, isVoiceHangupDelegation, isVoiceHangupUtterance, VoiceMilestoneAnnouncer,
+} from './voice/voice_delegation_router.ts';
+export type {
+  InFlightDelegationIntent, InFlightDelegationDecision,
+} from './voice/voice_delegation_router.ts';
+
+export {
+  detectRequestedVoiceHost, voiceHostDisplayName, resolveVoiceHostRoute,
+} from './voice/voice_host_router.ts';
+export type {
+  VoiceHostTarget, VoiceHostAvailability, VoiceHostRoutePlan,
+} from './voice/voice_host_router.ts';
+
+export {
+  VOICE_RECONNECT_BACKOFF_DELAYS_MS, VOICE_DEFAULT_MEMORY_BUDGET_CHARS,
+  VOICE_DEFAULT_RECENT_SUMMARY_BUDGET_CHARS, VOICE_DEFAULT_RECONNECT_DIGEST_BUDGET_CHARS,
+  isVoiceErrorReconnectable, VoiceReconnectPolicy,
+  formatVoiceMemoriesForPrompt, buildRecentConversationDigestForVoice,
+  buildReconnectTranscriptDigest,
+} from './voice/voice_reconnect.ts';
+export type { VoiceReconnectScheduleResult } from './voice/voice_reconnect.ts';
+
+export {
+  VOICE_RECAP_MAX_BULLETS, VOICE_RECAP_MAX_TODOS, VOICE_RECAP_MAX_FACTS,
+  extractVoiceCallRecap, deduplicateVoiceTodos, deduplicateVoiceFacts,
+} from './voice/voice_call_recap.ts';
+export type {
+  VoiceExtractedTodo, VoiceExtractedFact, VoiceCallRecapResult,
+} from './voice/voice_call_recap.ts';

@@ -28,12 +28,12 @@ import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import type {
   Conversation, MessageNode, UIMessage, UIMessagePart, UIMessagePartDocument, UIMessagePartImage,
   UIMessagePartMiniApp, Assistant, PendingUserMessage, PendingUserMessageMode, DisplaySetting,
-  MessageSearchHit, UIMessagePartTool, ToolApprovalVerdict, ToolApprovalPartLocator,
+  MessageSearchHit, UIMessagePartTool, ToolApprovalPartLocator,
   AgentTool, MessageChunk, OpenAIChatApi, AskedAnswers, ConversationCompact, ImageGuardSettings,
   VisionModelHealth, VisionProbeDeps, ProviderModel, ProviderSetting, SandboxActivityUiState,
   InteractiveTurnRunResult, ChatTimelineRow, SmartUiDocument, SmartUiDraftSource, SmartUiScalar,
   SmartUiStateValue, ChatEpisodeLedger, ChatEpisodeRecord, MessageReplyTo, ComposerReplyDraft, SpecialistBot,
-  VoiceCallCardModel,
+  VoiceCallCardModel, VoiceCallRecapResult, VoiceHostAvailability,
 } from '@amber/chat-domain';
 import {
   currentMessages, makeConversation, newId, seedConversationWithPresets, nodeCurrentMessage,
@@ -219,7 +219,15 @@ import {
 import {
   APP_STORAGE_AGENT_NOTES_EPOCH, getAgentNotesStore, hydrateAgentNotesStore,
 } from '../platform_impl/AgentNotesRuntime.ets';
-import { VoiceCallController } from '../platform_impl/voice/VoiceCallController.ets';
+import { VoiceCallController, type VoiceCallRecapPersistOutcome } from '../platform_impl/voice/VoiceCallController.ets';
+import {
+  loadVoiceCoreMemories,
+  pickVoiceImagesFromGallery,
+  takeVoicePhotoWithCamera,
+  readVoiceHostAvailability,
+  dispatchVoiceRemoteHostPrompt,
+  persistVoiceCallRecapItems,
+} from '../platform_impl/voice/VoiceCallHostWiring.ets';
 import { setVoiceCallPageVisible, startVisibleVoiceCall, voiceCallOwnedByAnotherPage } from '../platform_impl/voice/VoiceCallTools.ets';
 import { VoiceWebRtcBridgeHost } from '../platform_impl/voice/WebRtcAudioBridge.ets';
 import { VoiceCallTranscriptSheet } from '../components/voice/VoiceCallTranscriptSheet.ets';
@@ -736,7 +744,23 @@ struct ChatPage {
       currentConversation: (): Conversation | null => this.presentation.conversation,
       agentDisplayName: (): string => this.activeAgentDisplayName(),
       agentSoulMarkdown: (): string => this.agentRuntime.agentSoulMarkdown,
-      onSyncTimeline: (): void => { this.timeline.syncDataSource(); },
+      onSyncTimeline: (): void => { if (this.pageAlive) this.timeline.syncDataSource(); },
+      userNickname: (): string => this.presentation.userNickname,
+      loadCoreMemories: (messages: UIMessage[]): Promise<string[]> =>
+        loadVoiceCoreMemories(getChatKvStore(), messages),
+      onPickImageInCall: (): Promise<string[]> => pickVoiceImagesFromGallery(),
+      onTakePhotoInCall: (): Promise<string | null> =>
+        takeVoicePhotoWithCamera(getContext(this) as common.UIAbilityContext),
+      hostAvailability: (prompt: string): Promise<VoiceHostAvailability> =>
+        readVoiceHostAvailability(this.cloudDialogue, prompt),
+      dispatchRemoteHostMessage: (
+        conversationId: string, target: 'mac' | 'cloud', prompt: string, gatewayId?: string,
+      ): Promise<string> => dispatchVoiceRemoteHostPrompt(this.cloudDialogue, conversationId, target, prompt, gatewayId),
+      persistRecapTodosAndMemories: (
+        conversationId: string,
+        recap: VoiceCallRecapResult,
+      ): Promise<VoiceCallRecapPersistOutcome> =>
+        persistVoiceCallRecapItems(getChatKvStore(), conversationId, recap),
     });
     this.messageActions.start({
       repository: getChatRepository(), runService: getConversationRunService(), compactStore: getCompactStore(),

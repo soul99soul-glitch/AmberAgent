@@ -262,6 +262,61 @@ export struct VoiceCallTalkBar {
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
+
+          if (this.controller.hasVisualUploadSupport() && this.controller.phase !== 'connecting') {
+            Row({ space: 8 }) {
+              Row({ space: 5 }) {
+                if (this.controller.uploadingImage) {
+                  LoadingProgress()
+                    .width(13)
+                    .height(13)
+                    .color(this.accentColorStore)
+                } else {
+                  Icon({ name: 'hi_photos', iconSize: 14, color: INK2 })
+                }
+                Text(this.controller.uploadingImage ? '发送中…' : '选图给它看')
+                  .fontSize(12)
+                  .fontFamily(FONT_SANS)
+                  .fontColor(INK2)
+                  .maxLines(1)
+              }
+              .height(32)
+              .padding({ left: 11, right: 12 })
+              .borderRadius(999)
+              .backgroundColor(SURFACE2)
+              .border({ width: 0.75, color: LINE })
+              .alignItems(VerticalAlign.Center)
+              .enabled(!this.controller.uploadingImage)
+              .onClick((): void => {
+                this.controller.pickImageDuringCall().catch((): void => {});
+              })
+              .accessibilityText('通话中选图发送给助手查看')
+
+              Row({ space: 5 }) {
+                Icon({ name: 'hi_camera', iconSize: 14, color: INK2 })
+                Text('拍照给它看')
+                  .fontSize(12)
+                  .fontFamily(FONT_SANS)
+                  .fontColor(INK2)
+                  .maxLines(1)
+              }
+              .height(32)
+              .padding({ left: 11, right: 12 })
+              .borderRadius(999)
+              .backgroundColor(SURFACE2)
+              .border({ width: 0.75, color: LINE })
+              .alignItems(VerticalAlign.Center)
+              .enabled(!this.controller.uploadingImage)
+              .onClick((): void => {
+                this.controller.takePhotoDuringCall().catch((): void => {});
+              })
+              .accessibilityText('通话中拍照发送给助手查看')
+
+              Blank()
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
         }
         .width('100%')
         .padding({ left: 14, right: 10, top: 10, bottom: 10 })

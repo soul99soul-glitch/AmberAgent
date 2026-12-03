@@ -8,6 +8,7 @@ import type { UIMessage } from '../chat/message.ts';
 import { stripAssistantBubbleSplitMarkers } from '../chat/assistant_bubble_split.ts';
 import { VOICE_CALL_SPOKEN_STYLE_PROMPT } from './voice_call_state.ts';
 import { isVoiceCallSummaryMessage } from './voice_call_record.ts';
+import { formatVoiceMemoriesForPrompt, VOICE_DEFAULT_MEMORY_BUDGET_CHARS } from './voice_reconnect.ts';
 
 export const CODEX_REALTIME_DEFAULT_BASE_URL: string = 'https://chatgpt.com/backend-api/codex';
 export const CODEX_REALTIME_DEFAULT_MODEL: string = 'gpt-live-1.1-codex';
@@ -714,23 +715,75 @@ export const localizeCodexRealtimeServerError = (
 
 // ===== Prompt & Initial Context Builders =====
 
-export const buildCodexRealtimeInstructions = (agentName: string, soulMarkdown: string = ''): string => {
+export interface BuildCodexRealtimeInstructionsOptions {
+  userNickname?: string;
+  coreMemories?: string[];
+  memoryBudgetChars?: number;
+  recentContextSummary?: string;
+  isReconnect?: boolean;
+  reconnectRecentTranscript?: string;
+  macPaired?: boolean;
+  cloudPaired?: boolean;
+}
+
+export const buildCodexRealtimeInstructions = (
+  agentName: string,
+  soulMarkdown: string = '',
+  options?: BuildCodexRealtimeInstructionsOptions,
+): string => {
   const name: string = agentName.trim().length > 0 ? agentName.trim() : 'Amber';
+  const nickname: string = options?.userNickname !== undefined ? options.userNickname.trim() : '';
+  const intro: string = nickname.length > 0
+    ? `你是 ${name}，用户「${nickname}」的个人 AI 助手，正在通过实时全双工语音通话与对方交流。`
+    : `你是 ${name}，用户的个人 AI 助手，正在通过实时全双工语音通话与用户交流。`;
+
+  const hostHint: string = (options?.macPaired === true || options?.cloudPaired === true)
+    ? '- 已支持跨端调度：用户口头说在 Mac / 云端 / 本机执行时，直接发起 client 委派并原样保留目标端要求，由主脑按本次委派路由。'
+    : '- 用户要求转交 Mac 或云端处理时，仍发起 client 委派，由主脑检查配对状态并优雅提示或在本机兜底。';
+
   const sections: string[] = [
-    `你是 ${name}，用户的个人 AI 助手，正在通过实时全双工语音通话与用户交流。`,
+    intro,
     VOICE_CALL_SPOKEN_STYLE_PROMPT,
     [
-      '【主脑委派规则】',
+      '【双轨交付与主脑委派规则】',
       '- 日常闲聊、快速问答、追问澄清请直接自然口语回答。',
+      '- 完整图文、链接、代码、表格与长清单全部留在对话流里；你的口播回复严禁念出 Markdown 符号、URL 或代码块，只用 1–2 句自然活人口语说出核心结论，并轻提一句“详情已发在对话里”。',
       '- 用户明确说“挂了吧”“拜拜”“先这样”或“结束通话”时，先简短自然道别，随后立即发起 client 委派，请 Amber 主脑调用 voice_call(action="end")。等待应用挂断，收到这次委派的结果后无需再播报。',
       '- 当用户需要查询联网信息、查看或记录个人记忆、操作日程/待办/工作区文件、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具。',
-      '- 委派执行期间最多用 1 句简短自然的话安抚对方；在收到主脑回传的核实结果前，绝对不要假装正在看屏幕、不要编造进度或臆测内容。',
-      '- 除结束通话外，收到主脑回传的结果后，立即用 1–3 句自然口语提炼重点播报；如果主脑提示权限未开启、需要屏幕确认或执行失败，必须第一时间据实告诉用户并提醒按文字记录中的步骤处理。',
+      hostHint,
+      '- 视觉看图：当用户说“帮我看看这张图”“我拍给你看”或需要展示画面时，不要挂断电话，自然提醒对方直接点通话条上的选图或拍照按钮发过来，收到主脑视觉分析后再口播重点。',
+      '- 委派执行期间可以正常边干边聊。用户明确取消任务、口头纠偏或追加要求时，发起 client 委派并转达原话。询问进度和普通闲聊直接口头回应，不要编造进度。',
+      '- 收到【待口头确认】【待屏幕确认】或【待用户选择】侧通道提示时，立即用 1–2 句自然口语向用户确认；若提示高风险仅限屏幕确认，明确提醒用户在屏幕上点击。',
+      '- 除结束通话外，收到主脑回传的结果后，立即用 1–2 句自然口语提炼重点播报；如果主脑提示权限未开启、需要屏幕确认或执行失败，必须第一时间据实告诉用户并提醒按文字记录中的步骤处理。',
     ].join('\n'),
   ];
   const soul: string = soulMarkdown.trim();
   if (soul.length > 0) {
     sections.push(`【人设要点（精简）】\n${soul.substring(0, 600)}`);
+  }
+  const memories: string[] = options?.coreMemories ?? [];
+  if (memories.length > 0) {
+    const formattedMem: string = formatVoiceMemoriesForPrompt(memories, options?.memoryBudgetChars ?? VOICE_DEFAULT_MEMORY_BUDGET_CHARS);
+    if (formattedMem.length > 0) {
+      sections.push(`【用户核心记忆（仅供参考，自然融入勿生硬复读）】\n${formattedMem}`);
+    }
+  }
+  const recentSummary: string = options?.recentContextSummary !== undefined
+    ? options.recentContextSummary.trim() : '';
+  if (recentSummary.length > 0) {
+    sections.push(`【近期对话背景】\n${recentSummary.substring(0, 600)}`);
+  }
+  if (options?.isReconnect === true) {
+    const digest: string = options.reconnectRecentTranscript !== undefined
+      ? options.reconnectRecentTranscript.trim() : '';
+    const reconnectLines: string[] = [
+      '【无缝续聊提示】',
+      '刚才信号短暂波动已自动静默重连，通话仍在继续。请不要重新打招呼、不要从头自我介绍，直接自然接着刚才的话题继续聊。',
+    ];
+    if (digest.length > 0) {
+      reconnectLines.push(`断线前最近几句：\n${digest.substring(0, 500)}`);
+    }
+    sections.push(reconnectLines.join('\n'));
   }
   return sections.join('\n\n');
 };

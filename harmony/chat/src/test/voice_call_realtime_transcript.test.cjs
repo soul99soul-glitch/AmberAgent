@@ -19,7 +19,7 @@ const transpile = (source, filename) => ts.transpileModule(source, {
   },
 }).outputText;
 
-const createVoiceControllerFixture = () => {
+const createVoiceControllerFixture = (opts = {}) => {
   const storage = new Map();
   const AppStorage = {
     get: (k) => storage.get(k),
@@ -50,7 +50,13 @@ const createVoiceControllerFixture = () => {
   let sidebandOnEvent = null;
   let sidebandOnClose = null;
   let createCallCount = 0;
+  const createCallHistory = [];
+  const offerMuted = [];
   let delegationContextAppends = [];
+  let sessionContextAppends = [];
+  let softTones = [];
+  let liveSteers = [];
+  let submittedVerdicts = [];
 
   const chatDomain = {
     newId: nextId,
@@ -95,6 +101,7 @@ const createVoiceControllerFixture = () => {
       request() {}
       playbackFinished() {}
       playbackResumed() {}
+      isPending() { return false; }
       clear() {}
     },
     VoiceCallStateMachine: class {
@@ -106,7 +113,7 @@ const createVoiceControllerFixture = () => {
         };
       }
       snapshot() { return { ...this.s }; }
-      beginConnect(mode) { this.s.phase = 'connecting'; this.s.engineMode = mode; this.s.durationSeconds = 0; this.s.userTranscript = ''; this.s.assistantTranscript = ''; return this.snapshot(); }
+      beginConnect(mode) { this.s.phase = 'connecting'; this.s.engineMode = mode; this.s.muted = false; this.s.durationSeconds = 0; this.s.userTranscript = ''; this.s.assistantTranscript = ''; return this.snapshot(); }
       markConnected() { if (this.s.phase === 'connecting') this.s.phase = 'listening'; return this.snapshot(); }
       setMuted(m) { this.s.muted = m; return this.snapshot(); }
       tickSecond() { this.s.durationSeconds += 1; return this.snapshot(); }
@@ -127,8 +134,9 @@ const createVoiceControllerFixture = () => {
       resetIdle() { this.s.phase = 'idle'; this.s.durationSeconds = 0; this.s.userTranscript = ''; this.s.assistantTranscript = ''; return this.snapshot(); }
     },
     CodexRealtimeSignalingClient: class {
-      async createCall() {
+      async createCall(offerSDP, instructions, initialItems, sessionId) {
         createCallCount++;
+        createCallHistory.push({ offerSDP, instructions, initialItems, sessionId });
         return {
           callId: `rtc_${createCallCount}`,
           answerSDP: 'v=0\r\n',
@@ -143,8 +151,63 @@ const createVoiceControllerFixture = () => {
       async sendDelegationContextAppend(itemId, payload) {
         delegationContextAppends.push({ itemId, payload });
       }
+      async sendSessionContextAppend(payload, channel) {
+        sessionContextAppends.push({ payload, channel });
+      }
       async closeGracefully() {}
     },
+    collectPendingVoiceInteractions: opts.collectPendingVoiceInteractions ?? (() => []),
+    buildVoiceInteractionPrompt: (i) => `prompt:${i.toolName}`,
+    buildVoiceInteractionSpokenLine: (i) => `spoken:${i.toolName}`,
+    resolveSpokenInteractionDecision: opts.resolveSpokenInteractionDecision ?? (() => ({ kind: 'none', answerPayload: '', reason: '', spokenReply: '' })),
+    VoiceInteractionTracker: class {
+      constructor() { this.p = new Set(); this.r = new Set(); }
+      markPromptedIfNew(k) { if (this.p.has(k) || this.r.has(k)) return false; this.p.add(k); return true; }
+      tryClaimResolution(k) { if (this.r.has(k)) return false; this.r.add(k); return true; }
+      releaseResolution(k) { this.r.delete(k); }
+      pruneActiveKeys() {}
+      reset() { this.p.clear(); this.r.clear(); }
+    },
+    formatDelegationOutcomeForRealtime: (raw, extra = []) => [raw, ...extra].filter(Boolean).join('\n'),
+    buildVoiceDualTrackSummary: (raw) => ({ spokenSummary: raw }),
+    classifyInFlightDelegationIntent: opts.classifyInFlightDelegationIntent ?? (() => ({ intent: 'chitchat', steerText: '', reason: '' })),
+    classifyDelegationCreatedWhileBusy: opts.classifyDelegationCreatedWhileBusy ?? ((prompt) => ({ intent: 'steer', steerText: prompt, reason: 'steer' })),
+    formatMilestoneContextHint: (h) => `milestone:${h}`,
+    isVoiceHangupDelegation: (prompt) => prompt.includes('voice_call(action="end")'),
+    isVoiceHangupUtterance: (prompt) => prompt === '挂了吧',
+    VoiceMilestoneAnnouncer: class {
+      consider(h) { return h && h !== '正在思考' ? h : null; }
+      reset() {}
+    },
+    resolveVoiceHostRoute: opts.resolveVoiceHostRoute ?? ((prompt) => ({
+      requestedTarget: null, effectiveTarget: 'local', promptForExecution: prompt, fallbackSpokenNotice: null, changedFromDefault: false,
+    })),
+    voiceHostDisplayName: (t) => t,
+    VOICE_RECONNECT_BACKOFF_DELAYS_MS: opts.reconnectDelaysMs ?? [],
+    VoiceReconnectPolicy: class {
+      constructor(delays = []) { this.delays = delays; this.attempt = 0; this.cancelled = false; }
+      maxAttempts() { return this.delays.length; }
+      currentAttempt() { return this.attempt; }
+      markUserCancelled() { this.cancelled = true; }
+      isUserCancelled() { return this.cancelled; }
+      reset() { this.attempt = 0; this.cancelled = false; }
+      resetBackoffOnly() { this.attempt = 0; }
+      nextRetry() {
+        if (this.cancelled || this.attempt >= this.delays.length) {
+          return { shouldRetry: false, attempt: this.attempt, maxAttempts: this.delays.length, delayMs: 0 };
+        }
+        const delayMs = this.delays[this.attempt++];
+        return { shouldRetry: true, attempt: this.attempt, maxAttempts: this.delays.length, delayMs };
+      }
+    },
+    buildRecentConversationDigestForVoice: () => '',
+    buildReconnectTranscriptDigest: (entries) => entries.map((e) => `${e.role}:${e.text}`).join('\n'),
+    extractVoiceCallRecap: opts.extractVoiceCallRecap ?? ((entries) => ({
+      hasMeaningfulContent: entries.length > 0,
+      bullets: entries.length > 0 ? [`讨论主题：${entries[0].text}`] : [],
+      extractedTodos: [],
+      extractedFacts: [],
+    })),
   };
 
   // Load real voice_call_record.ts if present so we test exact metadata helpers
@@ -183,7 +246,8 @@ const createVoiceControllerFixture = () => {
       }),
     },
     './UnifiedStreamingTtsEngine.ets': {
-      sharedUnifiedTtsEngine: { isSpeaking: () => false, stop: () => {}, beginStream: async () => {}, pushStreamDelta: () => {}, finishStream: () => {} },
+      sharedUnifiedTtsEngine: { isSpeaking: () => false, stop: () => {}, speakMessage: async () => {},
+        beginStream: async () => {}, pushStreamDelta: () => {}, finishStream: () => {} },
       UnifiedStreamingTtsEngine: class {},
     },
     './HarmonySpeechRecognizer.ets': {
@@ -201,9 +265,10 @@ const createVoiceControllerFixture = () => {
     './WebRtcAudioBridge.ets': {
       WebRtcAudioBridgeController: class {
         setOnConnectionLost(cb) { this.onLost = cb; }
-        async createOffer() { return 'v=0\r\n'; }
+        async createOffer(muted) { offerMuted.push(muted); return 'v=0\r\n'; }
         async setRemoteAnswerAndWaitConnected() {}
         setMuted() {}
+        playSoftTone(kind) { softTones.push(kind); }
         close() {}
       },
     },
@@ -261,6 +326,7 @@ const createVoiceControllerFixture = () => {
       return p;
     },
     start: (_convId, cmd) => {
+      if (cmd.kind === 'verdict') submittedVerdicts.push(cmd);
       const runId = nextId();
       const historyNodeCount = currentConv.messageNodes.length;
       let resolveDone;
@@ -298,20 +364,27 @@ const createVoiceControllerFixture = () => {
       return () => { subscribers.delete(cb); };
     },
     cancel: () => {},
+    submitLiveSteer: async (_convId, parts) => {
+      liveSteers.push(parts);
+    },
   };
 
-  const controller = new mod.exports.VoiceCallController();
+  const controller = new mod.exports.VoiceCallController(opts.reconnectDelaysMs ?? []);
   controller.bind({
     runService,
     currentConversation: () => currentConv,
     agentDisplayName: () => 'Amber',
     agentSoulMarkdown: () => '',
     onSyncTimeline: () => { syncCount++; },
+    ...(opts.extraPorts ?? {}),
   });
 
   return {
     controller,
     finalAsr: text => asrCallbacks.onFinalResult(text),
+    publishPending: () => {
+      for (const sub of subscribers) sub({ conversation: currentConv, sending: false });
+    },
     getConversation: () => currentConv,
     flushWrites: async () => { await mutateQueue; },
     emitServerEvent: (ev) => {
@@ -324,6 +397,12 @@ const createVoiceControllerFixture = () => {
     },
     delegationRuns,
     delegationContextAppends,
+    sessionContextAppends,
+    createCallHistory,
+    offerMuted,
+    softTones,
+    liveSteers,
+    submittedVerdicts,
     advanceClockMs,
     getSyncCount: () => syncCount,
   };
@@ -564,5 +643,147 @@ test('hanging up during cascaded ASR endpointing records the last utterance with
     assert.deepEqual(spoken(fx), [['user', '就说到这里']]);
     assert.equal(recorded(fx)[0].parts[0].metadata.voice_call_engine_mode, 'cascaded');
     assert.equal(fx.delegationRuns.length, 0);
+  } finally { fx.controller.dispose(); }
+});
+
+test('Cap 5 controller: silent auto-reconnect plays soft tones, keeps callId, and stops cleanly on hangUp', async () => {
+  const fx = createVoiceControllerFixture({ reconnectDelaysMs: [25, 50] });
+  try {
+    await fx.controller.startCall('codex_realtime');
+    const firstCallId = fx.controller.activeCallId();
+    fx.controller.toggleMute();
+    delta(fx, 'user', '测试弱网断连', 'u_rc_1');
+    done(fx, 'user', '测试弱网断连', 'u_rc_1');
+    await fx.flushWrites();
+
+    fx.triggerSidebandClose('network blip');
+    assert.equal(fx.controller.reconnecting, true);
+    assert.equal(fx.controller.phase, 'connecting');
+    assert.deepEqual(fx.softTones, ['reconnecting']);
+
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(fx.controller.reconnecting, false);
+    assert.equal(fx.controller.phase, 'listening');
+    assert.equal(fx.controller.activeCallId(), firstCallId);
+    assert.equal(fx.controller.muted, true);
+    assert.deepEqual(fx.offerMuted, [false, true]);
+    assert.deepEqual(fx.softTones, ['reconnecting', 'reconnected']);
+    assert.equal(fx.createCallHistory.length, 2);
+
+    // Trigger drop again and hang up during backoff -> must cancel retry
+    fx.triggerSidebandClose('second drop');
+    assert.equal(fx.controller.reconnecting, true);
+    fx.controller.hangUp();
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(fx.controller.phase, 'idle');
+    assert.equal(fx.createCallHistory.length, 2);
+  } finally { fx.controller.dispose(); }
+});
+
+test('Cap 3 & 4 controller: busy delegation converts to live steer and in-call image keeps call active', async () => {
+  const fx = createVoiceControllerFixture();
+  try {
+    await fx.controller.startCall('codex_realtime');
+    fx.emitServerEvent({ type: 'delegation.created', itemId: 'del_long', target: 'client', prompt: '调研三款耳机' });
+    assert.equal(fx.delegationRuns.length, 1);
+
+    // Second delegation while first is still running -> live steer instead of cancelling
+    fx.emitServerEvent({ type: 'delegation.created', itemId: 'del_steer', target: 'client', prompt: '顺便只看降噪款' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fx.delegationRuns.length, 1);
+    assert.equal(fx.liveSteers.length, 1);
+    assert.equal(fx.liveSteers[0][0].text, '顺便只看降噪款');
+
+    fx.delegationRuns[0].completeWithAssistantText('已整理三款降噪耳机对比。');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fx.controller.phase, 'listening');
+
+    // In-call image delivery does not hang up call and injects visual summary to voice
+    const sendPromise = fx.controller.sendImagesDuringCall(['data:image/jpeg;base64,AAA='], '帮我看这张图');
+    assert.equal(fx.delegationRuns.length, 2);
+    fx.delegationRuns[1].completeWithAssistantText('图片里是一张咖啡菜单。');
+    await sendPromise;
+    assert.equal(fx.controller.isCallActive(), true);
+    assert.ok(fx.sessionContextAppends.some((e) => e.payload.includes('咖啡菜单')));
+  } finally { fx.controller.dispose(); }
+});
+
+test('Cap 1 & 7 controller: spoken approval submits verdict and hangUp asynchronously writes recap metadata', async () => {
+  const pendingItem = {
+    kind: 'approval',
+    key: 'msg_p:0:tc_1',
+    toolCallId: 'tc_1',
+    toolName: 'weather_read',
+    locator: { messageId: 'msg_p', partIndex: 0 },
+    risk: 'normal',
+    highRiskBlocked: false,
+    summary: 'weather_read',
+    questions: [],
+  };
+  let pending = pendingItem;
+  let persistCalls = 0;
+  const fx = createVoiceControllerFixture({
+    collectPendingVoiceInteractions: () => (fx.submittedVerdicts.length === 0 ? [pending] : []),
+    resolveSpokenInteractionDecision: (text) => text === '同意执行'
+      ? { kind: 'approve', answerPayload: '', reason: '用户口头同意', spokenReply: '好的，已同意' }
+      : { kind: 'none', answerPayload: '', reason: '', spokenReply: '' },
+    extractVoiceCallRecap: () => ({
+      hasMeaningfulContent: true,
+      bullets: ['讨论主题：确认天气查询', '顺口待办：明天发方案'],
+      extractedTodos: [{ title: '明天发方案', note: '语音通话' }],
+      extractedFacts: [],
+    }),
+    extraPorts: {
+      persistRecapTodosAndMemories: async () => {
+        persistCalls++;
+        return { todosSaved: 1, memoriesSaved: 0 };
+      },
+    },
+  });
+  try {
+    await fx.controller.startCall('codex_realtime');
+    delta(fx, 'user', '同意执行', 'u_approve');
+    // The screen resolves this card and exposes the next one before the voice final arrives.
+    pending = { ...pendingItem, key: 'next', toolCallId: 'tc_2' };
+    fx.publishPending();
+    done(fx, 'user', '同意执行', 'u_approve');
+    assert.equal(fx.submittedVerdicts.length, 0);
+    delta(fx, 'user', '同意执行', 'u_approve_next');
+    done(fx, 'user', '同意执行', 'u_approve_next');
+    await fx.flushWrites();
+    assert.equal(fx.submittedVerdicts.length, 1);
+    assert.equal(fx.submittedVerdicts[0].toolCallId, 'tc_2');
+    assert.equal(fx.submittedVerdicts[0].verdict.kind, 'approved');
+    fx.delegationRuns[0].completeWithAssistantText('天气已确认。');
+
+    fx.controller.hangUp();
+    await new Promise((r) => setTimeout(r, 140));
+    await fx.flushWrites();
+
+    assert.equal(persistCalls, 1);
+    const summaries = recorded(fx).filter((m) => m.parts[0]?.metadata?.voice_call_kind === 'summary');
+    assert.equal(summaries.length, 1);
+    assert.deepEqual(
+      Array.from(summaries[0].parts[0].metadata.voice_call_recap_bullets),
+      ['讨论主题：确认天气查询', '顺口待办：明天发方案'],
+    );
+    assert.equal(summaries[0].parts[0].metadata.voice_call_saved_todos_count, 1);
+  } finally { fx.controller.dispose(); }
+});
+
+test('cascaded voice resolves a spoken answer while the bar is still acting', async () => {
+  const fx = createVoiceControllerFixture({
+    collectPendingVoiceInteractions: () => [{
+      kind: 'ask_user', key: 'question', toolCallId: 'ask_1', toolName: 'ask_user',
+      locator: { messageId: 'question', partIndex: 0 }, questions: [],
+    }],
+    resolveSpokenInteractionDecision: () => ({ kind: 'answer', answerPayload: '上海' }),
+  });
+  try {
+    await fx.controller.startCall('cascaded');
+    fx.controller.stateMachine.onAssistantActing('等待选择');
+    fx.controller.syncFromStateMachine();
+    fx.finalAsr('上海');
+    assert.equal(fx.submittedVerdicts[0]?.verdict.answer, '上海');
   } finally { fx.controller.dispose(); }
 });

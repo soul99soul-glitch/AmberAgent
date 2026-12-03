@@ -5,7 +5,7 @@
 //   Android 旧 token 包(schemaVersion=1,字体/布局 token 一并落 DisplaySetting)、鸿蒙原生;
 //   导出统一发跨平台 v1(带鸿蒙扩展段,iOS/Android 可导入,鸿蒙无损回读)。
 import {
-  BG, INK, INK3, ACCENT, ACCENT_OPTIONS, setAccentColor, accentInkFor, ERROR, TEXT_STYLES,
+  BG, INK, INK3, ACCENT, ACCENT_OPTIONS, accentInkFor, ERROR, TEXT_STYLES,
   SURFACE, LINE, LINE2, OVERLAY, MOTION_OVERLAY, lineHeightForSize,
 } from '../design/tokens.ets';
 import { FONT_SANS_MEDIUM } from '../design/fonts.ets';
@@ -14,7 +14,8 @@ import { CenteredTitleBar, PlainSection, PageSpacer, Seg, CardGroup, CardToggleR
 import { getChatKvStore } from '../di/AppContainer.ets';
 import { applyWindowTheme } from '../entryability/EntryAbility.ets';
 import {
-  ThemePack, themePackStore, applyThemePack, resolveThemeDark, parseThemePackJson,
+  ThemePack, ThemePalette, themePackStore, applyCurrentTheme, resolvePreferredDark, resolveThemeDark,
+  resolveThemeAccent, resolveThemeAccentInk, parseThemePackJson,
   isAmoledBlack, setAmoledBlack, canvasGradientColors, currentCanvasGradientAngle,
 } from '../design/theme_packs.ets';
 import { DesignCanvasLayer } from '../design/DesignCanvasLayer.ets';
@@ -55,69 +56,52 @@ const extractJsonObject = (text: string): string => {
 @Component
 struct SettingAppearancePage {
   @StorageProp('themeEpoch') themeEpoch: number = 0; // 主题重建订阅(勿删):epoch 递增即重读令牌
-  @StorageProp('darkMode') darkMode: boolean = false;
+  @StorageProp('uiColorMode') themeMode: string = 'system';
   @StorageProp('systemDarkMode') systemDarkMode: boolean = false;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
-  @State themeMode: string = 'system';
-  @State accentColor: string = ACCENT;
+  @StorageProp('themePackId') selectedPackId: string = '';
   // R26:主题模式落盘失败可见回滚
   @State themeError: string = '';
   // 主题包(C2)
   @State packs: ThemePack[] = [];
-  @State selectedPackId: string = '';
   // D0-11:AMOLED 纯黑(深色画布;hydrate 后取自 theme_packs 模块态)
   @State amoledOn: boolean = false;
   @State tryOnPack: ThemePack | null = null;
   @State aiPrompt: string = '';
   @State generating: boolean = false;
   @State genError: string = '';
-  private preTryOnPack: ThemePack | null = null;
+  private pageActive: boolean = false;
   private persistedThemeMode: string = 'system';
   private themeSeq: number = 0;
 
   aboutToAppear(): void {
-    loadDisplaySetting(getChatKvStore()).then((s: DisplaySetting): void => {      if (s.accentColor.length > 0) {
-        this.accentColor = s.accentColor;
-        setAccentColor(s.accentColor);
-        AppStorage.setOrCreate<string>('accentColor', s.accentColor);
-      }
-    }).catch((): void => {});
-    getChatKvStore().get(UI_COLOR_MODE_KEY).then((raw: string | null): void => {
-      if (raw === 'dark' || raw === 'light' || raw === 'system') {
-        this.themeMode = raw;
-        this.persistedThemeMode = raw;
-      }
-    }).catch((): void => {});
-    themePackStore.hydrate(getChatKvStore()).then((): void => {
-      this.packs = themePackStore.all();
-      this.selectedPackId = themePackStore.current().id;
-      this.amoledOn = isAmoledBlack();
-    }).catch((): void => {});
+    // EntryAbility 已在挂载根页面前读完主题偏好。
+    this.pageActive = true;
+    this.persistedThemeMode = this.themeMode;
+    this.packs = themePackStore.all();
+    this.amoledOn = isAmoledBlack();
   }
 
-  // D0-11:AMOLED 纯黑开关 — 落 KV + 重应用主题;darkMode 同值重设触发订阅者重建
-  //   (与主题模式切换同一刷新机制,不引入新通道)
+  aboutToDisappear(): void {
+    this.pageActive = false;
+    this.revertTryOn();
+  }
+
+  // D0-11:AMOLED 纯黑开关，重应用当前主题并落盘。
   private setAmoled(enabled: boolean): void {
     this.amoledOn = enabled;
-    setAmoledBlack(getChatKvStore(), enabled, this.darkMode)
-      .then((): void => {
-        AppStorage.setOrCreate<boolean>('darkMode', this.darkMode);
-      })
-      .catch((): void => {});
+    setAmoledBlack(getChatKvStore(), enabled, this.resolvedDark()).catch((): void => {});
+    applyWindowTheme(AppStorage.get<boolean>('darkMode') ?? false);
   }
 
-  private resolvedDark(): boolean {
-    return this.themeMode === 'dark' || (this.themeMode === 'system' && this.systemDarkMode);
+  private resolvedDark(mode: string = this.themeMode): boolean {
+    return resolvePreferredDark(mode, this.systemDarkMode);
   }
 
   // R26:应用模式到主题 + 窗口 + AppStorage(单一入口,回滚复用)
   private applyThemeMode(mode: string): void {
-    const resolvedDark: boolean = mode === 'dark' || (mode === 'system' && this.systemDarkMode);
-    // 主题包感知:模式切换也走当前包(内含 applyTheme 全套)
-    applyThemePack(themePackStore.current(), resolvedDark);
-    applyWindowTheme(resolvedDark);
     AppStorage.setOrCreate<string>('uiColorMode', mode);
-    AppStorage.setOrCreate<boolean>('darkMode', resolvedDark);
+    applyWindowTheme(applyCurrentTheme(this.resolvedDark(mode)));
   }
 
   // R26:主题模式保存。乐观应用后 await 落盘;失败则可见回滚到最近成功值。
@@ -125,7 +109,6 @@ struct SettingAppearancePage {
   //   避免较早失败覆盖用户之后的选择。
   private async setTheme(mode: string): Promise<void> {
     const seq: number = ++this.themeSeq;
-    this.themeMode = mode;
     this.themeError = '';
     this.applyThemeMode(mode);
     try {
@@ -133,41 +116,22 @@ struct SettingAppearancePage {
       this.persistedThemeMode = mode;
     } catch (_e) {
       if (seq !== this.themeSeq) return;
-      this.themeMode = this.persistedThemeMode;
       this.applyThemeMode(this.persistedThemeMode);
       this.themeError = '主题设置保存失败,已恢复原设置';
     }
   }
 
   private setAccent(color: string): void {
-    this.accentColor = color;
-    setAccentColor(color);
-    AppStorage.setOrCreate<string>('accentColor', color);
-    loadDisplaySetting(getChatKvStore()).then((s: DisplaySetting): void => {
-      const next: DisplaySetting = s;
-      next.accentColor = color;
-      saveDisplaySetting(getChatKvStore(), next);
-    }).catch((): void => {});
+    this.revertTryOn();
+    themePackStore.setAccent(getChatKvStore(), color).catch((): void => {});
   }
 
   // ── 主题包 ──
 
   private applyPack(pack: ThemePack): void {
+    this.tryOnPack = null;
     themePackStore.select(getChatKvStore(), pack).catch((): void => {});
-    const dark: boolean = resolveThemeDark(pack, this.resolvedDark());
-    applyThemePack(pack, dark);
-    applyWindowTheme(dark);
-    this.selectedPackId = pack.id;
-    this.accentColor = pack.accent;
-    AppStorage.setOrCreate<string>('accentColor', pack.accent);
-    AppStorage.setOrCreate<boolean>('homeDotGrid', pack.dotGrid);
-    AppStorage.setOrCreate<string>('themePackId', pack.id);
-    // DisplaySetting.accentColor 与包 accent 同步(启动流两处 accent 解析一致)
-    loadDisplaySetting(getChatKvStore()).then((s: DisplaySetting): void => {
-      const next: DisplaySetting = s;
-      next.accentColor = pack.accent;
-      saveDisplaySetting(getChatKvStore(), next);
-    }).catch((): void => {});
+    applyWindowTheme(applyCurrentTheme(this.resolvedDark()));
   }
 
   private importPack(): void {
@@ -242,7 +206,7 @@ struct SettingAppearancePage {
   private removeImported(pack: ThemePack): void {
     themePackStore.removeImported(getChatKvStore(), pack.id).then((): void => {
       this.packs = themePackStore.all();
-      this.applyPack(themePackStore.current());
+      applyWindowTheme(applyCurrentTheme(this.resolvedDark()));
     }).catch((): void => {});
   }
 
@@ -265,6 +229,7 @@ struct SettingAppearancePage {
       }
       generateVisionText(choice.provider, choice.model, [makeUserMessage(THEME_GEN_PROMPT + idea)])
         .then((text: string | null): void => {
+          if (!this.pageActive) return;
           this.generating = false;
           if (text === null) {
             this.genError = '生成失败:模型无返回';
@@ -276,9 +241,9 @@ struct SettingAppearancePage {
             this.genError = '生成结果不是合法主题包,请重试';
             return;
           }
-          this.preTryOnPack = themePackStore.current();
           this.tryOnPack = pack;
-          this.applyTryOn(pack);
+          themePackStore.setPreview(pack);
+          applyWindowTheme(applyCurrentTheme(this.resolvedDark()));
         }).catch((e: Error): void => {
           this.generating = false;
           this.genError = `生成失败:${e.message}`;
@@ -289,43 +254,22 @@ struct SettingAppearancePage {
     });
   }
 
-  private applyTryOn(pack: ThemePack): void {
-    const dark: boolean = this.resolvedDark();
-    applyThemePack(pack, dark);
-    applyWindowTheme(dark);
-    AppStorage.setOrCreate<string>('accentColor', pack.accent);
-    AppStorage.setOrCreate<boolean>('homeDotGrid', pack.dotGrid);
-    AppStorage.setOrCreate<string>('themePackId', pack.id);
-  }
-
   private adoptTryOn(): void {
     const pack: ThemePack | null = this.tryOnPack;
     if (pack === null) return;
-    this.tryOnPack = null;
-    this.preTryOnPack = null;
     themePackStore.addImported(getChatKvStore(), pack)
-      .then((): Promise<void> => themePackStore.select(getChatKvStore(), pack))
       .then((): void => {
         this.packs = themePackStore.all();
-        this.applyPack(pack);
+        if (this.tryOnPack === pack) this.applyPack(pack);
       })
       .catch((e: Error): void => { this.genError = `保存失败:${e.message}`; });
   }
 
   private revertTryOn(): void {
-    const prev: ThemePack | null = this.preTryOnPack;
+    if (this.tryOnPack === null) return;
     this.tryOnPack = null;
-    this.preTryOnPack = null;
-    if (prev !== null) {
-      const dark: boolean = this.resolvedDark();
-      applyThemePack(prev, dark);
-      applyWindowTheme(dark);
-      AppStorage.setOrCreate<string>('accentColor', prev.accent);
-      AppStorage.setOrCreate<boolean>('homeDotGrid', prev.dotGrid);
-      AppStorage.setOrCreate<string>('themePackId', prev.id);
-      this.selectedPackId = prev.id;
-      this.accentColor = prev.accent;
-    }
+    themePackStore.setPreview(null);
+    applyWindowTheme(applyCurrentTheme(this.resolvedDark()));
   }
 
   private themeModeIndex(): number {
@@ -344,33 +288,46 @@ struct SettingAppearancePage {
     })
   }
 
+  private previewPalette(pack: ThemePack): ThemePalette {
+    return resolveThemeDark(pack, this.resolvedDark()) ? pack.dark : pack.light;
+  }
+
+  private previewAccent(pack: ThemePack): string {
+    return resolveThemeAccent(pack, this.resolvedDark());
+  }
+
+  private previewAccentInk(pack: ThemePack): string {
+    const accent: string = this.previewAccent(pack);
+    return resolveThemeAccentInk(pack, this.resolvedDark()) ?? accentInkFor(accent);
+  }
+
   // iOS themeCardChrome 对齐:画布样张(120 高)+ surface 页脚 + 选中描边(恒定 2pt 防跳动)
   @Builder
   ThemePackCard(pack: ThemePack): void {
     Column() {
-      // 迷你样张:accent 圆点 + 品牌暗示条 + 骨架行 + accent 钮(全部取包内色板,不吃当前主题)
+      // 迷你样张:accent 圆点 + 品牌暗示条 + 骨架行 + accent 钮(取包内当前明暗对应的色板与有效强调色)
       Column() {
         Row() {
           Column().width(15).height(15).borderRadius(7.5)
-            .backgroundColor(pack.accent)
+            .backgroundColor(this.previewAccent(pack))
           Column().width(58).height(6).borderRadius(3)
-            .backgroundColor(pack.light.ink2)
+            .backgroundColor(this.previewPalette(pack).ink2)
             .margin({ left: 9 })
         }
         .width('100%').margin({ top: 12 })
         Column().width('72%').height(6).borderRadius(3)
-          .backgroundColor(pack.light.muted)
+          .backgroundColor(this.previewPalette(pack).muted)
           .margin({ top: 12 })
         Column().width('52%').height(6).borderRadius(3)
-          .backgroundColor(pack.light.muted)
+          .backgroundColor(this.previewPalette(pack).muted)
           .margin({ top: 8 })
         Column().width(46).height(16).borderRadius(8)
-          .backgroundColor(pack.accent)
+          .backgroundColor(this.previewAccent(pack))
           .margin({ top: 12, bottom: 12 })
       }
       .width('100%')
       .padding({ left: 14, right: 14 })
-      .backgroundColor(pack.light.bg)
+      .backgroundColor(this.previewPalette(pack).bg)
 
       Row() {
         Text(pack.displayName)
@@ -378,15 +335,15 @@ struct SettingAppearancePage {
           .fontWeight(FontWeight.Medium)
           .lineHeight(lineHeightForSize(13))
           .fontFamily(FONT_SANS_MEDIUM)
-          .fontColor(pack.light.ink)
+          .fontColor(this.previewPalette(pack).ink)
           .layoutWeight(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.selectedPackId === pack.id && this.tryOnPack === null) {
           Stack() {
             Column().width(18).height(18).borderRadius(9)
-              .backgroundColor(pack.accent)
-            Icon({ name: 'check', iconSize: 11, color: pack.accentInk ?? accentInkFor(pack.accent) })
+              .backgroundColor(this.previewAccent(pack))
+            Icon({ name: 'check', iconSize: 11, color: this.previewAccentInk(pack) })
           }
           .width(18).height(18)
         } else if (!pack.builtin) {
@@ -402,7 +359,7 @@ struct SettingAppearancePage {
       .alignItems(VerticalAlign.Center)
       .constraintSize({ minHeight: 44 })
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-      .backgroundColor(pack.light.surface)
+      .backgroundColor(this.previewPalette(pack).surface)
     }
     .width('100%')
     .borderRadius(18)
@@ -410,7 +367,7 @@ struct SettingAppearancePage {
     .border({
       width: 2,
       color: this.selectedPackId === pack.id && this.tryOnPack === null
-        ? this.accentColorStore : pack.light.borderSoft,
+        ? this.accentColorStore : this.previewPalette(pack).borderSoft,
     })
     .onClick((): void => { this.applyPack(pack); })
   }
@@ -547,12 +504,12 @@ struct SettingAppearancePage {
               ForEach(ACCENT_OPTIONS, (color: string, idx: number): void => {
                 Stack({ alignContent: Alignment.Center }) {
                   Column()
-                    .width(this.accentColor === color ? 44 : 36)
-                    .height(this.accentColor === color ? 44 : 36)
-                    .borderRadius(this.accentColor === color ? 22 : 18)
-                    .backgroundColor(this.accentColor === color ? BG : color)
-                    .border({ width: this.accentColor === color ? 2 : 0, color: INK })
-                  if (this.accentColor === color) {
+                    .width(this.accentColorStore === color ? 44 : 36)
+                    .height(this.accentColorStore === color ? 44 : 36)
+                    .borderRadius(this.accentColorStore === color ? 22 : 18)
+                    .backgroundColor(this.accentColorStore === color ? BG : color)
+                    .border({ width: this.accentColorStore === color ? 2 : 0, color: INK })
+                  if (this.accentColorStore === color) {
                     Column()
                       .width(36).height(36).borderRadius(18)
                       .backgroundColor(color)

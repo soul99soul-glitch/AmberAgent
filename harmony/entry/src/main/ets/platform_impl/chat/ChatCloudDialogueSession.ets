@@ -711,7 +711,9 @@ export class ChatCloudDialogueSession {
     return this.paired && (this.enabled ||
       this.tasks.some((task: CloudDialogueTaskRecord): boolean =>
         task.status === 'running' || task.status === 'queued' || task.status === 'unknown') ||
-      this.inputs.some((input: CloudDialogueInputRecord): boolean => input.state === 'received'));
+      this.inputs.some((input: CloudDialogueInputRecord): boolean => input.state === 'received'
+        || (input.kind === 'message' && input.state !== 'cancelled' && input.workItemId.length === 0
+          && Date.now() - input.updatedAt < 15000)));
   }
 
   private ensurePolling(): void {
@@ -854,6 +856,7 @@ export class ChatCloudDialogueSession {
     this.absorbSupportedFeatures(receipt.supportedFeatures);
     this.clearPendingRetryIfMatched(reqId);
     await this.recordInputReceipt('message', reqId, trimmed, '', receipt, conversationId);
+    this.ensurePolling();
     await this.pollOnce();
     return receipt;
   }

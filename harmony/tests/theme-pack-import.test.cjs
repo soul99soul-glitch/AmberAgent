@@ -24,8 +24,12 @@ function loadEtsModule(rel, requireStub, sandbox) {
   return module.exports;
 }
 
+const appStorage = new Map();
 const sandbox = vm.createContext({
-  AppStorage: { get: () => undefined, setOrCreate: () => {} },
+  AppStorage: {
+    get: (key) => appStorage.get(key),
+    setOrCreate: (key, value) => { appStorage.set(key, value); },
+  },
   FontWeight: { Bold: 700, Normal: 400, Medium: 500 },
   console,
 });
@@ -36,8 +40,12 @@ const fontsStub = {
 };
 const tokens = loadEtsModule('harmony/entry/src/main/ets/design/tokens.ets',
   (id) => (id === './fonts.ets' ? fontsStub : {}), sandbox);
-const packs = loadEtsModule('harmony/entry/src/main/ets/design/theme_packs.ets',
-  (id) => (id === './tokens.ets' ? tokens : {}), sandbox);
+const loadPacks = () => loadEtsModule('harmony/entry/src/main/ets/design/theme_packs.ets', (id) => {
+  if (id === './tokens.ets') return tokens;
+  if (id === '@amber/chat-domain') return { DISPLAY_SETTING_KEY: 'display_setting' };
+  return {};
+}, sandbox);
+const packs = loadPacks();
 const importer = loadEtsModule('harmony/entry/src/main/ets/design/theme_pack_import.ets',
   (id) => {
     if (id === './tokens.ets') return tokens;
@@ -544,19 +552,245 @@ test('textures: canvasScope 未知值回退 homeOnly + 告警;内置导出带 sh
   assert.equal(notion.canvasScope, 'homeOnly');
 });
 
-test('concurrent cold callers share all three reads and select the imported palette before returning', async () => {
-  const cold = loadEtsModule('harmony/entry/src/main/ets/design/theme_packs.ets',
-    id => id === './tokens.ets' ? tokens : {}, sandbox);
+test('concurrent cold callers share preference reads and select the imported palette before returning', async () => {
+  const cold = loadPacks();
   const pending = new Map();
   const kv = { get: key => new Promise((resolve, reject) => pending.set(key, { resolve, reject })) };
   const first = cold.themePackStore.hydrate(kv), second = cold.themePackStore.hydrate(kv);
   assert.strictEqual(first, second);
-  assert.deepEqual([...pending.keys()].sort(), ['theme_amoled_black', 'theme_custom_packs', 'theme_pack_id']);
   const imported = JSON.parse(cold.themePackToJson(cold.BUILTIN_PACKS[0]));
   imported.id = 'cold-imported';
+  assert.deepEqual([...pending.keys()].sort(), [
+    'display_setting', 'theme_amoled_black', 'theme_custom_packs', 'theme_pack_id', 'theme_selection',
+  ]);
+  pending.get('display_setting').resolve(null);
+  pending.get('theme_selection').resolve(null);
   pending.get('theme_pack_id').resolve(imported.id);
   pending.get('theme_amoled_black').reject(new Error('unavailable'));
   pending.get('theme_custom_packs').resolve(JSON.stringify([imported]));
   await Promise.all([first, second]);
   assert.equal(cold.themePackStore.current().id, imported.id);
+});
+
+// ── 星巴克 · 森林燕麦 内置预设与可选深色强调槽 ──
+
+test('starbucks: 内置预设字段与跨端色板逐值对齐', () => {
+  const pack = BUILTIN_PACKS.find((p) => p.id === 'arquiel-starbucks-forest');
+  assert.ok(pack, 'BUILTIN_PACKS 应包含 arquiel-starbucks-forest');
+  assert.equal(pack.displayName, '星巴克 · 森林燕麦');
+  assert.equal(pack.accent, '#006241');
+  assert.equal(pack.accentInk, '#F2F0EB');
+  assert.equal(pack.darkAccent, '#CBA258');
+  assert.equal(pack.darkAccentInk, '#1E3932');
+  assert.equal(pack.dotGrid, false);
+  assert.equal(pack.canvasScope, 'homeOnly');
+  assert.equal(pack.designDark, true);
+  assert.equal(pack.builtin, true);
+  sameData(pack.light, {
+    bg: '#F2F0EB', surface: '#E9E5DC', surface2: '#E1DCD1',
+    ink: '#1E3932', ink2: '#39524A', muted: '#556B63', muted2: '#7A8C85',
+    border: '#D6D0C4', borderSoft: '#E5E0D6',
+  });
+  sameData(pack.dark, {
+    bg: '#11211D', surface: '#1E3932', surface2: '#27483F',
+    ink: '#F2F0EB', ink2: '#D0DAD5', muted: '#B0BEB7', muted2: '#7E948B',
+    border: '#335248', borderSoft: '#253D36',
+  });
+});
+
+test('starbucks: 浅深切换解析有效强调色与上墨色,缺省 darkAccent 回退 light accent', async () => {
+  const starbucks = BUILTIN_PACKS.find((p) => p.id === 'arquiel-starbucks-forest');
+  const terracotta = BUILTIN_PACKS[0];
+  const kv = { get: async () => null, put: async () => {} };
+  await packs.themePackStore.select(kv, starbucks);
+
+  // 浅色:标志森林绿 + 暖燕麦纸白
+  packs.applyCurrentTheme(false);
+  assert.equal(tokens.BG, '#F2F0EB');
+  assert.equal(tokens.ACCENT, '#006241');
+  assert.equal(tokens.ACCENT_INK, '#F2F0EB');
+  assert.equal(appStorage.get('accentColor'), '#006241');
+  assert.equal(packs.resolveThemeAccent(starbucks, false), '#006241');
+  assert.equal(packs.resolveThemeAccentInk(starbucks, false), '#F2F0EB');
+
+  // 深色:星享烫金 + 深墨门店绿
+  packs.applyCurrentTheme(true);
+  assert.equal(tokens.BG, '#11211D');
+  assert.equal(tokens.ACCENT, '#CBA258');
+  assert.equal(tokens.ACCENT_INK, '#1E3932');
+  assert.equal(appStorage.get('accentColor'), '#CBA258');
+  assert.equal(packs.resolveThemeAccent(starbucks, true), '#CBA258');
+  assert.equal(packs.resolveThemeAccentInk(starbucks, true), '#1E3932');
+
+  // 切回浅色恢复森林绿
+  packs.applyCurrentTheme(false);
+  assert.equal(tokens.ACCENT, '#006241');
+  assert.equal(tokens.ACCENT_INK, '#F2F0EB');
+  assert.equal(appStorage.get('accentColor'), '#006241');
+
+  // 仅设 darkAccent 无 darkAccentInk 时自动推导可读墨色
+  const darkNoInk = { ...starbucks, id: 'dark-no-ink', darkAccentInk: undefined };
+  packs.applyThemePack(darkNoInk, true);
+  assert.equal(tokens.ACCENT, '#CBA258');
+  assert.equal(tokens.ACCENT_INK, '#000000');
+
+  // 无 darkAccent 的旧包在深色模式回退 pack.accent / pack.accentInk
+  await packs.themePackStore.select(kv, terracotta);
+  packs.applyCurrentTheme(true);
+  assert.equal(tokens.ACCENT, '#B8623A');
+  assert.equal(tokens.ACCENT_INK, '#FFFFFF');
+  assert.equal(appStorage.get('accentColor'), '#B8623A');
+});
+
+test('portable: darkAccentHex / darkInkHex 导入导出往返与旧包向后兼容', () => {
+  // 1. 内置星巴克导出为合法 amber.theme.pack v1 并含深色强调槽
+  const starbucks = BUILTIN_PACKS.find((p) => p.id === 'arquiel-starbucks-forest');
+  const exported = JSON.parse(themePackToPortableJson(starbucks));
+  assert.equal(exported.accentHex, '#006241');
+  assert.equal(exported.inkHex, '#F2F0EB');
+  assert.equal(exported.darkAccentHex, '#CBA258');
+  assert.equal(exported.darkInkHex, '#1E3932');
+  assert.equal(exported.brandMark, 'serifWordmark');
+  assert.equal(exported.shortcutIconStyle, 'phosphorFill');
+  assert.equal(exported.chromeTypeface, 'system');
+
+  // 2. 导出再导入 + 原生 KV JSON 往返均无损保留 darkAccent / darkAccentInk
+  const reimported = parseThemePackImport(JSON.stringify(exported));
+  assert.equal(reimported.issues.length, 0, `issues: ${reimported.issues.join(';')}`);
+  assert.equal(reimported.pack.darkAccent, '#CBA258');
+  assert.equal(reimported.pack.darkAccentInk, '#1E3932');
+  sameData(reimported.pack.light, starbucks.light);
+  sameData(reimported.pack.dark, starbucks.dark);
+
+  const kvRoundTrip = parseThemePackJson(themePackToJson(reimported.pack));
+  assert.equal(kvRoundTrip.darkAccent, '#CBA258');
+  assert.equal(kvRoundTrip.darkAccentInk, '#1E3932');
+
+  // 3. 大小写/0x 归一化 & 仅传 darkAccentHex 自动推导 darkAccentInk
+  const onlyDarkAccent = parseThemePackImport(JSON.stringify({
+    format: 'amber.theme.pack', version: 1, id: 'dark-accent-only', displayName: '深金',
+    paper: 'paper', accentHex: '#006241', inkHex: '#F2F0EB', darkAccentHex: '0xcba258',
+    canvasStyle: 'flat',
+  }));
+  assert.equal(onlyDarkAccent.issues.length, 0);
+  assert.equal(onlyDarkAccent.pack.darkAccent, '#CBA258');
+  assert.equal(onlyDarkAccent.pack.darkAccentInk, '#000000');
+
+  // 4. 低对比 darkInkHex 自动调整并告警
+  const lowContrastDarkInk = parseThemePackImport(JSON.stringify({
+    format: 'amber.theme.pack', version: 1, id: 'dark-low-ink', displayName: '低对比深墨',
+    paper: 'paper', accentHex: '#006241', inkHex: '#F2F0EB',
+    darkAccentHex: '#CBA258', darkInkHex: '#FFFFFF', canvasStyle: 'flat',
+  }));
+  assert.equal(lowContrastDarkInk.issues.length, 0);
+  assert.equal(lowContrastDarkInk.pack.darkAccentInk, '#000000');
+  assert.ok(lowContrastDarkInk.warnings.some((w) => w.includes('darkAccentHex')));
+
+  // 5. 非法 hex 严格拒绝
+  const badDarkAccent = parseThemePackImport(JSON.stringify({
+    format: 'amber.theme.pack', version: 1, id: 'bad-da', displayName: '坏深强调',
+    paper: 'paper', accentHex: '#006241', inkHex: '#F2F0EB', darkAccentHex: '#12345',
+  }));
+  assert.equal(badDarkAccent.pack, null);
+  assert.ok(badDarkAccent.issues.some((i) => i.includes('darkAccentHex')));
+
+  const badDarkInk = parseThemePackImport(JSON.stringify({
+    format: 'amber.theme.pack', version: 1, id: 'bad-di', displayName: '坏深墨',
+    paper: 'paper', accentHex: '#006241', inkHex: '#F2F0EB',
+    darkAccentHex: '#CBA258', darkInkHex: 'not-hex',
+  }));
+  assert.equal(badDarkInk.pack, null);
+  assert.ok(badDarkInk.issues.some((i) => i.includes('darkInkHex')));
+
+  // 6. 旧包缺失 darkAccentHex / darkInkHex 保持完全兼容且导出不注入多余字段
+  const legacyPortable = parseThemePackImport(fixture);
+  assert.equal(legacyPortable.issues.length, 0);
+  assert.equal(legacyPortable.pack.darkAccent, undefined);
+  assert.equal(legacyPortable.pack.darkAccentInk, undefined);
+  const oldBuiltinExport = JSON.parse(themePackToPortableJson(BUILTIN_PACKS[0]));
+  assert.equal('darkAccentHex' in oldBuiltinExport, false);
+  assert.equal('darkInkHex' in oldBuiltinExport, false);
+});
+
+test('portable: 独立深色墨色与可读的默认墨色分别保留', () => {
+  const doc = {
+    format: 'amber.theme.pack', version: 1, id: 'dark-ink-only', displayName: '深墨',
+    paper: 'paper', accentHex: '#CBA258', inkHex: '#000000', darkInkHex: '0x1e3932',
+  };
+  const inkOnly = parseThemePackImport(JSON.stringify(doc)).pack;
+  assert.equal(inkOnly.darkAccent, undefined);
+  assert.equal(inkOnly.darkAccentInk, '#1E3932');
+  const restored = parseThemePackJson(themePackToJson(inkOnly));
+  packs.applyThemePack(restored, false);
+  assert.equal(tokens.ACCENT_INK, '#000000');
+  packs.applyThemePack(restored, true);
+  assert.equal(tokens.ACCENT, '#CBA258');
+  assert.equal(tokens.ACCENT_INK, '#1E3932');
+  const exported = JSON.parse(themePackToPortableJson(restored));
+  assert.equal(exported.darkInkHex, '#1E3932');
+  assert.equal('darkAccentHex' in exported, false);
+
+  const accentOnly = parseThemePackImport(JSON.stringify({
+    ...doc, darkInkHex: null, darkAccentHex: '#F2F0EB', inkHex: '#1E3932',
+  })).pack;
+  packs.applyThemePack(accentOnly, true);
+  assert.equal(tokens.ACCENT_INK, '#1E3932');
+  assert.equal('darkInkHex' in JSON.parse(themePackToPortableJson(accentOnly)), false);
+
+  const invalidNative = { ...JSON.parse(themePackToJson(restored)), dark_accent: ['#006241'], dark_accent_ink: null };
+  const safeNative = parseThemePackJson(JSON.stringify(invalidNative));
+  assert.equal(safeNative.darkAccent, undefined);
+  assert.equal(safeNative.darkAccentInk, undefined);
+});
+
+test('theme selection: 旧手动色可恢复，切包和重启使用当前包，手动色跨明暗保留', async () => {
+  const themeId = 'arquiel-starbucks-forest';
+  const manualAccent = '#4F86D6';
+  const values = new Map([
+    ['theme_pack_id', 'notion-blue'],
+    ['display_setting', JSON.stringify({ accentColor: manualAccent })],
+  ]);
+  const kv = {
+    get: async (key) => values.get(key) ?? null,
+    put: async (key, value) => { values.set(key, value); },
+  };
+  const cold = loadPacks();
+  await cold.themePackStore.hydrate(kv);
+  cold.applyCurrentTheme(true);
+  assert.equal(tokens.ACCENT, manualAccent);
+  assert.equal(cold.themePackStore.current().id, 'notion-blue');
+
+  const starbucks = cold.BUILTIN_PACKS.find((pack) => pack.id === themeId);
+  await cold.themePackStore.select(kv, starbucks);
+  const reopened = loadPacks();
+  await reopened.themePackStore.hydrate(kv);
+  reopened.applyCurrentTheme(true);
+  assert.equal(tokens.ACCENT, '#CBA258');
+  assert.equal(appStorage.get('accentColor'), '#CBA258');
+  reopened.applyCurrentTheme(reopened.resolvePreferredDark('light', true));
+  assert.equal(tokens.ACCENT, '#006241');
+
+  await reopened.themePackStore.setAccent(kv, manualAccent);
+  for (const dark of [false, true]) {
+    reopened.applyCurrentTheme(dark);
+    assert.equal(tokens.ACCENT, manualAccent);
+    assert.equal(tokens.ACCENT_INK, '#FFFFFF');
+    assert.equal(appStorage.get('accentColor'), manualAccent);
+    assert.equal(appStorage.get('darkMode'), dark);
+  }
+  reopened.themePackStore.setPreview(reopened.BUILTIN_PACKS[0]);
+  reopened.applyCurrentTheme(true);
+  assert.equal(tokens.ACCENT, '#B8623A');
+  reopened.themePackStore.setPreview(null);
+  reopened.applyCurrentTheme(true);
+  assert.equal(tokens.ACCENT, manualAccent);
+
+  const restarted = loadPacks();
+  await restarted.themePackStore.hydrate(kv);
+  restarted.applyCurrentTheme(true);
+  assert.equal(tokens.ACCENT, manualAccent);
+  await restarted.themePackStore.select(kv, restarted.BUILTIN_PACKS[0]);
+  restarted.applyCurrentTheme(true);
+  assert.equal(tokens.ACCENT, '#B8623A');
+  assert.equal(appStorage.get('themePackId'), 'sit-terracotta');
 });

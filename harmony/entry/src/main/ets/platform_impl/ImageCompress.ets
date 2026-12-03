@@ -231,7 +231,7 @@ const encodeSourceToDataUrl = async (source: image.ImageSource, uri: string): Pr
 const isDirectPassthroughMime = (mime: string): boolean =>
   mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp' || mime === 'image/gif';
 
-export const compressImageAsDataUrl = async (uri: string): Promise<string> => {
+export const compressImageAsDataUrl = async (uri: string, preserveAnimation: boolean = true): Promise<string> => {
   const file: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
   try {
     let declaredSize: number = 0;
@@ -252,7 +252,7 @@ export const compressImageAsDataUrl = async (uri: string): Promise<string> => {
     const header: Uint8Array = headRead > 0 ? new Uint8Array(headBuf, 0, headRead) : new Uint8Array(0);
     const guessedMime: string = tryGuessMime(header);
 
-    if (guessedMime === 'image/gif') {
+    if (preserveAnimation && guessedMime === 'image/gif') {
       const rawGif: Uint8Array = readBytesFromFd(file.fd, declaredSize, MAX_PICKER_IMAGE_BYTES, uri);
       if (rawGif.byteLength === 0) throw new Error('图片文件为空');
       return `data:image/gif;base64,${toBase64(rawGif)}`;
@@ -278,7 +278,7 @@ export const compressImageAsDataUrl = async (uri: string): Promise<string> => {
       throw fdError ?? new Error('图片文件内容为空（可能尚未从云端下载完成）');
     }
     const rawMime: string = guessedMime.length > 0 ? guessedMime : tryGuessMime(rawBytes.slice(0, 16));
-    if (rawMime === 'image/gif') {
+    if (preserveAnimation && rawMime === 'image/gif') {
       return `data:image/gif;base64,${toBase64(rawBytes)}`;
     }
 
@@ -295,7 +295,8 @@ export const compressImageAsDataUrl = async (uri: string): Promise<string> => {
       hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'buffer image decode failed: %{public}s',
         bufErr instanceof Error ? bufErr.message : String(bufErr));
       // 路径 3：若已是标准 Web 图片且体积可控，直接原图 base64 兜底，避免白白失败
-      if (isDirectPassthroughMime(rawMime) && rawBytes.byteLength <= FALLBACK_RAW_MAX_BYTES) {
+      if (isDirectPassthroughMime(rawMime) && (preserveAnimation || rawMime !== 'image/gif')
+        && rawBytes.byteLength <= FALLBACK_RAW_MAX_BYTES) {
         return `data:${rawMime};base64,${toBase64(rawBytes)}`;
       }
       throw bufErr instanceof Error ? bufErr : (fdError ?? new Error(String(bufErr)));

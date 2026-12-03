@@ -34,6 +34,8 @@ export class WebRtcAudioBridgeController {
   private lastIceState: string = 'new';
   private lastConnState: string = 'new';
   private opened: boolean = false;
+  private generation: number = 0;
+  private desiredMuted: boolean = false;
   private onConnectionLostCallback: ((reason: string) => void) | null = null;
 
   getWebController(): webview.WebviewController {
@@ -152,6 +154,7 @@ export class WebRtcAudioBridgeController {
   }
 
   markDetached(): void {
+    this.generation++;
     this.ready = false;
     this.opened = false;
     this.rejectAllPending(new CodexRealtimeError('webrtc_failure', 'WebRTC 音频桥已卸载'));
@@ -175,12 +178,15 @@ export class WebRtcAudioBridgeController {
     });
   }
 
-  async createOffer(): Promise<string> {
+  async createOffer(initialMuted: boolean = false): Promise<string> {
+    const generation: number = this.generation;
+    this.desiredMuted = initialMuted;
     const granted: boolean = await ensureMicrophonePermission();
     if (!granted) {
       throw new CodexRealtimeError('webrtc_failure', '未授予麦克风权限，无法启动极速语音通话。');
     }
     await this.waitForReady();
+    if (generation !== this.generation) throw new CodexRealtimeError('webrtc_failure', '通话已关闭');
     this.lastIceState = 'new';
     this.lastConnState = 'new';
     this.opened = false;
@@ -194,7 +200,8 @@ export class WebRtcAudioBridgeController {
         }
       }, 10000);
       this.pendingOffer = { id: reqId, resolve, reject, timer };
-      this.webController.runJavaScript(`window.__amberRtc && window.__amberRtc.createOffer(${reqId})`)
+      this.webController.runJavaScript(
+        `window.__amberRtc && window.__amberRtc.createOffer(${reqId}, ${this.desiredMuted ? 'true' : 'false'})`)
         .catch((err: Error): void => {
           if (this.pendingOffer !== null && this.pendingOffer.id === reqId) {
             this.pendingOffer = null;
@@ -206,7 +213,9 @@ export class WebRtcAudioBridgeController {
   }
 
   async setRemoteAnswerAndWaitConnected(answerSdp: string, timeoutMs: number = 14000): Promise<void> {
+    const generation: number = this.generation;
     await this.waitForReady();
+    if (generation !== this.generation) throw new CodexRealtimeError('webrtc_failure', '通话已关闭');
     const reqId: number = this.nextReqId++;
 
     await new Promise<string>((resolve: (v: string) => void, reject: (err: Object) => void): void => {
@@ -227,6 +236,7 @@ export class WebRtcAudioBridgeController {
       });
     });
 
+    if (generation !== this.generation) throw new CodexRealtimeError('webrtc_failure', '通话已关闭');
     if (this.lastConnState === 'connected' || this.lastIceState === 'connected' || this.lastIceState === 'completed') {
       this.opened = true;
       return;
@@ -245,12 +255,24 @@ export class WebRtcAudioBridgeController {
   }
 
   setMuted(muted: boolean): void {
+    this.desiredMuted = muted;
     if (!this.ready) return;
     this.webController.runJavaScript(`window.__amberRtc && window.__amberRtc.setMuted(${muted ? 'true' : 'false'})`)
       .catch((): void => {});
   }
 
+  playSoftTone(kind: 'reconnecting' | 'reconnected'): void {
+    if (!this.ready) return;
+    try {
+      this.webController.runJavaScript(`window.__amberRtc && window.__amberRtc.playSoftTone(${JSON.stringify(kind)})`)
+        .catch((): void => {});
+    } catch (_err) {
+      // The WebView can be detached while the transport is disconnecting.
+    }
+  }
+
   close(): void {
+    this.generation++;
     this.opened = false;
     this.rejectAllPending(new CodexRealtimeError('webrtc_failure', '通话已关闭'));
     if (this.ready) {

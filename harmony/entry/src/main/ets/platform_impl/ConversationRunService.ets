@@ -8,6 +8,7 @@ import type {
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
   ToolLoopExecutionStage, ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
   SearchSettings, MiniAppSetting, Assistant, JevCompletionNotice, JevCompletionFacts,
+  PendingVoiceInteraction,
 } from '@amber/chat-domain';
 import {
   newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage,
@@ -22,6 +23,7 @@ import {
   dequeueNextPendingUserMessage, preparePendingMessageForDispatch, convertSteerToFollowup,
   loadPendingQueue, persistPendingQueue, persistPendingQueueWithEvent, recordPendingQueueEvent,
   invalidateCompacts, AgentToolActivityStore, applyUserInputRegexes, jevUnverifiedChanges, jevCompletionBindingMatches,
+  collectPendingVoiceInteractions,
 } from '@amber/chat-domain';
 import type { ChatRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { ConversationRunStorage, ConversationRunExecution } from './ConversationRunPorts.ets';
@@ -60,6 +62,7 @@ export interface ConversationResumeCommand { kind: 'resume'; manualToolCallId: s
 export interface ConversationEditCommand { kind: 'edit'; nodeId: string; messageId: string; text: string; }
 export interface ConversationVerdictCommand {
   kind: 'verdict'; toolCallId: string; verdict: ToolApprovalVerdict; locator?: ToolApprovalPartLocator;
+  voiceInteractionKey?: string;
 }
 export interface ConversationVoiceDelegationCommand {
   kind: 'voice_delegation'; prompt: string; delegationItemId: string;
@@ -931,6 +934,17 @@ export class ConversationRunService {
       } else if (command.kind === 'regenerate') {
         record.regenerateNodeId = command.nodeId; record.visualNodeId = command.nodeId;
       } else if (command.kind === 'verdict') {
+        if (command.voiceInteractionKey !== undefined) {
+          const interaction: PendingVoiceInteraction | undefined = collectPendingVoiceInteractions(conversation)
+            .find((pending: PendingVoiceInteraction): boolean => pending.key === command.voiceInteractionKey
+              && pending.toolCallId === command.toolCallId && pending.locator.messageId === command.locator?.messageId
+              && pending.locator.partIndex === command.locator?.partIndex);
+          if (interaction === undefined
+            || (command.verdict.kind === 'approved' && (interaction.kind !== 'approval' || interaction.highRiskBlocked))
+            || (command.verdict.kind === 'answered' && interaction.kind !== 'ask_user')) {
+            throw new Error('待确认项已变化，请在屏幕上查看');
+          }
+        }
         await assertSSHForegroundApproval(conversation, command.toolCallId, command.verdict, command.locator);
         const approved: Conversation = applyToolApprovalToConversation(conversation, command.toolCallId, command.verdict, command.locator);
         if (approved === conversation) throw new Error('工具调用已变化或无法唯一定位，请重新打开工具卡片');
@@ -969,6 +983,9 @@ export class ConversationRunService {
         const pureText: boolean = userParts.every((part: UIMessagePart): boolean => part.type === 'text');
         const answer: string = userParts.filter((part: UIMessagePart): boolean => part.type === 'text')
           .map((part: UIMessagePart): string => (part as UIMessagePartText).text).join('\n');
+        if (command.cascadedVoiceCallId && conversationHasPendingTools(conversation)) {
+          throw new Error('请先回答待确认的问题，或在屏幕上处理工具确认');
+        }
         const blocker = resolveIdleToolBlocker(conversation, answer, pureText);
         if (blocker.changed) {
           await this.queueOperation(session, async (): Promise<void> => recordPendingQueueEvent(this.storage.kv, session.id, {
@@ -1257,20 +1274,24 @@ export class ConversationRunService {
       activeTaskCount: 1,
     };
   }
-  async submitLiveSteer(conversationId: string, parts: UIMessagePart[], replyTo?: MessageReplyTo): Promise<void> {
-    await this.enqueue(conversationId, parts, true, 'STEER', replyTo);
+  async submitLiveSteer(conversationId: string, parts: UIMessagePart[], replyTo?: MessageReplyTo,
+    expectedRunId?: string): Promise<void> {
+    await this.enqueue(conversationId, parts, true, 'STEER', replyTo, expectedRunId);
     const session: ConversationSession | undefined = this.sessions.get(conversationId);
     const record: ActiveRun | null = session?.record ?? null;
-    if (record === null || record.controller.signal.aborted) return;
+    if (record === null || record.controller.signal.aborted
+      || (expectedRunId !== undefined && record.id !== expectedRunId)) return;
     for (const listener of record.steerListeners.slice()) {
       try { listener(); } catch (_e) { /* Listener isolation. */ }
     }
   }
   enqueue(conversationId: string, parts: UIMessagePart[], answer: boolean,
-    mode: PendingUserMessageMode = 'FOLLOWUP', replyTo?: MessageReplyTo): Promise<void> {
+    mode: PendingUserMessageMode = 'FOLLOWUP', replyTo?: MessageReplyTo, expectedRunId?: string): Promise<void> {
     const session: ConversationSession = this.session(conversationId);
     return this.queueOperation(session, async (): Promise<void> => {
       const record: ActiveRun | null = session.record;
+      if (expectedRunId !== undefined && (record === null || record.id !== expectedRunId
+        || record.controller.signal.aborted)) throw new Error('正在处理的任务已结束或切换，请再说一次');
       const message: PendingUserMessage = makePendingUserMessage({
         parts: parts, answer: answer, mode: record === null ? 'FOLLOWUP' : mode, replyTo,
       });

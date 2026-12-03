@@ -10,7 +10,9 @@ import {
   ACCENT, ACCENT_INK, BG, BODY, INK, INK2, INK3, LINE,
   SIGNAL, SURFACE, accentEdge, accentSoftBg,
 } from '../design/tokens.ets';
-import { BUILTIN_PACKS, applyThemePack, resolveThemeDark, themePackStore, type ThemePack } from '../design/theme_packs.ets';
+import {
+  BUILTIN_PACKS, applyCurrentTheme, resolvePreferredDark, resolveThemeAccent, themePackStore, type ThemePack,
+} from '../design/theme_packs.ets';
 import { FONT_SANS } from '../design/fonts.ets';
 import { getChatKvStore } from '../di/AppContainer.ets';
 import { applyWindowTheme } from '../entryability/EntryAbility.ets';
@@ -22,8 +24,9 @@ import { Icon } from './ui/Icon.ets';
 export struct ChatDrawer {
   @StorageProp('themeEpoch') themeEpoch: number = 0;
   @StorageProp('navBarHeight') navBarHeight: number = 0;
-  @StorageProp('darkMode') darkMode: boolean = false;
+  @StorageProp('uiColorMode') themeMode: string = 'system';
   @StorageProp('systemDarkMode') systemDarkMode: boolean = false;
+  @StorageProp('themePackId') themePackId: string = '';
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @StorageProp('agentSoulDisplayName') agentSoulDisplayName: string = 'Amber';
   @StorageProp('agentSoulIsDefault') agentSoulIsDefault: boolean = true;
@@ -69,15 +72,13 @@ export struct ChatDrawer {
     return this.runningIds.indexOf(bot.conversationId) >= 0;
   }
 
+  private preferredDark(): boolean {
+    return resolvePreferredDark(this.themeMode, this.systemDarkMode);
+  }
+
   private applyQuickThemePack(pack: ThemePack): void {
-    const resolvedDark: boolean = resolveThemeDark(pack, this.darkMode || this.systemDarkMode);
-    themePackStore.select(getChatKvStore(), pack).then((): void => {
-      applyThemePack(pack, resolvedDark);
-      applyWindowTheme(resolvedDark);
-    }).catch((): void => {
-      applyThemePack(pack, resolvedDark);
-      applyWindowTheme(resolvedDark);
-    });
+    themePackStore.select(getChatKvStore(), pack).catch((): void => {});
+    applyWindowTheme(applyCurrentTheme(this.preferredDark()));
   }
 
   @Builder
@@ -433,19 +434,19 @@ export struct ChatDrawer {
                           .width(9)
                           .height(9)
                           .borderRadius(999)
-                          .backgroundColor(pack.accent)
+                          .backgroundColor(resolveThemeAccent(pack, this.preferredDark()))
                         Text(pack.displayName)
                           .fontSize(12)
-                          .fontWeight(themePackStore.current().id === pack.id ? FontWeight.Medium : FontWeight.Normal)
-                          .fontColor(themePackStore.current().id === pack.id ? this.accentColorStore : INK)
+                          .fontWeight(this.themePackId === pack.id ? FontWeight.Medium : FontWeight.Normal)
+                          .fontColor(this.themePackId === pack.id ? this.accentColorStore : INK)
                       }
                       .height(32)
                       .padding({ left: 11, right: 11 })
                       .borderRadius(999)
-                      .backgroundColor(themePackStore.current().id === pack.id ? accentSoftBg(this.accentColorStore) : SURFACE)
+                      .backgroundColor(this.themePackId === pack.id ? accentSoftBg(this.accentColorStore) : SURFACE)
                       .border({
                         width: 0.75,
-                        color: themePackStore.current().id === pack.id ? accentEdge(this.accentColorStore) : LINE,
+                        color: this.themePackId === pack.id ? accentEdge(this.accentColorStore) : LINE,
                       })
                       .onClick((): void => { this.applyQuickThemePack(pack); })
                     }, (pack: ThemePack): string => pack.id)

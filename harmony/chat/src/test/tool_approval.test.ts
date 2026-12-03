@@ -144,6 +144,7 @@ describe('handleToolApproval 纯逻辑(:1133-1172)', () => {
     assert.equal(conversationHasPendingTools(conv), true);
     const approved = applyToolApprovalToConversation(conv, 'c1', { kind: 'approved' });
     assert.equal(conversationHasPendingTools(approved), false);
+    assert.equal(applyToolApprovalToConversation(approved, 'c1', { kind: 'denied', reason: '重复提交' }), approved);
   });
   it('conversationHasPendingOrUnexecutedTools(:2543-2546)', () => {
     const pending = convWithTool(toolPart('c1', 'file_write', { type: 'pending' }));

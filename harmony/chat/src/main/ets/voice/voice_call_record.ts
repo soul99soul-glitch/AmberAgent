@@ -14,6 +14,9 @@ export const VOICE_CALL_DURATION_SEC_METADATA_KEY: string = 'voice_call_duration
 export const VOICE_CALL_ENGINE_MODE_METADATA_KEY: string = 'voice_call_engine_mode';
 export const VOICE_CALL_STARTED_AT_METADATA_KEY: string = 'voice_call_started_at';
 export const VOICE_CALL_ENDED_AT_METADATA_KEY: string = 'voice_call_ended_at';
+export const VOICE_CALL_RECAP_BULLETS_METADATA_KEY: string = 'voice_call_recap_bullets';
+export const VOICE_CALL_SAVED_TODOS_COUNT_METADATA_KEY: string = 'voice_call_saved_todos_count';
+export const VOICE_CALL_SAVED_MEMORIES_COUNT_METADATA_KEY: string = 'voice_call_saved_memories_count';
 
 export type VoiceCallMessageKind = 'transcript' | 'summary';
 
@@ -24,6 +27,9 @@ export interface VoiceCallMessageMeta {
   engineMode: VoiceCallEngineMode;
   startedAt: string;
   endedAt: string;
+  recapBullets: string[];
+  savedTodosCount: number;
+  savedMemoriesCount: number;
 }
 
 export interface VoiceCallSummaryMetaInput {
@@ -32,6 +38,9 @@ export interface VoiceCallSummaryMetaInput {
   engineMode: VoiceCallEngineMode;
   startedAt: string;
   endedAt: string;
+  recapBullets?: string[];
+  savedTodosCount?: number;
+  savedMemoriesCount?: number;
 }
 
 export interface VoiceCallTranscriptEntry {
@@ -49,6 +58,9 @@ export interface VoiceCallCardModel {
   endedAt: string;
   turnCount: number;
   previewLines: string[];
+  recapBullets: string[];
+  savedTodosCount: number;
+  savedMemoriesCount: number;
   entries: VoiceCallTranscriptEntry[];
   signature: string;
 }
@@ -81,6 +93,38 @@ const readNumberField = (meta: JsonObject, key: string): number => {
   return 0;
 };
 
+const readStringArrayField = (meta: JsonObject, key: string): string[] => {
+  const raw: JsonValue | undefined = meta[key];
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (let i: number = 0; i < raw.length; i++) {
+      const item: JsonValue = raw[i];
+      if (typeof item === 'string' && item.trim().length > 0) {
+        out.push(item.trim());
+      }
+    }
+    return out;
+  }
+  if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw) as JsonValue;
+      if (Array.isArray(parsed)) {
+        const out: string[] = [];
+        for (let i: number = 0; i < parsed.length; i++) {
+          const item: JsonValue = parsed[i];
+          if (typeof item === 'string' && item.trim().length > 0) {
+            out.push(item.trim());
+          }
+        }
+        return out;
+      }
+    } catch (_e) {
+      return [];
+    }
+  }
+  return [];
+};
+
 const readEngineModeField = (meta: JsonObject): VoiceCallEngineMode => {
   const raw: string = readStringField(meta, VOICE_CALL_ENGINE_MODE_METADATA_KEY);
   return raw === 'cascaded' ? 'cascaded' : 'codex_realtime';
@@ -105,6 +149,22 @@ export const makeVoiceCallSummaryMetadata = (input: VoiceCallSummaryMetaInput): 
   meta[VOICE_CALL_ENGINE_MODE_METADATA_KEY] = input.engineMode;
   if (input.startedAt.trim().length > 0) meta[VOICE_CALL_STARTED_AT_METADATA_KEY] = input.startedAt.trim();
   if (input.endedAt.trim().length > 0) meta[VOICE_CALL_ENDED_AT_METADATA_KEY] = input.endedAt.trim();
+  if (input.recapBullets !== undefined && input.recapBullets.length > 0) {
+    const cleanBullets: string[] = [];
+    for (let i: number = 0; i < input.recapBullets.length; i++) {
+      const b: string = input.recapBullets[i].trim();
+      if (b.length > 0) cleanBullets.push(b);
+    }
+    if (cleanBullets.length > 0) {
+      meta[VOICE_CALL_RECAP_BULLETS_METADATA_KEY] = cleanBullets;
+    }
+  }
+  if (input.savedTodosCount !== undefined && input.savedTodosCount > 0) {
+    meta[VOICE_CALL_SAVED_TODOS_COUNT_METADATA_KEY] = Math.floor(input.savedTodosCount);
+  }
+  if (input.savedMemoriesCount !== undefined && input.savedMemoriesCount > 0) {
+    meta[VOICE_CALL_SAVED_MEMORIES_COUNT_METADATA_KEY] = Math.floor(input.savedMemoriesCount);
+  }
   return meta;
 };
 
@@ -151,6 +211,9 @@ export const readVoiceCallMeta = (message: UIMessage): VoiceCallMessageMeta | nu
       engineMode: readEngineModeField(part.metadata),
       startedAt: readStringField(part.metadata, VOICE_CALL_STARTED_AT_METADATA_KEY),
       endedAt: readStringField(part.metadata, VOICE_CALL_ENDED_AT_METADATA_KEY),
+      recapBullets: readStringArrayField(part.metadata, VOICE_CALL_RECAP_BULLETS_METADATA_KEY),
+      savedTodosCount: readNumberField(part.metadata, VOICE_CALL_SAVED_TODOS_COUNT_METADATA_KEY),
+      savedMemoriesCount: readNumberField(part.metadata, VOICE_CALL_SAVED_MEMORIES_COUNT_METADATA_KEY),
     };
   }
   return null;
@@ -346,10 +409,14 @@ export const projectVoiceCallTimeline = (
     const engineMode: VoiceCallEngineMode = summary !== null ? summary.engineMode : bucket.fallbackEngineMode;
     const turnCount: number = computeVoiceCallTurnCount(bucket.entries);
     const previewLines: string[] = buildVoiceCallPreviewLines(bucket.entries, agentDisplayName, 2);
+    const recapBullets: string[] = summary !== null ? summary.recapBullets.slice() : [];
+    const savedTodosCount: number = summary !== null ? summary.savedTodosCount : 0;
+    const savedMemoriesCount: number = summary !== null ? summary.savedMemoriesCount : 0;
     const lastEntry: VoiceCallTranscriptEntry | null = bucket.entries.length > 0
       ? bucket.entries[bucket.entries.length - 1] : null;
     const signature: string = `${callId}|${durationSeconds}|${engineMode}|${turnCount}|${bucket.entries.length}|` +
-      `${lastEntry !== null ? `${lastEntry.messageId}:${lastEntry.text.length}` : ''}|${previewLines.join('\n')}`;
+      `${lastEntry !== null ? `${lastEntry.messageId}:${lastEntry.text.length}` : ''}|${previewLines.join('\n')}|` +
+      `${recapBullets.join('\n')}|${savedTodosCount}|${savedMemoriesCount}`;
 
     cardsByIndex.set(anchorIndex, {
       callId: callId,
@@ -359,6 +426,9 @@ export const projectVoiceCallTimeline = (
       endedAt: endedAt,
       turnCount: turnCount,
       previewLines: previewLines,
+      recapBullets: recapBullets,
+      savedTodosCount: savedTodosCount,
+      savedMemoriesCount: savedMemoriesCount,
       entries: bucket.entries,
       signature: signature,
     });

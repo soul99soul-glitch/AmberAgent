@@ -30,7 +30,7 @@ import {
 } from './tokens.ets';
 import {
   ThemePack, ThemePalette, BUILTIN_PACKS, PaletteDoc, readPalette, paletteToDoc,
-  parseThemePackJson, ThemePackPattern, ThemePackGradient,
+  parseThemePackJson, resolveThemeAccentInk, ThemePackPattern, ThemePackGradient,
 } from './theme_packs.ets';
 
 const PORTABLE_FORMAT: string = 'amber.theme.pack';
@@ -113,6 +113,8 @@ interface PortableDoc {
   paper?: string;
   accentHex?: string;
   inkHex?: string;
+  darkAccentHex?: string;
+  darkInkHex?: string;
   canvasStyle?: string;
   brandMark?: string;
   shortcutIconStyle?: string;
@@ -392,6 +394,34 @@ const parsePortableDoc = (doc: PortableDoc, result: ThemePackImportResult): Them
   } else {
     result.warnings.push('inkHex 缺失,已按强调色自动配色');
   }
+  // 深色强调色和上墨色各自回退到浅色槽，只有有效深色组合对比不足时才修正墨色。
+  let darkAccent: string | undefined = undefined;
+  let darkAccentInk: string | undefined = undefined;
+  if (doc.darkAccentHex !== undefined && doc.darkAccentHex !== null) {
+    const parsedDarkAccent: string | null = normalizeHexRgb(doc.darkAccentHex);
+    if (parsedDarkAccent === null) {
+      result.issues.push('darkAccentHex 必须是 #RRGGBB / 0xRRGGBB 颜色');
+      return result;
+    }
+    darkAccent = parsedDarkAccent;
+  }
+  if (doc.darkInkHex !== undefined && doc.darkInkHex !== null) {
+    const parsedDarkInk: string | null = normalizeHexRgb(doc.darkInkHex);
+    if (parsedDarkInk === null) {
+      result.issues.push('darkInkHex 必须是 #RRGGBB / 0xRRGGBB 颜色');
+      return result;
+    }
+    darkAccentInk = parsedDarkInk;
+  }
+  if (darkAccent !== undefined || darkAccentInk !== undefined) {
+    const effectiveDarkAccent: string = darkAccent ?? accent;
+    const darkAccentRgb: number = parseHexRgb(effectiveDarkAccent) ?? 0;
+    const darkInkRgb: number = parseHexRgb(darkAccentInk ?? accentInk) ?? 0;
+    if (contrastRatio(darkAccentRgb, darkInkRgb) < 3.0) {
+      result.warnings.push('darkAccentHex 与 darkInkHex 的有效配色对比度不足 3:1,已自动调整深色上墨色');
+      darkAccentInk = accentInkFor(effectiveDarkAccent);
+    }
+  }
   // paper 画布(五种已知;沉浸色/未知 → 回退暖纸)
   const paperRaw: string = typeof doc.paper === 'string' ? doc.paper : '';
   let pair: PalettePair | null = paperRaw.length > 0 ? paperPalettes(paperRaw) : null;
@@ -469,6 +499,8 @@ const parsePortableDoc = (doc: PortableDoc, result: ThemePackImportResult): Them
     light,
     dark,
   };
+  if (darkAccent !== undefined) pack.darkAccent = darkAccent;
+  if (darkAccentInk !== undefined) pack.darkAccentInk = darkAccentInk;
   if (patterns !== null && patterns.length > 0) pack.patterns = patterns;
   if (gradient !== null) pack.gradient = gradient;
   if (designDark) pack.designDark = true;
@@ -679,6 +711,9 @@ export const themePackToPortableJson = (pack: ThemePack): string => {
   } else if (pack.id === 'notion-blue') {
     paper = 'notion'; canvasStyle = 'flat'; brandMark = 'systemWordmark';
     shortcutIconStyle = 'phosphorFill'; chromeTypeface = 'system';
+  } else if (pack.id === 'arquiel-starbucks-forest') {
+    paper = 'paper'; canvasStyle = 'flat'; brandMark = 'serifWordmark';
+    shortcutIconStyle = 'phosphorFill'; chromeTypeface = 'system';
   }
   const ink: string = pack.accentInk ?? accentInkFor(pack.accent);
   const ext: HarmonyExtDoc = {
@@ -722,5 +757,10 @@ export const themePackToPortableJson = (pack: ThemePack): string => {
     design,
     harmony: ext,
   };
+  if (pack.darkAccent !== undefined) doc.darkAccentHex = pack.darkAccent;
+  if (pack.darkAccent !== undefined || pack.darkAccentInk !== undefined) {
+    const darkInk: string | undefined = resolveThemeAccentInk(pack, true);
+    if (pack.darkAccentInk !== undefined || darkInk !== ink) doc.darkInkHex = darkInk;
+  }
   return JSON.stringify(doc);
 };

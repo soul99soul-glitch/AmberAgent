@@ -7,14 +7,15 @@
 //   applyPaperPalette 覆写 pack 纸色;accent 走既有 setAccentColor。
 // 刷新:令牌变更收口(applyTheme/applyPaperPalette/setAccentColor/applyAmoledBlack)
 //   自动 bumpThemeEpoch → 全站 @Entry 页面 ForEach 纪元重挂载,整棵子树销毁重建。
-//   调用方另写 AppStorage accentColor / darkMode / homeDotGrid / themePackId
-//   供语义化订阅者(如点阵重绘开关)。
-// 持久化:KV theme_pack_id + theme_custom_packs(JSON 数组,导入包);
+//   applyThemePack 同步 AppStorage accentColor / darkMode / homeDotGrid / themePackId。
+// 持久化:KV theme_selection 合存当前包和手动强调色，theme_custom_packs 保存导入包。
 //   启动时 EntryAbility hydrate 后用 applyCurrentTheme 替代裸 applyTheme。
 
 import {
   applyTheme, setAccentColor, applyPaperPalette, applyAmoledBlack, BG,
+  ACCENT_OPTIONS, accentInkFor, contrastRatio, normalizeHexRgb, parseHexRgb,
 } from './tokens.ets';
+import { DISPLAY_SETTING_KEY } from '@amber/chat-domain';
 import type { KeyValueStore } from '@amber/chat-domain';
 
 // D0-11:AMOLED 纯黑(深色模式画布纯黑;持久化 KV theme_amoled_black)
@@ -22,11 +23,11 @@ const THEME_AMOLED_KEY: string = 'theme_amoled_black';
 let amoledBlack: boolean = false;
 export const isAmoledBlack = (): boolean => amoledBlack;
 
-// 应用 + 持久化;调用方负责 AppStorage 刷新(与模式切换同机制)
+// 立即重应用当前主题，避免持久化返回时用上一次的深浅模式覆盖系统变更。
 export const setAmoledBlack = async (kv: KeyValueStore, enabled: boolean, dark: boolean): Promise<void> => {
   amoledBlack = enabled;
-  await kv.put(THEME_AMOLED_KEY, enabled ? 'true' : 'false');
   applyCurrentTheme(dark);
+  await kv.put(THEME_AMOLED_KEY, enabled ? 'true' : 'false');
 };
 
 export interface ThemePalette {
@@ -64,6 +65,9 @@ export interface ThemePack {
   accent: string;
   // accent 填充上的墨色(跨平台 amber.theme.pack 的 inkHex;缺省 = 按 accent 对比度自动推导)
   accentInk?: string;
+  // 可选深色强调色槽(跨平台 amber.theme.pack 的 darkAccentHex / darkInkHex;深色模式优先使用,缺省回退 accent / accentInk)
+  darkAccent?: string;
+  darkAccentInk?: string;
   dotGrid: boolean; // 首页画布点阵(点阵·陶土/点阵·Pi);false = 平涂(Notion)
   // design 纹理(patterns 存在时优先于 dotGrid;iOS design 层为权威背景)
   patterns?: ThemePackPattern[];
@@ -77,7 +81,17 @@ export interface ThemePack {
 }
 
 const THEME_PACK_ID_KEY: string = 'theme_pack_id';
+const THEME_SELECTION_KEY: string = 'theme_selection';
 const THEME_CUSTOM_PACKS_KEY: string = 'theme_custom_packs';
+
+interface ThemeSelectionDoc {
+  packId: string;
+  accentOverride: string | null;
+}
+
+interface LegacyAccentDoc {
+  accentColor?: string;
+}
 
 // ── 内置包(iOS AmberThemePack.builtins 逐值;accentInk 取 iOS AmberAccentOption.inkHex) ──
 export const BUILTIN_PACKS: ThemePack[] = [
@@ -260,12 +274,53 @@ export const BUILTIN_PACKS: ThemePack[] = [
       border: '#262932', borderSoft: '#1B1E26',
     },
   },
+  {
+    id: 'arquiel-starbucks-forest',
+    displayName: '星巴克 · 森林燕麦',
+    accent: '#006241',
+    accentInk: '#F2F0EB',
+    darkAccent: '#CBA258',
+    darkAccentInk: '#1E3932',
+    dotGrid: false,
+    canvasScope: 'homeOnly',
+    designDark: true,
+    builtin: true,
+    light: {
+      bg: '#F2F0EB', surface: '#E9E5DC', surface2: '#E1DCD1',
+      ink: '#1E3932', ink2: '#39524A', muted: '#556B63', muted2: '#7A8C85',
+      border: '#D6D0C4', borderSoft: '#E5E0D6',
+    },
+    dark: {
+      bg: '#11211D', surface: '#1E3932', surface2: '#27483F',
+      ink: '#F2F0EB', ink2: '#D0DAD5', muted: '#B0BEB7', muted2: '#7E948B',
+      border: '#335248', borderSoft: '#253D36',
+    },
+  },
 ];
 
 // ── 应用 ──
 
+export const resolveThemeAccent = (pack: ThemePack, dark: boolean): string => {
+  const resolvedDark: boolean = resolveThemeDark(pack, dark);
+  return resolvedDark && pack.darkAccent !== undefined ? pack.darkAccent : pack.accent;
+};
+
+export const resolveThemeAccentInk = (pack: ThemePack, dark: boolean): string | undefined => {
+  if (!resolveThemeDark(pack, dark) || (pack.darkAccent === undefined && pack.darkAccentInk === undefined)) {
+    return pack.accentInk;
+  }
+  const accent: string = pack.darkAccent ?? pack.accent;
+  const ink: string = pack.darkAccentInk ?? pack.accentInk ?? accentInkFor(pack.accent);
+  return contrastRatio(parseHexRgb(accent) ?? 0, parseHexRgb(ink) ?? 0) >= 3.0 ? ink : accentInkFor(accent);
+};
+
+const applyAccent = (accent: string, ink?: string): void => {
+  setAccentColor(accent, ink);
+  AppStorage.setOrCreate<string>('accentColor', accent);
+};
+
 // 先跑 applyTheme 拿状态色/玻璃/HOME alpha 默认,再覆写 pack 纸色(pack 只管纸色组)
-export const applyThemePack = (pack: ThemePack, dark: boolean): void => {
+export const applyThemePack = (pack: ThemePack, dark: boolean, accentOverride: string | null = null): boolean => {
   dark = resolveThemeDark(pack, dark);
   applyTheme(dark);
   const p: ThemePalette = dark ? pack.dark : pack.light;
@@ -287,12 +342,17 @@ export const applyThemePack = (pack: ThemePack, dark: boolean): void => {
     bgFadeEnd: p.bg,
     bgGlass: `#CC${p.bg.substring(1)}`,
   });
-  setAccentColor(pack.accent, pack.accentInk);
   // D0-11:AMOLED 纯黑覆写(仅深色;画布/渐隐/玻璃改纯黑,卡片面保持原色分层)。
   //   源文件带自定义 design.dark 的包跳过(Android 同规则:让作者的深色色板/渐变生效)
   if (dark && amoledBlack && pack.designDark !== true && pack.fixedColorMode === undefined) {
     applyAmoledBlack();
   }
+  applyAccent(accentOverride ?? resolveThemeAccent(pack, dark),
+    accentOverride === null ? resolveThemeAccentInk(pack, dark) : undefined);
+  AppStorage.setOrCreate<boolean>('darkMode', dark);
+  AppStorage.setOrCreate<boolean>('homeDotGrid', pack.dotGrid);
+  AppStorage.setOrCreate<string>('themePackId', pack.id);
+  return dark;
 };
 
 // ── JSON 编解码(导入/导出;schema 校验,不合法返回 null 由调用方诚实报错) ──
@@ -318,6 +378,8 @@ interface ThemePackDoc {
   name?: string;
   accent?: string;
   accent_ink?: string;
+  dark_accent?: string;
+  dark_accent_ink?: string;
   dot_grid?: boolean;
   light?: PaletteDoc;
   dark?: PaletteDoc;
@@ -327,7 +389,7 @@ interface ThemePackDoc {
   canvas_scope?: string;
 }
 
-const isHexColor = (v: string): boolean => /^#[0-9a-fA-F]{6}$/.test(v);
+const isHexColor = (v: string): boolean => typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v);
 
 const PATTERN_KINDS: string[] = ['dots', 'grid', 'diagonal', 'crosses', 'waves', 'rings'];
 
@@ -405,6 +467,12 @@ export const parseThemePackJson = (text: string): ThemePack | null => {
     if (doc.accent_ink !== undefined && isHexColor(doc.accent_ink)) {
       pack.accentInk = doc.accent_ink;
     }
+    if (doc.dark_accent !== undefined && isHexColor(doc.dark_accent)) {
+      pack.darkAccent = doc.dark_accent;
+    }
+    if (doc.dark_accent_ink !== undefined && isHexColor(doc.dark_accent_ink)) {
+      pack.darkAccentInk = doc.dark_accent_ink;
+    }
     const patterns: ThemePackPattern[] | null = readPatterns(doc.patterns);
     if (patterns !== null) pack.patterns = patterns;
     const gradient: ThemePackGradient | null = readGradient(doc.gradient);
@@ -433,6 +501,12 @@ export const themePackToJson = (pack: ThemePack): string => {
   if (pack.accentInk !== undefined) {
     doc.accent_ink = pack.accentInk;
   }
+  if (pack.darkAccent !== undefined) {
+    doc.dark_accent = pack.darkAccent;
+  }
+  if (pack.darkAccentInk !== undefined) {
+    doc.dark_accent_ink = pack.darkAccentInk;
+  }
   if (pack.patterns !== undefined) {
     doc.patterns = pack.patterns;
   }
@@ -450,8 +524,34 @@ export const themePackToJson = (pack: ThemePack): string => {
 
 // ── 注册表(启动 hydrate 一次;服务非状态,UI 刷新走 AppStorage 既定机制) ──
 
+const readThemeSelection = (raw: string | null): ThemeSelectionDoc | null => {
+  if (raw === null) return null;
+  try {
+    const doc = JSON.parse(raw) as ThemeSelectionDoc | null;
+    if (doc === null || typeof doc.packId !== 'string' || doc.packId.length === 0) return null;
+    return { packId: doc.packId, accentOverride: normalizeHexRgb(doc.accentOverride ?? '') };
+  } catch (_e) {
+    return null;
+  }
+};
+
+const readLegacyAccent = (raw: string | null, pack: ThemePack): string | null => {
+  if (raw === null) return null;
+  try {
+    const doc = JSON.parse(raw) as LegacyAccentDoc | null;
+    const accent: string | null = normalizeHexRgb(doc?.accentColor ?? '');
+    // 旧字段也保存过主题包基准色。只有色板里的颜色才可能来自手动选择。
+    return accent !== null && ACCENT_OPTIONS.indexOf(accent) >= 0
+      && accent !== normalizeHexRgb(pack.accent) && accent !== normalizeHexRgb(pack.darkAccent ?? '') ? accent : null;
+  } catch (_e) {
+    return null;
+  }
+};
+
 class ThemePackStore {
   private currentPack: ThemePack = BUILTIN_PACKS[0];
+  private previewPack: ThemePack | null = null;
+  private accentOverride: string | null = null;
   private imported: ThemePack[] = [];
   private hydration: Promise<void> | null = null;
 
@@ -462,7 +562,10 @@ class ThemePackStore {
 
   private async readPreferences(kv: KeyValueStore): Promise<void> {
     const read = (key: string): Promise<string | null> => kv.get(key).catch((): null => null);
-    const values = await Promise.all([read(THEME_CUSTOM_PACKS_KEY), read(THEME_PACK_ID_KEY), read(THEME_AMOLED_KEY)]);
+    const values = await Promise.all([
+      read(THEME_CUSTOM_PACKS_KEY), read(THEME_SELECTION_KEY), read(THEME_PACK_ID_KEY),
+      read(DISPLAY_SETTING_KEY), read(THEME_AMOLED_KEY),
+    ]);
     const rawCustom: string | null = values[0];
     try {
       if (rawCustom !== null) {
@@ -475,13 +578,30 @@ class ThemePackStore {
     } catch (_e) {
       // 损坏 → 空导入库(不阻断启动)
     }
-    const selected: ThemePack | undefined = this.all().find((p: ThemePack): boolean => p.id === values[1]);
+    const selection: ThemeSelectionDoc | null = readThemeSelection(values[1]);
+    const packId: string | null = selection?.packId ?? values[2];
+    const selected: ThemePack | undefined = this.all().find((p: ThemePack): boolean => p.id === packId);
     if (selected !== undefined) this.currentPack = selected;
-    amoledBlack = values[2] === 'true';
+    this.accentOverride = selection === null
+      ? readLegacyAccent(values[3], this.currentPack)
+      : selected === undefined ? null : selection.accentOverride;
+    amoledBlack = values[4] === 'true';
   }
 
   current(): ThemePack {
     return this.currentPack;
+  }
+
+  active(): ThemePack {
+    return this.previewPack ?? this.currentPack;
+  }
+
+  setPreview(pack: ThemePack | null): void {
+    this.previewPack = pack;
+  }
+
+  apply(dark: boolean): boolean {
+    return applyThemePack(this.active(), dark, this.previewPack === null ? this.accentOverride : null);
   }
 
   all(): ThemePack[] {
@@ -492,9 +612,22 @@ class ThemePackStore {
     return this.imported;
   }
 
-  async select(kv: KeyValueStore, pack: ThemePack): Promise<void> {
+  select(kv: KeyValueStore, pack: ThemePack): Promise<void> {
     this.currentPack = pack;
-    await kv.put(THEME_PACK_ID_KEY, pack.id);
+    this.previewPack = null;
+    this.accentOverride = null;
+    return this.saveSelection(kv);
+  }
+
+  setAccent(kv: KeyValueStore, accent: string): Promise<void> {
+    this.accentOverride = accent;
+    applyAccent(accent);
+    return this.saveSelection(kv);
+  }
+
+  private saveSelection(kv: KeyValueStore): Promise<void> {
+    const selection: ThemeSelectionDoc = { packId: this.currentPack.id, accentOverride: this.accentOverride };
+    return kv.put(THEME_SELECTION_KEY, JSON.stringify(selection));
   }
 
   async addImported(kv: KeyValueStore, pack: ThemePack): Promise<void> {
@@ -506,7 +639,8 @@ class ThemePackStore {
     this.imported = this.imported.filter((p: ThemePack): boolean => p.id !== id);
     if (this.currentPack.id === id) {
       this.currentPack = BUILTIN_PACKS[0];
-      await kv.put(THEME_PACK_ID_KEY, this.currentPack.id);
+      this.accentOverride = null;
+      await this.saveSelection(kv);
     }
     await this.saveImported(kv);
   }
@@ -524,34 +658,36 @@ export const resolveThemeDark = (pack: ThemePack, preferredDark: boolean): boole
   return pack.fixedColorMode === 'dark' || (pack.fixedColorMode !== 'light' && preferredDark);
 };
 
-// 全局主题应用入口(模式切换/系统深浅变化时替代裸 applyTheme;pack 由 store 提供)
-export const applyCurrentTheme = (dark: boolean): void => {
-  applyThemePack(themePackStore.current(), dark);
+export const resolvePreferredDark = (mode: string, systemDark: boolean): boolean => {
+  return mode === 'dark' || (mode === 'system' && systemDark);
 };
+
+// 全局主题应用入口(模式切换/系统深浅变化时替代裸 applyTheme;pack 由 store 提供)
+export const applyCurrentTheme = (dark: boolean): boolean => themePackStore.apply(dark);
 
 // ── 首页画布纹理访问(patterns 优先于 dotGrid;iOS design 层为权威背景) ──
 
 export const currentCanvasPatterns = (): ThemePackPattern[] => {
-  return themePackStore.current().patterns ?? [];
+  return themePackStore.active().patterns ?? [];
 };
 
 // 当前模式的渐变 stops;无渐变 → null(调用方退化为纯色)
 export const currentCanvasGradient = (dark: boolean): string[] | null => {
-  const g: ThemePackGradient | undefined = themePackStore.current().gradient;
+  const g: ThemePackGradient | undefined = themePackStore.active().gradient;
   if (g === undefined) return null;
   return dark ? g.darkColors : g.colors;
 };
 
 // iOS 角度 → ArkUI linearGradient angle(ArkUI 0°=从下往上、顺时针为正;iOS 0°=从左往右)
 export const currentCanvasGradientAngle = (): number => {
-  const g: ThemePackGradient | undefined = themePackStore.current().gradient;
+  const g: ThemePackGradient | undefined = themePackStore.active().gradient;
   if (g === undefined) return 180;
   return (g.angle + 90) % 360;
 };
 
 // 纹理作用域(缺省 homeOnly;DesignCanvasLayer 按 surface 判定可见性)
 export const currentCanvasScope = (): string => {
-  return themePackStore.current().canvasScope ?? 'homeOnly';
+  return themePackStore.active().canvasScope ?? 'homeOnly';
 };
 
 // 页面根背景渐变 stops(均匀分布,对齐 SwiftUI LinearGradient);无渐变 → BG 双色点平涂。

@@ -93,6 +93,39 @@ export struct VoiceCallTranscriptSheet {
       } else {
         Scroll() {
           Column({ space: 10 }) {
+            if (this.card.recapBullets.length > 0) {
+              Column({ space: 6 }) {
+                Text('通话纪要')
+                  .fontSize(12.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontFamily(FONT_SANS_SEMIBOLD)
+                  .fontColor(this.accentColorStore)
+                ForEach(this.card.recapBullets, (bullet: string): void => {
+                  Row({ space: 6 }) {
+                    Column()
+                      .width(4.5)
+                      .height(4.5)
+                      .borderRadius(999)
+                      .backgroundColor(this.accentColorStore)
+                      .margin({ top: 7 })
+                    Text(bullet)
+                      .fontSize(13)
+                      .fontFamily(FONT_SANS)
+                      .fontColor(INK)
+                      .lineHeight(19)
+                      .layoutWeight(1)
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Top)
+                }, (bullet: string, index: number): string => `sheet-recap-${index}-${bullet}`)
+              }
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 11, bottom: 11 })
+              .borderRadius(14)
+              .backgroundColor(accentSoftBg(this.accentColorStore))
+              .border({ width: 0.75, color: accentEdge(this.accentColorStore) })
+              .alignItems(HorizontalAlign.Start)
+            }
             ForEach(this.card.entries, (entry: VoiceCallTranscriptEntry): void => {
               Column({ space: 6 }) {
                 Row() {
