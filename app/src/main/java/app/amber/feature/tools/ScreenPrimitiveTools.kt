@@ -554,7 +554,9 @@ internal class ScreenPrimitiveTools(
      */
     val screenScreenshotTool = Tool(
         name = "screen_screenshot",
-        description = "Capture one screen frame for VLM reasoning from the active virtual display, or via MediaProjection for the physical screen.",
+        description = "Capture one screen frame for VLM reasoning from the active virtual display, or via MediaProjection for the physical screen. " +
+            "The returned `path` can be passed directly to `send_to_chat` (to display inline in the conversation), " +
+            "`save_to_gallery` (to save into Pictures/Amber), `ocr_image`, `image_convert`, or `share_file`.",
         parameters = { InputSchema.Obj(properties = buildJsonObject { }) },
         needsApproval = true,
         execute = { input ->

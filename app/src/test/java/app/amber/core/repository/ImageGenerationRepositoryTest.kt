@@ -2,6 +2,7 @@ package app.amber.core.repository
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.room.Room
 import app.amber.agent.data.db.AppDatabase
 import app.amber.ai.core.InputSchema
@@ -112,6 +113,8 @@ class ImageGenerationRepositoryTest {
             providerCatalog = providerCatalog,
             filesManager = filesManager,
             promptConfigRepository = AgentPromptConfigRepository(context),
+            context = context,
+            workspaceManager = app.amber.feature.workspace.WorkspaceManager(context),
         )
     }
 
@@ -184,7 +187,7 @@ class ImageGenerationRepositoryTest {
     @Test
     fun editPassesEditParamsWithSourceReference() = runTest {
         val conversationId = conversationId()
-        val source = File(filesManager.getChatImagesDir(conversationId), "source.png").apply {
+        val source = File(filesManager.getChatMediaDir(conversationId), "source image.png").apply {
             parentFile?.mkdirs()
             writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4))
         }
@@ -195,12 +198,12 @@ class ImageGenerationRepositoryTest {
             numOfImages = 1,
             conversationId = conversationId,
             mode = ImageGenerationMode.EDIT,
-            sourceImageUrl = "file://${source.absolutePath}",
+            sourceImageUrl = Uri.fromFile(source).toString(),
         )
         assertTrue(result.isSuccess)
         val received = fakeProvider.received.single()
         assertEquals(ImageGenerationMode.EDIT, received.mode)
-        assertEquals("file://${source.absolutePath}", received.sourceImageUrl)
+        assertEquals("file://${source.canonicalPath}", received.sourceImageUrl)
         assertTrue(result.getOrThrow().single().file.exists())
     }
 
@@ -380,7 +383,7 @@ class ImageGenerationRepositoryTest {
         assertTrue(parts.isNotEmpty())
         val received = fakeProvider.received.single()
         assertEquals(ImageGenerationMode.EDIT, received.mode)
-        assertEquals("file://${source.absolutePath}", received.sourceImageUrl)
+        assertEquals("file://${source.canonicalPath}", received.sourceImageUrl)
         // The result image parts record the source reference.
         val imageParts = parts.filterIsInstance<app.amber.ai.ui.UIMessagePart.Image>()
         assertEquals(1, imageParts.size)

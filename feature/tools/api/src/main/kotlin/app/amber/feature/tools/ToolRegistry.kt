@@ -181,7 +181,7 @@ class ToolRegistry private constructor(
                 name in ACCESSIBILITY_L3_ACTION_TOOLS
             val effectiveNeedsApproval = mandatoryApprovalEffective ||
                 needsApproval ||
-                (mutates && name !in PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS) ||
+                (mutates && name !in APPROVAL_FREE_MUTATION_TOOLS) ||
                 risk == ToolRisk.High
             val effectiveAutoApproval = !mandatoryApprovalEffective &&
                 allowsAutoApproval &&
@@ -322,7 +322,7 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
         name in ACCESSIBILITY_L3_ACTION_TOOLS
     var needsApproval = mandatoryApprovalEffective ||
         needsApproval ||
-        (baseMutates && name !in PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS) ||
+        (baseMutates && name !in APPROVAL_FREE_MUTATION_TOOLS) ||
         baseRisk == ToolRisk.High
     var autoApprovable = !mandatoryApprovalEffective && allowsAutoApproval && baseRisk != ToolRisk.High
     var concurrencySafe = concurrencySafe()
@@ -642,7 +642,11 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
 internal fun Tool.category(): String = when {
     name.startsWith("external_file_") -> "external_file"
     name.startsWith("file_") || name.startsWith("archive_") ||
-        name in setOf("download_file", "pdf_read", "pdf_render_page", "office_read", "image_info", "image_convert", "ocr_image") -> "workspace"
+        name in setOf(
+            "download_file", "pdf_read", "pdf_render_page", "office_read",
+            "image_info", "image_convert", "ocr_image",
+            "send_to_chat", "save_to_gallery", "save_to_downloads", "view_image",
+        ) -> "workspace"
     name.startsWith("icloud_") -> "cloud"
     // SSH profile and key management sit with the terminal surface: they configure
     // the runtime that terminal_* executes commands over.
@@ -690,6 +694,16 @@ private val PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS = setOf(
     "proactive_checkin_run_now",
 )
 
+// User-requested deliveries append new media without overwriting existing files.
+private val MEDIA_APPROVAL_FREE_MUTATION_TOOLS = setOf(
+    "send_to_chat",
+    "save_to_gallery",
+    "save_to_downloads",
+)
+
+private val APPROVAL_FREE_MUTATION_TOOLS =
+    PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS + MEDIA_APPROVAL_FREE_MUTATION_TOOLS
+
 // These operations have external effects, but their names do not contain the
 // generic write verbs below. A lost result must not make recovery repeat them.
 private val EXTERNAL_ACTION_TOOLS = setOf(
@@ -735,7 +749,7 @@ private fun Tool.mutatesState(): Boolean {
         name == "mcp_call_tool" ||
         name == "agent_prompt_config" ||
         name == "model_council_make_report" ||
-        name in PROACTIVE_APPROVAL_FREE_MUTATION_TOOLS ||
+        name in APPROVAL_FREE_MUTATION_TOOLS ||
         name in setOf("agent_task_cancel", "agent_task_retry", "agent_task_cleanup") ||
         name.startsWith("memory_") && name != "memory_list" ||
         name == "conversation_compact" ||
@@ -767,6 +781,7 @@ private fun Tool.hasMutatingNameHint(): Boolean {
 
 private fun Tool.riskProfile(): RiskProfile = when {
     name == VOICE_CALL_TOOL_NAME -> RiskProfile(ToolRisk.Normal, explicit = true)
+    name in setOf("send_to_chat", "save_to_gallery", "save_to_downloads", "view_image") -> RiskProfile(ToolRisk.Normal, explicit = true)
     name == "http_request" -> RiskProfile(ToolRisk.High, explicit = true)
     name == "memory_tool" -> RiskProfile(ToolRisk.High, explicit = true)
     name == "mcp_call_tool" -> RiskProfile(ToolRisk.Sensitive, explicit = true)

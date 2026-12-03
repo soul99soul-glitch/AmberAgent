@@ -17,6 +17,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -455,6 +456,40 @@ class FilesManager(
         return dir
     }
 
+    /**
+     * Per-conversation persistent storage for media/files sent to chat via
+     * `send_to_chat` (e.g. virtual-screen captures, workspace outputs, gallery copies).
+     */
+    fun getChatMediaDir(conversationId: Uuid): File {
+        // Keep the media alongside generated images so existing chat backups carry the bytes.
+        val relative = "${FileFolders.CHAT_IMAGES}/$conversationId/${FileFolders.CHAT_MEDIA}"
+        val filesDir = context.filesDir
+        val dir = filesDir.resolve(relative)
+        check(dir.canonicalFile == filesDir.canonicalFile.resolve(relative)) { "Invalid conversation media directory" }
+        check(dir.isDirectory || dir.mkdirs() || dir.isDirectory) { "Could not create conversation media directory" }
+        return dir
+    }
+
+    suspend fun publishChatMediaFile(staged: File, destination: File) {
+        withManagedFileWrite { Files.move(staged.toPath(), destination.toPath()) }
+    }
+
+    suspend fun deleteChatMediaDirAndAwait(
+        conversationId: Uuid,
+        expectedRestoreEpoch: Long? = null,
+    ) {
+        val capturedEpoch = expectedRestoreEpoch
+            ?: currentCoroutineContext()[SyncRestoreWriteEpoch]?.value
+        withContext(Dispatchers.IO + restoreEpochContext(capturedEpoch)) {
+            withManagedFileWrite {
+                val dir = context.filesDir.resolve(FileFolders.CHAT_MEDIA).resolve(conversationId.toString())
+                if (dir.exists()) {
+                    dir.deleteRecursively()
+                }
+            }
+        }
+    }
+
     /** Recursively delete all chat-inline generated images for a conversation. */
     fun deleteChatImagesDir(conversationId: Uuid) {
         deleteChatImagesDirInternal(conversationId)
@@ -833,6 +868,8 @@ object FileFolders {
     const val SKILLS_PREVIOUS = "skills_previous"
     /** Per-conversation generate_image output — `filesDir/chat_images/{convId}/…` */
     const val CHAT_IMAGES = "chat_images"
+    /** Folder for send_to_chat media. Early builds used it as a top-level root. */
+    const val CHAT_MEDIA = "chat_media"
     /** Standalone ImgGenPage gallery — `filesDir/images/…` */
     const val IMAGES = "images"
 }

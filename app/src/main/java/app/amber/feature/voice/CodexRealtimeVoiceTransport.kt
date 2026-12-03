@@ -68,6 +68,14 @@ interface CodexRealtimeDelegationExecutor {
         producedVisibleTimelineReply = false,
     )
 
+    suspend fun steerActiveDelegation(prompt: String): Boolean = false
+
+    fun executeVoiceControl(action: String): String? = null
+
+    suspend fun confirmActiveDelegationStop(): Boolean = true
+
+    fun detachActiveDelegation() {}
+
     fun cancelActiveDelegation()
 }
 
@@ -425,12 +433,20 @@ class CodexRealtimeVoiceTransport(
 
     private var callbacks: VoiceCallTransportCallbacks? = null
     private var isStopped = false
-    private var didReportDisconnect = false
+    private var started = false
+    private var connectionFailure: CodexRealtimeException.Disconnected? = null
     private val handledDelegationIds = mutableSetOf<String>()
     private val finishedTurnKeys = mutableSetOf<String>()
     private var activeDelegationJob: Job? = null
     private var activeDelegationItemId: String? = null
     private var audioLevelPollJob: Job? = null
+    private var userTranscriptInProgress = false
+    private var assistantTranscriptInProgress = false
+    private var audioLevels = CodexRealtimeAudioLevels()
+    private val busySpeaking: Boolean
+        get() = userTranscriptInProgress || assistantTranscriptInProgress ||
+            audioLevels.inputLevel > 0.18f || audioLevels.outputLevel > 0.04f
+    private val milestoneThrottler = VoiceMilestoneThrottler()
 
     override fun attach(callbacks: VoiceCallTransportCallbacks) {
         this.callbacks = callbacks
@@ -438,7 +454,8 @@ class CodexRealtimeVoiceTransport(
 
     override suspend fun start() {
         isStopped = false
-        didReportDisconnect = false
+        started = false
+        connectionFailure = null
         handledDelegationIds.clear()
         finishedTurnKeys.clear()
 
@@ -474,6 +491,7 @@ class CodexRealtimeVoiceTransport(
             throw e
         }
 
+        started = true
         callbacks?.onStatusChanged(null, false)
         callbacks?.onAudioRouteChanged?.invoke(peerEngine.currentAudioRoute())
         startAudioLevelPolling()
@@ -483,6 +501,15 @@ class CodexRealtimeVoiceTransport(
         val trimmed = text.trim()
         if (isStopped || trimmed.isEmpty()) return
         signalingClient.sendSessionContextAppend(trimmed)
+    }
+
+    override suspend fun injectContext(
+        text: String,
+        channel: CodexRealtimeContextAppendChannel?,
+    ) {
+        val trimmed = text.trim()
+        if (isStopped || trimmed.isEmpty()) return
+        signalingClient.sendSessionContextAppend(trimmed, channel = channel)
     }
 
     override fun setInputMuted(muted: Boolean) {
@@ -518,6 +545,12 @@ class CodexRealtimeVoiceTransport(
         audioLevelPollJob?.cancel()
         audioLevelPollJob = null
         if (cancelMainBrainTurn) cancelCurrentTurn()
+        else {
+            delegationExecutor.detachActiveDelegation()
+            activeDelegationJob?.cancel()
+            activeDelegationJob = null
+            activeDelegationItemId = null
+        }
         peerEngine.onConnectionLost = null
         peerEngine.onRouteChanged = null
         peerEngine.close()
@@ -539,6 +572,7 @@ class CodexRealtimeVoiceTransport(
             createdCall = result
             result.answerSdp
         }
+        connectionFailure?.let { throw it }
         if (isStopped) throw CancellationException()
         val call = createdCall ?: throw CodexRealtimeException.InvalidAnswerSdp()
 
@@ -553,6 +587,7 @@ class CodexRealtimeVoiceTransport(
                 scope.launch { handleUnexpectedDisconnect(reason) }
             },
         )
+        connectionFailure?.let { throw it }
     }
 
     private fun handleServerEvent(event: CodexRealtimeServerEvent) {
@@ -567,11 +602,13 @@ class CodexRealtimeVoiceTransport(
             }
             is CodexRealtimeServerEvent.InputTranscriptAdded -> {
                 if (event.text.isNotEmpty()) {
+                    userTranscriptInProgress = true
                     callbacks?.onUserTranscriptDelta?.invoke(event.text)
                 }
             }
             is CodexRealtimeServerEvent.OutputTranscriptAdded -> {
                 if (event.text.isNotEmpty()) {
+                    assistantTranscriptInProgress = true
                     callbacks?.onAssistantTextDelta?.invoke(event.text)
                 }
             }
@@ -582,9 +619,12 @@ class CodexRealtimeVoiceTransport(
                 }
                 val trimmed = event.transcript.trim()
                 when (event.role) {
-                    CodexRealtimeServerEvent.TurnRole.USER ->
+                    CodexRealtimeServerEvent.TurnRole.USER -> {
+                        userTranscriptInProgress = false
                         callbacks?.onUserTurnCompleted?.invoke(trimmed)
+                    }
                     CodexRealtimeServerEvent.TurnRole.ASSISTANT -> {
+                        assistantTranscriptInProgress = false
                         callbacks?.onAssistantTranscriptCompleted?.invoke(trimmed)
                         callbacks?.onAssistantTurnCompleted?.invoke()
                         callbacks?.onRealtimeOutputFinished?.invoke()
@@ -592,7 +632,10 @@ class CodexRealtimeVoiceTransport(
                     CodexRealtimeServerEvent.TurnRole.UNKNOWN -> Unit
                 }
             }
-            CodexRealtimeServerEvent.ResponseDone -> callbacks?.onRealtimeOutputFinished?.invoke()
+            CodexRealtimeServerEvent.ResponseDone -> {
+                assistantTranscriptInProgress = false
+                callbacks?.onRealtimeOutputFinished?.invoke()
+            }
             is CodexRealtimeServerEvent.DelegationCreated -> {
                 if (event.target == "client") {
                     handleDelegationCreated(event.itemId, event.prompt)
@@ -600,6 +643,27 @@ class CodexRealtimeVoiceTransport(
             }
             is CodexRealtimeServerEvent.Error -> {
                 val localized = CodexRealtimeErrorLocalizer.localizeServerError(event.code, event.message)
+                val normalizedCode = event.code?.trim()?.lowercase().orEmpty()
+                val loweredMessage = event.message.trim().lowercase()
+                val isUnrecoverableAccountError = normalizedCode.contains("auth") ||
+                    !VoiceCallReconnectPolicy.isRecoverable("$normalizedCode $loweredMessage")
+                if (isUnrecoverableAccountError) {
+                    handleUnexpectedDisconnect(localized, recoverable = false)
+                    return
+                }
+                val isSessionDropped = normalizedCode.contains("session_expired") ||
+                    normalizedCode.contains("session_closed") ||
+                    normalizedCode.contains("session_not_found") ||
+                    (loweredMessage.contains("session") && (
+                        loweredMessage.contains("expired") ||
+                            loweredMessage.contains("closed") ||
+                            loweredMessage.contains("not found")
+                        ))
+                if (isSessionDropped) {
+                    handleUnexpectedDisconnect("语音会话已断开")
+                    return
+                }
+                assistantTranscriptInProgress = false
                 callbacks?.onAssistantTurnFailed?.invoke(localized)
             }
             is CodexRealtimeServerEvent.Unknown -> Unit
@@ -610,6 +674,66 @@ class CodexRealtimeVoiceTransport(
         val trimmedPrompt = prompt.trim()
         if (trimmedPrompt.isEmpty() || !handledDelegationIds.add(itemId)) return
 
+        val control = CodexRealtimePromptBuilder.localVoiceControlAction(trimmedPrompt)
+        if (control != null) {
+            val result = delegationExecutor.executeVoiceControl(control)
+            if (result != null) {
+                if (control != "end") scope.launch { respondToDelegation(itemId, result) }
+                return
+            }
+        }
+
+        val runningItemId = activeDelegationItemId
+        if (runningItemId == null || activeDelegationJob?.isActive != true || control != null) {
+            launchPrimaryDelegation(itemId, trimmedPrompt)
+            return
+        }
+
+        when (VoiceActiveDelegationRouter.classify(trimmedPrompt, hasActiveDelegation = true)) {
+            ActiveDelegationIntent.CANCEL -> scope.launch {
+                val stopped = runCatching { delegationExecutor.confirmActiveDelegationStop() }.getOrDefault(false)
+                if (isStopped) return@launch
+                if (stopped && activeDelegationItemId == runningItemId) {
+                    cancelCurrentTurn()
+                    respondToDelegation(itemId, "已提交停止后台任务的请求。")
+                } else {
+                    respondToDelegation(itemId, "这次未确认后台任务已停止，请以对话里的任务状态为准。")
+                }
+            }
+            ActiveDelegationIntent.CHITCHAT -> scope.launch {
+                respondToDelegation(itemId, "后台任务仍在继续处理，请自然陪用户继续聊，完成后我会自动同步结果。")
+            }
+            ActiveDelegationIntent.STEER -> scope.launch {
+                if (isStopped) return@launch
+                val steered = activeDelegationItemId == runningItemId &&
+                    runCatching { delegationExecutor.steerActiveDelegation(trimmedPrompt) }.getOrDefault(false)
+                if (isStopped) return@launch
+                if (steered) {
+                    if (activeDelegationItemId == runningItemId) {
+                        callbacks?.onStatusChanged("已向在途任务同步新要求…", true)
+                    }
+                    respondToDelegation(itemId, "已将新的纠偏或补充要求同步给正在执行的后台任务，会保留前序上下文继续处理。")
+                } else if (activeDelegationItemId == null) {
+                    launchPrimaryDelegation(itemId, trimmedPrompt)
+                } else {
+                    respondToDelegation(itemId, "当前任务暂时收不到追加要求，会继续运行。请稍后再补充。")
+                }
+            }
+        }
+    }
+
+    private suspend fun respondToDelegation(itemId: String, text: String) {
+        if (isStopped) return
+        try {
+            signalingClient.sendDelegationContextAppend(itemId, text)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The sideband disconnect observer handles call recovery.
+        }
+    }
+
+    private fun launchPrimaryDelegation(itemId: String, trimmedPrompt: String) {
         val previousItemId = activeDelegationItemId
         activeDelegationJob?.cancel()
         delegationExecutor.cancelActiveDelegation()
@@ -617,6 +741,7 @@ class CodexRealtimeVoiceTransport(
             callbacks?.onDelegationFinished?.invoke(previousItemId, false)
         }
         activeDelegationItemId = itemId
+        milestoneThrottler.reset()
 
         callbacks?.onDelegationStarted?.invoke(itemId)
         callbacks?.onStatusChanged("正在由 Amber 主脑处理任务…", true)
@@ -627,6 +752,21 @@ class CodexRealtimeVoiceTransport(
                 val outcome = delegationExecutor.executeDelegationWithOutcome(itemId, trimmedPrompt) { status ->
                     if (!isStopped && activeDelegationItemId == itemId) {
                         callbacks?.onStatusChanged(status ?: "正在由 Amber 主脑处理任务…", true)
+                        val milestone = milestoneThrottler.offer(
+                            rawStatus = status,
+                            isUserOrAssistantBusySpeaking = busySpeaking,
+                        )
+                        if (milestone != null) {
+                            scope.launch milestone@{
+                                if (isStopped || activeDelegationItemId != itemId || busySpeaking) return@milestone
+                                runCatching {
+                                    signalingClient.sendSessionContextAppend(
+                                        text = "【后台进展轻播报】$milestone（请用极简一句自然轻声同步进度，不要打断用户）",
+                                        channel = CodexRealtimeContextAppendChannel.COMMENTARY,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (isStopped || activeDelegationItemId != itemId) return@launch
@@ -664,12 +804,14 @@ class CodexRealtimeVoiceTransport(
         callbacks?.onRealtimePhaseChanged?.invoke(VoiceCallPhase.LISTENING)
     }
 
-    private fun handleUnexpectedDisconnect(reason: String) {
-        if (isStopped || didReportDisconnect) return
-        didReportDisconnect = true
+    private fun handleUnexpectedDisconnect(reason: String, recoverable: Boolean = VoiceCallReconnectPolicy.isRecoverable(reason)) {
+        if (isStopped || connectionFailure != null) return
+        val failure = CodexRealtimeException.Disconnected(reason, recoverable)
+        connectionFailure = failure
+        if (!started) return
         val cb = callbacks
-        stop()
-        cb?.onConnectionClosed?.invoke(reason)
+        stop(cancelMainBrainTurn = !recoverable)
+        cb?.onConnectionClosed?.invoke(failure)
     }
 
     private fun startAudioLevelPolling() {
@@ -678,6 +820,7 @@ class CodexRealtimeVoiceTransport(
             while (isActive && !isStopped) {
                 val levels = runCatching { peerEngine.pollAudioLevels() }
                     .getOrDefault(CodexRealtimeAudioLevels())
+                audioLevels = levels
                 callbacks?.onAudioLevelsChanged?.invoke(levels.inputLevel, levels.outputLevel)
                 delay(120L)
             }

@@ -184,6 +184,7 @@ internal fun ChatPageComposerHost(
     loading: Boolean,
     setting: Settings,
     conversation: Conversation,
+    voiceVisualLaunchers: app.amber.feature.voice.VoiceCallVisualLaunchers,
     contextCompacts: List<ConversationCompact>,
     compactLifecycleState: CompactLifecycleState,
     enableWebSearch: Boolean,
@@ -452,6 +453,8 @@ internal fun ChatPageComposerHost(
                         runCatching { context.startActivity(intent) }
                     },
                     onDismissFailed = voiceCallManager::dismissFailedState,
+                    onCapturePhoto = voiceVisualLaunchers.capturePhoto,
+                    onPickPhoto = voiceVisualLaunchers.pickPhoto,
                 )
                 stage.bottomChrome()
             }

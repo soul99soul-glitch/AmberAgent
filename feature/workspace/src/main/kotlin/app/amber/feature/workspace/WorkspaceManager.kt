@@ -85,6 +85,10 @@ class WorkspaceManager(private val context: Context) {
     suspend fun readBytesCapped(relativePath: String, maxBytes: Int): ByteArray =
         documents.readBytesCapped(relativePath, maxBytes)
 
+    /** Open a workspace file from an I/O context. The caller closes the stream. */
+    fun openInputStream(relativePath: String): java.io.InputStream =
+        documents.openInputStream(relativePath)
+
     suspend fun writeText(relativePath: String, content: String, append: Boolean = false): WorkspaceEntry =
         withDocumentMutation {
             documents.writeText(relativePath, content, append).also { invalidateMirrorPaths(relativePath) }

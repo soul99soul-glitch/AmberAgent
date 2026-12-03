@@ -99,6 +99,7 @@ class ExecutionPolicyCoveragePinTest {
             "officepro_make_report",
             "model_council_make_report",
             "share_file",
+            "send_to_chat", "view_image", "generate_image",
         )
 
         /** Pinned snapshot of [ExecutionPolicyGate.NETWORK_URL_ARGS] (domain dimension). */
@@ -107,14 +108,14 @@ class ExecutionPolicyCoveragePinTest {
             "webview_open", "webview_open_link",
             "wm_open", "wm_signed_fetch", "wm_site_add",
             "screen_open_url",
-            "intent_open", "officepro_open", "deep_read_open",
+            "intent_open", "officepro_open",
         )
 
         /** Pinned snapshot of [ExecutionPolicyGate.UNMODELED_ROOT_PATH_TOOLS] (fail-closed). */
         private val EXPECTED_UNMODELED_ROOT_PATH_TOOLS = setOf(
             "icloud_list", "icloud_stat", "icloud_read", "icloud_write", "icloud_search",
-            "novel_workspace_read", "novel_workspace_write",
             "use_skill",
+            "save_to_gallery", "save_to_downloads",
         )
 
         /**
@@ -126,17 +127,14 @@ class ExecutionPolicyCoveragePinTest {
             Capability.FILESYSTEM_READ to setOf(
                 "file_list", "file_read", "file_search", "pdf_read", "office_read",
                 "image_info", "ocr_image", "archive_list", "external_file_read",
-                "deep_read_playbook_read",
+                "view_image", "send_to_chat",
             ),
             Capability.FILESYSTEM_WRITE to setOf(
                 "file_write", "file_edit", "file_move", "archive_create", "archive_extract",
                 "image_convert", "external_file_write", "download_file", "pdf_render_page",
-                "deep_read_write_analysis", "deep_read_write_diagram", "deep_read_write_extended_reading",
-                "deep_read_write_narrative", "deep_read_write_overview", "deep_read_write_visuals",
-                "deep_read_playbook_update", "deep_read_playbook_restore_default",
-                "deep_read_playbook_restore_previous",
             ),
             Capability.WORKSPACE_DELETE to setOf("external_file_delete"),
+            Capability.MEDIA_EXPORT to setOf("save_to_gallery", "save_to_downloads"),
             Capability.NETWORK_CONNECT to setOf(
                 "http_request", "search_web", "scrape_web",
                 "webview_open", "webview_search_open", "webview_read", "webview_wait_for_load",

@@ -462,6 +462,8 @@ internal fun ThemeFamilyChoice(
 @Composable
 private fun ThemePackageTokenPreview(displaySetting: DisplaySetting) {
     val tokens = LocalAmberTokens.current
+    val darkPalette = LocalDarkThemePalette.current
+    val displayedAccentHex = displaySetting.themePack?.resolvedAccentHex(darkPalette) ?: displaySetting.accentColor
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier
@@ -479,7 +481,7 @@ private fun ThemePackageTokenPreview(displaySetting: DisplaySetting) {
                     .background(tokens.accent),
             )
             Text(
-                "${displaySetting.themePack?.displayName ?: displaySetting.amberBaseFamily} · ${displaySetting.accentColor}",
+                "${displaySetting.themePack?.displayName ?: displaySetting.amberBaseFamily} · $displayedAccentHex",
                 color = tokens.ink,
                 style = MaterialTheme.typography.labelSmall,
             )
@@ -511,7 +513,7 @@ private class ThemeCardModel(
     val onRemove: (() -> Unit)? = null,
 )
 
-private fun themeCardPreviewTokens(display: DisplaySetting, darkPalette: Boolean): AmberTokens {
+internal fun themeCardPreviewTokens(display: DisplaySetting, darkPalette: Boolean): AmberTokens {
     val pack = display.themePack
     val family = when {
         display.amberBaseFamily == "SAGE" && darkPalette -> AmberBase.SAGE_DARK
@@ -520,10 +522,19 @@ private fun themeCardPreviewTokens(display: DisplaySetting, darkPalette: Boolean
         else -> AmberBase.LIGHT
     }
     val base = pack?.let { themePackPaperTokens(it.paper, darkPalette) } ?: baseTokens(family)
-    val accentRgb = themeRgb(pack?.accentHex ?: display.accentColor)
+    val accentHex = pack?.resolvedAccentHex(darkPalette) ?: display.accentColor
+    val accentRgb = themeRgb(accentHex)
+        ?: pack?.let { themeRgb(it.accentHex) }
         ?: runCatching { android.graphics.Color.parseColor(display.accentColor) and 0xFFFFFF }.getOrNull()
         ?: (SIT_TERRACOTTA_ACCENT_HEX.drop(1).toInt(16))
-    return buildAmberTokens(base, Color(0xFF000000L or accentRgb.toLong()), pack?.design)
+    val tokens = buildAmberTokens(base, Color(0xFF000000L or accentRgb.toLong()), pack?.design)
+    val documentInk = pack?.let { themeRgb(it.resolvedInkHex(darkPalette)) ?: themeRgb(it.inkHex) }
+        ?.let { Color(0xFF000000L or it.toLong()) }
+    return if (documentInk != null) {
+        tokens.copy(accentInk = documentInk, userBg = tokens.accent, userInk = documentInk)
+    } else {
+        tokens
+    }
 }
 
 /** A miniature page of the theme above its name; the outline marks the theme in use. */

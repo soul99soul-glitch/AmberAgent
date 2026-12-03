@@ -1,5 +1,6 @@
 package app.amber.feature.voice
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +32,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,7 +48,9 @@ import androidx.compose.ui.unit.sp
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.feature.ui.theme.LocalAmberTokens
+import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Phone
 import kotlinx.datetime.LocalDateTime
@@ -65,7 +72,10 @@ fun VoiceCallSummaryCard(
     val tokens = LocalAmberTokens.current
     val durationSeconds = summary.durationSeconds
     val turnCount = summary.turnCount
+    val keyPoints = summary.keyPoints.take(4)
     val previewLines = summary.previewLines.take(2)
+    val hasDigest = keyPoints.isNotEmpty() || summary.extractedTodos.isNotEmpty() || summary.extractedMemories.isNotEmpty()
+    var digestExpanded by remember(summary.callId) { mutableStateOf(false) }
     val metaText = buildString {
         append(VoiceCallSummaryFormatter.formatDuration(durationSeconds))
         if (turnCount > 0) {
@@ -88,6 +98,7 @@ fun VoiceCallSummaryCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .animateContentSize()
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -115,7 +126,7 @@ fun VoiceCallSummaryCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = "语音通话",
+                        text = if (hasDigest) "语音通话纪要" else "语音通话",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = tokens.ink,
                         maxLines = 1,
@@ -129,6 +140,33 @@ fun VoiceCallSummaryCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (keyPoints.size > 2) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) { digestExpanded = !digestExpanded },
+                        shape = CircleShape,
+                        color = tokens.accent.copy(alpha = 0.10f),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = if (digestExpanded) "收起" else "展开",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = tokens.accent,
+                            )
+                            Icon(
+                                imageVector = if (digestExpanded) Lucide.ChevronUp else Lucide.ChevronDown,
+                                contentDescription = if (digestExpanded) "收起纪要" else "展开纪要",
+                                tint = tokens.accent,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                }
                 Icon(
                     imageVector = Lucide.ChevronRight,
                     contentDescription = "查看通话记录",
@@ -137,7 +175,41 @@ fun VoiceCallSummaryCard(
                 )
             }
 
-            if (previewLines.isNotEmpty()) {
+            if (hasDigest) {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = tokens.floatingOutline.copy(alpha = 0.65f),
+                )
+                val visiblePoints = if (digestExpanded) keyPoints else keyPoints.take(2)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    visiblePoints.forEach { point ->
+                        Text(
+                            text = "• $point",
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                            color = tokens.ink2,
+                            maxLines = if (digestExpanded) 2 else 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (summary.extractedTodos.isNotEmpty() || summary.extractedMemories.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (summary.extractedTodos.isNotEmpty()) {
+                            VoiceDigestMetaBadge(text = "待办 +${summary.extractedTodos.size}")
+                        }
+                        if (summary.extractedMemories.isNotEmpty()) {
+                            VoiceDigestMetaBadge(text = "记忆 +${summary.extractedMemories.size}")
+                        }
+                    }
+                }
+            } else if (previewLines.isNotEmpty()) {
                 HorizontalDivider(
                     thickness = 0.5.dp,
                     color = tokens.floatingOutline.copy(alpha = 0.65f),
@@ -158,6 +230,22 @@ fun VoiceCallSummaryCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun VoiceDigestMetaBadge(text: String) {
+    val tokens = LocalAmberTokens.current
+    Surface(
+        shape = CircleShape,
+        color = tokens.accent.copy(alpha = 0.10f),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+            color = tokens.accent,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+        )
     }
 }
 
@@ -238,6 +326,49 @@ fun VoiceCallTranscriptSheet(
                 thickness = 0.5.dp,
                 color = tokens.floatingOutline.copy(alpha = 0.7f),
             )
+
+            if (summary.keyPoints.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = tokens.surface,
+                    border = BorderStroke(0.5.dp, tokens.floatingOutline.copy(alpha = 0.7f)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = "通话要点",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = tokens.accent,
+                        )
+                        summary.keyPoints.take(4).forEach { point ->
+                            Text(
+                                text = "• $point",
+                                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                                color = tokens.ink2,
+                            )
+                        }
+                        if (summary.extractedTodos.isNotEmpty()) {
+                            Text(
+                                text = "已记入待办：${summary.extractedTodos.joinToString("；")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.ink3,
+                            )
+                        }
+                        if (summary.extractedMemories.isNotEmpty()) {
+                            Text(
+                                text = "已沉淀记忆：${summary.extractedMemories.joinToString("；")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.ink3,
+                            )
+                        }
+                    }
+                }
+            }
 
             when {
                 transcriptLines == null -> {

@@ -41,6 +41,7 @@ import app.amber.feature.ui.hooks.rememberAmoledDarkMode
 import app.amber.feature.ui.hooks.rememberColorMode
 import app.amber.feature.ui.theme.AmberAccents
 import app.amber.feature.ui.theme.ColorMode
+import app.amber.feature.ui.theme.SIT_TERRACOTTA_ACCENT_HEX
 import app.amber.feature.ui.theme.ThemePackageManager
 import app.amber.core.utils.plus
 import org.koin.compose.koinInject
@@ -58,18 +59,21 @@ fun SettingAppearancePage(vm: SettingVM = koinViewModel()) {
         val display = vm.settings.value.displaySetting
         val updated = transform(display)
         val themeValueChanged = updated.amberBaseFamily != display.amberBaseFamily ||
-            !updated.accentColor.equals(display.accentColor, ignoreCase = true)
-        if (!themeValueChanged) return
-
+            !updated.accentColor.equals(display.accentColor, ignoreCase = true) ||
+            display.themePack != null ||
+            display.appliedThemePackageId != null
         themePackageManager.tryOn.value?.let { candidate ->
             themePackageManager.discardTryOn(candidate.pkg.id, candidate.candidateDigest)
         }
+        if (!themeValueChanged) return
 
         vm.updateSettings { current ->
             val currentDisplay = current.displaySetting
             val currentUpdated = transform(currentDisplay)
             val changed = currentUpdated.amberBaseFamily != currentDisplay.amberBaseFamily ||
-                !currentUpdated.accentColor.equals(currentDisplay.accentColor, ignoreCase = true)
+                !currentUpdated.accentColor.equals(currentDisplay.accentColor, ignoreCase = true) ||
+                currentDisplay.themePack != null ||
+                currentDisplay.appliedThemePackageId != null
             if (!changed) {
                 current
             } else {
@@ -131,7 +135,12 @@ fun SettingAppearancePage(vm: SettingVM = koinViewModel()) {
                             ThemeFamilyChoice(
                                 selected = settings.displaySetting.amberBaseFamily,
                                 onSelected = { family ->
-                                    updateDisplaySetting { it.copy(amberBaseFamily = family) }
+                                    updateDisplaySetting {
+                                        it.copy(
+                                            amberBaseFamily = family,
+                                            accentColor = if (it.themePack == null) it.accentColor else SIT_TERRACOTTA_ACCENT_HEX,
+                                        )
+                                    }
                                 },
                             )
                         },

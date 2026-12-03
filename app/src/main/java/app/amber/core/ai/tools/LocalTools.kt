@@ -8,6 +8,7 @@ import app.amber.feature.tools.AgentCronTools
 import app.amber.feature.tools.LocalHeartbeatTools
 import app.amber.feature.tools.ICloudDriveTools
 import app.amber.feature.tools.ExternalFileTools
+import app.amber.feature.tools.MediaBridgeTools
 import app.amber.feature.webmount.tools.WebMountLocalTools
 import app.amber.feature.tools.ScreenAutomationTools
 import app.amber.feature.tools.SshKeyTools
@@ -46,6 +47,7 @@ class LocalTools(
     private val jevDecisionCoordinator: app.amber.core.jev.JevDecisionCoordinator,
     private val sshProfileTools: SshProfileTools,
     private val sshKeyTools: SshKeyTools,
+    private val mediaBridgeTools: MediaBridgeTools,
 ) {
     val javascriptTool by lazy { createJavascriptTool() }
 
@@ -121,7 +123,7 @@ class LocalTools(
         }
         if (options.contains(LocalToolOption.WorkspaceFiles)) {
             tools.addAll(workspaceTools.getTools())
-            tools.addAll(workspaceArtifactTools.getTools())
+            tools.addAll(workspaceArtifactTools.getTools(conversationId?.toString()))
             tools.addAll(externalFileTools.getTools())
         }
         if (options.contains(LocalToolOption.Terminal)) {
@@ -133,7 +135,7 @@ class LocalTools(
             tools.addAll(screenAutomationTools.getTools(runId = screenRunId))
         }
         if (options.contains(LocalToolOption.SystemAccess)) {
-            tools.addAll(systemAccessTools.getTools())
+            tools.addAll(systemAccessTools.getTools(conversationId?.toString()))
         }
         if (options.contains(LocalToolOption.WebView)) {
             tools.add(webViewTool)
@@ -156,6 +158,8 @@ class LocalTools(
         tools.addAll(localHeartbeatTools.getTools())
         tools.add(runPlanUpdateTool)
         tools.add(agentPromptConfigTool)
+
+        tools.addAll(mediaBridgeTools.getTools(conversationId))
 
         imageGenerationTools.getTool(conversationId)?.let(tools::add)
 

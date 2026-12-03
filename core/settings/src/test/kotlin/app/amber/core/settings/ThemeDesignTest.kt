@@ -75,4 +75,38 @@ class ThemeDesignTest {
         assertEquals(21.0, themeContrast(0x000000, 0xFFFFFF), 0.0001)
         assertFalse(ThemeDesign().validationIssues().isNotEmpty())
     }
+
+    @Test
+    fun `theme pack document decodes optional dark accent slots and falls back when absent`() {
+        val legacyJson = """
+            {
+              "format": "amber.theme.pack",
+              "version": 1,
+              "id": "legacy-pack",
+              "displayName": "Legacy",
+              "paper": "paper",
+              "accentHex": "#006241",
+              "inkHex": "#F2F0EB",
+              "canvasStyle": "flat",
+              "brandMark": "serifWordmark",
+              "shortcutIconStyle": "phosphorFill",
+              "chromeTypeface": "system"
+            }
+        """.trimIndent()
+        val legacy = Json.decodeFromString<ThemePackDocument>(legacyJson)
+        assertEquals(null, legacy.darkAccentHex)
+        assertEquals(null, legacy.darkInkHex)
+        assertEquals("#006241", legacy.resolvedAccentHex(isDark = false))
+        assertEquals("#006241", legacy.resolvedAccentHex(isDark = true))
+        assertEquals("#F2F0EB", legacy.resolvedInkHex(isDark = false))
+        assertEquals("#F2F0EB", legacy.resolvedInkHex(isDark = true))
+
+        val dual = legacy.copy(darkAccentHex = "#CBA258", darkInkHex = "#1E3932")
+        val decodedDual = Json.decodeFromString<ThemePackDocument>(Json.encodeToString(dual))
+        assertEquals(dual, decodedDual)
+        assertEquals("#006241", decodedDual.resolvedAccentHex(isDark = false))
+        assertEquals("#F2F0EB", decodedDual.resolvedInkHex(isDark = false))
+        assertEquals("#CBA258", decodedDual.resolvedAccentHex(isDark = true))
+        assertEquals("#1E3932", decodedDual.resolvedInkHex(isDark = true))
+    }
 }

@@ -58,6 +58,7 @@ import com.composables.icons.lucide.PenLine
 import com.composables.icons.lucide.Share2
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import app.amber.ai.ui.UIMessagePart
 import app.amber.agent.R
 import app.amber.ai.provider.ProviderCatalog
@@ -68,10 +69,11 @@ import app.amber.core.settings.findProvider
 import app.amber.core.settings.getCurrentImageGenerationModel
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.feature.ui.components.ui.ImagePreviewDialog
+import app.amber.feature.ui.components.ui.sharePreviewImage
+import app.amber.feature.tools.SafeMediaSourceResolver
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.context.LocalToaster
 import org.koin.compose.koinInject
-import java.io.File
 
 /**
  * Inline carousel for images produced by the `generate_image` tool. One image
@@ -217,8 +219,12 @@ fun GeneratedImageCarousel(
                 label = stringResource(R.string.share),
                 onClick = {
                     actionSheetTarget = null
-                    runCatching { shareImage(context, target.url) }
-                        .onFailure { toaster.show(message = it.toString(), type = ToastType.Error) }
+                    scope.launch {
+                        runCatching { sharePreviewImage(context, target.url) }.onFailure {
+                            if (it is CancellationException) throw it
+                            toaster.show(message = it.toString(), type = ToastType.Error)
+                        }
+                    }
                 },
             )
             if (editSupported && target.url.startsWith("file://")) {
@@ -390,18 +396,6 @@ private fun copyImageToClipboard(context: Context, url: String) {
     cm.setPrimaryClip(clip)
 }
 
-private fun shareImage(context: Context, url: String) {
-    val uri = resolveContentUri(context, url)
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "image/png"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    val chooser = Intent.createChooser(intent, "Share image")
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    context.startActivity(chooser)
-}
-
 /**
  * Generated images are stored in `filesDir/chat_images/{conversationId}/…`,
  * so they live in the app's private storage. Both clipboard and share intents
@@ -410,9 +404,8 @@ private fun shareImage(context: Context, url: String) {
  * manifest (authority = "${BuildConfig.APPLICATION_ID}.fileprovider").
  */
 private fun resolveContentUri(context: Context, url: String): android.net.Uri {
-    val cleaned = url.removePrefix("file://")
-    val file = File(cleaned)
-    if (!file.exists()) return url.toUri()
+    val file = SafeMediaSourceResolver.parseFileUri(url) ?: return url.toUri()
+    require(file.isFile) { "Image file is no longer available" }
     val authority = context.packageName + ".fileprovider"
     return FileProvider.getUriForFile(context, authority, file)
 }

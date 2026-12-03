@@ -9,13 +9,15 @@ import app.amber.ai.core.Tool
 import app.amber.ai.provider.providers.openai.OpenAICodexAuthStore
 import app.amber.ai.provider.providers.openai.OpenAICodexOAuthClient
 import app.amber.ai.ui.UIMessage
-import app.amber.ai.ui.isVoiceCallSummary
-import app.amber.ai.ui.isVoiceCallTranscript
 import app.amber.ai.ui.voiceCallSummary
 import app.amber.ai.ui.dialogueHostSource
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.core.ai.stripAssistantBubbleSplitMarkers
+import app.amber.core.automation.isVisibleMainChatMediaDelivery
+import app.amber.core.memory.model.MemoryScope
+import app.amber.core.memory.store.MemoryProfileStore
+import app.amber.core.memory.store.MemoryRepository
 import app.amber.core.model.Conversation
 import app.amber.core.model.toMessageNode
 import app.amber.core.service.ChatService
@@ -23,25 +25,35 @@ import app.amber.core.service.VoiceDelegationTaskHandle
 import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.feature.macgateway.dialogueSourceKey
 import app.amber.feature.macgateway.GatewayEndpointRole
+import app.amber.feature.macgateway.CloudDialogueSubmission
+import app.amber.feature.macgateway.CloudInputDisposition
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.todo.PersonalTodoStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import okhttp3.OkHttpClient
+import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
 data class VoiceCallUiState(
@@ -87,11 +99,18 @@ class CascadedVoiceCallTransport(
 
     private var callbacks: VoiceCallTransportCallbacks? = null
     private var observeJob: Job? = null
-    private var statusJob: Job? = null
-    private var trackedAssistantMessageId: Uuid? = null
-    private var deliveredCharCount = 0
-    private var baselineNodeCount = 0
+    private var localTurn: VoiceDelegationTaskHandle? = null
     private var isTurnActive = false
+    private var remoteSubmission: CloudDialogueSubmission? = null
+    private var remoteGeneration: Long? = null
+    private var turnHost: GatewayEndpointRole? = null
+    private var fallbackNotice: String? = null
+    var hasMediaDelivery = false
+        private set
+    var hasImageDelivery = false
+        private set
+    var hasVisibleTimelineReply = false
+        private set
 
     override fun attach(callbacks: VoiceCallTransportCallbacks) {
         this.callbacks = callbacks
@@ -100,47 +119,105 @@ class CascadedVoiceCallTransport(
     override suspend fun submitUserUtterance(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        cancelCurrentTurn()
+        if (isTurnActive) {
+            handleInFlightUtterance(trimmed)
+            return
+        }
         isTurnActive = true
-        trackedAssistantMessageId = null
-        deliveredCharCount = 0
+        hasMediaDelivery = false
+        hasImageDelivery = false
+        hasVisibleTimelineReply = false
 
-        val currentConv = chatService.getConversationFlow(conversationId).value
-        baselineNodeCount = currentConv.messageNodes.size
+        val route = if (voiceDelegationItemId == null) macGatewayRepository.resolveVoiceHost(trimmed, dialogueRole) else null
+        fallbackNotice = route?.fallbackNotice
+        val host = if (route == null) dialogueRole else route.targetHost.toGatewayRoleOrNull()
+        turnHost = host
 
-        if (dialogueRole != null) {
-            submitRemoteUtterance(trimmed, dialogueRole)
+        if (host != null) {
+            remoteGeneration = if (host == dialogueRole && dialogueGeneration != null) dialogueGeneration
+                else macGatewayRepository.slot(host).connectionGeneration.value
+            submitRemoteUtterance(trimmed, host)
             return
         }
 
-        val accepted = chatService.sendMessage(
+        val handle = chatService.submitVoiceMessage(
             conversationId = conversationId,
             content = listOf(UIMessagePart.Text(trimmed)),
-            answer = true,
+            title = trimmed.lineSequence().first().take(48),
+            onStatus = { callbacks?.onStatusChanged(it ?: fallbackNotice, it != null) },
         )
-        if (!accepted) {
+        if (handle == null) {
             isTurnActive = false
             callbacks?.onAssistantTurnFailed("当前对话暂时无法发送语音消息，请检查模型配置。")
             return
         }
-        observeLocalTimeline()
+        localTurn = handle
+        observeJob = scope.launch {
+            try {
+                val result = handle.awaitResult()
+                if (localTurn !== handle) return@launch
+                hasMediaDelivery = result.hasMediaDelivery
+                hasImageDelivery = result.hasImageDelivery
+                hasVisibleTimelineReply = result.producedVisibleTimelineReply
+                callbacks?.onAssistantTextDelta(result.text)
+                completeTurn()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                callbacks?.onAssistantTurnFailed("语音任务未能完成，请查看对话。")
+            } finally {
+                if (localTurn === handle) {
+                    localTurn = null
+                    isTurnActive = false
+                    callbacks?.onStatusChanged(null, false)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleInFlightUtterance(text: String) {
+        when (VoiceActiveDelegationRouter.classify(text, hasActiveDelegation = true)) {
+            ActiveDelegationIntent.CHITCHAT -> callbacks?.onStatusChanged("后台任务仍在处理…", true)
+            ActiveDelegationIntent.STEER -> {
+                val requestedHost = VoiceHostIntentRouter.detectExplicitHost(text)
+                val sameHost = requestedHost == null || requestedHost == VoiceExecutionHost.fromGatewayRole(turnHost)
+                val accepted = sameHost && (localTurn?.steer(text) ?: steerRemoteTask(text))
+                callbacks?.onStatusChanged(
+                    if (accepted) "已向在途任务同步新要求…" else "任务还在处理，请稍后再补充。",
+                    true,
+                )
+            }
+            ActiveDelegationIntent.CANCEL -> cancelSpokenTask()
+        }
+    }
+
+    internal suspend fun cancelSpokenTask() {
+        if (!isTurnActive) return
+        val handle = localTurn
+        val submission = remoteSubmission
+        if (handle != null || stopRemoteTask()) {
+            if (localTurn !== handle || remoteSubmission !== submission || !isTurnActive) return
+            cancelCurrentTurn()
+            callbacks?.onStatusChanged(null, false)
+            callbacks?.onAssistantTextDelta("已提交停止后台任务的请求。")
+            completeTurn()
+        } else {
+            callbacks?.onStatusChanged("未确认后台任务已停止，请查看对话。", true)
+        }
     }
 
     override fun cancelCurrentTurn() = detachTurn(cancelMainBrainTurn = true)
 
     private fun detachTurn(cancelMainBrainTurn: Boolean) {
-        val wasActive = isTurnActive
         isTurnActive = false
         observeJob?.cancel()
         observeJob = null
-        statusJob?.cancel()
-        statusJob = null
-        trackedAssistantMessageId = null
-        deliveredCharCount = 0
-        if (wasActive && dialogueRole == null && cancelMainBrainTurn) {
-            scope.launch {
-                runCatching { chatService.stopGeneration(conversationId) }
-            }
+        remoteSubmission = null
+        remoteGeneration = null
+        val handle = localTurn
+        localTurn = null
+        if (cancelMainBrainTurn && handle != null) {
+            scope.launch { handle.cancel() }
         }
     }
 
@@ -149,76 +226,49 @@ class CascadedVoiceCallTransport(
         callbacks = null
     }
 
-    private fun observeLocalTimeline() {
-        val convFlow = chatService.getConversationFlow(conversationId)
-        val jobFlow = chatService.getGenerationJobStateFlow(conversationId)
-        val statusFlow = chatService.getProcessingStatusFlow(conversationId)
-        val livingFlow = chatService.getLivingStatusFlow(conversationId)
-
-        fun deliverAssistantDelta(conversation: Conversation) {
-            val nodes = conversation.messageNodes
-            val assistantMsg = if (trackedAssistantMessageId != null) {
-                nodes.lastOrNull { it.currentMessage.id == trackedAssistantMessageId }?.currentMessage
-            } else if (nodes.size > baselineNodeCount) {
-                nodes.drop(baselineNodeCount)
-                    .lastOrNull {
-                        val message = it.currentMessage
-                        message.role == MessageRole.ASSISTANT && !message.isVoiceCallTranscript && !message.isVoiceCallSummary
-                    }
-                    ?.currentMessage
-            } else {
-                null
-            }
-            assistantMsg ?: return
-            if (trackedAssistantMessageId != assistantMsg.id) {
-                trackedAssistantMessageId = assistantMsg.id
-                deliveredCharCount = 0
-            }
-            val fullText = assistantMsg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-            if (fullText.length > deliveredCharCount) {
-                val delta = fullText.substring(deliveredCharCount)
-                deliveredCharCount = fullText.length
-                callbacks?.onAssistantTextDelta(delta)
-            }
+    private fun recordTimelineDelivery(message: UIMessage, prose: String) {
+        for (tool in message.getTools()) {
+            if (!tool.isVisibleMainChatMediaDelivery()) continue
+            hasMediaDelivery = true
+            if (tool.output.any { it is UIMessagePart.Image }) hasImageDelivery = true
         }
+        hasVisibleTimelineReply = hasMediaDelivery || prose.isNotBlank()
+    }
 
-        observeJob = scope.launch {
-            var sawGenerationActive = jobFlow.value != null
-            launch {
-                convFlow.collect { conv ->
-                    if (isTurnActive) deliverAssistantDelta(conv)
-                }
-            }
+    private fun completeTurn() {
+        fallbackNotice?.let { callbacks?.onAssistantTextDelta(it) }
+        callbacks?.onAssistantTurnCompleted()
+    }
 
-            launch {
-                jobFlow.collect { activeJob ->
-                    if (!isTurnActive) return@collect
-                    if (activeJob != null) {
-                        sawGenerationActive = true
-                    } else if (sawGenerationActive) {
-                        isTurnActive = false
-                        // The job and timeline flows can deliver their final updates in either order.
-                        deliverAssistantDelta(convFlow.value)
-                        statusJob?.cancel()
-                        statusJob = null
-                        callbacks?.onStatusChanged(null, false)
-                        callbacks?.onAssistantTurnCompleted()
-                        observeJob?.cancel()
-                    }
-                }
-            }
-        }
+    private fun activeRemoteTarget(): Pair<MacGatewayRepository, String>? {
+        val submitted = remoteSubmission ?: return null
+        val slot = macGatewayRepository.slot(turnHost ?: return null)
+        if (!isTurnActive || slot.connectionGeneration.value != remoteGeneration) return null
+        val state = slot.cloudDialogueState.value
+        val receipt = state.submissions.firstOrNull { it.requestId == submitted.requestId } ?: submitted
+        val target = state.tasks.singleOrNull {
+            it.conversationId == submitted.conversationId && it.active && it.workItemId in receipt.workItemIds
+        } ?: return null
+        return slot to target.workItemId
+    }
 
-        statusJob = scope.launch {
-            while (isActive && isTurnActive) {
-                val proc = statusFlow.value?.trim()?.takeIf { it.isNotEmpty() }
-                val living = livingFlow.value?.trim()?.takeIf { it.isNotEmpty() }
-                val status = proc ?: living
-                val isActing = proc != null && (proc.contains("工具") || proc.contains("搜索") || proc.contains("执行"))
-                callbacks?.onStatusChanged(status, isActing)
-                delay(1_500L)
-            }
-        }
+    suspend fun steerRemoteTask(prompt: String): Boolean {
+        val requestedHost = VoiceHostIntentRouter.detectExplicitHost(prompt)
+        if (requestedHost != null && requestedHost != VoiceExecutionHost.fromGatewayRole(turnHost)) return false
+        val (slot, itemId) = activeRemoteTarget() ?: return false
+        val result = slot.sendCloudFollowup(
+            conversationId = conversationId.toString(),
+            workItemId = itemId,
+            text = prompt,
+            expectedConnectionGeneration = remoteGeneration,
+        )
+        return result.state != CloudInputDisposition.CANCELLED && result.error == null
+    }
+
+    suspend fun stopRemoteTask(): Boolean {
+        val (slot, itemId) = activeRemoteTarget() ?: return false
+        val result = slot.stopCloudWorkItem(itemId, expectedConnectionGeneration = remoteGeneration)
+        return !result.stopTooLate && !result.outcomeUnknown && result.error == null
     }
 
     private suspend fun submitRemoteUtterance(text: String, role: GatewayEndpointRole) {
@@ -230,7 +280,7 @@ class CascadedVoiceCallTransport(
                 conversationId = conversationId.toString(),
                 text = "（语音通话）$text",
                 voiceDelegationItemId = voiceDelegationItemId,
-                expectedConnectionGeneration = dialogueGeneration,
+                expectedConnectionGeneration = remoteGeneration,
             )
         } catch (e: CancellationException) {
             throw e
@@ -240,6 +290,7 @@ class CascadedVoiceCallTransport(
             callbacks?.onAssistantTurnFailed(e.message ?: "转交 $roleLabel 失败")
             return
         }
+        remoteSubmission = submission
 
         val convFlow = chatService.getConversationFlow(conversationId)
         observeJob = scope.launch {
@@ -250,6 +301,14 @@ class CascadedVoiceCallTransport(
                 val tasks = dialogue.tasks.filter {
                     it.conversationId == submission.conversationId && it.workItemId in receipt.workItemIds
                 }
+                val finalMessage = receipt.finalReplyRef?.let { ref ->
+                    convFlow.value.currentMessages.lastOrNull {
+                        it.role == MessageRole.ASSISTANT && it.originRef == ref &&
+                            it.dialogueHostSource == role.dialogueSourceKey
+                    }
+                }
+                val finalText = finalMessage?.toText().orEmpty()
+                finalMessage?.let { recordTimelineDelivery(it, finalText) }
                 val completedTasks = tasks.isNotEmpty() && tasks.size == receipt.workItemIds.size && tasks.none { it.active }
                 val text = if (completedTasks) {
                     tasks.joinToString("\n") { task ->
@@ -261,20 +320,16 @@ class CascadedVoiceCallTransport(
                         }
                     }
                 } else {
-                    receipt.finalReplyRef?.let { ref ->
-                        convFlow.value.currentMessages.lastOrNull {
-                            it.role == MessageRole.ASSISTANT && it.originRef == ref &&
-                                it.dialogueHostSource == role.dialogueSourceKey
-                        }?.toText()
-                    }
+                    finalText
                 }
-                if (!text.isNullOrBlank()) {
+                if (text.isNotBlank() || hasMediaDelivery) {
                     isTurnActive = false
                     callbacks?.onStatusChanged(null, false)
                     callbacks?.onAssistantTextDelta(stripAssistantBubbleSplitMarkers(text))
-                    callbacks?.onAssistantTurnCompleted()
+                    completeTurn()
                     return@launch
                 }
+                tasks.lastOrNull { it.active }?.progressText?.let { callbacks?.onStatusChanged(it, true) }
                 delay(600L)
             }
             if (isTurnActive) {
@@ -285,6 +340,14 @@ class CascadedVoiceCallTransport(
         }
     }
 }
+
+private fun MacGatewayRepository.resolveVoiceHost(prompt: String, defaultRole: GatewayEndpointRole?): VoiceHostRouteDecision =
+    VoiceHostIntentRouter.resolve(
+        prompt = prompt,
+        defaultRole = defaultRole,
+        isMacConfigured = slot(GatewayEndpointRole.MAC).state.value.connection != null,
+        isCloudConfigured = slot(GatewayEndpointRole.CLOUD).state.value.connection != null,
+    )
 
 /**
  * Bridges Codex Realtime `delegation.created` back into Amber Android's live main brain.
@@ -301,6 +364,8 @@ class AmberMainBrainDelegationExecutor(
     private val dialogueRole: GatewayEndpointRole?,
     private val dialogueGeneration: Long?,
     private val scope: CoroutineScope,
+    private val onFallbackNotice: ((String) -> Unit)? = null,
+    private val onVoiceControl: ((String) -> String)? = null,
 ) : CodexRealtimeDelegationExecutor {
     private var activeLocalHandle: VoiceDelegationTaskHandle? = null
     private var activeCascaded: CascadedVoiceCallTransport? = null
@@ -318,7 +383,25 @@ class AmberMainBrainDelegationExecutor(
         cancelActiveDelegation()
 
         val deviceControlPrompt = CodexRealtimePromptBuilder.localVoiceControlPrompt(prompt)
-        if (dialogueRole == null || deviceControlPrompt != null) {
+        val routeDecision = if (deviceControlPrompt != null) {
+            VoiceHostRouteDecision(targetHost = VoiceExecutionHost.LOCAL, requestedExplicitly = true)
+        } else {
+            macGatewayRepository.resolveVoiceHost(prompt, dialogueRole)
+        }
+        routeDecision.fallbackNotice?.let { notice ->
+            onFallbackNotice?.invoke(notice)
+        }
+
+        val resolvedRole = routeDecision.targetHost.toGatewayRoleOrNull()
+        val resolvedGeneration = when {
+            resolvedRole == null -> null
+            resolvedRole == dialogueRole -> dialogueGeneration
+            else -> runCatching {
+                macGatewayRepository.slot(resolvedRole).connectionGeneration.value
+            }.getOrNull()
+        }
+
+        if (resolvedRole == null || deviceControlPrompt != null) {
             val localHandle = chatService.submitVoiceDelegation(
                 conversationId = conversationId,
                 prompt = deviceControlPrompt ?: prompt,
@@ -331,8 +414,15 @@ class AmberMainBrainDelegationExecutor(
                 activeLocalHandle = localHandle
                 return try {
                     val result = localHandle.awaitResult()
+                    val delivery = VoiceDualTrackFormatter.formatForSpeech(
+                        rawText = result.text,
+                        hasMediaDelivery = result.hasMediaDelivery,
+                        hasImageDelivery = result.hasImageDelivery,
+                        hasTimelineReply = result.producedVisibleTimelineReply,
+                    )
                     CodexRealtimeDelegationOutcome(
-                        text = result.text,
+                        text = routeDecision.fallbackNotice.orEmpty() + delivery.spokenText
+                            .ifBlank { "主脑没有返回可口播的内容。" },
                         producedVisibleTimelineReply = result.producedVisibleTimelineReply,
                     )
                 } catch (e: CancellationException) {
@@ -351,7 +441,7 @@ class AmberMainBrainDelegationExecutor(
         }
 
         val cascaded = CascadedVoiceCallTransport(
-            conversationId, chatService, macGatewayRepository, dialogueRole, dialogueGeneration,
+            conversationId, chatService, macGatewayRepository, resolvedRole, resolvedGeneration,
             scope, voiceDelegationItemId = itemId,
         )
         activeCascaded = cascaded
@@ -375,9 +465,15 @@ class AmberMainBrainDelegationExecutor(
         return try {
             cascaded.submitUserUtterance(prompt)
             val text = deferred.await()
+            val dual = VoiceDualTrackFormatter.formatForSpeech(
+                rawText = text,
+                hasMediaDelivery = cascaded.hasMediaDelivery,
+                hasImageDelivery = cascaded.hasImageDelivery,
+                hasTimelineReply = cascaded.hasVisibleTimelineReply,
+            )
             CodexRealtimeDelegationOutcome(
-                text = text,
-                producedVisibleTimelineReply = text.isNotBlank(),
+                text = dual.spokenText.ifBlank { "宿主没有返回可口播的内容。" },
+                producedVisibleTimelineReply = cascaded.hasVisibleTimelineReply,
             )
         } catch (e: CancellationException) {
             cascaded.cancelCurrentTurn()
@@ -385,6 +481,27 @@ class AmberMainBrainDelegationExecutor(
         } finally {
             if (activeCascaded === cascaded) activeCascaded = null
         }
+    }
+
+    override suspend fun steerActiveDelegation(prompt: String): Boolean {
+        val local = activeLocalHandle
+        if (local != null) {
+            val requestedHost = VoiceHostIntentRouter.detectExplicitHost(prompt)
+            if (requestedHost != null && requestedHost != VoiceExecutionHost.LOCAL) return false
+            return local.steer(prompt)
+        }
+        return activeCascaded?.steerRemoteTask(prompt) ?: false
+    }
+
+    override fun executeVoiceControl(action: String): String? = onVoiceControl?.invoke(action)
+
+    override suspend fun confirmActiveDelegationStop(): Boolean =
+        activeCascaded?.stopRemoteTask() ?: (activeLocalHandle != null)
+
+    override fun detachActiveDelegation() {
+        activeLocalHandle = null
+        activeCascaded?.stop(cancelMainBrainTurn = false)
+        activeCascaded = null
     }
 
     override fun cancelActiveDelegation() {
@@ -413,6 +530,11 @@ class VoiceCallSessionManager(
     private val macGatewayRepository: MacGatewayRepository,
     private val agentSoulStore: AgentSoulStore,
     private val keepAliveController: VoiceCallKeepAliveController = AndroidVoiceCallKeepAliveController(context.applicationContext),
+    private val memoryRepository: MemoryRepository? = null,
+    private val memoryProfileStore: MemoryProfileStore? = null,
+    private val todoStore: PersonalTodoStore? = null,
+    private val cuePlayer: VoiceCallCuePlayer = AndroidVoiceCallCuePlayer(),
+    private val reconnectBackoffMs: List<Long> = VoiceCallReconnectPolicy.DEFAULT_BACKOFF_MS,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -462,6 +584,10 @@ class VoiceCallSessionManager(
     private var speechRecognizer: AndroidSpeechRecognizerService? = null
     private var cascadedRouteController: VoiceAudioRouteController? = null
     private var connectJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var pendingInteractionJob: Job? = null
+    private var pendingAnnouncementJob: Job? = null
+    private var visualAnalysisJob: Job? = null
     private var timerJob: Job? = null
     private var endpointJob: Job? = null
     private var interruptedBannerJob: Job? = null
@@ -470,6 +596,19 @@ class VoiceCallSessionManager(
     private var activeConversationId: Uuid? = null
     private var lastStartParams: StartCallParams? = null
     private var speechStartTimestampMs: Long = 0L
+    private var callGeneration: Long = 0L
+    private var currentPendingTool: UIMessagePart.Tool? = null
+    private var announcedPendingTool: UIMessagePart.Tool? = null
+    private var highRiskPromptedTool: UIMessagePart.Tool? = null
+    private var submittedVoiceDecision: UIMessagePart.Tool? = null
+    private var speechTargetCaptured = false
+    private var pendingToolAtSpeechStart: UIMessagePart.Tool? = null
+    private var pushToTalkFinalTranscript: String? = null
+    private val cascadedTranscriptLines = mutableListOf<VoiceCallTranscriptLine>()
+    private val cascadedAssistantBuffer = StringBuilder()
+    private var cascadedPlaybackTurn: Long? = null
+    private var cascadedNoticeGeneration = 0L
+    private var cascadedApprovalPromptPlaying = false
     private var activeRealtimeSession: RealtimeVoiceCallTranscriptSession? = null
     private var recoverableRealtimeSession: RealtimeVoiceCallTranscriptSession? = null
         set(value) {
@@ -526,6 +665,8 @@ class VoiceCallSessionManager(
         } else null
 
         cleanupResources()
+        callGeneration += 1L
+        val generation = callGeneration
         activeConversationId = conversationId
         chatService.addConversationReference(conversationId)
         activeRealtimeSession = realtimeSession
@@ -553,6 +694,8 @@ class VoiceCallSessionManager(
         syncCallNotification()
         if (!_uiState.value.phase.isActive) return
 
+        observePendingInteractions(conversationId, generation)
+
         if (realtimeSession != null) {
             startCodexRealtimeCall(
                 conversationId = conversationId,
@@ -560,7 +703,11 @@ class VoiceCallSessionManager(
                 dialogueGeneration = dialogueGeneration,
                 agentName = agentName,
                 soulMarkdown = soulState.soulMarkdown,
+                userAddressing = soulState.userAddressing,
+                tagline = soulState.tagline,
                 realtimeSession = realtimeSession,
+                generation = generation,
+                isReconnectContinuation = false,
             )
         } else {
             startCascadedCall(conversationId, dialogueRole, dialogueGeneration)
@@ -635,12 +782,26 @@ class VoiceCallSessionManager(
             _uiState.update { it.copy(isPushToTalkActive = false) }
             speechRecognizer?.pauseListening()
             val pending = _uiState.value.liveUserTranscript.trim()
-            if (pending.isNotEmpty()) {
+            val finalized = pushToTalkFinalTranscript
+            pushToTalkFinalTranscript = null
+            val conversationId = activeConversationId ?: return
+            if (currentPendingTool != null || pendingToolAtSpeechStart != null) {
+                if (finalized != null) tryHandleVoicePendingInteraction(conversationId, finalized)
+                speechTargetCaptured = false
+                pendingToolAtSpeechStart = null
+                _uiState.update {
+                    it.copy(
+                        phase = if (it.phase == VoiceCallPhase.HEARING) VoiceCallPhase.LISTENING else it.phase,
+                        liveUserTranscript = "",
+                    )
+                }
+            } else if (pending.isNotEmpty()) {
                 commitCascadedUserUtterance(pending)
             } else {
                 _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING) }
             }
         } else {
+            pushToTalkFinalTranscript = null
             if (state.phase == VoiceCallPhase.SPEAKING) {
                 interruptAndListen()
             }
@@ -651,9 +812,10 @@ class VoiceCallSessionManager(
 
     fun interruptAndListen() {
         val state = _uiState.value
-        if (!state.phase.isActive) return
+        if (!state.phase.isActive || state.phase.isConnecting) return
+        cascadedNoticeGeneration++
+        cascadedApprovalPromptPlaying = false
         ttsPlayer.fadeOutAndStop(VoiceBargeInPolicy.INTERRUPT_FADE_OUT_MS)
-        activeTransport?.cancelCurrentTurn()
         endpointJob?.cancel()
         endpointJob = null
         _uiState.update {
@@ -675,13 +837,89 @@ class VoiceCallSessionManager(
         }
     }
 
+    internal fun visualShareGeneration(conversationId: Uuid): Long? =
+        callGeneration.takeIf { _uiState.value.phase.isActive && activeConversationId == conversationId }
+
+    internal fun submitVisualImage(
+        conversationId: Uuid,
+        imageUriString: String,
+        generation: Long,
+        prompt: String = "请看看我刚发的这张图，用简短口语告诉我重点。",
+    ): Boolean {
+        if (visualShareGeneration(conversationId) != generation) return false
+        val cleanUri = imageUriString.trim()
+        if (cleanUri.isEmpty()) return false
+
+        visualAnalysisJob?.cancel()
+        _uiState.update { it.copy(activeStatusLine = "正在查看图片…") }
+
+        visualAnalysisJob = scope.launch {
+            try {
+                val handle = chatService.submitVoiceMessage(
+                    conversationId = conversationId,
+                    content = listOf(UIMessagePart.Image(cleanUri), UIMessagePart.Text(prompt)),
+                    title = "通话识图",
+                    onStatus = { status ->
+                        if (callGeneration == generation && _uiState.value.phase.isActive) {
+                            _uiState.update { it.copy(activeStatusLine = status ?: "正在查看图片…") }
+                        }
+                    },
+                )
+                checkNotNull(handle) { "暂时无法发送图片，请稍后重试" }
+
+                val result = handle.awaitResult()
+                if (callGeneration != generation || !_uiState.value.phase.isActive) return@launch
+                _uiState.update { it.copy(activeStatusLine = null) }
+
+                val spoken = VoiceDualTrackFormatter.formatForSpeech(
+                    rawText = result.text,
+                    hasMediaDelivery = result.hasMediaDelivery,
+                    hasImageDelivery = result.hasImageDelivery,
+                    hasTimelineReply = result.producedVisibleTimelineReply,
+                ).spokenText.ifBlank { "这次没有得到图片分析结果。" }
+                uiState.first { !it.phase.isConnecting }
+                if (visualShareGeneration(conversationId) != generation) return@launch
+                deliverSpokenRelay(
+                    realtimePrompt = "【通话看图结论】$spoken（请立即用自然简短口语告诉用户你看到的内容）",
+                    cascadedText = spoken,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (callGeneration == generation && _uiState.value.phase.isActive) {
+                    _uiState.update { it.copy(activeStatusLine = null) }
+                    showTransientFallbackNotice(e.message ?: "图片分析失败，请稍后重试")
+                }
+            }
+        }
+        return true
+    }
+
     fun endCall() = endCall(cancelMainBrainTurn = true)
 
     private fun endCall(cancelMainBrainTurn: Boolean) {
+        val currentState = _uiState.value
+        val endedConvId = activeConversationId ?: currentState.conversationId
+        val endedRealtimeCallId = activeRealtimeSession?.callId
+        val endedDuration = currentState.durationSeconds
+        val endedAgentName = currentState.agentName
+        val cascadedSnapshot = cascadedTranscriptLines.toList()
+
+        callGeneration += 1L
         checkpointRealtimeSession(recoverable = false)
         recoverableRealtimeSession = null
         cleanupResources(cancelMainBrainTurn)
         _uiState.value = VoiceCallUiState(phase = VoiceCallPhase.IDLE)
+
+        if (endedConvId != null) {
+            schedulePostCallDigest(
+                conversationId = endedConvId,
+                realtimeCallId = endedRealtimeCallId,
+                durationSeconds = endedDuration,
+                agentName = endedAgentName,
+                cascadedLines = cascadedSnapshot,
+            )
+        }
     }
 
     private fun startCascadedCall(
@@ -713,6 +951,8 @@ class VoiceCallSessionManager(
                     if (activeTransport === transport) handleCascadedAssistantCompleted()
                 },
                 onAssistantTurnFailed = { message ->
+                    cascadedNoticeGeneration++
+                    cascadedApprovalPromptPlaying = false
                     ttsPlayer.stop()
                     _uiState.update {
                         it.copy(
@@ -776,6 +1016,7 @@ class VoiceCallSessionManager(
         }
         startDurationTimer()
         asr.startListening(initiallyPaused = _uiState.value.interruptMode == VoiceCallInterruptMode.PUSH_TO_TALK)
+        announcePendingInteraction()
     }
 
     private fun startCodexRealtimeCall(
@@ -784,8 +1025,88 @@ class VoiceCallSessionManager(
         dialogueGeneration: Long?,
         agentName: String,
         soulMarkdown: String,
+        userAddressing: String = "",
+        tagline: String = "",
         realtimeSession: RealtimeVoiceCallTranscriptSession,
+        generation: Long = callGeneration,
+        isReconnectContinuation: Boolean = false,
     ) {
+        connectJob?.cancel()
+        connectJob = scope.launch {
+            val memoryContext = resolveMemoryContextQuickly()
+            if (callGeneration != generation || !_uiState.value.phase.isActive) return@launch
+
+            val transport = buildCodexRealtimeTransport(
+                conversationId = conversationId,
+                dialogueRole = dialogueRole,
+                dialogueGeneration = dialogueGeneration,
+                agentName = agentName,
+                soulMarkdown = soulMarkdown,
+                userAddressing = userAddressing,
+                tagline = tagline,
+                memoryContext = memoryContext,
+                realtimeSession = realtimeSession,
+                generation = generation,
+                isReconnectContinuation = isReconnectContinuation,
+            )
+            activeTransport = transport
+            if (_uiState.value.isMuted) {
+                transport.setInputMuted(true)
+            }
+
+            try {
+                transport.start()
+                if (activeTransport === transport && callGeneration == generation) {
+                    _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, activeStatusLine = null) }
+                    startDurationTimer(baseDurationSeconds = realtimeSession.accumulatedDurationSeconds)
+                    announcePendingInteraction()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (activeTransport === transport && callGeneration == generation) {
+                    if (VoiceCallReconnectPolicy.isRecoverable(e) && reconnectBackoffMs.isNotEmpty()) {
+                        startRealtimeAutoReconnect(
+                            initialReason = e.message ?: "实时语音连接中断",
+                            generation = generation,
+                            conversationId = conversationId,
+                            dialogueRole = dialogueRole,
+                            dialogueGeneration = dialogueGeneration,
+                            agentName = agentName,
+                            soulMarkdown = soulMarkdown,
+                            userAddressing = userAddressing,
+                            tagline = tagline,
+                            realtimeSession = realtimeSession,
+                        )
+                    } else {
+                        checkpointRealtimeSession(recoverable = true)
+                        cleanupResources()
+                        _uiState.update {
+                            it.copy(
+                                phase = VoiceCallPhase.FAILED,
+                                errorMessage = e.message ?: "ChatGPT 极速语音连接失败",
+                                requiresSettingsRedirect = false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildCodexRealtimeTransport(
+        conversationId: Uuid,
+        dialogueRole: GatewayEndpointRole?,
+        dialogueGeneration: Long?,
+        agentName: String,
+        soulMarkdown: String,
+        userAddressing: String,
+        tagline: String,
+        memoryContext: String?,
+        realtimeSession: RealtimeVoiceCallTranscriptSession,
+        generation: Long,
+        isReconnectContinuation: Boolean,
+    ): CodexRealtimeVoiceTransport {
         val authStore = OpenAICodexAuthStore(appContext)
         val oauthClient = OpenAICodexOAuthClient(okHttpClient, authStore)
         val credProvider = AndroidCodexRealtimeCredentialProvider(
@@ -806,9 +1127,22 @@ class VoiceCallSessionManager(
             dialogueRole = dialogueRole,
             dialogueGeneration = dialogueGeneration,
             scope = scope,
+            onFallbackNotice = { notice ->
+                if (callGeneration == generation) showTransientFallbackNotice(notice)
+            },
+            onVoiceControl = { action ->
+                controls.execute(conversationId, controls.generation, action, immediate = false).toString()
+            },
         )
         val recentMessages = chatService.getConversationFlow(conversationId).value.currentMessages
-        val instructions = CodexRealtimePromptBuilder.buildInstructions(agentName, soulMarkdown)
+        val instructions = CodexRealtimePromptBuilder.buildInstructions(
+            agentName = agentName,
+            soulMarkdown = soulMarkdown,
+            userAddressing = userAddressing,
+            tagline = tagline,
+            memoryContext = memoryContext,
+            isReconnectContinuation = isReconnectContinuation,
+        )
         val initialItems = CodexRealtimePromptBuilder.buildInitialItems(recentMessages)
 
         val transport = CodexRealtimeVoiceTransport(
@@ -819,7 +1153,6 @@ class VoiceCallSessionManager(
             initialItems = initialItems,
             scope = scope,
         )
-        activeTransport = transport
 
         val appendTranscript: (MessageRole, String, String, String?) -> Uuid? = { role, text, callId, beforeDelegation ->
             appendMessageToTimelineSync(
@@ -837,85 +1170,111 @@ class VoiceCallSessionManager(
         transport.attach(
             VoiceCallTransportCallbacks(
                 onAssistantTextDelta = { delta ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     controls.onRealtimeOutputStarted()
                     clearFallbackNotice()
                     val caption = realtimeSession.onAssistantTextDelta(delta)
                     _uiState.update {
                         it.copy(
-                            phase = if (realtimeSession.isDelegationInFlight) it.phase else VoiceCallPhase.SPEAKING,
+                            phase = if (it.phase.isConnecting || realtimeSession.isDelegationInFlight) it.phase
+                                else VoiceCallPhase.SPEAKING,
                             liveAgentCaption = caption,
                         )
                     }
                 },
                 onAssistantTurnCompleted = {
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     val delegationInFlight = realtimeSession.isDelegationInFlight
                     _uiState.update {
                         it.copy(
-                            phase = if (delegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.LISTENING,
+                            phase = if (it.phase.isConnecting) it.phase
+                                else if (delegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.LISTENING,
                             liveAgentCaption = "",
                         )
                     }
                     realtimeSession.onAssistantTurnCompleted(appendTranscript)
                 },
                 onRealtimeOutputFinished = {
-                    if (activeTransport === transport) controls.onRealtimeOutputFinished()
+                    if (activeTransport === transport && callGeneration == generation) {
+                        controls.onRealtimeOutputFinished()
+                    }
                 },
                 onAssistantTurnFailed = { message ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     realtimeSession.onAssistantTurnFailed()
-                    if (!realtimeSession.isDelegationInFlight) {
+                    if (!_uiState.value.phase.isConnecting && !realtimeSession.isDelegationInFlight) {
                         _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, activeStatusLine = null, liveAgentCaption = "") }
                     }
                     showTransientFallbackNotice(message)
                 },
                 onStatusChanged = { line, isActing ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    if (isReconnectContinuation && _uiState.value.phase == VoiceCallPhase.RECONNECTING) return@VoiceCallTransportCallbacks
                     _uiState.update {
                         it.copy(
                             activeStatusLine = line,
-                            phase = if (isActing) VoiceCallPhase.ACTING else it.phase,
+                            phase = if (isActing && !it.phase.isConnecting) VoiceCallPhase.ACTING else it.phase,
                         )
                     }
                 },
                 onUserTranscriptDelta = { delta ->
-                    if (realtimeSession.isUserBufferEmpty) controls.onRealtimeOutputStarted()
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    if (realtimeSession.isUserBufferEmpty) {
+                        controls.onRealtimeOutputStarted()
+                        capturePendingSpeechTarget()
+                    }
                     clearFallbackNotice()
                     val liveText = realtimeSession.onUserTranscriptDelta(delta)
                     _uiState.update {
                         it.copy(
-                            phase = if (realtimeSession.isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.HEARING,
+                            phase = if (it.phase.isConnecting) it.phase
+                                else if (realtimeSession.isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.HEARING,
                             liveUserTranscript = liveText,
                         )
                     }
                 },
                 onUserTurnCompleted = { transcript ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     clearFallbackNotice()
                     _uiState.update {
                         it.copy(
                             liveUserTranscript = "",
-                            phase = if (realtimeSession.isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.THINKING,
+                            phase = if (it.phase.isConnecting) it.phase
+                                else if (realtimeSession.isDelegationInFlight) VoiceCallPhase.ACTING else VoiceCallPhase.THINKING,
                         )
                     }
-                    realtimeSession.onUserTurnCompleted(transcript, appendTranscript, updateTranscript)
+                    val finalized = realtimeSession.onUserTurnCompleted(transcript, appendTranscript, updateTranscript)
+                    tryHandleVoicePendingInteraction(conversationId, finalized)
                 },
                 onAssistantTranscriptCompleted = { transcript ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     realtimeSession.onAssistantTranscriptCompleted(transcript)
                 },
                 onDelegationStarted = { itemId ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     clearFallbackNotice()
                     // Flush pending spoken user transcript synchronously BEFORE main brain appends
                     // its hidden delegation node so context order stays strictly user -> main brain.
                     realtimeSession.onDelegationStarted(itemId, appendTranscript)
                 },
                 onDelegationFinished = { _, _ ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     realtimeSession.onDelegationFinished()
                 },
                 onRealtimePhaseChanged = { nextPhase ->
-                    _uiState.update { it.copy(phase = nextPhase) }
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    if (!_uiState.value.phase.isConnecting) {
+                        _uiState.update { it.copy(phase = nextPhase) }
+                    }
                 },
                 onAudioLevelsChanged = { inputLevel, outputLevel ->
-                    if (activeTransport === transport) controls.onRealtimeAudioLevel(outputLevel)
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    controls.onRealtimeAudioLevel(outputLevel)
                     _uiState.update {
                         val derivedPhase = when {
-                            it.phase == VoiceCallPhase.ACTING || it.phase == VoiceCallPhase.CONNECTING -> it.phase
+                            it.phase == VoiceCallPhase.ACTING ||
+                                it.phase == VoiceCallPhase.CONNECTING ||
+                                it.phase == VoiceCallPhase.RECONNECTING -> it.phase
                             outputLevel > 0.14f -> VoiceCallPhase.SPEAKING
                             !it.isMuted && inputLevel > 0.18f -> VoiceCallPhase.HEARING
                             it.phase == VoiceCallPhase.SPEAKING && outputLevel < 0.04f -> VoiceCallPhase.LISTENING
@@ -929,42 +1288,166 @@ class VoiceCallSessionManager(
                     }
                 },
                 onAudioRouteChanged = { route ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
                     _uiState.update { it.copy(audioRoute = route) }
                 },
-                onConnectionClosed = { reason ->
-                    checkpointRealtimeSession(recoverable = true)
-                    cleanupResources()
-                    _uiState.update {
-                        it.copy(
-                            phase = VoiceCallPhase.FAILED,
-                            errorMessage = reason,
-                            requiresSettingsRedirect = false,
+                onConnectionClosed = { failure ->
+                    if (activeTransport !== transport || callGeneration != generation) return@VoiceCallTransportCallbacks
+                    if (failure.recoverable && reconnectBackoffMs.isNotEmpty()) {
+                        startRealtimeAutoReconnect(
+                            initialReason = failure.message.orEmpty(),
+                            generation = generation,
+                            conversationId = conversationId,
+                            dialogueRole = dialogueRole,
+                            dialogueGeneration = dialogueGeneration,
+                            agentName = agentName,
+                            soulMarkdown = soulMarkdown,
+                            userAddressing = userAddressing,
+                            tagline = tagline,
+                            realtimeSession = realtimeSession,
                         )
+                    } else {
+                        checkpointRealtimeSession(recoverable = true)
+                        cleanupResources()
+                        _uiState.update {
+                            it.copy(
+                                phase = VoiceCallPhase.FAILED,
+                                errorMessage = failure.message,
+                                requiresSettingsRedirect = false,
+                            )
+                        }
                     }
                 },
             )
         )
+        return transport
+    }
 
-        connectJob = scope.launch {
-            try {
-                transport.start()
-                if (activeTransport === transport) {
-                    _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, activeStatusLine = null) }
-                    startDurationTimer(baseDurationSeconds = realtimeSession.accumulatedDurationSeconds)
+    private fun startRealtimeAutoReconnect(
+        initialReason: String,
+        generation: Long,
+        conversationId: Uuid,
+        dialogueRole: GatewayEndpointRole?,
+        dialogueGeneration: Long?,
+        agentName: String,
+        soulMarkdown: String,
+        userAddressing: String,
+        tagline: String,
+        realtimeSession: RealtimeVoiceCallTranscriptSession,
+    ) {
+        if (callGeneration != generation || reconnectJob?.isActive == true) return
+        val delays = reconnectBackoffMs
+        val totalAttempts = delays.size
+
+        // Flush any buffered utterances into the conversation timeline before dropping old transport
+        // so reconnect initial_items preserves the latest spoken context seamlessly.
+        realtimeSession.finishSegment(
+            currentDurationSeconds = _uiState.value.durationSeconds,
+            appendTranscript = { role, text, callId, anchor ->
+                appendMessageToTimelineSync(
+                    realtimeSession.conversationId, role, text, anchor,
+                    annotations = listOf(UIMessageAnnotation.VoiceCallTranscript(callId)),
+                )
+            },
+            updateTranscript = { id, text -> updateExistingTimelineMessageSync(realtimeSession.conversationId, id, text) },
+        )
+        activeTransport?.stop(cancelMainBrainTurn = false)
+        activeTransport = null
+        pendingAnnouncementJob?.cancel()
+        announcedPendingTool = null
+        highRiskPromptedTool = null
+        speechTargetCaptured = false
+        pendingToolAtSpeechStart = null
+        timerJob?.cancel()
+        timerJob = null
+
+        _uiState.update {
+            it.copy(
+                phase = VoiceCallPhase.RECONNECTING,
+                liveUserTranscript = "",
+                liveAgentCaption = "",
+                activeStatusLine = VoiceCallReconnectPolicy.reconnectingStatusLine(1, totalAttempts),
+                inputLevel = 0f,
+                outputLevel = 0f,
+            )
+        }
+        cuePlayer.playReconnectCue()
+
+        reconnectJob = scope.launch {
+            var lastErrorMessage = initialReason
+            val memoryContext = resolveMemoryContextQuickly()
+
+            for ((idx, waitMs) in delays.withIndex()) {
+                val attempt = idx + 1
+                if (callGeneration != generation || _uiState.value.phase != VoiceCallPhase.RECONNECTING) {
+                    return@launch
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                if (activeTransport === transport) {
-                    checkpointRealtimeSession(recoverable = true)
-                    cleanupResources()
-                    _uiState.update {
-                        it.copy(
-                            phase = VoiceCallPhase.FAILED,
-                            errorMessage = e.message ?: "ChatGPT 极速语音连接失败",
-                            requiresSettingsRedirect = false,
-                        )
+                _uiState.update {
+                    it.copy(
+                        activeStatusLine = VoiceCallReconnectPolicy.reconnectingStatusLine(attempt, totalAttempts),
+                    )
+                }
+                delay(waitMs)
+                if (callGeneration != generation || _uiState.value.phase != VoiceCallPhase.RECONNECTING) {
+                    return@launch
+                }
+
+                val candidate = buildCodexRealtimeTransport(
+                    conversationId = conversationId,
+                    dialogueRole = dialogueRole,
+                    dialogueGeneration = dialogueGeneration,
+                    agentName = agentName,
+                    soulMarkdown = soulMarkdown,
+                    userAddressing = userAddressing,
+                    tagline = tagline,
+                    memoryContext = memoryContext,
+                    realtimeSession = realtimeSession,
+                    generation = generation,
+                    isReconnectContinuation = true,
+                )
+                activeTransport = candidate
+                if (_uiState.value.isMuted) {
+                    candidate.setInputMuted(true)
+                }
+
+                try {
+                    candidate.start()
+                    if (callGeneration == generation && activeTransport === candidate) {
+                        reconnectJob = null
+                        _uiState.update {
+                            it.copy(
+                                phase = VoiceCallPhase.LISTENING,
+                                activeStatusLine = null,
+                            )
+                        }
+                        showTransientFallbackNotice("网络已恢复，继续通话", durationMs = 2_500L)
+                        startDurationTimer(baseDurationSeconds = realtimeSession.accumulatedDurationSeconds)
+                        announcePendingInteraction()
+                        return@launch
                     }
+                } catch (e: CancellationException) {
+                    candidate.stop(cancelMainBrainTurn = false)
+                    throw e
+                } catch (e: Throwable) {
+                    candidate.stop(cancelMainBrainTurn = false)
+                    if (activeTransport === candidate) activeTransport = null
+                    lastErrorMessage = e.message ?: lastErrorMessage
+                    if (!VoiceCallReconnectPolicy.isRecoverable(e)) {
+                        break
+                    }
+                }
+            }
+
+            if (callGeneration == generation && _uiState.value.phase == VoiceCallPhase.RECONNECTING) {
+                reconnectJob = null
+                checkpointRealtimeSession(recoverable = true)
+                cleanupResources()
+                _uiState.update {
+                    it.copy(
+                        phase = VoiceCallPhase.FAILED,
+                        errorMessage = lastErrorMessage.ifBlank { "语音连接中断，自动重连失败" },
+                        requiresSettingsRedirect = false,
+                    )
                 }
             }
         }
@@ -972,7 +1455,8 @@ class VoiceCallSessionManager(
 
     private fun handleCascadedPartialTranscript(partial: String) {
         val state = _uiState.value
-        if (!state.phase.isActive || state.isMuted) return
+        if (!state.phase.isActive || state.isMuted || cascadedApprovalPromptPlaying) return
+        capturePendingSpeechTarget()
 
         // While agent is speaking, differentiate explicit stop vs lightweight backchannel.
         if (state.phase == VoiceCallPhase.SPEAKING) {
@@ -1005,7 +1489,10 @@ class VoiceCallSessionManager(
             endpointJob = scope.launch {
                 delay(waitMs)
                 val latest = _uiState.value.liveUserTranscript.trim()
-                if (latest.isNotEmpty() && _uiState.value.phase == VoiceCallPhase.HEARING) {
+                // A partial and its final result must never count as two approval turns.
+                if (latest.isNotEmpty() && _uiState.value.phase == VoiceCallPhase.HEARING &&
+                    pendingToolAtSpeechStart == null && currentPendingTool == null
+                ) {
                     commitCascadedUserUtterance(latest)
                 }
             }
@@ -1014,12 +1501,31 @@ class VoiceCallSessionManager(
 
     private fun handleCascadedFinalTranscript(finalText: String) {
         val state = _uiState.value
-        if (!state.phase.isActive || state.isMuted) return
+        if (!state.phase.isActive || state.isMuted || cascadedApprovalPromptPlaying) return
         val trimmed = finalText.trim()
         if (trimmed.isEmpty()) return
 
+        endpointJob?.cancel()
+        endpointJob = null
+        if (state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
+            val conversationId = activeConversationId ?: return
+            if (tryHandleVoicePendingInteraction(conversationId, trimmed)) {
+                _uiState.update {
+                    it.copy(
+                        phase = if (it.phase == VoiceCallPhase.HEARING) VoiceCallPhase.LISTENING else it.phase,
+                        liveUserTranscript = "",
+                    )
+                }
+                return
+            }
+        }
+
         if (VoiceBargeInPolicy.isExplicitStopCommand(trimmed)) {
             interruptAndListen()
+            if (VoiceActiveDelegationRouter.classify(trimmed, hasActiveDelegation = true) == ActiveDelegationIntent.CANCEL) {
+                val transport = activeTransport as? CascadedVoiceCallTransport ?: return
+                scope.launch { transport.cancelSpokenTask() }
+            }
             return
         }
         if (VoiceBargeInPolicy.isLightweightBackchannel(trimmed) &&
@@ -1030,13 +1536,14 @@ class VoiceCallSessionManager(
         if (state.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
             commitCascadedUserUtterance(trimmed)
         } else {
+            pushToTalkFinalTranscript = trimmed
             _uiState.update { it.copy(liveUserTranscript = trimmed) }
         }
     }
 
     private fun handleAutomaticBargeInAudioLevel(level: Float) {
         val state = _uiState.value
-        if (state.phase != VoiceCallPhase.SPEAKING || state.isMuted) {
+        if (state.phase != VoiceCallPhase.SPEAKING || state.isMuted || cascadedApprovalPromptPlaying) {
             speechStartTimestampMs = 0L
             return
         }
@@ -1060,12 +1567,10 @@ class VoiceCallSessionManager(
     private fun commitCascadedUserUtterance(utterance: String) {
         endpointJob?.cancel()
         endpointJob = null
+        if (currentPendingTool != null) return
         val transport = activeTransport ?: return
-        val providers = settingsStore.settingsFlow.value.providers
-        val profile = voiceSettingsStore.activeTtsProfile()
-        val apiKey = voiceSettingsStore.resolvedTtsApiKey(profile, providers)
-        val baseUrl = voiceSettingsStore.resolvedTtsBaseUrl(profile, providers)
-
+        recordCascadedTranscript(MessageRole.USER, utterance)
+        cascadedAssistantBuffer.clear()
         _uiState.update {
             it.copy(
                 phase = VoiceCallPhase.THINKING,
@@ -1075,22 +1580,7 @@ class VoiceCallSessionManager(
             )
         }
 
-        val turn = controls.beginCascadedTurn()
-        ttsPlayer.beginStreamingSession(
-            profile = profile,
-            apiKey = apiKey,
-            baseUrl = baseUrl,
-            useCommunicationAudio = true,
-            onDrained = {
-                if (activeTransport === transport && _uiState.value.phase == VoiceCallPhase.SPEAKING) {
-                    _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, liveAgentCaption = "") }
-                    if (!_uiState.value.isMuted && _uiState.value.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
-                        speechRecognizer?.resumeListening()
-                    }
-                }
-                controls.onCascadedPlaybackDrained(turn)
-            },
-        )
+        cascadedPlaybackTurn = controls.beginCascadedTurn()
 
         scope.launch {
             try {
@@ -1110,24 +1600,31 @@ class VoiceCallSessionManager(
     }
 
     private fun handleCascadedAssistantDelta(delta: String) {
-        val cleaned = stripAssistantBubbleSplitMarkers(delta, stripIncompleteStreamingTail = true)
-        if (ttsPlayer.appendStreamingDelta(delta)) controls.onCascadedText()
-        _uiState.update { state ->
-            val caption = (state.liveAgentCaption + cleaned).takeLast(240)
-            state.copy(
-                phase = VoiceCallPhase.SPEAKING,
-                liveAgentCaption = caption,
-                activeStatusLine = null,
-            )
-        }
+        cascadedAssistantBuffer.append(delta)
     }
 
     private fun handleCascadedAssistantCompleted() {
-        if (ttsPlayer.finishStreamingSession()) controls.onCascadedText()
-        controls.onCascadedTurnCompleted()
-        if (!ttsPlayer.state.value.isSpeaking && _uiState.value.phase != VoiceCallPhase.LISTENING) {
+        val transport = activeTransport as? CascadedVoiceCallTransport ?: return
+        val fullAssistant = cascadedAssistantBuffer.toString()
+        cascadedAssistantBuffer.clear()
+        val spoken = VoiceDualTrackFormatter.formatForSpeech(
+            rawText = fullAssistant,
+            hasMediaDelivery = transport.hasMediaDelivery,
+            hasImageDelivery = transport.hasImageDelivery,
+            hasTimelineReply = transport.hasVisibleTimelineReply,
+        ).spokenText
+        val turn = cascadedPlaybackTurn
+        if (spoken.isNotEmpty()) {
+            recordCascadedTranscript(MessageRole.ASSISTANT, spoken)
+            controls.onCascadedText()
+            speakCascadedNotice(spoken) {
+                if (turn != null) controls.onCascadedPlaybackDrained(turn)
+            }
+        } else {
             _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, liveAgentCaption = "") }
+            if (turn != null) controls.onCascadedPlaybackDrained(turn)
         }
+        controls.onCascadedTurnCompleted()
     }
 
     private fun startDurationTimer(baseDurationSeconds: Int = 0) {
@@ -1147,6 +1644,14 @@ class VoiceCallSessionManager(
         controls.reset()
         connectJob?.cancel()
         connectJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        pendingInteractionJob?.cancel()
+        pendingInteractionJob = null
+        pendingAnnouncementJob?.cancel()
+        pendingAnnouncementJob = null
+        visualAnalysisJob?.cancel()
+        visualAnalysisJob = null
         timerJob?.cancel()
         timerJob = null
         endpointJob?.cancel()
@@ -1158,6 +1663,18 @@ class VoiceCallSessionManager(
         ttsStateMirrorJob?.cancel()
         ttsStateMirrorJob = null
         speechStartTimestampMs = 0L
+        currentPendingTool = null
+        announcedPendingTool = null
+        highRiskPromptedTool = null
+        submittedVoiceDecision = null
+        speechTargetCaptured = false
+        pendingToolAtSpeechStart = null
+        pushToTalkFinalTranscript = null
+        cascadedTranscriptLines.clear()
+        cascadedAssistantBuffer.clear()
+        cascadedPlaybackTurn = null
+        cascadedNoticeGeneration++
+        cascadedApprovalPromptPlaying = false
         activeRealtimeSession = null
 
         ttsPlayer.stop()
@@ -1174,6 +1691,304 @@ class VoiceCallSessionManager(
         }
         activeConversationId = null
         keepAliveSync.stopIfNeeded()
+    }
+
+    private fun observePendingInteractions(conversationId: Uuid, generation: Long) {
+        pendingInteractionJob?.cancel()
+        pendingInteractionJob = scope.launch {
+            chatService.getConversationFlow(conversationId).collect { conversation ->
+                if (callGeneration != generation || !_uiState.value.phase.isActive) return@collect
+                val pending = localPendingTools(conversation)
+                // Keep the spoken target stable while other tools arrive in parallel.
+                val target = currentPendingTool?.takeIf { it in pending } ?: pending.firstOrNull()?.copy()
+                if (target != currentPendingTool) {
+                    pendingAnnouncementJob?.cancel()
+                    currentPendingTool = target
+                    announcedPendingTool = null
+                    highRiskPromptedTool = null
+                    _uiState.update { state ->
+                        val wasApproval = state.activeStatusLine?.let {
+                            it.startsWith("等待确认：") || it.startsWith("等待回答：") || it.startsWith("高风险操作，")
+                        } == true
+                        if (wasApproval) state.copy(activeStatusLine = null) else state
+                    }
+                }
+                announcePendingInteraction()
+            }
+        }
+    }
+
+    private fun localPendingTools(conversation: Conversation): List<UIMessagePart.Tool> =
+        conversation.messageNodes.asReversed().asSequence()
+            .map { it.currentMessage }
+            .filter { it.role == MessageRole.ASSISTANT && it.dialogueHostSource == null }
+            .flatMap { it.getTools().asSequence() }
+            .filter { it.isPending && !it.isExecuted }
+            .toList()
+
+    private fun announcePendingInteraction() {
+        val tool = currentPendingTool ?: return
+        if (tool == announcedPendingTool || pendingAnnouncementJob?.isActive == true) return
+        if (_uiState.value.phase.isConnecting) return
+        val interaction = VoiceInteractiveDecisionMatcher.extractPendingInteraction(tool) ?: return
+        val (statusHint, cascadedPrompt) = when (interaction) {
+            is PendingVoiceInteraction.ToolApproval -> {
+                val phrase = if (interaction.isHighRisk) {
+                    "「${interaction.naturalTitle}」是高风险操作。可以先说同意，再做一次确认，也可以说取消。"
+                } else {
+                    "要执行「${interaction.naturalTitle}」吗？可以说同意或取消。"
+                }
+                "等待确认：${interaction.naturalTitle}" to phrase
+            }
+            is PendingVoiceInteraction.AskUser -> {
+                val first = interaction.questions.singleOrNull()
+                if (first == null) {
+                    "等待回答：请在屏幕上填写" to "主脑有几项问题，请在屏幕上填写后一起提交。"
+                } else {
+                    val options = first.options.take(4).mapIndexed { i, option -> "第${i + 1}个，$option" }
+                    val prompt = if (options.isEmpty()) "${first.question}，请直接告诉我。"
+                        else "${first.question}。${options.joinToString("，")}。"
+                    "等待回答：${first.question.take(28)}" to prompt
+                }
+            }
+        }
+        _uiState.update { it.copy(activeStatusLine = statusHint) }
+        pendingAnnouncementJob = scope.launch {
+            val sent = deliverSpokenRelay(VoiceInteractiveDecisionMatcher.formatAnnouncement(interaction), cascadedPrompt)
+            if (sent && currentPendingTool == tool) announcedPendingTool = tool
+        }
+    }
+
+    private fun capturePendingSpeechTarget() {
+        if (speechTargetCaptured) return
+        speechTargetCaptured = true
+        pendingToolAtSpeechStart = announcedPendingTool.takeIf { _uiState.value.outputLevel <= 0.04f }
+    }
+
+    private fun tryHandleVoicePendingInteraction(conversationId: Uuid, utterance: String): Boolean {
+        val expected = if (speechTargetCaptured) pendingToolAtSpeechStart
+            else announcedPendingTool.takeIf { _uiState.value.outputLevel <= 0.04f }
+        speechTargetCaptured = false
+        pendingToolAtSpeechStart = null
+        val livePending = localPendingTools(chatService.getConversationFlow(conversationId).value)
+        if (expected == null || expected != currentPendingTool || livePending.count { it == expected } != 1) {
+            // Do not forward a stale voice approval to the text continuation path.
+            return expected != null || livePending.isNotEmpty()
+        }
+        if (submittedVoiceDecision != null) return true
+        val interaction = VoiceInteractiveDecisionMatcher.extractPendingInteraction(expected) ?: return true
+        val promptedIds = if (highRiskPromptedTool == expected) setOf(expected.toolCallId) else emptySet()
+        val decision = VoiceInteractiveDecisionMatcher.match(utterance, interaction, promptedIds)
+        if (decision == VoiceDecisionMatch.Unmatched) return true
+        val generation = callGeneration
+        if (decision is VoiceDecisionMatch.RequireExplicitConfirm) {
+            _uiState.update { it.copy(activeStatusLine = "高风险操作，请再次明确确认或屏幕点击") }
+            pendingAnnouncementJob = scope.launch {
+                val sent = deliverSpokenRelay("【安全二次确认】${decision.prompt}", decision.prompt)
+                if (sent && callGeneration == generation && currentPendingTool == expected) {
+                    highRiskPromptedTool = expected
+                }
+            }
+            return true
+        }
+
+        val approved = decision !is VoiceDecisionMatch.Deny
+        val confirmation = when (decision) {
+            is VoiceDecisionMatch.Approve -> decision.spokenConfirmation
+            is VoiceDecisionMatch.Deny -> decision.spokenConfirmation
+            is VoiceDecisionMatch.AnswerAskUser -> decision.spokenConfirmation
+            else -> return true
+        }
+        submittedVoiceDecision = expected
+        highRiskPromptedTool = null
+        chatService.handleToolApproval(
+            conversationId = conversationId,
+            toolCallId = expected.toolCallId,
+            approved = approved,
+            reason = (decision as? VoiceDecisionMatch.Deny)?.reason.orEmpty(),
+            answer = (decision as? VoiceDecisionMatch.AnswerAskUser)?.answerJson,
+            onResult = { applied ->
+                if (callGeneration == generation && _uiState.value.phase.isActive) {
+                    submittedVoiceDecision = null
+                    if (applied) {
+                        scope.launch {
+                            deliverSpokenRelay("【口头确认处理结果】$confirmation", confirmation)
+                        }
+                    } else if (currentPendingTool == expected) {
+                        showTransientFallbackNotice("这项操作的状态已变化，请查看屏幕。")
+                    }
+                }
+            },
+            matchesPending = { callGeneration == generation && it == expected },
+        )
+        return true
+    }
+
+    private suspend fun deliverSpokenRelay(realtimePrompt: String, cascadedText: String): Boolean {
+        val transport = activeTransport ?: return false
+        val phase = _uiState.value.phase
+        if (!phase.isActive || phase.isConnecting) return false
+        return if (transport.handlesFullDuplexAudio) {
+            try {
+                transport.injectContext(realtimePrompt, CodexRealtimeContextAppendChannel.SPEAKABLE)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            speakCascadedNotice(cascadedText)
+            true
+        }
+    }
+
+    private fun speakCascadedNotice(text: String, onFinished: () -> Unit = {}) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val providers = settingsStore.settingsFlow.value.providers
+        val profile = voiceSettingsStore.activeTtsProfile()
+        val apiKey = voiceSettingsStore.resolvedTtsApiKey(profile, providers)
+        val baseUrl = voiceSettingsStore.resolvedTtsBaseUrl(profile, providers)
+        val notice = ++cascadedNoticeGeneration
+        cascadedApprovalPromptPlaying = currentPendingTool != null
+        if (cascadedApprovalPromptPlaying) {
+            speechTargetCaptured = false
+            pendingToolAtSpeechStart = null
+            speechRecognizer?.pauseListening()
+        }
+        _uiState.update { it.copy(phase = VoiceCallPhase.SPEAKING, liveAgentCaption = clean.take(240)) }
+        ttsPlayer.speak(
+            text = clean,
+            profile = profile,
+            apiKey = apiKey,
+            baseUrl = baseUrl,
+            useCommunicationAudio = true,
+            onFinished = {
+                if (cascadedNoticeGeneration != notice) return@speak
+                cascadedApprovalPromptPlaying = false
+                if (_uiState.value.phase == VoiceCallPhase.SPEAKING) {
+                    _uiState.update { it.copy(phase = VoiceCallPhase.LISTENING, liveAgentCaption = "") }
+                    if (!_uiState.value.isMuted && _uiState.value.interruptMode != VoiceCallInterruptMode.PUSH_TO_TALK) {
+                        speechRecognizer?.resumeListening()
+                    }
+                }
+                onFinished()
+            },
+        )
+    }
+
+    private suspend fun resolveMemoryContextQuickly(): String? {
+        val repo = memoryRepository ?: return null
+        fun enabledScopes(): Set<MemoryScope> {
+            val settings = settingsStore.settingsFlow.value
+            if (settings.init) return emptySet()
+            val runtime = settings.agentRuntime
+            return buildSet {
+                if (runtime.enableCoreMemory) add(MemoryScope.CORE)
+                if (runtime.enableLongTermMemory) add(MemoryScope.LONG_TERM)
+                if (runtime.enableShortTermMemory) add(MemoryScope.SHORT_TERM)
+            }
+        }
+
+        val scopes = enabledScopes()
+        if (scopes.isEmpty()) return null
+        // Keep a slow file read from delaying the call even after the wait times out.
+        val read = scope.async(Dispatchers.IO) {
+            try {
+                val records = repo.getActiveRecords(scopes)
+                CodexRealtimePromptBuilder.buildLocalMemoryContext(records, memoryProfileStore?.get())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return try {
+            withTimeoutOrNull(220L) { read.await() }?.takeIf { scopes == enabledScopes() }
+        } finally {
+            read.cancel()
+        }
+    }
+
+    private fun recordCascadedTranscript(role: MessageRole, text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        cascadedTranscriptLines.add(
+            VoiceCallTranscriptLine(
+                messageId = Uuid.random(),
+                role = role,
+                text = cleaned,
+                createdAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+            )
+        )
+    }
+
+    private fun schedulePostCallDigest(
+        conversationId: Uuid,
+        realtimeCallId: String?,
+        durationSeconds: Int,
+        agentName: String,
+        cascadedLines: List<VoiceCallTranscriptLine>,
+    ) {
+        // Keep conversation loaded while post-call digest runs asynchronously off the hang-up path.
+        chatService.addConversationReference(conversationId)
+        scope.launch(Dispatchers.Default) {
+            try {
+                val lines = if (!realtimeCallId.isNullOrBlank()) {
+                    collectVoiceCallTranscriptLines(chatService.loadFullConversation(conversationId).messageNodes, realtimeCallId)
+                } else {
+                    cascadedLines
+                }
+                val digest = VoiceCallPostCallExtractor.extract(lines, agentName = agentName)
+                if (digest.isEmpty) return@launch
+
+                val (savedTodos, savedMemories) = VoiceCallPostCallSettler.persistExtractedItems(
+                    digest = digest,
+                    conversationId = conversationId.toString(),
+                    todoStore = todoStore,
+                    memoryRepository = memoryRepository,
+                    memoryWriteEnabled = {
+                        val settings = settingsStore.settingsFlow.value
+                        !settings.init && settings.agentRuntime.enableLongTermMemory
+                    },
+                )
+
+                val summaryCallId = realtimeCallId ?: "cascaded_${Uuid.random()}"
+                withContext(Dispatchers.Main.immediate) {
+                    chatService.updateConversationState(conversationId) { conv ->
+                        val existing = conv.messageNodes
+                            .asReversed()
+                            .firstOrNull { it.currentMessage.voiceCallSummary?.callId == summaryCallId }
+                            ?.currentMessage
+                            ?.voiceCallSummary
+                        val updatedSummary = (existing ?: UIMessageAnnotation.VoiceCallSummary(
+                            callId = summaryCallId,
+                            durationSeconds = durationSeconds,
+                            turnCount = countVoiceCallTurns(lines),
+                            previewLines = buildVoiceCallPreviewLines(lines, agentDisplayName = agentName),
+                            cascadedTranscript = cascadedLines.map {
+                                UIMessageAnnotation.VoiceCallSummary.TranscriptLine(it.messageId, it.role, it.text, it.createdAt)
+                            },
+                        )).copy(
+                            keyPoints = digest.keyPoints,
+                            extractedTodos = savedTodos,
+                            extractedMemories = savedMemories,
+                        )
+                        conv.withVoiceCallSummary(updatedSummary, moveToEnd = false)
+                    }
+                    persistVoiceTimeline(conversationId)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Fail silently on post-call digest so hang-up UX is never disrupted.
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    chatService.removeConversationReference(conversationId)
+                }
+            }
+        }
     }
 
     private fun checkpointRealtimeSession(recoverable: Boolean) {
@@ -1294,7 +2109,10 @@ class VoiceCallSessionManager(
     }
 }
 
-internal fun Conversation.withVoiceCallSummary(summary: UIMessageAnnotation.VoiceCallSummary): Conversation {
+internal fun Conversation.withVoiceCallSummary(
+    summary: UIMessageAnnotation.VoiceCallSummary,
+    moveToEnd: Boolean = true,
+): Conversation {
     val index = messageNodes.indexOfLast { it.currentMessage.voiceCallSummary?.callId == summary.callId }
     val parts = listOf(UIMessagePart.Text(VoiceCallSummaryFormatter.timelineSummaryText(summary.durationSeconds)))
     if (index < 0) {
@@ -1309,7 +2127,11 @@ internal fun Conversation.withVoiceCallSummary(summary: UIMessageAnnotation.Voic
         )
     })
     return copy(messageNodes = messageNodes.toMutableList().apply {
-        removeAt(index)
-        add(updated)
+        if (moveToEnd) {
+            removeAt(index)
+            add(updated)
+        } else {
+            set(index, updated)
+        }
     })
 }

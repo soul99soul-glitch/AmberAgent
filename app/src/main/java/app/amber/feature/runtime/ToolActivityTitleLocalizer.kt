@@ -111,6 +111,10 @@ class ToolActivityTitleLocalizer(
             "image_info" -> title(R.string.tool_activity_image_info, input.value("path"))
             "image_convert" -> title(R.string.tool_activity_image_convert, input.pathPair("path", "destination_path"))
             "ocr_image" -> title(R.string.tool_activity_ocr_image, input.value("path"))
+            "send_to_chat" -> title(R.string.tool_activity_send_to_chat, input.value("title", "path"))
+            "save_to_gallery" -> title(R.string.tool_activity_save_to_gallery, input.value("filename", "path"))
+            "save_to_downloads" -> title(R.string.tool_activity_save_to_downloads, input.value("filename", "path"))
+            "view_image" -> title(R.string.tool_activity_view_image, input.value("path"))
 
             "officepro_capture_context" -> title(R.string.tool_activity_officepro_capture_context)
             "officepro_context_digest" -> title(R.string.tool_activity_officepro_context_digest)

@@ -1,7 +1,10 @@
 package app.amber.core.repository
 
+import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import app.amber.ai.provider.ImageGenerationMode
 import app.amber.ai.provider.ImageGenerationParams
 import app.amber.ai.provider.ProviderCatalog
@@ -13,6 +16,8 @@ import app.amber.core.settings.findModelById
 import app.amber.core.settings.findProvider
 import app.amber.core.settings.getCurrentImageGenerationModel
 import app.amber.core.files.FilesManager
+import app.amber.feature.tools.SafeMediaSourceResolver
+import app.amber.feature.workspace.WorkspaceManager
 import java.io.File
 import kotlin.uuid.Uuid
 
@@ -22,13 +27,17 @@ class ImageGenerationRepository(
     private val providerCatalog: ProviderCatalog,
     private val filesManager: FilesManager,
     private val promptConfigRepository: AgentPromptConfigRepository,
+    private val context: Context,
+    workspaceManager: WorkspaceManager,
 ) {
+    private val mediaSources = SafeMediaSourceResolver(context, workspaceManager)
+
     /**
      * Generate images for the chat tool. Persists to the conversation's
      * private dir; does NOT touch the gallery DB.
      *
      * P6-02: pass [mode] = EDIT with a [sourceImageUrl] to request an edit of
-     * an existing image (see [validateEditSource] for the controlled-reference
+     * an existing image (see [withEditSource] for the controlled-reference
      * gate). The default CREATE path is unchanged.
      */
     suspend fun generateForConversation(
@@ -103,12 +112,6 @@ class ImageGenerationRepository(
         val provider = model.findProvider(settings.providers)
             ?: error("Provider not found for model ${model.displayName}")
 
-        val resolvedSource = if (mode == ImageGenerationMode.EDIT) {
-            validateEditSource(provider, sourceImageUrl, conversationId!!)
-        } else {
-            null
-        }
-
         val effectivePrompt = promptConfigRepository.effectiveImagePrompt(prompt)
 
         val params = ImageGenerationParams(
@@ -119,52 +122,57 @@ class ImageGenerationRepository(
             customWidth = customWidth,
             customHeight = customHeight,
             mode = mode,
-            sourceImageUrl = resolvedSource,
             customHeaders = model.customHeaders,
             customBody = model.customBodies,
         )
 
         Log.i(TAG, "generateImage model=${model.displayName} n=$numOfImages aspect=$aspectRatio mode=$mode")
-        val result = providerCatalog.image(provider).generateImage(provider, params)
+        val gateway = providerCatalog.image(provider)
+        val result = if (mode == ImageGenerationMode.EDIT) {
+            withEditSource(provider, sourceImageUrl, checkNotNull(conversationId)) { source ->
+                gateway.generateImage(provider, params.copy(sourceImageUrl = "file://${source.absolutePath}"))
+            }
+        } else {
+            gateway.generateImage(provider, params)
+        }
         return Invocation(
             results = result.items,
             modelDisplayName = model.displayName,
         )
     }
 
-    /**
-     * P6-02 edit gate — validates the controlled source reference before any
-     * provider call. Fails loudly (distinguishable messages) instead of
-     * pretending support:
-     *  - capability: provider must declare image edit support.
-     *  - reference: `file://` URL resolving inside THIS conversation's
-     *    chat_images dir — neither the model nor the UI can reference
-     *    arbitrary files.
-     *  - size / format: the provider contract ceiling + allowlist.
-     */
-    private suspend fun validateEditSource(
+    /** Validate tool input before upload. The provider requires a local file with a supported extension. */
+    private suspend fun <T> withEditSource(
         provider: ProviderSetting,
         sourceImageUrl: String?,
         conversationId: Uuid,
-    ): String {
+        block: suspend (File) -> T,
+    ): T {
         if (!providerCatalog.image(provider).supportsImageEdit(provider)) {
             error("The current image generation model does not support editing images")
         }
         require(!sourceImageUrl.isNullOrBlank()) { "mode=edit requires a source image URL" }
-        val file = File(sourceImageUrl.removePrefix("file://"))
-        require(file.exists()) { "Source image not found — it may have been deleted" }
-        val conversationDir = filesManager.getChatImagesDir(conversationId).canonicalFile
-        require(file.canonicalFile.path.startsWith(conversationDir.path + File.separator)) {
-            "Source image is outside this conversation's images"
+        val source = mediaSources.resolve(sourceImageUrl, conversationId.toString())
+        require(source.mimeType in setOf("image/png", "image/jpeg", "image/webp")) {
+            "Unsupported source image format: ${source.displayName} (png/jpg/jpeg/webp only)"
         }
-        require(sourceImageMimeType(file.name) != null) {
-            "Unsupported source image format: ${file.name} (png/jpg/jpeg/webp only)"
-        }
-        require(file.length() <= IMAGE_EDIT_MAX_SOURCE_BYTES) {
+        val size = source.sizeBytes
+        require(size == null || size <= IMAGE_EDIT_MAX_SOURCE_BYTES) {
             "Source image is too large " +
                 "(max ${IMAGE_EDIT_MAX_SOURCE_BYTES / (1024 * 1024)}MB)"
         }
-        return "file://${file.absolutePath}"
+        source.localFile?.takeIf { sourceImageMimeType(it.name) == source.mimeType }?.let { return block(it) }
+
+        val extension = requireNotNull(SafeMediaSourceResolver.extensionForMime(source.mimeType))
+        val temp = File.createTempFile("image-edit-", ".$extension", context.cacheDir)
+        try {
+            withContext(Dispatchers.IO) {
+                temp.outputStream().use { source.copyTo(it, IMAGE_EDIT_MAX_SOURCE_BYTES) }
+            }
+            return block(temp)
+        } finally {
+            temp.delete()
+        }
     }
 
     private data class Invocation(

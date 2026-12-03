@@ -1,5 +1,7 @@
 package app.amber.feature.ui.components.ui
 
+import android.content.Context
+import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
@@ -8,15 +10,20 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,13 +54,20 @@ import com.dokar.sonner.ToastType
 import com.jvziyaoyao.scale.image.pager.ImagePager
 import com.jvziyaoyao.scale.zoomable.pager.rememberZoomablePagerState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import androidx.core.content.FileProvider
+import androidx.core.net.toUri
+import app.amber.feature.tools.SafeMediaSourceResolver
+import app.amber.feature.tools.cacheResolvedFileForSharing
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Download
+import com.composables.icons.lucide.Share2
 import app.amber.agent.R
 import app.amber.core.files.FilesManager
 import app.amber.feature.ui.context.LocalToaster
 import org.koin.compose.koinInject
+import java.io.File
 import kotlin.math.abs
 
 /**
@@ -253,41 +267,121 @@ fun ImagePreviewDialog(
                         )
                     }
 
-                    Row(
+                    Surface(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
                             .zIndex(1f)
-                            .padding(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            .padding(bottom = 16.dp),
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.56f),
+                        border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.16f)),
                     ) {
-                        IconButton(
-                            onClick = {
-                                lifecycleOwner.lifecycleScope.launch {
-                                    runCatching {
-                                        toaster.show(savingMessage)
-                                        val imgUrl = images[state.currentPage]
-                                        val saved = filesManager.saveMessageImage(context, imgUrl)
-                                        toaster.show(
-                                            message = if (saved) savedMessage else context.getString(R.string.mermaid_export_failed),
-                                            type = if (saved) ToastType.Success else ToastType.Error,
-                                        )
-                                    }.onFailure {
-                                        it.printStackTrace()
-                                        toaster.show(
-                                            message = it.toString(),
-                                            type = ToastType.Error,
-                                        )
-                                    }
-                                }
-                            },
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Lucide.Download, null, tint = Color.White)
+                            IconButton(
+                                onClick = {
+                                    lifecycleOwner.lifecycleScope.launch {
+                                        runCatching {
+                                            toaster.show(savingMessage)
+                                            val imgUrl = images[state.currentPage]
+                                            val saved = filesManager.saveMessageImage(context, imgUrl)
+                                            toaster.show(
+                                                message = if (saved) savedMessage else context.getString(R.string.mermaid_export_failed),
+                                                type = if (saved) ToastType.Success else ToastType.Error,
+                                            )
+                                        }.onFailure {
+                                            it.printStackTrace()
+                                            toaster.show(
+                                                message = it.toString(),
+                                                type = ToastType.Error,
+                                            )
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Lucide.Download,
+                                    contentDescription = stringResource(R.string.generated_image_save_to_gallery),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    val imageUrl = images[state.currentPage]
+                                    lifecycleOwner.lifecycleScope.launch {
+                                        runCatching {
+                                            sharePreviewImage(context, imageUrl)
+                                        }.onFailure {
+                                            if (it is CancellationException) throw it
+                                            toaster.show(
+                                                message = it.message ?: it.toString(),
+                                                type = ToastType.Error,
+                                            )
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Lucide.Share2,
+                                    contentDescription = stringResource(R.string.share),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+internal suspend fun sharePreviewImage(context: Context, rawUrl: String) {
+    val trimmed = rawUrl.trim()
+    val authority = "${context.packageName}.fileprovider"
+    val (shareUri, mime) = when {
+        trimmed.startsWith("file:") || trimmed.startsWith("/") -> {
+            val file = if (trimmed.startsWith("/")) File(trimmed) else SafeMediaSourceResolver.parseFileUri(trimmed)
+            require(file?.isFile == true) { "Image file is no longer available" }
+            val uri = try {
+                FileProvider.getUriForFile(context, authority, file)
+            } catch (_: IllegalArgumentException) {
+                // Virtual-screen frames are stored under no_backup, outside FileProvider's roots.
+                val source = SafeMediaSourceResolver(context, workspaceManager = null).resolve(trimmed)
+                require(source.isImage) { "Unsupported image file" }
+                val cached = cacheResolvedFileForSharing(context, source)
+                FileProvider.getUriForFile(context, authority, cached)
+            }
+            uri to (context.contentResolver.getType(uri)?.takeIf { it.startsWith("image/") } ?: "image/*")
+        }
+        trimmed.startsWith("content://") -> {
+            val uri = trimmed.toUri()
+            uri to (context.contentResolver.getType(uri) ?: "image/*")
+        }
+        else -> {
+            val textIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, trimmed)
+            }
+            val chooser = Intent.createChooser(textIntent, context.getString(R.string.share))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+            return
+        }
+    }
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = mime
+        putExtra(Intent.EXTRA_STREAM, shareUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooser = Intent.createChooser(intent, context.getString(R.string.share))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    context.startActivity(chooser)
 }
 
 // `Offset.VectorConverter` comes from androidx.compose.animation.core; the

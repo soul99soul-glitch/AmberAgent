@@ -66,6 +66,8 @@ fun createThemePackTools(manager: ThemePackageManager): List<Tool> = listOf(
                     put("paper", enumProperty("基础画布", listOf("paper", "neutral", "white", "pi", "notion")))
                     put("accent_hex", stringProperty("强调色 RGB，#RRGGBB 或 0xRRGGBB。"))
                     put("ink_hex", stringProperty("强调色上的文字色；与强调色对比至少 3:1。"))
+                    put("dark_accent_hex", nullableStringProperty("可选深色强调色 RGB，#RRGGBB 或 0xRRGGBB；null 或省略时深色回退到 accent_hex。"))
+                    put("dark_ink_hex", nullableStringProperty("可选深色强调色上的文字色；与深色强调色对比至少 3:1；null 或省略时深色回退到 ink_hex。"))
                     put("canvas_style", enumProperty("基础纹理", listOf("flat", "dotGrid", "lineGrid", "paperGrain")))
                     put("brand_mark", enumProperty("首页品牌字样：系统、像素 AMBER、衬线斜体；design.components.brandText 优先。", listOf("systemWordmark", "paintAMBER", "serifWordmark")))
                     put("shortcut_icon_style", enumProperty("首页五个快捷入口的图标：Phosphor 实心、像素、系统线框。", listOf("phosphorFill", "pixelSit", "systemOutline")))
@@ -289,6 +291,11 @@ private fun stringMap(element: JsonElement?): Map<String, String> =
 
 private fun stringProperty(description: String) = buildJsonObject {
     put("type", "string")
+    put("description", description)
+}
+
+private fun nullableStringProperty(description: String) = buildJsonObject {
+    put("type", buildJsonArray { add("string"); add("null") })
     put("description", description)
 }
 

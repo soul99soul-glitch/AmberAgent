@@ -492,24 +492,49 @@ class ChatGenerationRoundEngine(
  * and merges consecutive USER messages (e.g. after thinking-phase draft retraction) so
  * provider role alternation stays strictly valid without altering timeline bubbles.
  */
-/** Tool-result image support varies by provider. Deliver the new frame through their shared vision input. */
+/** Tool-result image support varies by provider. Deliver inspection frames through their shared vision input. */
 internal fun withScreenCaptureForModel(messages: List<UIMessage>, vision: Boolean): List<UIMessage> {
-    var latest: UIMessagePart.Image? = null
+    var latestScreen: UIMessagePart.Image? = null
+    val viewedImages = mutableListOf<UIMessagePart.Image>()
     val prompt = messages.mapIndexed { index, message ->
         if (message.role != MessageRole.ASSISTANT || message.getTools().none {
-            it.toolName == "screen_screenshot" && it.output.any { part -> part is UIMessagePart.Image }
+            it.toolName in MODEL_TOOL_IMAGE_HANDLING_TOOLS && it.output.any { part -> part is UIMessagePart.Image }
         }) return@mapIndexed message
         message.copy(parts = message.parts.map { part ->
-            if (part !is UIMessagePart.Tool || part.toolName != "screen_screenshot") return@map part
-            if (index == messages.lastIndex) latest = part.output.filterIsInstance<UIMessagePart.Image>().lastOrNull()
-            part.copy(output = part.output.filterNot { it is UIMessagePart.Image })
+            if (part !is UIMessagePart.Tool || part.toolName !in MODEL_TOOL_IMAGE_HANDLING_TOOLS) return@map part
+            val imgs = part.output.filterIsInstance<UIMessagePart.Image>()
+            val newest = index == messages.lastIndex && !part.isPending &&
+                part.approvalState !is app.amber.ai.ui.ToolApprovalState.Denied
+            if (newest && imgs.isNotEmpty()) {
+                when (part.toolName) {
+                    "screen_screenshot" -> latestScreen = imgs.last()
+                    "view_image" -> viewedImages.addAll(imgs)
+                }
+            }
+            val textOutput = part.output.filterNot { it is UIMessagePart.Image }
+            val output = if (newest && !vision && part.toolName == "view_image" && imgs.isNotEmpty()) {
+                textOutput + UIMessagePart.Text("The current model cannot see images. Use ocr_image for text in the image.")
+            } else textOutput
+            part.copy(output = output)
         })
     }
-    val frame = latest ?: return prompt
-    return if (vision) prompt + UIMessage(role = MessageRole.USER, parts = listOf(
-        UIMessagePart.Text("Observation from screen_screenshot:"), frame,
-    )) else prompt
+    if (!vision || (latestScreen == null && viewedImages.isEmpty())) return prompt
+    return prompt + UIMessage(
+        role = MessageRole.USER,
+        parts = buildList {
+            latestScreen?.let {
+                add(UIMessagePart.Text("Observation from screen_screenshot:"))
+                add(it)
+            }
+            if (viewedImages.isNotEmpty()) {
+                add(UIMessagePart.Text("Observation from view_image:"))
+                addAll(viewedImages.takeLast(4))
+            }
+        },
+    )
 }
+
+private val MODEL_TOOL_IMAGE_HANDLING_TOOLS = setOf("screen_screenshot", "view_image", "send_to_chat")
 
 private fun UIMessage.replyContextPart(visible: List<UIMessage>): UIMessagePart.Text? {
     val reply = replyTo ?: return null

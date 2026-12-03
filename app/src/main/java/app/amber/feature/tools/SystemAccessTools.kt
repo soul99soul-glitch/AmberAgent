@@ -22,7 +22,7 @@ class SystemAccessTools(
 ) {
     private val deps = SystemAccessDeps(activityStore, permissionBroker)
 
-    fun getTools(): List<Tool> = listOf(
+    fun getTools(conversationId: String? = null): List<Tool> = listOf(
         contactsSearchTool,
         contactsWriteTool,
         smsListTool,
@@ -51,7 +51,7 @@ class SystemAccessTools(
         settingsOpenTool,
         intentOpenTool,
         shareTextTool,
-        shareFileTool,
+        createShareFileTool(context, workspaceManager, deps, conversationId),
         notificationPostTool,
     )
 
@@ -91,7 +91,6 @@ class SystemAccessTools(
     private val intentOpenTool by lazy { createIntentOpenTool(context, deps) }
 
     private val shareTextTool by lazy { createShareTextTool(context, deps) }
-    private val shareFileTool by lazy { createShareFileTool(context, workspaceManager, deps) }
 
     private val notificationPostTool by lazy { createNotificationPostTool(context, deps) }
 }

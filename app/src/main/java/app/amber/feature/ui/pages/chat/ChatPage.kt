@@ -33,6 +33,7 @@ import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.core.files.FilesManager
+import app.amber.core.files.FileFolders
 import app.amber.core.model.Conversation
 import app.amber.feature.ui.components.ai.ChatInputSubmissionOwner
 import app.amber.feature.ui.components.workspace.WorkspaceFilePreview
@@ -41,6 +42,7 @@ import app.amber.agent.data.workspace.ArtifactRepository
 import app.amber.core.settings.Capability
 import app.amber.core.settings.CapabilityFlags
 import app.amber.feature.workspace.WorkspaceManager
+import app.amber.feature.tools.SafeMediaSourceResolver
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.utils.ChatPerfTrace
 import app.amber.agent.Screen
@@ -49,6 +51,9 @@ import app.amber.core.utils.base64Decode
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.uuid.Uuid
 
 @Immutable
@@ -244,18 +249,19 @@ fun ChatPage(
         vm.routeInputInitialized = true
     }
 
-    // P6-02: the generated-image carousel emits EditGeneratedImage when the
-    // user confirms a "修改" action. Route it to THIS conversation only when
-    // the source URL lives in this conversation's chat_images dir — the
-    // controlled reference — then send it as a normal user message (text +
-    // the source image attachment). The generate_image tool resolves the
-    // source from that message and runs its edit mode.
+    // The edit action delivers a normal user attachment to the owning conversation.
     LaunchedEffect(eventBus, id) {
-        val chatImagesRoot = "file://" + filesManager.getChatImagesDir(id).absolutePath + "/"
+        val filesDir = context.filesDir.canonicalFile
+        val chatRoots = listOf(FileFolders.CHAT_IMAGES, FileFolders.CHAT_MEDIA)
+            .map { filesDir.resolve("$it/$id").path + File.separator }
         eventBus.events.collect { event ->
-            if (event is AppEvent.EditGeneratedImage &&
-                event.sourceImageUrl.startsWith(chatImagesRoot)
-            ) {
+            if (event is AppEvent.EditGeneratedImage) {
+                val filePath = withContext(Dispatchers.IO) {
+                    runCatching {
+                        SafeMediaSourceResolver.parseFileUri(event.sourceImageUrl)?.canonicalPath
+                    }.getOrNull()
+                } ?: return@collect
+                if (chatRoots.none(filePath::startsWith)) return@collect
                 val issue = latestConfigurationIssue
                 if (issue != null) {
                     toaster.show(context.getString(issue.messageRes), type = ToastType.Error)

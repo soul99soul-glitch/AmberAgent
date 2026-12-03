@@ -406,11 +406,14 @@ internal fun ChatPageTimelineHost(
                     chatTimelinePlan = chatTimelinePlan,
                 )
                 }
-                selectedCall?.let { summary ->
-                    var lines by remember(conversationId, summary) { mutableStateOf<List<VoiceCallTranscriptLine>?>(null) }
-                    LaunchedEffect(conversationId, summary) {
+                selectedCall?.let { selected ->
+                    val summary = timelineConversation.currentMessages.asReversed()
+                        .firstNotNullOfOrNull { it.voiceCallSummary?.takeIf { summary -> summary.callId == selected.callId } }
+                        ?: selected
+                    var lines by remember(conversationId, summary.callId) { mutableStateOf<List<VoiceCallTranscriptLine>?>(null) }
+                    LaunchedEffect(conversationId, summary.callId) {
                         try {
-                            lines = loadVoiceCallTranscript(summary.callId, vm::loadFullConversation)
+                            lines = loadVoiceCallTranscript(summary, vm::loadFullConversation)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {

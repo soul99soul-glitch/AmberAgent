@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 enum class VoiceCallPhase(val displayTitle: String) {
     IDLE("未通话"),
     CONNECTING("正在接通…"),
+    RECONNECTING("正在重连…"),
     LISTENING("正在聆听"),
     HEARING("听见你在说…"),
     THINKING("正在思考"),
@@ -21,12 +22,15 @@ enum class VoiceCallPhase(val displayTitle: String) {
 
     val isActive: Boolean
         get() = when (this) {
-            CONNECTING, LISTENING, HEARING, THINKING, ACTING, SPEAKING, INTERRUPTED -> true
+            CONNECTING, RECONNECTING, LISTENING, HEARING, THINKING, ACTING, SPEAKING, INTERRUPTED -> true
             IDLE, FAILED, ENDED -> false
         }
 
     val keepsCallSurfaceVisible: Boolean
         get() = isActive || this == FAILED
+
+    internal val isConnecting: Boolean
+        get() = this == CONNECTING || this == RECONNECTING
 
     val acceptsUserSpeech: Boolean
         get() = this == LISTENING || this == HEARING || this == INTERRUPTED
@@ -162,19 +166,23 @@ object VoiceBargeInPolicy {
  * Spoken-style instruction injected into the conversation system prompt while a voice call is active.
  */
 object VoiceCallPromptPolicy {
+    const val writtenDeliveryPrompt = "本轮处于语音通话中。请在文字回复里给出完整、已核实的结果，保留必要的链接、代码和表格。需要递图时用 send_to_chat。语音端会另行提炼口播。"
+
+
     val spokenStylePrompt: String = """
         【语音通话模式（仅本通电话生效）】
-        你正在与用户进行实时语音通话。请遵守以下口语交流规则：
-        1. 像真人打电话一样自然简洁地说话，不要输出 Markdown 排版符号（如 #、**、列表编号、代码块标记、长链接）。
-        2. 每次先直接给核心结论，控制在 2 到 4 句短话内，留出对方接话和追问的空间。
-        3. 若需给出代码、链接、长清单或详细工具结果，口头提炼 1 到 2 句重点，并自然说明“完整内容我放到文字记录里了”。
-        4. 区分停顿指令与轻附和：若用户明确说“停”“别说了”“取消”，立即停止当前回复或任务并简短确认；若仅是“嗯”“好的”等短附和，保持自然节奏，不要当成打断或新需求追问。
+        你正在与用户进行实时语音通话。请遵守以下口语交流与双轨交付规则：
+        1. 像真人打电话一样自然简洁地说话，口播时绝不念出 Markdown 排版符号（如 #、**、列表编号、代码块、裸链接）。
+        2. 每次先直接给核心结论，控制在 1 到 3 句短话内，留出对方接话和追问的空间。
+        3. 双轨交付：需要给出图片、截图（通过 send_to_chat 发送）、代码、链接、表格或长清单时，完整图文与详情留在对话流和产物架，口头只提炼 1 到 2 句重点，并顺口说「图和详情我发对话里了」或「详情我发对话里了」。
+        4. 看图与查相册：用户口头要求看刚截的图、相册最新照片或刚发的照片时，先使用 media_search 和 view_image 真实查看后再口语回答，绝不凭空臆测。
+        5. 区分停顿指令与轻附和：若用户明确说“停”“别说了”“取消”，立即停止当前回复或任务并简短确认；若仅是“嗯”“好的”等短附和，保持自然节奏，不要当成打断或新需求追问。
     """.trimIndent()
 }
 
 /**
  * Process-wide tracker for conversations currently in an active voice call,
- * allowing prompt assembly to inject [VoiceCallPromptPolicy.spokenStylePrompt] only while live.
+ * allowing prompt assembly to inject [VoiceCallPromptPolicy.writtenDeliveryPrompt] only while live.
  */
 object VoiceCallRuntimeRegistry {
     private val activeConversations = ConcurrentHashMap.newKeySet<String>()
@@ -223,7 +231,7 @@ data class VoiceCallTransportCallbacks(
     val onRealtimePhaseChanged: ((VoiceCallPhase) -> Unit)? = null,
     val onAudioLevelsChanged: ((inputLevel: Float, outputLevel: Float) -> Unit)? = null,
     val onAudioRouteChanged: ((VoiceAudioRoute) -> Unit)? = null,
-    val onConnectionClosed: ((String) -> Unit)? = null,
+    val onConnectionClosed: ((CodexRealtimeException.Disconnected) -> Unit)? = null,
     val onDelegationStarted: ((itemId: String) -> Unit)? = null,
     val onDelegationFinished: ((itemId: String, producedVisibleTimelineReply: Boolean) -> Unit)? = null,
     val onRealtimeOutputFinished: (() -> Unit)? = null,
@@ -236,6 +244,10 @@ interface VoiceCallTransport {
     fun attach(callbacks: VoiceCallTransportCallbacks)
     suspend fun start() {}
     suspend fun submitUserUtterance(text: String)
+    suspend fun injectContext(
+        text: String,
+        channel: CodexRealtimeContextAppendChannel? = null,
+    ) {}
     fun setInputMuted(muted: Boolean) {}
     fun setRemoteVolume(value: Double) {}
     fun toggleSpeakerRoute() {}

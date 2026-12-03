@@ -114,7 +114,7 @@ internal fun UIMessagePart.Tool.requiresStandaloneInteractiveCard(
     if (approvalState is ToolApprovalState.Pending) {
         return !matchesThemeTryOnCardTarget(themeTryOnCardTarget)
     }
-    if (toolName == "generate_image" && approvalState !is ToolApprovalState.Denied) return true
+    if ((toolName == "generate_image" || toolName == "send_to_chat") && approvalState !is ToolApprovalState.Denied) return true
     return false
 }
 

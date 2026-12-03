@@ -42,6 +42,15 @@ internal object AmberArquielThemePresets {
             light = linearPalette,
             dark = linearPalette,
         ),
+        preset(
+            "arquiel-starbucks-forest", "星巴克 · 森林燕麦", "paper", "#006241",
+            light = Palette("#F2F0EB", "#E9E5DC", "#1E3932", "#556B63", "#D6D0C4"),
+            dark = Palette("#11211D", "#1E3932", "#F2F0EB", "#B0BEB7", "#335248"),
+            ink = "#F2F0EB",
+            darkAccent = "#CBA258",
+            darkInk = "#1E3932",
+            brandMark = "serifWordmark",
+        ),
     )
 
     private fun preset(
@@ -51,6 +60,9 @@ internal object AmberArquielThemePresets {
         accent: String,
         light: Palette,
         dark: Palette,
+        ink: String = "#FFFFFF",
+        darkAccent: String? = null,
+        darkInk: String? = null,
         brandMark: String = "systemWordmark",
         chromeTypeface: String = "system",
     ) = ThemePackDocument(
@@ -58,7 +70,9 @@ internal object AmberArquielThemePresets {
         displayName = name,
         paper = paper,
         accentHex = accent,
-        inkHex = "#FFFFFF",
+        inkHex = ink,
+        darkAccentHex = darkAccent,
+        darkInkHex = darkInk,
         canvasStyle = "flat",
         brandMark = brandMark,
         shortcutIconStyle = "phosphorFill",

@@ -826,7 +826,19 @@ sealed class UIMessageAnnotation {
         val durationSeconds: Int = 0,
         val turnCount: Int = 0,
         val previewLines: List<String> = emptyList(),
-    ) : UIMessageAnnotation()
+        val keyPoints: List<String> = emptyList(),
+        val extractedTodos: List<String> = emptyList(),
+        val extractedMemories: List<String> = emptyList(),
+        val cascadedTranscript: List<TranscriptLine> = emptyList(),
+    ) : UIMessageAnnotation() {
+        @Serializable
+        data class TranscriptLine(
+            val messageId: Uuid,
+            val role: MessageRole,
+            val text: String,
+            val createdAt: LocalDateTime,
+        )
+    }
 }
 
 /** True when this message is a timeline-only live-interjection auxiliary message. */

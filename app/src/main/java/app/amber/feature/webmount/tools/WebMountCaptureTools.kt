@@ -1,5 +1,8 @@
 package app.amber.feature.webmount.tools
 
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -23,7 +26,8 @@ internal fun createScreenshotTool(deps: WebMountDeps): Tool = Tool(
     name = "wm_screenshot",
     description = """
         Capture the current page of a WebMount session and return its base64-encoded image in
-        the tool result text (a `data:` URI). `full_page=false` (default) captures the visible
+        the tool result text (a `data:` URI) and a local path for media tools.
+        `full_page=false` (default) captures the visible
         viewport; `full_page=true` scrolls + stitches up to ~16384px tall. Uses native Android
         Bitmap rendering with a software-rendering fallback for hardware-accelerated WebViews.
         Heads up: full-page PNGs are large; for full-page captures prefer format="jpeg" with
@@ -60,6 +64,25 @@ internal fun createScreenshotTool(deps: WebMountDeps): Tool = Tool(
                         // The wm_screenshot Tool's `outputBudgetChars` is bumped
                         // (see ToolRegistry.outputBudgetChars) so the base64 fits.
                         val mime = if (result.format == "jpeg") "image/jpeg" else "image/png"
+                        val ext = if (result.format == "jpeg") "jpg" else "png"
+                        val savedPath = deps.context?.let { ctx ->
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val dir = File(ctx.cacheDir, app.amber.feature.tools.SafeMediaSourceResolver.WEBVIEW_SCREENSHOT_DIR)
+                                        .apply { mkdirs() }
+                                    val outFile = File.createTempFile("wm-shot-", ".$ext", dir)
+                                    try {
+                                        outFile.writeBytes(android.util.Base64.decode(result.base64, android.util.Base64.DEFAULT))
+                                    } catch (error: Throwable) {
+                                        outFile.delete()
+                                        throw error
+                                    }
+                                    dir.listFiles().orEmpty().filter { it.isFile && it != outFile }
+                                        .sortedByDescending { it.lastModified() }.drop(29).forEach { it.delete() }
+                                    outFile.absolutePath
+                                }.getOrNull()
+                            }
+                        }
                         val payload = buildJsonObject {
                             put("session_id", sessionId)
                             put("ok", true)
@@ -68,6 +91,7 @@ internal fun createScreenshotTool(deps: WebMountDeps): Tool = Tool(
                             put("format", result.format)
                             put("size_bytes", result.sizeBytes)
                             put("full_page", fullPage)
+                            if (savedPath != null) put("path", savedPath)
                             put("image_data_url", "data:$mime;base64,${result.base64}")
                             putWebMountWindowState(handle)
                         }

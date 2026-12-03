@@ -127,6 +127,7 @@ object PermissionDisplayLocalizer {
     private val capabilityLabels = mapOf(
         Capability.FILESYSTEM_READ to R.string.capability_display_filesystem_read_label,
         Capability.FILESYSTEM_WRITE to R.string.capability_display_filesystem_write_label,
+        Capability.MEDIA_EXPORT to R.string.capability_display_media_export_label,
         Capability.WORKSPACE_DELETE to R.string.capability_display_workspace_delete_label,
         Capability.NETWORK_CONNECT to R.string.capability_display_network_connect_label,
         Capability.MCP_IMPORT to R.string.capability_display_mcp_import_label,

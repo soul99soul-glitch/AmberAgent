@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.InputStream
 
 /** SAF file commands; workspace selection and permissions remain with WorkspaceManager. */
 internal class WorkspaceDocuments(
@@ -60,6 +61,12 @@ internal class WorkspaceDocuments(
         require(file.isFile) { "Not a file: $relativePath" }
         contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
             ?: error("Unable to read file: $relativePath")
+    }
+
+    fun openInputStream(relativePath: String): InputStream {
+        val file = findDocument(relativePath) ?: error("Path not found: $relativePath")
+        require(file.isFile) { "Not a file: $relativePath" }
+        return contentResolver.openInputStream(file.uri) ?: error("Unable to read file: $relativePath")
     }
 
     suspend fun readBytesCapped(relativePath: String, maxBytes: Int): ByteArray = withContext(Dispatchers.IO) {

@@ -58,6 +58,8 @@ val repositoryModule = module {
             providerCatalog = get(),
             filesManager = get(),
             promptConfigRepository = get(),
+            context = get(),
+            workspaceManager = get(),
         )
     }
 

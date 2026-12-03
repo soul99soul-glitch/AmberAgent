@@ -230,7 +230,7 @@ class VoiceCallTranscriptAndCardTest {
         store.appendRaw(UIMessage(role = MessageRole.ASSISTANT, annotations = listOf(summary), parts = emptyList()))
         val card = store.nodes.takeLast(2).mapNotNull { it.mainTimelineNode() }.single().currentMessage.voiceCallSummary!!
         assertEquals(listOf("我：开头", "我：第二句"), card.previewLines)
-        val lines = loadVoiceCallTranscript(card.callId) {
+        val lines = loadVoiceCallTranscript(card) {
             Conversation(id = session.conversationId, assistantId = Uuid.random(), messageNodes = store.nodes)
         }
         assertEquals(listOf("开头", "第二句", "最后一句"), lines.map { it.text })
@@ -374,7 +374,8 @@ class VoiceCallTranscriptAndCardTest {
         val decodedTranscript = codec.decodeFromString<UIMessage>(codec.encodeToString(transcriptMsg))
         assertEquals("call-ser-1", decodedTranscript.voiceCallTranscriptCallId)
 
-        val decodedSummary = codec.decodeFromString<UIMessage>(codec.encodeToString(summaryMsg))
+        val legacyCodec = Json { ignoreUnknownKeys = true }
+        val decodedSummary = codec.decodeFromString<UIMessage>(legacyCodec.encodeToString(summaryMsg))
         assertEquals(42, decodedSummary.voiceCallSummary?.durationSeconds)
         assertEquals(2, decodedSummary.voiceCallSummary?.turnCount)
         assertEquals(listOf("我：我到家了", "Amber：欢迎回家"), decodedSummary.voiceCallSummary?.previewLines)

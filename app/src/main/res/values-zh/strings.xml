@@ -1334,6 +1334,10 @@
   <string name="chat_message_tool_search_available">查找可用工具</string>
   <string name="chat_message_tool_share_file">分享 %1$s</string>
   <string name="chat_message_tool_share_text">分享文本</string>
+  <string name="chat_message_tool_send_to_chat">发送到对话</string>
+  <string name="chat_message_tool_save_to_gallery">保存到相册</string>
+  <string name="chat_message_tool_save_to_downloads">保存到下载目录</string>
+  <string name="chat_message_tool_view_image">查看图片</string>
   <string name="chat_message_tool_status_cancelled">已取消</string>
   <string name="chat_message_tool_status_failed">失败</string>
   <string name="chat_message_tool_status_interrupted">已中断</string>
@@ -2510,6 +2514,10 @@
   <string name="tool_activity_settings_open">打开系统设置</string>
   <string name="tool_activity_share_file">分享文件</string>
   <string name="tool_activity_share_text">分享文本</string>
+  <string name="tool_activity_send_to_chat">发送到对话</string>
+  <string name="tool_activity_save_to_gallery">保存到相册</string>
+  <string name="tool_activity_save_to_downloads">保存到下载目录</string>
+  <string name="tool_activity_view_image">查看图片</string>
   <string name="tool_activity_sms_list">读取短信列表</string>
   <string name="tool_activity_sms_read">读取短信</string>
   <string name="tool_activity_sms_send">发送短信</string>
@@ -3520,4 +3528,5 @@
   <string name="voice_settings_provider_openai">OpenAI</string>
   <string name="voice_settings_provider_minimax">MiniMax</string>
   <string name="voice_settings_provider_cosyvoice">CosyVoice</string>
+  <string name="capability_display_media_export_label">保存媒体和文件</string>
 </resources>

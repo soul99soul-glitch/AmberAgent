@@ -80,10 +80,9 @@ fun createImageGenTool(
         if (editCapable) {
             append(
                 " " +
-                    "To MODIFY an image the user attached or that was just generated in this " +
-                    "conversation, call this tool with mode=\"edit\" and the modification " +
-                    "instruction as the prompt. The source image is resolved from the user's " +
-                    "latest message automatically — do not invent a source_image_url."
+                    "To modify an image, use mode=\"edit\" with the modification as the prompt. " +
+                    "Omit source_image_url to use the user's latest local image attachment, or pass an " +
+                    "exact path or MediaStore URI returned by a capture, workspace, or media tool."
             )
         }
     }
@@ -130,7 +129,7 @@ fun createImageGenTool(
                             put("type", "string")
                             put(
                                 "description",
-                                "File URL of the image to modify. Only for mode=edit; usually omit it — the app resolves the image attached to the user's latest message automatically."
+                                "Image path or content URI for mode=edit. If omitted the app resolves the latest local image attachment."
                             )
                         })
                     }

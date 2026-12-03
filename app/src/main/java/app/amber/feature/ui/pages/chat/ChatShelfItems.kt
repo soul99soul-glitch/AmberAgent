@@ -126,12 +126,23 @@ fun Conversation.collectShelfItems(
                     }
                 }
                 is UIMessagePart.Tool -> {
+                    if (part.toolName == "view_image") {
+                        return
+                    }
                     val capture = processCaptureFile(part.toolName, part.output)
                     part.output.forEach { child ->
                         if (capture != null && child is UIMessagePart.Image && child.url.localImageFile() == capture) {
                             savedCaptures[capture]?.let { saved ->
                                 found += ShelfItem(ShelfItemKind.IMAGE, capture.name, saved.toPath().toUri().toString(), node.id, messageId)
                             }
+                        } else if (part.toolName == "send_to_chat" && child is UIMessagePart.Audio && child.url.isNotBlank()) {
+                            found += ShelfItem(
+                                ShelfItemKind.FILE,
+                                child.fileName.ifBlank { child.url.fileLabel() },
+                                child.url,
+                                node.id,
+                                messageId,
+                            )
                         } else {
                             visit(child, fromToolOutput = true)
                         }

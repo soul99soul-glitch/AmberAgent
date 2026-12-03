@@ -155,6 +155,11 @@ internal fun ChatPageScaffold(
     val voiceCallManager: app.amber.feature.voice.VoiceCallSessionManager = koinInject()
     val ttsPlaybackState by ttsPlayer.state.collectAsStateWithLifecycle()
     val voiceCallState by voiceCallManager.uiState.collectAsStateWithLifecycle()
+    val voiceVisualLaunchers = app.amber.feature.voice.rememberVoiceCallVisualLaunchers(
+        conversationId = conversation.id,
+        filesManager = koinInject(),
+        callManager = voiceCallManager,
+    )
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     var agentSoulSheetOpen by rememberSaveable { mutableStateOf(false) }
     val localAsyncTaskCoordinator: app.amber.core.service.LocalAsyncTaskCoordinator = koinInject()
@@ -774,6 +779,7 @@ internal fun ChatPageScaffold(
                             loading = loadingJob != null,
                             setting = setting,
                             conversation = conversation,
+                            voiceVisualLaunchers = voiceVisualLaunchers,
                             contextCompacts = contextCompacts,
                             compactLifecycleState = compactLifecycleState,
                             enableWebSearch = enableWebSearch,
@@ -1183,6 +1189,8 @@ internal fun ChatPageScaffold(
                     onToggleMute = voiceCallManager::toggleMute,
                     onToggleSpeaker = voiceCallManager::toggleSpeakerRoute,
                     onEndCall = voiceCallManager::endCall,
+                    onCapturePhoto = voiceVisualLaunchers.capturePhoto,
+                    onPickPhoto = voiceVisualLaunchers.pickPhoto,
                 )
             }
         }

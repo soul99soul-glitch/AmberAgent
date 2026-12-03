@@ -3,6 +3,7 @@ package app.amber.core.di
 import android.content.Context
 import app.amber.core.ai.tools.LocalTools
 import app.amber.core.ai.tools.ImageGenerationLocalTools
+import app.amber.feature.tools.MediaBridgeTools
 import app.amber.feature.tools.SshKeyTools
 import app.amber.feature.tools.SshProfileTools
 import app.amber.feature.webmount.tools.WebMountLocalTools
@@ -31,6 +32,14 @@ val toolExecutionModule = module {
     }
     single { SshProfileTools(sshProfileStore = get()) }
     single { SshKeyTools(sshProfileStore = get()) }
+    single {
+        MediaBridgeTools(
+            context = get(),
+            workspaceManager = get(),
+            filesManager = get(),
+            activityStore = get(),
+        )
+    }
 
     single {
         LocalTools(
@@ -55,6 +64,7 @@ val toolExecutionModule = module {
             jevDecisionCoordinator = get(),
             sshProfileTools = get(),
             sshKeyTools = get(),
+            mediaBridgeTools = get(),
         )
     }
 

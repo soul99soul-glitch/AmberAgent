@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.webkit.MimeTypeMap
 import androidx.exifinterface.media.ExifInterface
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -47,7 +48,10 @@ class WorkspaceArtifactTools(
     private val workspaceManager: WorkspaceManager,
     private val activityStore: AgentToolActivityStore,
 ) {
-    fun getTools(): List<Tool> = listOf(
+    private val mediaSourceResolver = SafeMediaSourceResolver(context, workspaceManager)
+    private val localOcrRecognizer by lazy { app.amber.core.automation.MlKitScreenTextRecognizer() }
+
+    fun getTools(conversationId: String? = null): List<Tool> = listOf(
         httpRequestTool,
         downloadFileTool,
         archiveListTool,
@@ -56,9 +60,9 @@ class WorkspaceArtifactTools(
         pdfReadTool,
         pdfRenderPageTool,
         officeReadTool,
-        imageInfoTool,
-        imageConvertTool,
-        ocrImageTool,
+        imageInfoTool(conversationId),
+        imageConvertTool(conversationId),
+        ocrImageTool(conversationId),
     )
 
     private val httpRequestTool = Tool(
@@ -301,26 +305,30 @@ class WorkspaceArtifactTools(
         }
     )
 
-    private val imageInfoTool = Tool(
+    private fun imageInfoTool(conversationId: String?) = Tool(
         name = "image_info",
-        description = "Read basic image metadata from a /workspace image.",
+        description = "Read image metadata (dimensions, MIME type, size, EXIF orientation) from a /workspace file, screen capture, chat image/media, WebView screenshot, or MediaStore content:// URI.",
         parameters = {
             obj(
-                "path" to stringProp("Image path under /workspace."),
+                "path" to stringProp("Image path (/workspace relative path, absolute capture/chat path, file:// URI, or content://media/... URI)."),
                 required = listOf("path")
             )
         },
         execute = { input ->
             trackArtifactTool("image_info", "读取图片信息", input) {
                 val path = input.requiredString("path")
-                val bytes = workspaceManager.readBytesCapped(path, MAX_IMAGE_BYTES)
+                val resolved = mediaSourceResolver.resolve(path, conversationId)
+                val bytes = resolved.readBytesCapped(MAX_IMAGE_BYTES)
                 val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                require(options.outWidth > 0 && options.outHeight > 0) { "Unable to decode image: $path" }
                 textJson {
                     put("path", path)
+                    put("name", resolved.displayName)
+                    put("source_kind", resolved.sourceKind.wireName)
                     put("width", options.outWidth)
                     put("height", options.outHeight)
-                    put("mime_type", options.outMimeType.orEmpty())
+                    put("mime_type", options.outMimeType.orEmpty().ifBlank { resolved.mimeType })
                     put("size_bytes", bytes.size)
                     put("exif_orientation", readExifOrientation(bytes))
                 }
@@ -328,12 +336,12 @@ class WorkspaceArtifactTools(
         }
     )
 
-    private val imageConvertTool = Tool(
+    private fun imageConvertTool(conversationId: String?) = Tool(
         name = "image_convert",
-        description = "Convert or resize a /workspace image to png, jpg, or webp.",
+        description = "Convert or resize an image from /workspace, screen capture, chat media, or MediaStore content:// URI to png, jpg, or webp and save into /workspace.",
         parameters = {
             obj(
-                "path" to stringProp("Input image path under /workspace."),
+                "path" to stringProp("Input image path (/workspace relative path, capture/chat path, file:// URI, or content://media/... URI)."),
                 "destination_path" to stringProp("Output path under /workspace."),
                 "format" to stringProp("png, jpg, or webp. Defaults from destination extension or png."),
                 "max_width" to integerProp("Optional maximum width."),
@@ -347,50 +355,112 @@ class WorkspaceArtifactTools(
             trackArtifactTool("image_convert", "转换图片", input) {
                 val source = input.requiredString("path")
                 val destination = input.requiredString("destination_path")
-                val sourceBytes = workspaceManager.readBytes(source)
-                val bitmap = BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size)
-                    ?: error("Unable to decode image: $source")
-                val scaled = scaleBitmapIfNeeded(
-                    bitmap = bitmap,
-                    maxWidth = input.int("max_width"),
-                    maxHeight = input.int("max_height")
-                )
-                val format = (input.string("format") ?: destination.substringAfterLast('.', "png"))
-                    .lowercase(Locale.ROOT)
-                val bytes = encodeBitmap(scaled, format, input.limit("quality", default = 90, max = 100))
-                val mime = when (format) {
-                    "jpg", "jpeg" -> "image/jpeg"
-                    "webp" -> "image/webp"
-                    else -> "image/png"
+                val resolved = mediaSourceResolver.resolve(source, conversationId)
+                val sourceBytes = resolved.readBytesCapped(MAX_IMAGE_BYTES)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, bounds)
+                val width = bounds.outWidth
+                val height = bounds.outHeight
+                require(width > 0 && height > 0) { "Unable to decode image: $source" }
+                val widthLimit = input.int("max_width")?.takeIf { it > 0 } ?: width
+                val heightLimit = input.int("max_height")?.takeIf { it > 0 } ?: height
+                val scale = minOf(widthLimit.toDouble() / width, heightLimit.toDouble() / height, 1.0)
+                val targetWidth = (width * scale).toInt().coerceAtLeast(1)
+                val targetHeight = (height * scale).toInt().coerceAtLeast(1)
+                require(targetWidth.toLong() * targetHeight <= MAX_CONVERT_PIXELS) {
+                    "Image has too many pixels to convert safely: $source"
                 }
-                val entry = workspaceManager.writeBytes(destination, bytes, mime)
-                if (scaled !== bitmap) scaled.recycle()
-                bitmap.recycle()
-                textJson {
-                    put("path", entry.path)
-                    put("mime_type", mime)
-                    put("size_bytes", bytes.size)
+                var sampleSize = 1
+                while (((width - 1L) / sampleSize + 1) * ((height - 1L) / sampleSize + 1) > MAX_CONVERT_PIXELS) {
+                    sampleSize *= 2
+                }
+                val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                val bitmap = BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, options)
+                    ?: error("Unable to decode image: $source")
+                try {
+                    val scaled = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+                    val format = (input.string("format") ?: destination.substringAfterLast('.', "png"))
+                        .lowercase(Locale.ROOT)
+                    val bytes = try {
+                        encodeBitmap(scaled, format, input.limit("quality", default = 90, max = 100))
+                    } finally {
+                        if (scaled !== bitmap) scaled.recycle()
+                    }
+                    val mime = when (format) {
+                        "jpg", "jpeg" -> "image/jpeg"
+                        "webp" -> "image/webp"
+                        else -> "image/png"
+                    }
+                    val entry = workspaceManager.writeBytes(destination, bytes, mime)
+                    textJson {
+                        put("path", entry.path)
+                        put("source_kind", resolved.sourceKind.wireName)
+                        put("mime_type", mime)
+                        put("size_bytes", bytes.size)
+                    }
+                } finally {
+                    bitmap.recycle()
                 }
             }
         }
     )
 
-    private val ocrImageTool = Tool(
+    private fun ocrImageTool(conversationId: String?) = Tool(
         name = "ocr_image",
-        description = "OCR a /workspace image. Stage 1 reports runtime availability; use a VLM model if OCR runtime is unavailable.",
+        description = "Run on-device Chinese & Latin OCR on an image from /workspace, virtual/physical screen captures, chat media/images, WebView screenshots, or MediaStore content:// URIs.",
         parameters = {
             obj(
-                "path" to stringProp("Image path under /workspace."),
+                "path" to stringProp("Image path (/workspace relative path, capture/chat path, file:// URI, or content://media/... URI)."),
                 required = listOf("path")
             )
         },
         execute = { input ->
-            trackArtifactTool("ocr_image", "图片 OCR", input) {
-                textJson {
-                    put("path", input.requiredString("path"))
-                    put("status", "unavailable")
-                    put("runtime", "stage1-no-local-ocr")
-                    put("message", "Local OCR is not bundled yet. Use image_info plus a configured remote multimodal/VLM model for OCR in this build.")
+            trackArtifactTool("ocr_image", "图片 OCR", input, runtime = "ML Kit OCR") {
+                withContext(Dispatchers.IO) {
+                    val path = input.requiredString("path")
+                    val resolved = mediaSourceResolver.resolve(path, conversationId)
+                    val bytes = resolved.readBytesCapped(MAX_IMAGE_BYTES)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    val options = BitmapFactory.Options().apply {
+                        inSampleSize = MediaBridgeTools.computeInSampleSize(bounds.outWidth, bounds.outHeight, 2048)
+                    }
+                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                        ?: error("Unable to decode image for OCR: $path")
+                    try {
+                        val ocrResult = runCatching { localOcrRecognizer.recognize(bitmap) }
+                            .getOrElse { error ->
+                                if (error is CancellationException) throw error
+                                app.amber.core.automation.BitmapOcrResult(
+                                    failure = error.message ?: error.javaClass.simpleName,
+                                )
+                            }
+                        if (!ocrResult.succeeded) {
+                            textJson {
+                                put("path", path)
+                                put("source_kind", resolved.sourceKind.wireName)
+                                put("status", "unavailable")
+                                put("runtime", "mlkit-chinese-local")
+                                put("error", ocrResult.failure.orEmpty())
+                                put("message", "Local OCR failed (${ocrResult.failure}). Use view_image to inspect the image directly with the multimodal model.")
+                            }
+                        } else {
+                            val combinedText = ocrResult.regions.joinToString("\n") { it.text }.trim()
+                            textJson {
+                                put("path", path)
+                                put("name", resolved.displayName)
+                                put("source_kind", resolved.sourceKind.wireName)
+                                put("status", "ok")
+                                put("runtime", "mlkit-chinese-local")
+                                put("width", bitmap.width)
+                                put("height", bitmap.height)
+                                put("line_count", ocrResult.regions.size)
+                                put("text", combinedText)
+                            }
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
                 }
             }
         }
@@ -651,14 +721,6 @@ class WorkspaceArtifactTools(
             )
         }.getOrDefault(ExifInterface.ORIENTATION_UNDEFINED)
 
-    private fun scaleBitmapIfNeeded(bitmap: Bitmap, maxWidth: Int?, maxHeight: Int?): Bitmap {
-        val widthLimit = maxWidth?.takeIf { it > 0 } ?: bitmap.width
-        val heightLimit = maxHeight?.takeIf { it > 0 } ?: bitmap.height
-        val scale = minOf(widthLimit.toFloat() / bitmap.width, heightLimit.toFloat() / bitmap.height, 1f)
-        if (scale >= 1f) return bitmap
-        return Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt(), (bitmap.height * scale).toInt(), true)
-    }
-
     private fun encodeBitmap(bitmap: Bitmap, format: String, quality: Int): ByteArray =
         ByteArrayOutputStream().use { output ->
             val compressFormat = when (format) {
@@ -671,7 +733,7 @@ class WorkspaceArtifactTools(
                 }
                 else -> Bitmap.CompressFormat.PNG
             }
-            bitmap.compress(compressFormat, quality.coerceIn(1, 100), output)
+            check(bitmap.compress(compressFormat, quality.coerceIn(1, 100), output)) { "Unable to encode image" }
             output.toByteArray()
         }
 
@@ -875,6 +937,7 @@ class WorkspaceArtifactTools(
         private const val MAX_ARCHIVE_CREATE_SOURCE_BYTES = 64L * 1024 * 1024
         private const val MAX_ARCHIVE_CREATE_OUTPUT_BYTES = 72 * 1024 * 1024
         private const val MAX_IMAGE_BYTES = 64 * 1024 * 1024
+        private const val MAX_CONVERT_PIXELS = 16_000_000L
         private const val MAX_WORKSPACE_TEMP_FILE_BYTES = 64 * 1024 * 1024
     }
 }

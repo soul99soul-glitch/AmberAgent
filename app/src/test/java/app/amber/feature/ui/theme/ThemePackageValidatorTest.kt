@@ -95,4 +95,25 @@ class ThemePackageValidatorTest {
 
         assertTrue(validation is ThemePackageValidation.Invalid)
     }
+
+    @Test
+    fun `v1 pack validates optional dark accent and ink hex slots`() {
+        val valid = requireNotNull(ThemePackTransfer.builtin("arquiel-starbucks-forest"))
+            .copy(id = "custom-starbucks")
+        val validResult = ThemePackageValidator.validateJson(ThemePackTransfer.encode(valid))
+        assertTrue(validResult is ThemePackageValidation.Valid)
+        val validDoc = (validResult as ThemePackageValidation.Valid).themePackage.document
+        assertEquals("#CBA258", validDoc?.darkAccentHex)
+        assertEquals("#1E3932", validDoc?.darkInkHex)
+
+        val invalidHex = ThemePackageValidator.validateJson(
+            ThemePackTransfer.encode(valid.copy(darkAccentHex = "not-hex")),
+        )
+        assertTrue(invalidHex is ThemePackageValidation.Invalid)
+
+        val invalidContrast = ThemePackageValidator.validateJson(
+            ThemePackTransfer.encode(valid.copy(darkAccentHex = "#1E3932", darkInkHex = "#11211D")),
+        )
+        assertTrue(invalidContrast is ThemePackageValidation.Invalid)
+    }
 }

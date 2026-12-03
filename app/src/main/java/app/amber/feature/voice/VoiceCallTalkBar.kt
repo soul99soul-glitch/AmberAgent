@@ -1,6 +1,25 @@
 package app.amber.feature.voice
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import app.amber.core.files.FilesManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.uuid.Uuid
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -40,6 +59,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,8 +78,10 @@ import app.amber.feature.ui.components.ds.AmberGlassRole
 import app.amber.feature.ui.components.ds.amberGlass
 import app.amber.feature.ui.theme.LocalAmberTokens
 import com.composables.icons.lucide.AudioLines
+import com.composables.icons.lucide.Camera
 import com.composables.icons.lucide.Hand
 import com.composables.icons.lucide.Headphones
+import com.composables.icons.lucide.Image
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Mic
 import com.composables.icons.lucide.MicOff
@@ -86,10 +110,14 @@ fun VoiceCallTalkBar(
     onRetry: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismissFailed: () -> Unit,
+    onCapturePhoto: (() -> Unit)? = null,
+    onPickPhoto: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalAmberTokens.current
     val accentColor = phaseAccentColor(uiState.phase, uiState.isMuted, tokens.accent, tokens.ink3)
+    var photoMenuExpanded by remember(uiState.conversationId) { mutableStateOf(false) }
+    val hasVisualActions = onCapturePhoto != null || onPickPhoto != null
     val animatedScale by animateFloatAsState(
         targetValue = if (uiState.phase == VoiceCallPhase.INTERRUPTED) 0.985f else 1f,
         animationSpec = tween(220, easing = FastOutSlowInEasing),
@@ -128,7 +156,9 @@ fun VoiceCallTalkBar(
                             modifier = Modifier.size(13.dp),
                         )
                     } else if (caption.isStatus &&
-                        (uiState.phase == VoiceCallPhase.ACTING || uiState.phase == VoiceCallPhase.THINKING)
+                        (uiState.phase == VoiceCallPhase.ACTING ||
+                            uiState.phase == VoiceCallPhase.THINKING ||
+                            uiState.phase == VoiceCallPhase.RECONNECTING)
                     ) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(13.dp),
@@ -139,7 +169,9 @@ fun VoiceCallTalkBar(
                     Text(
                         text = caption.text,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (caption.isStatus && uiState.phase == VoiceCallPhase.ACTING) {
+                        color = if (caption.isStatus &&
+                            (uiState.phase == VoiceCallPhase.ACTING || uiState.phase == VoiceCallPhase.RECONNECTING)
+                        ) {
                             tokens.accent
                         } else {
                             tokens.ink2
@@ -149,6 +181,27 @@ fun VoiceCallTalkBar(
                     )
                 }
             }
+        }
+
+        AnimatedVisibility(
+            visible = photoMenuExpanded && hasVisualActions && uiState.phase.isActive,
+            enter = fadeIn(tween(150)) + slideInVertically { it / 2 },
+            exit = fadeOut(tween(120)) + slideOutVertically { it / 2 },
+        ) {
+            VoiceVisualShareStrip(
+                onCapturePhoto = onCapturePhoto?.let { cb ->
+                    {
+                        photoMenuExpanded = false
+                        cb()
+                    }
+                },
+                onPickPhoto = onPickPhoto?.let { cb ->
+                    {
+                        photoMenuExpanded = false
+                        cb()
+                    }
+                },
+            )
         }
 
         if (uiState.phase == VoiceCallPhase.FAILED) {
@@ -163,6 +216,9 @@ fun VoiceCallTalkBar(
             ActiveTalkBarRow(
                 uiState = uiState,
                 accentColor = accentColor,
+                photoMenuExpanded = photoMenuExpanded,
+                showVisualButton = hasVisualActions,
+                onTogglePhotoMenu = { photoMenuExpanded = !photoMenuExpanded },
                 onExpandOrb = onExpandOrb,
                 onInterrupt = onInterrupt,
                 onToggleMute = onToggleMute,
@@ -175,9 +231,93 @@ fun VoiceCallTalkBar(
 }
 
 @Composable
+private fun VoiceVisualShareStrip(
+    onCapturePhoto: (() -> Unit)?,
+    onPickPhoto: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalAmberTokens.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .amberGlass(RoundedCornerShape(16.dp), AmberGlassRole.Control)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "通话中看图",
+            style = MaterialTheme.typography.labelMedium,
+            color = tokens.ink3,
+            modifier = Modifier.weight(1f),
+        )
+        if (onCapturePhoto != null) {
+            Surface(
+                modifier = Modifier
+                    .height(30.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onCapturePhoto),
+                shape = CircleShape,
+                color = tokens.accent.copy(alpha = 0.14f),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.Camera,
+                        contentDescription = "拍一张",
+                        tint = tokens.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "拍一张",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.accent,
+                    )
+                }
+            }
+        }
+        if (onPickPhoto != null) {
+            Surface(
+                modifier = Modifier
+                    .height(30.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onPickPhoto),
+                shape = CircleShape,
+                color = tokens.surface.copy(alpha = 0.9f),
+                border = BorderStroke(0.5.dp, tokens.floatingOutline),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = Lucide.Image,
+                        contentDescription = "选图",
+                        tint = tokens.ink2,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "选图",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = tokens.ink,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ActiveTalkBarRow(
     uiState: VoiceCallUiState,
     accentColor: Color,
+    photoMenuExpanded: Boolean,
+    showVisualButton: Boolean,
+    onTogglePhotoMenu: () -> Unit,
     onExpandOrb: () -> Unit,
     onInterrupt: () -> Unit,
     onToggleMute: () -> Unit,
@@ -303,6 +443,27 @@ private fun ActiveTalkBarRow(
                     imageVector = Lucide.Hand,
                     contentDescription = "打断说话",
                     tint = tokens.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        // Compact visual share button (capture / pick photo while staying on call)
+        if (showVisualButton) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (photoMenuExpanded) tokens.accent.copy(alpha = 0.16f) else tokens.surface.copy(alpha = 0.8f)
+                    )
+                    .clickable(onClick = onTogglePhotoMenu),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Lucide.Camera,
+                    contentDescription = "拍一张或选图",
+                    tint = if (photoMenuExpanded) tokens.accent else tokens.ink2,
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -465,7 +626,7 @@ fun VoiceCallTimelineBottomGlow(
     val targetAlpha = when {
         !phase.keepsCallSurfaceVisible -> 0f
         isMuted -> 0.08f
-        phase == VoiceCallPhase.CONNECTING -> 0.12f
+        phase == VoiceCallPhase.CONNECTING || phase == VoiceCallPhase.RECONNECTING -> 0.14f
         phase == VoiceCallPhase.LISTENING -> 0.16f
         phase == VoiceCallPhase.HEARING -> 0.26f
         phase == VoiceCallPhase.THINKING || phase == VoiceCallPhase.ACTING -> 0.22f
@@ -521,8 +682,12 @@ fun VoiceCallImmersiveOrbOverlay(
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
     onEndCall: () -> Unit,
+    onCapturePhoto: (() -> Unit)? = null,
+    onPickPhoto: (() -> Unit)? = null,
 ) {
     val tokens = LocalAmberTokens.current
+    var photoMenuExpanded by remember(uiState.conversationId) { mutableStateOf(false) }
+    val hasVisualActions = onCapturePhoto != null || onPickPhoto != null
     val accent = phaseAccentColor(uiState.phase, uiState.isMuted, tokens.accent, tokens.ink3)
     val activeEnergy = when (uiState.phase) {
         VoiceCallPhase.SPEAKING -> uiState.outputLevel
@@ -652,38 +817,71 @@ fun VoiceCallImmersiveOrbOverlay(
         }
 
         // Bottom controls
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 16.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            OrbActionCircle(
-                icon = when (uiState.audioRoute) {
-                    VoiceAudioRoute.BLUETOOTH, VoiceAudioRoute.HEADPHONES -> Lucide.Headphones
-                    VoiceAudioRoute.SPEAKER -> Lucide.Volume2
-                    VoiceAudioRoute.RECEIVER -> Lucide.Phone
-                },
-                label = uiState.audioRoute.displayTitle,
-                active = uiState.audioRoute == VoiceAudioRoute.SPEAKER,
-                onClick = onToggleSpeaker,
-            )
-            OrbActionCircle(
-                icon = if (uiState.isMuted) Lucide.MicOff else Lucide.Mic,
-                label = if (uiState.isMuted) "取消静音" else "静音",
-                active = uiState.isMuted,
-                danger = uiState.isMuted,
-                onClick = onToggleMute,
-            )
-            OrbActionCircle(
-                icon = Lucide.PhoneOff,
-                label = "挂断",
-                active = true,
-                danger = true,
-                onClick = onEndCall,
-            )
+            AnimatedVisibility(
+                visible = photoMenuExpanded && hasVisualActions,
+                enter = fadeIn(tween(150)) + slideInVertically { it / 2 },
+                exit = fadeOut(tween(120)) + slideOutVertically { it / 2 },
+            ) {
+                VoiceVisualShareStrip(
+                    onCapturePhoto = onCapturePhoto?.let { cb ->
+                        {
+                            photoMenuExpanded = false
+                            cb()
+                        }
+                    },
+                    onPickPhoto = onPickPhoto?.let { cb ->
+                        {
+                            photoMenuExpanded = false
+                            cb()
+                        }
+                    },
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (hasVisualActions) {
+                    OrbActionCircle(
+                        icon = Lucide.Camera,
+                        label = "发图",
+                        active = photoMenuExpanded,
+                        onClick = { photoMenuExpanded = !photoMenuExpanded },
+                    )
+                }
+                OrbActionCircle(
+                    icon = when (uiState.audioRoute) {
+                        VoiceAudioRoute.BLUETOOTH, VoiceAudioRoute.HEADPHONES -> Lucide.Headphones
+                        VoiceAudioRoute.SPEAKER -> Lucide.Volume2
+                        VoiceAudioRoute.RECEIVER -> Lucide.Phone
+                    },
+                    label = uiState.audioRoute.displayTitle,
+                    active = uiState.audioRoute == VoiceAudioRoute.SPEAKER,
+                    onClick = onToggleSpeaker,
+                )
+                OrbActionCircle(
+                    icon = if (uiState.isMuted) Lucide.MicOff else Lucide.Mic,
+                    label = if (uiState.isMuted) "取消静音" else "静音",
+                    active = uiState.isMuted,
+                    danger = uiState.isMuted,
+                    onClick = onToggleMute,
+                )
+                OrbActionCircle(
+                    icon = Lucide.PhoneOff,
+                    label = "挂断",
+                    active = true,
+                    danger = true,
+                    onClick = onEndCall,
+                )
+            }
         }
     }
 }
@@ -811,7 +1009,7 @@ private fun phaseAccentColor(
     return when (phase) {
         VoiceCallPhase.HEARING -> Color(0xFF2FA866)
         VoiceCallPhase.INTERRUPTED, VoiceCallPhase.FAILED -> Color(0xFFE5484D)
-        VoiceCallPhase.CONNECTING, VoiceCallPhase.IDLE, VoiceCallPhase.ENDED -> muted
+        VoiceCallPhase.CONNECTING, VoiceCallPhase.RECONNECTING, VoiceCallPhase.IDLE, VoiceCallPhase.ENDED -> muted
         else -> accent
     }
 }
@@ -821,6 +1019,125 @@ private fun phaseBrandIcon(phase: VoiceCallPhase, isMuted: Boolean) = when {
     phase == VoiceCallPhase.THINKING -> Lucide.Sparkles
     phase == VoiceCallPhase.ACTING -> Lucide.Wrench
     phase == VoiceCallPhase.INTERRUPTED -> Lucide.Hand
-    phase == VoiceCallPhase.CONNECTING || phase == VoiceCallPhase.FAILED || phase == VoiceCallPhase.IDLE || phase == VoiceCallPhase.ENDED -> Lucide.Phone
+    phase == VoiceCallPhase.CONNECTING || phase == VoiceCallPhase.RECONNECTING || phase == VoiceCallPhase.FAILED || phase == VoiceCallPhase.IDLE || phase == VoiceCallPhase.ENDED -> Lucide.Phone
     else -> Lucide.AudioLines
+}
+
+data class VoiceCallVisualLaunchers(
+    val capturePhoto: () -> Unit,
+    val pickPhoto: () -> Unit,
+)
+
+/**
+ * Lightweight camera & photo-picker launchers for sharing an image into an active voice call
+ * without interrupting the call transport.
+ */
+@Composable
+internal fun rememberVoiceCallVisualLaunchers(
+    conversationId: Uuid,
+    filesManager: FilesManager,
+    callManager: VoiceCallSessionManager,
+): VoiceCallVisualLaunchers {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var cameraFileName by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    var cameraGeneration by rememberSaveable(conversationId) { mutableStateOf<Long?>(null) }
+    var pickerGeneration by rememberSaveable(conversationId) { mutableStateOf<Long?>(null) }
+
+    fun reportError(generation: Long, message: String) {
+        if (callManager.visualShareGeneration(conversationId) == generation) {
+            callManager.showTransientFallbackNotice(message)
+        }
+    }
+
+    fun importAndSubmit(sourceUri: Uri, generation: Long, cleanupFile: File? = null) {
+        scope.launch {
+            try {
+                if (callManager.visualShareGeneration(conversationId) != generation) return@launch
+                val imported = filesManager.createChatFilesByContents(listOf(sourceUri)).firstOrNull()
+                if (imported == null) {
+                    reportError(generation, "图片导入失败，请重试")
+                } else if (!callManager.submitVisualImage(conversationId, imported.toString(), generation)) {
+                    filesManager.deleteChatFiles(listOf(imported))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                reportError(generation, "图片导入失败，请重试")
+            } finally {
+                if (cleanupFile != null) withContext(NonCancellable + Dispatchers.IO) { cleanupFile.delete() }
+            }
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val file = cameraFileName?.let(context.cacheDir::resolve)
+        val generation = cameraGeneration
+        cameraFileName = null
+        cameraGeneration = null
+        if (success && file != null && generation != null && file.length() > 0L) {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            importAndSubmit(uri, generation, cleanupFile = file)
+        } else if (file != null) {
+            scope.launch(Dispatchers.IO) { file.delete() }
+            if (success && generation != null) reportError(generation, "相机没有返回照片，请重试")
+        }
+    }
+    fun launchCamera(generation: Long) {
+        if (callManager.visualShareGeneration(conversationId) != generation) {
+            cameraGeneration = null
+            return
+        }
+        val file = context.cacheDir.resolve("voice_cam_${Uuid.random()}.jpg")
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            cameraFileName = file.name
+            cameraLauncher.launch(uri)
+        }.onFailure {
+            cameraFileName = null
+            cameraGeneration = null
+            scope.launch(Dispatchers.IO) { file.delete() }
+            reportError(generation, "无法启动相机")
+        }
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        cameraGeneration?.let { generation ->
+            if (granted) {
+                launchCamera(generation)
+            } else {
+                cameraGeneration = null
+                reportError(generation, "允许相机权限后即可在通话中拍照")
+            }
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        val generation = pickerGeneration
+        pickerGeneration = null
+        if (uri != null && uri != Uri.EMPTY && generation != null) importAndSubmit(uri, generation)
+    }
+
+    return VoiceCallVisualLaunchers(
+        capturePhoto = capture@{
+            val generation = callManager.visualShareGeneration(conversationId) ?: return@capture
+            if (cameraGeneration != null) return@capture
+            cameraGeneration = generation
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                launchCamera(generation)
+            } else {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+        },
+        pickPhoto = pick@{
+            val generation = callManager.visualShareGeneration(conversationId) ?: return@pick
+            if (pickerGeneration != null) return@pick
+            pickerGeneration = generation
+            runCatching {
+                photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }.onFailure {
+                pickerGeneration = null
+                reportError(generation, "无法打开系统相册")
+            }
+        },
+    )
 }

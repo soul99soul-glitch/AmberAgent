@@ -17,6 +17,7 @@ import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.sync.core.SyncRestoreWriteRejectedException
 import app.amber.core.utils.JsonInstant
+import app.amber.feature.ui.pages.setting.themeCardPreviewTokens
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
@@ -135,6 +136,58 @@ class ThemePackageManagerTest {
         assertEquals(ThemePackageApplyResult.Applied, manager.applyBuiltin("WARM"))
         assertNull(store.current.displaySetting.themePack)
         assertNull(store.current.displaySetting.appliedThemePackageId)
+    }
+
+    @Test
+    fun `Starbucks preset switches light and dark accent slots and clears when switching away`() = runTest {
+        val store = FakeThemeSettingsStore(Settings(displaySetting = DisplaySetting()))
+        val manager = ThemePackageManager(dao = db.themePackageDao(), settingsStore = store)
+
+        assertEquals(ThemePackageApplyResult.Applied, manager.applyBuiltinPack("arquiel-starbucks-forest"))
+        val starbucksDisplay = store.current.displaySetting
+        assertEquals("arquiel-starbucks-forest", starbucksDisplay.appliedThemePackageId)
+        assertEquals("#006241", starbucksDisplay.accentColor)
+        assertEquals("#CBA258", starbucksDisplay.themePack?.darkAccentHex)
+        assertEquals("#1E3932", starbucksDisplay.themePack?.darkInkHex)
+
+        val lightResolved = resolveThemeColors(starbucksDisplay, darkTheme = false)
+        assertEquals(Color(0xFF006241), lightResolved.tokens.accent)
+        assertEquals(Color(0xFFF2F0EB), lightResolved.tokens.accentInk)
+        assertEquals(Color(0xFFF2F0EB), lightResolved.onControlAccent)
+        assertEquals(Color(0xFFF2F0EB), lightResolved.tokens.bg)
+        assertEquals(Color(0xFFE9E5DC), lightResolved.tokens.surface)
+
+        val darkResolved = resolveThemeColors(starbucksDisplay, darkTheme = true)
+        assertEquals(Color(0xFFCBA258), darkResolved.tokens.accent)
+        assertEquals(Color(0xFF1E3932), darkResolved.tokens.accentInk)
+        assertEquals(Color(0xFF1E3932), darkResolved.onControlAccent)
+        assertEquals(Color(0xFF11211D), darkResolved.tokens.bg)
+        assertEquals(Color(0xFF1E3932), darkResolved.tokens.surface)
+
+        val lightPreview = themeCardPreviewTokens(starbucksDisplay, darkPalette = false)
+        val darkPreview = themeCardPreviewTokens(starbucksDisplay, darkPalette = true)
+        assertEquals(Color(0xFF006241), lightPreview.accent)
+        assertEquals(Color(0xFFF2F0EB), lightPreview.accentInk)
+        assertEquals(Color(0xFFCBA258), darkPreview.accent)
+        assertEquals(Color(0xFF1E3932), darkPreview.accentInk)
+
+        assertEquals(ThemePackageApplyResult.Applied, manager.applyBuiltin("SAGE"))
+        assertNull(store.current.displaySetting.themePack)
+        assertEquals(SIT_TERRACOTTA_ACCENT_HEX, store.current.displaySetting.accentColor)
+        assertEquals(ThemePackageApplyResult.Applied, manager.applyBuiltinPack("arquiel-starbucks-forest"))
+
+        // Switching to a theme without dark accent slots clears darkAccentHex/darkInkHex.
+        assertEquals(ThemePackageApplyResult.Applied, manager.applyBuiltinPack("arquiel-warm-editorial"))
+        val warmDisplay = store.current.displaySetting
+        assertNull(warmDisplay.themePack?.darkAccentHex)
+        assertNull(warmDisplay.themePack?.darkInkHex)
+        assertEquals(Color(0xFFC96442), resolveThemeColors(warmDisplay, darkTheme = true).tokens.accent)
+        assertEquals(Color.White, resolveThemeColors(warmDisplay, darkTheme = true).tokens.accentInk)
+
+        // Switching back to default WARM built-in clears themePack completely.
+        assertEquals(ThemePackageApplyResult.Applied, manager.applyBuiltin("WARM"))
+        assertNull(store.current.displaySetting.themePack)
+        assertEquals(Color(0xFFB8623A), resolveThemeColors(store.current.displaySetting, darkTheme = true).tokens.accent)
     }
 
     @Test

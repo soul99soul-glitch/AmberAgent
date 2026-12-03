@@ -171,6 +171,9 @@ val appModule = module {
             chatService = get(),
             macGatewayRepository = get(),
             agentSoulStore = get(),
+            memoryRepository = getOrNull(),
+            memoryProfileStore = getOrNull(),
+            todoStore = getOrNull(),
         )
     }
 }

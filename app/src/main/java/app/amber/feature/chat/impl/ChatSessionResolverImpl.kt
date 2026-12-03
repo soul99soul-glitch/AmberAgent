@@ -178,7 +178,7 @@ class ChatSessionResolverImpl(
             specialistBot?.let {
                 buildSpecialistBotSystemPrompt(it, agentSoulStore?.state?.value?.displayName.orEmpty())
             },
-            app.amber.feature.voice.VoiceCallPromptPolicy.spokenStylePrompt
+            app.amber.feature.voice.VoiceCallPromptPolicy.writtenDeliveryPrompt
                 .takeIf { app.amber.feature.voice.VoiceCallRuntimeRegistry.isActive(conversationId.toString()) },
         ).joinToString("\n\n").takeIf { it.isNotBlank() }
         val currentRelayHop = extractRelayHopFromMessages(messages)

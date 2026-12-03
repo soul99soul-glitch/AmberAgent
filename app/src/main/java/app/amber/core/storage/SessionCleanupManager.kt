@@ -185,7 +185,8 @@ class SessionCleanupManager(
             messageNodeCount = messageNodeCount,
             attachmentPaths = paths,
             attachmentBytes = managedBytes(db, paths),
-            chatImageBytes = directoryBytes(File(context.filesDir, "${FileFolders.CHAT_IMAGES}/$conversationId")),
+            chatImageBytes = directoryBytes(File(context.filesDir, "${FileFolders.CHAT_IMAGES}/$conversationId")) +
+                directoryBytes(File(context.filesDir, "${FileFolders.CHAT_MEDIA}/$conversationId")),
         )
     }
 
@@ -232,6 +233,11 @@ class SessionCleanupManager(
             val chatImageBytes = directoryBytes(chatImagesDir)
             if (!chatImagesDir.exists() || chatImagesDir.deleteRecursively()) {
                 deletedBytes += chatImageBytes
+            }
+            val chatMediaDir = File(filesDir, "${FileFolders.CHAT_MEDIA}/${target.conversationId}")
+            val chatMediaBytes = directoryBytes(chatMediaDir)
+            if (!chatMediaDir.exists() || chatMediaDir.deleteRecursively()) {
+                deletedBytes += chatMediaBytes
             }
         }
         return PhysicalCleanupResult(

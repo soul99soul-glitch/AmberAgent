@@ -267,6 +267,18 @@ class ChatService(
         onStatus = onStatus,
     )
 
+    internal fun submitVoiceMessage(
+        conversationId: Uuid,
+        content: List<UIMessagePart>,
+        title: String,
+        onStatus: (String?) -> Unit = {},
+    ): VoiceDelegationTaskHandle? = localAsyncTaskCoordinator?.submitVoiceMessage(
+        conversationId = conversationId,
+        content = content,
+        title = title,
+        onStatus = onStatus,
+    )
+
     internal suspend fun startTaskMessage(conversationId: Uuid, content: List<UIMessagePart>): ChatTaskRun =
         runCoordinator.startTaskMessage(conversationId, content)
 
@@ -293,8 +305,9 @@ class ChatService(
         approved: Boolean,
         reason: String = "",
         answer: String? = null,
+        onResult: ((Boolean) -> Unit)? = null,
         matchesPending: (UIMessagePart.Tool) -> Boolean = { true },
-    ) = runCoordinator.handleToolApproval(conversationId, toolCallId, approved, reason, answer, matchesPending)
+    ) = runCoordinator.handleToolApproval(conversationId, toolCallId, approved, reason, answer, onResult, matchesPending)
 
     suspend fun handleNotificationApproval(
         conversationId: Uuid,

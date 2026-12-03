@@ -11,6 +11,9 @@ import app.amber.ai.ui.isVoiceDelegationTrigger
 import app.amber.ai.ui.UIMessagePart
 import app.amber.common.http.await
 import app.amber.core.ai.stripAssistantBubbleSplitMarkers
+import app.amber.core.memory.model.MemoryRecord
+import app.amber.core.memory.model.MemoryScope
+import app.amber.core.memory.store.MemoryProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -102,6 +105,8 @@ sealed class CodexRealtimeException(message: String) : Exception(message) {
     )
 
     class SidebandNotConnected : CodexRealtimeException("实时语音控制通道尚未连接。")
+
+    class Disconnected(reason: String, val recoverable: Boolean) : CodexRealtimeException(reason)
 
     class WebRtcFailure(reason: String) : CodexRealtimeException("实时语音网络通道建立失败：$reason") {
         override val shouldRetryDirectWebRtc: Boolean get() = true
@@ -1023,32 +1028,120 @@ object CodexRealtimePromptBuilder {
     private const val STATUS_CALL_DELEGATION = "voice_call(action=\"status\")"
     private const val START_CALL_DELEGATION = "voice_call(action=\"start\")"
 
-    internal fun localVoiceControlPrompt(prompt: String): String? = when (prompt.trim()) {
-        END_CALL_DELEGATION ->
-            "用户明确要结束这次通话，极速语音已在道别。立即调用 voice_call 的 end 动作，保持默认等待播放，只反馈执行结果。"
-        STATUS_CALL_DELEGATION -> "请用 voice_call 的 status 动作检查本机语音通话状态。"
-        START_CALL_DELEGATION -> "用户明确要求语音通话，请用 voice_call 的 start 动作检查或发起本机通话。"
+    internal fun localVoiceControlAction(prompt: String): String? = when (prompt.trim()) {
+        END_CALL_DELEGATION -> "end"
+        STATUS_CALL_DELEGATION -> "status"
+        START_CALL_DELEGATION -> "start"
         else -> null
     }
 
-    fun buildInstructions(agentName: String, soulMarkdown: String? = null): String {
+    internal fun localVoiceControlPrompt(prompt: String): String? = when (localVoiceControlAction(prompt)) {
+        "end" ->
+            "用户明确要结束这次通话，极速语音已在道别。立即调用 voice_call 的 end 动作，保持默认等待播放，只反馈执行结果。"
+        "status" -> "请用 voice_call 的 status 动作检查本机语音通话状态。"
+        "start" -> "用户明确要求语音通话，请用 voice_call 的 start 动作检查或发起本机通话。"
+        else -> null
+    }
+
+    fun buildLocalMemoryContext(
+        records: List<MemoryRecord>,
+        profile: MemoryProfile? = null,
+        memoryEnabled: Boolean = true,
+        maxChars: Int = 900,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String? {
+        if (!memoryEnabled) return null
+        if (maxChars <= 0) return null
+        val activeRecords = records.filter { rec ->
+            val expires = rec.expiresAt
+            !rec.archived && !rec.deleted && !rec.localOnly &&
+                rec.content.isNotBlank() &&
+                (expires == null || expires > nowMs) &&
+                !isSensitiveVoiceContext(rec.content)
+        }
+        val activeIds = activeRecords.mapTo(HashSet()) { it.id }
+        val lines = mutableListOf<String>()
+        var used = 0
+
+        if (profile != null && profile.sourceMemoryIds.isNotEmpty() && profile.sourceMemoryIds.all { it in activeIds } &&
+            profile.isFresh(nowMs, activeIds) && !isSensitiveVoiceContext(profile.content)
+        ) {
+            val cleanProfile = profile.content.replace(Regex("\\s+"), " ").trim().take((maxChars / 3 - 10).coerceAtLeast(0))
+            if (cleanProfile.isNotEmpty()) {
+                val entry = "- 用户画像：$cleanProfile"
+                lines.add(entry)
+                used += entry.length + 1
+            }
+        }
+
+        val prioritized = activeRecords.sortedWith(
+            compareByDescending<MemoryRecord> { it.pinned }
+                .thenByDescending { it.scope == MemoryScope.CORE }
+                .thenByDescending { it.scope == MemoryScope.LONG_TERM }
+                .thenByDescending { it.updatedAt }
+        )
+
+        val seen = mutableSetOf<String>()
+        for (record in prioritized) {
+            if (lines.size >= 10) break
+            val clean = record.content.replace(Regex("\\s+"), " ").trim().take(120)
+            if (clean.isEmpty()) continue
+            val key = clean.lowercase(Locale.ROOT)
+            if (!seen.add(key)) continue
+            val entry = "- $clean"
+            if (used + entry.length + 1 > maxChars) continue
+            lines.add(entry)
+            used += entry.length + 1
+        }
+
+        return lines.takeIf { it.isNotEmpty() }?.joinToString("\n")
+    }
+
+    fun buildInstructions(
+        agentName: String,
+        soulMarkdown: String? = null,
+        userAddressing: String? = null,
+        tagline: String? = null,
+        memoryContext: String? = null,
+        isReconnectContinuation: Boolean = false,
+    ): String {
         val name = agentName.trim().ifEmpty { "Amber" }
+        val addressing = userAddressing?.trim().orEmpty()
+        val taglineClean = tagline?.trim().orEmpty()
+        val identityLine = buildString {
+            append("你是 $name，用户的个人 AI 助手，正在通过实时全双工语音通话与用户交流。")
+            if (addressing.isNotEmpty()) {
+                append("自然地称呼用户为「$addressing」。")
+            }
+            if (taglineClean.isNotEmpty()) {
+                append("你的个人简介/气质：$taglineClean。")
+            }
+        }
+
         val sections = mutableListOf(
-            "你是 $name，用户的个人 AI 助手，正在通过实时全双工语音通话与用户交流。",
+            identityLine,
             VoiceCallPromptPolicy.spokenStylePrompt,
             """
             【主脑委派规则】
             - 日常闲聊、快速问答、追问澄清请直接自然口语回答。
             - 用户明确说“挂了吧”“拜拜”“先这样”或“结束通话”时，先简短自然地道别，并立即发起 client 委派，内容只写 ${END_CALL_DELEGATION}，由 Amber 主脑在播完后挂断。不要声称已经挂断，也无需再播报挂断委派的结果。
             - 用户问通话状态时委派 ${STATUS_CALL_DELEGATION}。只有用户明确要求或同意语音通话时才委派 ${START_CALL_DELEGATION}。
-            - 当用户需要查询联网信息、查看或记录个人记忆、操作虚拟屏/手机应用/日程/待办/工作区文件、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具。
-            - 委派执行期间最多用 1 句简短自然的话安抚对方；在收到主脑回传的核实结果前，绝对不要假装正在看屏幕、不要编造进度或臆测内容。
-            - 收到主脑回传的结果后，立即用 1–3 句自然口语提炼重点播报；如果主脑提示权限未开启（如无障碍未打开）、需要屏幕确认或执行失败，必须第一时间据实告诉用户并提醒按文字记录中的步骤处理。
+            - 当用户需要查询联网信息、查看或记录个人记忆、操作虚拟屏/手机应用/日程/待办/工作区文件、把截图或图片发到对话流给用户看、保存到手机相册/下载目录、查找并查看相册照片（「看看我刚截的图」「看看相册最后一张」等走 media_search + view_image）、调用工具，或把任务转交 Mac / 云端处理时，立即发起 client 委派（delegation），由 Amber 主脑执行真实工具（主脑可直接通过 send_to_chat 把截图/图片/文件发到对话里，也可以通过 save_to_gallery 存到相册，绝不要说“截屏存在缓存里发不了”）。
+            - 如果用户明确点名跨端执行（如“让家里 Mac 跑一下”“去云端查”“在本机/手机虚拟屏操作”），务必在委派 prompt 中保留该设备指向词，由客户端按需路由到对应宿主执行。
+            - 后台任务执行期间可以和用户自然闲聊；如果用户中途提出纠偏或追加条件，直接发起委派同步给在途任务；委派执行期间最多用 1 句简短自然的话安抚对方，收到主脑核实结果前绝不臆测进度。
+            - 双轨交付：收到主脑回传的结果后，只用 1–2 句自然口语播报结论（不要念 Markdown、代码块、裸链接或长列表），有图片/链接/长详情时顺口提醒「图和详情我发对话里了」；如果主脑提示权限未开启、待确认操作或执行失败，第一时间据实告知用户。
             """.trimIndent(),
         )
         val soul = soulMarkdown?.trim().orEmpty()
         if (soul.isNotEmpty()) {
             sections.add("【人设要点（精简）】\n${soul.take(600)}")
+        }
+        val memory = memoryContext?.trim().orEmpty()
+        if (memory.isNotEmpty()) {
+            sections.add("【关于用户的已知记忆（自然运用，不要机械复述）】\n$memory")
+        }
+        if (isReconnectContinuation) {
+            sections.add("【通话重连续接】刚才实时语音网络短暂波动，现已自动重连恢复。请自然顺畅地接着刚才的话题继续聊，不要重新打招呼或自我介绍。")
         }
         return sections.joinToString("\n\n")
     }
@@ -1073,7 +1166,7 @@ object CodexRealtimePromptBuilder {
                 .filterIsInstance<UIMessagePart.Text>()
                 .joinToString("\n") { it.text }
             val cleaned = stripAssistantBubbleSplitMarkers(rawText).trim()
-            if (cleaned.isEmpty()) continue
+            if (cleaned.isEmpty() || isSensitiveVoiceContext(cleaned)) continue
             val clipped = cleaned.take(400)
             if (usedChars + clipped.length > maxTotalChars && collected.isNotEmpty()) {
                 break

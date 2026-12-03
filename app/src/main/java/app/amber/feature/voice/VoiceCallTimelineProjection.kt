@@ -83,10 +83,14 @@ internal fun collectVoiceCallTranscriptLines(
 
 /** Only the opened sheet reads the full conversation, leaving timeline paging intact. */
 internal suspend fun loadVoiceCallTranscript(
-    callId: String,
+    summary: UIMessageAnnotation.VoiceCallSummary,
     loadFullConversation: suspend () -> Conversation,
 ): List<VoiceCallTranscriptLine> = withContext(Dispatchers.Default) {
-    collectVoiceCallTranscriptLines(loadFullConversation().messageNodes, callId)
+    if (summary.cascadedTranscript.isNotEmpty()) {
+        summary.cascadedTranscript.map { VoiceCallTranscriptLine(it.messageId, it.role, it.text, it.createdAt) }
+    } else {
+        collectVoiceCallTranscriptLines(loadFullConversation().messageNodes, summary.callId)
+    }
 }
 
 /**
@@ -101,8 +105,6 @@ internal class RealtimeVoiceCallTranscriptSession(
     accumulatedDurationSeconds: Int = 0,
 ) {
     var accumulatedDurationSeconds: Int = accumulatedDurationSeconds
-        private set
-    var hasPersistedTranscripts: Boolean = false
         private set
     var isDelegationInFlight: Boolean = false
         private set
@@ -130,7 +132,7 @@ internal class RealtimeVoiceCallTranscriptSession(
         transcript: String,
         appendTranscript: (role: MessageRole, text: String, callId: String, beforeDelegation: String?) -> Uuid?,
         updateTranscript: (messageId: Uuid, text: String) -> Unit,
-    ) {
+    ): String {
         val text = transcript.trim().ifBlank { userBuffer.toString().trim() }
         userTurnCompleted = true
         val anchor = pendingTranscriptAnchor
@@ -141,11 +143,11 @@ internal class RealtimeVoiceCallTranscriptSession(
         if (text.isNotEmpty()) {
             if (existingUserMsgId != null) {
                 updateTranscript(existingUserMsgId, text)
-                hasPersistedTranscripts = true
-            } else if (appendTranscript(MessageRole.USER, text, callId, anchor) != null) {
-                hasPersistedTranscripts = true
+            } else {
+                appendTranscript(MessageRole.USER, text, callId, anchor)
             }
         }
+        return text
     }
 
     fun onAssistantTextDelta(delta: String): String {
@@ -166,9 +168,7 @@ internal class RealtimeVoiceCallTranscriptSession(
     ) {
         val finalText = assistantBuffer.toString().trim()
         assistantBuffer.clear()
-        if (finalText.isNotEmpty() && appendTranscript(MessageRole.ASSISTANT, finalText, callId, null) != null) {
-            hasPersistedTranscripts = true
-        }
+        if (finalText.isNotEmpty()) appendTranscript(MessageRole.ASSISTANT, finalText, callId, null)
         if (!isDelegationInFlight) userTurnCompleted = false
     }
 
@@ -187,9 +187,6 @@ internal class RealtimeVoiceCallTranscriptSession(
         val pendingUserText = userBuffer.toString().trim()
         if (activeUserMessageId == null && pendingUserText.isNotEmpty()) {
             activeUserMessageId = appendTranscript(MessageRole.USER, pendingUserText, callId, null)
-            if (activeUserMessageId != null) {
-                hasPersistedTranscripts = true
-            }
         }
     }
 
@@ -227,7 +224,7 @@ internal class RealtimeVoiceCallTranscriptSession(
     ): UIMessageAnnotation.VoiceCallSummary? {
         val safeDuration = maxOf(accumulatedDurationSeconds, totalDurationSeconds.coerceAtLeast(0))
         val lines = collectVoiceCallTranscriptLines(conversationNodes, callId)
-        if (safeDuration < 2 && lines.isEmpty() && !hasPersistedTranscripts) {
+        if (!VoiceCallPostCallExtractor.hasGenuineConversation(lines)) {
             return null
         }
         return UIMessageAnnotation.VoiceCallSummary(

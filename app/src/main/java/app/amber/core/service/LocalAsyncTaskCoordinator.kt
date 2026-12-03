@@ -15,6 +15,7 @@ import app.amber.ai.ui.isVirtualScreenHandoffTrigger
 import app.amber.ai.ui.isVoiceDelegationTrigger
 import app.amber.core.ai.stripAssistantBubbleSplitMarkers
 import app.amber.core.automation.mainChatScreenProjection
+import app.amber.core.automation.isVisibleMainChatMediaDelivery
 import app.amber.core.agent.runtime.AgentEventStore
 import app.amber.core.agent.runtime.AgentRunId
 import app.amber.core.agent.runtime.AgentRunner
@@ -137,6 +138,9 @@ data class VoiceDelegationResult(
     val text: String,
     val producedVisibleTimelineReply: Boolean,
     val blockedOrFailed: Boolean = false,
+    val hasMediaDelivery: Boolean = false,
+    val hasImageDelivery: Boolean = false,
+    val awaitingApproval: Boolean = false,
 )
 
 class VoiceDelegationTaskHandle(
@@ -144,9 +148,11 @@ class VoiceDelegationTaskHandle(
     val anchorUserNodeId: Uuid,
     private val awaitBlock: suspend () -> VoiceDelegationResult,
     private val cancelBlock: suspend () -> Unit,
+    private val steerBlock: (suspend (String) -> Boolean)? = null,
 ) {
     suspend fun awaitResult(): VoiceDelegationResult = awaitBlock()
     suspend fun cancel() = cancelBlock()
+    suspend fun steer(instruction: String): Boolean = steerBlock?.invoke(instruction) ?: false
 }
 
 internal class ManagedLocalTask(
@@ -161,6 +167,7 @@ internal class ManagedLocalTask(
     val waitForUnmanagedTurn: Boolean = false,
     val isVirtualScreenHandoff: Boolean = false,
     val handoffSourceTaskId: String? = null,
+    val isVoiceTask: Boolean = false,
 ) {
     val anchorUserNodeId: Uuid = anchorUserNode.id
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null)
@@ -387,37 +394,76 @@ class LocalAsyncTaskCoordinator(
             userNode = userNode,
             title = title,
             userNodePersisted = userNodePersisted,
+            isVoiceTask = true,
         )
+        return voiceTaskHandle(task, onStatus)
+    }
 
+    /** Visible voice input gets its own task owner and keeps its original timeline attachments. */
+    internal fun submitVoiceMessage(
+        conversationId: Uuid,
+        content: List<UIMessagePart>,
+        title: String,
+        onStatus: (String?) -> Unit,
+    ): VoiceDelegationTaskHandle? {
+        if (content.isEmptyInputMessage()) return null
+        val userMessage = UIMessage(role = MessageRole.USER, parts = userInputPreprocessor.process(content))
+        val userNode = userMessage.toMessageNode()
+        val userNodePersisted = appendUserNodeImmediately(conversationId, userNode)
+        val task = startManagedTask(
+            conversationId = conversationId,
+            userNode = userNode,
+            title = title,
+            userNodePersisted = userNodePersisted,
+            isVoiceTask = true,
+        )
+        return voiceTaskHandle(task, onStatus)
+    }
+
+    private fun voiceTaskHandle(task: ManagedLocalTask, onStatus: (String?) -> Unit): VoiceDelegationTaskHandle {
         val statusObserverJob = appScope.launch {
             var lastReported: String? = null
-            while (task.status.isActiveOrQueued) {
-                val status = sanitizeSingleLineStatusText(task.processingStatus.value)
-                    ?: sanitizeSingleLineStatusText(task.progressText)
-                if (status != lastReported) {
-                    lastReported = status
-                    onStatus(status)
+            while (!task.status.isTerminal) {
+                if (task.status.isActiveOrQueued) {
+                    val status = sanitizeSingleLineStatusText(task.processingStatus.value)
+                        ?: sanitizeSingleLineStatusText(task.progressText)
+                    if (status != lastReported) {
+                        lastReported = status
+                        onStatus(status)
+                    }
                 }
                 delay(350L)
             }
         }
-
         return VoiceDelegationTaskHandle(
             taskId = task.taskId,
             anchorUserNodeId = task.anchorUserNodeId,
             awaitBlock = {
                 try {
-                    task.settled.await()
-                    extractVoiceDelegationResult(task)
+                    awaitVoiceTaskResult(task)
                 } finally {
                     statusObserverJob.cancel()
                 }
             },
             cancelBlock = {
                 statusObserverJob.cancel()
-                stopTask(conversationId, task.taskId)
+                stopTask(task.conversationId, task.taskId)
+            },
+            steerBlock = { instruction ->
+                submitFollowup(task.conversationId, task.taskId, listOf(UIMessagePart.Text(instruction)), voiceSteer = true)
             },
         )
+    }
+
+    private suspend fun awaitVoiceTaskResult(task: ManagedLocalTask): VoiceDelegationResult {
+        while (true) {
+            val settled = task.settled
+            settled.await()
+            if (settled !== task.settled) continue
+            val result = extractVoiceDelegationResult(task)
+            if (!result.awaitingApproval) return result
+            uiState.first { settled !== task.settled || task.status != LocalTaskStatus.PAUSED }
+        }
     }
 
     private fun extractVoiceDelegationResult(task: ManagedLocalTask): VoiceDelegationResult {
@@ -438,16 +484,16 @@ class LocalAsyncTaskCoordinator(
             .joinToString("\n") { it.text }
             .let { stripAssistantBubbleSplitMarkers(it).trim() }
 
-        val pendingTools = lastAssistant?.parts
-            ?.filterIsInstance<UIMessagePart.Tool>()
-            ?.filter { it.isPending }
-            .orEmpty()
+        val pendingTools = ownedAssistants.flatMap { message -> message.getTools().filter { it.isPending } }
 
         val visibleResult = lastAssistant?.mainChatScreenProjection(showPending = true)
-        val producedVisibleReply = visibleResult != null && (
+        val deliveredMedia = ownedAssistants.flatMap { message ->
+            message.getTools().filter { it.isVisibleMainChatMediaDelivery() }
+        }
+        val producedVisibleReply = deliveredMedia.isNotEmpty() || (visibleResult != null && (
             (extractedProse.isNotEmpty() && visibleResult.parts.any { it is UIMessagePart.Text }) ||
                 visibleResult.getTools().any { it.isPending }
-            )
+            ))
 
         val toolSummaryFallback = if (extractedProse.isBlank() && lastAssistant != null) {
             lastAssistant.parts
@@ -465,6 +511,15 @@ class LocalAsyncTaskCoordinator(
         } else {
             ""
         }
+        val sentParts = deliveredMedia.filter { it.toolName == "send_to_chat" }.flatMap { it.output }
+        val imageCount = sentParts.count { it is UIMessagePart.Image }
+        val fileCount = sentParts.count { it is UIMessagePart.Document || it is UIMessagePart.Video || it is UIMessagePart.Audio }
+        val sentSummary = when {
+            imageCount > 0 && fileCount > 0 -> "已将 $imageCount 张图片和 $fileCount 个文件发送到对话中。"
+            imageCount > 0 -> "已将 $imageCount 张图片发送到对话中。"
+            fileCount > 0 -> "已将 $fileCount 个文件发送到对话中。"
+            else -> ""
+        }
 
         val waitingForApproval = task.status == LocalTaskStatus.COMPLETED && pendingTools.isNotEmpty()
         return when (if (waitingForApproval) LocalTaskStatus.PAUSED else task.status) {
@@ -476,6 +531,7 @@ class LocalAsyncTaskCoordinator(
                     text = "主脑执行「$toolDesc」时已暂停，需要用户在手机屏幕上点击确认才能继续。请简短提醒用户看一眼屏幕并确认。",
                     producedVisibleTimelineReply = producedVisibleReply,
                     blockedOrFailed = true,
+                    awaitingApproval = task.status == LocalTaskStatus.PAUSED && pendingTools.isNotEmpty(),
                 )
             }
             LocalTaskStatus.FAILED -> {
@@ -500,12 +556,14 @@ class LocalAsyncTaskCoordinator(
                 )
             }
             else -> {
-                val body = extractedProse.ifBlank { toolSummaryFallback }
+                val body = extractedProse.ifBlank { sentSummary }.ifBlank { toolSummaryFallback }
                     .ifBlank { "主脑已完成执行，但没有返回额外文字。" }
                 VoiceDelegationResult(
                     text = body,
                     producedVisibleTimelineReply = producedVisibleReply,
                     blockedOrFailed = false,
+                    hasMediaDelivery = deliveredMedia.isNotEmpty(),
+                    hasImageDelivery = deliveredMedia.any { tool -> tool.output.any { it is UIMessagePart.Image } },
                 )
             }
         }
@@ -663,12 +721,13 @@ class LocalAsyncTaskCoordinator(
         val message = conversationStore.sessionOrNull(conversationId)?.state?.value?.currentMessages
             ?.singleOrNull { msg -> msg.getTools().any { it.toolCallId == toolCallId && it.isPending } } ?: return null
         val task = tasksById.values.singleOrNull {
-            it.conversationId == conversationId && message.id in it.streamedMessageIds && !it.cancelledByUser
+            it.conversationId == conversationId && message.id in it.streamedMessageIds &&
+                (!it.cancelledByUser || it.isVoiceTask)
         } ?: return null
         val ownsApproval = synchronized(slotLock) {
             task.taskId in pausedRelayOwners || hasQueuedRelayLocked(conversationId)
         }
-        if (task.botCompletion != null || task.backgroundScreen || ownsApproval) return task
+        if (task.botCompletion != null || task.isVoiceTask || task.backgroundScreen || ownsApproval) return task
         val entry = message.getTools().firstOrNull { it.toolName in setOf("screen_open_app", "screen_run_goal") }
             ?: return null
         val mode = (entry.inputAsJson() as? kotlinx.serialization.json.JsonObject)
@@ -995,6 +1054,7 @@ class LocalAsyncTaskCoordinator(
         handoffSourceTaskId: String? = null,
         botCompletion: CompletableDeferred<ChatTurnArtifact?>? = null,
         waitForUnmanagedTurn: Boolean = false,
+        isVoiceTask: Boolean = false,
     ): ManagedLocalTask {
         val taskId = Uuid.random().toString()
         val task = ManagedLocalTask(
@@ -1009,6 +1069,7 @@ class LocalAsyncTaskCoordinator(
             waitForUnmanagedTurn = waitForUnmanagedTurn,
             isVirtualScreenHandoff = isVirtualScreenHandoff,
             handoffSourceTaskId = handoffSourceTaskId,
+            isVoiceTask = isVoiceTask,
         )
         task.streamedMessageIds.add(userNode.currentMessage.id)
         task.runId = taskId
@@ -1075,6 +1136,7 @@ class LocalAsyncTaskCoordinator(
         conversationId: Uuid,
         targetTaskIdOrRunId: String,
         content: List<UIMessagePart>,
+        voiceSteer: Boolean = false,
     ): Boolean {
         if (content.isEmptyInputMessage()) return false
         val task = findTask(targetTaskIdOrRunId)
@@ -1082,7 +1144,11 @@ class LocalAsyncTaskCoordinator(
             ?: return false
 
         val processed = userInputPreprocessor.process(content)
-        val followupMessage = UIMessage(role = MessageRole.USER, parts = processed)
+        val followupMessage = UIMessage(
+            role = MessageRole.USER,
+            parts = processed,
+            annotations = if (voiceSteer) listOf(UIMessageAnnotation.VoiceDelegation("steer_${Uuid.random()}")) else emptyList(),
+        )
         val text = followupMessage.toText().trim()
         val submissionId = Uuid.random().toString()
         val followup = LocalTaskFollowup(
@@ -1400,7 +1466,7 @@ class LocalAsyncTaskCoordinator(
                     conversationId = task.conversationId.toString(),
                 )
             }
-            if (task.botCompletion != null) {
+            if (task.botCompletion != null || task.isVoiceTask) {
                 runTerminalStore?.cancelWaitingUser(runId, task.conversationId.toString())
             }
             runCatching { agentRunner.cancel(AgentRunId(runId)) }
@@ -1488,7 +1554,7 @@ class LocalAsyncTaskCoordinator(
                     endSnapshot.status == RunStatus.COMPLETED && it.producedInNode == input.messageNodeId &&
                         task.streamedMessageIds.any { ownedId -> ownedId.toString() == it.assistantMessageId }
                 }
-                val awaitingApproval = (task.botCompletion != null || task.anchorUserNode.currentMessage.isVoiceDelegationTrigger) &&
+                val awaitingApproval = (task.botCompletion != null || task.isVoiceTask) &&
                     artifact != null &&
                     conversationStore.getConversationFlow(task.conversationId).value.currentMessages.any { message ->
                         message.id.toString() == artifact.assistantMessageId && message.getTools().any { it.isPending }

@@ -47,17 +47,31 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessagePart
+import android.content.Context
+import android.content.Intent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.IconButton
+import androidx.core.content.FileProvider
+import androidx.core.net.toFile
+import androidx.core.net.toUri
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.FileText
+import com.composables.icons.lucide.Music
+import com.composables.icons.lucide.Share2
 import app.amber.core.automation.localImageFile
 import app.amber.core.automation.processCaptureFile
 import app.amber.agent.R
+import app.amber.feature.ui.components.media.ChatAudioPlaybackDialog
+import app.amber.feature.ui.components.media.ChatVideoCard
 import app.amber.feature.ui.components.richtext.ZoomableAsyncImage
 import app.amber.feature.ui.components.ui.ChainOfThoughtScope
 import app.amber.feature.ui.components.ui.FaviconRow
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.modifier.shimmer
 import app.amber.feature.ui.theme.LocalAmberTokens
+import java.io.File
 
 @Composable
 fun ChainOfThoughtScope.ChatMessageToolStep(
@@ -108,10 +122,22 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     }
     // generate_image renders its result as a dedicated full-width carousel
     // below the capsule, NOT as 64dp thumbnails inside the small extra-content
-    // surface. Skip the regular extra-content path so we don't double-render
-    // (capsule + tiny thumb + big carousel).
+    // surface. send_to_chat renders directly as a first-class inline media/file
+    // block in the timeline; view_image is internal model inspection and should
+    // not clutter the timeline with tiny thumbnails.
     val isGenerateImage = tool.toolName == "generate_image"
-    val hasExtraContent = isDenied || (images.isNotEmpty() && !isGenerateImage)
+    val isSendToChat = tool.toolName == "send_to_chat"
+    val isViewImage = tool.toolName == "view_image"
+    val videos = remember(tool.output) { tool.output.filterIsInstance<UIMessagePart.Video>() }
+    val audios = remember(tool.output) { tool.output.filterIsInstance<UIMessagePart.Audio>() }
+    val documents = remember(tool.output) { tool.output.filterIsInstance<UIMessagePart.Document>() }
+    val sendToChatReady = isSendToChat &&
+        tool.isExecuted &&
+        !isPending &&
+        !isDenied &&
+        status !in setOf(AgentToolStatus.FAILED, AgentToolStatus.TIMED_OUT, AgentToolStatus.INTERRUPTED) &&
+        (images.isNotEmpty() || videos.isNotEmpty() || audios.isNotEmpty() || documents.isNotEmpty())
+    val hasExtraContent = isDenied || (images.isNotEmpty() && !isGenerateImage && !isSendToChat && !isViewImage)
     val toolKind = getToolKind(tool.toolName)
     val context = LocalContext.current
     val screenReceipt = remember(tool.toolName, tool.isExecuted, arguments, content, context) {
@@ -125,6 +151,21 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         } else {
             null
         }
+    }
+
+    if (sendToChatReady) {
+        val caption = remember(content, arguments) {
+            content.getStringContent("caption") ?: arguments.getStringContent("caption")
+        }
+        SendToChatInlineBlock(
+            images = images,
+            videos = videos,
+            audios = audios,
+            documents = documents,
+            caption = caption,
+            context = context,
+        )
+        return
     }
 
     Column(
@@ -497,4 +538,223 @@ internal fun shouldShowInlineScreenToolReceipt(
     if (receipt == null) return false
     if (receipt.tier != ScreenReceiptTier.VERIFIED_COMPLETED) return true
     return toolName in MultiStepScreenReceiptTools
+}
+
+@Composable
+private fun SendToChatInlineBlock(
+    images: List<UIMessagePart.Image>,
+    videos: List<UIMessagePart.Video>,
+    audios: List<UIMessagePart.Audio>,
+    documents: List<UIMessagePart.Document>,
+    caption: String?,
+    context: Context,
+) {
+    val tokens = LocalAmberTokens.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (images.isNotEmpty()) {
+            GeneratedImageCarousel(images = images)
+        }
+        videos.forEach { video ->
+            ChatVideoCard(video)
+        }
+        audios.forEach { audio ->
+            var showPlayer by remember(audio.url) { mutableStateOf(false) }
+            val displayName = audio.fileName.ifBlank {
+                audio.url.substringAfterLast('/').substringBefore('?').ifBlank { "音频文件" }
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { showPlayer = true },
+                shape = RoundedCornerShape(14.dp),
+                color = tokens.surface,
+                contentColor = tokens.ink,
+                border = BorderStroke(0.75.dp, tokens.line),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(tokens.raised),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Lucide.Music,
+                            contentDescription = null,
+                            tint = tokens.ink,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = displayName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = audio.mime.ifBlank { "audio" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.ink3,
+                            maxLines = 1,
+                        )
+                    }
+                    IconButton(
+                        onClick = { shareLocalAttachment(context, audio.url, audio.mime.ifBlank { "audio/*" }) },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Lucide.Share2,
+                            contentDescription = stringResource(R.string.share),
+                            tint = tokens.ink2,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+            if (showPlayer) {
+                ChatAudioPlaybackDialog(audio, displayName) { showPlayer = false }
+            }
+        }
+        documents.forEach { doc ->
+            val sizeLabel = remember(doc.metadata, doc.url) {
+                val bytes = doc.metadata?.get("size_bytes")?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                    ?: runCatching {
+                        if (doc.url.startsWith("file://")) File(doc.url.removePrefix("file://")).length() else null
+                    }.getOrNull()
+                formatAttachmentBytes(bytes)
+            }
+            val metaLine = listOfNotNull(
+                doc.mime.substringAfter('/', "").uppercase().takeIf { it.isNotBlank() && it != "*" },
+                sizeLabel,
+            ).joinToString(" · ").ifBlank { doc.mime }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { openLocalAttachment(context, doc.url, doc.mime) },
+                shape = RoundedCornerShape(14.dp),
+                color = tokens.surface,
+                contentColor = tokens.ink,
+                border = BorderStroke(0.75.dp, tokens.line),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(tokens.raised),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Lucide.FileText,
+                            contentDescription = null,
+                            tint = tokens.ink,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = doc.fileName.ifBlank { doc.url.substringAfterLast('/') },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (metaLine.isNotBlank()) {
+                            Text(
+                                text = metaLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.ink3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { shareLocalAttachment(context, doc.url, doc.mime.ifBlank { "*/*" }) },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Lucide.Share2,
+                            contentDescription = stringResource(R.string.share),
+                            tint = tokens.ink2,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+        if (!caption.isNullOrBlank()) {
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.ink2,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
+        }
+    }
+}
+
+private fun openLocalAttachment(context: Context, url: String, mime: String) {
+    runCatching {
+        val uri = url.toUri()
+        val contentUri = if (uri.scheme == "file") {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", uri.toFile())
+        } else {
+            uri
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, mime.ifBlank { "*/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(
+            Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+}
+
+private fun shareLocalAttachment(context: Context, url: String, mime: String) {
+    runCatching {
+        val uri = url.toUri()
+        val contentUri = if (uri.scheme == "file") {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", uri.toFile())
+        } else {
+            uri
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mime.ifBlank { "*/*" }
+            putExtra(Intent.EXTRA_STREAM, contentUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(
+            Intent.createChooser(intent, context.getString(R.string.share))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+}
+
+private fun formatAttachmentBytes(bytes: Long?): String? {
+    if (bytes == null || bytes < 0L) return null
+    return when {
+        bytes < 1024L -> "${bytes} B"
+        bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
 }

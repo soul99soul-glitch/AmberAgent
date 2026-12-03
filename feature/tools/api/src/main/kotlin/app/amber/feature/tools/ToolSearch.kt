@@ -397,6 +397,15 @@ class ToolSearchIndex(
         if (name == "leave_note") {
             addAll(listOf("便签", "留言", "留便签", "动态", "发现", "提醒卡", "note", "sticky note", "leave note"))
         }
+        when (name) {
+            "send_to_chat" -> addAll(listOf("发图", "发截图", "发到对话", "发给我看", "展示图片", "发文件", "聊天图片", "send image", "send file", "show screenshot"))
+            "save_to_gallery" -> addAll(listOf("保存相册", "存相册", "存到相册", "保存图片", "保存截图", "导出相册", "save photo", "save gallery", "gallery"))
+            "save_to_downloads" -> addAll(listOf("保存下载", "存到下载", "导出文件", "下载目录", "save downloads", "export file"))
+            "view_image" -> addAll(listOf("看图", "查看图片", "看相册", "读图", "识图", "inspect image", "view photo"))
+            "share_file" -> addAll(listOf("分享文件", "分享图片", "分享截图", "发给微信", "转发", "share"))
+            "ocr_image" -> addAll(listOf("文字识别", "图片文字", "提取文字", "ocr", "OCR"))
+            "media_search" -> addAll(listOf("找照片", "搜相册", "查相册", "相册图片", "找图片", "search photos", "gallery"))
+        }
         if (name.startsWith("cron_task_")) {
             addAll(
                 listOf(
@@ -630,6 +639,9 @@ class ToolExposureState private constructor(
             "mcp_list",
             "mcp_call_tool",
             "generate_image",
+            "send_to_chat",
+            "save_to_gallery",
+            "view_image",
         )
 
         private val RESIDENT_CONTEXT_TOOLS = setOf(

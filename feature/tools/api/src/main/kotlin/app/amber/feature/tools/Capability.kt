@@ -111,6 +111,9 @@ enum class Capability(
 
     /** Device clipboard read/write: clipboard_tool（自身 Normal）. */
     CLIPBOARD_ACCESS("clipboard.access", ToolRisk.Normal, "剪贴板读写"),
+
+    /** Save new items to the system Gallery or public Downloads. */
+    MEDIA_EXPORT("media.export", ToolRisk.Normal, "保存媒体和文件"),
     ;
 
     companion object {
@@ -154,12 +157,15 @@ fun capabilityForTool(name: String): Capability? = when (name) {
     // ---- filesystem.read: workspace / external file reads ----
     "file_list", "file_read", "file_search", "pdf_read", "office_read",
     "image_info", "ocr_image", "archive_list", "external_file_read",
+    "view_image", "send_to_chat",
     -> Capability.FILESYSTEM_READ
 
     // ---- filesystem.write: file mutations (incl. downloads that write) ----
     "file_write", "file_edit", "file_move", "archive_create", "archive_extract",
     "image_convert", "external_file_write", "download_file", "pdf_render_page",
     -> Capability.FILESYSTEM_WRITE
+
+    "save_to_gallery", "save_to_downloads" -> Capability.MEDIA_EXPORT
 
     // ---- workspace.delete: destructive file removal ----
     "external_file_delete",

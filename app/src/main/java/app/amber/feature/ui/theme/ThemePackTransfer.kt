@@ -52,6 +52,17 @@ object ThemePackTransfer {
         if (accent == null) add("accentHex 必须是 RGB 十六进制颜色")
         if (ink == null) add("inkHex 必须是 RGB 十六进制颜色")
         if (accent != null && ink != null && themeContrast(accent, ink) < 3.0) add("强调色与文字色对比度至少为 3:1")
+        val darkAccent = document.darkAccentHex?.let(::themeRgb)
+        val darkInk = document.darkInkHex?.let(::themeRgb)
+        if (document.darkAccentHex != null && darkAccent == null) add("darkAccentHex 必须是 RGB 十六进制颜色")
+        if (document.darkInkHex != null && darkInk == null) add("darkInkHex 必须是 RGB 十六进制颜色")
+        if (document.darkAccentHex != null || document.darkInkHex != null) {
+            val resolvedDarkAccent = if (document.darkAccentHex != null) darkAccent else accent
+            val resolvedDarkInk = if (document.darkInkHex != null) darkInk else ink
+            if (resolvedDarkAccent != null && resolvedDarkInk != null && themeContrast(resolvedDarkAccent, resolvedDarkInk) < 3.0) {
+                add("深色强调色与文字色对比度至少为 3:1")
+            }
+        }
         document.design?.let { addAll(it.validationIssues()) }
     }
 
@@ -122,7 +133,9 @@ object ThemePackTransfer {
 
     private val argumentNames = mapOf(
         "id" to "id", "display_name" to "displayName", "paper" to "paper",
-        "accent_hex" to "accentHex", "ink_hex" to "inkHex", "canvas_style" to "canvasStyle",
+        "accent_hex" to "accentHex", "ink_hex" to "inkHex",
+        "dark_accent_hex" to "darkAccentHex", "dark_ink_hex" to "darkInkHex",
+        "canvas_style" to "canvasStyle",
         "brand_mark" to "brandMark", "shortcut_icon_style" to "shortcutIconStyle",
         "chrome_typeface" to "chromeTypeface", "canvas_scope" to "canvasScope",
         "bubble_chrome" to "bubbleChrome", "glass_chrome" to "glassChrome", "empty_art" to "emptyArt",
@@ -166,8 +179,10 @@ object ThemePackTransfer {
         } else {
             require(mapped["id"] == null || mapped["id"] == JsonPrimitive(base.id)) { "修改主题不能更换 id" }
             require(changes.keys.any { it != "id" }) { "请提供至少一个要修改的主题字段" }
-            require(changes.none { (key, value) -> key != "design" && value == JsonNull }) {
-                "只有可选 design 字段可以设为 null，其他主题槽请提供有效值"
+            require(changes.none { (key, value) ->
+                key !in setOf("design", "dark_accent_hex", "dark_ink_hex") && value == JsonNull
+            }) {
+                "只有可选 design / dark_accent_hex / dark_ink_hex 字段可以设为 null，其他主题槽请提供有效值"
             }
             val original = wireJson.encodeToJsonElement(ThemePackDocument.serializer(), base) as JsonObject
             val merged = merge(original, mapped)

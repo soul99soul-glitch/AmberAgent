@@ -271,7 +271,7 @@ class ThemePackageManager(
             val preparedAtStart = currentTryOn()
             val result = when (val write = writeDisplaySetting { current -> current.copy(
                 amberBaseFamily = baseFamily,
-                accentColor = if (baseFamily == "WARM") {
+                accentColor = if (baseFamily == "WARM" || current.themePack != null) {
                     SIT_TERRACOTTA_ACCENT_HEX
                 } else current.accentColor,
                 appliedThemePackageId = null,

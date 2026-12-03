@@ -97,7 +97,11 @@ internal fun getToolIcon(toolName: String, action: String?) = when (toolName) {
         "file_edit",
         "file_search",
         "file_move",
-        "share_file"
+        "share_file",
+        "send_to_chat",
+        "save_to_gallery",
+        "save_to_downloads",
+        "view_image",
     ) -> Lucide.FileText
 
     in setOf(
@@ -166,7 +170,11 @@ internal fun getToolKind(toolName: String) = when {
         "file_edit",
         "file_search",
         "file_move",
-        "share_file"
+        "share_file",
+        "send_to_chat",
+        "save_to_gallery",
+        "save_to_downloads",
+        "view_image",
     ) -> AgentToolKind.FILE
 
     toolName in setOf(
@@ -484,6 +492,10 @@ internal fun toolDisplayTitle(
         arguments.pathDisplayName().ifBlank { fileLabel },
     )
     "share_text" -> stringResource(R.string.chat_message_tool_share_text)
+    "send_to_chat" -> stringResource(R.string.chat_message_tool_send_to_chat)
+    "save_to_gallery" -> stringResource(R.string.chat_message_tool_save_to_gallery)
+    "save_to_downloads" -> stringResource(R.string.chat_message_tool_save_to_downloads)
+    "view_image" -> stringResource(R.string.chat_message_tool_view_image)
     "tool_search" -> stringResource(R.string.chat_message_tool_search_available)
     "tools_list" -> stringResource(R.string.chat_message_tool_list_catalog)
     "tool_policy_explain" -> stringResource(R.string.chat_message_tool_check_permissions)

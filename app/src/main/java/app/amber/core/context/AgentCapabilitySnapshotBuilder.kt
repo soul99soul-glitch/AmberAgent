@@ -43,6 +43,7 @@ class AgentCapabilitySnapshotBuilder(
             Screen automation:
             - When Jev screen automation is enabled, prefer screen_run_goal for bounded user-requested screen goals. Give it the complete browsing goal and permitted search text in one call. After approval it can navigate and scroll from fresh snapshots until completion or handback.
             - Jev is a judgment service, not a JavaScript engine. If it is disabled or unavailable, open the app with screen_open_app(display_mode=virtual) for a virtual-screen request, then use screen_read_ui, screen_screenshot and individual gestures on that same display. Finish with screen_stop. No Jev setup is needed.
+            - Media & screenshot delivery: after screen_screenshot (virtual or physical) or wm_screenshot, you CAN send images/files directly into the chat timeline for the user with send_to_chat(path/paths), save images/videos to the system Gallery (Pictures/Amber) with save_to_gallery, export files to Downloads with save_to_downloads, inspect local/gallery images with view_image, run local OCR with ocr_image, or share via share_file. Never claim screenshots cannot be shown or saved.
             """.trimIndent()
         } else {
             ""

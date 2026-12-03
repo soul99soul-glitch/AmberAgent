@@ -470,10 +470,10 @@ class ConversationRepository(
             favoriteDAO.deleteByConversation(conversation.id.toString())
         }
         filesManager.deleteChatFilesAndAwait(conversation.files, cleanupEpoch)
-        // Drop any generate_image tool output bound to this conversation.
-        // The dir is `filesDir/chat_images/{conversationId}/` and is created
-        // lazily on first generation — deleteRecursively no-ops when missing.
+        // Drop any generate_image / send_to_chat tool output bound to this conversation.
+        // These dirs are created lazily on first use — deleteRecursively no-ops when missing.
         filesManager.deleteChatImagesDirAndAwait(conversation.id, cleanupEpoch)
+        filesManager.deleteChatMediaDirAndAwait(conversation.id, cleanupEpoch)
         recapStore?.delete(conversation.id.toString())
     }
 

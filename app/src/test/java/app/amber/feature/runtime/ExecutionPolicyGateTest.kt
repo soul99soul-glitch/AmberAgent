@@ -234,6 +234,21 @@ class ExecutionPolicyGateTest {
     }
 
     @Test
+    fun `media paths respect their actual storage domain`() {
+        val workspace = ExecutionPolicy(allowedPathRoots = listOf("/workspace"))
+        assertAllowed("view_image", """{"paths":["photos/one.jpg","/workspace/photos/two.jpg"]}""", workspace)
+        assertGated("view_image", """{"path":"content://media/external/images/media/7"}""", workspace)
+        assertGated("send_to_chat", """{"paths":["photos/one.jpg","file:///test-media/two.jpg"]}""", workspace)
+        assertGated("generate_image", """{"mode":"edit","prompt":"make it lighter"}""", workspace)
+        assertGated("save_to_downloads", """{"path":"report.pdf"}""", workspace)
+        assertAllowed(
+            "view_image",
+            """{"path":"file:///test-media/two.jpg"}""",
+            ExecutionPolicy(allowedPathRoots = listOf("/test-media")),
+        )
+    }
+
+    @Test
     fun `unmodeled root domains are denied while the path dimension is active`() {
         val narrowed = ExecutionPolicy(allowedPathRoots = listOf("/workspace"))
         listOf(
@@ -242,15 +257,14 @@ class ExecutionPolicyGateTest {
             "icloud_read" to """{"path":"notes.md"}""",
             "icloud_write" to """{"path":"notes.md","content":"x"}""",
             "icloud_search" to """{"query":"x"}""",
-            "novel_workspace_read" to """{"path":"chapters/1.md"}""",
-            "novel_workspace_write" to """{"path":"inbox/a.md","content":"x"}""",
+            "save_to_gallery" to """{"path":"sample.jpg"}""",
             "use_skill" to """{"name":"pkg"}""",
         ).forEach { (tool, input) -> assertGated(tool, input, narrowed) }
 
         // Permissive passes them through untouched (v1 guardrail).
         listOf(
             "icloud_read" to """{"path":"notes.md"}""",
-            "novel_workspace_write" to """{"path":"inbox/a.md","content":"x"}""",
+            "save_to_gallery" to """{"path":"sample.jpg"}""",
             "use_skill" to """{"name":"pkg"}""",
         ).forEach { (tool, input) -> assertAllowed(tool, input, ExecutionPolicy.permissive()) }
     }

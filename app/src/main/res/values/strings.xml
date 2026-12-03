@@ -1338,6 +1338,10 @@
   <string name="chat_message_tool_search_available">Find available tools</string>
   <string name="chat_message_tool_share_file">Share %1$s</string>
   <string name="chat_message_tool_share_text">Share text</string>
+  <string name="chat_message_tool_send_to_chat">Send to chat</string>
+  <string name="chat_message_tool_save_to_gallery">Save to gallery</string>
+  <string name="chat_message_tool_save_to_downloads">Save to downloads</string>
+  <string name="chat_message_tool_view_image">Inspect image</string>
   <string name="chat_message_tool_status_cancelled">Cancelled</string>
   <string name="chat_message_tool_status_failed">Failed</string>
   <string name="chat_message_tool_status_interrupted">Interrupted</string>
@@ -2516,6 +2520,10 @@ Rule of thumb: “Make it moving” → @writer. “Translate this announcement�
   <string name="tool_activity_settings_open">Open system settings</string>
   <string name="tool_activity_share_file">Share file</string>
   <string name="tool_activity_share_text">Share text</string>
+  <string name="tool_activity_send_to_chat">Send to chat</string>
+  <string name="tool_activity_save_to_gallery">Save to gallery</string>
+  <string name="tool_activity_save_to_downloads">Save to downloads</string>
+  <string name="tool_activity_view_image">Inspect image</string>
   <string name="tool_activity_sms_list">Read SMS list</string>
   <string name="tool_activity_sms_read">Read SMS</string>
   <string name="tool_activity_sms_send">Send SMS</string>
@@ -3522,4 +3530,5 @@ My task:</string>
   <string name="voice_settings_provider_openai">OpenAI</string>
   <string name="voice_settings_provider_minimax">MiniMax</string>
   <string name="voice_settings_provider_cosyvoice">CosyVoice</string>
+  <string name="capability_display_media_export_label">Save media and files</string>
 </resources>

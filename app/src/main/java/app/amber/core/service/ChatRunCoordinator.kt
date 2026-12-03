@@ -937,6 +937,7 @@ class ChatRunCoordinator(
         approved: Boolean,
         reason: String = "",
         answer: String? = null,
+        onResult: ((Boolean) -> Unit)? = null,
         matchesPending: (UIMessagePart.Tool) -> Boolean = { true },
     ) {
         val session = getOrCreateSession(conversationId)
@@ -945,7 +946,7 @@ class ChatRunCoordinator(
             val screenTasks = localScreenTasks
             val owner = screenTasks?.pendingApprovalOwner(conversationId, toolCallId)
             if (owner != null) {
-                try {
+                val applied = try {
                     screenTasks.applyManagedDecision(owner) {
                         approvalActions.applyToolApprovalDecision(conversationId, toolCallId, approved, reason, answer,
                             screenTask = owner, matchesPending = matchesPending)
@@ -954,10 +955,12 @@ class ChatRunCoordinator(
                     throw error
                 } catch (error: Exception) {
                     errorStore.addError(error, conversationId, title = context.getString(R.string.error_title_tool_approval))
+                    false
                 }
+                onResult?.invoke(applied)
                 return@launch
             }
-            session.dispatchToolApproval(
+            val applied = session.dispatchToolApproval(
                 scope = appScope,
                 context = writeContext,
                 onError = { error ->
@@ -970,6 +973,7 @@ class ChatRunCoordinator(
                     onDecisionPersisted = decisionPersisted,
                 )
             }
+            onResult?.invoke(applied)
         }
     }
 

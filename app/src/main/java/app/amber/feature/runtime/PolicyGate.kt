@@ -1,9 +1,11 @@
 package app.amber.feature.runtime
 
 import app.amber.feature.tools.capabilityForTool
+import app.amber.feature.tools.SafeMediaSourceResolver
 import java.net.URI
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -56,6 +58,8 @@ internal object ExecutionPolicyGate {
         val optional: Boolean = false,
         /** true = the argument is a JSON array of path strings. */
         val array: Boolean = false,
+        /** The tool also accepts local file URIs and system content URIs. */
+        val mediaSource: Boolean = false,
         /**
          * Canonical absolute root the tool reads/writes by default when the
          * argument is absent (e.g. `/workspace/extracted` for archive_extract).
@@ -108,9 +112,10 @@ internal object ExecutionPolicyGate {
             PathArg("destination_path", optional = true, defaultRoot = "$WORKSPACE_ROOT/previews"),
         ),
         "office_read" to listOf(PathArg("path")),
-        "image_info" to listOf(PathArg("path")),
-        "image_convert" to listOf(PathArg("path"), PathArg("destination_path")),
-        "ocr_image" to listOf(PathArg("path")),
+        "image_info" to listOf(PathArg("path", mediaSource = true)),
+        "image_convert" to listOf(PathArg("path", mediaSource = true), PathArg("destination_path")),
+        "ocr_image" to listOf(PathArg("path", mediaSource = true)),
+        "generate_image" to listOf(PathArg("source_image_url", optional = true, mediaSource = true)),
         // P1-2: download_file's write target, default "downloads/<filename>".
         "download_file" to listOf(
             PathArg("workspace_path", optional = true, defaultRoot = "$WORKSPACE_ROOT/downloads"),
@@ -150,9 +155,18 @@ internal object ExecutionPolicyGate {
         "model_council_make_report" to listOf(
             PathArg("output_path", optional = true, defaultRoot = "$WORKSPACE_ROOT/model-council"),
         ),
-        // share_file reads a required workspace-relative path and hands it to
+        // share_file reads a required allow-listed file path and hands it to
         // the Android share sheet.
-        "share_file" to listOf(PathArg("path")),
+        "share_file" to listOf(PathArg("path", mediaSource = true)),
+        // Generalized media bridge tools accept single `path` or array `paths`.
+        "send_to_chat" to listOf(
+            PathArg("path", optional = true, mediaSource = true),
+            PathArg("paths", optional = true, array = true, mediaSource = true),
+        ),
+        "view_image" to listOf(
+            PathArg("path", optional = true, mediaSource = true),
+            PathArg("paths", optional = true, array = true, mediaSource = true),
+        ),
     )
 
     /**
@@ -175,6 +189,8 @@ internal object ExecutionPolicyGate {
         // installed skill directory (SkillReadBoundary containment), not
         // /workspace.
         "use_skill" to "the installed skill library",
+        "save_to_gallery" to "the public Android Gallery",
+        "save_to_downloads" to "the public Android Downloads directory",
     )
 
     /** URL-bearing network tools → which argument carries the outbound URL. */
@@ -278,12 +294,18 @@ internal object ExecutionPolicyGate {
     ): String? {
         val args = parsedArgs(toolName, input, json)
             ?: return failClosed(toolName, "arguments could not be parsed as a JSON object", "path")
+        if (toolName == "generate_image" &&
+            (args["mode"] as? JsonPrimitive)?.contentOrNull == "edit" &&
+            (args["source_image_url"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank()
+        ) {
+            return failClosed(toolName, "requires an explicit image source for edit mode", "path")
+        }
         // Compare canonical-to-canonical: File.canonicalPath resolves symlinked
         // ancestors (e.g. /tmp -> /private/tmp), so the roots must be
         // canonicalized with the same rule as the candidate paths.
         val canonicalRoots = roots.mapNotNull(ExecutionPaths::canonicalRoot)
         for (arg in pathArgs) {
-            val element = args[arg.key]
+            val element = args[arg.key]?.takeUnless { arg.mediaSource && arg.optional && it == JsonNull }
             val rawValues: List<String?> = when {
                 element == null && arg.optional -> {
                     // Absent optional argument: verify the schema's default
@@ -317,7 +339,14 @@ internal object ExecutionPolicyGate {
                 else -> listOf((element as? JsonPrimitive)?.contentOrNull)
             }
             for (raw in rawValues) {
-                val canonical = ExecutionPaths.canonicalPath(raw ?: arg.defaultRoot)
+                val path = raw ?: arg.defaultRoot
+                val trimmed = path?.trim()
+                val canonical = when {
+                    arg.mediaSource && trimmed?.startsWith("file:", ignoreCase = true) == true ->
+                        SafeMediaSourceResolver.parseFileUri(trimmed)?.absolutePath?.let(ExecutionPaths::canonicalPath)
+                    arg.mediaSource && trimmed?.startsWith("content://", ignoreCase = true) == true -> null
+                    else -> ExecutionPaths.canonicalPath(path)
+                }
                     ?: return failClosed(
                         toolName,
                         "argument '${arg.key}' is blank or cannot be normalized",

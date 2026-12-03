@@ -148,6 +148,15 @@ internal fun describeToolActivityNaturally(
         "share_file",
         "share_text",
         -> "正在准备分享内容"
+        "send_to_chat" -> "正在把内容发给你"
+        "save_to_gallery" -> "正在保存到相册"
+        "save_to_downloads" -> "正在保存到下载目录"
+        "view_image" -> "正在看看这张图"
+        "ocr_image" -> "正在识别图片里的文字"
+        "image_info",
+        "image_convert",
+        -> "正在处理图片"
+        "media_search" -> "正在翻翻相册"
         // Memory
         "memory_tool" -> when (arguments.stringField("action")?.lowercase()) {
             "create", "edit" -> "正在记下来"

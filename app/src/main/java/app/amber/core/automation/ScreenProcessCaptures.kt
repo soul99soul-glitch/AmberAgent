@@ -44,6 +44,20 @@ internal fun processCaptureFile(toolName: String, output: List<UIMessagePart>): 
 internal fun String.localImageFile(): File? =
     if (startsWith("file:")) runCatching { File(URI(this)) }.getOrNull() else null
 
+private val MAIN_CHAT_VISIBLE_MEDIA_TOOLS = setOf("send_to_chat", "generate_image")
+
+internal fun UIMessagePart.Tool.isVisibleMainChatMediaDelivery(): Boolean =
+    toolName in MAIN_CHAT_VISIBLE_MEDIA_TOOLS &&
+        isExecuted &&
+        !isPending &&
+        approvalState !is app.amber.ai.ui.ToolApprovalState.Denied &&
+        output.any {
+            it is UIMessagePart.Image ||
+                it is UIMessagePart.Video ||
+                it is UIMessagePart.Audio ||
+                it is UIMessagePart.Document
+        }
+
 /** Keep the full tool transcript in storage for approvals, resumption and the run detail. */
 internal fun UIMessage.mainChatScreenProjection(showPending: Boolean): UIMessage? {
     if (isVoiceDelegationTrigger) {
@@ -58,12 +72,20 @@ internal fun UIMessage.mainChatScreenProjection(showPending: Boolean): UIMessage
     }
     if (virtualScreenRunId == null) return this
     val pending = parts.filterIsInstance<UIMessagePart.Tool>().filter { it.isPending }
-    if (pending.isNotEmpty()) return if (showPending) copy(parts = pending) else null
-    if (annotations.any { it is UIMessageAnnotation.GenerationInterrupted }) return copy(parts = emptyList())
-    if (!virtualScreenResult) return null
+    val deliveredMediaTools = parts.filterIsInstance<UIMessagePart.Tool>().filter { it.isVisibleMainChatMediaDelivery() }
+    if (pending.isNotEmpty()) {
+        return if (showPending) copy(parts = deliveredMediaTools + pending) else deliveredMediaTools.takeIf { it.isNotEmpty() }?.let { copy(parts = it) }
+    }
+    if (annotations.any { it is UIMessageAnnotation.GenerationInterrupted }) {
+        return if (deliveredMediaTools.isNotEmpty()) copy(parts = deliveredMediaTools) else copy(parts = emptyList())
+    }
+    if (!virtualScreenResult) {
+        return deliveredMediaTools.takeIf { it.isNotEmpty() }?.let { copy(parts = it) }
+    }
     val answer = parts.drop(parts.indexOfLast { it is UIMessagePart.Tool } + 1)
         .filterNot { it is UIMessagePart.Reasoning }
-    return if (answer.isEmpty()) null else copy(parts = answer)
+    val projected = deliveredMediaTools + answer
+    return if (projected.isEmpty()) null else copy(parts = projected)
 }
 
 internal data class ProcessFrame(val source: File, val image: File, val saved: Boolean)

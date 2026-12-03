@@ -34,6 +34,8 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.serialization.Serializable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.amber.core.settings.DisplaySetting
+import app.amber.core.settings.ThemePackDocument
 import app.amber.core.settings.themeContrast
 import app.amber.core.settings.themeRgb
 import app.amber.feature.ui.hooks.rememberAmoledDarkMode
@@ -170,21 +172,11 @@ fun AmberAgentTheme(
     val displaySetting = tryOn?.candidate ?: settings.displaySetting
     val themePack = displaySetting.themePack
     val themeDesign = themePack?.design
-    val effectiveAmoledDarkMode =
-        darkTheme && amoledDarkMode && themeDesign?.dark == null
-    val explicitSystemBarBackground = themePack?.let { pack ->
-        if (effectiveAmoledDarkMode) {
-            AMOLED_DARK_BACKGROUND
-        } else {
-            val palette = if (darkTheme) themeDesign?.dark else themeDesign?.light
-            palette?.background?.let(::parseThemeColor)
-                ?: themePackPaperTokens(pack.paper, darkTheme)?.bg
-        }
+    val resolvedTheme = remember(displaySetting, darkTheme, amoledDarkMode) {
+        resolveThemeColors(displaySetting, darkTheme, amoledDarkMode)
     }
-    val visualDark = explicitSystemBarBackground?.let { color ->
-        val rgb = color.toArgb() and 0xFFFFFF
-        themeContrast(rgb, 0xFFFFFF) > themeContrast(rgb, 0x000000)
-    } ?: darkTheme
+    val effectiveAmoledDarkMode = resolvedTheme.effectiveAmoledDarkMode
+    val visualDark = resolvedTheme.visualDark
 
     val colorScheme = if (visualDark) NotionDarkScheme else NotionLightScheme
     val colorSchemeConverted = remember(effectiveAmoledDarkMode, colorScheme) {
@@ -245,38 +237,10 @@ fun AmberAgentTheme(
     // Graphite redesign (D2/D3): base family × system dark-mode → one of 4 bases; the accent is
     // an independent user setting. chatTheme is derived from the new tokens via the compat adapter
     // so existing LocalChatTheme consumers work.
-    val amberBase = when {
-        displaySetting.amberBaseFamily == "SAGE" && darkTheme -> AmberBase.SAGE_DARK
-        displaySetting.amberBaseFamily == "SAGE" -> AmberBase.SAGE
-        darkTheme -> AmberBase.DARK
-        else -> AmberBase.LIGHT
-    }
-    val themeBaseTokens = remember(themePack?.paper, amberBase, darkTheme) {
-        themePack?.let { themePackPaperTokens(it.paper, darkTheme) } ?: baseTokens(amberBase)
-    }
-    val amberAccent = themePack?.accentHex?.let(::parseThemeColor)
-        ?: parseAccent(displaySetting.accentColor)
-    val amberTokens = remember(themeBaseTokens, amberAccent, effectiveAmoledDarkMode, visualDark, themeDesign, themePack?.inkHex) {
-        val tokens = buildAmberTokens(themeBaseTokens, amberAccent, themeDesign).copy(isDark = visualDark)
-        val documentInk = themePack?.inkHex?.let(::parseThemeColor)
-        val withDocumentInk = if (documentInk != null) {
-            // Portable themes use the same accent-filled user bubble as iOS.
-            tokens.copy(accentInk = documentInk, userBg = tokens.accent, userInk = documentInk)
-        } else tokens
-        if (effectiveAmoledDarkMode) withDocumentInk.copy(
-            bg = AMOLED_DARK_BACKGROUND,
-            surface = Color(0xFF050505),
-            surface2 = Color(0xFF101010),
-            raised = Color(0xFF141414),
-            codeBg = Color(0xFF101010),
-        ) else withDocumentInk
-    }
+    val amberTokens = resolvedTheme.tokens
     val chatTheme = remember(amberTokens) { amberTokens.toChatTheme() }
-    val hasCustomPalette = (if (darkTheme) themeDesign?.dark else themeDesign?.light) != null
-    val controlAccent = remember(amberTokens, hasCustomPalette) {
-        if (hasCustomPalette) amberTokens.readableControlAccent() else amberTokens.accent
-    }
-    val onControlAccent = if (controlAccent == chatTheme.accent) chatTheme.onAccent else accentInkFor(controlAccent)
+    val controlAccent = resolvedTheme.controlAccent
+    val onControlAccent = resolvedTheme.onControlAccent
 
     val themedColorScheme = remember(colorSchemeConverted, chatTheme, effectiveAmoledDarkMode, controlAccent, onControlAccent) {
         run {
@@ -378,14 +342,94 @@ val MaterialTheme.extendColors
     @ReadOnlyComposable
     get() = LocalExtendColors.current
 
-/** Parse a stored accent hex (e.g. "#B8623A") into a Compose Color; falls back to terracotta. */
-private fun parseAccent(hex: String): Color = try {
-    Color(android.graphics.Color.parseColor(if (hex.startsWith("#")) hex else "#$hex"))
-} catch (e: IllegalArgumentException) {
-    Color(0xFFB8623A)
+internal data class ResolvedThemeColors(
+    val tokens: AmberTokens,
+    val controlAccent: Color,
+    val onControlAccent: Color,
+    val visualDark: Boolean,
+    val effectiveAmoledDarkMode: Boolean,
+)
+
+internal fun resolveThemeColors(
+    displaySetting: DisplaySetting,
+    darkTheme: Boolean,
+    amoledDarkMode: Boolean = false,
+): ResolvedThemeColors {
+    val themePack = displaySetting.themePack
+    val themeDesign = themePack?.design
+    val effectiveAmoledDarkMode =
+        darkTheme && amoledDarkMode && themeDesign?.dark == null
+    val explicitSystemBarBackground = themePack?.let { pack ->
+        if (effectiveAmoledDarkMode) {
+            AMOLED_DARK_BACKGROUND
+        } else {
+            val palette = if (darkTheme) themeDesign?.dark else themeDesign?.light
+            palette?.background?.let(::parseThemeColor)
+                ?: themePackPaperTokens(pack.paper, darkTheme)?.bg
+        }
+    }
+    val visualDark = explicitSystemBarBackground?.let { color ->
+        val rgb = color.toArgb() and 0xFFFFFF
+        themeContrast(rgb, 0xFFFFFF) > themeContrast(rgb, 0x000000)
+    } ?: darkTheme
+    val amberBase = when {
+        displaySetting.amberBaseFamily == "SAGE" && darkTheme -> AmberBase.SAGE_DARK
+        displaySetting.amberBaseFamily == "SAGE" -> AmberBase.SAGE
+        darkTheme -> AmberBase.DARK
+        else -> AmberBase.LIGHT
+    }
+    val themeBaseTokens = themePack?.let { themePackPaperTokens(it.paper, darkTheme) } ?: baseTokens(amberBase)
+    val amberAccent = themePack?.resolvedAccentColor(darkTheme)
+        ?: parseAccent(displaySetting.accentColor)
+    val baseBuilt = buildAmberTokens(themeBaseTokens, amberAccent, themeDesign).copy(isDark = visualDark)
+    val documentInk = themePack?.resolvedInkColor(darkTheme)
+    val withDocumentInk = if (documentInk != null) {
+        // Portable themes use the same accent-filled user bubble as iOS.
+        baseBuilt.copy(accentInk = documentInk, userBg = baseBuilt.accent, userInk = documentInk)
+    } else baseBuilt
+    val amberTokens = if (effectiveAmoledDarkMode) withDocumentInk.copy(
+        bg = AMOLED_DARK_BACKGROUND,
+        surface = Color(0xFF050505),
+        surface2 = Color(0xFF101010),
+        raised = Color(0xFF141414),
+        codeBg = Color(0xFF101010),
+    ) else withDocumentInk
+    val hasCustomPalette = (if (darkTheme) themeDesign?.dark else themeDesign?.light) != null
+    val controlAccent = if (hasCustomPalette) amberTokens.readableControlAccent() else amberTokens.accent
+    val onControlAccent = when {
+        controlAccent == amberTokens.accent -> amberTokens.accentInk
+        themePack != null &&
+            amberTokens.accentInk != Color.White &&
+            amberTokens.accentInk != Color.Black &&
+            themeContrast(controlAccent.toArgb() and 0xFFFFFF, amberTokens.accentInk.toArgb() and 0xFFFFFF) >= 4.5 ->
+            amberTokens.accentInk
+        else -> accentInkFor(controlAccent)
+    }
+    return ResolvedThemeColors(
+        tokens = amberTokens,
+        controlAccent = controlAccent,
+        onControlAccent = onControlAccent,
+        visualDark = visualDark,
+        effectiveAmoledDarkMode = effectiveAmoledDarkMode,
+    )
 }
 
+/** Parse a stored accent hex (e.g. "#B8623A") into a Compose Color; falls back to terracotta. */
+private fun parseAccent(hex: String): Color =
+    themeRgb(hex)?.let(::opaqueColor)
+        ?: runCatching {
+            Color(android.graphics.Color.parseColor(if (hex.startsWith("#")) hex else "#$hex"))
+        }.getOrElse { Color(0xFFB8623A) }
+
 private fun parseThemeColor(hex: String): Color? = themeRgb(hex)?.let(::opaqueColor)
+
+private fun ThemePackDocument.resolvedAccentColor(isDark: Boolean): Color? =
+    (if (isDark) darkAccentHex?.let(::parseThemeColor) else null)
+        ?: parseThemeColor(accentHex)
+
+private fun ThemePackDocument.resolvedInkColor(isDark: Boolean): Color? =
+    (if (isDark) darkInkHex?.let(::parseThemeColor) else null)
+        ?: parseThemeColor(inkHex)
 
 internal fun chromeFontFamily(typeface: String?): FontFamily? = when (typeface) {
     null -> null

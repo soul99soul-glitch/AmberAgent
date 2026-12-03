@@ -14,6 +14,9 @@
     name="chat_images"
     path="chat_images/" />
   <files-path
+    name="chat_media"
+    path="chat_media/" />
+  <files-path
     name="images"
     path="images/" />
   <files-path

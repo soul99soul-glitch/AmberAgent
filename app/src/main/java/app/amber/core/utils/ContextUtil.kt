@@ -19,6 +19,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import app.amber.feature.tools.SafeMediaSourceResolver
 import app.amber.feature.webmount.login.InlineLoginActivity
 
 import java.io.File
@@ -400,7 +401,6 @@ fun Context.exportJpegImage(
 fun Context.exportImageFile(
     activity: Activity,
     file: File,
-    fileName: String = "AmberAgent_${System.currentTimeMillis()}.png"
 ): Boolean {
     // 检查存储权限（Android 9及以下需要）
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -422,18 +422,25 @@ fun Context.exportImageFile(
     var insertedUri: Uri? = null
     var createdLegacyFile: File? = null
     return try {
+        val mimeType = SafeMediaSourceResolver.guessMimeType(file.name, file)
+        val extension = SafeMediaSourceResolver.extensionForMime(mimeType)
+        require(mimeType.startsWith("image/") && extension != null) { "Unsupported image file" }
+        val fileName = "AmberAgent_${System.currentTimeMillis()}.$extension"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Android 10及以上使用MediaStore API
             val contentValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = checkNotNull(contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues))
                 .also { insertedUri = it }
             checkNotNull(contentResolver.openOutputStream(uri)).use { output ->
                 file.inputStream().use { it.copyTo(output) }
             }
+            val published = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            check(contentResolver.update(uri, published, null, null) == 1) { "Failed to publish image" }
         } else {
             // Android 9及以下直接写入文件
             val imagesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
