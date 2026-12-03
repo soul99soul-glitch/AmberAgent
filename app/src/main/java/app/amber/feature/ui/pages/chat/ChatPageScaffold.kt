@@ -79,6 +79,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.macgateway.CloudDialogueAttachmentUploader
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
+import app.amber.feature.macgateway.GatewayEndpointRole
 import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.PreparedCloudDialoguePayload
 import app.amber.feature.macgateway.MacGatewayRepository
@@ -336,7 +337,6 @@ internal fun ChatPageScaffold(
                 val rawText = CloudDialogueAttachmentUploader.extractRawText(parts)
                 val hasAttachments = CloudDialogueAttachmentUploader.hasMediaAttachments(parts)
                 if ((rawText.isEmpty() && !hasAttachments) ||
-                    !remoteGateway.state.value.isCloudDialogueActive ||
                     composerGeneration != remoteGateway.connectionGeneration.value
                 ) {
                     null
@@ -347,6 +347,27 @@ internal fun ChatPageScaffold(
                     cloudScope.launch {
                         try {
                             if (dialogueRole != macGatewayRepository.selectedDialogueRole.value) return@launch
+                            if (dialogueRole == GatewayEndpointRole.MAC) {
+                                val cloud = macGatewayRepository.slot(GatewayEndpointRole.CLOUD)
+                                val cloudGeneration = cloud.connectionGeneration.value
+                                if (cloud.state.value.connection != null && !macGatewayRepository.shouldPreferCloudForMac()) {
+                                    try {
+                                        cloud.listPairedDeviceCapabilities(cloudGeneration)
+                                    } catch (_: MacGatewayException) {
+                                        // The existing Mac pairing can still accept the message.
+                                    }
+                                }
+                                if (dialogueRole != macGatewayRepository.selectedDialogueRole.value) return@launch
+                                val mac = macGatewayRepository.onlineCloudMacDevice(requireTaskConsent = true)
+                                if (mac != null && macGatewayRepository.shouldPreferCloudForMac()) {
+                                    cloud.sendComposerMacTask(
+                                        mac, conversationIdString, parts, messageId.toString(), replyToPayload, cloudGeneration,
+                                    )
+                                    admitted.complete(true)
+                                    return@launch
+                                }
+                            }
+                            if (!remoteGateway.state.value.isCloudDialogueActive) return@launch
                             val prepared = if (hasAttachments) {
                                 CloudDialogueAttachmentUploader.prepare(
                                     context = context,

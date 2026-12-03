@@ -223,8 +223,8 @@ internal class MacGatewayCrossDeviceToolGateway(
         // Phase 2 §3.2 & §3.4: when delegating to Mac and an online Mac is connected via Amber Cloud,
         // auto-route through Cloud device_call("mac_run_task") without needing the legacy 47821 Mac gateway.
         if (target == GatewayEndpointRole.MAC) {
-            val cloudMac = repository.onlineCloudMacDevice()
-            if (cloudMac != null && "mac_run_task" in cloudMac.tools && cloudSlot().state.value.connection != null) {
+            val cloudMac = repository.onlineCloudMacDevice(requireTaskConsent = true)
+            if (cloudMac != null) {
                 val targetLabel = cloudMac.deviceName.ifBlank { "Mac" }
                 var response = createDeviceCall(
                     targetDeviceId = cloudMac.deviceId,
@@ -249,8 +249,8 @@ internal class MacGatewayCrossDeviceToolGateway(
                     ?: response.error?.message
                     ?: ""
                 val cardStatus = when (response.status.lowercase()) {
-                    CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED -> CrossDeviceUnifiedContract.CARD_STATUS_DONE
-                    CrossDeviceUnifiedContract.CALL_STATUS_PENDING -> CrossDeviceUnifiedContract.CARD_STATUS_RUNNING
+                    CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED, "ok" -> CrossDeviceUnifiedContract.CARD_STATUS_DONE
+                    CrossDeviceUnifiedContract.CALL_STATUS_PENDING, "accepted" -> CrossDeviceUnifiedContract.CARD_STATUS_RUNNING
                     else -> CrossDeviceUnifiedContract.CARD_STATUS_FAILED
                 }
                 return CrossDeviceToolGateway.DelegateOutcome(

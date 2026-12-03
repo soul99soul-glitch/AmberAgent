@@ -394,6 +394,124 @@ class CrossDevicePhase2Test {
     }
 
     @Test
+    fun composerMacTaskUsesTheConsentingCloudMacAndSettlesTheSameCardAfterAcceptance() = runBlocking {
+        val cloudPost = AtomicReference<JsonObject>()
+        val cards = linkedMapOf<String, Pair<String, UIMessagePart.CrossDeviceCard>>()
+        val echoed = mutableListOf<String>()
+        val sink = object : CloudDialogueTimelineSink by CloudDialogueTimelineSink.NoOp {
+            override fun scopedToHost(hostRole: GatewayEndpointRole) = this
+
+            override suspend fun appendLocalUserMessage(conversationId: String, text: String, eventId: String?, requestId: String) {
+                echoed += text
+            }
+
+            override suspend fun upsertCrossDeviceCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) {
+                cards[card.cardId] = conversationId to card
+            }
+
+            override suspend fun findCrossDeviceCard(cardId: String) = cards[cardId]
+        }
+        fun server(id: String) = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            fun route(path: String, json: String, read: (String) -> Unit = {}) {
+                createContext(path) { exchange ->
+                    read(exchange.requestBody.bufferedReader().readText())
+                    val bytes = json.toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+            }
+            route("/v1/pair", """{"deviceId":"dev-android","token":"tok-$id","gatewayId":"$id","gatewayName":"$id"}""")
+            route("/v1/status", """{"gateway":{"id":"$id","name":"$id"},"device":{"id":"dev-android","name":"Pixel"},"sessions":[]}""")
+            if (id == "cloud") {
+                route("/v2/devices/capabilities", """{"devices":[
+                    {"deviceId":"mac-unconsented","platform":"macos","live":true,"tools":["mac_run_task"],"consent":{"mac_run_task":false}},
+                    {"deviceId":"mac-ready","platform":"macos","live":true,"tools":["mac_run_task"],"consent":{"mac_run_task":true}}
+                ]}""")
+                route("/v2/devices/mac-ready/calls", """{"callId":"call-1","status":"accepted"}""") { body ->
+                    cloudPost.set(Json.parseToJsonElement(body).jsonObject)
+                }
+            }
+            start()
+        }
+        val legacy = server("legacy")
+        val cloud = server("cloud")
+        val root = createTempDirectory("composer-mac-route").toFile()
+        val context = object : ContextWrapper(null) {
+            override fun getFilesDir(): File = root
+            override fun getNoBackupFilesDir(): File = root
+            override fun getCacheDir(): File = root
+            override fun getPackageName(): String = "app.amber.agent"
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val source = AtomicReference<MacGatewayClient>()
+        try {
+            val repo = MacGatewayRepository(
+                context = context,
+                appScope = scope,
+                timelineSink = sink,
+                secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher()),
+                dataStore = PreferenceDataStoreFactory.create(scope = scope) { File(root, "prefs.preferences_pb") },
+                foregroundFlow = MutableStateFlow(false),
+                deviceToolConsentStore = InMemoryDeviceToolConsentStore(),
+                deviceToolDelegate = SystemAndroidDeviceToolDelegate(
+                    context,
+                    app.amber.feature.tools.SafeMediaSourceResolver(context, workspaceManager = null),
+                    virtualScreenBridgeProvider = { null },
+                ),
+                clientFactory = { connection, token ->
+                    MacGatewayClient(
+                        connection.addrs, connection.port, connection.fingerprint, token,
+                        scheme = "http", endpointRole = connection.role,
+                    ).also { if (connection.role == GatewayEndpointRole.CLOUD && token != null) source.set(it) }
+                },
+            )
+            fun pairing(id: String, server: HttpServer, role: GatewayEndpointRole) =
+                MacGatewayPairingPayload(1, id, id, listOf("127.0.0.1"), server.address.port, "fp", "sec", role)
+            repo.slot(GatewayEndpointRole.MAC).pair(pairing("legacy", legacy, GatewayEndpointRole.MAC))
+            assertFalse(repo.shouldPreferCloudForMac())
+            repo.pair(pairing("cloud", cloud, GatewayEndpointRole.CLOUD))
+            val generation = repo.connectionGeneration.value
+            repo.listPairedDeviceCapabilities(generation)
+            assertTrue(repo.shouldPreferCloudForMac())
+            val target = checkNotNull(repo.onlineCloudMacDevice(requireTaskConsent = true))
+            assertEquals("mac-ready", target.deviceId)
+
+            val conversationId = Uuid.random().toString()
+            repo.sendComposerMacTask(
+                target, conversationId, listOf(UIMessagePart.Text("整理报告")), Uuid.random().toString(), null, generation,
+            )
+            val request = checkNotNull(cloudPost.get())
+            assertEquals("mac_run_task", request["tool"]?.jsonPrimitive?.content)
+            assertEquals(conversationId, request["conversationId"]?.jsonPrimitive?.content)
+            assertEquals("整理报告", request["arguments"]?.jsonObject?.get("task")?.jsonPrimitive?.content)
+            assertEquals(listOf("整理报告"), echoed)
+            val accepted = cards.values.single().second
+            assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_RUNNING, accepted.status)
+            assertEquals("Mac 已接手", accepted.payload["summary"]?.jsonPrimitive?.content)
+
+            repo.handleStreamEvent(checkNotNull(source.get()), CrossDeviceEventEnvelope(
+                type = CrossDeviceEventType.DEVICE_CALL_COMPLETED,
+                conversationId = conversationId,
+                payload = buildJsonObject {
+                    put("callId", "call-1")
+                    put("status", "completed")
+                    put("result", buildJsonObject { put("summary", "报告已整理") })
+                },
+            ))
+            val (owner, completed) = cards.values.single()
+            assertEquals(conversationId, owner)
+            assertEquals(accepted.cardId, completed.cardId)
+            assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_DONE, completed.status)
+            assertEquals("报告已整理", completed.payload["summary"]?.jsonPrimitive?.content)
+        } finally {
+            scope.cancel()
+            legacy.stop(0)
+            cloud.stop(0)
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun d6AllowsRemoteL3ApprovalWithForegroundBiometricHeadersAndBlocksWithout() = runBlocking {
         val capturedHeaders = CopyOnWriteArrayList<Map<String, String>>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

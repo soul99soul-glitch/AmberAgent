@@ -511,6 +511,12 @@ class ConversationStore(
     private fun crossDeviceCardNodeId(cardId: String): Uuid =
         Uuid.parse(java.util.UUID.nameUUIDFromBytes("crossDeviceCard:$cardId".toByteArray(Charsets.UTF_8)).toString())
 
+    internal suspend fun findCrossDeviceCard(cardId: String): Pair<Uuid, app.amber.ai.ui.UIMessagePart.CrossDeviceCard>? {
+        val owner = conversationRepo.getConversationIdOfNode(crossDeviceCardNodeId(cardId)) ?: return null
+        val conversationId = Uuid.parse(owner)
+        return findCrossDeviceCard(conversationId, cardId)?.let { conversationId to it }
+    }
+
     internal suspend fun findCrossDeviceCard(conversationId: Uuid, cardId: String): app.amber.ai.ui.UIMessagePart.CrossDeviceCard? {
         val nodeId = crossDeviceCardNodeId(cardId)
         ensureInitialized(conversationId)
@@ -566,7 +572,7 @@ class ConversationStore(
                 val deterministicId = crossDeviceCardNodeId(card.cardId)
                 val owner = conversationRepo.getConversationIdOfNode(deterministicId)
                 if (owner != null) {
-                    if (owner == conversationId.toString() && card.kind == "orchestration") {
+                    if (owner == conversationId.toString() && (card.kind == "orchestration" || card.cardId.startsWith("mac-task:"))) {
                         return@withConversationWrite conversationRepo.updateStoredMessageMetadata(conversationId, deterministicId) { message ->
                             message.copy(parts = message.parts.map { part ->
                                 if (part is app.amber.ai.ui.UIMessagePart.CrossDeviceCard && part.cardId == card.cardId) {

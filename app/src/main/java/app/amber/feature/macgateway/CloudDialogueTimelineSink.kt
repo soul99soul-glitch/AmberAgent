@@ -36,7 +36,8 @@ internal val GatewayEndpointRole.defaultOriginLedgerId: String
 interface CloudDialogueTimelineSink {
     fun scopedToHost(hostRole: GatewayEndpointRole): CloudDialogueTimelineSink = this
 
-    suspend fun upsertOrchestrationCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) = Unit
+    suspend fun upsertCrossDeviceCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) = Unit
+    suspend fun findCrossDeviceCard(cardId: String): Pair<String, UIMessagePart.CrossDeviceCard>? = null
 
     suspend fun appendUserMessage(
         conversationId: String,
@@ -254,12 +255,15 @@ class ConversationStoreCloudDialogueSink(
     override fun scopedToGateway(gatewayId: String): RichCloudDialogueTimelineSink =
         ConversationStoreCloudDialogueSink(conversationStore, hostRole, gatewayId)
 
-    override suspend fun upsertOrchestrationCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) {
+    override suspend fun upsertCrossDeviceCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) {
         val localId = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return
         if (conversationStore.existsConversation(localId)) {
             conversationStore.upsertCrossDeviceCard(localId, card, hostSource = hostRole.dialogueSourceKey)
         }
     }
+
+    override suspend fun findCrossDeviceCard(cardId: String): Pair<String, UIMessagePart.CrossDeviceCard>? =
+        conversationStore.findCrossDeviceCard(cardId)?.let { (id, card) -> id.toString() to card }
 
     private val hostSourceAnnotations: List<UIMessageAnnotation>
         get() = listOf(UIMessageAnnotation.DialogueHostSource(hostRole.dialogueSourceKey))
@@ -542,41 +546,7 @@ class ConversationStoreCloudDialogueSink(
             outcome.equals("cancelled", ignoreCase = true) -> CrossDeviceUnifiedContract.CARD_STATUS_FAILED
             else -> CrossDeviceUnifiedContract.CARD_STATUS_DONE
         }
-        val attachmentJsonArray = kotlinx.serialization.json.buildJsonArray {
-            attachmentParts.forEach { part ->
-                when (part) {
-                    is UIMessagePart.Image -> add(
-                        kotlinx.serialization.json.buildJsonObject {
-                            put("mimeType", kotlinx.serialization.json.JsonPrimitive("image/jpeg"))
-                            put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
-                            put("name", kotlinx.serialization.json.JsonPrimitive("image.jpg"))
-                        },
-                    )
-                    is UIMessagePart.Document -> add(
-                        kotlinx.serialization.json.buildJsonObject {
-                            put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
-                            put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
-                            put("name", kotlinx.serialization.json.JsonPrimitive(part.fileName))
-                        },
-                    )
-                    is UIMessagePart.Video -> add(
-                        kotlinx.serialization.json.buildJsonObject {
-                            put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
-                            put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
-                            put("name", kotlinx.serialization.json.JsonPrimitive("video.mp4"))
-                        },
-                    )
-                    is UIMessagePart.Audio -> add(
-                        kotlinx.serialization.json.buildJsonObject {
-                            put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
-                            put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
-                            put("name", kotlinx.serialization.json.JsonPrimitive(part.fileName.ifBlank { "audio.m4a" }))
-                        },
-                    )
-                    else -> Unit
-                }
-            }
-        }
+        val attachmentJsonArray = crossDeviceAttachmentPayload(attachmentParts)
         val resultCard = UIMessagePart.CrossDeviceCard(
             kind = CrossDeviceUnifiedContract.CARD_KIND_RESULT,
             cardId = "result:${eventId.ifBlank { workItemId }}",
@@ -690,3 +660,40 @@ class ConversationStoreCloudDialogueSink(
         }
     }
 }
+
+internal fun crossDeviceAttachmentPayload(attachmentParts: List<UIMessagePart>) =
+    kotlinx.serialization.json.buildJsonArray {
+        attachmentParts.forEach { part ->
+            when (part) {
+                is UIMessagePart.Image -> add(
+                    kotlinx.serialization.json.buildJsonObject {
+                        put("mimeType", kotlinx.serialization.json.JsonPrimitive("image/jpeg"))
+                        put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
+                        put("name", kotlinx.serialization.json.JsonPrimitive("image.jpg"))
+                    },
+                )
+                is UIMessagePart.Document -> add(
+                    kotlinx.serialization.json.buildJsonObject {
+                        put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
+                        put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
+                        put("name", kotlinx.serialization.json.JsonPrimitive(part.fileName))
+                    },
+                )
+                is UIMessagePart.Video -> add(
+                    kotlinx.serialization.json.buildJsonObject {
+                        put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
+                        put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
+                        put("name", kotlinx.serialization.json.JsonPrimitive("video.mp4"))
+                    },
+                )
+                is UIMessagePart.Audio -> add(
+                    kotlinx.serialization.json.buildJsonObject {
+                        put("mimeType", kotlinx.serialization.json.JsonPrimitive(part.mime))
+                        put("localPath", kotlinx.serialization.json.JsonPrimitive(part.url))
+                        put("name", kotlinx.serialization.json.JsonPrimitive(part.fileName.ifBlank { "audio.m4a" }))
+                    },
+                )
+                else -> Unit
+            }
+        }
+    }

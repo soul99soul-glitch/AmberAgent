@@ -4,7 +4,10 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.core.service.ConversationStore
 import kotlin.uuid.Uuid
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -100,6 +103,44 @@ object CrossDeviceInboxCardProjector {
                         },
                     )
                 }
+            },
+        )
+    }
+
+    fun composerMacTaskCard(cardId: String, device: DeviceCapabilitiesSnapshot, createdAtMs: Long) =
+        UIMessagePart.CrossDeviceCard(
+            kind = CrossDeviceUnifiedContract.CARD_KIND_RESULT,
+            cardId = cardId,
+            sourceDeviceId = device.deviceId,
+            sourceDeviceName = device.deviceName.ifBlank { "Mac" },
+            title = "交给 Mac",
+            status = CrossDeviceUnifiedContract.CARD_STATUS_PENDING,
+            createdAt = createdAtMs,
+            payload = buildJsonObject { put("summary", "已发送，等待 Mac 回应") },
+        )
+
+    fun applyComposerMacReceipt(card: UIMessagePart.CrossDeviceCard, receipt: CrossDeviceCallReceipt): UIMessagePart.CrossDeviceCard? {
+        if (card.status in setOf(CrossDeviceUnifiedContract.CARD_STATUS_DONE, CrossDeviceUnifiedContract.CARD_STATUS_FAILED)) return null
+        val result = receipt.result as? JsonObject
+        val acceptanceOnly = receipt.status == "accepted" ||
+            ((result?.get("accepted") as? JsonPrimitive)?.booleanOrNull == true &&
+                (result?.get("summary") as? JsonPrimitive)?.contentOrNull.isNullOrBlank())
+        val status = when {
+            acceptanceOnly -> CrossDeviceUnifiedContract.CARD_STATUS_RUNNING
+            receipt.status in setOf("ok", CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED) -> CrossDeviceUnifiedContract.CARD_STATUS_DONE
+            receipt.status in setOf("error", CrossDeviceUnifiedContract.CALL_STATUS_FAILED) -> CrossDeviceUnifiedContract.CARD_STATUS_FAILED
+            else -> return null
+        }
+        val summary = if (acceptanceOnly) "Mac 已接手"
+        else (result?.get("summary") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: receipt.error?.message?.takeIf { it.isNotBlank() && !it.contains("HTTP", ignoreCase = true) }
+            ?: if (status == CrossDeviceUnifiedContract.CARD_STATUS_DONE) "Mac 已完成任务" else "Mac 未能完成任务"
+        return card.copy(
+            title = if (acceptanceOnly) card.title else "Mac 执行结果",
+            status = status,
+            payload = buildJsonObject {
+                put("summary", summary)
+                (result?.get("detailText") as? JsonPrimitive)?.contentOrNull?.let { put("detailText", it) }
             },
         )
     }

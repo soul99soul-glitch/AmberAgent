@@ -64,7 +64,12 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
@@ -401,6 +406,7 @@ class MacGatewayRepository(
 
     private val tokenVault = GatewayTokenVault(secretStore)
     private val pairingMutex: Mutex = root?.pairingMutex ?: Mutex()
+    private val composerMacReceiptMutex = Mutex()
     private val pairRequestMutex: Mutex = root?.pairRequestMutex ?: Mutex()
     private val macTasksMutex = Mutex()
     private val prefix = if (endpointRole == GatewayEndpointRole.MAC) "mac_" else ""
@@ -1759,8 +1765,8 @@ class MacGatewayRepository(
                     ?: receipt.sourceDeviceName?.takeIf { it.isNotBlank() }
                     ?: "其他设备"
                 val statusLabel = when (receipt.status.lowercase()) {
-                    CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED -> "已完成"
-                    CrossDeviceUnifiedContract.CALL_STATUS_PENDING -> "进行中"
+                    CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED, "ok" -> "已完成"
+                    CrossDeviceUnifiedContract.CALL_STATUS_PENDING, "accepted" -> "进行中"
                     else -> "未完成"
                 }
                 add(
@@ -1855,18 +1861,113 @@ class MacGatewayRepository(
     }
 
     /** Returns an online Mac device visible via Amber Cloud capabilities (Phase 2 §3.4). */
-    fun onlineCloudMacDevice(): DeviceCapabilitiesSnapshot? {
+    fun onlineCloudMacDevice(requireTaskConsent: Boolean = false): DeviceCapabilitiesSnapshot? {
         val cloud = slot(GatewayEndpointRole.CLOUD)
         val selfId = cloud.state.value.connection?.deviceId ?: return null
         return cloud.deviceToolLoopState.value.pairedDevices.firstOrNull { device ->
             device.deviceId != selfId &&
                 device.live &&
-                device.platform.trim().lowercase() in setOf("mac", "macos")
+                device.platform.trim().lowercase() in setOf("mac", "macos") &&
+                (!requireTaskConsent || ("mac_run_task" in device.tools && device.consent["mac_run_task"] == true))
         }
     }
 
     /** True when dual-paired users should auto-route Mac actions via Amber Cloud (Phase 2 §3.4). */
-    fun shouldPreferCloudForMac(): Boolean = onlineCloudMacDevice() != null
+    fun shouldPreferCloudForMac(): Boolean = onlineCloudMacDevice(requireTaskConsent = true) != null
+
+    internal suspend fun sendComposerMacTask(
+        mac: DeviceCapabilitiesSnapshot,
+        conversationId: String,
+        parts: List<UIMessagePart>,
+        requestId: String,
+        replyTo: MessageReplyTo?,
+        expectedGeneration: Long,
+    ) {
+        ready.await()
+        val (source, pairingId) = pairingMutex.withLock {
+            requireClientLocked(expectedGeneration) to requireNotNull(state.value.connection).gatewayId
+        }
+        val prepared = CloudDialogueAttachmentUploader.prepare(
+            context, conversationId, parts, this, expectedGeneration, targetDeviceId = mac.deviceId,
+        )
+        val relayIds = prepared.attachments.map {
+            it.relayId ?: throw IllegalArgumentException("当前云端暂不支持向 Mac 发送附件")
+        }
+        val response = createDeviceCall(
+            targetDeviceId = mac.deviceId,
+            request = DeviceCallCreateRequest(
+                tool = "mac_run_task",
+                arguments = buildJsonObject {
+                    put("task", prepared.effectiveText)
+                    if (relayIds.isNotEmpty()) put("inputRelayIds", buildJsonArray {
+                        relayIds.forEach { add(JsonPrimitive(it)) }
+                    })
+                },
+                waitSeconds = 0,
+                conversationId = conversationId,
+            ),
+            expectedGeneration = expectedGeneration,
+        )
+        if (response.callId.isBlank()) throw MacGatewayException.Server("mac_task_not_submitted")
+        val sink = timelineSink.scopedToHost(GatewayEndpointRole.MAC)
+        (sink as? RichCloudDialogueTimelineSink)?.appendLocalUserMessageWithParts(
+            conversationId, prepared.effectiveText, eventId = null, requestId = requestId,
+            replyTo = replyTo, parts = prepared.localParts,
+        ) ?: sink.appendLocalUserMessage(conversationId, prepared.effectiveText, null, requestId)
+        val card = CrossDeviceInboxCardProjector.composerMacTaskCard(
+            cardId = "mac-task:$pairingId:${response.callId}",
+            device = mac,
+            createdAtMs = nowMs(),
+        )
+        sink.upsertCrossDeviceCard(conversationId, card)
+        val initial = CrossDeviceCallReceipt(
+            callId = response.callId, status = response.status, result = response.result, error = response.error,
+        )
+        val receipt = incomingCallReceipts.value.firstOrNull { it.callId == response.callId } ?: initial
+        try {
+            projectComposerMacReceipt(source, receipt)
+        } catch (_: MacGatewayException) {
+            // Submission is already recorded. The next inbox refresh can retry the result.
+            Log.w(TAG, "Could not save the first Mac task receipt")
+        }
+    }
+
+    private suspend fun projectComposerMacReceipt(source: MacGatewayClient, receipt: CrossDeviceCallReceipt): Unit =
+        composerMacReceiptMutex.withLock {
+            if (receipt.callId.isBlank() || client !== source) return
+            val pairingId = state.value.connection?.gatewayId ?: return
+            val sink = timelineSink.scopedToHost(GatewayEndpointRole.MAC)
+            val (conversationId, card) = sink.findCrossDeviceCard("mac-task:$pairingId:${receipt.callId}") ?: return
+            val updated = CrossDeviceInboxCardProjector.applyComposerMacReceipt(card, receipt) ?: return
+            val result = receipt.result as? JsonObject
+            val attachments = (result?.get("attachments") as? JsonArray).orEmpty().mapNotNull { entry ->
+                val fields = entry as? JsonObject ?: return@mapNotNull null
+                val mimeType = (fields["mimeType"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                DialogueAttachmentWire(
+                    mimeType = mimeType,
+                    filename = ((fields["name"] ?: fields["filename"]) as? JsonPrimitive)?.contentOrNull,
+                    relayId = (fields["relayId"] as? JsonPrimitive)?.contentOrNull,
+                    dataBase64 = (fields["dataBase64"] as? JsonPrimitive)?.contentOrNull,
+                )
+            }
+            val localParts = if (updated.status in setOf(CrossDeviceUnifiedContract.CARD_STATUS_DONE, CrossDeviceUnifiedContract.CARD_STATUS_FAILED) &&
+                attachments.isNotEmpty() && filesManager != null
+            ) {
+                receiveCloudDialogueAttachments(source, filesManager, conversationId, pairingId, attachments, allowInline = true)
+            } else emptyList()
+            if (client === source) {
+                val payload = buildJsonObject {
+                    updated.payload.forEach { (key, value) -> put(key, value) }
+                    put("attachments", crossDeviceAttachmentPayload(localParts))
+                    val unavailable = localParts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                    if (unavailable.isNotBlank()) {
+                        val detail = (updated.payload["detailText"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                        put("detailText", listOf(detail, unavailable).filter { it.isNotBlank() }.joinToString("\n"))
+                    }
+                }
+                sink.upsertCrossDeviceCard(conversationId, updated.copy(payload = payload))
+            }
+        }
 
     /**
      * Dispatches a single real-time SSE event received from `GET /v2/events/stream` (Phase 2 §2.2).
@@ -1982,6 +2083,7 @@ class MacGatewayRepository(
                     }
                     rebuildAggregatedWave2Inboxes()
                 }
+                projectComposerMacReceipt(sourceClient, receipt)
             }
 
             CrossDeviceEventType.DIALOGUE_EVENT -> {
@@ -2033,7 +2135,7 @@ class MacGatewayRepository(
                 }.getOrNull() ?: return
                 val conversationId = envelope.conversationId ?: return
                 if (client !== sourceClient || card.kind != CrossDeviceUnifiedContract.CARD_KIND_ORCHESTRATION) return
-                timelineSink.upsertOrchestrationCard(conversationId, card)
+                timelineSink.upsertCrossDeviceCard(conversationId, card)
             }
 
             CrossDeviceEventType.STREAM_RESET -> {
@@ -2126,7 +2228,6 @@ class MacGatewayRepository(
                     pairingMutex.withLock {
                         if (client !== source || (fallbackOnly && isEventStreamConnected())) return null
                         if (response.now > 0L) {
-                            lastInboxSinceMs = if (fullSnapshot) response.now else maxOf(lastInboxSinceMs, response.now)
                             approvalClockOffsetMs = serverNow - now
                             handoffClockOffsetMs = serverNow - now
                         }
@@ -2178,6 +2279,14 @@ class MacGatewayRepository(
                             .sortedByDescending { it.createdAtMs }
                             .take(50)
                         rebuildAggregatedWave2Inboxes()
+                    }
+                    // Publish receipts before projection so a concurrent composer send can find
+                    // its terminal receipt even if the result arrived before its card existed.
+                    response.callReceipts.forEach { projectComposerMacReceipt(source, it) }
+                    pairingMutex.withLock {
+                        if (client === source && response.now > 0L) {
+                            lastInboxSinceMs = if (fullSnapshot) response.now else maxOf(lastInboxSinceMs, response.now)
+                        }
                     }
                     return response.copy(
                         approvals = response.approvals.distinctBy { it.id },

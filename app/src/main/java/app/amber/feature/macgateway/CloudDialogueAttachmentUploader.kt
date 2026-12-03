@@ -11,6 +11,7 @@ import app.amber.feature.workspace.WorkspaceManager
 import java.io.File
 import java.io.IOException
 import java.util.Base64
+import java.security.MessageDigest
 import java.util.UUID
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -73,13 +74,14 @@ object CloudDialogueAttachmentUploader {
         gateway: MacGatewayRepository,
         expectedGeneration: Long? = null,
         workspaceManager: WorkspaceManager? = null,
+        targetDeviceId: String? = null,
     ): PreparedCloudDialoguePayload {
-        gateway.requireCloudDialogueAttachments(conversationId, expectedGeneration)
+        if (targetDeviceId == null) gateway.requireCloudDialogueAttachments(conversationId, expectedGeneration)
         val resolver = SafeMediaSourceResolver(context, workspaceManager)
         return prepareWith(
             parts = parts,
             resolver = { url -> resolver.resolve(url, conversationId) },
-            relayUploader = { request -> gateway.createRelayItem(request, expectedGeneration) },
+            relayUploader = { request -> gateway.createRelayItem(request.copy(targetDeviceId = targetDeviceId), expectedGeneration) },
         )
     }
 
@@ -209,6 +211,7 @@ internal suspend fun receiveCloudDialogueAttachments(
     conversationId: String,
     gatewayId: String?,
     attachments: List<DialogueAttachmentWire>,
+    allowInline: Boolean = false,
 ): List<UIMessagePart> = withContext(Dispatchers.IO) {
     val conversation = Uuid.parse(conversationId)
     val dir = try {
@@ -230,19 +233,24 @@ internal suspend fun receiveCloudDialogueAttachments(
             }
         }
         val unavailable = UIMessagePart.Text("附件已无法下载：$name")
-        if (relayId == null) return@map unavailable
-        val token = UUID.nameUUIDFromBytes("$gatewayId/$relayId".toByteArray(Charsets.UTF_8))
+        val inline = attachment.dataBase64?.takeIf { allowInline && relayId == null }
+        val reference = relayId ?: inline?.let {
+            Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(it.toByteArray()))
+        } ?: return@map unavailable
+        val token = UUID.nameUUIDFromBytes("$gatewayId/$reference".toByteArray(Charsets.UTF_8))
         val destination = File(dir, "${token}_$name")
         if (!destination.isFile) {
-            val detail = try {
-                client.getRelayItem(relayId)
-            } catch (_: MacGatewayException.NotFound) {
-                return@map unavailable
-            } catch (_: MacGatewayException.InvalidResponse) {
-                return@map unavailable
-            }
+            val encoded = if (relayId != null) {
+                try {
+                    client.getRelayItem(relayId).dataBase64
+                } catch (_: MacGatewayException.NotFound) {
+                    return@map unavailable
+                } catch (_: MacGatewayException.InvalidResponse) {
+                    return@map unavailable
+                }
+            } else inline
             val bytes = try {
-                detail.dataBase64?.let { RelayContract.decodeBase64Capped(it) }
+                encoded?.let { RelayContract.decodeBase64Capped(it, if (relayId != null) RelayContract.MAX_DECODED_BYTES else 64 * 1024) }
             } catch (_: IllegalArgumentException) {
                 null
             }
