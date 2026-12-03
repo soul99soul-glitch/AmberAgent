@@ -11,12 +11,15 @@ import { MediaImage } from './MediaImage.ets';
 import { Icon } from './ui/Icon.ets';
 import type {
   CrossDeviceCardAttachment,
+  OrchestrationStep,
+  OrchestrationStepStatus,
   UIMessagePartCrossDeviceCard,
 } from '@amber/chat-domain';
 import {
   readApprovalCardPayload,
   readFileCardPayload,
   readHandoffCardPayload,
+  readOrchestrationCardPayload,
   readResultCardPayload,
   readScreenCardPayload,
 } from '@amber/chat-domain';
@@ -25,6 +28,7 @@ import { APP_STORAGE_XDEV_API_PEEK_SUPPORTED } from '../platform_impl/CrossDevic
 export type CrossDeviceCardActionType =
   | 'peek_again'
   | 'preview_image'
+  | 'play_video'
   | 'open_file'
   | 'send_file_to_agent'
   | 'approve_request'
@@ -94,7 +98,42 @@ const cardKindIconFor = (card: UIMessagePartCrossDeviceCard): string => {
   if (card.kind === 'result') return 'check_circle';
   if (card.kind === 'file') return 'ph_files';
   if (card.kind === 'approval') return 'ph_shield';
+  if (card.kind === 'orchestration') return 'ph_cpu';
   return 'share';
+};
+
+const formatDurationSec = (durationMs: number): string => {
+  if (durationMs <= 0) return '';
+  const secs: number = Math.max(1, Math.round(durationMs / 1000));
+  return `${secs} 秒`;
+};
+
+const isPlayableVideoSource = (ref: string): boolean => {
+  const clean: string = ref.trim();
+  return clean.startsWith('file://') || clean.startsWith('/') || clean.startsWith('http://') || clean.startsWith('https://');
+};
+
+const stepStatusLabel = (status: OrchestrationStepStatus): string => {
+  if (status === 'done') return '完成';
+  if (status === 'running') return '执行中';
+  if (status === 'waiting_approval') return '等你确认';
+  if (status === 'failed') return '失败';
+  if (status === 'skipped') return '已跳过';
+  return '排队中';
+};
+
+const stepStatusFg = (status: OrchestrationStepStatus): string => {
+  if (status === 'done') return SUCCESS_FG;
+  if (status === 'running' || status === 'waiting_approval') return WARNING_FG;
+  if (status === 'failed') return ERROR;
+  return INK3;
+};
+
+const stepStatusBg = (status: OrchestrationStepStatus): string => {
+  if (status === 'done') return SUCCESS_BG;
+  if (status === 'running' || status === 'waiting_approval') return WARNING_BG;
+  if (status === 'failed') return ERROR_BG;
+  return SURFACE2;
 };
 
 @Component
@@ -107,6 +146,8 @@ export struct CrossDeviceCardView {
   onAction: (action: CrossDeviceCardAction) => void = (_a: CrossDeviceCardAction): void => {};
   @State private resultExpanded: boolean = false;
   @State private answerDraft: string = '';
+  @State private playingVideoCardId: string = '';
+  @State private videoPlaybackFailed: boolean = false;
 
   private isBusy(): boolean {
     return this.card !== null && this.busyCardId.length > 0 && this.busyCardId === this.card.cardId;
@@ -175,14 +216,93 @@ export struct CrossDeviceCardView {
     .alignItems(VerticalAlign.Center)
   }
 
+  private screenVisualImageRef(card: UIMessagePartCrossDeviceCard): string {
+    const p = readScreenCardPayload(card);
+    return p.imageRef.length > 0 ? p.imageRef : p.posterRef;
+  }
+
   @Builder
   private ScreenCardBody(card: UIMessagePartCrossDeviceCard): void {
     Column({ space: 10 }) {
-      this.CardHeader(card.sourceDeviceName || '远端设备', card.title || `${card.sourceDeviceName || '远端设备'} 屏幕画面`, card)
-      if (readScreenCardPayload(card).imageRef.length > 0) {
+      this.CardHeader(
+        card.sourceDeviceName || '远端设备',
+        card.title || `${card.sourceDeviceName || '远端设备'} ${readScreenCardPayload(card).videoRef.length > 0 ? '屏幕录制' : '屏幕画面'}`,
+        card,
+      )
+      if (readScreenCardPayload(card).videoRef.length > 0) {
+        if (this.playingVideoCardId === card.cardId
+          && isPlayableVideoSource(readScreenCardPayload(card).videoRef)
+          && !this.videoPlaybackFailed) {
+          Video({
+            src: readScreenCardPayload(card).videoRef,
+            previewUri: readScreenCardPayload(card).posterRef.length > 0
+              ? readScreenCardPayload(card).posterRef : undefined,
+          })
+            .controls(true)
+            .autoPlay(true)
+            .loop(false)
+            .objectFit(ImageFit.Contain)
+            .width('100%')
+            .height(210)
+            .backgroundColor(Color.Black)
+            .borderRadius(12)
+            .onError((): void => {
+              this.videoPlaybackFailed = true;
+              this.playingVideoCardId = '';
+            })
+        } else {
+          Stack({ alignContent: Alignment.Center }) {
+            if (readScreenCardPayload(card).posterRef.length > 0) {
+              MediaImage({
+                url: readScreenCardPayload(card).posterRef,
+                frameWidth: '100%',
+                frameHeight: 200,
+                fit: ImageFit.Contain,
+                radius: 10,
+              })
+            } else {
+              Column()
+                .width('100%').height(168)
+                .backgroundColor(SURFACE2)
+            }
+            Column({ space: 6 }) {
+              Row() {
+                Text('▶')
+                  .fontSize(18).fontColor(ACCENT_INK)
+              }
+              .width(46).height(46).borderRadius(23)
+              .backgroundColor(this.accentColorStore)
+              .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+              Text(this.isBusy() ? '准备播放…' : (formatDurationSec(readScreenCardPayload(card).durationMs).length > 0
+                ? `点击播放 · ${formatDurationSec(readScreenCardPayload(card).durationMs)}`
+                : '点击播放视频'))
+                .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(999).backgroundColor(SURFACE)
+                .border({ width: 0.5, color: LINE })
+            }
+            .alignItems(HorizontalAlign.Center)
+          }
+          .width('100%')
+          .borderRadius(12)
+          .backgroundColor(SURFACE2)
+          .border({ width: 0.5, color: LINE })
+          .clip(true)
+          .onClick((): void => {
+            if (this.isBusy()) return;
+            this.videoPlaybackFailed = false;
+            const ref: string = readScreenCardPayload(card).videoRef;
+            if (isPlayableVideoSource(ref)) {
+              this.playingVideoCardId = card.cardId;
+            } else {
+              this.onAction({ type: 'play_video', card });
+            }
+          })
+        }
+      } else if (this.screenVisualImageRef(card).length > 0) {
         Column() {
           MediaImage({
-            url: readScreenCardPayload(card).imageRef,
+            url: this.screenVisualImageRef(card),
             frameWidth: '100%',
             frameHeight: 200,
             fit: ImageFit.Contain,
@@ -208,9 +328,9 @@ export struct CrossDeviceCardView {
         .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
       }
 
-      if (readScreenCardPayload(card).imageRef.length > 0 || this.apiPeekSupported) {
+      if (this.screenVisualImageRef(card).length > 0 || this.apiPeekSupported) {
         Row({ space: 8 }) {
-          if (readScreenCardPayload(card).imageRef.length > 0) {
+          if (this.screenVisualImageRef(card).length > 0) {
             Text('查看大图')
               .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
               .lineHeight(lineHeightForSize(12.5))
@@ -218,10 +338,10 @@ export struct CrossDeviceCardView {
               .constraintSize({ minHeight: 34 })
               .borderRadius(999).backgroundColor(SURFACE2).border({ width: 0.75, color: LINE })
               .onClick((): void => {
-                this.onAction({ type: 'preview_image', card, imageUrl: readScreenCardPayload(card).imageRef });
+                this.onAction({ type: 'preview_image', card, imageUrl: this.screenVisualImageRef(card) });
               })
           }
-          if (this.apiPeekSupported) {
+          if (this.apiPeekSupported && readScreenCardPayload(card).videoRef.length === 0) {
             Text(this.isBusy() ? '获取中…' : '再看一次')
               .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
               .lineHeight(lineHeightForSize(12.5))
@@ -422,36 +542,12 @@ export struct CrossDeviceCardView {
             }
             .width('100%').alignItems(VerticalAlign.Center)
           }
-        } else if (readApprovalCardPayload(card).requiresLocalApproval
-          || readApprovalCardPayload(card).riskLevel.toUpperCase() === 'L3') {
-          // §4 需要本地决定的操作显示「请到 Mac 上处理」
-          Row({ space: 8 }) {
-            Row({ space: 6 }) {
-              Icon({ name: 'ph_laptop', iconSize: 15, color: ERROR })
-              Text(`请到 ${card.sourceDeviceName === 'Mac' || card.sourceDeviceName.length === 0 ? 'Mac' : card.sourceDeviceName} 上处理`)
-                .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ERROR)
-                .lineHeight(lineHeightForSize(12.5))
-                .layoutWeight(1)
-            }
-            .layoutWeight(1)
-            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-            .borderRadius(10).backgroundColor(ERROR_BG)
-            .alignItems(VerticalAlign.Center)
-
-            Text('拒绝')
-              .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ERROR)
-              .lineHeight(lineHeightForSize(12.5))
-              .padding({ left: 14, right: 14, top: 7, bottom: 7 })
-              .constraintSize({ minHeight: 34 })
-              .borderRadius(999).backgroundColor(SURFACE2).border({ width: 0.75, color: LINE })
-              .onClick((): void => {
-                if (!this.isBusy()) this.onAction({ type: 'deny_request', card });
-              })
-          }
-          .width('100%').alignItems(VerticalAlign.Center)
         } else {
+          // D6 拍板：L2 及 requiresLocalApproval=true 的 Mac 本机 L3 均可在前台通过生物识别直接远程批准
           Row({ space: 8 }) {
             Text(this.isBusy() ? '处理中…' : (readApprovalCardPayload(card).riskLevel.toUpperCase() === 'L2'
+              || readApprovalCardPayload(card).riskLevel.toUpperCase() === 'L3'
+              || readApprovalCardPayload(card).requiresLocalApproval
               || readApprovalCardPayload(card).highRisk ? '验证并批准' : '批准'))
               .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
               .lineHeight(lineHeightForSize(12.5))
@@ -531,6 +627,99 @@ export struct CrossDeviceCardView {
     .width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  @Builder
+  private OrchestrationCardBody(card: UIMessagePartCrossDeviceCard): void {
+    Column({ space: 10 }) {
+      this.CardHeader(
+        `跨设备编排 · 共 ${readOrchestrationCardPayload(card).steps.length} 步`,
+        card.title || '跨设备多步任务',
+        card,
+      )
+      Column({ space: 8 }) {
+        ForEach(readOrchestrationCardPayload(card).steps, (step: OrchestrationStep, idx: number): void => {
+          Row({ space: 10 }) {
+            Row() {
+              Text(`${idx + 1}`)
+                .fontSize(11).fontFamily(FONT_SANS_SEMIBOLD)
+                .fontColor(stepStatusFg(step.status))
+            }
+            .width(22).height(22).borderRadius(11)
+            .backgroundColor(stepStatusBg(step.status))
+            .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+
+            Column({ space: 2 }) {
+              Row({ space: 6 }) {
+                Text(step.title)
+                  .fontSize(13).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                  .lineHeight(lineHeightForSize(13))
+                  .layoutWeight(1)
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(step.targetDeviceName || '远端设备')
+                  .fontSize(11).fontFamily(FONT_SANS_MEDIUM).fontColor(INK3)
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .borderRadius(6).backgroundColor(SURFACE)
+                  .border({ width: 0.5, color: LINE })
+                  .maxLines(1)
+              }
+              .width('100%').alignItems(VerticalAlign.Center)
+
+              if (step.outputSummary !== null && step.outputSummary.length > 0) {
+                Text(step.outputSummary)
+                  .fontSize(12).fontFamily(FONT_SANS).fontColor(INK2)
+                  .lineHeight(17)
+                  .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+            }
+            .layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+            Text(stepStatusLabel(step.status))
+              .fontSize(11).fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(stepStatusFg(step.status))
+              .padding({ left: 7, right: 7, top: 2.5, bottom: 2.5 })
+              .borderRadius(999).backgroundColor(stepStatusBg(step.status))
+              .maxLines(1)
+          }
+          .width('100%')
+          .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+          .borderRadius(12).backgroundColor(SURFACE2).border({ width: 0.5, color: LINE })
+          .alignItems(VerticalAlign.Top)
+        }, (step: OrchestrationStep, idx: number): string => `${card.cardId}-${step.stepId}-${idx}-${step.status}-${step.outputSummary ?? ''}`)
+      }
+      .width('100%')
+
+      if (readOrchestrationCardPayload(card).finalResult !== null) {
+        Column({ space: 8 }) {
+          if ((readOrchestrationCardPayload(card).finalResult?.summary ?? '').length > 0) {
+            Text(readOrchestrationCardPayload(card).finalResult?.summary ?? '')
+              .fontSize(13.5).fontFamily(FONT_SANS).fontColor(INK)
+              .lineHeight(20)
+              .width('100%')
+          }
+          if ((readOrchestrationCardPayload(card).finalResult?.attachments.length ?? 0) > 0) {
+            ForEach(readOrchestrationCardPayload(card).finalResult?.attachments ?? [], (att: CrossDeviceCardAttachment, idx: number): void => {
+              Row({ space: 8 }) {
+                Icon({ name: 'ph_files', iconSize: 15, color: this.accentColorStore })
+                Text(att.name)
+                  .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                  .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Icon({ name: 'chevron_right', iconSize: 14, color: INK4 })
+              }
+              .width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .borderRadius(10).backgroundColor(SURFACE2).border({ width: 0.5, color: LINE })
+              .alignItems(VerticalAlign.Center)
+              .onClick((): void => {
+                this.onAction({ type: 'open_file', card, attachment: att });
+              })
+            }, (att: CrossDeviceCardAttachment, idx: number): string => `${card.cardId}-final-att-${idx}-${att.name}`)
+          }
+        }
+        .width('100%').alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%').alignItems(HorizontalAlign.Start)
+  }
+
   build(): void {
     if (this.card !== null) {
       Column() {
@@ -545,6 +734,8 @@ export struct CrossDeviceCardView {
                 this.FileCardBody(this.card)
               } else if (this.card.kind === 'approval') {
                 this.ApprovalCardBody(this.card)
+              } else if (this.card.kind === 'orchestration') {
+                this.OrchestrationCardBody(this.card)
               } else {
                 this.HandoffCardBody(this.card)
               }

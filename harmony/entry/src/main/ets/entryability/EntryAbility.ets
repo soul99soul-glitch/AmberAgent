@@ -26,10 +26,13 @@ import {
   syncMemoryOnForeground,
 } from '../platform_impl/MemorySync.ets';
 import {
+  refreshCachedOnlineDevices,
   reportHarmonyDeviceContext,
   stopDeviceContextReporting,
   syncPersonalTodosWithCloud,
 } from '../platform_impl/CrossDeviceWave2Runtime.ets';
+import { getCrossDeviceSseRuntime } from '../platform_impl/CrossDeviceSseRuntime.ets';
+import { parseCrossDeviceDeepLink, type CrossDeviceDeepLinkTarget } from '@amber/chat-domain';
 import { setGenerationKeepAliveBackground, disposeGenerationKeepAlive } from '../platform_impl/BackgroundGenerationKeepAlive.ets';
 import { disposeVoiceCallKeepAlive } from '../platform_impl/voice/VoiceCallKeepAlive.ets';
 import { bindVoiceCallRoute, consumeVoiceCallInvite, tryAcceptVoiceCallOnCurrentPage } from '../platform_impl/voice/VoiceCallTools.ets';
@@ -83,6 +86,8 @@ const validatedWantParameter = (value: object | undefined): string => {
 const WANT_ROUTE_SEQ_KEY: string = 'wantRouteSeq';
 const WANT_ROUTE_READY_KEY: string = 'wantRouteReady';
 const WANT_CALL_ROUTE_KEY: string = 'wantVoiceCallRoute';
+export const WANT_XDEV_DEEPLINK_KEY: string = 'wantCrossDeviceDeepLink';
+export const WANT_XDEV_DEEPLINK_SEQ_KEY: string = 'wantCrossDeviceDeepLinkSeq';
 let wantRouteInFlight: boolean = false;
 let wantRouteRouter: Router | null = null;
 
@@ -90,6 +95,22 @@ const clearPendingWantRoute = (): void => {
   AppStorage.setOrCreate<string>('wantConversationId', '');
   AppStorage.setOrCreate<string>(WANT_CALL_ROUTE_KEY, '');
   AppStorage.setOrCreate<number>(WANT_ROUTE_SEQ_KEY, 0);
+};
+
+export const publishCrossDeviceDeepLink = (target: CrossDeviceDeepLinkTarget): void => {
+  AppStorage.setOrCreate<string>(WANT_XDEV_DEEPLINK_KEY, JSON.stringify(target));
+  AppStorage.setOrCreate<number>(
+    WANT_XDEV_DEEPLINK_SEQ_KEY,
+    (AppStorage.get<number>(WANT_XDEV_DEEPLINK_SEQ_KEY) ?? 0) + 1,
+  );
+  if (target.conversationId !== undefined && target.conversationId.length > 0) {
+    publishWantRoute(target.conversationId);
+    return;
+  }
+  const routeRouter: Router | null = wantRouteRouter;
+  if (routeRouter !== null && (AppStorage.get<boolean>(WANT_ROUTE_READY_KEY) ?? false)) {
+    routeRouter.pushUrl({ url: 'pages/ChatPage', params: { crossDeviceDeepLink: target.kind } }).catch((): void => {});
+  }
 };
 
 // 消费 AppStorage 里的待处理深链。ready 前 / 无 pending / 跳转在途 → 空操作。
@@ -175,6 +196,7 @@ export default class EntryAbility extends UIAbility {
         syncPersonalTodosWithCloud(getChatKvStore()).catch((): void => {});
         if (AppStorage.get<boolean>('appBackgrounded') !== true) {
           reportHarmonyDeviceContext('active').catch((): void => {});
+          getCrossDeviceSseRuntime().onNetworkRecovered(getChatKvStore());
         }
       });
       netCon.register((error: BusinessError): void => {
@@ -268,9 +290,75 @@ export default class EntryAbility extends UIAbility {
   }
 
   private routeFromWant(want: Want): void {
-    // 从 want.parameters 提取内容目标的稳定 id；无效/超长参数忽略。
+    // §2.3 支持 HMS 推送点击携带的 deepLink / clickAction.data JSON（审批 / 接力 / 文件 / 云对话 / 主动提醒）
+    const rawUri: string = typeof want.uri === 'string' ? want.uri.trim() : '';
+    if (rawUri.startsWith('amber://')) {
+      const target: CrossDeviceDeepLinkTarget | null = parseCrossDeviceDeepLink(rawUri);
+      if (target !== null) {
+        publishCrossDeviceDeepLink(target);
+        return;
+      }
+    }
     const params = want.parameters;
     if (params === undefined || params === null) return;
+    const rawDeepLink: string = validatedWantParameter(params['deepLink'])
+      || validatedWantParameter(params['deep_link'])
+      || validatedWantParameter(params['data']);
+    if (rawDeepLink.length > 0) {
+      const target: CrossDeviceDeepLinkTarget | null = parseCrossDeviceDeepLink(rawDeepLink);
+      if (target !== null) {
+        publishCrossDeviceDeepLink(target);
+        return;
+      }
+    }
+    const hmsType: string = validatedWantParameter(params['type']).toLowerCase();
+    const hmsApprovalId: string = validatedWantParameter(params['approvalId']) || validatedWantParameter(params['approval_id']);
+    const hmsHandoffId: string = validatedWantParameter(params['handoffId']) || validatedWantParameter(params['handoff_id']);
+    const hmsRelayId: string = validatedWantParameter(params['relayId']) || validatedWantParameter(params['relay_id']);
+    const hmsSignalId: string = validatedWantParameter(params['signalId']) || validatedWantParameter(params['signal_id']);
+    const hmsWorkItemId: string = validatedWantParameter(params['workItemId']) || validatedWantParameter(params['work_item_id']);
+    const convParam: string = validatedWantParameter(params['conversationId']) || validatedWantParameter(params['conversation_id']);
+    if (hmsApprovalId.length > 0 || hmsType === 'approval') {
+      publishCrossDeviceDeepLink({
+        kind: 'approval',
+        id: hmsApprovalId.length > 0 ? hmsApprovalId : undefined,
+        conversationId: convParam.length > 0 ? convParam : undefined,
+      });
+      return;
+    }
+    if (hmsHandoffId.length > 0 || hmsType === 'handoff') {
+      publishCrossDeviceDeepLink({
+        kind: 'handoff',
+        id: hmsHandoffId.length > 0 ? hmsHandoffId : undefined,
+        handoffKind: validatedWantParameter(params['handoffKind']) || undefined,
+        conversationId: convParam.length > 0 ? convParam : undefined,
+      });
+      return;
+    }
+    if (hmsRelayId.length > 0 || hmsType === 'relay') {
+      publishCrossDeviceDeepLink({
+        kind: 'relay',
+        id: hmsRelayId.length > 0 ? hmsRelayId : undefined,
+        conversationId: convParam.length > 0 ? convParam : undefined,
+      });
+      return;
+    }
+    if (hmsType === 'cloud_reply' || hmsType === 'cloud-dialogue' || hmsWorkItemId.length > 0) {
+      publishCrossDeviceDeepLink({
+        kind: 'cloud_dialogue',
+        workItemId: hmsWorkItemId.length > 0 ? hmsWorkItemId : undefined,
+        conversationId: convParam.length > 0 ? convParam : undefined,
+      });
+      return;
+    }
+    if (hmsSignalId.length > 0 || hmsType === 'proactive') {
+      publishCrossDeviceDeepLink({
+        kind: 'proactive',
+        id: hmsSignalId.length > 0 ? hmsSignalId : undefined,
+        conversationId: convParam.length > 0 ? convParam : undefined,
+      });
+      return;
+    }
     // R23:校验后在统一待处理槽落参并触发派发(ready 前只挂起,冷启动由
     // 根页 onPageShow 补跳;前台任意栈顶由 onNewWant 立即派发)。
     const conversationId: string = validatedWantParameter(params['conversationId']);
@@ -445,7 +533,9 @@ export default class EntryAbility extends UIAbility {
       syncMemoryOnForeground();
       syncPersonalTodosWithCloud(getChatKvStore()).catch((): void => {});
       reportHarmonyDeviceContext('active').catch((): void => {});
+      refreshCachedOnlineDevices(getChatKvStore()).catch((): void => {});
       getDeviceToolMailboxRuntime().onForeground();
+      getCrossDeviceSseRuntime().onForeground(getChatKvStore());
     }
     // 后台生成保活对称释放(回到前台即不需要长时任务;desired 先行再串行停止)
     setGenerationKeepAliveBackground(this.context, false).catch((): void => {});
@@ -456,6 +546,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<boolean>('appBackgrounded', true);
     if (getProductKind() === 'agent') {
       getMemoryTopicCoordinator().background();
+      getCrossDeviceSseRuntime().onBackground();
       getDeviceToolMailboxRuntime().onBackground();
       reportHarmonyDeviceContext('background').catch((): void => {});
       cancelNativePluginJsSessions();
@@ -475,6 +566,7 @@ export default class EntryAbility extends UIAbility {
     this.stopSoulNetworkMonitor();
     stopDeviceContextReporting();
     this.motionPreferences.stop();
+    getCrossDeviceSseRuntime().onDestroy();
     getDeviceToolMailboxRuntime().onDestroy();
     disposeVoiceCallKeepAlive(this.context).catch((): void => {});
     disposeGenerationKeepAlive(this.context).catch((): void => {});

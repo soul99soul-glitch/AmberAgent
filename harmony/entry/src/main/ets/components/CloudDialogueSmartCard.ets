@@ -48,7 +48,8 @@ export const parseReadonlyDiffLines = (diffPreview: string): CloudDiffLineItem[]
 };
 
 export const shouldHideRemoteApproveButton = (card: CloudDialogueCardModel): boolean => {
-  return isRemoteApprovalForbidden(card.riskLevel, card.requiresLocalApproval, card.riskLevel === 'L3', false);
+  // D6 拍板：前台解锁 + 生物识别通过时允许远程批准 L2/L3，仅服务端明确 403 锁定时隐藏批准按钮
+  return isRemoteApprovalForbidden(card.riskLevel, false, false, card.remoteBlockedBy403 === true);
 };
 
 @Component

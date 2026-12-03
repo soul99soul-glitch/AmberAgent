@@ -304,6 +304,7 @@ class DeviceToolMailboxRuntimeController {
   private boundGatewayKey: string = '';
   private consent: DeviceToolConsentState = defaultDeviceToolConsent();
   private startedForeground: boolean = false;
+  private sseManaged: boolean = false;
   private unsupportedGatewayKey: string = '';
   private refreshTail: Promise<void> = Promise.resolve();
   private consentLoaded: boolean = false;
@@ -343,10 +344,6 @@ class DeviceToolMailboxRuntimeController {
     if (this.runner === null) {
       this.runner = this.createRunner(store, cloudConn, nextKey);
       this.boundGatewayKey = nextKey;
-      if (hasAnyDeviceToolConsentEnabled(this.consent)) {
-        this.runner.start();
-        return;
-      }
     }
     const runner: DeviceToolMailboxRunner = this.runner;
     try {
@@ -364,8 +361,33 @@ class DeviceToolMailboxRuntimeController {
       }
       hilog.warn(DOMAIN, TAG, 'syncCapabilities failed: %{public}s', (e as Error).message);
     }
-    if (this.startedForeground && hasAnyDeviceToolConsentEnabled(this.consent)) runner.start();
+    // §2.2 SSE 在线时由 /v2/events/stream 推送 device_call.queued，不再同时挂两条长连接
+    if (this.startedForeground && !this.sseManaged && hasAnyDeviceToolConsentEnabled(this.consent)) runner.start();
     else runner.stop();
+  }
+
+  setSseManaged(managed: boolean): void {
+    if (this.sseManaged === managed) return;
+    this.sseManaged = managed;
+    if (managed) {
+      this.runner?.stop();
+    } else if (this.startedForeground && hasAnyDeviceToolConsentEnabled(this.consent)) {
+      this.refreshAndSync().catch((): void => {});
+    }
+  }
+
+  async handleIncomingSseCall(item: DeviceCallPollItem): Promise<void> {
+    if (!this.startedForeground) return;
+    if (this.runner === null) {
+      await this.refreshAndSync();
+    }
+    const runner: DeviceToolMailboxRunner | null = this.runner;
+    if (runner === null) return;
+    try {
+      await runner.handleCall(item);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'SSE device_call handle failed: %{public}s', (e as Error).message);
+    }
   }
 
   private createRunner(store: KeyValueStore, cloudConn: MacGatewayConnection, key: string): DeviceToolMailboxRunner {

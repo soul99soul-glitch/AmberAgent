@@ -258,7 +258,15 @@ export class CrossDeviceInboxDeduper {
 
 // ── 404 兼容降级状态模型（云端旧版本返回 404 时隐藏对应按钮、不报错） ──
 
-export type CrossDeviceApiFeature = 'inbox' | 'deviceCalls' | 'screenPeek' | 'handoff' | 'relay';
+export type CrossDeviceApiFeature =
+  | 'inbox'
+  | 'deviceCalls'
+  | 'screenPeek'
+  | 'handoff'
+  | 'relay'
+  | 'sse'
+  | 'lanTicket'
+  | 'screenRecord';
 
 export interface CrossDeviceApiSupportState {
   inbox: boolean;
@@ -266,6 +274,9 @@ export interface CrossDeviceApiSupportState {
   screenPeek: boolean;
   handoff: boolean;
   relay: boolean;
+  sse: boolean;
+  lanTicket: boolean;
+  screenRecord: boolean;
 }
 
 export const defaultCrossDeviceApiSupport = (): CrossDeviceApiSupportState => ({
@@ -274,6 +285,9 @@ export const defaultCrossDeviceApiSupport = (): CrossDeviceApiSupportState => ({
   screenPeek: true,
   handoff: true,
   relay: true,
+  sse: true,
+  lanTicket: true,
+  screenRecord: true,
 });
 
 export const isCrossDeviceEndpointUnsupportedStatus = (statusCode: number): boolean =>
@@ -288,6 +302,9 @@ export const markCrossDeviceFeatureUnsupported = (
   screenPeek: feature === 'screenPeek' ? false : state.screenPeek,
   handoff: feature === 'handoff' ? false : state.handoff,
   relay: feature === 'relay' ? false : state.relay,
+  sse: feature === 'sse' ? false : state.sse,
+  lanTicket: feature === 'lanTicket' ? false : state.lanTicket,
+  screenRecord: feature === 'screenRecord' ? false : state.screenRecord,
 });
 
 // ── 设备能力判断与人话展示 ──
@@ -306,6 +323,20 @@ export const deviceSupportsScreenPeek = (
   return false;
 };
 
+export const deviceSupportsScreenRecord = (
+  capabilities: ReadonlyArray<string>,
+  apiSupport: CrossDeviceApiSupportState,
+): boolean => {
+  if (!apiSupport.screenRecord || !apiSupport.deviceCalls) return false;
+  for (let i: number = 0; i < capabilities.length; i++) {
+    const cap: string = capabilities[i].trim();
+    if (cap === 'screen.record') {
+      return true;
+    }
+  }
+  return false;
+};
+
 export const deviceSupportsSendFile = (apiSupport: CrossDeviceApiSupportState): boolean =>
   apiSupport.relay;
 
@@ -318,8 +349,10 @@ export const humanCapabilityLabel = (capability: string): string => {
   if (clean === 'device_clipboard_read' || clean === 'device_clipboard_write') return '跨端剪贴板';
   if (clean === 'device_media_search' || clean === 'device_media_latest' || clean === 'device_media_read') return 'Amber 图片';
   if (clean === 'screen.snapshot' || clean === 'android_virtual_screen_screenshot') return '查看屏幕';
+  if (clean === 'screen.record') return '录制屏幕';
   if (clean === 'android_virtual_screen_run') return '虚拟屏操作';
   if (clean === 'mac_run_task') return '执行电脑任务';
+  if (clean === 'mac_schedule_control') return '定时任务管理';
   if (clean === 'mac_open_url') return '打开网页';
   return '其他能力';
 };

@@ -90,6 +90,10 @@ import type {
   RawCrossDeviceCallResponse,
   CrossDeviceInboxResponse,
   RawCrossDeviceInboxResponse,
+  CrossDeviceSseEnvelope,
+  LanTicketRequest,
+  LanTicketResponse,
+  RawLanTicketResponse,
 } from '@amber/chat-domain';
 import {
   normalizePendingApproval,
@@ -144,6 +148,11 @@ import {
   serializeHandoffWirePayload,
   normalizeCrossDeviceCallResponse,
   normalizeCrossDeviceInboxResponse,
+  isCrossDeviceEndpointUnsupportedStatus,
+  CrossDeviceSseParser,
+  normalizeLanTicketResponse,
+  buildLanTicketHeaderValue,
+  LAN_CONNECT_TIMEOUT_MS,
 } from '@amber/chat-domain';
 
 export {
@@ -536,6 +545,21 @@ const readResponseHeaderCaseInsensitive = (
   return undefined;
 };
 
+export interface CrossDeviceEventStreamOptions {
+  afterSeq?: number;
+  topics?: string[];
+  deviceState?: 'active' | 'background';
+  onConnected?: () => void;
+  onActivity?: () => void;
+  onEvent: (envelope: CrossDeviceSseEnvelope) => void;
+  onError: (err: Error | MacGatewayError) => void;
+  onClose?: () => void;
+}
+
+export interface CrossDeviceEventStreamHandle {
+  close: () => void;
+}
+
 export class MacGatewayClient implements CloudDialogueClientLike {
   private addrs: string[];
   private port: number;
@@ -598,13 +622,38 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     await this.send('POST', `/v1/tasks/${encodeURIComponent(key)}/monitor`, JSON.stringify(body));
   }
 
-  async registerPushToken(pushToken: string): Promise<void> {
-    const body: Record<string, string> = { 'token': pushToken, 'platform': 'harmony' };
+  async registerPushToken(pushToken: string, appId?: string): Promise<void> {
+    const body: Record<string, string> = {
+      'token': pushToken,
+      'platform': 'harmony',
+      'provider': 'hms',
+    };
+    if (appId !== undefined && appId.trim().length > 0) {
+      body['appId'] = appId.trim();
+    }
     await this.send('POST', '/v1/push-token', JSON.stringify(body));
   }
 
+  async unregisterPushToken(): Promise<void> {
+    try {
+      await this.send('DELETE', '/v1/push-token', undefined);
+    } catch (e) {
+      if (e instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(e.statusCode)) {
+        return;
+      }
+      throw e instanceof Error ? e : new Error(String(e));
+    }
+  }
+
   async testPush(): Promise<void> {
-    await this.send('POST', '/v1/test-push', '{}');
+    try {
+      await this.send('POST', '/v1/test-push', '{}');
+    } catch (e) {
+      if (e instanceof MacGatewayError && (e.statusCode === 503 || e.errorCode === 'push_provider_not_configured')) {
+        throw new MacGatewayError('server', '云端尚未配置该平台推送凭据', 503, 'push_provider_not_configured');
+      }
+      throw e instanceof Error ? e : new Error(String(e));
+    }
   }
 
   async unpair(): Promise<void> {
@@ -1159,17 +1208,24 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   }
 
   async resolveApproval(
-    id: string, req: ApprovalResolveRequest, byVoice: boolean = false, canSend?: () => Promise<boolean>,
+    id: string,
+    req: ApprovalResolveRequest,
+    byVoice: boolean = false,
+    canSend?: () => Promise<boolean>,
+    trustContext?: MacDecisionTrustContext,
   ): Promise<ApprovalResolveResponse> {
     const cleanId: string = id.trim();
     if (cleanId.length === 0) {
       throw new MacGatewayError('server', 'invalid_approval_id', 400, 'invalid_request');
     }
+    const headers: Record<string, string> = trustContext !== undefined
+      ? buildMacDecisionTrustHeaders(trustContext)
+      : { 'X-Amber-Surface': byVoice ? 'voice' : 'app' };
     const response: SendResponse = await this.sendWithResponse(
       'POST',
       `/v2/approvals/${encodeURIComponent(cleanId)}/resolve`,
       JSON.stringify(req),
-      { 'X-Amber-Surface': byVoice ? 'voice' : 'app' },
+      headers,
       canSend,
     );
     const parsed: RawApprovalResolveResponse = this.parseJson<RawApprovalResolveResponse>(response.text);
@@ -1371,6 +1427,307 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     }
     const parsed: RawCrossDeviceInboxResponse = this.parseJson<RawCrossDeviceInboxResponse>(text);
     return normalizeCrossDeviceInboxResponse(parsed, slot);
+  }
+
+  // ── 二期 B：SSE 实时事件流 (GET /v2/events/stream，复用 SPKI pinning) ──
+
+  openEventStream(options: CrossDeviceEventStreamOptions): CrossDeviceEventStreamHandle {
+    let closed: boolean = false;
+    let activeSession: rcp.Session | null = null;
+    const close = (): void => {
+      if (closed) return;
+      closed = true;
+      const sess: rcp.Session | null = activeSession;
+      activeSession = null;
+      if (sess !== null) {
+        try { sess.cancel(); } catch (_e) {}
+        try { sess.close(); } catch (_e) {}
+      }
+    };
+
+    const run = async (): Promise<void> => {
+      const queryParts: string[] = [];
+      if (options.afterSeq !== undefined && Number.isFinite(options.afterSeq) && options.afterSeq > 0) {
+        queryParts.push(`after=${Math.floor(options.afterSeq)}`);
+      }
+      if (options.topics !== undefined && options.topics.length > 0) {
+        queryParts.push(`topics=${encodeURIComponent(options.topics.join(','))}`);
+      }
+      queryParts.push(`deviceState=${options.deviceState ?? 'active'}`);
+      const path: string = `/v2/events/stream?${queryParts.join('&')}`;
+      const headers: rcp.RequestHeaders = {
+        'accept': 'text/event-stream',
+        'cache-control': 'no-cache',
+      };
+      if (this.token !== null) headers['authorization'] = `Bearer ${this.token}`;
+      if (options.afterSeq !== undefined && Number.isFinite(options.afterSeq) && options.afterSeq > 0) {
+        headers['last-event-id'] = `${Math.floor(options.afterSeq)}`;
+      }
+      const pin: rcp.CertificatePinning = {
+        kind: 'public-key',
+        publicKeyHash: this.fingerprint,
+        hashAlgorithm: 'SHA-256',
+      };
+
+      let sawPinMismatch: boolean = false;
+      for (const address of this.ordered()) {
+        if (closed) return;
+        const host: string = address.indexOf(':') >= 0 ? `[${address}]` : address;
+        const decoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+        let connectedNotified: boolean = false;
+        let headerErrorStatus: number = 0;
+        const parser: CrossDeviceSseParser = new CrossDeviceSseParser({
+          onEnvelope: (env: CrossDeviceSseEnvelope): void => {
+            if (!closed) options.onEvent(env);
+          },
+          onPing: (): void => {
+            if (!closed) options.onActivity?.();
+          },
+        });
+        const eventsHandler: rcp.HttpEventsHandler = {
+          onHeaderReceive: (respHeaders: rcp.ResponseHeaders): void => {
+            if (closed) return;
+            options.onActivity?.();
+            const rawCt: string | string[] | undefined = readResponseHeaderCaseInsensitive(
+              respHeaders as Record<string, string | string[] | undefined>,
+              'content-type',
+            );
+            const ctStr: string = Array.isArray(rawCt) ? (rawCt[0] ?? '') : (rawCt ?? '');
+            if (ctStr.toLowerCase().indexOf('text/event-stream') >= 0 && !connectedNotified) {
+              connectedNotified = true;
+              this.preferred = address;
+              options.onConnected?.();
+            }
+          },
+          onDataReceive: (incomingData: ArrayBuffer): number => {
+            if (closed || headerErrorStatus >= 400) return incomingData.byteLength;
+            options.onActivity?.();
+            if (!connectedNotified) {
+              connectedNotified = true;
+              this.preferred = address;
+              options.onConnected?.();
+            }
+            const chunkText: string = decoder.decodeToString(new Uint8Array(incomingData), { stream: true });
+            parser.feed(chunkText);
+            return incomingData.byteLength;
+          },
+          onDataEnd: (): void => {
+            if (!closed) {
+              const tail: string = decoder.decodeToString(new Uint8Array(0), { stream: false });
+              if (tail.length > 0) parser.feed(tail);
+              parser.flush();
+            }
+          },
+          onCanceled: (): void => {},
+        };
+        const config: rcp.Configuration = {
+          security: { remoteValidation: 'skip', certificatePinning: pin },
+          transfer: { autoRedirect: false, timeout: { connectMs: 8000, transferMs: 0 } },
+          tracing: { httpEventsHandler: eventsHandler },
+        };
+        const session: rcp.Session = rcp.createSession();
+        activeSession = session;
+        try {
+          const response: rcp.Response = await session.fetch(
+            new rcp.Request(`https://${host}:${this.port}${path}`, 'GET', headers, undefined, undefined, undefined, config),
+          );
+          if (closed) return;
+          headerErrorStatus = response.statusCode;
+          if (response.statusCode === 401) {
+            options.onError(new MacGatewayError('unauthorized', 'unauthorized', 401, 'unauthorized'));
+            return;
+          }
+          if (isCrossDeviceEndpointUnsupportedStatus(response.statusCode)) {
+            options.onError(new MacGatewayError('server', 'sse_unsupported', response.statusCode, 'unsupported'));
+            return;
+          }
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            options.onError(new MacGatewayError('server', `sse_status_${response.statusCode}`, response.statusCode));
+            return;
+          }
+          options.onClose?.();
+          return;
+        } catch (e) {
+          if (closed) return;
+          const err: BusinessError = e as BusinessError;
+          if (err.code === PIN_MISMATCH_CODE) sawPinMismatch = true;
+          if (connectedNotified) {
+            options.onClose?.();
+            return;
+          }
+          continue;
+        } finally {
+          if (activeSession === session) activeSession = null;
+          try { session.close(); } catch (_e) {}
+        }
+      }
+      if (!closed) {
+        options.onError(sawPinMismatch
+          ? new MacGatewayError('certificate', 'certificate mismatch')
+          : new MacGatewayError('unreachable', 'unreachable'));
+      }
+    };
+
+    run().catch((e: Error): void => {
+      if (!closed) options.onError(e);
+    });
+    return { close };
+  }
+
+  // ── 二期 C §3.3：局域网直连加速票据与数据面传输（1.5s 超时自动回退云端） ──
+
+  async issueLanTicket(targetDeviceId: string, req: LanTicketRequest): Promise<LanTicketResponse> {
+    const cleanId: string = targetDeviceId.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', '缺少目标设备', 400, 'invalid_request');
+    }
+    const text: string = await this.send(
+      'POST',
+      `/v2/devices/${encodeURIComponent(cleanId)}/lan-ticket`,
+      JSON.stringify(req),
+    );
+    const parsed: RawLanTicketResponse = this.parseJson<RawLanTicketResponse>(text);
+    const normalized: LanTicketResponse | null = normalizeLanTicketResponse(parsed);
+    if (normalized === null) {
+      throw new MacGatewayError('invalid', 'invalid lan ticket response');
+    }
+    return normalized;
+  }
+
+  async lanUploadFile(
+    ticket: LanTicketResponse,
+    bytes: Uint8Array,
+    mimeType: string,
+    filename: string,
+  ): Promise<boolean> {
+    if (!ticket.lanAccel.enabled || Date.now() >= ticket.expiresAtMs) return false;
+    const pin: rcp.CertificatePinning = {
+      kind: 'public-key',
+      publicKeyHash: ticket.lanAccel.spkiFingerprint,
+      hashAlgorithm: 'SHA-256',
+    };
+    const config: rcp.Configuration = {
+      security: { remoteValidation: 'skip', certificatePinning: pin },
+      transfer: { autoRedirect: false, timeout: { connectMs: LAN_CONNECT_TIMEOUT_MS, transferMs: 25000 } },
+    };
+    const headers: rcp.RequestHeaders = {
+      'x-amber-lan-ticket': buildLanTicketHeaderValue(ticket.ticketId, ticket.secret),
+      'content-type': mimeType || 'application/octet-stream',
+      'x-amber-filename': encodeURIComponent(filename),
+    };
+    const ab: ArrayBuffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer as ArrayBuffer
+      : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    for (const addr of ticket.lanAccel.addresses) {
+      const host: string = addr.indexOf(':') >= 0 ? `[${addr}]` : addr;
+      const session: rcp.Session = rcp.createSession();
+      try {
+        const resp: rcp.Response = await session.fetch(
+          new rcp.Request(
+            `https://${host}:${ticket.lanAccel.port}/lan/v1/transfers/${encodeURIComponent(ticket.ticketId)}`,
+            'PUT',
+            headers,
+            ab,
+            undefined,
+            undefined,
+            config,
+          ),
+        );
+        if (resp.statusCode >= 200 && resp.statusCode < 300) return true;
+        if (resp.statusCode === 401 || resp.statusCode === 410) return false;
+      } catch (_e) {
+        continue;
+      } finally {
+        try { session.close(); } catch (_e) {}
+      }
+    }
+    return false;
+  }
+
+  async lanDownloadFile(ticket: LanTicketResponse): Promise<Uint8Array | null> {
+    if (!ticket.lanAccel.enabled || Date.now() >= ticket.expiresAtMs) return null;
+    const pin: rcp.CertificatePinning = {
+      kind: 'public-key',
+      publicKeyHash: ticket.lanAccel.spkiFingerprint,
+      hashAlgorithm: 'SHA-256',
+    };
+    const config: rcp.Configuration = {
+      security: { remoteValidation: 'skip', certificatePinning: pin },
+      transfer: { autoRedirect: false, timeout: { connectMs: LAN_CONNECT_TIMEOUT_MS, transferMs: 25000 } },
+    };
+    const headers: rcp.RequestHeaders = {
+      'x-amber-lan-ticket': buildLanTicketHeaderValue(ticket.ticketId, ticket.secret),
+    };
+    for (const addr of ticket.lanAccel.addresses) {
+      const host: string = addr.indexOf(':') >= 0 ? `[${addr}]` : addr;
+      const session: rcp.Session = rcp.createSession();
+      try {
+        const resp: rcp.Response = await session.fetch(
+          new rcp.Request(
+            `https://${host}:${ticket.lanAccel.port}/lan/v1/transfers/${encodeURIComponent(ticket.ticketId)}`,
+            'GET',
+            headers,
+            undefined,
+            undefined,
+            undefined,
+            config,
+          ),
+        );
+        if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.body !== undefined && resp.body.byteLength > 0) {
+          return new Uint8Array(resp.body);
+        }
+        if (resp.statusCode === 401 || resp.statusCode === 410) return null;
+      } catch (_e) {
+        continue;
+      } finally {
+        try { session.close(); } catch (_e) {}
+      }
+    }
+    return null;
+  }
+
+  async lanScreenPeek(ticket: LanTicketResponse, maxEdgePx: number = 1280): Promise<Uint8Array | null> {
+    if (!ticket.lanAccel.enabled || Date.now() >= ticket.expiresAtMs) return null;
+    const pin: rcp.CertificatePinning = {
+      kind: 'public-key',
+      publicKeyHash: ticket.lanAccel.spkiFingerprint,
+      hashAlgorithm: 'SHA-256',
+    };
+    const config: rcp.Configuration = {
+      security: { remoteValidation: 'skip', certificatePinning: pin },
+      transfer: { autoRedirect: false, timeout: { connectMs: LAN_CONNECT_TIMEOUT_MS, transferMs: 5000 } },
+    };
+    const headers: rcp.RequestHeaders = {
+      'x-amber-lan-ticket': buildLanTicketHeaderValue(ticket.ticketId, ticket.secret),
+      'accept': 'image/jpeg',
+    };
+    const edge: number = Math.max(320, Math.min(2048, Math.floor(maxEdgePx)));
+    for (const addr of ticket.lanAccel.addresses) {
+      const host: string = addr.indexOf(':') >= 0 ? `[${addr}]` : addr;
+      const session: rcp.Session = rcp.createSession();
+      try {
+        const resp: rcp.Response = await session.fetch(
+          new rcp.Request(
+            `https://${host}:${ticket.lanAccel.port}/lan/v1/screen/${encodeURIComponent(ticket.ticketId)}?maxEdgePx=${edge}`,
+            'GET',
+            headers,
+            undefined,
+            undefined,
+            undefined,
+            config,
+          ),
+        );
+        if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.body !== undefined && resp.body.byteLength > 0) {
+          return new Uint8Array(resp.body);
+        }
+        if (resp.statusCode === 401 || resp.statusCode === 410) return null;
+      } catch (_e) {
+        continue;
+      } finally {
+        try { session.close(); } catch (_e) {}
+      }
+    }
+    return null;
   }
 
   private parseJson<T>(raw: string): T {
@@ -1700,18 +2057,29 @@ export const pairMacGateway = async (
   return await pairGatewayForSlot(p, kv, explicitSlot);
 };
 
-/** 需 AGC 开通推送服务并在 module.json5 配置 client_id,否则 getToken 报 1000900010 */
-export const uploadMacGatewayPushToken = async (c: MacGatewayConnection): Promise<void> => {
+/** 需 AGC 开通推送服务并在 module.json5 配置 client_id；缺失时静默跳过，绝不崩溃或报错 */
+export const uploadMacGatewayPushToken = async (c: MacGatewayConnection): Promise<boolean> => {
   let pushToken: string;
   try {
     pushToken = await pushService.getToken();
   } catch (e) {
     const err: BusinessError = e as BusinessError;
-    throw new MacGatewayError('server', err.code === PUSH_NOT_CONFIGURED_CODE
-      ? '此安装包未开通华为推送（需在 AppGallery Connect 开通推送服务并配置 client_id），暂时无法接收推送'
-      : `无法获取华为推送 Token：${err.message}`);
+    if (err.code === PUSH_NOT_CONFIGURED_CODE) {
+      hilog.info(DOMAIN, TAG, 'HMS push client_id not configured — skipping token registration');
+      return false;
+    }
+    hilog.warn(DOMAIN, TAG, 'HMS getToken unavailable (code=%{public}d): %{public}s', err.code ?? 0, err.message ?? '');
+    return false;
   }
-  await MacGatewayClient.of(c).registerPushToken(pushToken);
+  if (typeof pushToken !== 'string' || pushToken.trim().length === 0) {
+    return false;
+  }
+  await MacGatewayClient.of(c).registerPushToken(pushToken.trim());
+  return true;
+};
+
+export const unregisterMacGatewayPushToken = async (c: MacGatewayConnection): Promise<void> => {
+  await MacGatewayClient.of(c).unregisterPushToken();
 };
 
 /** 启动时补报(Push Token 可能因重装等变化);未配对或失败均静默 */

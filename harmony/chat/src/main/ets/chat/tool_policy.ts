@@ -217,7 +217,7 @@ export const toolCategory = (name: string): string => {
   if (name.startsWith('zhihu_')) return 'webmount_zhihu';
   if (name.startsWith('screen_') || name === 'vlm_task') return 'screen';
   if (['amber_drop_send', 'amber_drop_inbox', 'cross_device_list',
-    'device_list', 'device_call', 'device_screen_snapshot', 'device_send_file',
+    'device_list', 'device_call', 'device_screen_snapshot', 'device_screen_record', 'device_send_file',
     'handoff_to_device', 'delegate_to', 'relay_send_file', 'relay_receive_item',
     'device_status', 'device_clipboard_read', 'device_clipboard_write',
     'device_media_search', 'device_media_latest', 'device_media_read'].includes(name)) return 'cross_device';
@@ -357,7 +357,7 @@ export const toolRiskProfile = (name: string): RiskProfile => {
     || name === 'device_media_read' || name === 'soul_preview') {
     return { risk: 'normal', explicit: true };
   }
-  if (['amber_drop_send', 'device_screen_snapshot', 'device_send_file', 'relay_send_file',
+  if (['amber_drop_send', 'device_screen_snapshot', 'device_screen_record', 'device_send_file', 'relay_send_file',
     'device_clipboard_read', 'device_clipboard_write'].includes(name)) {
     return { risk: 'sensitive', explicit: true };
   }
@@ -792,7 +792,7 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     needsApproval = !readOnly;
     autoApprovable = true;
     concurrencySafe = readOnly;
-  } else if (name === 'device_screen_snapshot') {
+  } else if (name === 'device_screen_snapshot' || name === 'device_screen_record') {
     mutates = true;
     risk = 'sensitive';
     riskExplicit = true;
@@ -831,7 +831,9 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     riskExplicit = true;
     needsApproval = !knownReadOnlyRemote;
     autoApprovable = knownReadOnlyRemote;
-    mandatoryApprovalEffective = remoteTool === 'screen.snapshot' || remoteTool === 'android_virtual_screen_screenshot';
+    mandatoryApprovalEffective = remoteTool === 'screen.snapshot'
+      || remoteTool === 'android_virtual_screen_screenshot'
+      || remoteTool === 'screen.record';
     concurrencySafe = knownReadOnlyRemote;
   } else if (name === 'theme_pack_import') {
     mutates = true;

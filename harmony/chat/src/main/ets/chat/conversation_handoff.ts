@@ -4,12 +4,14 @@
 import type { AmberRelayTargetPlatform } from './cloud_dialogue_contract.ts';
 import type { RemoteGatewaySlot } from './gateway_slots.ts';
 import type { JsonObject, JsonValue } from './json.ts';
-import type { UIMessage, UIMessagePart } from './message.ts';
-import { makeSystemMessage, makeUIMessage, toText } from './message.ts';
+import type { UIMessage, UIMessagePart, UIMessagePartCrossDeviceCard } from './message.ts';
+import { makeUIMessage, toText } from './message.ts';
 import type { Conversation, MessageNode } from './conversation.ts';
 import { makeConversation, toMessageNode } from './conversation.ts';
 import { utf8ByteLength } from './memory_sync.ts';
-import { formatCrossDeviceCardForModel } from './cross_device_card.ts';
+import type { CrossDeviceCardAttachment } from './cross_device_card.ts';
+import { formatCrossDeviceCardForModel, makeResultCrossDeviceCard } from './cross_device_card.ts';
+import type { DeviceCapabilitiesSnapshot } from './device_tool_mailbox.ts';
 
 export const HANDOFF_MAX_RECENT_MESSAGES: number = 30;
 export const HANDOFF_MAX_SUMMARY_CHARS: number = 800;
@@ -17,6 +19,14 @@ export const HANDOFF_MAX_MESSAGE_CHARS: number = 4000;
 export const HANDOFF_MAX_PAYLOAD_BYTES: number = 256 * 1024;
 
 export type HandoffHost = 'cloud' | 'mac' | 'local';
+export type HandoffKind = 'continue' | 'return_result';
+
+export interface HandoffOriginPointer {
+  sourceDeviceId: string;
+  sourceDeviceName: string;
+  sourceConversationId: string;
+  handoffId?: string;
+}
 
 export interface HandoffMessageAttachment {
   relayId: string;
@@ -31,6 +41,9 @@ export interface HandoffRecentMessage {
 }
 
 export interface ConversationHandoffCreateRequest {
+  // §1.2 二期冻结扩展字段
+  kind?: HandoffKind;
+  targetConversationId?: string;
   // §2.3 冻结字段
   targetDeviceId?: string;
   sourceDeviceName?: string;
@@ -49,6 +62,8 @@ export interface ConversationHandoffCreateRequest {
 
 export interface ConversationHandoffItem {
   id: string;
+  kind?: HandoffKind;
+  targetConversationId?: string;
   sourceConversationId?: string;
   conversationId?: string;
   workItemId?: string;
@@ -96,6 +111,8 @@ export interface RawHandoffRecentMessage {
 export interface RawConversationHandoffItem {
   id?: string;
   handoffId?: string;
+  kind?: string;
+  targetConversationId?: string;
   sourceConversationId?: string;
   conversationId?: string;
   workItemId?: string;
@@ -206,8 +223,11 @@ export const normalizeConversationHandoffItem = (
     Array.isArray(raw.messages) && raw.messages.length > 0 ? raw.messages : raw.recentMessages,
   );
 
+  const kindRaw: string = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : '';
+  const kind: HandoffKind = kindRaw === 'return_result' ? 'return_result' : 'continue';
   const item: ConversationHandoffItem = {
     id,
+    kind,
     host,
     summary,
     messages: normalizedMsgs,
@@ -222,6 +242,8 @@ export const normalizeConversationHandoffItem = (
     createdAtMs,
     expiresAtMs,
   };
+  const targetConvId: string | undefined = trimOptional(raw.targetConversationId);
+  if (targetConvId !== undefined) item.targetConversationId = targetConvId;
   const srcConvId: string | undefined = trimOptional(raw.sourceConversationId) ?? trimOptional(raw.conversationId);
   if (srcConvId !== undefined) {
     item.sourceConversationId = srcConvId;
@@ -284,6 +306,8 @@ const messageTextForHandoff = (m: UIMessage): string => {
 };
 
 export interface HandoffBuildOptions {
+  kind?: HandoffKind;
+  targetConversationId?: string;
   sourceDeviceName?: string;
   pendingTask?: string;
   attachmentsByMessageId?: Record<string, HandoffMessageAttachment[]>;
@@ -339,6 +363,12 @@ export const buildHandoffCreateRequestFromMessages = (
     messages: recent,
     recentMessages: recent,
   };
+  if (options?.kind !== undefined) {
+    req.kind = options.kind;
+  }
+  if (options?.targetConversationId !== undefined && options.targetConversationId.trim().length > 0) {
+    req.targetConversationId = options.targetConversationId.trim();
+  }
   if (cleanConvId.length > 0) req.conversationId = cleanConvId;
   if (workItemId !== undefined && workItemId.trim().length > 0) req.workItemId = workItemId.trim();
   if (targetPlatform !== undefined) req.targetPlatform = targetPlatform;
@@ -395,8 +425,14 @@ export const serializeHandoffWirePayload = (
       summary: clipText(req.summary, HANDOFF_MAX_SUMMARY_CHARS),
       messages: msgs.map(serializeHandoffMessage),
     };
+    if (req.kind === 'return_result' || req.kind === 'continue') {
+      obj['kind'] = req.kind;
+    }
     if (req.targetDeviceId !== undefined && req.targetDeviceId.trim().length > 0) {
       obj['targetDeviceId'] = req.targetDeviceId.trim();
+    }
+    if (req.targetConversationId !== undefined && req.targetConversationId.trim().length > 0) {
+      obj['targetConversationId'] = req.targetConversationId.trim();
     }
     if (req.pendingTask !== undefined && req.pendingTask.trim().length > 0) {
       obj['pendingTask'] = req.pendingTask.trim();
@@ -480,7 +516,19 @@ export const buildHandoffContinuationConversation = (
   if (item.pendingTask !== undefined && item.pendingTask.trim().length > 0) {
     contextLines.push(`待继续事项：${item.pendingTask.trim()}`);
   }
-  const sysMsg: UIMessage = makeSystemMessage(contextLines.join('\n'));
+  const sysMeta: JsonObject = {
+    handoffOrigin: {
+      sourceDeviceId: item.sourceDeviceId,
+      sourceDeviceName: sourceName,
+      sourceConversationId: item.sourceConversationId ?? item.conversationId ?? '',
+      handoffId: item.id,
+    },
+  };
+  const sysMsg: UIMessage = makeUIMessage('system', [{
+    type: 'text',
+    text: contextLines.join('\n'),
+    metadata: sysMeta,
+  }]);
   nodes.push(toMessageNode(sysMsg));
 
   const list: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
@@ -521,5 +569,127 @@ export const buildHandoffContinuationConversation = (
   return makeConversation(newConversationId, nodes, {
     title: convTitle,
     assistantId,
+  });
+};
+
+/**
+ * §1.3 从接力续聊会话中读取来源设备指针（用于展示「来自 {sourceDeviceName}」与「把结果带回 {sourceDeviceName}」）。
+ */
+export const extractHandoffOriginFromConversation = (
+  conv: Conversation | null | undefined,
+): HandoffOriginPointer | null => {
+  if (conv === null || conv === undefined) return null;
+  for (let i: number = 0; i < conv.messageNodes.length; i++) {
+    const node: MessageNode = conv.messageNodes[i];
+    for (let j: number = 0; j < node.messages.length; j++) {
+      const msg: UIMessage = node.messages[j];
+      for (let k: number = 0; k < msg.parts.length; k++) {
+        const part: UIMessagePart = msg.parts[k];
+        if (part.type !== 'text' || part.metadata === null) continue;
+        const rawOrigin: JsonValue | undefined = part.metadata['handoffOrigin'];
+        if (typeof rawOrigin !== 'object' || rawOrigin === null || Array.isArray(rawOrigin)) continue;
+        const obj: JsonObject = rawOrigin as JsonObject;
+        const sourceDeviceId: string = typeof obj['sourceDeviceId'] === 'string'
+          ? (obj['sourceDeviceId'] as string).trim() : '';
+        const sourceDeviceName: string = typeof obj['sourceDeviceName'] === 'string'
+          ? (obj['sourceDeviceName'] as string).trim() : '';
+        const sourceConversationId: string = typeof obj['sourceConversationId'] === 'string'
+          ? (obj['sourceConversationId'] as string).trim() : '';
+        const handoffId: string = typeof obj['handoffId'] === 'string'
+          ? (obj['handoffId'] as string).trim() : '';
+        if (sourceDeviceName.length > 0 || sourceDeviceId.length > 0) {
+          const ptr: HandoffOriginPointer = {
+            sourceDeviceId,
+            sourceDeviceName: sourceDeviceName || '原设备',
+            sourceConversationId,
+          };
+          if (handoffId.length > 0) ptr.handoffId = handoffId;
+          return ptr;
+        }
+      }
+    }
+  }
+  return null;
+};
+
+/**
+ * §1.3 明确选择目标设备：仅 1 台其他在线设备时默认预选该设备，否则返回 null 供用户点选。
+ */
+export const selectDefaultHandoffTarget = (
+  onlineDevices: ReadonlyArray<DeviceCapabilitiesSnapshot>,
+  selfDeviceId: string = '',
+): DeviceCapabilitiesSnapshot | null => {
+  const cleanSelf: string = selfDeviceId.trim();
+  const others: DeviceCapabilitiesSnapshot[] = [];
+  for (let i: number = 0; i < onlineDevices.length; i++) {
+    const dev: DeviceCapabilitiesSnapshot = onlineDevices[i];
+    if (dev.online === false) continue;
+    if (cleanSelf.length > 0 && dev.deviceId === cleanSelf) continue;
+    others.push(dev);
+  }
+  return others.length === 1 ? others[0] : null;
+};
+
+/**
+ * §1.3 构造「把结果带回原设备」（kind="return_result"）接力请求。
+ */
+export const buildReturnResultHandoffRequest = (
+  origin: HandoffOriginPointer,
+  currentConversationId: string,
+  title: string,
+  messages: UIMessage[],
+  sourceDeviceName: string,
+  summaryOverride?: string,
+  attachmentsByMessageId?: Record<string, HandoffMessageAttachment[]>,
+): ConversationHandoffCreateRequest => {
+  const req: ConversationHandoffCreateRequest = buildHandoffCreateRequestFromMessages(
+    currentConversationId,
+    title || '处理结果',
+    'local',
+    messages,
+    undefined,
+    undefined,
+    origin.sourceDeviceId || undefined,
+    {
+      kind: 'return_result',
+      targetConversationId: origin.sourceConversationId || undefined,
+      sourceDeviceName,
+      attachmentsByMessageId,
+    },
+  );
+  if (summaryOverride !== undefined && summaryOverride.trim().length > 0) {
+    req.summary = clipText(summaryOverride, HANDOFF_MAX_SUMMARY_CHARS);
+  }
+  return req;
+};
+
+/**
+ * §1.3 原设备收到 kind="return_result" 后，构造成插入原对话的 crossDeviceCard(kind="result")。
+ */
+export const buildReturnResultCrossDeviceCard = (
+  item: ConversationHandoffItem,
+  attachments: CrossDeviceCardAttachment[] = [],
+): UIMessagePartCrossDeviceCard => {
+  const sourceName: string = item.sourceDeviceName.trim() || '其他设备';
+  const msgLines: string[] = [];
+  const list: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
+  for (let i: number = 0; i < list.length; i++) {
+    const t: string = list[i].text.trim();
+    if (t.length > 0) msgLines.push(t);
+  }
+  const detailText: string = msgLines.length > 0 ? msgLines.join('\n\n') : item.summary;
+  return makeResultCrossDeviceCard({
+    cardId: `handoff-return-${item.id}`,
+    sourceDeviceId: item.sourceDeviceId || 'remote',
+    sourceDeviceName: sourceName,
+    title: item.title && item.title.trim().length > 0
+      ? `${sourceName} 返回结果 · ${item.title.trim()}`
+      : `${sourceName} 返回处理结果`,
+    status: 'done',
+    createdAt: item.createdAtMs > 0 ? item.createdAtMs : Date.now(),
+    targetLabel: sourceName,
+    summary: item.summary,
+    detailText,
+    attachments,
   });
 };

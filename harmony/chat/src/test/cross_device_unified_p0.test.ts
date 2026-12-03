@@ -534,7 +534,7 @@ test('§2.4 inbox normalization, L2 biometric vs L3 local-only approval, and 404
   assert.equal(activities.length, 4);
   assert.equal(activities[0].kind, 'approval');
 
-  // L2 biometric approval allowed ONLY when biometricVerified=true; L3 strictly local-only
+  // L2 & L3 (D6 2026-12-04 拍板): biometric approval allowed ONLY when biometricVerified=true
   const l2 = inbox.approvals[0];
   assert.equal(canApprovePendingWithBiometrics(l2), true);
   assert.equal(needsBiometricForPendingApproval(l2), true);
@@ -552,8 +552,10 @@ test('§2.4 inbox normalization, L2 biometric vs L3 local-only approval, and 404
     sourcePlatform: 'macos',
     createdAtMs: 1_700_000_009_500,
   }, 'mac')!;
-  assert.equal(canApprovePendingWithBiometrics(l3), false);
-  assert.ok(validateApprovalResolveAction(l3, 'approve', undefined, true)?.includes('Mac'));
+  assert.equal(canApprovePendingWithBiometrics(l3), true);
+  assert.equal(needsBiometricForPendingApproval(l3), true);
+  assert.ok(validateApprovalResolveAction(l3, 'approve', undefined, false) !== null);
+  assert.equal(validateApprovalResolveAction(l3, 'approve', undefined, true), null);
 
   // normalizeCrossDeviceCallResponse handles failed device_offline cleanly
   const offlineResp = normalizeCrossDeviceCallResponse({

@@ -89,7 +89,7 @@ export interface UIMessagePartTool {
   metadata: JsonObject | null;
 }
 
-export type CrossDeviceCardKind = 'screen' | 'result' | 'file' | 'approval' | 'handoff';
+export type CrossDeviceCardKind = 'screen' | 'result' | 'file' | 'approval' | 'handoff' | 'orchestration';
 export type CrossDeviceCardStatus = 'pending' | 'running' | 'done' | 'failed' | 'expired';
 
 export interface UIMessagePartCrossDeviceCard {

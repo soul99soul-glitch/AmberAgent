@@ -8,7 +8,7 @@ import type {
 } from '@amber/chat-domain';
 import {
   ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
-  miniAppStatusProjection, parseAskUserQuestions, streamToolIndex,
+  miniAppStatusProjection, parseAskUserQuestions, streamToolIndex, stripInternalCloudMessageSuffix,
 } from '@amber/chat-domain';
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { CrossDeviceCardView, type CrossDeviceCardAction } from './CrossDeviceCardView.ets';
@@ -617,7 +617,9 @@ export struct AgentMessageRow {
   private contentTextAt(partIndex: number): string {
     for (const block of this.getBlocks()) {
       if (block.kind === 'content' && block.index === partIndex && block.part.type === 'text') {
-        return block.part.text;
+        return this.message.role === 'user'
+          ? stripInternalCloudMessageSuffix(block.part.text)
+          : block.part.text;
       }
     }
     return '';

@@ -297,6 +297,7 @@ export interface CloudDialogueCardModel {
   sourceChips: CloudDialogueSourceChip[];
   diffPreview: string;
   requiresLocalApproval: boolean;
+  remoteBlockedBy403?: boolean;
   remoteApprovalBlockedReason: string;
   approvalId: string;
   toolCallId: string;
@@ -657,6 +658,19 @@ export const isStopTooLate = (
   const code: string = readTrimmedString(item.code).toLowerCase();
   const reason: string = readTrimmedString(item.reason).toLowerCase();
   return outcome === 'stop_too_late' || code === 'stop_too_late' || reason === 'stop_too_late';
+};
+
+/**
+ * 剥离云端/Mac 用户气泡尾部残留的内部队列状态尾缀（如 `— 云端消息 · 已接收待消费 [received]` / `[consumed]`）。
+ */
+export const stripInternalCloudMessageSuffix = (text: string): string => {
+  if (text.length === 0) return text;
+  let cleaned: string = text.replace(
+    /(?:\r?\n){1,2}[—-]\s*(?:云端消息|本地提问|补充说明(?:\([^)]*\))?|停止请求)\s*·\s*[^\r\n]*\[(?:received|consumed|cancelled)\]\s*$/i,
+    '',
+  );
+  cleaned = cleaned.replace(/\s*\[(?:received|consumed|cancelled)\]\s*$/i, '');
+  return cleaned;
 };
 
 export const isOutcomeUnknown = (
@@ -1032,6 +1046,7 @@ export const lockCloudDialogueCardForLocalApproval = (
     sourceChips: card.sourceChips.slice(),
     diffPreview: card.diffPreview,
     requiresLocalApproval: true,
+    remoteBlockedBy403: true,
     remoteApprovalBlockedReason: reason.trim().length > 0 ? reason.trim() : CLOUD_LOCAL_APPROVAL_NOTICE,
     approvalId: card.approvalId,
     toolCallId: card.toolCallId,

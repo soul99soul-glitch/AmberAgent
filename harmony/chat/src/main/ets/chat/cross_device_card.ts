@@ -20,6 +20,7 @@ export const CROSS_DEVICE_CARD_KINDS: ReadonlyArray<CrossDeviceCardKind> = [
   'file',
   'approval',
   'handoff',
+  'orchestration',
 ];
 
 export const CROSS_DEVICE_CARD_STATUSES: ReadonlyArray<CrossDeviceCardStatus> = [
@@ -41,9 +42,44 @@ export interface CrossDeviceCardAttachment {
 
 export interface ScreenCardPayload {
   imageRef: string;
+  videoRef: string;
+  durationMs: number;
+  posterRef: string;
   liveSessionId: string;
   targetDeviceId: string;
   targetDeviceName: string;
+}
+
+export type OrchestrationStepStatus =
+  | 'pending'
+  | 'running'
+  | 'waiting_approval'
+  | 'done'
+  | 'failed'
+  | 'skipped';
+
+export interface OrchestrationStep {
+  stepId: string;
+  title: string;
+  targetDeviceId: string;
+  targetDeviceName: string;
+  tool: string;
+  status: OrchestrationStepStatus;
+  callId: string | null;
+  outputSummary: string | null;
+  relayId: string | null;
+}
+
+export interface OrchestrationFinalResult {
+  summary: string;
+  attachments: CrossDeviceCardAttachment[];
+}
+
+export interface OrchestrationCardPayload {
+  taskId: string;
+  currentStepIndex: number;
+  steps: OrchestrationStep[];
+  finalResult: OrchestrationFinalResult | null;
 }
 
 export interface ResultCardPayload {
@@ -114,7 +150,14 @@ const readBool = (obj: JsonObject, key: string, fallback: boolean = false): bool
 
 export const normalizeCrossDeviceCardKind = (raw: string): CrossDeviceCardKind | null => {
   const clean: string = raw.trim();
-  if (clean === 'screen' || clean === 'result' || clean === 'file' || clean === 'approval' || clean === 'handoff') {
+  if (
+    clean === 'screen'
+    || clean === 'result'
+    || clean === 'file'
+    || clean === 'approval'
+    || clean === 'handoff'
+    || clean === 'orchestration'
+  ) {
     return clean;
   }
   return null;
@@ -163,6 +206,9 @@ export interface ScreenCardInput {
   status?: CrossDeviceCardStatus;
   createdAt?: number;
   imageRef?: string;
+  videoRef?: string;
+  durationMs?: number;
+  posterRef?: string;
   liveSessionId?: string;
   targetDeviceId?: string;
   targetDeviceName?: string;
@@ -172,6 +218,15 @@ export const makeScreenCrossDeviceCard = (input: ScreenCardInput): UIMessagePart
   const payload: JsonObject = {};
   if (input.imageRef !== undefined && input.imageRef.trim().length > 0) {
     payload['imageRef'] = input.imageRef.trim();
+  }
+  if (input.videoRef !== undefined && input.videoRef.trim().length > 0) {
+    payload['videoRef'] = input.videoRef.trim();
+  }
+  if (input.durationMs !== undefined && Number.isFinite(input.durationMs) && input.durationMs > 0) {
+    payload['durationMs'] = Math.floor(input.durationMs);
+  }
+  if (input.posterRef !== undefined && input.posterRef.trim().length > 0) {
+    payload['posterRef'] = input.posterRef.trim();
   }
   if (input.liveSessionId !== undefined && input.liveSessionId.trim().length > 0) {
     payload['liveSessionId'] = input.liveSessionId.trim();
@@ -400,14 +455,236 @@ export const makeHandoffCrossDeviceCard = (input: HandoffCardInput): UIMessagePa
   });
 };
 
+export interface OrchestrationCardInput {
+  cardId: string;
+  sourceDeviceId: string;
+  sourceDeviceName: string;
+  title: string;
+  status?: CrossDeviceCardStatus;
+  createdAt?: number;
+  taskId?: string;
+  currentStepIndex?: number;
+  steps: OrchestrationStep[];
+  finalResult?: OrchestrationFinalResult | null;
+}
+
+const normalizeOrchestrationStepStatus = (raw: string): OrchestrationStepStatus => {
+  const clean: string = raw.trim().toLowerCase();
+  if (
+    clean === 'pending'
+    || clean === 'running'
+    || clean === 'waiting_approval'
+    || clean === 'done'
+    || clean === 'failed'
+    || clean === 'skipped'
+  ) {
+    return clean;
+  }
+  return 'pending';
+};
+
+const serializeOrchestrationSteps = (steps: ReadonlyArray<OrchestrationStep>): JsonValue[] => {
+  const out: JsonValue[] = [];
+  for (let i: number = 0; i < steps.length; i++) {
+    const s: OrchestrationStep = steps[i];
+    out.push({
+      stepId: s.stepId,
+      title: s.title,
+      targetDeviceId: s.targetDeviceId,
+      targetDeviceName: s.targetDeviceName,
+      tool: s.tool,
+      status: s.status,
+      callId: s.callId,
+      outputSummary: s.outputSummary,
+      relayId: s.relayId,
+    });
+  }
+  return out;
+};
+
+export const makeOrchestrationCrossDeviceCard = (
+  input: OrchestrationCardInput,
+): UIMessagePartCrossDeviceCard => {
+  const taskId: string = (input.taskId ?? input.cardId).trim() || input.cardId;
+  const payload: JsonObject = {
+    taskId,
+    currentStepIndex: Math.max(0, Math.floor(input.currentStepIndex ?? 0)),
+    steps: serializeOrchestrationSteps(input.steps),
+  };
+  if (input.finalResult !== undefined && input.finalResult !== null) {
+    payload['finalResult'] = {
+      summary: input.finalResult.summary,
+      attachments: serializeCardAttachments(input.finalResult.attachments),
+    };
+  }
+  return makeCrossDeviceCard({
+    kind: 'orchestration',
+    cardId: input.cardId,
+    sourceDeviceId: input.sourceDeviceId,
+    sourceDeviceName: input.sourceDeviceName,
+    title: input.title,
+    status: input.status ?? 'running',
+    createdAt: input.createdAt,
+    payload,
+  });
+};
+
 // ── Payload Readers ──
 
 export const readScreenCardPayload = (card: UIMessagePartCrossDeviceCard): ScreenCardPayload => ({
   imageRef: readStr(card.payload, 'imageRef', ''),
+  videoRef: readStr(card.payload, 'videoRef', ''),
+  durationMs: Math.max(0, readNum(card.payload, 'durationMs', 0)),
+  posterRef: readStr(card.payload, 'posterRef', ''),
   liveSessionId: readStr(card.payload, 'liveSessionId', ''),
   targetDeviceId: readStr(card.payload, 'targetDeviceId', card.sourceDeviceId),
   targetDeviceName: readStr(card.payload, 'targetDeviceName', card.sourceDeviceName),
 });
+
+export const readOrchestrationCardPayload = (card: UIMessagePartCrossDeviceCard): OrchestrationCardPayload => {
+  const steps: OrchestrationStep[] = [];
+  const rawSteps: JsonValue | undefined = card.payload['steps'];
+  if (Array.isArray(rawSteps)) {
+    for (let i: number = 0; i < rawSteps.length; i++) {
+      const entry: JsonValue = rawSteps[i];
+      if (!isObj(entry)) continue;
+      const callIdRaw: JsonValue | undefined = entry['callId'];
+      const outputSummaryRaw: JsonValue | undefined = entry['outputSummary'];
+      const relayIdRaw: JsonValue | undefined = entry['relayId'];
+      steps.push({
+        stepId: readStr(entry, 'stepId', `s${i + 1}`),
+        title: readStr(entry, 'title', `步骤 ${i + 1}`),
+        targetDeviceId: readStr(entry, 'targetDeviceId', ''),
+        targetDeviceName: readStr(entry, 'targetDeviceName', '远端设备'),
+        tool: readStr(entry, 'tool', ''),
+        status: normalizeOrchestrationStepStatus(readStr(entry, 'status', 'pending')),
+        callId: typeof callIdRaw === 'string' && callIdRaw.trim().length > 0 ? callIdRaw.trim() : null,
+        outputSummary: typeof outputSummaryRaw === 'string' && outputSummaryRaw.trim().length > 0
+          ? outputSummaryRaw.trim()
+          : null,
+        relayId: typeof relayIdRaw === 'string' && relayIdRaw.trim().length > 0 ? relayIdRaw.trim() : null,
+      });
+    }
+  }
+  let finalResult: OrchestrationFinalResult | null = null;
+  const rawFinal: JsonValue | undefined = card.payload['finalResult'];
+  if (isObj(rawFinal)) {
+    const atts: CrossDeviceCardAttachment[] = [];
+    const rawAtts: JsonValue | undefined = rawFinal['attachments'];
+    if (Array.isArray(rawAtts)) {
+      for (let i: number = 0; i < rawAtts.length; i++) {
+        const entry: JsonValue = rawAtts[i];
+        if (!isObj(entry)) continue;
+        const att: CrossDeviceCardAttachment = {
+          name: readStr(entry, 'name', '附件'),
+          mimeType: readStr(entry, 'mimeType', 'application/octet-stream'),
+        };
+        const relayId: string = readStr(entry, 'relayId', '').trim();
+        if (relayId.length > 0) att.relayId = relayId;
+        const localPath: string = readStr(entry, 'localPath', '').trim();
+        if (localPath.length > 0) att.localPath = localPath;
+        const url: string = readStr(entry, 'url', '').trim();
+        if (url.length > 0) att.url = url;
+        const size: number = readNum(entry, 'sizeBytes', -1);
+        if (size >= 0) att.sizeBytes = size;
+        atts.push(att);
+      }
+    }
+    const summary: string = readStr(rawFinal, 'summary', '');
+    if (summary.length > 0 || atts.length > 0) {
+      finalResult = { summary, attachments: atts };
+    }
+  }
+  return {
+    taskId: readStr(card.payload, 'taskId', card.cardId),
+    currentStepIndex: Math.max(0, readNum(card.payload, 'currentStepIndex', 0)),
+    steps,
+    finalResult,
+  };
+};
+
+export const upsertOrchestrationStep = (
+  card: UIMessagePartCrossDeviceCard,
+  step: OrchestrationStep,
+  nextStatus?: CrossDeviceCardStatus,
+  finalResult?: OrchestrationFinalResult | null,
+): UIMessagePartCrossDeviceCard => {
+  const existing: OrchestrationCardPayload = readOrchestrationCardPayload(card);
+  const steps: OrchestrationStep[] = existing.steps.slice();
+  let updatedIdx: number = -1;
+  for (let i: number = 0; i < steps.length; i++) {
+    if (steps[i].stepId === step.stepId) {
+      steps[i] = step;
+      updatedIdx = i;
+      break;
+    }
+  }
+  if (updatedIdx < 0) {
+    updatedIdx = steps.length;
+    steps.push(step);
+  }
+  let derivedStatus: CrossDeviceCardStatus = nextStatus ?? card.status;
+  if (nextStatus === undefined) {
+    if (steps.some((s: OrchestrationStep): boolean => s.status === 'failed')) {
+      derivedStatus = 'failed';
+    } else if (steps.some((s: OrchestrationStep): boolean => s.status === 'running' || s.status === 'waiting_approval')) {
+      derivedStatus = 'running';
+    } else if (steps.length > 0 && steps.every((s: OrchestrationStep): boolean => s.status === 'done' || s.status === 'skipped')) {
+      derivedStatus = 'done';
+    } else {
+      derivedStatus = 'pending';
+    }
+  }
+  const mergedFinal: OrchestrationFinalResult | null = finalResult !== undefined ? finalResult : existing.finalResult;
+  return makeOrchestrationCrossDeviceCard({
+    cardId: card.cardId,
+    sourceDeviceId: card.sourceDeviceId,
+    sourceDeviceName: card.sourceDeviceName,
+    title: card.title,
+    status: derivedStatus,
+    createdAt: card.createdAt,
+    taskId: existing.taskId,
+    currentStepIndex: updatedIdx,
+    steps,
+    finalResult: mergedFinal,
+  });
+};
+
+export const normalizeOrchestrationCardFromWire = (
+  raw: JsonValue,
+): UIMessagePartCrossDeviceCard | null => {
+  if (!isObj(raw)) return null;
+  const kindRaw: string = readStr(raw, 'kind', 'orchestration');
+  if (kindRaw !== 'orchestration') return null;
+  const payloadRaw: JsonValue | undefined = raw['payload'];
+  if (!isObj(payloadRaw)) return null;
+  const cardId: string = readStr(raw, 'cardId', '').trim() || readStr(payloadRaw, 'taskId', '').trim();
+  if (cardId.length === 0) return null;
+  const createdAtRaw: number = readNum(raw, 'createdAt', 0);
+  const base: UIMessagePartCrossDeviceCard = makeCrossDeviceCard({
+    kind: 'orchestration',
+    cardId,
+    sourceDeviceId: readStr(raw, 'sourceDeviceId', 'cloud'),
+    sourceDeviceName: readStr(raw, 'sourceDeviceName', '云端'),
+    title: readStr(raw, 'title', '跨设备任务编排'),
+    status: normalizeCrossDeviceCardStatus(readStr(raw, 'status', 'running')),
+    createdAt: createdAtRaw > 0 ? createdAtRaw : Date.now(),
+    payload: payloadRaw,
+  });
+  const parsed: OrchestrationCardPayload = readOrchestrationCardPayload(base);
+  return makeOrchestrationCrossDeviceCard({
+    cardId: base.cardId,
+    sourceDeviceId: base.sourceDeviceId,
+    sourceDeviceName: base.sourceDeviceName,
+    title: base.title,
+    status: base.status,
+    createdAt: base.createdAt,
+    taskId: parsed.taskId,
+    currentStepIndex: parsed.currentStepIndex,
+    steps: parsed.steps,
+    finalResult: parsed.finalResult,
+  });
+};
 
 export const readResultCardPayload = (card: UIMessagePartCrossDeviceCard): ResultCardPayload => {
   const attachments: CrossDeviceCardAttachment[] = [];
@@ -546,9 +823,27 @@ export const formatCrossDeviceCardForModel = (card: UIMessagePartCrossDeviceCard
   if (card.kind === 'screen') {
     const p: ScreenCardPayload = readScreenCardPayload(card);
     const target: string = p.targetDeviceName || card.sourceDeviceName || '远端设备';
-    return p.imageRef.length > 0
-      ? `[跨设备屏幕画面 · ${target} · 状态:${card.status} · 图片:${p.imageRef}]`
+    if (p.videoRef.length > 0) {
+      const secPart: string = p.durationMs > 0 ? ` · ${Math.max(1, Math.round(p.durationMs / 1000))}秒` : '';
+      return `[跨设备屏幕录制 · ${target} · 状态:${card.status}${secPart} · 视频:${p.videoRef}]`;
+    }
+    const visualRef: string = p.imageRef.length > 0 ? p.imageRef : p.posterRef;
+    return visualRef.length > 0
+      ? `[跨设备屏幕画面 · ${target} · 状态:${card.status} · 图片:${visualRef}]`
       : `[跨设备屏幕画面 · ${target} · 状态:${card.status}]`;
+  }
+  if (card.kind === 'orchestration') {
+    const p: OrchestrationCardPayload = readOrchestrationCardPayload(card);
+    const lines: string[] = [`[跨设备编排 · ${card.title} · 状态:${card.status} · 共${p.steps.length}步]`];
+    for (let i: number = 0; i < p.steps.length; i++) {
+      const s: OrchestrationStep = p.steps[i];
+      const summaryPart: string = s.outputSummary !== null ? ` · ${s.outputSummary}` : '';
+      lines.push(`${i + 1}. [${s.status}] ${s.title} (${s.targetDeviceName}/${s.tool})${summaryPart}`);
+    }
+    if (p.finalResult !== null && p.finalResult.summary.length > 0) {
+      lines.push(`最终结果：${p.finalResult.summary}`);
+    }
+    return lines.join('\n');
   }
   if (card.kind === 'file') {
     const p: FileCardPayload = readFileCardPayload(card);

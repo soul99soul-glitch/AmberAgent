@@ -18,9 +18,9 @@ import {
   LOCAL_ORIGIN_LEDGER_ID,
   PROACTIVE_REACTION_WITHDRAW_NOTICE,
   MAX_DIALOGUE_ATTACHMENTS, AMBER_RELAY_MAX_TTL_SECONDS,
-  isKnownCloudDialogueEventKind, isRemoteApprovalForbidden,
+  isKnownCloudDialogueEventKind,
   isStopTooLate, isOutcomeUnknown,
-  normalizeCloudDialogueReceipt,
+  normalizeCloudDialogueReceipt, normalizeCloudDialogueEvent,
   normalizeDialogueAttachmentInput,
   nextCycledDialogueHost, primaryRemoteConnection, sameGatewaySlotPairing,
   extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
@@ -198,9 +198,9 @@ export const formatCloudInputStateBadge = (
   const prefix: string = kind === 'followup'
     ? (workItemId.length > 0 ? `补充说明(${shortWorkItemId(workItemId)})` : '补充说明')
     : (kind === 'stop' ? '停止请求' : (isLocal ? '本地提问' : '云端消息'));
-  if (state === 'received') return `${prefix} · 已接收待消费 [received]`;
-  if (state === 'consumed') return `${prefix} · 已消费 [consumed]`;
-  return `${prefix} · 已取消未执行 [cancelled]`;
+  if (state === 'received') return `${prefix} · 已接收`;
+  if (state === 'consumed') return `${prefix} · 已处理`;
+  return `${prefix} · 已取消`;
 };
 
 export const sanitizeSingleLineProgress = (raw: string): string => {
@@ -215,17 +215,15 @@ export const shortWorkItemId = (workItemId: string): string => {
   return trimmed.substring(0, 14);
 };
 
+// 二期 T4：面向用户的云端/Mac 气泡严禁附加 `[received]`/`[consumed]` 等内部队列状态尾缀
 const formatUserCloudMessageText = (
   kind: 'message' | 'followup',
   text: string,
-  state: CloudDialogueInputState,
-  workItemId: string,
+  _state: CloudDialogueInputState,
+  _workItemId: string,
 ): string => {
-  if (kind === 'followup') {
-    const targetLabel: string = workItemId.length > 0 ? ` · 任务 ${shortWorkItemId(workItemId)}` : '';
-    return `[补充说明${targetLabel}]\n${text}\n\n— ${formatCloudInputStateBadge('followup', state, workItemId)}`;
-  }
-  return `${text}\n\n— ${formatCloudInputStateBadge('message', state, workItemId)}`;
+  if (kind === 'followup') return text;
+  return text;
 };
 
 @Observed
@@ -281,6 +279,7 @@ export class ChatCloudDialogueSession {
   private retryingTasks: Set<string> = new Set<string>();
   private pendingRetry: CloudDialoguePendingRetry | null = null;
   private pollTimer: number = -1;
+  private sseConnected: boolean = false;
   private pollInFlight: boolean = false;
   private configRevision: number = 0;
   private oneOffDialogues: OneOffDialogue[] = [];
@@ -835,9 +834,103 @@ export class ChatCloudDialogueSession {
           && Date.now() - input.updatedAt < 15000)));
   }
 
+  setSseConnected(connected: boolean): void {
+    if (this.sseConnected === connected) return;
+    this.sseConnected = connected;
+    if (connected && this.activeHost === 'cloud' && this.oneOffDialogues.length === 0) {
+      this.stopPolling();
+    } else if (!connected) {
+      this.ensurePolling();
+    }
+  }
+
+  async ingestSseDialogueEvent(rawEvent: Object): Promise<void> {
+    const conn: MacGatewayConnection | null = this.connection;
+    if (conn === null || this.ports === null || this.activeHost !== 'cloud') return;
+    const ev: CloudDialogueEvent | null = normalizeCloudDialogueEvent(rawEvent);
+    if (ev === null) return;
+    const convId: string = this.resolveStableConversationId();
+    if (ev.conversationId !== undefined && convId.length > 0 && ev.conversationId !== convId) return;
+    const ledger: string = ev.originLedgerId
+      ?? (ev.kind === 'message_reaction' ? ev.target?.originLedgerId : undefined) ?? DEFAULT_CLOUD_ORIGIN_LEDGER_ID;
+    const key: string = canonicalAnchorKey({
+      conversationId: ev.conversationId ?? convId,
+      originLedgerId: ledger,
+      eventId: ev.id,
+    });
+    if (ev.id.length > 0 && this.seenEventIds.indexOf(key) >= 0) return;
+    await this.applyEvent(ev, this.pageVisible);
+    if (!this.isCurrentPairing(conn)) return;
+    const nextSeen: string[] = ev.id.length > 0
+      ? [...this.seenEventIds, key].slice(-MAX_SEEN_EVENT_IDS)
+      : this.seenEventIds;
+    const nextCursor: number = Math.max(this.cursor, ev.seq);
+    const saved = this.conversationCursors.find((c: DialogueCursor): boolean => c.conversationId === convId);
+    await this.persistSlice({
+      conversationId: convId,
+      cursor: Math.max(saved?.cursor ?? 0, nextCursor),
+      seenEventIds: nextSeen,
+      supportsReactions: this.supportsCloudReaction(),
+    });
+    this.uiTick++;
+  }
+
+  ingestSseProcessEvent(workItemId: string, statusText: string, updatedAtMs: number): void {
+    const cleanText: string = sanitizeSingleLineProgress(statusText);
+    if (cleanText.length === 0) return;
+    const wid: string = workItemId.trim() || 'sse-active';
+    const convId: string = this.resolveStableConversationId();
+    const nextTasks: CloudDialogueTaskRecord[] = this.tasks.slice();
+    let updated: boolean = false;
+    for (let i: number = 0; i < nextTasks.length; i++) {
+      if (nextTasks[i].workItemId === wid) {
+        const cur: CloudDialogueTaskRecord = nextTasks[i];
+        nextTasks[i] = {
+          workItemId: cur.workItemId,
+          topicId: cur.topicId,
+          title: cur.title,
+          status: cur.status === 'completed' || cur.status === 'failed' || cur.status === 'cancelled'
+            ? cur.status
+            : 'running',
+          progressText: cleanText,
+          stopRequested: cur.stopRequested,
+          resultText: cur.resultText,
+          conversationId: cur.conversationId ?? convId,
+          parentRunId: cur.parentRunId,
+          executorKind: cur.executorKind,
+          executorId: cur.executorId,
+          epoch: cur.epoch,
+          outcomeUnknown: cur.outcomeUnknown,
+          stopTooLate: cur.stopTooLate,
+          retryRequestId: cur.retryRequestId,
+          updatedAt: Math.max(cur.updatedAt, updatedAtMs),
+        };
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      nextTasks.push({
+        workItemId: wid,
+        topicId: convId,
+        title: '远端任务',
+        status: 'running',
+        progressText: cleanText,
+        stopRequested: false,
+        resultText: '',
+        conversationId: convId,
+        updatedAt: updatedAtMs,
+      });
+    }
+    this.tasks = nextTasks.slice(-MAX_STORED_TASKS);
+    this.uiTick++;
+  }
+
   private ensurePolling(): void {
     if (!this.pageAlive || !this.pageVisible || this.pollTimer >= 0
       || (!this.shouldPollCloud() && this.oneOffDialogues.length === 0)) return;
+    // §2.2 SSE 在线且仅关注云端对话时，停止 1s 轮询（仅在 SSE 断线/404 或有 one-off/Mac 轮询时启用）
+    if (this.sseConnected && this.activeHost === 'cloud' && this.oneOffDialogues.length === 0) return;
     this.pollTimer = setInterval((): void => {
       this.pollOnce().catch((): void => {});
     }, POLL_INTERVAL_MS);
@@ -1485,7 +1578,8 @@ export class ChatCloudDialogueSession {
   ): Promise<boolean> {
     const card: CloudDialogueCardModel | null = this.findSmartCard(cardId);
     if (card === null || card.cardKind !== 'approval' || card.status !== 'pending') return false;
-    if (isRemoteApprovalForbidden(card.riskLevel, card.requiresLocalApproval, card.riskLevel === 'L3', false)) {
+    // D6 拍板：前台解锁 + 生物识别通过时允许远程批准 L2/L3，仅当服务端明确 403 锁定时才拦截
+    if (card.remoteBlockedBy403 === true) {
       const locked: CloudDialogueCardModel = lockCloudDialogueCardForLocalApproval(card, CLOUD_LOCAL_APPROVAL_NOTICE);
       await this.upsertSmartCardAndSyncMessage(locked);
       this.ports?.error(CLOUD_LOCAL_APPROVAL_NOTICE);

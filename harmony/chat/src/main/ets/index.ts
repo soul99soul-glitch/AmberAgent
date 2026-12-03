@@ -1585,7 +1585,7 @@ export {
   normalizeRelayListResponse,
   buildProactiveSignalMetadata, readProactiveSignalId,
   normalizeCloudDialogueRiskLevel, isRemoteApprovalForbidden,
-  isStopTooLate, isOutcomeUnknown, extractCloudDialogueSources,
+  isStopTooLate, stripInternalCloudMessageSuffix, isOutcomeUnknown, extractCloudDialogueSources,
   normalizeCloudDialogueReceipt, normalizeCloudDialogueEvent,
   extractCloudDialogueCard, lockCloudDialogueCardForLocalApproval,
   updateCloudDialogueCardStatus, buildCloudDialogueCardMetadata,
@@ -1894,15 +1894,17 @@ export {
   DEVICE_TOOL_PROTOCOL_VERSION, DEVICE_TOOL_PLATFORM_HARMONY,
   DEVICE_TOOL_MAX_RESULT_BYTES, DEVICE_TOOL_DEFAULT_POLL_WAIT_SECONDS,
   DEVICE_TOOL_MAX_POLL_WAIT_SECONDS, DEVICE_TOOL_MAILBOX_CONSENT_KEY,
-  HARMONY_DEVICE_TOOLS,
+  DEVICE_TOOL_MAX_TOOL_SPECS_BYTES, HARMONY_DEVICE_TOOLS, HARMONY_DEVICE_TOOL_SPECS,
   defaultDeviceToolConsent, normalizeDeviceToolConsent, hasAnyDeviceToolConsentEnabled,
   requiredConsentForDeviceTool, isDeviceToolConsentGranted,
   buildDeviceCapabilitiesRequest, normalizeDeviceCallPollItem, normalizeDeviceCallPollItems,
   normalizeDeviceCapabilitiesSnapshot, normalizeDeviceCapabilitiesSnapshots,
+  formatOnlineDeviceToolSpecsForPrompt,
   clampDeviceToolResult, DeviceToolMailboxRunner,
 } from './chat/device_tool_mailbox.ts';
 export type {
   DeviceToolConsentKey, DeviceToolCallStatus, DeviceToolConsentState,
+  DeviceToolSpec, DeviceLanAccelInfo,
   DeviceCapabilitiesRegisterRequest, DeviceCallPollItem, DeviceCallResultPayload,
   DeviceCapabilitiesSnapshot, DeviceToolExecutionOutcome, DeviceToolExecutorPort,
   DeviceToolMailboxTransport, DeviceToolMailboxRunnerOptions,
@@ -1972,30 +1974,38 @@ export {
   normalizeHandoffRecentMessages, normalizeConversationHandoffItem, normalizeConversationHandoffListResponse,
   validateHandoffCreateRequest, buildHandoffCreateRequestFromMessages, serializeHandoffWirePayload,
   pickLatestIncomingHandoff, buildHandoffContinuationDraft, buildHandoffContinuationConversation,
+  extractHandoffOriginFromConversation, selectDefaultHandoffTarget,
+  buildReturnResultHandoffRequest, buildReturnResultCrossDeviceCard,
 } from './chat/conversation_handoff.ts';
 export type {
-  HandoffHost, HandoffMessageAttachment, HandoffRecentMessage, HandoffBuildOptions,
+  HandoffHost, HandoffKind, HandoffOriginPointer,
+  HandoffMessageAttachment, HandoffRecentMessage, HandoffBuildOptions,
   ConversationHandoffCreateRequest, ConversationHandoffItem,
   ConversationHandoffListResponse, ConversationHandoffDeleteResponse,
   RawHandoffMessageAttachment, RawHandoffRecentMessage, RawConversationHandoffItem,
   RawConversationHandoffListResponse, RawConversationHandoffDeleteResponse,
 } from './chat/conversation_handoff.ts';
 
-// ===== Cross-Device Unified Contract (2026-12-03 P0) =====
+// ===== Cross-Device Unified Contract (2026-12-03 P0 + 2026-12-04 Phase 2) =====
 export {
   CROSS_DEVICE_CARD_KINDS, CROSS_DEVICE_CARD_STATUSES,
   normalizeCrossDeviceCardKind, normalizeCrossDeviceCardStatus,
   makeCrossDeviceCard, makeScreenCrossDeviceCard, makeResultCrossDeviceCard,
   makeFileCrossDeviceCard, makeApprovalCrossDeviceCard, makeHandoffCrossDeviceCard,
+  makeOrchestrationCrossDeviceCard,
   serializeCardAttachments, crossDeviceResultMessageParts,
   readScreenCardPayload, readResultCardPayload, readFileCardPayload,
-  readApprovalCardPayload, readHandoffCardPayload,
+  readApprovalCardPayload, readHandoffCardPayload, readOrchestrationCardPayload,
+  upsertOrchestrationStep, normalizeOrchestrationCardFromWire,
   updateCrossDeviceCardStatus, formatCrossDeviceCardForModel, formatCrossDeviceCardAttribution,
   findCrossDeviceCardInConversation, upsertCrossDeviceCardInConversation, preserveCrossDeviceCardWrites,
 } from './chat/cross_device_card.ts';
 export type {
   CrossDeviceCardAttachment, ScreenCardPayload, ResultCardPayload, FileCardPayload,
-  ApprovalCardPayload, HandoffCardPayload, CrossDeviceCardInit,
+  ApprovalCardPayload, HandoffCardPayload,
+  OrchestrationStepStatus, OrchestrationStep, OrchestrationFinalResult,
+  OrchestrationCardPayload, OrchestrationCardInput,
+  CrossDeviceCardInit,
   ScreenCardInput, ResultCardInput, FileCardInput, ApprovalCardInput, HandoffCardInput,
   UpsertCrossDeviceCardOptions,
 } from './chat/cross_device_card.ts';
@@ -2004,7 +2014,7 @@ export {
   normalizeCrossDeviceCallResponse, normalizeCrossDeviceCallReceipt, normalizeCrossDeviceInboxResponse,
   CrossDeviceInboxDeduper,
   defaultCrossDeviceApiSupport, isCrossDeviceEndpointUnsupportedStatus, markCrossDeviceFeatureUnsupported,
-  deviceSupportsScreenPeek, deviceSupportsSendFile, deviceSupportsHandoff,
+  deviceSupportsScreenPeek, deviceSupportsScreenRecord, deviceSupportsSendFile, deviceSupportsHandoff,
   humanCapabilityLabel, humanPlatformLabel, buildRecentCrossDeviceActivities,
 } from './chat/cross_device_contract.ts';
 export type {
@@ -2016,6 +2026,25 @@ export type {
 
 export { createCrossDeviceTools } from './chat/cross_device_tools.ts';
 export type {
-  CrossDeviceScreenSnapshotOutcome, CrossDeviceSendFileOutcome, CrossDeviceHandoffOutcome,
-  CrossDeviceDelegateOutcome, CrossDeviceRelayReceiveOutcome, CrossDeviceToolPort,
+  CrossDeviceScreenSnapshotOutcome, CrossDeviceScreenRecordOutcome, CrossDeviceSendFileOutcome,
+  CrossDeviceHandoffOutcome, CrossDeviceDelegateOutcome, CrossDeviceRelayReceiveOutcome,
+  CrossDeviceToolPort,
 } from './chat/cross_device_tools.ts';
+
+export {
+  SSE_IDLE_TIMEOUT_MS, SSE_POLL_FALLBACK_DELAY_MS, SSE_RECONNECT_BACKOFF_MS,
+  normalizeCrossDeviceSseEnvelope, CrossDeviceSseParser, computeSseReconnectDelayMs,
+  shouldFallbackToPolling,
+  LAN_CONNECT_TIMEOUT_MS, LAN_MAX_FILE_BYTES, LAN_OVER_8MB_FALLBACK_MESSAGE,
+  normalizeLanAccelInfo, normalizeLanTicketResponse, buildLanTicketHeaderValue,
+  parseCrossDeviceDeepLinkUri, parseCrossDeviceDeepLink,
+  findOnlineCloudMacDevice, evaluateMacMigrationStatus, shouldRouteMacViaCloud,
+  parseSseSyncHint, parseSseDialogueProcess,
+} from './chat/cross_device_events.ts';
+export type {
+  CrossDeviceSseEventType, CrossDeviceSseState, CrossDeviceSseEnvelope, RawCrossDeviceSseEnvelope,
+  CrossDeviceSseFrame, CrossDeviceSseParserCallbacks,
+  LanTicketScope, LanTicketRequest, LanTicketResponse, RawLanAccelInfo, RawLanTicketResponse,
+  CrossDeviceDeepLinkKind, CrossDeviceDeepLinkTarget, MacMigrationStatus,
+  SseSyncHintPayload, SseDialogueProcessPayload,
+} from './chat/cross_device_events.ts';

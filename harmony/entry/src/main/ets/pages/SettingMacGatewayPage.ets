@@ -13,6 +13,7 @@
 // - 弹窗统一采用底部浮层 .bindSheet(showClose: false + 自定义圆形关闭钮)；
 // - 文案全人话，禁止暴露内部术语、状态码或原始 HTTP 错误。
 
+import { router } from '@kit.ArkUI';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
@@ -47,9 +48,14 @@ import {
   defaultDeviceToolConsent, validateRelayCreateRequest, sameGatewaySlotPairing, AMBER_RELAY_MAX_BYTES,
   makeHandoffCrossDeviceCard, upsertCrossDeviceCardInConversation, isCrossDeviceEndpointUnsupportedStatus,
   buildRecentCrossDeviceActivities, deviceSupportsScreenPeek, deviceSupportsSendFile, deviceSupportsHandoff,
-  humanCapabilityLabel, humanPlatformLabel,
+  humanCapabilityLabel, humanPlatformLabel, findOnlineCloudMacDevice, evaluateMacMigrationStatus,
+  type MacMigrationStatus,
 } from '@amber/chat-domain';
-import { sendStoredConversationHandoff } from '../platform_impl/CrossDeviceToolsRuntime.ets';
+import {
+  acceptIncomingHandoffConversation,
+  sendStoredConversationHandoff,
+  type AcceptHandoffConversationResult,
+} from '../platform_impl/CrossDeviceToolsRuntime.ets';
 import {
   APP_STORAGE_UNIFIED_SYNC_SUMMARY,
   APP_STORAGE_XDEV_API_INBOX_SUPPORTED,
@@ -57,12 +63,17 @@ import {
   APP_STORAGE_XDEV_API_PEEK_SUPPORTED,
   APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED,
   APP_STORAGE_XDEV_API_RELAY_SUPPORTED,
+  APP_STORAGE_XDEV_API_SSE_SUPPORTED,
+  APP_STORAGE_XDEV_API_LAN_SUPPORTED,
+  APP_STORAGE_XDEV_API_SCREEN_RECORD_SUPPORTED,
   fetchCrossDeviceInbox,
   loadDeviceContextReportEnabled,
   setDeviceContextReportEnabled,
   reportHarmonyDeviceContext,
   syncAllCrossDeviceState,
   requestRemoteScreenPeek,
+  sendFileWithLanFallback,
+  setCachedOnlineDevices,
   localHarmonyDeviceName,
   resetCrossDeviceApiSupport,
   markCrossDeviceApiFeatureUnsupported,
@@ -71,9 +82,13 @@ import {
   type CrossDeviceInboxPollResult,
 } from '../platform_impl/CrossDeviceWave2Runtime.ets';
 import {
+  APP_STORAGE_XDEV_SSE_CONNECTED,
+  getCrossDeviceSseRuntime,
+} from '../platform_impl/CrossDeviceSseRuntime.ets';
+import {
   MacGatewayClient, MacGatewayError, parsePairingLink,
   loadDualSlotGateways, pairGatewayForSlot, forgetGatewaySlot, setActiveDialogueHost,
-  uploadMacGatewayPushToken, applyCloudConfigurationWithJwe, resetCloudImportKeyTrust,
+  uploadMacGatewayPushToken, unregisterMacGatewayPushToken, applyCloudConfigurationWithJwe, resetCloudImportKeyTrust,
   type MacGatewayConnection, type MacGatewayPairingPayload, type MacGatewayStatus, type MacGatewayHealth,
 } from '../platform_impl/MacGatewayClient.ets';
 import { createHarmonyCloudConfigCryptoPort } from '../platform_impl/MacGatewayTrustAuth.ets';
@@ -120,6 +135,10 @@ struct SettingMacGatewayPage {
   @StorageProp(APP_STORAGE_XDEV_API_PEEK_SUPPORTED) apiPeekSupported: boolean = true;
   @StorageProp(APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED) apiHandoffSupported: boolean = true;
   @StorageProp(APP_STORAGE_XDEV_API_RELAY_SUPPORTED) apiRelaySupported: boolean = true;
+  @StorageProp(APP_STORAGE_XDEV_API_SSE_SUPPORTED) apiSseSupported: boolean = true;
+  @StorageProp(APP_STORAGE_XDEV_API_LAN_SUPPORTED) apiLanSupported: boolean = true;
+  @StorageProp(APP_STORAGE_XDEV_API_SCREEN_RECORD_SUPPORTED) apiScreenRecordSupported: boolean = true;
+  @StorageProp(APP_STORAGE_XDEV_SSE_CONNECTED) @Watch('syncVisibility') xdevSseConnected: boolean = false;
 
   @State loaded: boolean = false;
   @State activeTab: SettingsTabKey = 'cloud';
@@ -255,7 +274,18 @@ struct SettingMacGatewayPage {
       screenPeek: this.apiPeekSupported,
       handoff: this.apiHandoffSupported,
       relay: this.apiRelaySupported,
+      sse: this.apiSseSupported,
+      lanTicket: this.apiLanSupported,
+      screenRecord: this.apiScreenRecordSupported,
     };
+  }
+
+  private macMigrationStatus(): MacMigrationStatus {
+    return evaluateMacMigrationStatus(this.cloudConnection !== null, this.macConnection !== null, this.onlineDevices);
+  }
+
+  private onlineCloudMacDevice(): DeviceCapabilitiesSnapshot | null {
+    return findOnlineCloudMacDevice(this.onlineDevices);
   }
 
   private hasAnyPaired(): boolean {
@@ -301,7 +331,13 @@ struct SettingMacGatewayPage {
   }
 
   private startPolling(): void {
-    if (this.disposed || !this.pageVisible || this.appBackgrounded || !this.hasAnyPaired() || this.timer >= 0) return;
+    if (this.disposed || !this.pageVisible || this.appBackgrounded || !this.hasAnyPaired()) return;
+    // §2.2 SSE 在线且无旧版 Mac 直连槽位时停止 12s 轮询（仍可点高级里手动刷新）
+    if (this.xdevSseConnected && this.macConnection === null) {
+      this.stopPolling();
+      return;
+    }
+    if (this.timer >= 0) return;
     this.refreshAll();
     this.timer = setInterval((): void => { this.refreshAll(); }, REFRESH_INTERVAL_MS);
   }
@@ -380,6 +416,7 @@ struct SettingMacGatewayPage {
     if (!this.disposed) this.applyGatewayConfig(remaining);
     if (slot === 'cloud') {
       getDeviceToolMailboxRuntime().refreshAndSync().catch((): void => {});
+      getCrossDeviceSseRuntime().onPairingChanged(getChatKvStore());
     }
     if (!this.hasAnyPaired()) this.stopPolling();
   }
@@ -475,6 +512,7 @@ struct SettingMacGatewayPage {
       this.refreshDropInbox();
       if (slot === 'cloud') {
         getDeviceToolMailboxRuntime().refreshAndSync().catch((): void => {});
+        getCrossDeviceSseRuntime().onPairingChanged(getChatKvStore());
         this.refreshOnlineDevices();
       }
       this.refreshRecentActivities();
@@ -608,7 +646,10 @@ struct SettingMacGatewayPage {
     this.onlineDevicesLoading = true;
     try {
       const list: DeviceCapabilitiesSnapshot[] = await MacGatewayClient.of(conn).getDeviceCapabilities();
-      if (!this.disposed && this.cloudConnection === conn) this.onlineDevices = list;
+      if (!this.disposed && this.cloudConnection === conn) {
+        this.onlineDevices = list;
+        setCachedOnlineDevices(list);
+      }
     } catch (e) {
       if (!this.disposed && this.cloudConnection === conn) {
         const err: Error = e as Error;
@@ -734,18 +775,7 @@ struct SettingMacGatewayPage {
       const uri: string = uris[0];
       const filename: string = uri.substring(uri.lastIndexOf('/') + 1) || 'attachment';
       const bytes: Uint8Array = readUriBytes(uri);
-      if (bytes.byteLength > AMBER_RELAY_MAX_BYTES) {
-        this.showNotice('文件超过 8 MB 限制，请选择更小的文件。', true);
-        return;
-      }
-      const req: AmberRelayCreateRequest = {
-        kind: 'file',
-        filename,
-        mimeType: mimeByName(filename),
-        dataBase64: new util.Base64Helper().encodeToStringSync(bytes),
-        targetDeviceId: dev.deviceId,
-      };
-      await MacGatewayClient.of(conn).createRelayItem(req);
+      await sendFileWithLanFallback(conn, dev.deviceId, bytes, mimeByName(filename), filename);
       this.showNotice(`已将「${filename}」发送给 ${dev.deviceName}`, false);
       this.refreshDropInbox();
     } catch (e) {
@@ -753,10 +783,33 @@ struct SettingMacGatewayPage {
       if (err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode)) {
         markCrossDeviceApiFeatureUnsupported('relay');
       } else {
-        this.showNotice(friendlyGatewayError(err), true, (): void => { this.sendFileToSelectedDevice(); });
+        const msg: string = err instanceof MacGatewayError ? friendlyGatewayError(err) : (err.message || '发送失败，请重试。');
+        this.showNotice(msg, true, (): void => { this.sendFileToSelectedDevice(); });
       }
     } finally {
       if (!this.disposed) this.deviceActionBusy = false;
+    }
+  }
+
+  private async continueHandoffFromSettings(item: ConversationHandoffItem): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const res: AcceptHandoffConversationResult = await acceptIncomingHandoffConversation(item, getChatKvStore());
+      if (this.disposed) return;
+      if (!res.ok || res.conversationId === undefined || res.conversationId.length === 0) {
+        this.showNotice('这条接力已结束，请从来源设备重新发起。', true);
+        this.refreshRecentActivities();
+        return;
+      }
+      await router.pushUrl({
+        url: 'pages/ChatPage',
+        params: { conversationId: res.conversationId },
+      });
+    } catch (_e) {
+      if (!this.disposed) this.showNotice('接续对话未能完成，请重试。', true);
+    } finally {
+      if (!this.disposed) this.busy = false;
     }
   }
 
@@ -829,13 +882,36 @@ struct SettingMacGatewayPage {
         this.showNotice(NOTIFICATIONS_OFF, true);
         return;
       }
-      await uploadMacGatewayPushToken(c);
+      const registered: boolean = await uploadMacGatewayPushToken(c);
       await this.refreshSlot(slot);
-      this.showNotice('推送提醒已开启', false);
+      if (registered) {
+        this.showNotice('推送提醒已开启', false);
+      } else {
+        // HMS client_id 暂缺时不报错不崩溃，前台 SSE 仍正常工作
+        this.showNotice('当前安装包暂未开启系统推送，前台实时提醒仍可正常使用', false);
+      }
     } catch (e) {
       const err: Error = e as Error;
       if (!(await this.forgetSlotIfRevoked(slot, c, err))) {
         this.showNotice(friendlyGatewayError(err), true, (): void => { this.enablePushForSlot(slot); });
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async disablePushForSlot(slot: RemoteGatewaySlot): Promise<void> {
+    const c: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (c === null || this.busy) return;
+    this.busy = true;
+    try {
+      await unregisterMacGatewayPushToken(c);
+      await this.refreshSlot(slot);
+      this.showNotice('已关闭此设备的后台推送提醒', false);
+    } catch (e) {
+      const err: Error = e as Error;
+      if (!(await this.forgetSlotIfRevoked(slot, c, err))) {
+        this.showNotice(friendlyGatewayError(err), true);
       }
     } finally {
       this.busy = false;
@@ -852,7 +928,11 @@ struct SettingMacGatewayPage {
     } catch (e) {
       const err: Error = e as Error;
       if (!(await this.forgetSlotIfRevoked(slot, c, err))) {
-        this.showNotice(friendlyGatewayError(err), true);
+        if (err instanceof MacGatewayError && (err.statusCode === 503 || err.errorCode === 'push_provider_not_configured')) {
+          this.showNotice('云端尚未配置该平台推送凭据', true);
+        } else {
+          this.showNotice(friendlyGatewayError(err), true);
+        }
       }
     } finally {
       this.busy = false;
@@ -1085,6 +1165,11 @@ struct SettingMacGatewayPage {
   // ── 文案与图标辅助 ──
 
   private slotPrimaryActionLabel(slot: RemoteGatewaySlot): string {
+    if (slot === 'mac' && this.macConnection === null) {
+      // D4：二期首版关闭新建纯 Mac 直连配对入口，统一通过 Amber 云端连接 Mac
+      if (this.cloudConnection === null) return '去连接云端';
+      return '刷新';
+    }
     const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
     if (conn === null) return '连接';
     const reach: number = slot === 'cloud' ? this.cloudReachable : this.macReachable;
@@ -1092,9 +1177,19 @@ struct SettingMacGatewayPage {
   }
 
   private handleSlotPrimaryAction(slot: RemoteGatewaySlot): void {
+    if (slot === 'mac' && this.macConnection === null) {
+      if (this.cloudConnection === null) {
+        this.activeTab = 'cloud';
+        this.openConnectSheet('cloud');
+      } else {
+        this.refreshOnlineDevices();
+        this.showNotice('正在刷新云端在线 Mac…', false);
+      }
+      return;
+    }
     const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
     if (conn === null) {
-      this.openConnectSheet(slot);
+      this.openConnectSheet('cloud');
       return;
     }
     const reach: number = slot === 'cloud' ? this.cloudReachable : this.macReachable;
@@ -1129,26 +1224,43 @@ struct SettingMacGatewayPage {
 
   private statusCardTitle(): string {
     if (this.activeTab === 'local') return localHarmonyDeviceName();
-    const slot: RemoteGatewaySlot = this.activeTab === 'mac' ? 'mac' : 'cloud';
-    const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (this.activeTab === 'mac') {
+      const cloudMac: DeviceCapabilitiesSnapshot | null = this.onlineCloudMacDevice();
+      if (cloudMac !== null) return cloudMac.deviceName;
+      if (this.macConnection !== null && this.macConnection.name.trim().length > 0) {
+        return this.macConnection.name.trim();
+      }
+      return 'Mac';
+    }
+    const conn: MacGatewayConnection | null = this.cloudConnection;
     if (conn !== null && conn.name.trim().length > 0) return conn.name.trim();
-    return slot === 'cloud' ? 'Amber 云端' : 'Mac';
+    return 'Amber 云端';
   }
 
   private statusCardSubtitle(): string {
-    const slot: RemoteGatewaySlot = this.activeTab === 'mac' ? 'mac' : 'cloud';
-    const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
+    if (this.activeTab === 'mac') {
+      if (this.onlineCloudMacDevice() !== null) return '已通过 Amber 云端协同';
+      if (this.macConnection === null) {
+        return this.cloudConnection === null ? '连接 Amber 云端后自动发现你的 Mac' : '等待 Mac 登录同一 Amber 云端';
+      }
+      if (this.macReachable === 0) return '正在检查旧版 Mac 连接…';
+      if (this.macReachable < 0) return '旧版 Mac 连接暂时不可达';
+      return '旧版 Mac 本机直连（兼容模式）';
+    }
+    const conn: MacGatewayConnection | null = this.cloudConnection;
     if (conn === null) {
       if (this.activeTab === 'local') return '未连接 Amber 云端';
       return '未连接';
     }
-    const reach: number = slot === 'cloud' ? this.cloudReachable : this.macReachable;
+    const reach: number = this.cloudReachable;
     if (reach === 0) return '正在检查连接…';
     if (reach < 0) return '暂时无法连接';
-    return this.activeTab === 'local' ? '已连接 Amber 云端' : '已连接';
+    if (this.activeTab === 'local') return '已连接 Amber 云端';
+    return this.xdevSseConnected ? '已连接 · 实时通道在线' : '已连接';
   }
 
   private slotStatusDotColor(slot: RemoteGatewaySlot): string {
+    if (slot === 'mac' && this.onlineCloudMacDevice() !== null) return SUCCESS_FG;
     const conn: MacGatewayConnection | null = this.connectionForSlot(slot);
     if (conn === null) return INK3;
     const reach: number = slot === 'cloud' ? this.cloudReachable : this.macReachable;
@@ -1230,7 +1342,7 @@ struct SettingMacGatewayPage {
     .border({ width: 0.5, color: LINE })
   }
 
-  // §0.1 只配对了 Mac、没接云端时的顶部提示
+  // §3.4 D4：只配对了旧版 Mac、没接云端时的「升级到 Amber 云端」迁移引导
   @Builder
   MacNeedsCloudBannerCard(): void {
     Row({ space: 12 }) {
@@ -1242,13 +1354,13 @@ struct SettingMacGatewayPage {
       .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
 
       Column({ space: 3 }) {
-        Text('跨设备接力、看屏、快传需要连接 Amber 云端')
+        Text('升级到 Amber 云端')
           .fontSize(13.5)
           .lineHeight(19)
-          .fontFamily(FONT_SANS_MEDIUM)
+          .fontFamily(FONT_SANS_SEMIBOLD)
           .fontColor(INK)
           .width('100%')
-        Text('连接后可在各设备间接力对话、远程查看屏幕和发送文件。')
+        Text('请先在 Mac 端接入云端并扫码连接，升级后可统一处理审批、接力、看屏与定时任务。')
           .fontSize(12)
           .lineHeight(17)
           .fontFamily(FONT_SANS)
@@ -1258,7 +1370,7 @@ struct SettingMacGatewayPage {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      Text('去连接')
+      Text('去升级')
         .fontSize(12.5)
         .lineHeight(lineHeightForSize(12.5))
         .fontFamily(FONT_SANS_MEDIUM)
@@ -1270,6 +1382,52 @@ struct SettingMacGatewayPage {
         .onClick((): void => {
           this.activeTab = 'cloud';
           this.openConnectSheet('cloud');
+        })
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 13, bottom: 13 })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  // §3.4 D4：双配对且云端已在线发现 Mac 时提示可停用旧版 Mac 本机网关
+  @Builder
+  MacCloudMergedBannerCard(): void {
+    Row({ space: 12 }) {
+      Row() {
+        Icon({ name: 'check_circle', iconSize: 17, color: SUCCESS_FG })
+      }
+      .width(34).height(34).borderRadius(10)
+      .backgroundColor(SURFACE2)
+      .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+
+      Column({ space: 3 }) {
+        Text('已通过 Amber 云端协同')
+          .fontSize(13.5)
+          .lineHeight(19)
+          .fontFamily(FONT_SANS_SEMIBOLD)
+          .fontColor(INK)
+          .width('100%')
+        Text('你的 Mac 已连入云端，可停用旧版 Mac 本机网关。')
+          .fontSize(12)
+          .lineHeight(17)
+          .fontFamily(FONT_SANS)
+          .fontColor(INK3)
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      Text('停用旧版')
+        .fontSize(12.5)
+        .lineHeight(lineHeightForSize(12.5))
+        .fontFamily(FONT_SANS_MEDIUM)
+        .fontColor(ERROR)
+        .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+        .constraintSize({ minHeight: 32 })
+        .borderRadius(999)
+        .backgroundColor(ERROR_BG)
+        .onClick((): void => {
+          this.confirmDisconnectSlot('mac');
         })
     }
     .width('100%')
@@ -1472,7 +1630,21 @@ struct SettingMacGatewayPage {
     }
     .width('100%')
     if (this.activityExpanded) {
-      if (this.recentActivities().length === 0) {
+      if (this.recentHandoffs.length > 0) {
+        ForEach(this.recentHandoffs, (ho: ConversationHandoffItem, hIdx: number): void => {
+          NavRow({
+            label: `待接续 · 来自 ${ho.sourceDeviceName}`,
+            desc: ho.summary,
+            linkText: this.busy ? '准备中…' : '继续',
+            showChevron: false,
+            isLast: this.recentActivities().length === 0 && hIdx === this.recentHandoffs.length - 1,
+            onRowClick: (): void => {
+              this.continueHandoffFromSettings(ho).catch((): void => {});
+            },
+          })
+        }, (ho: ConversationHandoffItem): string => `settings-ho-${ho.id}`)
+      }
+      if (this.recentActivities().length === 0 && this.recentHandoffs.length === 0) {
         Row() {
           Text('近期没有跨设备活动')
             .fontSize(13).fontFamily(FONT_SANS).fontColor(INK3)
@@ -1621,13 +1793,23 @@ struct SettingMacGatewayPage {
           desc: this.cloudStatus === null ? '—' : (this.pushRegisteredFor('cloud') ? '已开启' : '未开启'),
           linkText: this.cloudStatus === null ? '' : (this.pushRegisteredFor('cloud') ? '测试' : '开启'),
           showChevron: false,
-          isLast: !this.apiRelaySupported && this.cloudConfigUnsupported,
+          isLast: !this.pushRegisteredFor('cloud') && !this.apiRelaySupported && this.cloudConfigUnsupported,
           onRowClick: (): void => {
             if (this.cloudStatus === null) return;
             if (this.pushRegisteredFor('cloud')) this.testPushForSlot('cloud');
             else this.enablePushForSlot('cloud');
           },
         })
+        if (this.pushRegisteredFor('cloud')) {
+          NavRow({
+            label: '关闭本机云端推送提醒',
+            desc: '注销本设备推送令牌，仅保留前台实时通知',
+            linkText: '关闭',
+            showChevron: false,
+            isLast: !this.apiRelaySupported && this.cloudConfigUnsupported,
+            onRowClick: (): void => { this.disablePushForSlot('cloud'); },
+          })
+        }
         if (this.apiRelaySupported) {
           NavRow({
             label: this.dropSending ? '发送中…' : '快传本机剪贴板',
@@ -2032,9 +2214,12 @@ struct SettingMacGatewayPage {
                 .width('100%').padding({ left: 16, right: 16, top: 4, bottom: 6 })
               }
 
-              // §0.1 只配对 Mac、没接云端时在 Mac tab 顶部提示
-              if (this.activeTab === 'mac' && this.macConnection !== null && this.cloudConnection === null) {
+              // §3.4 D4：纯 Mac 存量用户升级到云端引导 / 双配对已通过云端协同时提示可停用旧版
+              if (this.activeTab === 'mac' && this.macMigrationStatus() === 'pure_mac_upgrade') {
                 CardGroup({ radius: 18, stroke: true, content: (): void => { this.MacNeedsCloudBannerCard(); } })
+                  .margin({ left: 16, right: 16, top: 6, bottom: 6 })
+              } else if (this.activeTab === 'mac' && this.macMigrationStatus() === 'dual_paired_cloud_mac_online') {
+                CardGroup({ radius: 18, stroke: true, content: (): void => { this.MacCloudMergedBannerCard(); } })
                   .margin({ left: 16, right: 16, top: 6, bottom: 6 })
               }
 
@@ -2104,7 +2289,7 @@ const relativeTime = (secondsSince1970: number): string => {
 
 const errorKind = (e: Error): string => e instanceof MacGatewayError ? (e as MacGatewayError).kind : '';
 
-const friendlyGatewayError = (e: Error): string => {
+const friendlyGatewayError = (e: Error | MacGatewayError): string => {
   if (e instanceof MacGatewayError) {
     if (e.kind === 'unauthorized') return '连接授权已失效，请重新配对。';
     if (e.kind === 'certificate') return '安全指纹校验未通过，请重新扫码连接。';

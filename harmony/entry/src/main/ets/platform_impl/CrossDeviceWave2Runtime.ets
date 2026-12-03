@@ -40,6 +40,12 @@ import type {
   CrossDeviceApiSupportState,
   CrossDeviceInboxResponse,
   CrossDeviceCallReceipt,
+  CrossDeviceCallResponse,
+  DeviceCapabilitiesSnapshot,
+  JsonObject,
+  JsonValue,
+  LanTicketResponse,
+  MacDecisionTrustContext,
 } from '@amber/chat-domain';
 import {
   isPendingApprovalExpired,
@@ -50,6 +56,8 @@ import {
   DeviceContextThrottleGate,
   buildHarmonyDeviceContextPayload,
   AMBER_RELAY_MAX_BYTES,
+  LAN_MAX_FILE_BYTES,
+  LAN_OVER_8MB_FALLBACK_MESSAGE,
   buildApprovalResolveRequest,
   validateApprovalResolveAction,
   mergeDualSlotPendingApprovals,
@@ -89,9 +97,51 @@ export const APP_STORAGE_XDEV_API_CALLS_SUPPORTED: string = 'xdevApiCallsSupport
 export const APP_STORAGE_XDEV_API_PEEK_SUPPORTED: string = 'xdevApiPeekSupported';
 export const APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED: string = 'xdevApiHandoffSupported';
 export const APP_STORAGE_XDEV_API_RELAY_SUPPORTED: string = 'xdevApiRelaySupported';
+export const APP_STORAGE_XDEV_API_SSE_SUPPORTED: string = 'xdevApiSseSupported';
+export const APP_STORAGE_XDEV_API_LAN_SUPPORTED: string = 'xdevApiLanSupported';
+export const APP_STORAGE_XDEV_API_SCREEN_RECORD_SUPPORTED: string = 'xdevApiScreenRecordSupported';
 
 let apiSupportState: CrossDeviceApiSupportState = defaultCrossDeviceApiSupport();
 let apiSupportGatewayKey: string = '';
+let cachedOnlineDevices: DeviceCapabilitiesSnapshot[] = [];
+
+export const getCachedOnlineDevices = (): DeviceCapabilitiesSnapshot[] => cachedOnlineDevices.slice();
+
+export const setCachedOnlineDevices = (devices: DeviceCapabilitiesSnapshot[]): void => {
+  cachedOnlineDevices = devices.slice();
+};
+
+export const updateCachedOnlineDevicePresence = (snapshot: DeviceCapabilitiesSnapshot): void => {
+  const next: DeviceCapabilitiesSnapshot[] = [];
+  let replaced: boolean = false;
+  for (let i: number = 0; i < cachedOnlineDevices.length; i++) {
+    const existing: DeviceCapabilitiesSnapshot = cachedOnlineDevices[i];
+    if (existing.deviceId === snapshot.deviceId) {
+      next.push(snapshot);
+      replaced = true;
+    } else {
+      next.push(existing);
+    }
+  }
+  if (!replaced) next.push(snapshot);
+  cachedOnlineDevices = next;
+};
+
+export const refreshCachedOnlineDevices = async (kv?: KeyValueStore): Promise<DeviceCapabilitiesSnapshot[]> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  if (cfg.cloud === null) {
+    cachedOnlineDevices = [];
+    return [];
+  }
+  try {
+    const list: DeviceCapabilitiesSnapshot[] = await MacGatewayClient.of(cfg.cloud).getDeviceCapabilities();
+    cachedOnlineDevices = list.slice();
+    return list;
+  } catch (_e) {
+    return cachedOnlineDevices.slice();
+  }
+};
 
 const publishApiSupportToAppStorage = (): void => {
   try {
@@ -100,6 +150,9 @@ const publishApiSupportToAppStorage = (): void => {
     AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_PEEK_SUPPORTED, apiSupportState.screenPeek);
     AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_HANDOFF_SUPPORTED, apiSupportState.handoff);
     AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_RELAY_SUPPORTED, apiSupportState.relay);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_SSE_SUPPORTED, apiSupportState.sse);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_LAN_SUPPORTED, apiSupportState.lanTicket);
+    AppStorage.setOrCreate<boolean>(APP_STORAGE_XDEV_API_SCREEN_RECORD_SUPPORTED, apiSupportState.screenRecord);
   } catch (_e) {
     // 非 UI 环境忽略
   }
@@ -111,6 +164,9 @@ export const getCrossDeviceApiSupport = (): CrossDeviceApiSupportState => ({
   screenPeek: apiSupportState.screenPeek,
   handoff: apiSupportState.handoff,
   relay: apiSupportState.relay,
+  sse: apiSupportState.sse,
+  lanTicket: apiSupportState.lanTicket,
+  screenRecord: apiSupportState.screenRecord,
 });
 
 export const resetCrossDeviceApiSupport = (gatewayKey: string = ''): void => {
@@ -225,6 +281,14 @@ export const resolveCrossDeviceApproval = async (
     throw new Error('未配对目标终端，无法提交审批结果');
   }
   const req = buildApprovalResolveRequest(decision, conn.deviceId, answer, reason);
+  const trustContext: MacDecisionTrustContext | undefined = !byVoice && decision === 'approve' && biometricVerified
+    ? {
+      surface: 'app',
+      trustedForeground: true,
+      biometricVerified: true,
+      gatewayIdMatches: true,
+    }
+    : undefined;
   try {
     const source: MacGatewayConnection = conn;
     const result: ApprovalResolveResponse = await MacGatewayClient.of(source).resolveApproval(
@@ -232,7 +296,7 @@ export const resolveCrossDeviceApproval = async (
         const latest: DualSlotGatewayConfig = await loadDualSlotGateways(store);
         return sameGatewaySlotPairing(item.slot === 'mac' ? latest.mac : latest.cloud, source)
           && !isPendingApprovalExpired(item, Date.now());
-      },
+      }, trustContext,
     );
     closedApprovals.set(item.id, Date.now() + APPROVAL_CLOSE_GRACE_MS);
     return result;
@@ -914,6 +978,7 @@ const extensionForMime = (mime: string, fallbackName: string = ''): string => {
   if (lower === 'image/png') return 'png';
   if (lower === 'image/webp') return 'webp';
   if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
+  if (lower === 'video/mp4') return 'mp4';
   if (lower === 'application/pdf') return 'pdf';
   if (lower === 'text/plain') return 'txt';
   if (lower === 'application/json') return 'json';
@@ -931,24 +996,25 @@ const sanitizeLocalFilename = (name: string, fallbackExt: string): string => {
   return `file_${Date.now()}.${fallbackExt}`;
 };
 
-export const saveBase64MediaToLocalFile = async (
-  base64: string,
+export const saveBinaryMediaToLocalFile = (
+  bytes: Uint8Array,
   mime: string,
-  kind: 'image' | 'file',
+  kind: 'image' | 'file' | 'video',
   filename?: string,
   conversationId: string = 'cross_device',
-): Promise<string> => {
+  maxBytes: number = AMBER_RELAY_MAX_BYTES,
+): string => {
   const ctx: common.UIAbilityContext | undefined = AppStorage.get<common.UIAbilityContext>('abilityContext');
   if (ctx === undefined || ctx.filesDir.length === 0) {
     throw new Error('本地存储目录未就绪');
   }
-  const bytes: Uint8Array = await new util.Base64Helper().decode(base64);
-  if (bytes.byteLength === 0 || bytes.byteLength > AMBER_RELAY_MAX_BYTES) {
-    throw new Error('内容为空或超过 8 MB 大小限制');
+  if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
+    throw new Error('内容为空或超过大小限制');
   }
   const safeConv: string = conversationId.replace(/[^A-Za-z0-9_-]/g, '_').substring(0, 48) || 'cross_device';
-  const folder: string = kind === 'image' ? `chat_images/${safeConv}` : `relay_files/${safeConv}`;
-  const parentDir: string = `${ctx.filesDir}/${kind === 'image' ? 'chat_images' : 'relay_files'}`;
+  const rootName: string = kind === 'image' ? 'chat_images' : 'relay_files';
+  const folder: string = `${rootName}/${safeConv}`;
+  const parentDir: string = `${ctx.filesDir}/${rootName}`;
   const targetDir: string = `${ctx.filesDir}/${folder}`;
   try { fileIo.mkdirSync(parentDir); } catch (_e) {}
   try { fileIo.mkdirSync(targetDir); } catch (_e) {}
@@ -966,7 +1032,18 @@ export const saveBase64MediaToLocalFile = async (
   } finally {
     fileIo.closeSync(file);
   }
-  return kind === 'image' ? `file://${fullPath}` : fullPath;
+  return kind === 'image' || kind === 'video' ? `file://${fullPath}` : fullPath;
+};
+
+export const saveBase64MediaToLocalFile = async (
+  base64: string,
+  mime: string,
+  kind: 'image' | 'file' | 'video',
+  filename?: string,
+  conversationId: string = 'cross_device',
+): Promise<string> => {
+  const bytes: Uint8Array = await new util.Base64Helper().decode(base64);
+  return saveBinaryMediaToLocalFile(bytes, mime, kind, filename, conversationId, AMBER_RELAY_MAX_BYTES);
 };
 
 export interface RemoteScreenPeekOptions {
@@ -1025,6 +1102,45 @@ export const requestRemoteScreenPeek = async (
     return { status: 'unsupported', message: '当前云端版本暂不支持远程查看屏幕。' };
   }
   const client: MacGatewayClient = MacGatewayClient.of(conn);
+  // §3.3 局域网直连看屏加速：目标声明 lanAccel 时优先走 1.5s LAN 直连，任一失败自动回退云端通道
+  if (targetDeviceId !== undefined && targetDeviceId.trim().length > 0 && apiSupportState.lanTicket) {
+    const cleanTarget: string = targetDeviceId.trim();
+    const targetSnap: DeviceCapabilitiesSnapshot | undefined = cachedOnlineDevices.find(
+      (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === cleanTarget,
+    );
+    if (targetSnap !== undefined && targetSnap.lanAccel !== undefined && targetSnap.lanAccel.enabled) {
+      try {
+        const ticket: LanTicketResponse = await client.issueLanTicket(cleanTarget, { scope: 'screen_peek' });
+        const jpegBytes: Uint8Array | null = await client.lanScreenPeek(ticket, 1280);
+        if (jpegBytes !== null && jpegBytes.byteLength > 0) {
+          let imageUrl: string | undefined = undefined;
+          if (options?.saveToFile === true) {
+            imageUrl = saveBinaryMediaToLocalFile(jpegBytes, 'image/jpeg', 'image', undefined, options.conversationId);
+          }
+          let pixelMap: image.PixelMap | undefined = undefined;
+          if (options?.decodePixelMap !== false) {
+            const b64: string = await new util.Base64Helper().encodeToString(jpegBytes);
+            pixelMap = await decodeScreenPeekImage(b64, 'image/jpeg');
+          }
+          const devName: string = targetSnap.deviceName || '远端设备';
+          return {
+            status: 'ok',
+            deviceId: cleanTarget,
+            deviceName: devName,
+            imageUrl,
+            pixelMap,
+            message: `已获取 ${devName} 的屏幕画面`,
+          };
+        }
+      } catch (lanErr) {
+        const err: Error = lanErr instanceof Error ? lanErr : new Error(String(lanErr));
+        if (isUnsupportedStatus(err)) {
+          markCrossDeviceApiFeatureUnsupported('lanTicket');
+        }
+        // LAN 不可达或失败时静默回退云端看屏
+      }
+    }
+  }
   try {
     let response: RemoteScreenPeekResponse;
     try {
@@ -1126,6 +1242,263 @@ export const loadDialogueResultAttachments = async (
     attachments.push(attachment);
   }
   return attachments;
+};
+
+export interface SendFileLanOrCloudOutcome {
+  viaLan: boolean;
+  relayId: string;
+  ticketId?: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+/**
+ * §3.3 跨设备发文件：目标启用 lanAccel 时优先走 1.5s 局域网直连；
+ * 失败时 ≤ 8 MiB 自动无感回退云端 /v2/relay/items，> 8 MiB 返回明确人话提示。
+ */
+export const sendFileWithLanFallback = async (
+  conn: MacGatewayConnection,
+  targetDeviceId: string,
+  bytes: Uint8Array,
+  mimeType: string,
+  filename: string,
+): Promise<SendFileLanOrCloudOutcome> => {
+  if (bytes.byteLength <= 0 || bytes.byteLength > LAN_MAX_FILE_BYTES) {
+    throw new Error('文件为空或超过最大传输限制。');
+  }
+  const client: MacGatewayClient = MacGatewayClient.of(conn);
+  const cleanTarget: string = targetDeviceId.trim();
+  const targetSnap: DeviceCapabilitiesSnapshot | undefined = cachedOnlineDevices.find(
+    (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === cleanTarget,
+  );
+  const shouldTryLan: boolean = apiSupportState.lanTicket && (
+    bytes.byteLength > AMBER_RELAY_MAX_BYTES
+    || (targetSnap !== undefined && targetSnap.lanAccel !== undefined && targetSnap.lanAccel.enabled)
+  );
+  if (shouldTryLan && cleanTarget.length > 0) {
+    try {
+      const ticket: LanTicketResponse = await client.issueLanTicket(cleanTarget, {
+        scope: 'file_upload',
+        sizeBytes: bytes.byteLength,
+        mimeType,
+        filename,
+      });
+      const ok: boolean = await client.lanUploadFile(ticket, bytes, mimeType, filename);
+      if (ok) {
+        return {
+          viaLan: true,
+          relayId: `lan:${ticket.ticketId}`,
+          ticketId: ticket.ticketId,
+          name: filename,
+          mimeType,
+          sizeBytes: bytes.byteLength,
+        };
+      }
+    } catch (lanErr) {
+      const err: Error = lanErr instanceof Error ? lanErr : new Error(String(lanErr));
+      if (isUnsupportedStatus(err)) {
+        markCrossDeviceApiFeatureUnsupported('lanTicket');
+      }
+    }
+  }
+  if (bytes.byteLength > AMBER_RELAY_MAX_BYTES) {
+    throw new Error(LAN_OVER_8MB_FALLBACK_MESSAGE);
+  }
+  const dataBase64: string = await new util.Base64Helper().encodeToString(bytes);
+  const meta: AmberRelayItemMeta = await client.createRelayItem({
+    kind: mimeType.startsWith('image/') ? 'image' : 'file',
+    mimeType,
+    filename,
+    dataBase64,
+    targetDeviceId: cleanTarget,
+    ttlSeconds: 900,
+  });
+  return {
+    viaLan: false,
+    relayId: meta.id,
+    name: meta.filename ?? filename,
+    mimeType: meta.mimeType,
+    sizeBytes: meta.byteSize,
+  };
+};
+
+export interface RemoteScreenRecordResult {
+  status: 'ok' | 'unpaired' | 'unsupported' | 'error';
+  message: string;
+  deviceId: string;
+  deviceName: string;
+  relayId?: string;
+  localPath?: string;
+  videoRef?: string;
+  posterRef?: string;
+  durationMs: number;
+  sizeBytes: number;
+}
+
+const readJsonStr = (obj: JsonObject, key: string): string => {
+  const v: JsonValue | undefined = obj[key];
+  return typeof v === 'string' ? v.trim() : '';
+};
+
+const readJsonNum = (obj: JsonObject, key: string, fallback: number): number => {
+  const v: JsonValue | undefined = obj[key];
+  return typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : fallback;
+};
+
+/**
+ * F-lite：委托其他在线设备执行 screen.record（1–30s），下载短视频和可选首帧图落盘供对话视频卡片播放。
+ */
+export const requestRemoteScreenRecord = async (
+  targetDeviceId: string,
+  seconds: number,
+  kv?: KeyValueStore,
+  conversationId: string = 'cross_device',
+): Promise<RemoteScreenRecordResult> => {
+  const cleanTarget: string = targetDeviceId.trim();
+  const safeSeconds: number = Math.max(1, Math.min(30, Math.round(Number.isFinite(seconds) ? seconds : 10)));
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+  const conn: MacGatewayConnection | null = cfg.cloud;
+  syncApiSupportGatewayKey(conn);
+  if (conn === null) {
+    return {
+      status: 'unpaired',
+      message: '请先在「设置 › Amber 多终端 › 云端」完成连接后再录制其他设备屏幕。',
+      deviceId: cleanTarget,
+      deviceName: '远端设备',
+      durationMs: 0,
+      sizeBytes: 0,
+    };
+  }
+  const targetSnap: DeviceCapabilitiesSnapshot | undefined = cachedOnlineDevices.find(
+    (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === cleanTarget,
+  );
+  const devName: string = targetSnap?.deviceName ?? '远端设备';
+  const client: MacGatewayClient = MacGatewayClient.of(conn);
+  try {
+    let resp: CrossDeviceCallResponse = await client.createDeviceCall(cleanTarget, {
+      tool: 'screen.record',
+      arguments: { seconds: safeSeconds },
+      waitSeconds: 25,
+      conversationId,
+    });
+    let attempts: number = 0;
+    while (resp.status === 'pending' && resp.callId.length > 0 && attempts < 10) {
+      attempts += 1;
+      await new Promise<void>((resolve: () => void): void => { setTimeout((): void => { resolve(); }, 2000); });
+      resp = await client.getDeviceCall(resp.callId);
+    }
+    if (resp.status !== 'completed' || resp.result === null || typeof resp.result !== 'object' || Array.isArray(resp.result)) {
+      const errCode: string = resp.error?.code ?? '';
+      if (errCode === 'unsupported' || errCode === 'unsupported_tool') {
+        return {
+          status: 'unsupported',
+          message: '目标设备暂不支持录制屏幕。',
+          deviceId: cleanTarget,
+          deviceName: devName,
+          durationMs: 0,
+          sizeBytes: 0,
+        };
+      }
+      return {
+        status: 'error',
+        message: resp.error?.message ?? '目标设备未能完成录屏。',
+        deviceId: cleanTarget,
+        deviceName: devName,
+        durationMs: 0,
+        sizeBytes: 0,
+      };
+    }
+    const resObj: JsonObject = resp.result as JsonObject;
+    const relayId: string = readJsonStr(resObj, 'relayId');
+    const posterRelayId: string = readJsonStr(resObj, 'posterRef') || readJsonStr(resObj, 'posterRelayId');
+    const durationMs: number = readJsonNum(resObj, 'durationMs', safeSeconds * 1000);
+    let sizeBytes: number = readJsonNum(resObj, 'sizeBytes', 0);
+    let localVideoUrl: string | undefined = undefined;
+    let localPosterUrl: string | undefined = undefined;
+    if (relayId.length > 0) {
+      try {
+        const detail: AmberRelayItemDetail = await client.getRelayItem(relayId);
+        if (detail.dataBase64 !== undefined && detail.dataBase64.length > 0 && detail.byteSize <= AMBER_RELAY_MAX_BYTES) {
+          localVideoUrl = await saveBase64MediaToLocalFile(
+            detail.dataBase64,
+            detail.mimeType || 'video/mp4',
+            'video',
+            detail.filename ?? `screen_record_${Date.now()}.mp4`,
+            conversationId,
+          );
+          sizeBytes = detail.byteSize;
+        }
+      } catch (_e) {
+        // 下载失败仍保留 relayId 供卡片点击时按需下载
+      }
+    }
+    if (posterRelayId.length > 0) {
+      if (posterRelayId.startsWith('file://') || posterRelayId.startsWith('/')) {
+        localPosterUrl = posterRelayId.startsWith('file://') ? posterRelayId : `file://${posterRelayId}`;
+      } else {
+        try {
+          const posterDetail: AmberRelayItemDetail = await client.getRelayItem(posterRelayId);
+          if (posterDetail.dataBase64 !== undefined && posterDetail.dataBase64.length > 0) {
+            localPosterUrl = await saveBase64MediaToLocalFile(
+              posterDetail.dataBase64,
+              posterDetail.mimeType || 'image/jpeg',
+              'image',
+              posterDetail.filename ?? `poster_${Date.now()}.jpg`,
+              conversationId,
+            );
+          }
+        } catch (_e) {
+          localPosterUrl = posterRelayId;
+        }
+      }
+    }
+    return {
+      status: 'ok',
+      message: `已获取 ${devName} 的屏幕录制`,
+      deviceId: cleanTarget,
+      deviceName: devName,
+      relayId: relayId.length > 0 ? relayId : undefined,
+      localPath: localVideoUrl,
+      videoRef: localVideoUrl ?? (relayId.length > 0 ? relayId : undefined),
+      posterRef: localPosterUrl,
+      durationMs,
+      sizeBytes,
+    };
+  } catch (e) {
+    const err: Error = e instanceof Error ? e : new Error(String(e));
+    if (isUnauthorizedError(err)) {
+      await clearRevokedGatewayPairing(store, conn).catch((): void => {});
+      return {
+        status: 'unpaired',
+        message: '云端连接已失效，请重新连接。',
+        deviceId: cleanTarget,
+        deviceName: devName,
+        durationMs: 0,
+        sizeBytes: 0,
+      };
+    }
+    if (isUnsupportedStatus(err)) {
+      markCrossDeviceApiFeatureUnsupported('screenRecord');
+      return {
+        status: 'unsupported',
+        message: '当前云端版本暂不支持远程录制屏幕。',
+        deviceId: cleanTarget,
+        deviceName: devName,
+        durationMs: 0,
+        sizeBytes: 0,
+      };
+    }
+    return {
+      status: 'error',
+      message: '暂时无法录制目标设备屏幕，请稍后重试。',
+      deviceId: cleanTarget,
+      deviceName: devName,
+      durationMs: 0,
+      sizeBytes: 0,
+    };
+  }
 };
 
 export const requestAndroidRemoteScreenPeek = async (

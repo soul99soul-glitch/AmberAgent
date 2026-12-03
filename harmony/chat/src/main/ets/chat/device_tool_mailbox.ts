@@ -65,12 +65,88 @@ export const isDeviceToolConsentGranted = (
   return consent.mediaBridge;
 };
 
+export const DEVICE_TOOL_MAX_TOOL_SPECS_BYTES: number = 16 * 1024;
+
+export interface DeviceToolSpec {
+  name: string;
+  description: string;
+  parameters: JsonObject;
+}
+
+export interface DeviceLanAccelInfo {
+  enabled: boolean;
+  addresses: string[];
+  port: number;
+  spkiFingerprint: string;
+}
+
+export const HARMONY_DEVICE_TOOL_SPECS: ReadonlyArray<DeviceToolSpec> = [
+  {
+    name: 'device_status',
+    description: '查询鸿蒙设备当前电量、充电状态、网络类型、机型名称与前后台状态。',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'device_clipboard_read',
+    description: '读取鸿蒙设备当前剪贴板文本（仅应用在前台时可用）。',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'device_clipboard_write',
+    description: '向鸿蒙设备剪贴板写入一段文本。',
+    parameters: {
+      type: 'object',
+      properties: { text: { type: 'string', description: '要写入剪贴板的文本内容' } },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'device_media_search',
+    description: '按关键字检索鸿蒙设备 Amber 托管目录中的图片。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '文件名关键词' },
+        limit: { type: 'number', description: '返回数量上限（1-10）' },
+        screenshotsOnly: { type: 'boolean', description: '是否仅筛选截图' },
+        uploadThumbnail: { type: 'boolean', description: '是否同时上传首张缩略图到中转' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'device_media_latest',
+    description: '获取鸿蒙设备 Amber 托管目录中最近保存的图片列表。',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: '返回数量上限（1-10）' },
+        screenshotsOnly: { type: 'boolean', description: '是否仅筛选截图' },
+        uploadThumbnail: { type: 'boolean', description: '是否同时上传首张缩略图到中转' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'device_media_read',
+    description: '读取指定 ID 的 Amber 托管图片并上传中转返回 relayId。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '图片 ID（来自 device_media_latest 或 device_media_search）' },
+      },
+      required: ['id'],
+    },
+  },
+];
+
 export interface DeviceCapabilitiesRegisterRequest {
   protocol: string;
   appVersion: string;
   platform: 'harmony';
   tools: string[];
   consent: Record<string, boolean>;
+  toolSpecs?: DeviceToolSpec[];
 }
 
 export const buildDeviceCapabilitiesRequest = (
@@ -84,6 +160,13 @@ export const buildDeviceCapabilitiesRequest = (
     tools.push('device_clipboard_write');
   }
   if (consent.mediaBridge) tools.push('device_media_search', 'device_media_latest', 'device_media_read');
+  const toolSpecs: DeviceToolSpec[] = [];
+  for (let i: number = 0; i < HARMONY_DEVICE_TOOL_SPECS.length; i++) {
+    const spec: DeviceToolSpec = HARMONY_DEVICE_TOOL_SPECS[i];
+    if (tools.indexOf(spec.name) >= 0) {
+      toolSpecs.push(spec);
+    }
+  }
   const consentMap: Record<string, boolean> = {
     'deviceStatus': consent.deviceStatus,
     'clipboard': consent.clipboard,
@@ -95,6 +178,7 @@ export const buildDeviceCapabilitiesRequest = (
     platform: DEVICE_TOOL_PLATFORM_HARMONY,
     tools,
     consent: consentMap,
+    toolSpecs,
   };
 };
 
@@ -120,6 +204,8 @@ export interface DeviceCapabilitiesSnapshot {
   lastSeenAtMs?: number;
   tools: string[];
   consent?: Record<string, boolean>;
+  toolSpecs?: DeviceToolSpec[];
+  lanAccel?: DeviceLanAccelInfo;
 }
 
 interface RawDeviceCallPollEnvelope {
@@ -132,9 +218,24 @@ interface RawDeviceCapabilitiesEnvelope {
   items?: DeviceCapabilitiesWireSnapshot[];
 }
 
-interface DeviceCapabilitiesWireSnapshot extends Partial<DeviceCapabilitiesSnapshot> {
+interface RawDeviceToolSpecWire {
+  name?: string;
+  description?: string;
+  parameters?: JsonValue;
+}
+
+interface RawDeviceLanAccelWire {
+  enabled?: boolean;
+  addresses?: string[];
+  port?: number;
+  spkiFingerprint?: string;
+}
+
+interface DeviceCapabilitiesWireSnapshot extends Partial<Omit<DeviceCapabilitiesSnapshot, 'toolSpecs' | 'lanAccel'>> {
   live?: boolean;
   updatedAtMs?: number;
+  toolSpecs?: RawDeviceToolSpecWire[];
+  lanAccel?: RawDeviceLanAccelWire;
 }
 
 export const normalizeDeviceCallPollItem = (
@@ -212,7 +313,74 @@ export const normalizeDeviceCapabilitiesSnapshot = (
     }
     snap.consent = consentOut;
   }
+  if (Array.isArray(raw.toolSpecs)) {
+    const specs: DeviceToolSpec[] = [];
+    for (let i: number = 0; i < raw.toolSpecs.length; i++) {
+      const entry: RawDeviceToolSpecWire = raw.toolSpecs[i];
+      if (entry === null || entry === undefined || typeof entry !== 'object') continue;
+      const name: string = typeof entry.name === 'string' ? entry.name.trim() : '';
+      if (name.length === 0) continue;
+      const description: string = typeof entry.description === 'string' ? entry.description.trim() : '';
+      const parameters: JsonObject = entry.parameters !== null && entry.parameters !== undefined
+        && typeof entry.parameters === 'object' && !Array.isArray(entry.parameters)
+        ? entry.parameters as JsonObject
+        : { type: 'object', properties: {} };
+      specs.push({ name, description, parameters });
+    }
+    if (specs.length > 0) snap.toolSpecs = specs;
+  }
+  if (raw.lanAccel !== null && raw.lanAccel !== undefined && typeof raw.lanAccel === 'object') {
+    const la: RawDeviceLanAccelWire = raw.lanAccel;
+    const addrs: string[] = [];
+    if (Array.isArray(la.addresses)) {
+      for (let i: number = 0; i < la.addresses.length; i++) {
+        const a: string = typeof la.addresses[i] === 'string' ? la.addresses[i].trim() : '';
+        if (a.length > 0 && addrs.indexOf(a) < 0) addrs.push(a);
+      }
+    }
+    const fp: string = typeof la.spkiFingerprint === 'string' ? la.spkiFingerprint.trim() : '';
+    const port: number = typeof la.port === 'number' && Number.isFinite(la.port) && la.port > 0 && la.port <= 65535
+      ? Math.floor(la.port)
+      : 47823;
+    if (addrs.length > 0 && fp.length > 0) {
+      snap.lanAccel = {
+        enabled: la.enabled !== false,
+        addresses: addrs,
+        port,
+        spkiFingerprint: fp,
+      };
+    }
+  }
   return snap;
+};
+
+/**
+ * D-lite：将每台在线设备上报的 toolSpecs 格式化为 device_call 的工具说明片段，
+ * 让模型清楚知道每台在线设备能做什么以及参数结构，仍统一走 device_call。
+ */
+export const formatOnlineDeviceToolSpecsForPrompt = (
+  devices: ReadonlyArray<DeviceCapabilitiesSnapshot>,
+  maxChars: number = 6000,
+): string => {
+  const sections: string[] = [];
+  for (let i: number = 0; i < devices.length; i++) {
+    const dev: DeviceCapabilitiesSnapshot = devices[i];
+    if (dev.online === false) continue;
+    const specs: DeviceToolSpec[] | undefined = dev.toolSpecs;
+    if (specs === undefined || specs.length === 0) continue;
+    const lines: string[] = [`- ${dev.deviceName} (${dev.platform}, deviceId=${dev.deviceId}):`];
+    for (let j: number = 0; j < specs.length; j++) {
+      const s: DeviceToolSpec = specs[j];
+      const schemaStr: string = JSON.stringify(s.parameters);
+      const clippedSchema: string = schemaStr.length > 260 ? `${schemaStr.substring(0, 259)}…` : schemaStr;
+      lines.push(`  • ${s.name}: ${s.description || '远程设备能力'} | params=${clippedSchema}`);
+    }
+    sections.push(lines.join('\n'));
+  }
+  if (sections.length === 0) return '';
+  const body: string = `\n当前在线设备能力规格（toolSpecs）：\n${sections.join('\n')}`;
+  if (body.length <= maxChars) return body;
+  return `${body.substring(0, Math.max(0, maxChars - 1))}…`;
 };
 
 export const normalizeDeviceCapabilitiesSnapshots = (

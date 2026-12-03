@@ -7,16 +7,21 @@ import type { JsonObject, JsonValue } from './json.ts';
 import type { AgentTool, InputSchemaObj } from './tool.ts';
 import { makeAgentTool, makeInputSchemaObj } from './tool.ts';
 import type { UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage } from './message.ts';
-import type { DeviceCapabilitiesSnapshot } from './device_tool_mailbox.ts';
+import type { DeviceCapabilitiesSnapshot, DeviceToolSpec } from './device_tool_mailbox.ts';
+import { formatOnlineDeviceToolSpecsForPrompt } from './device_tool_mailbox.ts';
 import type { CrossDeviceCallResponse } from './cross_device_contract.ts';
-import type { CrossDeviceCardAttachment } from './cross_device_card.ts';
+import { humanCapabilityLabel } from './cross_device_contract.ts';
+import type { CrossDeviceCardAttachment, OrchestrationStep } from './cross_device_card.ts';
 import {
   makeFileCrossDeviceCard,
   crossDeviceResultMessageParts,
   makeHandoffCrossDeviceCard,
+  makeOrchestrationCrossDeviceCard,
   makeResultCrossDeviceCard,
   makeScreenCrossDeviceCard,
+  upsertOrchestrationStep,
 } from './cross_device_card.ts';
+import type { HandoffKind } from './conversation_handoff.ts';
 import { newId } from './ids.ts';
 
 export interface CrossDeviceScreenSnapshotOutcome {
@@ -25,6 +30,20 @@ export interface CrossDeviceScreenSnapshotOutcome {
   deviceName: string;
   imageUrl?: string;
   relayId?: string;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface CrossDeviceScreenRecordOutcome {
+  ok: boolean;
+  deviceId: string;
+  deviceName: string;
+  relayId?: string;
+  localPath?: string;
+  videoRef?: string;
+  posterRef?: string;
+  durationMs: number;
+  sizeBytes: number;
   errorCode?: string;
   message?: string;
 }
@@ -100,6 +119,7 @@ export interface CrossDeviceToolPort {
     waitSeconds?: number,
   ) => Promise<CrossDeviceCallResponse>;
   captureDeviceScreen: (deviceId: string) => Promise<CrossDeviceScreenSnapshotOutcome>;
+  recordDeviceScreen?: (deviceId: string, seconds: number) => Promise<CrossDeviceScreenRecordOutcome>;
   sendFileToDevice: (
     deviceId: string,
     path?: string,
@@ -108,6 +128,7 @@ export interface CrossDeviceToolPort {
   handoffConversation: (
     deviceId?: string,
     pendingTask?: string,
+    kind?: HandoffKind,
   ) => Promise<CrossDeviceHandoffOutcome>;
   delegateTask: (
     target: 'mac' | 'cloud',
@@ -118,6 +139,7 @@ export interface CrossDeviceToolPort {
     card: UIMessagePartCrossDeviceCard,
     modelId?: string | null,
   ) => Promise<void>;
+  cachedOnlineDevices?: () => DeviceCapabilitiesSnapshot[];
 }
 
 const asInputObject = (input: JsonValue): JsonObject => {
@@ -161,11 +183,68 @@ const isNotFoundError = (err: Error): boolean => {
   return candidate.statusCode === 404 || candidate.statusCode === 405 || candidate.statusCode === 501;
 };
 
-export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] => {
+const extractRelayIdFromResult = (result: JsonValue | null): string | null => {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return null;
+  const obj: JsonObject = result as JsonObject;
+  const raw: JsonValue | undefined = obj['relayId'];
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
+  return null;
+};
+
+const summarizeCallResult = (resp: CrossDeviceCallResponse): string | null => {
+  if (resp.error !== null) return resp.error.message;
+  if (resp.result === null) return resp.status === 'completed' ? '已完成' : null;
+  if (typeof resp.result === 'string') {
+    const clean: string = resp.result.trim();
+    return clean.length > 100 ? `${clean.substring(0, 99)}…` : clean;
+  }
+  if (typeof resp.result === 'object' && !Array.isArray(resp.result)) {
+    const obj: JsonObject = resp.result as JsonObject;
+    const summaryRaw: JsonValue | undefined = obj['summary'] ?? obj['message'] ?? obj['text'];
+    if (typeof summaryRaw === 'string' && summaryRaw.trim().length > 0) {
+      const clean: string = summaryRaw.trim();
+      return clean.length > 100 ? `${clean.substring(0, 99)}…` : clean;
+    }
+  }
+  const serialized: string = JSON.stringify(resp.result);
+  return serialized.length > 100 ? `${serialized.substring(0, 99)}…` : serialized;
+};
+
+const serializeToolSpecs = (specs: DeviceToolSpec[]): JsonValue[] => {
+  const out: JsonValue[] = [];
+  for (let i: number = 0; i < specs.length; i++) {
+    const s: DeviceToolSpec = specs[i];
+    out.push({
+      name: s.name,
+      description: s.description,
+      parameters: s.parameters,
+    });
+  }
+  return out;
+};
+
+export const createCrossDeviceTools = (
+  port: CrossDeviceToolPort,
+  initialOnlineDevices: ReadonlyArray<DeviceCapabilitiesSnapshot> = [],
+): AgentTool[] => {
+  let latestDevices: DeviceCapabilitiesSnapshot[] = initialOnlineDevices.length > 0
+    ? initialOnlineDevices.slice()
+    : (port.cachedOnlineDevices !== undefined ? port.cachedOnlineDevices().slice() : []);
+  let activeOrchestrationCard: UIMessagePartCrossDeviceCard | null = null;
+  let pendingFirstStep: OrchestrationStep | null = null;
+  let orchestrationStepSeq: number = 0;
+
+  const resolveDeviceName = (deviceId: string): string => {
+    const found: DeviceCapabilitiesSnapshot | undefined = latestDevices.find(
+      (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === deviceId,
+    );
+    return found !== undefined ? found.deviceName : deviceId;
+  };
+
   // 1. device_list — 无需审批
   const deviceListTool: AgentTool = makeAgentTool({
     name: 'device_list',
-    description: '列出当前账号下已配对的跨设备列表、在线状态、最近活跃时间和各自开放的能力。',
+    description: '列出当前账号下已配对的跨设备列表、在线状态、最近活跃时间和各自开放的能力（含 toolSpecs）。',
     parameters: (): InputSchemaObj => makeInputSchemaObj({}, []),
     execute: async (_input: JsonValue): Promise<UIMessagePart[]> => {
       if (!(await port.isCloudPaired())) {
@@ -173,14 +252,21 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
       }
       try {
         const snapshots: DeviceCapabilitiesSnapshot[] = await port.listDevices();
-        const rows: JsonValue[] = snapshots.map((d: DeviceCapabilitiesSnapshot): JsonObject => ({
-          deviceId: d.deviceId,
-          name: d.deviceName,
-          platform: d.platform,
-          online: d.online === true,
-          lastActiveAt: d.lastSeenAtMs ?? 0,
-          capabilities: d.tools.slice(),
-        }));
+        latestDevices = snapshots.slice();
+        const rows: JsonValue[] = snapshots.map((d: DeviceCapabilitiesSnapshot): JsonObject => {
+          const row: JsonObject = {
+            deviceId: d.deviceId,
+            name: d.deviceName,
+            platform: d.platform,
+            online: d.online === true,
+            lastActiveAt: d.lastSeenAtMs ?? 0,
+            capabilities: d.tools.slice(),
+          };
+          if (d.toolSpecs !== undefined && d.toolSpecs.length > 0) {
+            row['toolSpecs'] = serializeToolSpecs(d.toolSpecs);
+          }
+          return row;
+        });
         return [textPart(rows)];
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));
@@ -192,14 +278,18 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
     },
   });
 
-  // 2. device_call — 按目标工具风险级别
+  // 2. device_call — 按目标工具风险级别；D-lite 注入在线设备 toolSpecs；§4 顺序调用原地更新编排卡片
+  const specsSuffix: string = formatOnlineDeviceToolSpecsForPrompt(latestDevices);
   const deviceCallTool: AgentTool = makeAgentTool({
     name: 'device_call',
-    description: '通过云端调用另一台在线设备已声明的能力工具（如 Android 虚拟屏工具、Mac 任务工具或剪贴板/媒体工具）。',
+    description: `通过云端调用另一台在线设备已声明的能力工具（如 Android 虚拟屏工具、Mac 任务工具或剪贴板/媒体工具）。连续多步调用跨设备能力时会自动在当前对话原地更新跨设备编排卡片。${specsSuffix}`,
     parameters: (): InputSchemaObj => makeInputSchemaObj({
       deviceId: { type: 'string', description: '目标设备的 deviceId（来自 device_list）' },
       tool: { type: 'string', description: '目标设备 capabilities 中已声明的工具名' },
       arguments: { type: 'object', description: '传给目标工具的参数对象' },
+      orchestrationId: { type: 'string', description: '可选：多步跨设备编排卡片 ID，传入同一 ID 原地更新同一张卡片' },
+      taskTitle: { type: 'string', description: '可选：本次跨设备编排任务的标题' },
+      stepTitle: { type: 'string', description: '可选：当前这一步的人类可读步骤名称' },
     }, ['deviceId', 'tool', 'arguments']),
     execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
       if (!(await port.isCloudPaired())) {
@@ -212,17 +302,106 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
         return [deviceCallErrorPart('invalid_request', '请指定目标设备和要调用的能力。')];
       }
       const args: JsonObject = readObjectArg(obj, 'arguments');
+      const orchestrationId: string | null = readStringArg(obj, 'orchestrationId');
+      const taskTitle: string | null = readStringArg(obj, 'taskTitle');
+      const stepTitleArg: string | null = readStringArg(obj, 'stepTitle');
+      const targetDeviceName: string = resolveDeviceName(deviceId);
+      const stepTitle: string = stepTitleArg ?? `${targetDeviceName} · ${humanCapabilityLabel(toolName)}`;
+      const explicitOrch: boolean = orchestrationId !== null || taskTitle !== null || stepTitleArg !== null;
+      orchestrationStepSeq += 1;
+      const stepId: string = `s${orchestrationStepSeq}`;
+      const runningStep: OrchestrationStep = {
+        stepId,
+        title: stepTitle,
+        targetDeviceId: deviceId,
+        targetDeviceName,
+        tool: toolName,
+        status: 'running',
+        callId: null,
+        outputSummary: null,
+        relayId: null,
+      };
+
+      const shouldTrackOrchestration: boolean = explicitOrch
+        || activeOrchestrationCard !== null
+        || pendingFirstStep !== null;
+
+      if (shouldTrackOrchestration) {
+        const selfId: string = await port.selfDeviceId();
+        const selfName: string = await port.selfDeviceName();
+        if (activeOrchestrationCard === null
+          || (orchestrationId !== null && activeOrchestrationCard.cardId !== orchestrationId)) {
+          const initialSteps: OrchestrationStep[] = pendingFirstStep !== null
+            ? [pendingFirstStep, runningStep]
+            : [runningStep];
+          pendingFirstStep = null;
+          activeOrchestrationCard = makeOrchestrationCrossDeviceCard({
+            cardId: orchestrationId ?? `orch_${newId().substring(0, 12)}`,
+            sourceDeviceId: selfId,
+            sourceDeviceName: selfName || '本机',
+            title: taskTitle ?? '跨设备多步任务',
+            status: 'running',
+            currentStepIndex: initialSteps.length - 1,
+            steps: initialSteps,
+          });
+        } else {
+          activeOrchestrationCard = upsertOrchestrationStep(activeOrchestrationCard, runningStep, 'running');
+        }
+        if (port.persistCardToConversation !== undefined) {
+          await port.persistCardToConversation(activeOrchestrationCard, null).catch((): void => {});
+        }
+      }
+
       try {
         const resp: CrossDeviceCallResponse = await port.callDevice(deviceId, toolName, args, 25);
+        const doneStep: OrchestrationStep = {
+          stepId,
+          title: stepTitle,
+          targetDeviceId: deviceId,
+          targetDeviceName,
+          tool: toolName,
+          status: resp.status === 'completed' ? 'done' : (resp.status === 'failed' ? 'failed' : 'running'),
+          callId: resp.callId.length > 0 ? resp.callId : null,
+          outputSummary: summarizeCallResult(resp),
+          relayId: extractRelayIdFromResult(resp.result),
+        };
+        if (activeOrchestrationCard !== null) {
+          activeOrchestrationCard = upsertOrchestrationStep(activeOrchestrationCard, doneStep);
+          if (port.persistCardToConversation !== undefined) {
+            await port.persistCardToConversation(activeOrchestrationCard, null).catch((): void => {});
+          }
+        } else {
+          pendingFirstStep = doneStep;
+        }
         const out: JsonObject = {
           callId: resp.callId,
           status: resp.status,
           result: resp.result,
           error: resp.error !== null ? { code: resp.error.code, message: resp.error.message } : null,
         };
+        if (activeOrchestrationCard !== null) {
+          out['orchestrationCardId'] = activeOrchestrationCard.cardId;
+        }
         return [textPart(out)];
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));
+        const failedStep: OrchestrationStep = {
+          stepId,
+          title: stepTitle,
+          targetDeviceId: deviceId,
+          targetDeviceName,
+          tool: toolName,
+          status: 'failed',
+          callId: null,
+          outputSummary: err.message || '远程设备调用失败',
+          relayId: null,
+        };
+        if (activeOrchestrationCard !== null) {
+          activeOrchestrationCard = upsertOrchestrationStep(activeOrchestrationCard, failedStep, 'failed');
+          if (port.persistCardToConversation !== undefined) {
+            await port.persistCardToConversation(activeOrchestrationCard, null).catch((): void => {});
+          }
+        }
         if (isNotFoundError(err)) {
           return [textPart({
             callId: '',
@@ -299,6 +478,81 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));
         return [errorTextPart('screen_peek_failed', err.message || '获取远程屏幕画面失败')];
+      }
+    },
+  });
+
+  // 3b. device_screen_record (F-lite) — 需要审批，单次授权；鸿蒙不做本机录屏，委托其他设备录屏并插入视频卡片
+  const deviceScreenRecordTool: AgentTool = makeAgentTool({
+    name: 'device_screen_record',
+    description: '让另一台支持录屏的在线设备（如 Android 虚拟屏或 Mac，需声明 screen.record）录制短视频（1-30 秒，默认 10 秒），返回视频并在对话中插入视频卡片。鸿蒙端不提供本机录屏，请指定目标 deviceId。',
+    parameters: (): InputSchemaObj => makeInputSchemaObj({
+      deviceId: { type: 'string', description: '目标设备的 deviceId（为空表示本机，但鸿蒙端不支持本机录屏）' },
+      seconds: { type: 'number', description: '录制时长（秒），范围 1–30，默认 10' },
+    }, []),
+    needsApproval: true,
+    allowsAutoApproval: false,
+    execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
+      const obj: JsonObject = asInputObject(input);
+      const deviceId: string = readStringArg(obj, 'deviceId') ?? '';
+      if (deviceId.length === 0) {
+        return [errorTextPart(
+          'local_screen_record_unsupported',
+          '当前鸿蒙设备不提供本机录屏；请先调用 device_list 选择支持 screen.record 的 Android 或 Mac 设备，再传入 deviceId。',
+        )];
+      }
+      if (!(await port.isCloudPaired())) {
+        return [errorTextPart('cloud_not_paired', '远程录制屏幕需要先在「设置 › Amber 多终端 › 云端」完成连接。')];
+      }
+      if (port.recordDeviceScreen === undefined) {
+        return [errorTextPart('unsupported', '当前环境暂不支持远程录制屏幕。')];
+      }
+      const rawSeconds: JsonValue | undefined = obj['seconds'];
+      const seconds: number = typeof rawSeconds === 'number' && Number.isFinite(rawSeconds)
+        ? Math.max(1, Math.min(30, Math.round(rawSeconds)))
+        : 10;
+      try {
+        const outcome: CrossDeviceScreenRecordOutcome = await port.recordDeviceScreen(deviceId, seconds);
+        if (!outcome.ok) {
+          return [errorTextPart(
+            outcome.errorCode ?? 'screen_record_failed',
+            outcome.message ?? '暂时无法录制该设备的屏幕。',
+          )];
+        }
+        const videoRef: string = (outcome.videoRef ?? outcome.localPath ?? outcome.relayId ?? '').trim();
+        const card: UIMessagePartCrossDeviceCard = makeScreenCrossDeviceCard({
+          cardId: `screen-rec-${newId()}`,
+          sourceDeviceId: outcome.deviceId || deviceId,
+          sourceDeviceName: outcome.deviceName || '远端设备',
+          title: `${outcome.deviceName || '远端设备'} 屏幕录制`,
+          status: 'done',
+          videoRef: videoRef.length > 0 ? videoRef : undefined,
+          durationMs: outcome.durationMs,
+          posterRef: outcome.posterRef,
+          targetDeviceId: outcome.deviceId || deviceId,
+          targetDeviceName: outcome.deviceName || '远端设备',
+        });
+        const outJson: JsonObject = {
+          durationMs: outcome.durationMs,
+          sizeBytes: outcome.sizeBytes,
+          cardId: card.cardId,
+        };
+        if (outcome.relayId !== undefined && outcome.relayId.length > 0) {
+          outJson['relayId'] = outcome.relayId;
+        }
+        if (outcome.localPath !== undefined && outcome.localPath.length > 0) {
+          outJson['localPath'] = outcome.localPath;
+        }
+        if (outcome.posterRef !== undefined && outcome.posterRef.length > 0) {
+          outJson['posterRef'] = outcome.posterRef;
+        }
+        return [card, textPart(outJson)];
+      } catch (e) {
+        const err: Error = e instanceof Error ? e : new Error(String(e));
+        if (isNotFoundError(err)) {
+          return [errorTextPart('unsupported', '当前云端或目标设备暂不支持录制屏幕。')];
+        }
+        return [errorTextPart('screen_record_failed', err.message || '远程录制屏幕失败')];
       }
     },
   });
@@ -448,10 +702,11 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
   // 5. handoff_to_device — 无需审批
   const handoffToDeviceTool: AgentTool = makeAgentTool({
     name: 'handoff_to_device',
-    description: '将当前对话的完整上下文（摘要、最近最多 30 条消息和未完成事项）接力到另一台设备，并在对话中插入接力卡片。',
+    description: '将当前对话的完整上下文（摘要、最近最多 30 条消息、附件和未完成事项）接力到另一台设备（kind="continue"），或在接力会话中把结果带回原设备原对话（kind="return_result"）。',
     parameters: (): InputSchemaObj => makeInputSchemaObj({
-      deviceId: { type: 'string', description: '可选：目标设备 deviceId；留空时允许任意已配对设备接续' },
-      pendingTask: { type: 'string', description: '可选：当前尚未完成、希望对方继续的事' },
+      deviceId: { type: 'string', description: '可选：目标设备 deviceId；留空时允许任意已配对设备接续（或 return_result 时默认回传原设备）' },
+      pendingTask: { type: 'string', description: '可选：当前尚未完成、希望对方继续的事，或 return_result 时的结果摘要' },
+      kind: { type: 'string', enum: ['continue', 'return_result'], description: '可选：continue（默认，接力到其他设备）或 return_result（把结果带回原设备原对话）' },
     }, []),
     needsApproval: false,
     allowsAutoApproval: true,
@@ -462,8 +717,10 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
       const obj: JsonObject = asInputObject(input);
       const deviceId: string | undefined = readStringArg(obj, 'deviceId') ?? undefined;
       const pendingTask: string | undefined = readStringArg(obj, 'pendingTask') ?? undefined;
+      const kindRaw: string | null = readStringArg(obj, 'kind');
+      const kind: HandoffKind = kindRaw === 'return_result' ? 'return_result' : 'continue';
       try {
-        const outcome: CrossDeviceHandoffOutcome = await port.handoffConversation(deviceId, pendingTask);
+        const outcome: CrossDeviceHandoffOutcome = await port.handoffConversation(deviceId, pendingTask, kind);
         if (!outcome.ok || outcome.handoffId.length === 0) {
           return [errorTextPart(outcome.errorCode ?? 'handoff_failed', outcome.message ?? '发起对话接力失败')];
         }
@@ -558,6 +815,7 @@ export const createCrossDeviceTools = (port: CrossDeviceToolPort): AgentTool[] =
     deviceListTool,
     deviceCallTool,
     deviceScreenSnapshotTool,
+    deviceScreenRecordTool,
     deviceSendFileTool,
     handoffToDeviceTool,
     delegateToTool,
