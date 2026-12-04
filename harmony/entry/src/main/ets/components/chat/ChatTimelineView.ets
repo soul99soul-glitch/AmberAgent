@@ -172,7 +172,7 @@ export struct ChatTimelineView {
         bottomPadding: 0,
         cachedItems: 5,
         preserveVisibleContent: false,
-        showOlderLoader: !this.timeline.timelineLoadState.fullyLoaded,
+        showOlderLoader: this.timeline.hasOlderTimeline,
         showDivider: false,
         showScrollBar: false,
         topSpacer: (): void => { this.chatTimelineTopInset(); },
@@ -250,7 +250,7 @@ export struct ChatTimelineView {
       }
 
       // 回到顶部：只在用户滚动时短暂显示，避开建议与跳底按钮。
-      if (this.timeline.scrollNavigationVisible && this.timeline.showMessageJumper && this.timeline.firstVisibleListIndex > 1) {
+      if (this.timeline.scrollNavigationVisible && this.timeline.showMessageJumper && this.timeline.jumpToTopVisible) {
         Stack() {
           Icon({ name: 'arrow_up', iconSize: 20, color: INK })
         }

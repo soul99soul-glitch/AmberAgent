@@ -61,21 +61,109 @@ interface TimelineSyncBox {
   dataSource: ChatTimelineDataSource | null;
 }
 
+// 滚动与内部状态机字段放在非 @Observed 容器中，避免每次滚动帧/触摸/行更新触发 @Observed 广播重组。
+interface TimelineRuntimeState {
+  rows: MsgRow[];
+  timelineLoadState: ConversationTimelineLoadState;
+  prefetching: boolean;
+  voiceCardHistory: MessageNode[] | null;
+  voiceCardAgentName: string;
+  pendingOlderPage: PendingOlderTimelinePage | null;
+  prependLayoutCallback: (() => void) | null;
+  userScrollInProgress: boolean;
+  followMode: FollowMode;
+  atBottomApprox: boolean;
+  listViewportHeight: number;
+  firstVisibleListIndex: number;
+  lastVisibleListIndex: number;
+  userTouchActive: boolean;
+  listReady: boolean;
+  programmaticScrollPending: boolean;
+  programmaticScrollToken: number;
+  initialScrollArmed: boolean;
+  initialScrollTarget: number;
+  initialScrollScheduleToken: number;
+  initialJumpSuppressedUntilUserScroll: boolean;
+  generationEndScrollPending: boolean;
+  imeListenerAttached: boolean;
+  imeWindow: window.Window | null;
+  imeProgrammaticScrollToken: number;
+  previousKeyboardAvoidMode: KeyboardAvoidMode;
+  keyboardAvoidanceActive: boolean;
+  pageAlive: boolean;
+  pageVisible: boolean;
+  uiContext: UIContext | null;
+  repository: ConversationRepository | null;
+  callbacks: ChatTimelineCallbacks | null;
+  episodeLedgerProvider: (() => ChatEpisodeLedger | null) | null;
+  activeStreamingIdsProvider: (() => ReadonlySet<string>) | null;
+  nativeFollow: NativeTimelineFollow | null;
+}
+
 @Observed
 export class ChatTimelineSession {
-  rows: MsgRow[] = [];
   private readonly syncBox: TimelineSyncBox = { conversationId: '', pending: false, dataSource: null };
   private readonly spacerMetrics: TimelineSpacerMetrics = {
     hasTopSpacer: false,
     hasBottomSpacer: false,
     bottomSpacerHeight: 0,
   };
-  private voiceCardHistory: MessageNode[] | null = null;
-  private voiceCardAgentName: string = '';
   private readonly historyCardsByAnchor: Map<string, VoiceCallCardModel> = new Map<string, VoiceCallCardModel>();
-  private pendingOlderPage: PendingOlderTimelinePage | null = null;
-  private prependLayoutCallback: (() => void) | null = null;
-  private userScrollInProgress: boolean = false;
+  private readonly runtime: TimelineRuntimeState = {
+    rows: [],
+    timelineLoadState: createInitialTimelineLoadState(),
+    prefetching: false,
+    voiceCardHistory: null,
+    voiceCardAgentName: '',
+    pendingOlderPage: null,
+    prependLayoutCallback: null,
+    userScrollInProgress: false,
+    followMode: 'idle',
+    atBottomApprox: true,
+    listViewportHeight: 0,
+    firstVisibleListIndex: -1,
+    lastVisibleListIndex: -1,
+    userTouchActive: false,
+    listReady: false,
+    programmaticScrollPending: false,
+    programmaticScrollToken: 0,
+    initialScrollArmed: false,
+    initialScrollTarget: -1,
+    initialScrollScheduleToken: 0,
+    initialJumpSuppressedUntilUserScroll: false,
+    generationEndScrollPending: false,
+    imeListenerAttached: false,
+    imeWindow: null,
+    imeProgrammaticScrollToken: 0,
+    previousKeyboardAvoidMode: KeyboardAvoidMode.OFFSET,
+    keyboardAvoidanceActive: false,
+    pageAlive: false,
+    pageVisible: false,
+    uiContext: null,
+    repository: null,
+    callbacks: null,
+    episodeLedgerProvider: null,
+    activeStreamingIdsProvider: null,
+    nativeFollow: null,
+  };
+
+  get rows(): MsgRow[] { return this.runtime.rows; }
+  set rows(value: MsgRow[]) {
+    this.runtime.rows = value;
+    const nextHasRows: boolean = value.length > 0;
+    if (this.hasRows !== nextHasRows) this.hasRows = nextHasRows;
+  }
+
+  private get voiceCardHistory(): MessageNode[] | null { return this.runtime.voiceCardHistory; }
+  private set voiceCardHistory(value: MessageNode[] | null) { this.runtime.voiceCardHistory = value; }
+  private get voiceCardAgentName(): string { return this.runtime.voiceCardAgentName; }
+  private set voiceCardAgentName(value: string) { this.runtime.voiceCardAgentName = value; }
+  private get pendingOlderPage(): PendingOlderTimelinePage | null { return this.runtime.pendingOlderPage; }
+  private set pendingOlderPage(value: PendingOlderTimelinePage | null) { this.runtime.pendingOlderPage = value; }
+  private get prependLayoutCallback(): (() => void) | null { return this.runtime.prependLayoutCallback; }
+  private set prependLayoutCallback(value: (() => void) | null) { this.runtime.prependLayoutCallback = value; }
+  private get userScrollInProgress(): boolean { return this.runtime.userScrollInProgress; }
+  private set userScrollInProgress(value: boolean) { this.runtime.userScrollInProgress = value; }
 
   get dataSource(): ChatTimelineDataSource {
     if (this.syncBox.dataSource === null) {
@@ -180,44 +268,86 @@ export class ChatTimelineSession {
     return dataIndex < 0 ? -1 : dataIndex + this.loaderItemCount();
   }
 
-  timelineLoadState: ConversationTimelineLoadState = createInitialTimelineLoadState();
-  prefetching: boolean = false;
   scroller: Scroller = new Scroller();
   smartUiAssetAreas: Map<string, number> = new Map<string, number>();
-  nativeFollow: NativeTimelineFollow | null = null;
   // Timer bookkeeping changes on every scroll frame; only visibility belongs in observed UI state.
   private scrollNavigationTimer: ScrollNavigationTimer = { handle: -1 };
+  // 以下仅保留真实参与 ArkUI build() 渲染的最小观测字段（其余滚动/状态机字段统一收口在 runtime 中）
   enableAutoScroll: boolean = true;
   showMessageJumper: boolean = true;
-  followMode: FollowMode = 'idle';
+  hasRows: boolean = false;
+  hasOlderTimeline: boolean = false;
+  jumpToTopVisible: boolean = false;
   jumpButtonVisible: boolean = false;
-  atBottomApprox: boolean = true;
-  listViewportHeight: number = 0;
-  firstVisibleListIndex: number = -1;
-  lastVisibleListIndex: number = -1;
-  userTouchActive: boolean = false;
   scrollNavigationVisible: boolean = false;
-  listReady: boolean = false;
-  programmaticScrollPending: boolean = false;
-  programmaticScrollToken: number = 0;
-  initialScrollArmed: boolean = false;
-  initialScrollTarget: number = -1;
-  initialScrollScheduleToken: number = 0;
-  initialJumpSuppressedUntilUserScroll: boolean = false;
-  generationEndScrollPending: boolean = false;
   imeKeyboardHeightVp: number = 0;
-  imeListenerAttached: boolean = false;
-  imeWindow: window.Window | null = null;
-  imeProgrammaticScrollToken: number = 0;
-  previousKeyboardAvoidMode: KeyboardAvoidMode = KeyboardAvoidMode.OFFSET;
-  keyboardAvoidanceActive: boolean = false;
-  private pageAlive: boolean = false;
-  private pageVisible: boolean = false;
-  private uiContext: UIContext | null = null;
-  private repository: ConversationRepository | null = null;
-  private callbacks: ChatTimelineCallbacks | null = null;
-  private episodeLedgerProvider: (() => ChatEpisodeLedger | null) | null = null;
-  private activeStreamingIdsProvider: (() => ReadonlySet<string>) | null = null;
+
+  get timelineLoadState(): ConversationTimelineLoadState { return this.runtime.timelineLoadState; }
+  set timelineLoadState(value: ConversationTimelineLoadState) {
+    this.runtime.timelineLoadState = value;
+    const nextHasOlder: boolean = !value.fullyLoaded;
+    if (this.hasOlderTimeline !== nextHasOlder) this.hasOlderTimeline = nextHasOlder;
+  }
+  get prefetching(): boolean { return this.runtime.prefetching; }
+  set prefetching(value: boolean) { this.runtime.prefetching = value; }
+  get nativeFollow(): NativeTimelineFollow | null { return this.runtime.nativeFollow; }
+  set nativeFollow(value: NativeTimelineFollow | null) { this.runtime.nativeFollow = value; }
+  get followMode(): FollowMode { return this.runtime.followMode; }
+  set followMode(value: FollowMode) { this.runtime.followMode = value; }
+  get atBottomApprox(): boolean { return this.runtime.atBottomApprox; }
+  set atBottomApprox(value: boolean) { this.runtime.atBottomApprox = value; }
+  get listViewportHeight(): number { return this.runtime.listViewportHeight; }
+  set listViewportHeight(value: number) { this.runtime.listViewportHeight = value; }
+  get firstVisibleListIndex(): number { return this.runtime.firstVisibleListIndex; }
+  set firstVisibleListIndex(value: number) {
+    this.runtime.firstVisibleListIndex = value;
+    const nextJumpTop: boolean = value > 1;
+    if (this.jumpToTopVisible !== nextJumpTop) this.jumpToTopVisible = nextJumpTop;
+  }
+  get lastVisibleListIndex(): number { return this.runtime.lastVisibleListIndex; }
+  set lastVisibleListIndex(value: number) { this.runtime.lastVisibleListIndex = value; }
+  get userTouchActive(): boolean { return this.runtime.userTouchActive; }
+  set userTouchActive(value: boolean) { this.runtime.userTouchActive = value; }
+  get listReady(): boolean { return this.runtime.listReady; }
+  set listReady(value: boolean) { this.runtime.listReady = value; }
+  get programmaticScrollPending(): boolean { return this.runtime.programmaticScrollPending; }
+  set programmaticScrollPending(value: boolean) { this.runtime.programmaticScrollPending = value; }
+  get programmaticScrollToken(): number { return this.runtime.programmaticScrollToken; }
+  set programmaticScrollToken(value: number) { this.runtime.programmaticScrollToken = value; }
+  get initialScrollArmed(): boolean { return this.runtime.initialScrollArmed; }
+  set initialScrollArmed(value: boolean) { this.runtime.initialScrollArmed = value; }
+  get initialScrollTarget(): number { return this.runtime.initialScrollTarget; }
+  set initialScrollTarget(value: number) { this.runtime.initialScrollTarget = value; }
+  get initialScrollScheduleToken(): number { return this.runtime.initialScrollScheduleToken; }
+  set initialScrollScheduleToken(value: number) { this.runtime.initialScrollScheduleToken = value; }
+  get initialJumpSuppressedUntilUserScroll(): boolean { return this.runtime.initialJumpSuppressedUntilUserScroll; }
+  set initialJumpSuppressedUntilUserScroll(value: boolean) { this.runtime.initialJumpSuppressedUntilUserScroll = value; }
+  get generationEndScrollPending(): boolean { return this.runtime.generationEndScrollPending; }
+  set generationEndScrollPending(value: boolean) { this.runtime.generationEndScrollPending = value; }
+  get imeListenerAttached(): boolean { return this.runtime.imeListenerAttached; }
+  set imeListenerAttached(value: boolean) { this.runtime.imeListenerAttached = value; }
+  get imeWindow(): window.Window | null { return this.runtime.imeWindow; }
+  set imeWindow(value: window.Window | null) { this.runtime.imeWindow = value; }
+  get imeProgrammaticScrollToken(): number { return this.runtime.imeProgrammaticScrollToken; }
+  set imeProgrammaticScrollToken(value: number) { this.runtime.imeProgrammaticScrollToken = value; }
+  get previousKeyboardAvoidMode(): KeyboardAvoidMode { return this.runtime.previousKeyboardAvoidMode; }
+  set previousKeyboardAvoidMode(value: KeyboardAvoidMode) { this.runtime.previousKeyboardAvoidMode = value; }
+  get keyboardAvoidanceActive(): boolean { return this.runtime.keyboardAvoidanceActive; }
+  set keyboardAvoidanceActive(value: boolean) { this.runtime.keyboardAvoidanceActive = value; }
+  private get pageAlive(): boolean { return this.runtime.pageAlive; }
+  private set pageAlive(value: boolean) { this.runtime.pageAlive = value; }
+  private get pageVisible(): boolean { return this.runtime.pageVisible; }
+  private set pageVisible(value: boolean) { this.runtime.pageVisible = value; }
+  private get uiContext(): UIContext | null { return this.runtime.uiContext; }
+  private set uiContext(value: UIContext | null) { this.runtime.uiContext = value; }
+  private get repository(): ConversationRepository | null { return this.runtime.repository; }
+  private set repository(value: ConversationRepository | null) { this.runtime.repository = value; }
+  private get callbacks(): ChatTimelineCallbacks | null { return this.runtime.callbacks; }
+  private set callbacks(value: ChatTimelineCallbacks | null) { this.runtime.callbacks = value; }
+  private get episodeLedgerProvider(): (() => ChatEpisodeLedger | null) | null { return this.runtime.episodeLedgerProvider; }
+  private set episodeLedgerProvider(value: (() => ChatEpisodeLedger | null) | null) { this.runtime.episodeLedgerProvider = value; }
+  private get activeStreamingIdsProvider(): (() => ReadonlySet<string>) | null { return this.runtime.activeStreamingIdsProvider; }
+  private set activeStreamingIdsProvider(value: (() => ReadonlySet<string>) | null) { this.runtime.activeStreamingIdsProvider = value; }
   setEpisodeLedgerProvider(provider: () => ChatEpisodeLedger | null): void {
     this.episodeLedgerProvider = provider;
   }
@@ -509,15 +639,15 @@ export class ChatTimelineSession {
   hideScrollNavigation(): void {
     if (this.scrollNavigationTimer.handle !== -1) clearTimeout(this.scrollNavigationTimer.handle);
     this.scrollNavigationTimer.handle = -1;
-    this.scrollNavigationVisible = false;
+    if (this.scrollNavigationVisible) this.scrollNavigationVisible = false;
   }
 
   showScrollNavigation(): void {
     if (this.scrollNavigationTimer.handle !== -1) clearTimeout(this.scrollNavigationTimer.handle);
-    this.scrollNavigationVisible = true;
+    if (!this.scrollNavigationVisible) this.scrollNavigationVisible = true;
     this.scrollNavigationTimer.handle = setTimeout((): void => {
       this.scrollNavigationTimer.handle = -1;
-      this.scrollNavigationVisible = false;
+      if (this.scrollNavigationVisible) this.scrollNavigationVisible = false;
     }, 1200);
   }
 

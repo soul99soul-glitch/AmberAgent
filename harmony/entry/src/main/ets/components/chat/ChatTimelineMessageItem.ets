@@ -36,7 +36,8 @@ const CHAT_MESSAGE_ROW_CAPABILITIES: AgentMessageRowHostCapabilities = {
 @Component
 export struct ChatTimelineMessageItem {
   @ObjectLink item: ChatTimelineItem;
-  @ObjectLink timeline: ChatTimelineSession;
+  // timeline 仅在事件回调中以命令方式调用，不在 build() 中读取响应式属性；取消 @ObjectLink 避免滚动通知扇出到所有消息行。
+  timeline: ChatTimelineSession = new ChatTimelineSession();
   @ObjectLink presentation: ChatConversationPresentation;
   @ObjectLink smartUi: ChatSmartUiSession;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;

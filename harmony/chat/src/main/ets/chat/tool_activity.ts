@@ -423,20 +423,35 @@ export const toolOutputText = (
 };
 
 // outputJson(:1426-1432):blank/超长/解析失败/非 object → {}
+interface CachedToolOutputJson {
+  outputRef: UIMessagePart[];
+  outputLength: number;
+  json: JsonObject;
+}
+
+const toolOutputJsonCache: WeakMap<UIMessagePartTool, CachedToolOutputJson> =
+  new WeakMap<UIMessagePartTool, CachedToolOutputJson>();
+
 export const toolOutputJson = (tool: UIMessagePartTool): JsonObject => {
+  const cached: CachedToolOutputJson | undefined = toolOutputJsonCache.get(tool);
+  if (cached !== undefined && cached.outputRef === tool.output && cached.outputLength === tool.output.length) {
+    return cached.json;
+  }
   const limit: number = tool.toolName === 'python_execute' ? 128 * 1024 * 6 + 2048 : MAX_SANDBOX_JSON_PARSE_CHARS;
   const output: string = toolOutputText(tool, limit + 1);
-  if (output.trim().length === 0) return {};
-  if (output.length > limit) return {};
-  try {
-    const parsed: unknown = JSON.parse(output);
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as JsonObject;
+  let result: JsonObject = {};
+  if (output.trim().length > 0 && output.length <= limit) {
+    try {
+      const parsed: unknown = JSON.parse(output);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        result = parsed as JsonObject;
+      }
+    } catch (_e) {
+      result = {};
     }
-    return {};
-  } catch (_e) {
-    return {};
   }
+  toolOutputJsonCache.set(tool, { outputRef: tool.output, outputLength: tool.output.length, json: result });
+  return result;
 };
 
 // activityStatus(:1290-1318 后段)— !isExecuted 两分支均 RUNNING(原文如此)

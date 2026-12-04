@@ -162,11 +162,14 @@ export class ChatTimelineItem {
 
 // A source item owns its identity independently of the native row's lifetime.
 // Text frames update ObjectLink fields; only topology changes notify LazyForEach.
-interface StandaloneStreamingTurn {
+interface StreamingTailFastCache {
   rows: ChatTimelineRow[];
   compacts: ConversationCompact[];
   episodes: ChatEpisodeRecord[];
-  item: ChatTimelineItem;
+  turnPrefixItems: ChatTimelineItem[];
+  tailItems: ChatTimelineItem[];
+  tailIds: string[];
+  turnRowStreamingIds: ReadonlySet<string>;
 }
 
 const streamingRow = (message: UIMessage): ChatTimelineRow => ({
@@ -177,7 +180,7 @@ const streamingRow = (message: UIMessage): ChatTimelineRow => ({
 
 export class ChatTimelineDataSource implements IDataSource {
   private items: ChatTimelineItem[] = [];
-  private standaloneTurn: StandaloneStreamingTurn | null = null;
+  private streamingTailCache: StreamingTailFastCache | null = null;
   private byKey: Map<string, ChatTimelineItem> = new Map<string, ChatTimelineItem>();
   private readonly viewStates: Map<string, MessageViewStateSlot> = new Map<string, MessageViewStateSlot>();
   private listeners: DataChangeListener[] = [];
@@ -234,24 +237,56 @@ export class ChatTimelineDataSource implements IDataSource {
     projectVoiceCalls?: (messages: UIMessage[]) => VoiceCallTimelineProjection,
     compactSnapshot?: ConversationCompact[]): void {
     const episodes: ChatEpisodeRecord[] = episodeLedger?.episodes ?? [];
-    const singleTail: UIMessage | undefined = streamingTail.length === 1 && regenTail === null &&
-      (activeStreamingMessageIds?.size ?? 0) === 0 ? streamingTail[0] : undefined;
-    const saved: StandaloneStreamingTurn | null = this.standaloneTurn;
-    // An appended one-message turn cannot contribute to a previous turn. Only reuse that
-    // boundary while the immutable history, compact markers and episode anchors still match.
-    if (saved !== null && singleTail !== undefined && singleTail.role === 'assistant' &&
-      singleTail.id === saved.item.message.id && rows === saved.rows && compactSnapshot === saved.compacts &&
-      saved.episodes.length === episodes.length && episodes.every((ep, index) => ep === saved.episodes[index]) &&
-      projectTurns !== undefined && projectVoiceCalls !== undefined &&
-      projectVoiceCalls(streamingTail).hiddenIndices.size === 0) {
-      const projection = projectTurns(streamingTail, new Set<string>([singleTail.id]), new Set<string>())[0];
-      if (projection.turnRole === 'head') {
-        saved.item.update(streamingRow(singleTail), singleTail, true, 0, saved.item.rowIndex);
-        saved.item.updateTurn(projection);
-        return;
+    const saved: StreamingTailFastCache | null = this.streamingTailCache;
+    // Fast path for active streaming turns (single or multi-message tool+reply tail):
+    // when history rows, compacts and episodes are reference-identical and the tail
+    // message IDs match, re-project only the trailing assistant turn instead of all rows.
+    if (saved !== null && regenTail === null && streamingTail.length > 0 &&
+      streamingTail.length === saved.tailItems.length && rows === saved.rows &&
+      compactSnapshot === saved.compacts && saved.episodes.length === episodes.length &&
+      episodes.every((ep: ChatEpisodeRecord, index: number): boolean => ep === saved.episodes[index]) &&
+      streamingTail.every((msg: UIMessage, index: number): boolean =>
+        msg.role === 'assistant' && msg.id === saved.tailIds[index]) &&
+      projectTurns !== undefined && projectVoiceCalls !== undefined) {
+      let activeIdsInTurn: boolean = true;
+      if (activeStreamingMessageIds !== undefined && activeStreamingMessageIds.size > 0) {
+        activeStreamingMessageIds.forEach((id: string): void => {
+          if (!saved.turnRowStreamingIds.has(id) && saved.tailIds.indexOf(id) < 0) {
+            activeIdsInTurn = false;
+          }
+        });
+      }
+      if (activeIdsInTurn && projectVoiceCalls(streamingTail).hiddenIndices.size === 0) {
+        const turnMessages: UIMessage[] = [];
+        const turnStreamingIds: Set<string> = new Set<string>();
+        for (const prefixItem of saved.turnPrefixItems) {
+          turnMessages.push(prefixItem.message);
+          if (prefixItem.streaming) turnStreamingIds.add(prefixItem.message.id);
+        }
+        for (const msg of streamingTail) {
+          turnMessages.push(msg);
+          turnStreamingIds.add(msg.id);
+        }
+        const projections: MessageTurnProjection[] = projectTurns(
+          turnMessages, turnStreamingIds, new Set<string>());
+        if (projections.length === turnMessages.length && projections[0].turnRole === 'head') {
+          for (let i: number = 0; i < saved.tailItems.length; i++) {
+            const msg: UIMessage = streamingTail[i];
+            const tailItem: ChatTimelineItem = saved.tailItems[i];
+            tailItem.update(streamingRow(msg), msg, true, 0, tailItem.rowIndex);
+          }
+          const prefixLen: number = saved.turnPrefixItems.length;
+          for (let i: number = 0; i < prefixLen; i++) {
+            saved.turnPrefixItems[i].updateTurn(projections[i]);
+          }
+          for (let i: number = 0; i < saved.tailItems.length; i++) {
+            saved.tailItems[i].updateTurn(projections[prefixLen + i]);
+          }
+          return;
+        }
       }
     }
-    this.standaloneTurn = null;
+    this.streamingTailCache = null;
     const hadItems: boolean = this.items.length > 0;
     const episodesByAfterId: Map<string, ChatEpisodeRecord[]> = new Map<string, ChatEpisodeRecord[]>();
     const boundaryIds: Set<string> = new Set<string>();
@@ -387,16 +422,58 @@ export class ChatTimelineDataSource implements IDataSource {
       this.notifyAdd(index);
     }
     this.byKey = nextByKey;
-    const tail: ChatTimelineItem | undefined = next[next.length - 1];
-    if (singleTail !== undefined && compactSnapshot !== undefined && voiceProjection?.hiddenIndices.size === 0 &&
-      tail !== undefined && tail.streaming && tail.rowIndex === rows.length && tail.message.id === singleTail.id &&
-      tail.turnRole === 'head' && tail.isTurnTail && projectTurns !== undefined) {
-      this.standaloneTurn = { rows, compacts: compactSnapshot, episodes, item: tail };
+    if (regenTail === null && streamingTail.length > 0 && compactSnapshot !== undefined &&
+      voiceProjection?.hiddenIndices.size === 0 && projectTurns !== undefined &&
+      next.length >= streamingTail.length) {
+      const tailStart: number = next.length - streamingTail.length;
+      const tailItems: ChatTimelineItem[] = [];
+      const tailIds: string[] = [];
+      let tailAligned: boolean = true;
+      for (let i: number = 0; i < streamingTail.length; i++) {
+        const candidate: ChatTimelineItem = next[tailStart + i];
+        const msg: UIMessage = streamingTail[i];
+        if (candidate.kind !== 'message' || !candidate.streaming || msg.role !== 'assistant' ||
+          candidate.message.id !== msg.id || candidate.rowIndex !== rows.length + i) {
+          tailAligned = false;
+          break;
+        }
+        tailItems.push(candidate);
+        tailIds.push(msg.id);
+      }
+      if (tailAligned && tailItems[tailItems.length - 1].isTurnTail) {
+        const turnPrefixItems: ChatTimelineItem[] = [];
+        const turnRowStreamingIds: Set<string> = new Set<string>();
+        let validPrefix: boolean = true;
+        if (tailItems[0].turnRole !== 'head') {
+          let cursor: number = tailStart - 1;
+          while (cursor >= 0) {
+            const prevItem: ChatTimelineItem = next[cursor];
+            if (prevItem.kind !== 'message' || prevItem.message.role !== 'assistant' ||
+              boundaryIds.has(prevItem.message.id)) {
+              validPrefix = false;
+              break;
+            }
+            turnPrefixItems.unshift(prevItem);
+            if (prevItem.streaming) turnRowStreamingIds.add(prevItem.message.id);
+            if (prevItem.turnRole === 'head') break;
+            cursor--;
+          }
+          if (turnPrefixItems.length === 0 || turnPrefixItems[0].turnRole !== 'head') {
+            validPrefix = false;
+          }
+        }
+        if (validPrefix) {
+          this.streamingTailCache = {
+            rows, compacts: compactSnapshot, episodes,
+            turnPrefixItems, tailItems, tailIds, turnRowStreamingIds,
+          };
+        }
+      }
     }
   }
 
   clear(): void {
-    this.standaloneTurn = null;
+    this.streamingTailCache = null;
     for (let index: number = this.items.length - 1; index >= 0; index--) {
       this.items.splice(index, 1);
       this.notifyDelete(index);

@@ -72,77 +72,84 @@ const escapedAt = (text: string, index: number): boolean => {
 const stablePrefixLength = (text: string): number => {
   const protectedRanges: ProtectedMarkdownRange[] = [];
   const fenceRanges: ProtectedMarkdownRange[] = [];
-  const fenceRe: RegExp = /```([^\r\n]*)(?:\r\n|\r|\n)([\s\S]*?)(?:```|$)/g;
   let match: RegExpExecArray | null;
-  while ((match = fenceRe.exec(text)) !== null) {
-    const end: number = match.index + match[0].length;
-    const closed: boolean = match[0].endsWith('```');
-    // The current parser replaces fences globally. An embedded fence leaks a
-    // placeholder into its surrounding paragraph; splitting could change that
-    // placeholder's index or separate the paragraph. Keep that input together.
-    if ((match.index > 0 && text[match.index - 1] !== '\n' && text[match.index - 1] !== '\r') ||
-      (closed && ((end < text.length && text[end] !== '\n' && text[end] !== '\r') ||
-      (end - 3 > 0 && text[end - 4] !== '\n' && text[end - 4] !== '\r')))) return -1;
-    const range: ProtectedMarkdownRange = { start: match.index, end };
-    protectedRanges.push(range);
-    fenceRanges.push(range);
+  if (text.indexOf('```') >= 0) {
+    const fenceRe: RegExp = /```([^\r\n]*)(?:\r\n|\r|\n)([\s\S]*?)(?:```|$)/g;
+    while ((match = fenceRe.exec(text)) !== null) {
+      const end: number = match.index + match[0].length;
+      const closed: boolean = match[0].endsWith('```');
+      // The current parser replaces fences globally. An embedded fence leaks a
+      // placeholder into its surrounding paragraph; splitting could change that
+      // placeholder's index or separate the paragraph. Keep that input together.
+      if ((match.index > 0 && text[match.index - 1] !== '\n' && text[match.index - 1] !== '\r') ||
+        (closed && ((end < text.length && text[end] !== '\n' && text[end] !== '\r') ||
+        (end - 3 > 0 && text[end - 4] !== '\n' && text[end - 4] !== '\r')))) return -1;
+      const range: ProtectedMarkdownRange = { start: match.index, end };
+      protectedRanges.push(range);
+      fenceRanges.push(range);
+    }
   }
-  // parseInline gives inline code priority over math, including literal $$ / \[.
-  const inlineCodeRanges: ProtectedMarkdownRange[] = [];
-  const inlineCodeRe: RegExp = /`([^`]+)`/g;
-  while ((match = inlineCodeRe.exec(text)) !== null) {
-    inlineCodeRanges.push({ start: match.index, end: match.index + match[0].length });
-  }
-  let fenceIndex: number = 0;
-  let codeIndex: number = 0;
-  for (let pos: number = 0; pos < text.length; pos++) {
-    while (fenceIndex < fenceRanges.length && pos >= fenceRanges[fenceIndex].end) fenceIndex++;
-    if (fenceIndex < fenceRanges.length && pos >= fenceRanges[fenceIndex].start) {
-      pos = fenceRanges[fenceIndex].end - 1;
-      continue;
+  const hasMathSyntax: boolean = text.indexOf('$') >= 0 || text.indexOf('\\[') >= 0 || text.indexOf('\\(') >= 0;
+  if (hasMathSyntax) {
+    // parseInline gives inline code priority over math, including literal $$ / \[.
+    const inlineCodeRanges: ProtectedMarkdownRange[] = [];
+    if (text.indexOf('`') >= 0) {
+      const inlineCodeRe: RegExp = /`([^`]+)`/g;
+      while ((match = inlineCodeRe.exec(text)) !== null) {
+        inlineCodeRanges.push({ start: match.index, end: match.index + match[0].length });
+      }
     }
-    while (codeIndex < inlineCodeRanges.length && pos >= inlineCodeRanges[codeIndex].end) codeIndex++;
-    if (codeIndex < inlineCodeRanges.length && pos >= inlineCodeRanges[codeIndex].start) {
-      pos = inlineCodeRanges[codeIndex].end - 1;
-      continue;
-    }
-    if (escapedAt(text, pos)) continue;
-    let opening: string = '';
-    let closing: string = '';
-    let display: boolean = false;
-    if (text.startsWith('$$', pos)) {
-      opening = '$$'; closing = '$$'; display = true;
-    } else if (text.startsWith('\\[', pos)) {
-      opening = '\\['; closing = '\\]'; display = true;
-    } else if (text.startsWith('\\(', pos)) {
-      opening = '\\('; closing = '\\)';
-    } else if (text[pos] === '$' && (pos === 0 || text[pos - 1] !== '$')) {
-      opening = '$'; closing = '$';
-    }
-    if (opening.length === 0) continue;
-    let end: number = pos + opening.length;
-    let mathFenceIndex: number = fenceIndex;
-    while (end < text.length) {
-      while (mathFenceIndex < fenceRanges.length && end >= fenceRanges[mathFenceIndex].end) mathFenceIndex++;
-      if (mathFenceIndex < fenceRanges.length && end >= fenceRanges[mathFenceIndex].start) {
-        end = fenceRanges[mathFenceIndex].end;
+    let fenceIndex: number = 0;
+    let codeIndex: number = 0;
+    for (let pos: number = 0; pos < text.length; pos++) {
+      while (fenceIndex < fenceRanges.length && pos >= fenceRanges[fenceIndex].end) fenceIndex++;
+      if (fenceIndex < fenceRanges.length && pos >= fenceRanges[fenceIndex].start) {
+        pos = fenceRanges[fenceIndex].end - 1;
         continue;
       }
-      if (!display && (text[end] === '\n' || text[end] === '\r')) break;
-      if (text.startsWith(closing, end) && !escapedAt(text, end) &&
-        !(closing === '$' && (text[end + 1] === '$' || text[end - 1] === '$'))) break;
-      end++;
+      while (codeIndex < inlineCodeRanges.length && pos >= inlineCodeRanges[codeIndex].end) codeIndex++;
+      if (codeIndex < inlineCodeRanges.length && pos >= inlineCodeRanges[codeIndex].start) {
+        pos = inlineCodeRanges[codeIndex].end - 1;
+        continue;
+      }
+      if (escapedAt(text, pos)) continue;
+      let opening: string = '';
+      let closing: string = '';
+      let display: boolean = false;
+      if (text.startsWith('$$', pos)) {
+        opening = '$$'; closing = '$$'; display = true;
+      } else if (text.startsWith('\\[', pos)) {
+        opening = '\\['; closing = '\\]'; display = true;
+      } else if (text.startsWith('\\(', pos)) {
+        opening = '\\('; closing = '\\)';
+      } else if (text[pos] === '$' && (pos === 0 || text[pos - 1] !== '$')) {
+        opening = '$'; closing = '$';
+      }
+      if (opening.length === 0) continue;
+      let end: number = pos + opening.length;
+      let mathFenceIndex: number = fenceIndex;
+      while (end < text.length) {
+        while (mathFenceIndex < fenceRanges.length && end >= fenceRanges[mathFenceIndex].end) mathFenceIndex++;
+        if (mathFenceIndex < fenceRanges.length && end >= fenceRanges[mathFenceIndex].start) {
+          end = fenceRanges[mathFenceIndex].end;
+          continue;
+        }
+        if (!display && (text[end] === '\n' || text[end] === '\r')) break;
+        if (text.startsWith(closing, end) && !escapedAt(text, end) &&
+          !(closing === '$' && (text[end + 1] === '$' || text[end - 1] === '$'))) break;
+        end++;
+      }
+      if (display) {
+        protectedRanges.push({ start: pos, end: end < text.length ? end + closing.length : text.length });
+      }
+      if (end < text.length && text.startsWith(closing, end) && end > pos + opening.length) {
+        pos = end + closing.length - 1;
+      } else {
+        pos += opening.length - 1;
+      }
     }
-    if (display) {
-      protectedRanges.push({ start: pos, end: end < text.length ? end + closing.length : text.length });
-    }
-    if (end < text.length && text.startsWith(closing, end) && end > pos + opening.length) {
-      pos = end + closing.length - 1;
-    } else {
-      pos += opening.length - 1;
-    }
+    protectedRanges.sort((a: ProtectedMarkdownRange, b: ProtectedMarkdownRange): number => a.start - b.start);
   }
-  protectedRanges.sort((a: ProtectedMarkdownRange, b: ProtectedMarkdownRange): number => a.start - b.start);
   const newlineRe: RegExp = /\r\n|\r|\n/g;
   let lineStart: number = 0;
   let stable: number = 0;
@@ -177,6 +184,7 @@ export const markdownCacheKey = (messageId: string, offset: number): string =>
 /** 有界 Markdown 解析缓存(精确 + 前缀增量,LRU/字符双预算) */
 export class MarkdownCache {
   private entries: Map<string, MarkdownCacheEntry> = new Map();
+  private latestKeyByMessage: Map<string, string> = new Map();
   private totalChars: number = 0;
   private exactHits: number = 0;
   private prefixHits: number = 0;
@@ -200,6 +208,13 @@ export class MarkdownCache {
     if (entry !== undefined) {
       this.totalChars -= entry.content.length;
       this.entries.delete(key);
+      const sep: number = key.indexOf(KEY_SEP);
+      if (sep >= 0) {
+        const messageId: string = key.substring(0, sep);
+        if (this.latestKeyByMessage.get(messageId) === key) {
+          this.latestKeyByMessage.delete(messageId);
+        }
+      }
     }
   }
 
@@ -208,13 +223,13 @@ export class MarkdownCache {
     if (old !== undefined) this.totalChars -= old.content.length;
     this.entries.set(key, entry);
     this.totalChars += entry.content.length;
-    // offset 递增失效:同 message 更早 offset 的条目已被本内容取代,回收
-    const messagePrefix: string = key.substring(0, key.indexOf(KEY_SEP));
-    const staleKeys: string[] = [];
-    this.entries.forEach((_v: MarkdownCacheEntry, k: string): void => {
-      if (k !== key && k.startsWith(`${messagePrefix}${KEY_SEP}`)) staleKeys.push(k);
-    });
-    for (const k of staleKeys) this.removeKey(k);
+    // offset 递增失效:同 message 更早 offset 的条目已被本内容取代,O(1) 回收
+    const messageId: string = key.substring(0, key.indexOf(KEY_SEP));
+    const prevKey: string | undefined = this.latestKeyByMessage.get(messageId);
+    if (prevKey !== undefined && prevKey !== key) {
+      this.removeKey(prevKey);
+    }
+    this.latestKeyByMessage.set(messageId, key);
     this.trim();
   }
 
@@ -252,15 +267,16 @@ export class MarkdownCache {
     }
 
     // 同一个 offset 也可能连续收流；内容必须是追加关系，替换/截短会失效。
-    const messagePrefix: string = `${messageId}${KEY_SEP}`;
+    // O(1) 查找同 messageId 最新条目，避免每帧扫描全部 32 条缓存。
     let candidate: MarkdownCacheEntry | undefined;
-    this.entries.forEach((entry: MarkdownCacheEntry, k: string): void => {
-      if (k.startsWith(messagePrefix) && entry.stableLength > 0 &&
-        content.length > entry.content.length && content.startsWith(entry.content) &&
-        (candidate === undefined || entry.content.length > candidate.content.length)) {
-        candidate = entry;
+    const latestKey: string | undefined = this.latestKeyByMessage.get(messageId);
+    if (latestKey !== undefined) {
+      const latest: MarkdownCacheEntry | undefined = this.entries.get(latestKey);
+      if (latest !== undefined && latest.stableLength > 0 &&
+        content.length > latest.content.length && content.startsWith(latest.content)) {
+        candidate = latest;
       }
-    });
+    }
 
     let prefixLength: number = candidate === undefined ? 0 : candidate.stableLength;
     let tail: string = content.substring(prefixLength);
@@ -312,6 +328,7 @@ export class MarkdownCache {
   /** 清空缓存(消息离开视口/会话切换) */
   clear(): void {
     this.entries.clear();
+    this.latestKeyByMessage.clear();
     this.totalChars = 0;
     this.exactHits = 0;
     this.prefixHits = 0;

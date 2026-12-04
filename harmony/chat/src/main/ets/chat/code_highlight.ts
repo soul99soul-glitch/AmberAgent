@@ -86,6 +86,47 @@ const normalizeLang = (lang: string): string => {
   return '';
 };
 
+// 预构建关键字 Set 与词法正则，避免每次 tokenizeCode 重复分配 Set 与编译 RegExp
+const KEYWORD_SETS: Record<string, Set<string>> = {
+  javascript: new Set<string>(KEYWORDS.javascript),
+  typescript: new Set<string>(KEYWORDS.typescript),
+  python: new Set<string>(KEYWORDS.python),
+  kotlin: new Set<string>(KEYWORDS.kotlin),
+  json: new Set<string>(KEYWORDS.json),
+  bash: new Set<string>(KEYWORDS.bash),
+};
+
+const buildTokenRegex = (isBashComment: boolean): RegExp => new RegExp(
+  [
+    isBashComment ? '#[^\\n]*' : '\\/\\/[^\\n]*',          // 行注释
+    '\\/\\*[\\s\\S]*?\\*\\/',                                // 块注释(js/ts/kotlin)
+    '"(?:[^"\\\\]|\\\\.)*"',                                 // 双引号串
+    "'(?:[^'\\\\]|\\\\.)*'",                                 // 单引号串
+    '`(?:[^`\\\\]|\\\\.)*`',                                 // 模板串(js/ts)
+    '\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b',              // 数字
+    '\\b[A-Za-z_$][A-Za-z0-9_$]*\\b',                        // 标识符
+    '[+\\-*/%=<>!&|^~?:]+',                                  // 操作符
+    '[^\\sA-Za-z0-9_$+/\\*=<>!&|^~?:"]+',                    // 其他(标点/空白)
+  ].join('|'),
+  'g',
+);
+
+const DEFAULT_TOKEN_REGEX: RegExp = buildTokenRegex(false);
+const BASH_TOKEN_REGEX: RegExp = buildTokenRegex(true);
+
+const HIGHLIGHT_CACHE_MAX_ENTRIES: number = 64;
+const HIGHLIGHT_CACHE_MAX_CHARS: number = 200_000;
+const highlightTokenCache: Map<string, HighlightToken[]> = new Map<string, HighlightToken[]>();
+let highlightCacheChars: number = 0;
+
+const isDigitCode = (c: number): boolean => c >= 48 && c <= 57;
+const isIdentStartCode = (c: number): boolean =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+const isOperatorCode = (c: number): boolean =>
+  c === 43 || c === 45 || c === 42 || c === 47 || c === 37 || c === 61 ||
+  c === 60 || c === 62 || c === 33 || c === 38 || c === 124 || c === 94 ||
+  c === 126 || c === 63 || c === 58;
+
 // tokenize:将代码拆为 token 序列(关键字/字符串/注释/数字/操作符/纯文本)
 //   策略:单遍正则扫描,按优先级匹配(注释 > 字符串 > 数字 > 关键字 > 操作符 > 纯文本)
 export const tokenizeCode = (code: string, lang: string): HighlightToken[] => {
@@ -93,28 +134,25 @@ export const tokenizeCode = (code: string, lang: string): HighlightToken[] => {
   if (normalized.length === 0) {
     return [{ text: code, type: 'plain' }];
   }
-  const keywords: string[] = KEYWORDS[normalized];
-  const keywordSet: Set<string> = new Set(keywords);
+  const cacheable: boolean = code.length <= 32_768;
+  const cacheKey: string = cacheable ? `${normalized}\u0000${code}` : '';
+  if (cacheable) {
+    const cached: HighlightToken[] | undefined = highlightTokenCache.get(cacheKey);
+    if (cached !== undefined) {
+      highlightTokenCache.delete(cacheKey);
+      highlightTokenCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+  const keywordSet: Set<string> = KEYWORD_SETS[normalized];
   const isBashComment: boolean = normalized === 'bash';
 
   const tokens: HighlightToken[] = [];
   // 正则按优先序:行注释 / 块注释 / 双引号串 / 单引号串 / 模板串 / 数字 / 标识符 / 操作符
   //   bash 用 # 作行注释;其余用 //
   const lineComment: string = isBashComment ? '#' : '//';
-  const tokenRegex: RegExp = new RegExp(
-    [
-      isBashComment ? '#[^\\n]*' : '\\/\\/[^\\n]*',          // 行注释
-      '\\/\\*[\\s\\S]*?\\*\\/',                                // 块注释(js/ts/kotlin)
-      '"(?:[^"\\\\]|\\\\.)*"',                                 // 双引号串
-      "'(?:[^'\\\\]|\\\\.)*'",                                 // 单引号串
-      '`(?:[^`\\\\]|\\\\.)*`',                                 // 模板串(js/ts)
-      '\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b',              // 数字
-      '\\b[A-Za-z_$][A-Za-z0-9_$]*\\b',                        // 标识符
-      '[+\\-*/%=<>!&|^~?:]+',                                  // 操作符
-      '[^\\sA-Za-z0-9_$+/\\*=<>!&|^~?:"]+',                    // 其他(标点/空白)
-    ].join('|'),
-    'g',
-  );
+  const tokenRegex: RegExp = isBashComment ? BASH_TOKEN_REGEX : DEFAULT_TOKEN_REGEX;
+  tokenRegex.lastIndex = 0;
 
   let match: RegExpExecArray | null;
   let lastEnd: number = 0;
@@ -124,17 +162,18 @@ export const tokenizeCode = (code: string, lang: string): HighlightToken[] => {
       tokens.push({ text: code.substring(lastEnd, match.index), type: 'plain' });
     }
     const text: string = match[0];
+    const firstCode: number = text.charCodeAt(0);
     let type: HighlightTokenType = 'plain';
     if (text.startsWith(lineComment) || text.startsWith('/*')) {
       type = 'comment';
-    } else if (text.startsWith('"') || text.startsWith("'") || text.startsWith('`')) {
+    } else if (firstCode === 34 || firstCode === 39 || firstCode === 96) {
       type = 'string';
-    } else if (/^\d/.test(text)) {
+    } else if (isDigitCode(firstCode)) {
       type = 'number';
-    } else if (/^[A-Za-z_$]/.test(text)) {
+    } else if (isIdentStartCode(firstCode)) {
       // 标识符:关键字判定(bash/python 的 True/False/None 也命中)
       type = keywordSet.has(text) ? 'keyword' : 'plain';
-    } else if (/^[+\-*/%=<>!&|^~?:]/.test(text)) {
+    } else if (isOperatorCode(firstCode)) {
       type = 'operator';
     }
     tokens.push({ text, type });
@@ -144,7 +183,22 @@ export const tokenizeCode = (code: string, lang: string): HighlightToken[] => {
   if (lastEnd < code.length) {
     tokens.push({ text: code.substring(lastEnd), type: 'plain' });
   }
-  return tokens.length > 0 ? tokens : [{ text: code, type: 'plain' }];
+  const result: HighlightToken[] = tokens.length > 0 ? tokens : [{ text: code, type: 'plain' }];
+  if (cacheable) {
+    highlightTokenCache.set(cacheKey, result);
+    highlightCacheChars += code.length;
+    while (highlightTokenCache.size > HIGHLIGHT_CACHE_MAX_ENTRIES || highlightCacheChars > HIGHLIGHT_CACHE_MAX_CHARS) {
+      let oldestKey: string | null = null;
+      highlightTokenCache.forEach((_v: HighlightToken[], k: string): void => {
+        if (oldestKey === null) oldestKey = k;
+      });
+      if (oldestKey === null) break;
+      highlightTokenCache.delete(oldestKey);
+      const sep: number = (oldestKey as string).indexOf('\u0000');
+      highlightCacheChars -= sep >= 0 ? (oldestKey as string).length - sep - 1 : 0;
+    }
+  }
+  return result;
 };
 
 // highlightCode:代码 → 着色 HTML span 串(已转义)

@@ -3685,7 +3685,7 @@ struct ChatPage {
 
             // 空状态 hero：居中于消息舞台上，顶栏已展示形象徽章，此处不再重复渲染第二枚头像
             if (this.presentation.conversationArrivedTick >= 0 && this.presentation.conversationLoaded && this.presentation.conversation !== null
-              && this.timeline.rows.length === 0 && !this.presentation.sending) {
+              && !this.timeline.hasRows && !this.presentation.sending) {
               Column() {
                 Row() {
                   if (this.activeSpecialistBot() !== null) {

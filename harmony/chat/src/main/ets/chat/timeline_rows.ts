@@ -71,13 +71,21 @@ export const buildChatTimelineRows = (
   return nodes.map((node: MessageNode, index: number): ChatTimelineRow => {
     const old: ChatTimelineRow | undefined = previous.get(node.id);
     const message: UIMessage = nodeCurrentMessage(node);
+    const isAssistant: boolean = nodeRole(node) === 'assistant';
+    const isLastAssistant: boolean = index === lastAssistantIndex;
+    // 不可变历史消息引用未变且分支/尾标记一致时直接复用旧行，跳过 O(N) messageSignature 序列化。
+    if (old !== undefined && old.message === message && old.branchCount === node.messages.length &&
+      old.selectIndex === node.selectIndex && old.isAssistant === isAssistant &&
+      old.isLastAssistant === isLastAssistant) {
+      return old;
+    }
     const row: ChatTimelineRow = {
       nodeId: node.id,
       message,
       branchCount: node.messages.length,
       selectIndex: node.selectIndex,
-      isAssistant: nodeRole(node) === 'assistant',
-      isLastAssistant: index === lastAssistantIndex,
+      isAssistant,
+      isLastAssistant,
       displayRevision: old?.displayRevision ?? 0,
       displaySignature: messageSignature(message),
     };
