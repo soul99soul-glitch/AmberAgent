@@ -105,7 +105,7 @@ class MiniAppHttpClient(
         val responseType = params.string("responseType")?.lowercase(Locale.ROOT) ?: "text"
         val response = executeChecked(request, maxRedirects = 3)
         response.use {
-            val bytes = it.body?.byteStream()?.use { input -> input.readCapped(MAX_RESPONSE_BYTES) } ?: ByteArray(0)
+            val bytes = it.body.byteStream()?.use { input -> input.readCapped(MAX_RESPONSE_BYTES) } ?: ByteArray(0)
             buildJsonObject {
                 put("status", it.code)
                 put("ok", it.code in 200..299)
@@ -144,7 +144,7 @@ class MiniAppHttpClient(
             if (!contentType.startsWith("image/")) {
                 throw MiniAppValidationException("URL did not return an image")
             }
-            val bytes = it.body?.byteStream()?.use { input -> input.readCapped(MAX_IMAGE_BYTES) } ?: ByteArray(0)
+            val bytes = it.body.byteStream()?.use { input -> input.readCapped(MAX_IMAGE_BYTES) } ?: ByteArray(0)
             return MiniAppImageResult(bytes = bytes, contentType = contentType.ifBlank { "image/png" })
         }
     }

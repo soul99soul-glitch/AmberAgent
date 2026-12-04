@@ -155,7 +155,7 @@ class ScreenProcessCaptures internal constructor(
     private fun savedCopy(source: File): File {
         val parent = source.parentFile
         require(captureName.matches(source.name) && (isLegacy(source) || parent?.parentFile == runs))
-        val group = if (isLegacy(source)) "legacy" else parent.name
+        val group = if (isLegacy(source)) "legacy" else requireNotNull(parent).name
         return File(File(saved, group), source.name)
     }
 

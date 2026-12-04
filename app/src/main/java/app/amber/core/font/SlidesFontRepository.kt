@@ -143,7 +143,13 @@ class SlidesFontRepository(
         try {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    error("字体下载失败: HTTP ${response.code}")
+                    val reason = when (response.code) {
+                        404 -> "字体资源不存在，请稍后重试"
+                        429 -> "下载请求过于频繁，请稍后再试"
+                        in 500..599 -> "字体下载服务暂时不可用，请稍后重试"
+                        else -> "字体下载未能完成，请检查网络连接后重试"
+                    }
+                    error(reason)
                 }
                 val body = response.body
                 val total = body.contentLength().takeIf { it > 0L } ?: pack.fileSizeBytes

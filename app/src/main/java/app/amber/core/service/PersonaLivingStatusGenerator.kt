@@ -212,7 +212,8 @@ class PersonaLivingStatusGenerator(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
+        } catch (error: Exception) {
+            android.util.Log.w("PersonaLivingStatus", "living status generation failed: ${error::class.java.simpleName}")
             null
         }
         return sanitizeLivingStatus(raw)

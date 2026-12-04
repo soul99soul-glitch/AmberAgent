@@ -454,7 +454,8 @@ class MemoryCloudSyncCoordinator(
             } catch (_: MacGatewayException.NotFound) {
                 // Older gateway without /v2/memory/changes; degrade silently.
                 return false
-            } catch (_: Throwable) {
+            } catch (error: Exception) {
+                Log.w(TAG, "pullMemoryChanges failed: ${error::class.java.simpleName}")
                 return false
             }
 

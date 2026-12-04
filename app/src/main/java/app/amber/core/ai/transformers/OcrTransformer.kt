@@ -183,7 +183,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
         if (content.isBlank()) {
             throw VisualRecognitionException(strings.emptyResult)
         }
-        Log.i(TAG, "performImageToText: $content")
+        Log.i(TAG, "performImageToText: extracted ${content.length} chars")
         val visionResult = """
             <image_context>
             $content
