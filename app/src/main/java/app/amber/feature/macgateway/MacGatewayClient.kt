@@ -1320,9 +1320,9 @@ class MacGatewayClient(
                             val errorMessage = (errorJson?.get("error") as? JsonPrimitive)?.content
                             when (code) {
                                 401 -> throw MacGatewayException.Unauthorized()
-                                403 -> throw MacGatewayException.Forbidden(errorMessage ?: "HTTP 403")
-                                404 -> throw MacGatewayException.NotFound(errorMessage ?: "HTTP 404")
-                                else -> throw MacGatewayException.Server(errorMessage ?: "HTTP $code", statusCode = code)
+                                403 -> throw MacGatewayException.Forbidden(errorMessage ?: humanReadableHttpFallback(code))
+                                404 -> throw MacGatewayException.NotFound(errorMessage ?: humanReadableHttpFallback(code))
+                                else -> throw MacGatewayException.Server(errorMessage ?: humanReadableHttpFallback(code), statusCode = code)
                             }
                         }
                         if (resp.body.contentType()?.let { it.type == "text" && it.subtype == "event-stream" } != true) {
@@ -1561,7 +1561,7 @@ class MacGatewayClient(
                     code in 200..299 -> return@withContext onSuccess(response)
                     code == 401 -> throw MacGatewayException.Unauthorized()
                     code == 403 -> throw MacGatewayException.Forbidden(
-                        code = errorMessage ?: "HTTP 403",
+                        code = errorMessage ?: humanReadableHttpFallback(code),
                         requiresLocalApproval = errorJson?.get("requiresLocalApproval")?.jsonPrimitive?.content?.toBooleanStrictOrNull()
                             ?: (errorMessage == "local_approval_required"),
                         riskLevel = errorJson?.get("riskLevel")?.jsonPrimitive?.content,
@@ -1569,9 +1569,9 @@ class MacGatewayClient(
                         targetSummary = errorJson?.get("targetSummary")?.jsonPrimitive?.content,
                         diffPreview = errorJson?.get("diffPreview")?.jsonPrimitive?.content,
                     )
-                    code == 404 -> throw MacGatewayException.NotFound(errorMessage ?: "HTTP 404")
-                    code == 409 -> throw MacGatewayException.Conflict(errorMessage ?: "HTTP 409", rawBody = text)
-                    else -> throw MacGatewayException.Server(errorMessage ?: "HTTP $code", statusCode = code)
+                    code == 404 -> throw MacGatewayException.NotFound(errorMessage ?: humanReadableHttpFallback(code))
+                    code == 409 -> throw MacGatewayException.Conflict(errorMessage ?: humanReadableHttpFallback(code), rawBody = text)
+                    else -> throw MacGatewayException.Server(errorMessage ?: humanReadableHttpFallback(code), statusCode = code)
                 }
             }
             throw when {
@@ -1606,4 +1606,15 @@ class MacGatewayClient(
             })
         }
 
+    companion object {
+        internal fun humanReadableHttpFallback(code: Int): String = when (code) {
+            403 -> "没有权限执行此操作"
+            404 -> "请求的目标不存在或已过期"
+            408 -> "请求超时，请稍后重试"
+            409 -> "状态已被其他设备更新，请刷新后重试"
+            429 -> "请求过于频繁，请稍后再试"
+            in 500..599 -> "服务暂时不可用，请稍后重试"
+            else -> "请求未能完成，请稍后重试"
+        }
+    }
 }

@@ -35,8 +35,20 @@ sealed class CloudTtsException(message: String) : Exception(message) {
     class MissingApiKey(providerName: String) : CloudTtsException("$providerName 尚未配置 API Key")
     class InvalidUrl(url: String) : CloudTtsException("语音服务地址无效：$url")
     class HttpError(val statusCode: Int, detail: String) : CloudTtsException(
-        if (detail.isBlank()) "语音合成请求失败（HTTP $statusCode）" else "语音合成失败（$statusCode）：$detail"
-    )
+        formatHttpError(statusCode, detail)
+    ) {
+        companion object {
+            internal fun formatHttpError(statusCode: Int, detail: String): String {
+                val base = when (statusCode) {
+                    401, 403 -> "语音服务凭据无效或权限不足，请检查 API Key"
+                    429 -> "语音合成请求过于频繁，请稍后再试"
+                    in 500..599 -> "语音合成服务暂时不可用，请稍后重试"
+                    else -> "语音合成请求未能完成，请稍后重试"
+                }
+                return if (detail.isBlank()) base else "$base：$detail"
+            }
+        }
+    }
     class InvalidResponse(detail: String) : CloudTtsException("语音合成返回格式异常：$detail")
     class EmptyAudio : CloudTtsException("语音合成返回了空音频")
 }

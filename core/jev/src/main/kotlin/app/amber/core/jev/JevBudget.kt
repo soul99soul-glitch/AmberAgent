@@ -73,7 +73,7 @@ class JevBudget(
             val stateLimit = if (bucket(purpose) == JevPurpose.PHONE_ACTIONS) {
                 PHONE_MAX_STATE_BYTES.toLong()
             } else {
-                JevLimits.PER_RUN_MAX_STATE_BYTES.toLong()
+                JevLimits.PER_RUN_MAX_STATE_BYTES
             }
             return usage.requests + requestCount <= requestLimit &&
                 usage.stateBytes + bodyBytes <= stateLimit

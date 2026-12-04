@@ -75,11 +75,11 @@ object BochaSearchService : SearchService<SearchServiceOptions.BochaOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("Bocha response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("Bocha response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
 
                 return@withContext Result.success(
-                    mapBochaSearchResponse(response.body?.string().orEmpty(), commonOptions.resultSize)
+                    mapBochaSearchResponse(response.body.string().orEmpty(), commonOptions.resultSize)
                 )
             }
         }

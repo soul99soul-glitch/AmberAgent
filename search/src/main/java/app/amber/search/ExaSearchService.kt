@@ -88,7 +88,7 @@ object ExaSearchService : SearchService<SearchServiceOptions.ExaOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("Exa response failed #${response.code}: ${response.body?.string()}")
+                    error("Exa response failed #${response.code}: ${response.body.string()}")
                 }
                 val bodyRaw = response.body.string()
                 val payload = runCatching {

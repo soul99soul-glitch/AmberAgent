@@ -82,7 +82,11 @@ class MemoryDreamPlanner(
             planWithModel(settings, records, candidates)
         } catch (error: CancellationException) {
             throw error
-        } catch (_: Throwable) {
+        } catch (error: Exception) {
+            eventLogger.log(
+                type = MemoryEventType.DREAM_PLANNED,
+                message = "model plan failed (${error::class.java.simpleName}); falling back to local maintenance",
+            )
             null
         }
 

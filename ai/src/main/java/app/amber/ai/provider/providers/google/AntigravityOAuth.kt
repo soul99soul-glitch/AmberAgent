@@ -93,9 +93,11 @@ data class AntigravityAuthStatus(val code: AntigravityAuthStatusCode, val usable
 
 class AntigravityAuthStore(context: Context) {
     private val store = OAuthTokenSecureStore(context, ANTIGRAVITY_PREF_NAME, ANTIGRAVITY_KEY_ALIAS)
-    fun get(providerId: Uuid): AntigravityOAuthTokens? = store.get(providerId.toString())?.let {
-        runCatching { json.decodeFromString<AntigravityOAuthTokens>(it) }.getOrNull()
-    }?.also { if (it == null) store.remove(providerId.toString()) }
+    fun get(providerId: Uuid): AntigravityOAuthTokens? {
+        val raw = store.get(providerId.toString()) ?: return null
+        return runCatching { json.decodeFromString<AntigravityOAuthTokens>(raw) }.getOrNull()
+            ?: run { store.remove(providerId.toString()); null }
+    }
     fun save(providerId: Uuid, tokens: AntigravityOAuthTokens) = store.put(providerId.toString(), json.encodeToString(tokens))
     fun clear(providerId: Uuid) = store.remove(providerId.toString())
     fun exportRawJsonForSync(): String = json.encodeToString(store.exportPlainValues())
@@ -195,7 +197,7 @@ class AntigravityOAuthClient(private val httpClient: OkHttpClient, private val a
         val refreshToken = current.refreshToken?.takeIf { it.isNotBlank() } ?: error("No Antigravity refresh_token. Please sign in again.")
         val body = FormBody.Builder().add("grant_type", "refresh_token").add("refresh_token", refreshToken).add("client_id", ANTIGRAVITY_OAUTH_CLIENT_ID).add("client_secret", ANTIGRAVITY_OAUTH_CLIENT_SECRET).build()
         val response = httpClient.newCall(Request.Builder().url(ANTIGRAVITY_OAUTH_TOKEN_ENDPOINT).post(body).build()).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             if (text.contains("invalid_grant", ignoreCase = true)) {
                 invalidateIfCurrent(providerId, generationAtStart)
@@ -267,7 +269,7 @@ class AntigravityOAuthClient(private val httpClient: OkHttpClient, private val a
     suspend fun listModels(providerId: Uuid): List<Model> {
         val token = getValidAccessToken(providerId)
         val request = Request.Builder().url("$ANTIGRAVITY_CLOUDCODE_BASE_URL/v1internal:fetchAvailableModels").header("Authorization", "Bearer $token").header("User-Agent", ANTIGRAVITY_USER_AGENT).header("Client-Metadata", ANTIGRAVITY_CLIENT_METADATA).post(buildJsonObject { authStore.get(providerId)?.projectId?.let { put("project", it) } }.toString().toRequestBody("application/json".toMediaType())).build()
-        val response = httpClient.newCall(request).await(); val body = response.body?.string().orEmpty()
+        val response = httpClient.newCall(request).await(); val body = response.body.string().orEmpty()
         if (!response.isSuccessful) error("Antigravity model request failed: HTTP ${response.code}")
         return parseAntigravityModels(body).ifEmpty { defaultAntigravityModels() }
     }
@@ -275,8 +277,8 @@ class AntigravityOAuthClient(private val httpClient: OkHttpClient, private val a
     private fun cloudRequest(token: String, path: String, model: String, project: String, inner: JsonObject) = Request.Builder().url("$ANTIGRAVITY_CLOUDCODE_BASE_URL$path").header("Authorization", "Bearer $token").header("Content-Type", "application/json").header("User-Agent", ANTIGRAVITY_USER_AGENT).header("Client-Metadata", ANTIGRAVITY_CLIENT_METADATA).header("Origin", ANTIGRAVITY_ORIGIN).post(buildJsonObject { put("model", model); put("project", project); put("userAgent", "antigravity"); put("requestType", "agent"); put("requestId", "agent-${Uuid.random()}"); put("request", inner) }.toString().toRequestBody("application/json".toMediaType())).build()
     private suspend fun cloudJson(token: String, method: String, body: JsonObject) = requestJson(Request.Builder().url("$ANTIGRAVITY_CLOUDCODE_BASE_URL/v1internal$method").header("Authorization", "Bearer $token").header("Content-Type", "application/json").header("User-Agent", ANTIGRAVITY_USER_AGENT).header("Client-Metadata", ANTIGRAVITY_CLIENT_METADATA).post(body.toString().toRequestBody("application/json".toMediaType())).build(), "cloudcode $method")
     private suspend fun getCloudJson(token: String, name: String) = requestJson(Request.Builder().url("$ANTIGRAVITY_CLOUDCODE_BASE_URL/v1internal/$name").header("Authorization", "Bearer $token").header("User-Agent", ANTIGRAVITY_USER_AGENT).get().build(), "cloudcode poll")
-    private suspend fun requestJson(request: Request, label: String): JsonObject { val r = httpClient.newCall(request).await(); val text = r.body?.string().orEmpty(); if (!r.isSuccessful) error("$label failed: HTTP ${r.code}"); return json.parseToJsonElement(text).jsonObject }
-    private suspend fun exchange(code: String, verifier: String): AntigravityOAuthTokens { val body = FormBody.Builder().add("grant_type", "authorization_code").add("code", code).add("code_verifier", verifier).add("redirect_uri", ANTIGRAVITY_OAUTH_REDIRECT_URI).add("client_id", ANTIGRAVITY_OAUTH_CLIENT_ID).add("client_secret", ANTIGRAVITY_OAUTH_CLIENT_SECRET).build(); val r = httpClient.newCall(Request.Builder().url(ANTIGRAVITY_OAUTH_TOKEN_ENDPOINT).post(body).build()).await(); val text = r.body?.string().orEmpty(); if (!r.isSuccessful) error("Antigravity OAuth token exchange failed: HTTP ${r.code}"); return parseTokens(text, null) }
+    private suspend fun requestJson(request: Request, label: String): JsonObject { val r = httpClient.newCall(request).await(); val text = r.body.string().orEmpty(); if (!r.isSuccessful) error("$label failed: HTTP ${r.code}"); return json.parseToJsonElement(text).jsonObject }
+    private suspend fun exchange(code: String, verifier: String): AntigravityOAuthTokens { val body = FormBody.Builder().add("grant_type", "authorization_code").add("code", code).add("code_verifier", verifier).add("redirect_uri", ANTIGRAVITY_OAUTH_REDIRECT_URI).add("client_id", ANTIGRAVITY_OAUTH_CLIENT_ID).add("client_secret", ANTIGRAVITY_OAUTH_CLIENT_SECRET).build(); val r = httpClient.newCall(Request.Builder().url(ANTIGRAVITY_OAUTH_TOKEN_ENDPOINT).post(body).build()).await(); val text = r.body.string().orEmpty(); if (!r.isSuccessful) error("Antigravity OAuth token exchange failed: HTTP ${r.code}"); return parseTokens(text, null) }
     private fun parseTokens(raw: String, fallback: AntigravityOAuthTokens?): AntigravityOAuthTokens { val o = json.parseToJsonElement(raw).jsonObject; val access = o["access_token"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: error("Antigravity OAuth response missing access_token"); val refresh = o["refresh_token"]?.jsonPrimitive?.contentOrNull ?: fallback?.refreshToken; val id = o["id_token"]?.jsonPrimitive?.contentOrNull ?: fallback?.idToken; val expires = o["expires_in"]?.jsonPrimitive?.longOrNull ?: FALLBACK_TOKEN_LIFETIME_MS / 1000; return AntigravityOAuthTokens(access, refresh, System.currentTimeMillis() + expires * 1000, id, fallback?.email ?: id?.let(::decodeEmail), fallback?.projectId, fallback?.onboardedTier) }
     private fun decodeEmail(jwt: String): String? = runCatching { val bytes = Base64.decode(jwt.split('.')[1], Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP); json.parseToJsonElement(String(bytes)).jsonObject["email"]?.jsonPrimitive?.contentOrNull }.getOrNull()
     private fun randomState() = randomBytes(24)

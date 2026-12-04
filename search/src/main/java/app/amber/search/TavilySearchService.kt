@@ -123,11 +123,11 @@ object TavilySearchService : SearchService<SearchServiceOptions.TavilyOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
 
                 return@withContext Result.success(
-                    mapTavilySearchResponse(response.body?.string().orEmpty(), commonOptions.resultSize)
+                    mapTavilySearchResponse(response.body.string().orEmpty(), commonOptions.resultSize)
                 )
             }
         }
@@ -155,9 +155,9 @@ object TavilySearchService : SearchService<SearchServiceOptions.TavilyOptions> {
                 .build()
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
-                val responseBody = json.decodeFromString<ScrapeResponse>(response.body?.string().orEmpty())
+                val responseBody = json.decodeFromString<ScrapeResponse>(response.body.string().orEmpty())
                 if (responseBody.results.isEmpty() && responseBody.failedResults.isNotEmpty()) {
                     error("Tavily extract failed: ${responseBody.failedResults.joinToString { it.url }}")
                 }

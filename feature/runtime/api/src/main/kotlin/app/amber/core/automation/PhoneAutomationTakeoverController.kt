@@ -494,9 +494,9 @@ class PhoneAutomationTakeoverController(
                 updatedAtMillis = clock(),
             ).also { updatedState = it }
         }
-        if (updatedState != null) {
+        updatedState?.let { state ->
             ScreenSnapshotInvalidationRegistry.setTakeoverPauseActive(false)
-            persistence.save(updatedState!!)
+            persistence.save(state)
         }
     }
 

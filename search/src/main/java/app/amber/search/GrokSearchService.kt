@@ -103,11 +103,11 @@ object GrokSearchService : SearchService<SearchServiceOptions.GrokOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
 
                 return@withContext Result.success(
-                    mapGrokSearchResponse(response.body?.string().orEmpty(), commonOptions.resultSize)
+                    mapGrokSearchResponse(response.body.string().orEmpty(), commonOptions.resultSize)
                 )
             }
         }

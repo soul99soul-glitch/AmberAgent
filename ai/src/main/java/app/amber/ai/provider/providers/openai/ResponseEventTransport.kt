@@ -90,7 +90,7 @@ internal class ResponseEventTransport(
                 if (!it.isSuccessful) {
                     throw Exception("Failed to get response: ${it.code} ${it.body.string()}")
                 }
-                it.body?.string().orEmpty()
+                it.body.string().orEmpty()
             }
         }
         Log.i(TAG, "generateText: response ${bodyStr.length} chars")
@@ -483,7 +483,7 @@ internal class ResponseEventTransport(
             response.close()
             throw Exception("Failed to fetch stored response: ${response.code}")
         }
-        val body = response.body?.string() ?: ""
+        val body = response.body.string()
         val bodyJson = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
         val status = bodyJson?.get("status")?.jsonPrimitiveOrNull?.contentOrNull
         val finalMessage = if (status.toStoredResponseState() == StoredResponseState.COMPLETED) {

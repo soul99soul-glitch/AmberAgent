@@ -78,9 +78,9 @@ object ZhipuSearchService : SearchService<SearchServiceOptions.ZhipuOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("Zhipu response failed #${response.code}: ${response.body?.string()}")
+                    error("Zhipu response failed #${response.code}: ${response.body.string()}")
                 }
-                val bodyRaw = response.body?.string() ?: error("Failed to get response body")
+                val bodyRaw = response.body.string() ?: error("Failed to get response body")
                 val payload = runCatching {
                     json.decodeFromString<ZhipuDto>(bodyRaw)
                 }.onFailure {

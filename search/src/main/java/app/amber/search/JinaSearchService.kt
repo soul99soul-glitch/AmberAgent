@@ -84,11 +84,11 @@ object JinaSearchService : SearchService<SearchServiceOptions.JinaOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
 
                 return@withContext Result.success(
-                    mapJinaSearchResponse(response.body?.string().orEmpty(), commonOptions.resultSize)
+                    mapJinaSearchResponse(response.body.string().orEmpty(), commonOptions.resultSize)
                 )
             }
         }
@@ -120,9 +120,9 @@ object JinaSearchService : SearchService<SearchServiceOptions.JinaOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed for url $targetUrl #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed for url $targetUrl #${response.code}: ${response.body.string().orEmpty()}")
                 }
-                val responseData = json.decodeFromString<JinaScrapeResponse>(response.body?.string().orEmpty())
+                val responseData = json.decodeFromString<JinaScrapeResponse>(response.body.string().orEmpty())
 
                 return@withContext Result.success(
                     ScrapedResult(

@@ -124,7 +124,7 @@ object SearXNGService : SearchService<SearchServiceOptions.SearXNGOptions> {
 
                 return@withContext Result.success(SearchResult(items = items))
             } else {
-                error("SearXNG request failed with status ${response.code}: ${response.body?.string()}")
+                error("SearXNG request failed with status ${response.code}: ${response.body.string()}")
             }
         }
     }

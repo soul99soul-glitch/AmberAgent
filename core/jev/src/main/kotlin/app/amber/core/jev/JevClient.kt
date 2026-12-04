@@ -537,13 +537,13 @@ private suspend fun Call.awaitTransportResponse(): JevTransportResponse = suspen
                 response.use {
                     val body = it.body
                     val limit = JevLimits.MAX_RESPONSE_BODY_BYTES.toLong()
-                    val source = body?.source()
-                    if (body != null && (body.contentLength() > limit || source?.request(limit + 1) == true)) {
+                    val source = body.source()
+                    if (body.contentLength() > limit || source.request(limit + 1)) {
                         JevTransportResponse.Failure("response body too large")
                     } else {
                         JevTransportResponse.Http(
                             code = it.code,
-                            body = source?.readByteArray(),
+                            body = source.readByteArray(),
                             retryAfterHeader = it.header("Retry-After"),
                         )
                     }

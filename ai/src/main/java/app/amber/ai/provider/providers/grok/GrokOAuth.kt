@@ -230,7 +230,7 @@ class GrokOAuthClient(private val httpClient: OkHttpClient, private val authStor
         val body = FormBody.Builder().add("grant_type", "refresh_token")
             .add("refresh_token", refreshToken).add("client_id", GROK_OAUTH_CLIENT_ID).build()
         val response = httpClient.newCall(Request.Builder().url(GROK_OAUTH_TOKEN_ENDPOINT).post(body).build()).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             if (runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull == "invalid_grant" }.getOrDefault(false)) {
                 invalidateIfCurrent(providerId, generationAtStart)
@@ -249,7 +249,7 @@ class GrokOAuthClient(private val httpClient: OkHttpClient, private val authStor
             response.close()
             response = modelsRequest(getValidAccessToken(providerId, forceRefresh = true))
         }
-        val body = response.body?.string().orEmpty()
+        val body = response.body.string().orEmpty()
         if (!response.isSuccessful) error("Grok model request failed: HTTP ${response.code}")
         return parseGrokModels(body).ifEmpty { defaultGrokOAuthModels() }
     }
@@ -264,7 +264,7 @@ class GrokOAuthClient(private val httpClient: OkHttpClient, private val authStor
             .add("code_verifier", verifier).add("redirect_uri", GROK_OAUTH_REDIRECT_URI)
             .add("client_id", GROK_OAUTH_CLIENT_ID).build()
         val response = httpClient.newCall(Request.Builder().url(GROK_OAUTH_TOKEN_ENDPOINT).post(body).build()).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) error("Grok OAuth token exchange failed: HTTP ${response.code}")
         return parseTokens(text, null)
     }

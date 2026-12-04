@@ -174,7 +174,7 @@ class OpenAICodexOAuthClient(
             .build()
 
         val response = client.newCall(request).await()
-        val body = response.body?.string().orEmpty()
+        val body = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             error("Codex OAuth device code request failed: ${response.code} ${body.toSafeOAuthError()}")
         }
@@ -214,7 +214,7 @@ class OpenAICodexOAuthClient(
                 .build()
 
             val response = client.newCall(request).await()
-            val body = response.body?.string().orEmpty()
+            val body = response.body.string().orEmpty()
             when {
                 response.isSuccessful -> {
                     val code = json.decodeFromString<DeviceCodeSuccessResponse>(body)
@@ -258,7 +258,7 @@ class OpenAICodexOAuthClient(
             response = client.newCall(buildUsageRequest(retryToken, authStore.get(providerId))).await()
         }
 
-        val body = response.body?.string().orEmpty()
+        val body = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             error("Codex usage request failed: ${response.code} ${body.toSafeOAuthError()}")
         }
@@ -283,7 +283,7 @@ class OpenAICodexOAuthClient(
             .build()
 
         val response = client.newCall(request).await()
-        val body = response.body?.string().orEmpty()
+        val body = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             error("Codex OAuth token refresh failed: ${response.code} ${body.toSafeOAuthError()}")
         }
@@ -318,7 +318,7 @@ class OpenAICodexOAuthClient(
             .build()
 
         val response = client.newCall(request).await()
-        val body = response.body?.string().orEmpty()
+        val body = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             error("Codex OAuth token exchange failed: ${response.code} ${body.toSafeOAuthError()}")
         }
@@ -383,7 +383,7 @@ fun Request.Builder.addOpenAICodexBackendHeaders(tokens: OpenAICodexAuthTokens?)
     addHeader("Accept", "application/json")
     addHeader("originator", OPENAI_CODEX_ORIGINATOR)
     if (!tokens?.accountId.isNullOrBlank()) {
-        addHeader("ChatGPT-Account-Id", tokens.accountId!!)
+        addHeader("ChatGPT-Account-Id", tokens.accountId)
     }
     return this
 }

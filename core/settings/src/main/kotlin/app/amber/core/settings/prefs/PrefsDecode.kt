@@ -65,7 +65,7 @@ internal fun String.decodeSearchServicesDroppingLegacy(): DecodedSearchServices?
             val isLegacy = (objectValue?.get("type") as? JsonPrimitive)?.content == "amber_agent"
             if (isLegacy) {
                 legacyIndices += index
-                (objectValue?.get("id") as? JsonPrimitive)?.content?.let { rawId ->
+                (objectValue["id"] as? JsonPrimitive)?.content?.let { rawId ->
                     runCatching { Uuid.parse(rawId) }.getOrNull()?.let(legacyIds::add)
                 }
             }
