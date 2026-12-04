@@ -75,16 +75,29 @@ internal fun rememberChatTimelinePlan(
     val updatedLoadingNodeId by rememberUpdatedState(loadingNodeId)
     LaunchedEffect(virtualItemCache, listState) {
         if (listState != null) snapshotFlow {
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            val visibleIds = if (visibleItems.isEmpty()) {
+                emptySet()
+            } else {
+                buildSet(visibleItems.size) {
+                    for (item in visibleItems) {
+                        val id = item.key as? Uuid
+                        if (id != null) add(id)
+                    }
+                }
+            }
             Triple(
-                listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Uuid }.toSet(),
+                visibleIds,
                 updatedLoadingNodeId,
                 virtualItemCache.activeVisualNodeIds(),
             )
-        }.collect { (visibleIds, loadingId, _) ->
-            if (listState.layoutInfo.visibleItemsInfo.isNotEmpty()) {
-                virtualItemCache.releaseCompletedOffscreen(visibleIds, loadingId)
-            }
         }
+            .distinctUntilChanged()
+            .collect { (visibleIds, loadingId, _) ->
+                if (visibleIds.isNotEmpty()) {
+                    virtualItemCache.releaseCompletedOffscreen(visibleIds, loadingId)
+                }
+            }
     }
     val proactiveCards = rememberScopedProactiveCards(conversation.id.toString())
     return remember(
@@ -409,21 +422,24 @@ internal fun buildChatTimelinePlan(
         }.reversed()
     } else {
         val tailCards = reusedPrefix.tailProactiveCards
-        val tailNode = conversation.messageNodes.last()
+        val suffixStart = reusedPrefix.suffixStartMessageIndex.coerceIn(0, conversation.messageNodes.lastIndex)
         buildList {
             var nextCardIndex = 0
-            if (tailCards.isNotEmpty()) {
-                val nodeTimestampMs = tailNode.currentMessage.createdAt.toInstant(timeZone).toEpochMilliseconds()
-                while (nextCardIndex < tailCards.size && tailCards[nextCardIndex].receivedAt < nodeTimestampMs) {
-                    add(ChatTimelineEntry.ProactiveCard(tailCards[nextCardIndex]))
-                    nextCardIndex++
+            for (index in suffixStart..conversation.messageNodes.lastIndex) {
+                val node = conversation.messageNodes[index]
+                if (nextCardIndex < tailCards.size) {
+                    val nodeTimestampMs = node.currentMessage.createdAt.toInstant(timeZone).toEpochMilliseconds()
+                    while (nextCardIndex < tailCards.size && tailCards[nextCardIndex].receivedAt < nodeTimestampMs) {
+                        add(ChatTimelineEntry.ProactiveCard(tailCards[nextCardIndex]))
+                        nextCardIndex++
+                    }
                 }
+                addTimelineMessageEntries(
+                    index, node,
+                    conversation.messageNodes.lastIndex, regexes, showAssistantBubble,
+                    timelineLoading, postSendState, virtualItemCache, protectedStreamingNodeIds,
+                )
             }
-            addTimelineMessageEntries(
-                conversation.messageNodes.lastIndex, tailNode,
-                conversation.messageNodes.lastIndex, regexes, showAssistantBubble,
-                timelineLoading, postSendState, virtualItemCache, protectedStreamingNodeIds,
-            )
             while (nextCardIndex < tailCards.size) {
                 add(ChatTimelineEntry.ProactiveCard(tailCards[nextCardIndex]))
                 nextCardIndex++
@@ -469,11 +485,13 @@ internal data class ChatTimelinePrefix(
     val messageIndexes: List<Int?>,
     val lazyIndexes: Map<Int, Int>,
     val tailProactiveCards: List<ProactiveCard> = emptyList(),
+    val suffixStartMessageIndex: Int = -1,
 )
 
 internal fun ChatTimelinePlan.historyPrefix(
     start: Int,
     sortedProactiveCards: List<ProactiveCard> = emptyList(),
+    suffixStartMessageIndex: Int = -1,
 ): ChatTimelinePrefix {
     val prefixEntries = entries.subList(start, entries.size)
     val indexes = lazyItemMessageIndexes.subList(start, entries.size)
@@ -492,7 +510,12 @@ internal fun ChatTimelinePlan.historyPrefix(
             sortedProactiveCards.subList(prefixCardCount, sortedProactiveCards.size)
         }
     }
-    return ChatTimelinePrefix(prefixEntries, indexes, lookup, tailProactiveCards)
+    val resolvedSuffixStart = if (suffixStartMessageIndex >= 0) {
+        suffixStartMessageIndex
+    } else {
+        (indexes.firstNotNullOfOrNull { it } ?: -1) + 1
+    }
+    return ChatTimelinePrefix(prefixEntries, indexes, lookup, tailProactiveCards, resolvedSuffixStart)
 }
 
 internal class JoinedTimelineList<T>(

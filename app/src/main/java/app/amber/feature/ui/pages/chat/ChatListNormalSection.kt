@@ -259,22 +259,6 @@ internal fun ChatListNormal(
 
     // ChatPage owns the canvas; leave the timeline transparent so its texture
     // stays visible between opaque message/tool cards without changing their theme tokens.
-    // P8-06: 流式内容继续到达且用户不在底部时显示「回到底部」按钮。
-    // reverseLayout 下"在底部" = firstVisibleItemIndex == 0 且偏移在缓冲内；
-    // 用户上滑离开后自动跟随天然停止，点击按钮滚回 index 0 即恢复。
-    // 不受 enableAutoScroll 门控：关闭自动跟随后，这是唯一的手动回底入口。
-    val backToBottomVisible by remember(
-        state,
-        activeGeneration,
-    ) {
-        derivedStateOf {
-            activeGeneration &&
-            (
-                state.firstVisibleItemIndex != 0 ||
-                state.firstVisibleItemScrollOffset > bottomPinBufferPx
-            )
-        }
-    }
     androidx.compose.runtime.CompositionLocalProvider(
         app.amber.feature.ui.context.LocalReasoningScrollAnchor provides
             app.amber.feature.ui.context.rememberReasoningScrollAnchor(state),
@@ -503,18 +487,13 @@ internal fun ChatListNormal(
                                 onDismissError = onDismissError,
                                 onClearAllErrors = onClearAllErrors,
                             )
-                            BackToBottomButton(
-                                visible = backToBottomVisible && !captureProgress,
-                                onClick = {
-                                    scope.launch {
-                                        // 短促平滑回底而非瞬移；reverseLayout 下 index 0 即底部，
-                                        // 滚回后原生跟随自动恢复。
-                                        state.animateScrollToItem(0)
-                                        // 程序触发的滚动不应点亮 MessageJumper 的
-                                        // "刚滚动过" 信号。
-                                        isRecentScrollState.value = false
-                                    }
-                                },
+                            ChatBackToBottomHost(
+                                state = state,
+                                activeGenerationState = activeGenerationState,
+                                bottomPinBufferPx = bottomPinBufferPx,
+                                captureProgress = captureProgress,
+                                scope = scope,
+                                isRecentScrollState = isRecentScrollState,
                             )
                         }
 
@@ -572,6 +551,37 @@ private fun BoxScope.ChatMessageJumperHost(
         onLeft = onLeft,
         scope = scope,
         state = state,
+    )
+}
+
+@Composable
+private fun ChatBackToBottomHost(
+    state: LazyListState,
+    activeGenerationState: State<Boolean>,
+    bottomPinBufferPx: Int,
+    captureProgress: Boolean,
+    scope: CoroutineScope,
+    isRecentScrollState: androidx.compose.runtime.MutableState<Boolean>,
+) {
+    // P8-06: 隔离 firstVisibleItemIndex/ScrollOffset 订阅，避免跨越底部阈值时重组整棵 ChatListNormal。
+    val visible by remember(state, activeGenerationState, bottomPinBufferPx, captureProgress) {
+        derivedStateOf {
+            !captureProgress &&
+                activeGenerationState.value &&
+                (
+                    state.firstVisibleItemIndex != 0 ||
+                        state.firstVisibleItemScrollOffset > bottomPinBufferPx
+                    )
+        }
+    }
+    BackToBottomButton(
+        visible = visible,
+        onClick = {
+            scope.launch {
+                state.animateScrollToItem(0)
+                isRecentScrollState.value = false
+            }
+        },
     )
 }
 

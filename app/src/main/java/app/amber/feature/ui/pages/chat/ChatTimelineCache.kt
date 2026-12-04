@@ -81,24 +81,48 @@ internal class ChatTimelinePlanReuseCache {
         }
         val priorNodes = previousNodes
         val priorPlan = previousPlan
-        val tailHasProcessScreenshots = nodeMayContainProcessScreenshot(nodes.lastOrNull()) ||
-            nodeMayContainProcessScreenshot(priorNodes?.lastOrNull())
-        val prefixStart = if (
-            !tailHasProcessScreenshots &&
+        val firstChangedIndex = if (
             priorNodes != null && priorPlan != null && previousInputs == inputs &&
-            nodes.size == priorNodes.size && nodes.isNotEmpty() &&
-            (0 until nodes.lastIndex).all { index -> nodes[index] === priorNodes[index] }
+            nodes.size == priorNodes.size && nodes.isNotEmpty()
         ) {
-            if (nodes.size == 1) {
-                if (hasHistoryLoadingItem) priorPlan.entries.lastIndex else priorPlan.entries.size
+            var changed = nodes.lastIndex
+            for (index in 0 until nodes.lastIndex) {
+                if (nodes[index] !== priorNodes[index]) {
+                    changed = index
+                    break
+                }
+            }
+            changed
+        } else {
+            -1
+        }
+        val suffixHasProcessScreenshots = if (firstChangedIndex >= 0 && priorNodes != null) {
+            (firstChangedIndex..nodes.lastIndex).any { idx ->
+                nodeMayContainProcessScreenshot(nodes[idx]) || nodeMayContainProcessScreenshot(priorNodes[idx])
+            }
+        } else {
+            true
+        }
+        val prefixStart = if (!suffixHasProcessScreenshots && firstChangedIndex >= 0 && priorPlan != null) {
+            if (firstChangedIndex == 0) {
+                if (nodes.size == 1) {
+                    if (hasHistoryLoadingItem) priorPlan.entries.lastIndex else priorPlan.entries.size
+                } else {
+                    null
+                }
             } else {
-                priorPlan.lazyIndexForMessage(nodes.lastIndex - 1)
+                priorPlan.lazyIndexForMessage(firstChangedIndex - 1)
             }
         } else {
             null
         }
         val prefix = if (prefixStart != null && priorPlan != null) {
-            reusablePrefix ?: priorPlan.historyPrefix(prefixStart, sortedCards)
+            val cached = reusablePrefix
+            if (cached != null && cached.suffixStartMessageIndex == firstChangedIndex) {
+                cached
+            } else {
+                priorPlan.historyPrefix(prefixStart, sortedCards, suffixStartMessageIndex = firstChangedIndex)
+            }
         } else null
         val plan = buildChatTimelinePlan(
             conversation = conversation,

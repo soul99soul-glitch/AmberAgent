@@ -280,12 +280,15 @@ internal fun LazyListScope.chatTimelineItems(
                         activeCompactStreamingSummary = compaction.activeCompactStreamingSummary,
                         modifier = Modifier.padding(bottom = TimelineItemSpacing),
                     )
+                    val onSelectChangeForNode: (Any) -> Unit = remember(selection, node.id) {
+                        { selection.toggle(node.id) }
+                    }
                     ListSelectableItem(
                         modifier = (if (isPreCompacted) Modifier.alpha(0.4f) else Modifier)
                             .then(sendEntranceModifier(play = playSendEntrance))
                             .timelineHighlight(node.id),
                         key = node.id,
-                        onSelectChange = { selection.toggle(node.id) },
+                        onSelectChange = onSelectChangeForNode,
                         selectedKeys = selection.selectedItems,
                         enabled = selection.selecting,
                     ) {
@@ -306,6 +309,14 @@ internal fun LazyListScope.chatTimelineItems(
                         val visualActivity = remember(node.id, chatTimelinePlan.visualActivityCache) {
                             { active: Boolean -> chatTimelinePlan.visualActivityCache?.noteVisualActivity(node.id, active); Unit }
                         }
+                        val onRegenerateRow = remember(node, onRegenerate) { { onRegenerate(node.currentMessage) } }
+                        val onEditRow = remember(node, onEdit) { { onEdit(node.currentMessage) } }
+                        val onForkRow = remember(node, onForkMessage) { { onForkMessage(node.currentMessage) } }
+                        val onDeleteRow = remember(node, onDelete) { { onDelete(node.currentMessage) } }
+                        val onShareRow = remember(index, onShareThrough) { { onShareThrough(index) } }
+                        val onToggleFavoriteRow = remember(node, onToggleFavorite) {
+                            { onToggleFavorite?.invoke(node); Unit }
+                        }
                         CompositionLocalProvider(
                             LocalStreamingTextVisualActivity provides visualActivity,
                             LocalStreamingPresentationHandover provides
@@ -319,27 +330,15 @@ internal fun LazyListScope.chatTimelineItems(
                             regexes = chatRegexes,
                             loading = isLoadingMessage,
                             timelineLoading = timelineLoading,
-                            onRegenerate = {
-                                onRegenerate(node.currentMessage)
-                            },
-                            onEdit = {
-                                onEdit(node.currentMessage)
-                            },
+                            onRegenerate = onRegenerateRow,
+                            onEdit = onEditRow,
                             onQuote = onQuote,
-                            onFork = {
-                                onForkMessage(node.currentMessage)
-                            },
-                            onDelete = {
-                                onDelete(node.currentMessage)
-                            },
-                            onShare = { onShareThrough(index) },
-                            onUpdate = {
-                                onUpdateMessage(it)
-                            },
+                            onFork = onForkRow,
+                            onDelete = onDeleteRow,
+                            onShare = onShareRow,
+                            onUpdate = onUpdateMessage,
                             isFavorite = node.isFavorite,
-                            onToggleFavorite = {
-                                onToggleFavorite?.invoke(node)
-                            },
+                            onToggleFavorite = onToggleFavoriteRow,
                             onSaveToWorkspace = onSaveToWorkspace,
                             onToolApproval = onToolApproval,
                             onToolAnswer = onToolAnswer,

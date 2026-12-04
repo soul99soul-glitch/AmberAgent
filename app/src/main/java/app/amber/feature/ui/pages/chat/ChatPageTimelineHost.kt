@@ -69,6 +69,92 @@ internal fun MessageNode.mainTimelineNode(activeCallId: String? = null): Message
     return if (visible === selected) this else copy(messages = messages.map { if (it.id == visible.id) visible else it })
 }
 
+internal class MainTimelineHistoryProjectionCache {
+    private var previousNodes: List<MessageNode>? = null
+    private var previousActiveCallId: String? = null
+    private var projectedHistory: List<MessageNode> = emptyList()
+    private var hadFilteredHistoryNode: Boolean = false
+    var fullRebuilds: Int = 0
+        private set
+
+    fun projectHistory(nodes: List<MessageNode>, activeCallId: String?): List<MessageNode> {
+        val historyCount = nodes.lastIndex.coerceAtLeast(0)
+        if (historyCount == 0) {
+            previousNodes = nodes
+            previousActiveCallId = activeCallId
+            projectedHistory = emptyList()
+            hadFilteredHistoryNode = false
+            return emptyList()
+        }
+        val prior = previousNodes
+        if (prior != null && previousActiveCallId == activeCallId) {
+            val priorHistoryCount = prior.lastIndex.coerceAtLeast(0)
+            if (priorHistoryCount == historyCount) {
+                var firstChanged = -1
+                for (index in 0 until historyCount) {
+                    if (nodes[index] !== prior[index]) {
+                        firstChanged = index
+                        break
+                    }
+                }
+                if (firstChanged == -1) {
+                    previousNodes = nodes
+                    return projectedHistory
+                }
+                if (!hadFilteredHistoryNode && projectedHistory.size == historyCount) {
+                    val updated = ArrayList<MessageNode>(historyCount)
+                    for (index in 0 until firstChanged) {
+                        updated.add(projectedHistory[index])
+                    }
+                    var filtered = false
+                    for (index in firstChanged until historyCount) {
+                        val projected = nodes[index].mainTimelineNode(activeCallId)
+                        if (projected != null) {
+                            updated.add(projected)
+                        } else {
+                            filtered = true
+                        }
+                    }
+                    previousNodes = nodes
+                    projectedHistory = updated
+                    hadFilteredHistoryNode = filtered
+                    return updated
+                }
+            }
+        }
+        fullRebuilds++
+        val rebuilt = ArrayList<MessageNode>(historyCount)
+        var filtered = false
+        for (index in 0 until historyCount) {
+            val projected = nodes[index].mainTimelineNode(activeCallId)
+            if (projected != null) {
+                rebuilt.add(projected)
+            } else {
+                filtered = true
+            }
+        }
+        previousNodes = nodes
+        previousActiveCallId = activeCallId
+        projectedHistory = rebuilt
+        hadFilteredHistoryNode = filtered
+        return rebuilt
+    }
+}
+
+@Composable
+internal fun rememberMainTimelineConversation(
+    stored: Conversation,
+    activeCallId: String?,
+    cache: MainTimelineHistoryProjectionCache = remember(stored.id) { MainTimelineHistoryProjectionCache() },
+): Conversation {
+    val nodes = stored.messageNodes
+    val visibleHistory = cache.projectHistory(nodes, activeCallId)
+    return remember(stored, visibleHistory, activeCallId) {
+        val last = nodes.lastOrNull()?.mainTimelineNode(activeCallId)
+        stored.copy(messageNodes = JoinedTimelineList(visibleHistory, listOfNotNull(last)))
+    }
+}
+
 @Composable
 internal fun ChatPageTimelineContent(
     timelineReady: Boolean,
@@ -85,14 +171,9 @@ internal fun ChatPageTimelineContent(
     content: @Composable (Conversation, ChatTimelinePlan) -> Unit,
 ) {
     val stored by vm.conversation.collectAsStateWithLifecycle()
-    val nodes = stored.messageNodes
-    // Streaming replaces the last node. Reuse the projected history until a history node changes.
-    val history = remember(nodes) { nodes.subList(0, nodes.lastIndex.coerceAtLeast(0)) }
-    val visibleHistory = remember(history, activeCallId) { history.mapNotNull { it.mainTimelineNode(activeCallId) } }
-    val conversation = remember(stored, visibleHistory, activeCallId) {
-        val last = nodes.lastOrNull()?.mainTimelineNode(activeCallId)
-        stored.copy(messageNodes = JoinedTimelineList(visibleHistory, listOfNotNull(last)))
-    }
+    // Streaming replaces the tail (or concurrent tool node). Reuse the projected history
+    // by reference identity instead of running deep List.equals across every historical node.
+    val conversation = rememberMainTimelineConversation(stored = stored, activeCallId = activeCallId)
     // Initialization publishes the conversation and its load state separately. While the
     // spinner is visible, or the route is still sliding in, do not parse and plan history
     // that cannot be displayed yet.

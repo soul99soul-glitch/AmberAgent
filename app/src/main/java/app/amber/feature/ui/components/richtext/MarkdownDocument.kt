@@ -84,11 +84,20 @@ internal fun MarkdownBlockLegacy(
     // placeholder/background parser path so nothing is shown as raw markup.
     val sawStreaming = remember { booleanArrayOf(streaming) }
     if (streaming) sawStreaming[0] = true
-    val settledParse = remember(content) { cachedMarkdownParseResult(content) }
+    val canUseSettledFastPath = !streaming && !deferStreamingParse && !sawStreaming[0]
+    val settledParse = remember(content, canUseSettledFastPath) {
+        if (!canUseSettledFastPath) {
+            null
+        } else {
+            cachedMarkdownParseResult(content)
+                ?: if (markdownAllowsSyncParse(content)) MarkdownParseCache.getOrParse(content) else null
+        }
+    }
     // Readiness must cover every real render path, including the settled
-    // cache-hit fast path that returns before the slow placeholder logic.
+    // cache-hit and short sync-parse fast path that returns before the slow placeholder logic.
     val readinessProbe = LocalMarkdownReadinessProbe.current
     val readinessDispose = LocalMarkdownReadinessDispose.current
+    val pendingProbeFast = LocalMarkdownPendingProbe.current
     val readinessToken = remember(readinessProbe) {
         if (readinessProbe != null) ChatPerfProbeToken.next() else 0
     }
@@ -97,8 +106,9 @@ internal fun MarkdownBlockLegacy(
             if (readinessToken != 0) readinessDispose?.invoke(readinessToken)
         }
     }
-    if (!streaming && !deferStreamingParse && !sawStreaming[0] && settledParse != null) {
+    if (canUseSettledFastPath && settledParse != null) {
         SideEffect {
+            pendingProbeFast?.invoke(false)
             if (readinessToken != 0) readinessProbe?.invoke(readinessToken, false)
         }
         MarkdownBlockRender(

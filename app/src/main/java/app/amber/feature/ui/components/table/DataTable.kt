@@ -13,14 +13,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
-import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Constraints
@@ -30,9 +32,17 @@ import androidx.compose.ui.unit.dp
 import app.amber.feature.ui.components.richtext.MarkdownBlock
 import kotlin.math.max
 
+private class DataTableMetrics {
+    var columnWidths: IntArray = IntArray(0)
+    var rowHeights: IntArray = IntArray(0)
+    var headerHeight: Int = 0
+    var tableWidth: Int = 0
+}
+
 /**
  * DataTable（自定义布局 + 横向滚动 + 行内等高）
- * - 使用 SubcomposeLayout 两阶段测量，避免 Lookahead 下的重复测量异常
+ * - 使用单次遍历 Layout + drawBehind，每个单元格仅测量一次（兼容 Lookahead），
+ *   避免在 LazyColumn 滚动期间为每个单元格创建嵌套 SubcomposeLayout 子组合
  * - 高度自适应内容（不提供纵向滚动）
  * - 宽度可超出视口，外层内置 horizontalScroll
  */
@@ -53,32 +63,21 @@ fun DataTable(
 ) {
     val hScroll = rememberScrollState()
     val surfaceContainer = MaterialTheme.colorScheme.surfaceContainer
+    val columnCount = max(headers.size, rows.maxOfOrNull { it.size } ?: 0)
+    val rowCount = rows.size
+    if (columnCount == 0) {
+        Box(modifier = modifier.horizontalScroll(hScroll))
+        return
+    }
+    val metrics = remember { DataTableMetrics() }
 
     Box(
         modifier = modifier
             .horizontalScroll(hScroll)
     ) {
-        SubcomposeLayout(
-            modifier = Modifier
-                .clip(MaterialTheme.shapes.small)
-                .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), MaterialTheme.shapes.small)
-        ) { constraints ->
-            val columnCount = max(headers.size, rows.maxOfOrNull { it.size } ?: 0)
-            val rowCount = rows.size
-            if (columnCount == 0) return@SubcomposeLayout layout(0, 0) {}
-
-            // ---------- 参数 & 中间结果容器 ----------
-            val infinity = Constraints.Infinity
-            val unbounded = Constraints(0, infinity, 0, infinity)
-            val minWidthsPx = IntArray(columnCount) { i -> columnMinWidths.getOrNull(i)?.roundToPx() ?: 0 }
-            val maxWidthsPx = IntArray(columnCount) { i -> columnMaxWidths.getOrNull(i)?.roundToPx() ?: Int.MAX_VALUE }
-            val colWidths = IntArray(columnCount) { 0 }
-            val headerContent = arrayOfNulls<Placeable>(columnCount)
-            val bodyContent = arrayOfNulls<Placeable>(rowCount * columnCount)
-
-            // ---------- 内容只测量一次：估列宽、算行高 ----------
-            fun subcomposeHeaderContent(c: Int): Placeable {
-                val measurables = subcompose("h1_$c") {
+        Layout(
+            content = {
+                for (c in 0 until columnCount) {
                     CellContentBox(
                         modifier = headerCellModifier(c),
                         padding = cellPadding,
@@ -87,70 +86,121 @@ fun DataTable(
                         headers.getOrNull(c)?.invoke()
                     }
                 }
-                val constraints = if (maxWidthsPx[c] != Int.MAX_VALUE) {
-                    Constraints(0, maxWidthsPx[c], 0, infinity)
-                } else {
-                    unbounded
-                }
-                val p = measurables.first().measure(constraints)
-                colWidths[c] = max(colWidths[c], max(p.width, minWidthsPx[c])).coerceAtMost(maxWidthsPx[c])
-                return p
-            }
-
-            fun subcomposeBodyContent(r: Int, c: Int): Placeable {
-                val measurables = subcompose("b1_${r}_$c") {
-                    CellContentBox(
-                        modifier = bodyCellModifier(r, c),
-                        padding = cellPadding,
-                        alignment = cellAlignment,
-                    ) {
-                        rows[r].getOrNull(c)?.invoke()
+                for (r in 0 until rowCount) {
+                    val row = rows[r]
+                    for (c in 0 until columnCount) {
+                        CellContentBox(
+                            modifier = bodyCellModifier(r, c),
+                            padding = cellPadding,
+                            alignment = cellAlignment,
+                        ) {
+                            row.getOrNull(c)?.invoke()
+                        }
                     }
                 }
-                val constraints = if (maxWidthsPx[c] != Int.MAX_VALUE) {
+            },
+            modifier = Modifier
+                .clip(MaterialTheme.shapes.small)
+                .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), MaterialTheme.shapes.small)
+                .drawBehind {
+                    val colWidths = metrics.columnWidths
+                    val rowHeights = metrics.rowHeights
+                    val headerHeight = metrics.headerHeight
+                    val tableWidth = metrics.tableWidth.toFloat()
+                    if (headerHeight > 0) {
+                        drawRect(
+                            color = headerBackground,
+                            size = Size(tableWidth, headerHeight.toFloat()),
+                        )
+                    }
+                    if (zebraStriping) {
+                        var y = headerHeight.toFloat()
+                        for (index in rowHeights.indices) {
+                            val height = rowHeights[index]
+                            if (index % 2 == 1 && height > 0) {
+                                drawRect(
+                                    color = surfaceContainer,
+                                    topLeft = Offset(0f, y),
+                                    size = Size(tableWidth, height.toFloat()),
+                                )
+                            }
+                            y += height
+                        }
+                    }
+                    if (cellBorder != null) {
+                        val strokeWidth = cellBorder.width.toPx()
+                        var x = 0f
+                        drawLine(cellBorder.brush, start = Offset(x, 0f), end = Offset(x, size.height), strokeWidth = strokeWidth)
+                        for (width in colWidths) {
+                            x += width
+                            drawLine(cellBorder.brush, start = Offset(x, 0f), end = Offset(x, size.height), strokeWidth = strokeWidth)
+                        }
+
+                        var y = 0f
+                        drawLine(cellBorder.brush, start = Offset(0f, y), end = Offset(tableWidth, y), strokeWidth = strokeWidth)
+                        y += headerHeight
+                        drawLine(cellBorder.brush, start = Offset(0f, y), end = Offset(tableWidth, y), strokeWidth = strokeWidth)
+                        for (height in rowHeights) {
+                            y += height
+                            drawLine(cellBorder.brush, start = Offset(0f, y), end = Offset(tableWidth, y), strokeWidth = strokeWidth)
+                        }
+                    }
+                },
+        ) { measurables, constraints ->
+            val expectedCount = columnCount + rowCount * columnCount
+            if (measurables.size < expectedCount) return@Layout layout(0, 0) {}
+
+            val infinity = Constraints.Infinity
+            val unbounded = Constraints(0, infinity, 0, infinity)
+            val minWidthsPx = IntArray(columnCount) { i -> columnMinWidths.getOrNull(i)?.roundToPx() ?: 0 }
+            val maxWidthsPx = IntArray(columnCount) { i -> columnMaxWidths.getOrNull(i)?.roundToPx() ?: Int.MAX_VALUE }
+            val cellConstraints = Array(columnCount) { c ->
+                if (maxWidthsPx[c] != Int.MAX_VALUE) {
                     Constraints(0, maxWidthsPx[c], 0, infinity)
                 } else {
                     unbounded
                 }
-                val p = measurables.first().measure(constraints)
+            }
+            val colWidths = IntArray(columnCount) { 0 }
+            val headerContent = arrayOfNulls<Placeable>(columnCount)
+            val bodyContent = arrayOfNulls<Placeable>(rowCount * columnCount)
+
+            var headerHeight = 0
+            for (c in 0 until columnCount) {
+                val p = measurables[c].measure(cellConstraints[c])
                 colWidths[c] = max(colWidths[c], max(p.width, minWidthsPx[c])).coerceAtMost(maxWidthsPx[c])
-                return p
+                headerHeight = max(headerHeight, p.height)
+                headerContent[c] = p
             }
 
-            for (c in 0 until columnCount) headerContent[c] = subcomposeHeaderContent(c)
-            for (r in 0 until rowCount) for (c in 0 until columnCount) bodyContent[r * columnCount + c] =
-                subcomposeBodyContent(r, c)
-
-            val rowHeights = IntArray(rowCount) { r ->
-                var h = 0
+            val rowHeights = IntArray(rowCount)
+            for (r in 0 until rowCount) {
+                var rowH = 0
+                val rowBase = r * columnCount
                 for (c in 0 until columnCount) {
-                    h = max(h, bodyContent[r * columnCount + c]!!.height)
+                    val idx = rowBase + c
+                    val p = measurables[columnCount + idx].measure(cellConstraints[c])
+                    colWidths[c] = max(colWidths[c], max(p.width, minWidthsPx[c])).coerceAtMost(maxWidthsPx[c])
+                    rowH = max(rowH, p.height)
+                    bodyContent[idx] = p
                 }
-                h
+                rowHeights[r] = rowH
             }
-            val headerHeight = headerContent.maxOf { it?.height ?: 0 }
 
-            val tableWidth = colWidths.sum()
-            val tableHeight = headerHeight + rowHeights.sum()
+            var tableWidth = 0
+            for (w in colWidths) tableWidth += w
+            var bodyHeight = 0
+            for (h in rowHeights) bodyHeight += h
+            val tableHeight = headerHeight + bodyHeight
             val finalWidth = tableWidth.coerceAtMost(constraints.maxWidth)
             val finalHeight = tableHeight.coerceIn(constraints.minHeight, constraints.maxHeight)
+            metrics.columnWidths = colWidths
+            metrics.rowHeights = rowHeights
+            metrics.headerHeight = headerHeight
+            metrics.tableWidth = tableWidth
+
             val currentLayoutDirection = layoutDirection
-            val tableFrame = subcompose("table_frame") {
-                TableFrame(
-                    columnWidths = colWidths.copyOf(),
-                    rowHeights = rowHeights,
-                    headerHeight = headerHeight,
-                    border = cellBorder,
-                    headerBackground = headerBackground,
-                    zebraStriping = zebraStriping,
-                    zebraBackground = surfaceContainer,
-                )
-            }.first().measure(Constraints.fixed(tableWidth, tableHeight))
-
-            // ---------- 放置 ----------
             layout(finalWidth, finalHeight) {
-                tableFrame.placeRelative(0, 0)
-
                 fun Placeable.placeAligned(x: Int, y: Int, cellWidth: Int, cellHeight: Int) {
                     val offset = cellAlignment.align(
                         size = IntSize(width, height),
@@ -168,8 +218,9 @@ fun DataTable(
                 var y = headerHeight
                 for (r in 0 until rowCount) {
                     x = 0
+                    val rowBase = r * columnCount
                     for (c in 0 until columnCount) {
-                        bodyContent[r * columnCount + c]?.placeAligned(x, y, colWidths[c], rowHeights[r])
+                        bodyContent[rowBase + c]?.placeAligned(x, y, colWidths[c], rowHeights[r])
                         x += colWidths[c]
                     }
                     y += rowHeights[r]
@@ -192,61 +243,6 @@ private fun CellContentBox(
     ) {
         content()
     }
-}
-
-@Composable
-private fun TableFrame(
-    columnWidths: IntArray,
-    rowHeights: IntArray,
-    headerHeight: Int,
-    border: BorderStroke?,
-    headerBackground: Color,
-    zebraStriping: Boolean,
-    zebraBackground: Color,
-) {
-    Box(
-        modifier = Modifier
-            .drawBehind {
-                val tableWidth = columnWidths.sum().toFloat()
-                if (headerHeight > 0) {
-                    drawRect(
-                        color = headerBackground,
-                        size = Size(tableWidth, headerHeight.toFloat()),
-                    )
-                }
-                if (zebraStriping) {
-                    var y = headerHeight.toFloat()
-                    rowHeights.forEachIndexed { index, height ->
-                        if (index % 2 == 1 && height > 0) {
-                            drawRect(
-                                color = zebraBackground,
-                                topLeft = androidx.compose.ui.geometry.Offset(0f, y),
-                                size = Size(tableWidth, height.toFloat()),
-                            )
-                        }
-                        y += height
-                    }
-                }
-                if (border != null) {
-                    val strokeWidth = border.width.toPx()
-                    var x = 0f
-                    drawLine(border.brush, start = androidx.compose.ui.geometry.Offset(x, 0f), end = androidx.compose.ui.geometry.Offset(x, size.height), strokeWidth = strokeWidth)
-                    columnWidths.forEach { width ->
-                        x += width
-                        drawLine(border.brush, start = androidx.compose.ui.geometry.Offset(x, 0f), end = androidx.compose.ui.geometry.Offset(x, size.height), strokeWidth = strokeWidth)
-                    }
-
-                    var y = 0f
-                    drawLine(border.brush, start = androidx.compose.ui.geometry.Offset(0f, y), end = androidx.compose.ui.geometry.Offset(tableWidth, y), strokeWidth = strokeWidth)
-                    y += headerHeight
-                    drawLine(border.brush, start = androidx.compose.ui.geometry.Offset(0f, y), end = androidx.compose.ui.geometry.Offset(tableWidth, y), strokeWidth = strokeWidth)
-                    rowHeights.forEach { height ->
-                        y += height
-                        drawLine(border.brush, start = androidx.compose.ui.geometry.Offset(0f, y), end = androidx.compose.ui.geometry.Offset(tableWidth, y), strokeWidth = strokeWidth)
-                    }
-                }
-            },
-    )
 }
 
 // -------------------- 示例 --------------------

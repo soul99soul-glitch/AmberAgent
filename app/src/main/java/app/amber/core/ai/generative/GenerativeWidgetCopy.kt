@@ -100,62 +100,82 @@ class GenerativeWidgetCopy private constructor(
             noRenderableDataFormatter = { renderer -> "$renderer: no renderable data" },
         )
 
-        /** Resolves all fixed copy through the app's configured Android resources. */
-        fun from(context: Context): GenerativeWidgetCopy = GenerativeWidgetCopy(
-            incompleteFullHtmlMessage = context.getString(
-                R.string.generative_widget_core_incomplete_full_html_message,
-            ),
-            generating = context.getString(R.string.generative_widget_core_generating),
-            chartLabel = context.getString(R.string.generative_widget_core_chart_label),
-            presentationLabel = context.getString(R.string.generative_widget_core_presentation_label),
-            defaultSeriesName = context.getString(R.string.generative_widget_core_default_series_name),
-            shareLabel = context.getString(R.string.generative_widget_core_share_label),
-            miniAppGenerating = context.getString(R.string.generative_widget_core_mini_app_generating),
-            miniAppJsonTitle = context.getString(R.string.generative_widget_core_mini_app_json_title),
-            repairingPresentation = context.getString(R.string.generative_widget_core_repairing_presentation),
-            switchingToVisibleOutput = context.getString(R.string.generative_widget_core_switching_to_visible_output),
-            actionPromptFormatter = { title, instruction ->
-                context.getString(R.string.generative_widget_core_action_prompt, title, instruction)
-            },
-            actionPromptWithoutTitleFormatter = { instruction ->
-                context.getString(
-                    R.string.generative_widget_core_action_prompt_without_title,
-                    instruction,
-                )
-            },
-            slidesCountFormatter = { count ->
-                context.getString(
-                    R.string.generative_widget_core_slides_count,
-                    if (count >= 24) "24+" else count.toString(),
-                )
-            },
-            slidesGeneratedFormatter = { countLabel ->
-                context.getString(R.string.generative_widget_core_slides_generated, countLabel)
-            },
-            rendererGeneratingFormatter = { label ->
-                context.getString(R.string.generative_widget_core_renderer_generating, label)
-            },
-            slideNumberFormatter = { number ->
-                context.getString(R.string.generative_widget_core_slide_number, number)
-            },
-            moreSlidesFormatter = { count ->
-                context.getString(R.string.generative_widget_core_more_slides, count)
-            },
-            slideBrowseHintFormatter = { count ->
-                context.getString(R.string.generative_widget_core_slide_browse_hint, count)
-            },
-            noSpecFormatter = { renderer ->
-                context.getString(R.string.generative_widget_core_no_spec, renderer)
-            },
-            renderingFailedFormatter = { renderer ->
-                context.getString(R.string.generative_widget_core_rendering_failed, renderer)
-            },
-            invalidSpecShapeFormatter = { renderer ->
-                context.getString(R.string.generative_widget_core_invalid_spec_shape, renderer)
-            },
-            noRenderableDataFormatter = { renderer ->
-                context.getString(R.string.generative_widget_core_no_renderable_data, renderer)
-            },
+        private class CachedCopy(
+            val resources: android.content.res.Resources,
+            val localeTag: String,
+            val copy: GenerativeWidgetCopy,
         )
+
+        @Volatile
+        private var cached: CachedCopy? = null
+
+        /** Resolves all fixed copy through the app's configured Android resources. */
+        fun from(context: Context): GenerativeWidgetCopy {
+            val resources = context.resources
+            val localeTag = resources.configuration.locales.toLanguageTags()
+            val hit = cached
+            if (hit != null && hit.resources === resources && hit.localeTag == localeTag) {
+                return hit.copy
+            }
+            val appContext = context.applicationContext ?: context
+            val built = GenerativeWidgetCopy(
+                incompleteFullHtmlMessage = resources.getString(
+                    R.string.generative_widget_core_incomplete_full_html_message,
+                ),
+                generating = resources.getString(R.string.generative_widget_core_generating),
+                chartLabel = resources.getString(R.string.generative_widget_core_chart_label),
+                presentationLabel = resources.getString(R.string.generative_widget_core_presentation_label),
+                defaultSeriesName = resources.getString(R.string.generative_widget_core_default_series_name),
+                shareLabel = resources.getString(R.string.generative_widget_core_share_label),
+                miniAppGenerating = resources.getString(R.string.generative_widget_core_mini_app_generating),
+                miniAppJsonTitle = resources.getString(R.string.generative_widget_core_mini_app_json_title),
+                repairingPresentation = resources.getString(R.string.generative_widget_core_repairing_presentation),
+                switchingToVisibleOutput = resources.getString(R.string.generative_widget_core_switching_to_visible_output),
+                actionPromptFormatter = { title, instruction ->
+                    appContext.getString(R.string.generative_widget_core_action_prompt, title, instruction)
+                },
+                actionPromptWithoutTitleFormatter = { instruction ->
+                    appContext.getString(
+                        R.string.generative_widget_core_action_prompt_without_title,
+                        instruction,
+                    )
+                },
+                slidesCountFormatter = { count ->
+                    appContext.getString(
+                        R.string.generative_widget_core_slides_count,
+                        if (count >= 24) "24+" else count.toString(),
+                    )
+                },
+                slidesGeneratedFormatter = { countLabel ->
+                    appContext.getString(R.string.generative_widget_core_slides_generated, countLabel)
+                },
+                rendererGeneratingFormatter = { label ->
+                    appContext.getString(R.string.generative_widget_core_renderer_generating, label)
+                },
+                slideNumberFormatter = { number ->
+                    appContext.getString(R.string.generative_widget_core_slide_number, number)
+                },
+                moreSlidesFormatter = { count ->
+                    appContext.getString(R.string.generative_widget_core_more_slides, count)
+                },
+                slideBrowseHintFormatter = { count ->
+                    appContext.getString(R.string.generative_widget_core_slide_browse_hint, count)
+                },
+                noSpecFormatter = { renderer ->
+                    appContext.getString(R.string.generative_widget_core_no_spec, renderer)
+                },
+                renderingFailedFormatter = { renderer ->
+                    appContext.getString(R.string.generative_widget_core_rendering_failed, renderer)
+                },
+                invalidSpecShapeFormatter = { renderer ->
+                    appContext.getString(R.string.generative_widget_core_invalid_spec_shape, renderer)
+                },
+                noRenderableDataFormatter = { renderer ->
+                    appContext.getString(R.string.generative_widget_core_no_renderable_data, renderer)
+                },
+            )
+            cached = CachedCopy(resources = resources, localeTag = localeTag, copy = built)
+            return built
+        }
     }
 }

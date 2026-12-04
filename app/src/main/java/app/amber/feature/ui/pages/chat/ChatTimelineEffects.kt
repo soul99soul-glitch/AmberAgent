@@ -158,13 +158,18 @@ internal fun ChatTimelineScrollEffects(
     }
 
     // MessageJumper 的"刚滚动过"信号：任何滚动开始即点亮，停止 1.5s 后熄灭。
-    LaunchedEffect(state.isScrollInProgress) {
-        if (state.isScrollInProgress) {
-            onRecentScrollChangedState(true)
-        } else {
-            delay(1500)
-            onRecentScrollChangedState(false)
-        }
+    // 通过 snapshotFlow 订阅，避免 state.isScrollInProgress 变化直接触发整个 ChatTimelineScrollEffects 重组。
+    LaunchedEffect(state) {
+        snapshotFlow { state.isScrollInProgress }
+            .distinctUntilChanged()
+            .collectLatest { scrolling ->
+                if (scrolling) {
+                    onRecentScrollChangedState(true)
+                } else {
+                    delay(1500)
+                    onRecentScrollChangedState(false)
+                }
+            }
     }
 
     // User manual drag immediately exits the send stage and hands back the reading anchor.
@@ -355,15 +360,34 @@ internal fun ChatTimelineScrollEffects(
         snapshotFlow {
             val latestConversation = currentConversationState
             val latestTimelinePlan = chatTimelinePlanState
-            state.markdownPrewarmTexts(
-                messageNodes = latestConversation.messageNodes,
-                regexes = chatRegexes,
-                loadingLastMessage = latestTimelinePlan.timelineLoading,
-                timelinePlan = latestTimelinePlan,
-            )
+            val nodes = latestConversation.messageNodes
+            val visibleItems = state.layoutInfo.visibleItemsInfo
+            var minMsgIdx = Int.MAX_VALUE
+            var maxMsgIdx = -1
+            for (item in visibleItems) {
+                val msgIdx = latestTimelinePlan.messageIndexAt(item.index)
+                if (msgIdx != null && msgIdx in nodes.indices) {
+                    if (msgIdx < minMsgIdx) minMsgIdx = msgIdx
+                    if (msgIdx > maxMsgIdx) maxMsgIdx = msgIdx
+                }
+            }
+            if (maxMsgIdx < 0) {
+                null
+            } else {
+                Triple(minMsgIdx, maxMsgIdx, (nodes.size shl 1) or (if (latestTimelinePlan.timelineLoading) 1 else 0))
+            }
         }
             .distinctUntilChanged()
-            .collectLatest { contents ->
+            .collectLatest { window ->
+                if (window == null) return@collectLatest
+                val latestConversation = currentConversationState
+                val latestTimelinePlan = chatTimelinePlanState
+                val contents = state.markdownPrewarmTexts(
+                    messageNodes = latestConversation.messageNodes,
+                    regexes = chatRegexes,
+                    loadingLastMessage = latestTimelinePlan.timelineLoading,
+                    timelinePlan = latestTimelinePlan,
+                )
                 withContext(Dispatchers.Default) {
                     contents.distinct().forEach { content ->
                         prewarmMarkdownContent(content)
