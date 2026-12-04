@@ -37,6 +37,7 @@ import { createEntryWeatherPort } from '../platform_impl/WeatherPort.ets';
 import { createWebMountParityTools } from '../platform_impl/WebMountParityTools.ets';
 import { createFeishuDocsTools } from '../platform_impl/FeishuDocsTools.ets';
 import { createSoulTools } from '../platform_impl/SoulTools.ets';
+import { createEntryAmberDropTools } from '../platform_impl/AmberDropRuntime.ets';
 import { getEntryBotCollaborationCoordinator } from '../platform_impl/SpecialistBotRuntime.ets';
 import { guardPage, createWebMountTools } from '../platform_impl/WebMountTools.ets';
 import { createWebMountAdvancedTools } from '../platform_impl/WebMountAdvancedTools.ets';
@@ -360,6 +361,7 @@ const createConversationExecution = (): ConversationRunExecution => {
         jevToolSearchReranker: jevToolSearchReranker,
         getMcpSettingsStore: getMcpSettingsStore,
         createSoulTools: createSoulTools,
+        createEntryAmberDropTools: createEntryAmberDropTools,
         createWebMountTools: createWebMountTools,
         guardPage: guardPage,
         createWebMountAdvancedTools: createWebMountAdvancedTools,

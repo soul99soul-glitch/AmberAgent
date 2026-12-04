@@ -122,6 +122,7 @@ function createRuntimeEnvironment() {
     './EntryAbortController.ets': { EntryAbortController: MockEntryAbortController },
     './AgentRuntimePrefs.ets': {},
     './ConversationRunGuard.ets': guardMod,
+    './SpecialistBotRuntime.ets': { recordSpecialistBotReply: async () => {} },
   });
   const runServiceExports = {};
   new Function('exports', 'require', transpileEts('platform_impl/ConversationRunService.ets'))(
@@ -166,6 +167,7 @@ function createRuntimeEnvironment() {
       if (id.endsWith('BackgroundGenerationKeepAlive.ets')) return keepAliveMod;
       if (id.endsWith('GenerationProgressTracker.ets')) return { GenerationProgressTracker: MockGenerationProgressTracker };
       if (id.endsWith('ConversationRunService.ets')) return runServiceExports;
+      if (id.endsWith('SpecialistBotRuntime.ets')) return { recordSpecialistBotReply: async () => {} };
       if (id.endsWith('ChatCloudDialogueSession.ets')) return cloudSessionExports;
       throw new Error('Unexpected import in ConversationTaskRunner: ' + id);
     },

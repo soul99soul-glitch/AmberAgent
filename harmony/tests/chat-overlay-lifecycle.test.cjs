@@ -75,11 +75,16 @@ function chat({ loadProviders = () => Promise.resolve([]), resolveChoice = () =>
   const page = makeChat({
     AppStorage: { get: () => undefined, setOrCreate: () => {} },
     clearInterval, clearTimeout,
+    setVoiceCallPageVisible: () => {},
+    voiceCallOwnedByAnotherPage: () => false,
+    sharedUnifiedTtsEngine: { isSpeaking: () => false, stop: () => {} },
     getConversationRunService: () => ({ discardNewConversation() {}, clearSuggestions() {} }),
   });
   Object.assign(page, {
     pageAlive: true, pageVisible: true, appBackgrounded: false, greetTimer: -1, cursorTimer: -1,
     moodTimer: -1, moodStabilizer: { reset() {} },
+    stopCrossDevicePolling() {}, syncMacTaskPolling() {}, clearBotConversationViewed() {},
+    voiceCall: { dispose() {} },
   });
   const logger = { hilog: { warn() {} } };
   const domain = { loadProviders, buildTopModelMenuGroups: () => [], makeDisplaySetting: () => ({}),
@@ -136,6 +141,7 @@ function chat({ loadProviders = () => Promise.resolve([]), resolveChoice = () =>
   page.messageActions = productionOwner('ChatMessageActionsSession.ets', 'ChatMessageActionsSession', {
     '@kit.ArkUI': { promptAction: {} }, '@kit.BasicServicesKit': {}, '@kit.ShareKit': {}, '@kit.ArkData': {},
     '@kit.PerformanceAnalysisKit': logger, '@amber/chat-domain': domain, '../../design/tokens.ets': {},
+    './AssistantBubbleSplit.ets': { stripAssistantBubbleSplitMarkers: text => text },
     './ChatCompactionSupport.ets': {},
   });
   page.messageActions.start({ currentConversation: () => page.presentation.conversation });

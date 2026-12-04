@@ -73,6 +73,11 @@ test('skill management refreshes the real run catalog and discovery while preser
     './SoulTools.ets': { createSoulTools: () => [] }, './WebMountSession.ets': {}, './WebMountSites.ets': {},
     './chat/ChatEpisodeStore.ets': { loadEpisodeLedger: async () => domain.createEmptyEpisodeLedger() },
     './WebMountTools.ets': {}, './WebMountAdvancedTools.ets': {}, './WebMountParityTools.ets': {}, './JevWebDecision.ets': {},
+    './PersonalTodoRuntime.ets': { createEntryPersonalTodoTools: () => [] },
+    './AgentNotesRuntime.ets': { createEntryLeaveNoteTool: () => dummy('leave_note') },
+    './SpecialistBotRuntime.ets': { getCachedMainSoulState: () => ({ displayName: '' }) },
+    './voice/VoiceCallTools.ets': { createEntryVoiceCallTool: () => dummy('voice_call') },
+    './AmberDropRuntime.ets': { createEntryAmberDropTools: () => [] },
     './EntryPluginRuntime.ets': { createEntryPluginAdapter: () => ({ supports: () => false }) },
   };
   const entry = path.resolve(__dirname, '../../../entry/src/main/ets/platform_impl');
@@ -158,6 +163,7 @@ const loadPreparation = domain => {
     if (name === './AgentRuntimePrefs.ets') return { systemLanguage: () => 'zh-CN' };
     if (name === './ConversationRunGuard.ets') return {};
     if (name === './chat/ChatEpisodeStore.ets') return { loadEpisodeLedger: async () => domain.createEmptyEpisodeLedger() };
+    if (name === './SpecialistBotRuntime.ets') return { getSpecialistBotStore: () => ({ list: async () => [] }) };
     throw new Error(`Unexpected preparation runtime import: ${name}`);
   }, Error, Promise });
   return exports;

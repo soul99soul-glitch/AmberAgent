@@ -36,9 +36,12 @@ function actionsFixture() {
       messageCopyText: message => message.id, toText: message => message.id,
       nodeCurrentMessage: node => node.message,
       deleteMessage: (latest, id) => { events.push(['delete', latest.id, id]); return latest; },
+      LOCAL_ORIGIN_LEDGER_ID: 'local',
+      markReplyTargetsUnavailableInConversation: latest => latest,
       forkConversation: (latest, id) => { events.push(['fork', latest.id, id]); return { id: 'fork1' }; },
       copyValidCompactsToConversation: async () => { events.push(['copyCompacts']); }, newId: () => 'new',
     },
+    './AssistantBubbleSplit.ets': { stripAssistantBubbleSplitMarkers: text => text },
     './ChatCompactionSupport.ets': { invalidateChatConversationCompacts: async (_store, id, reason) => { events.push(['invalidate', id, reason]); } },
     AlertDialog: { show: value => confirmations.push(value) },
   });

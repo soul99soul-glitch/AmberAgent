@@ -3,7 +3,7 @@ import type { Want } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { inputStringValue, makeAgentTool, makeInputSchemaObj } from '@amber/chat-domain';
+import { inputStringValue, loadVoiceSettings, makeAgentTool, makeInputSchemaObj } from '@amber/chat-domain';
 import type {
   AgentTool, InputSchemaObj, JsonObject, JsonValue, KeyValueStore, UIMessagePart, VoiceCallEngineMode,
 } from '@amber/chat-domain';
@@ -11,7 +11,6 @@ import { getAppBundleName } from '../ProductIdentity.ets';
 import { notificationIdFor } from '../NotificationNotifier.ets';
 import { sharedKvMutex } from '../AtomicJsonFile.ets';
 import { hasMicrophonePermission } from './HarmonySpeechRecognizer.ets';
-import { readVoiceSettings } from './VoiceSettingsStore.ets';
 import type { VoiceCallController } from './VoiceCallController.ets';
 
 let activeCall: VoiceCallController | null = null;
@@ -119,7 +118,7 @@ export const createEntryVoiceCallTool = (conversationId: string, kv: KeyValueSto
   const owner: VoiceCallController | null = activeCall?.callConversationId() === conversationId ? activeCall : null;
   const generation: number = owner?.callGeneration() ?? -1;
   const status = async (): Promise<JsonObject> => {
-    const selectedMode: VoiceCallEngineMode | null = await readVoiceSettings()
+    const selectedMode: VoiceCallEngineMode | null = await loadVoiceSettings(kv)
       .then((settings): VoiceCallEngineMode => settings.callEngineMode)
       .catch((): null => null);
     const controller: VoiceCallController | null = activeCall ?? visibleCall;

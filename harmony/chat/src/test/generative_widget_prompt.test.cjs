@@ -14,14 +14,22 @@ test('actual run prompt follows the declared-content switch even when recent-cha
   const actual = ts.transpileModule(source.slice(begin, end), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  const run = new Function('resolveGenerativeWidgetInstruction', 'formatRecentEpisodesIndex', actual + '\nreturn extraSystemBlocks;')(
+  const run = new Function(
+    'resolveGenerativeWidgetInstruction',
+    'formatRecentEpisodesIndex',
+    'sharedVoiceCallPromptRegistry',
+    'VOICE_CALL_SPOKEN_STYLE_PROMPT',
+    actual + '\nreturn extraSystemBlocks;',
+  )(
     domain.resolveGenerativeWidgetInstruction,
     domain.formatRecentEpisodesIndex,
+    domain.sharedVoiceCallPromptRegistry,
+    domain.VOICE_CALL_SPOKEN_STYLE_PROMPT,
   );
   const ports = { repository: { listRecent() { throw new Error('recent-chat repository must not be queried'); } } };
   const episodes = Promise.resolve(domain.createEmptyEpisodeLedger('conversation'));
   for (const enabled of [true, false]) {
-    const blocks = await run({ seed: { generativeWidgetsEnabled: enabled,
+    const blocks = await run({ conversationId: 'conversation', seed: { generativeWidgetsEnabled: enabled,
       agentRuntime: { enableRecentChatsReference: false } } }, ports, episodes);
     assert.deepEqual(blocks, enabled ? [domain.resolveGenerativeWidgetInstruction('declared-content-v1')] : []);
   }

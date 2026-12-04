@@ -228,6 +228,12 @@ function loadEntry(filename, imports, storage, cache = new Map()) {
     if (name === './SSHForegroundApproval.ets') {
       return { assertSSHForegroundApproval: async () => {} };
     }
+    if (name === './AgentRuntimePrefs.ets') {
+      return { systemLanguage: () => 'zh-CN' };
+    }
+    if (name === './SpecialistBotRuntime.ets') {
+      return { recordSpecialistBotReply: async () => {} };
+    }
     throw new Error('Unexpected Entry dependency: ' + name);
   };
   vm.runInNewContext(source, { exports, require: requireEntry, AppStorage: storage,
@@ -628,7 +634,9 @@ for (const scenario of ['send', 'assistant regenerate']) {
     const states = [], initialSnapshots = []; let effects = 0;
     const f = await serviceFixture(['A'], { autoReviewFactory: (context, domain, kv) => {
       const support = loadEntry('JevAutoApprovalSupport.ets', { '@amber/chat-domain': domain,
-        '../di/AppContainer.ets': { getChatKvStore: () => kv }, './JevSupport.ets': { jevEvaluatePurpose: async (_purpose, state) => {
+        '../di/AppContainer.ets': { getChatKvStore: () => kv },
+        './AgentRuntimePrefs.ets': { loadAgentRuntimeSnapshot: async () => ({ smartRiskReviewEnabled: true }) },
+        './JevSupport.ets': { jevEvaluatePurpose: async (_purpose, state) => {
           states.push(state);
           return { ok: true, shadow: false, reason: '', evaluation: { answers: {
             destructive: { kind: 'noul', probability: .9 }, exfiltration: { kind: 'noul', probability: 0 },

@@ -28,7 +28,6 @@ import type { RunToolCatalogSnapshot } from '../platform_impl/RunToolCatalog.ets
 import { createRunToolCatalog } from '../platform_impl/RunToolCatalog.ets';
 import { createEntryHealthReadPort } from '../platform_impl/HealthReadPort.ets';
 import { createEntryVoiceCallTool } from '../platform_impl/voice/VoiceCallTools.ets';
-import { createEntryAmberDropTools } from '../platform_impl/AmberDropRuntime.ets';
 import { getMemoryToolDeps } from '../platform_impl/MemoryStore.ets';
 import type { WebMountSession } from '../platform_impl/WebMountSession.ets';
 import { getWebMountSession } from '../platform_impl/WebMountSession.ets';
@@ -61,6 +60,7 @@ export interface ConversationToolCompositionPorts {
     jevToolSearchReranker: () => ToolSearchReranker;
     getMcpSettingsStore: () => McpSettingsPort;
     createSoulTools: () => AgentTool[];
+    createEntryAmberDropTools?: (kv?: KeyValueStore) => AgentTool[];
     createWebMountTools: (session: WebMountSession, includeEval: boolean, assistantEnabled?: boolean) => AgentTool[];
     guardPage: (session: WebMountSession, kv: KeyValueStore, assistantEnabled: boolean, mutating?: boolean) => Promise<string | null>;
     createWebMountAdvancedTools: (deps: WebMountAdvancedToolsDeps) => AgentTool[];
@@ -338,7 +338,7 @@ export const createConversationToolComposition = (ports: ConversationToolComposi
             ports.getPermissionsStatusTool(), ports.createJevStatusTool(), ...seed.agentCronTools,
             createRunPlanUpdateTool(), createHealthSummaryTool(createEntryHealthReadPort()),
             ...(seed.specialistBot == null ? [createEntryVoiceCallTool(ctx.conversationId, ports.getChatKvStore())] : []),
-            ...(seed.specialistBot == null ? createEntryAmberDropTools(ports.getChatKvStore()) : []),
+            ...(seed.specialistBot == null && ports.createEntryAmberDropTools !== undefined ? ports.createEntryAmberDropTools(ports.getChatKvStore()) : []),
             ...ports.createSoulTools().filter((t: AgentTool): boolean =>
                 seed.specialistBot === null || seed.specialistBot === undefined || t.name !== 'agent_soul_update'),
             ...(ports.createBotTools !== undefined
