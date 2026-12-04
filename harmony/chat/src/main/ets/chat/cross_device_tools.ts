@@ -3,6 +3,7 @@
 // 别名：relay_send_file / relay_receive_item（严禁将原始 base64 塞进模型上下文）
 // 严格遵循 ArkTS strict mode：无 any/unknown、无未声明类型对象字面量、无对象解构、零 SDK 依赖。
 
+import type { AbortSignalLike } from '@amber/deepread-domain';
 import type { JsonObject, JsonValue } from './json.ts';
 import type { AgentTool, InputSchemaObj } from './tool.ts';
 import { makeAgentTool, makeInputSchemaObj } from './tool.ts';
@@ -112,7 +113,7 @@ export interface CrossDeviceRelayReceiveOutcome {
   message?: string;
 }
 
-export type CrossDeviceOutboundAction = 'handoff_continue' | 'handoff_return_result' | 'delegate';
+export type CrossDeviceOutboundAction = 'handoff_continue' | 'handoff_return_result' | 'delegate' | 'device_task';
 export type CrossDeviceOutboundScope =
   | 'conversation_history_and_attachments'
   | 'return_result_to_origin'
@@ -125,27 +126,6 @@ export interface CrossDeviceOutboundAuthorization {
   scope: CrossDeviceOutboundScope;
   targetConversationId?: string;
 }
-
-const activeOutboundAuthStack: CrossDeviceOutboundAuthorization[] = [];
-
-export const withCrossDeviceOutboundAuthorization = async <T>(
-  auth: CrossDeviceOutboundAuthorization,
-  fn: () => Promise<T>,
-): Promise<T> => {
-  activeOutboundAuthStack.push(auth);
-  try {
-    return await fn();
-  } finally {
-    const idx: number = activeOutboundAuthStack.lastIndexOf(auth);
-    if (idx >= 0) activeOutboundAuthStack.splice(idx, 1);
-  }
-};
-
-export const peekActiveCrossDeviceOutboundAuthorization = (): CrossDeviceOutboundAuthorization | null =>
-  activeOutboundAuthStack.length > 0 ? activeOutboundAuthStack[activeOutboundAuthStack.length - 1] : null;
-
-export const consumeActiveCrossDeviceOutboundAuthorization = (): CrossDeviceOutboundAuthorization | null =>
-  activeOutboundAuthStack.length > 0 ? (activeOutboundAuthStack.pop() ?? null) : null;
 
 export const makeUserHandoffOutboundAuthorization = (
   conversationId?: string,
@@ -186,7 +166,13 @@ export const buildCrossDeviceOutboundAuthorizationFromTool = (
   input: JsonValue,
   conversationId?: string,
 ): CrossDeviceOutboundAuthorization | null => {
+  if (!conversationId?.trim()) return null;
   const obj: JsonObject = asInputObject(input);
+  if (toolName === 'device_call' && readStringArg(obj, 'tool') === 'mac_run_task') {
+    const deviceId = readStringArg(obj, 'deviceId');
+    if (deviceId === null) return null;
+    return { action: 'device_task', scope: 'delegate_task_body', target: deviceId, conversationId };
+  }
   if (toolName === 'handoff_to_device') {
     const kindRaw: string | null = readStringArg(obj, 'kind');
     const kind: HandoffKind = kindRaw === 'return_result' ? 'return_result' : 'continue';
@@ -217,22 +203,15 @@ export const matchesCrossDeviceOutboundAuthorization = (
   if (auth.action !== expectedAction || auth.scope !== expectedScope) return false;
   const normExpectedConv: string = (expectedConversationId ?? '').trim();
   const normAuthConv: string = (auth.conversationId ?? '').trim();
-  if (normExpectedConv.length > 0 && normAuthConv.length > 0 && normAuthConv !== normExpectedConv) {
-    return false;
+  if (normExpectedConv.length === 0 || normAuthConv !== normExpectedConv) return false;
+  const target = (expectedTarget ?? '').trim();
+  const targetConversation = (expectedTargetConversationId ?? '').trim();
+  if (expectedAction === 'handoff_return_result') {
+    // The entry runtime resolves omitted return arguments from the stored origin.
+    return (auth.target === undefined || auth.target === target)
+      && (auth.targetConversationId === undefined || auth.targetConversationId === targetConversation);
   }
-  const normExpectedTarget: string = (expectedTarget ?? '').trim();
-  const normAuthTarget: string = (auth.target ?? '').trim();
-  if (expectedAction === 'delegate') {
-    if (normExpectedTarget.length === 0 || normAuthTarget !== normExpectedTarget) return false;
-  } else if (normAuthTarget.length > 0 && normExpectedTarget.length > 0 && normAuthTarget !== normExpectedTarget) {
-    return false;
-  }
-  const normExpectedTargetConv: string = (expectedTargetConversationId ?? '').trim();
-  const normAuthTargetConv: string = (auth.targetConversationId ?? '').trim();
-  if (normAuthTargetConv.length > 0 && normExpectedTargetConv.length > 0 && normAuthTargetConv !== normExpectedTargetConv) {
-    return false;
-  }
-  return true;
+  return (auth.target ?? '') === target && (auth.targetConversationId ?? '') === targetConversation;
 };
 
 export const describeCrossDeviceOutboundConfirmation = (
@@ -250,12 +229,15 @@ export const describeCrossDeviceOutboundConfirmation = (
     parsed = inputTextOrJson;
   }
   const obj: JsonObject = asInputObject(parsed);
+  if (toolName === 'device_call' && readStringArg(obj, 'tool') === 'mac_run_task') {
+    return `目标：${readStringArg(obj, 'deviceId') ?? ''} · 范围：本次 Mac 任务的参数`;
+  }
   if (toolName === 'handoff_to_device') {
     const kindRaw: string | null = readStringArg(obj, 'kind');
     if (kindRaw === 'return_result') {
-      return '目标：原发起设备与原会话 · 范围：回传本会话最近最多 30 条消息与附件';
+      return '目标：原发起设备与原会话 · 范围：仅回传最近的助手答复及其产出文件，或本次结果摘要';
     }
-    const target: string = readStringArg(obj, 'deviceId') ?? '当前在线的已配对设备';
+    const target: string = readStringArg(obj, 'deviceId') ?? '任意其他已配对设备';
     return `目标：${target} · 范围：上传本会话最近最多 30 条消息与附件`;
   }
   if (toolName === 'delegate_to') {
@@ -400,6 +382,7 @@ const serializeToolSpecs = (specs: DeviceToolSpec[]): JsonValue[] => {
 export const createCrossDeviceTools = (
   port: CrossDeviceToolPort,
   initialOnlineDevices: ReadonlyArray<DeviceCapabilitiesSnapshot> = [],
+  conversationId?: string,
 ): AgentTool[] => {
   let latestDevices: DeviceCapabilitiesSnapshot[] = initialOnlineDevices.length > 0
     ? initialOnlineDevices.slice()
@@ -465,7 +448,7 @@ export const createCrossDeviceTools = (
       taskTitle: { type: 'string', description: '可选：本次跨设备编排任务的标题' },
       stepTitle: { type: 'string', description: '可选：当前这一步的人类可读步骤名称' },
     }, ['deviceId', 'tool', 'arguments']),
-    execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
+    execute: async (input: JsonValue, _signal?: AbortSignalLike, hostAuth?: CrossDeviceOutboundAuthorization): Promise<UIMessagePart[]> => {
       if (!(await port.isCloudPaired())) {
         return [deviceCallErrorPart('cloud_not_paired', '需要先在「设置 › Amber 多终端 › 云端」连接云端，才能调用其他设备。')];
       }
@@ -474,6 +457,12 @@ export const createCrossDeviceTools = (
       const toolName: string | null = readStringArg(obj, 'tool');
       if (deviceId === null || toolName === null) {
         return [deviceCallErrorPart('invalid_request', '请指定目标设备和要调用的能力。')];
+      }
+      if (toolName === 'mac_run_task' && !matchesCrossDeviceOutboundAuthorization(
+        hostAuth, 'device_task', 'delegate_task_body', conversationId, deviceId,
+      )) {
+        return [textPart({ status: 'pending_confirmation', error: 'outbound_authorization_required',
+          message: '需要你先确认目标设备与本次 Mac 任务。' })];
       }
       const args: JsonObject = readObjectArg(obj, 'arguments');
       const orchestrationId: string | null = readStringArg(obj, 'orchestrationId');
@@ -887,8 +876,7 @@ export const createCrossDeviceTools = (
     }, []),
     needsApproval: true,
     allowsAutoApproval: false,
-    execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
-      const hostAuth: CrossDeviceOutboundAuthorization | null = consumeActiveCrossDeviceOutboundAuthorization();
+    execute: async (input: JsonValue, _signal?: AbortSignalLike, hostAuth?: CrossDeviceOutboundAuthorization): Promise<UIMessagePart[]> => {
       const obj: JsonObject = asInputObject(input);
       const deviceId: string | undefined = readStringArg(obj, 'deviceId') ?? undefined;
       const pendingTask: string | undefined = readStringArg(obj, 'pendingTask') ?? undefined;
@@ -900,7 +888,7 @@ export const createCrossDeviceTools = (
       const expectedScope: CrossDeviceOutboundScope = kind === 'return_result'
         ? 'return_result_to_origin'
         : 'conversation_history_and_attachments';
-      if (!matchesCrossDeviceOutboundAuthorization(hostAuth, expectedAction, expectedScope, undefined, deviceId)) {
+      if (!matchesCrossDeviceOutboundAuthorization(hostAuth, expectedAction, expectedScope, conversationId, deviceId, readStringArg(obj, 'targetConversationId') ?? undefined)) {
         return [textPart({
           status: 'pending_confirmation',
           error: 'outbound_authorization_required',
@@ -954,8 +942,7 @@ export const createCrossDeviceTools = (
     }, ['target', 'task']),
     needsApproval: true,
     allowsAutoApproval: false,
-    execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
-      const hostAuth: CrossDeviceOutboundAuthorization | null = consumeActiveCrossDeviceOutboundAuthorization();
+    execute: async (input: JsonValue, _signal?: AbortSignalLike, hostAuth?: CrossDeviceOutboundAuthorization): Promise<UIMessagePart[]> => {
       const obj: JsonObject = asInputObject(input);
       const targetRaw: string | null = readStringArg(obj, 'target');
       const task: string | null = readStringArg(obj, 'task');
@@ -963,7 +950,7 @@ export const createCrossDeviceTools = (
         return [errorTextPart('invalid_request', '请指定 target（"mac" 或 "cloud"）以及具体任务内容 task。')];
       }
       const target: 'mac' | 'cloud' = targetRaw;
-      if (!matchesCrossDeviceOutboundAuthorization(hostAuth, 'delegate', 'delegate_task_body', undefined, target)) {
+      if (!matchesCrossDeviceOutboundAuthorization(hostAuth, 'delegate', 'delegate_task_body', conversationId, target)) {
         return [textPart({
           status: 'pending_confirmation',
           error: 'outbound_authorization_required',

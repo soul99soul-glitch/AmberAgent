@@ -383,7 +383,7 @@ test('Phase 2 §4 + D-lite + F-lite: orchestration card in-place updates, toolSp
     },
   };
 
-  const tools = createCrossDeviceTools(mockPort, [parsedSnap]);
+  const tools = createCrossDeviceTools(mockPort, [parsedSnap], 'c1');
   const callTool = tools.find((t) => t.name === 'device_call')!;
   assert.ok(callTool.description.includes('mac_run_task'), 'D-lite: device_call description lists online toolSpecs');
   assert.ok(callTool.description.includes('MacBook Pro'));
@@ -396,14 +396,14 @@ test('Phase 2 §4 + D-lite + F-lite: orchestration card in-place updates, toolSp
     orchestrationId: 'orch_live',
     taskTitle: '跨端流水线',
     stepTitle: '步骤一',
-  });
+  }, undefined, { action: 'device_task', scope: 'delegate_task_body', conversationId: 'c1', target: 'dev-mac-1' });
   await callTool.execute({
     deviceId: 'dev-mac-1',
     tool: 'mac_run_task',
     arguments: { task: 'step 2' },
     orchestrationId: 'orch_live',
     stepTitle: '步骤二',
-  });
+  }, undefined, { action: 'device_task', scope: 'delegate_task_body', conversationId: 'c1', target: 'dev-mac-1' });
   const finalOrch = persisted[persisted.length - 1];
   assert.equal(finalOrch.kind, 'orchestration');
   assert.equal(finalOrch.cardId, 'orch_live');

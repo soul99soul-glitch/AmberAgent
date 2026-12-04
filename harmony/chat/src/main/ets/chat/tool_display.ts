@@ -552,14 +552,19 @@ export const buildToolApprovalSummary = (
     }
     return summaryOf(title, toolName, out);
   }
+  if (toolName === 'device_call' && scalarText(input, 'tool') === 'mac_run_task') {
+    out.add('目标', scalarText(input, 'deviceId'));
+    out.add('范围', '本次 Mac 任务的参数');
+    return summaryOf('委派 Mac 任务', toolName, out, '批准后将任务发送到所选设备。', 'caution');
+  }
   if (toolName === 'handoff_to_device') {
     const kindRaw: string | null = scalarText(input, 'kind');
     const isReturn: boolean = kindRaw !== null && kindRaw.toLowerCase() === 'return_result';
     const target: string = isReturn
       ? '原发起设备与原会话'
-      : (scalarText(input, 'deviceId') ?? '当前在线的已配对设备');
+      : (scalarText(input, 'deviceId') ?? '任意其他已配对设备');
     out.add('目标', target);
-    out.add('范围', isReturn ? '回传本会话最近最多 30 条消息与附件' : '上传本会话最近最多 30 条消息与附件');
+    out.add('范围', isReturn ? '仅回传最近的助手答复及其产出文件，或本次结果摘要' : '上传本会话最近最多 30 条消息与附件');
     out.add('备注', scalarText(input, 'pendingTask'));
     return summaryOf(
       isReturn ? '将结果带回原设备' : title,

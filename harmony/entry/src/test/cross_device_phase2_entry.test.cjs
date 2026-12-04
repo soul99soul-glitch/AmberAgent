@@ -108,7 +108,7 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     if (id === '@kit.ArkTS') return { util: utilMock };
     if (id === '@kit.CoreFileKit') return { fileIo: { mkdirSync() {}, openSync: () => ({ fd: 1 }), writeSync() {}, closeSync() {}, OpenMode: { CREATE: 1, TRUNC: 2, WRITE_ONLY: 4 } } };
     if (id === '@amber/chat-domain') return domain;
-    if (id === '../di/AppContainer.ets') return { getChatKvStore: () => createMemoryKv() };
+    if (id === './ChatKvStoreProvider.ets') return { resolveChatKvStore: () => createMemoryKv() };
     if (id === './PersonalTodoRuntime.ets') return { getPersonalTodoStore: () => ({ ensureLoaded: async () => ({ items: [] }) }) };
     if (id === './MemorySync.ets') return { syncMemoryNow: async () => ({ status: 'noop' }) };
     if (id === './AgentSoulSync.ets') return { getAgentSoulSynchronizer: () => ({ reconcile: async () => null }) };
@@ -125,7 +125,10 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     if (id === '@kit.CoreFileKit' || id === './chat/ChatAttachmentIO.ets') return {};
     if (id === './MacGatewayClient.ets') return gatewayModule.exports;
     if (id === './CrossDeviceWave2Runtime.ets') return wave2Module.exports;
-    if (id === '../di/AppContainer.ets') return ports;
+    if (id === './ChatKvStoreProvider.ets') return {
+      resolveChatKvStore: ports.getChatKvStore, resolveChatRepository: ports.getChatRepository,
+      resolveConversationRunService: ports.getConversationRunService,
+    };
     throw new Error(`Unexpected require in CrossDeviceToolsRuntime: ${id}`);
   }, toolsModule);
 

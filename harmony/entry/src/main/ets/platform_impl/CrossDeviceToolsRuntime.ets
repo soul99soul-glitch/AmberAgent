@@ -49,7 +49,7 @@ import {
   buildHandoffContinuationConversation,
   buildHandoffCreateRequestFromMessages,
   buildReturnResultCrossDeviceCard,
-  buildReturnResultHandoffRequest,
+  latestHandoffResult, buildReturnResultHandoffRequest,
   createCrossDeviceTools,
   extractHandoffOriginFromConversation,
   findOnlineCloudMacDevice,
@@ -57,7 +57,6 @@ import {
   makeResultCrossDeviceCard,
   makeScreenCrossDeviceCard,
   matchesCrossDeviceOutboundAuthorization,
-  peekActiveCrossDeviceOutboundAuthorization,
   findCrossDeviceCardInConversation,
   readDeviceCallResult,
   readDeviceCallScreenshot,
@@ -536,46 +535,55 @@ export const sendStoredConversationHandoff = async (
   kind: HandoffKind = 'continue',
   authorization?: CrossDeviceOutboundAuthorization,
 ): Promise<ConversationHandoffItem> => {
-  const origin: HandoffOriginPointer | null = kind === 'return_result'
-    ? extractHandoffOriginFromConversation(conv)
-    : null;
-  const requestedDeviceId: string = deviceId !== undefined ? deviceId.trim() : '';
-  let resolvedTargetDeviceId: string | undefined;
-  let boundTargetConversationId: string | undefined;
-  if (kind === 'return_result') {
-    const originDeviceId: string = origin !== null ? origin.sourceDeviceId.trim() : '';
-    const originConvId: string = origin !== null ? origin.sourceConversationId.trim() : '';
-    if (originDeviceId.length === 0 || originConvId.length === 0) {
-      throw new Error('找不到这次接力的原设备和原会话，无法回传结果。');
-    }
-    if (requestedDeviceId.length > 0 && requestedDeviceId !== originDeviceId) {
-      throw new Error('结果回传只能发回原设备和原会话。');
-    }
-    resolvedTargetDeviceId = originDeviceId;
-    boundTargetConversationId = originConvId;
-  } else {
-    resolvedTargetDeviceId = requestedDeviceId.length > 0 ? requestedDeviceId : undefined;
-  }
+  const requestedDeviceId: string = deviceId?.trim() ?? '';
   const expectedAction: CrossDeviceOutboundAction = kind === 'return_result'
     ? 'handoff_return_result'
     : 'handoff_continue';
   const expectedScope: CrossDeviceOutboundScope = kind === 'return_result'
     ? 'return_result_to_origin'
     : 'conversation_history_and_attachments';
-  const effectiveAuth: CrossDeviceOutboundAuthorization | null =
-    authorization ?? peekActiveCrossDeviceOutboundAuthorization();
   if (!matchesCrossDeviceOutboundAuthorization(
-    effectiveAuth,
+    authorization,
     expectedAction,
     expectedScope,
     conv.id,
-    resolvedTargetDeviceId,
-    boundTargetConversationId,
+    requestedDeviceId || (kind === 'return_result' ? authorization?.target : undefined),
+    kind === 'return_result' ? authorization?.targetConversationId : undefined,
   )) {
     throw new Error('需要你先确认接力目标与发送范围后，才能发送本机对话。');
   }
-  const msgs: UIMessage[] = currentMessages(conv).filter((message: UIMessage): boolean =>
-    message.role === 'user' || message.role === 'assistant').slice(-30);
+  const origin: HandoffOriginPointer | null = kind === 'return_result'
+    ? extractHandoffOriginFromConversation(conv)
+    : null;
+  let resolvedTargetDeviceId: string | undefined;
+  if (kind === 'return_result') {
+    const originDeviceId: string = origin !== null ? origin.sourceDeviceId.trim() : '';
+    const originConvId: string = origin !== null ? origin.sourceConversationId.trim() : '';
+    if (originDeviceId.length === 0 || originConvId.length === 0) {
+      throw new Error('找不到这次接力的原设备和原会话，无法回传结果。');
+    }
+    if ((requestedDeviceId.length > 0 && requestedDeviceId !== originDeviceId)
+      || (authorization?.target !== undefined && authorization.target !== originDeviceId)
+      || (authorization?.targetConversationId !== undefined && authorization.targetConversationId !== originConvId)) {
+      throw new Error('结果回传只能发回原设备和原会话。');
+    }
+    resolvedTargetDeviceId = originDeviceId;
+  } else {
+    resolvedTargetDeviceId = requestedDeviceId.length > 0 ? requestedDeviceId : undefined;
+  }
+  const history: UIMessage[] = currentMessages(conv);
+  let msgs: UIMessage[];
+  if (kind === 'return_result') {
+    // The host appends this marker after importing all original messages and attachments.
+    const intro = history.findIndex(m => m.role === 'assistant' && m.parts.some(p =>
+      p.type === 'text' && p.metadata?.['handoffId'] === origin?.handoffId
+      && typeof p.metadata?.['handoffSourceDevice'] === 'string'));
+    msgs = intro >= 0 ? latestHandoffResult(history.slice(intro + 1)) : [];
+    if (msgs.length === 0 && !pendingTask?.trim()) throw new Error('当前还没有可带回的助手结果。');
+  } else {
+    msgs = history.filter((message: UIMessage): boolean =>
+      message.role === 'user' || message.role === 'assistant').slice(-30);
+  }
   const conn: MacGatewayConnection | null = (await loadDualSlotGateways(kv)).cloud;
   const attachmentsByMessageId: Record<string, HandoffMessageAttachment[]> = {};
   // 尽最大努力把最近 30 条消息里的本地附件上传为 relayId，确保 §1.3 完整上下文
@@ -617,7 +625,7 @@ export const sendStoredConversationHandoff = async (
     ? buildReturnResultHandoffRequest(
       origin,
       conv.id,
-      conv.title || '处理结果',
+      '处理结果',
       msgs,
       localHarmonyDeviceName(),
       pendingTask,
@@ -677,35 +685,19 @@ export const acceptIncomingHandoffConversation = async (
   return { ok: true, conversationId: newConv.id };
 };
 
-export interface ApplyReturnResultOutcome {
-  applied: boolean;
-  targetConversationId: string;
-  usedFallbackConversation: boolean;
-}
-
-/**
- * §1.3 原设备收到 kind="return_result" 后，下载落盘附件并以 crossDeviceCard(kind="result") 插入原对话（原对话已删则写入当前打开会话）。
- */
+/** Return true once delivered or when no original local destination exists; false leaves a failed write retryable. */
 export const applyIncomingReturnResultHandoff = async (
   item: ConversationHandoffItem,
   kv: KeyValueStore,
-  fallbackConversationId?: string,
-): Promise<ApplyReturnResultOutcome> => {
-  const repo = resolveChatRepository();
-  const preferredId: string = (item.targetConversationId ?? '').trim();
-  let destination: Conversation | null = preferredId.length > 0 ? await repo.getById(preferredId) : null;
-  let usedFallback: boolean = false;
-  if (destination === null && fallbackConversationId !== undefined && fallbackConversationId.trim().length > 0) {
-    destination = await repo.getById(fallbackConversationId.trim());
-    usedFallback = destination !== null;
-  }
-  if (destination === null) {
-    return { applied: false, targetConversationId: '', usedFallbackConversation: false };
-  }
+): Promise<boolean> => {
+  const targetId = item.targetConversationId?.trim();
+  if (item.kind !== 'return_result' || !targetId || !item.pairedDeviceId || item.targetDeviceId !== item.pairedDeviceId) return true;
+  const destination = await resolveChatRepository().getById(targetId);
+  if (destination === null) return true;
   const destId: string = destination.id;
   if (findCrossDeviceCardInConversation(destination, `handoff-return-${item.id}`) !== null) {
     await dismissIncomingHandoff(item, kv);
-    return { applied: true, targetConversationId: destId, usedFallbackConversation: false };
+    return true;
   }
   const downloaded: Map<string, UIMessagePart> = await downloadHandoffAttachments(item, kv, destId);
   const cardAttachments: CrossDeviceCardAttachment[] = [];
@@ -737,9 +729,9 @@ export const applyIncomingReturnResultHandoff = async (
   const saved: Conversation | null = await resolveConversationRunService().mutateStoredConversation(
     destId, (latest: Conversation): Conversation => upsertCrossDeviceCardInConversation(latest, card, { modelId: 'cloud-gateway' }),
   );
-  if (saved === null) return { applied: false, targetConversationId: '', usedFallbackConversation: false };
+  if (saved === null) return false;
   await dismissIncomingHandoff(item, kv);
-  return { applied: true, targetConversationId: destId, usedFallbackConversation: usedFallback };
+  return true;
 };
 
 export const downloadHandoffAttachments = async (
@@ -1090,10 +1082,8 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       authorization?: CrossDeviceOutboundAuthorization,
     ): Promise<CrossDeviceDelegateOutcome> => {
       const targetLabel: string = target === 'mac' ? 'Mac' : '云端';
-      const effectiveAuth: CrossDeviceOutboundAuthorization | null =
-        authorization ?? peekActiveCrossDeviceOutboundAuthorization();
       if (!matchesCrossDeviceOutboundAuthorization(
-        effectiveAuth,
+        authorization,
         'delegate',
         'delegate_task_body',
         ctx.conversationId,
@@ -1261,5 +1251,5 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
     },
   };
 
-  return createCrossDeviceTools(port, getCachedOnlineDevices());
+  return createCrossDeviceTools(port, getCachedOnlineDevices(), ctx.conversationId);
 };

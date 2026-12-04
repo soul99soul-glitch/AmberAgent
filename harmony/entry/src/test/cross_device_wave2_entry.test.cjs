@@ -125,7 +125,7 @@ function loadGatewayAndWave2(rcpFetchImpl, kvStore) {
       } };
     }
     if (name === '@amber/chat-domain') return domain;
-    if (name === '../di/AppContainer.ets') return { getChatKvStore: () => kvStore };
+    if (name === './ChatKvStoreProvider.ets') return { resolveChatKvStore: () => kvStore };
     if (name === './PersonalTodoRuntime.ets') return { getPersonalTodoStore: () => todoStore };
     if (name === './MemorySync.ets') {
       return {
@@ -522,8 +522,8 @@ test('delegate_to resumes an accepted request after restart and updates its orig
     new Function('exports', 'require', 'Date', code)(runtime, (name) => {
       if (name === '@amber/chat-domain') return domain;
       if (name === '@kit.ArkTS' || name === '@kit.CoreFileKit' || name === './chat/ChatAttachmentIO.ets') return {};
-      if (name === '../di/AppContainer.ets') return {
-        getChatKvStore: () => kv, getConversationRunService: () => runService,
+      if (name === './ChatKvStoreProvider.ets') return {
+        resolveChatKvStore: () => kv, resolveConversationRunService: () => runService,
       };
       if (name === './MacGatewayClient.ets') return gatewayExports;
       if (name === './CrossDeviceWave2Runtime.ets') return wave2Exports;
@@ -534,9 +534,8 @@ test('delegate_to resumes an accepted request after restart and updates its orig
   const tools = loadRuntime().createEntryCrossDeviceTools({
     conversationId: 'original-conversation', kv, getConversation: () => savedConversation,
   });
-  const [card] = await domain.withCrossDeviceOutboundAuthorization(
-    domain.makeDelegateOutboundAuthorization('mac', 'original-conversation'),
-    () => tools.find(tool => tool.name === 'delegate_to').execute({ target: 'mac', task: '执行单测' }),
+  const [card] = await tools.find(tool => tool.name === 'delegate_to').execute(
+    { target: 'mac', task: '执行单测' }, undefined, domain.makeDelegateOutboundAuthorization('mac', 'original-conversation'),
   );
   assert.equal(card.status, 'running');
   savedConversation = domain.upsertCrossDeviceCardInConversation(savedConversation, card);

@@ -813,19 +813,14 @@ struct SettingMacGatewayPage {
     }
   }
 
-  private async handoffToSelectedDevice(): Promise<void> {
-    const dev: DeviceCapabilitiesSnapshot | null = this.selectedDevice;
+  private async handoffToSelectedDevice(dev: DeviceCapabilitiesSnapshot | null, mainId: string): Promise<void> {
     if (dev === null || this.deviceActionBusy) return;
     this.deviceActionBusy = true;
     try {
-      const mainId: string = getMainConversationIdSync();
-      let conv: Conversation | null = mainId.length > 0 ? await getChatRepository().getById(mainId) : null;
-      if (conv === null) {
-        const recent = await getChatRepository().listRecent(1);
-        conv = recent.length > 0 ? await getChatRepository().getById(recent[0].id) : null;
-      }
-      if (conv === null) {
-        this.showNotice('当前还没有可接力的对话记录。', true);
+      const authorization = makeUserHandoffOutboundAuthorization(mainId, dev.deviceId, 'continue');
+      const conv: Conversation | null = mainId.length > 0 ? await getChatRepository().getById(mainId) : null;
+      if (conv === null || conv.id !== mainId) {
+        this.showNotice('当前没有可接力的主对话。其他对话可从聊天页发起接力。', true);
         return;
       }
       const item: ConversationHandoffItem = await sendStoredConversationHandoff(
@@ -834,7 +829,7 @@ struct SettingMacGatewayPage {
         dev.deviceId,
         undefined,
         'continue',
-        makeUserHandoffOutboundAuthorization(conv.id, dev.deviceId, 'continue'),
+        authorization,
       );
       const card = makeHandoffCrossDeviceCard({
         cardId: `handoff-out-${item.id}`,
@@ -856,7 +851,7 @@ struct SettingMacGatewayPage {
     } catch (e) {
       const err: Error = e as Error;
       if (!(err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode))) {
-        this.showNotice(friendlyGatewayError(err), true, (): void => { this.handoffToSelectedDevice(); });
+        this.showNotice(friendlyGatewayError(err), true, (): void => { this.handoffToSelectedDevice(dev, mainId); });
       }
     } finally {
       if (!this.disposed) this.deviceActionBusy = false;
@@ -2148,13 +2143,13 @@ struct SettingMacGatewayPage {
                       .onClick((): void => { this.sendFileToSelectedDevice(); })
                   }
                   if (deviceSupportsHandoff(this.currentApiSupport())) {
-                    Text(this.deviceActionBusy ? '接力中…' : '接力到这台')
+                    Text(this.deviceActionBusy ? '接力中…' : '接力主对话到这台')
                       .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
                       .layoutWeight(1).textAlign(TextAlign.Center)
                       .constraintSize({ minHeight: 42 })
                       .padding({ top: 10, bottom: 10 }).borderRadius(12)
                       .backgroundColor(this.accentColorStore)
-                      .onClick((): void => { this.handoffToSelectedDevice(); })
+                      .onClick((): void => { this.handoffToSelectedDevice(this.selectedDevice, getMainConversationIdSync()); })
                   }
                 }
                 .width('100%').padding({ left: 16, right: 16, bottom: 28 })

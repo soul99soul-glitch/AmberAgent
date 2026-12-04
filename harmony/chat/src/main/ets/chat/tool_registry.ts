@@ -10,6 +10,7 @@
 // 偏差登记:scopedToConversation(activityStore 包装,ChatService:2332-2343)
 //   与 ToolProfileFilter(助手 toolProfile 字段鸿蒙未建)= P1。
 
+import type { CrossDeviceOutboundAuthorization } from './cross_device_tools.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import type { AgentTool } from './tool.ts';
@@ -115,8 +116,8 @@ export const createToolRegistry = (tools: AgentTool[]): ToolRegistry => {
       mcpTarget: e.tool.mcpTarget,
       parameters: (): InputSchemaObj | null =>
         withDisplayTitleHint(e.tool.parameters(), e.tool.name),
-      execute: (input: JsonValue, signal?: AbortSignalLike): Promise<UIMessagePart[]> =>
-        e.tool.execute(input, signal).then(
+      execute: (input: JsonValue, signal?: AbortSignalLike, authorization?: CrossDeviceOutboundAuthorization): Promise<UIMessagePart[]> =>
+        e.tool.execute(input, signal, authorization).then(
           (parts: UIMessagePart[]): UIMessagePart[] =>
             enforceOutputBudget(parts, e.metadata.outputBudgetChars)),
     })),

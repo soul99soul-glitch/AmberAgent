@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 
 import {
   createCrossDeviceTools,
-  withCrossDeviceOutboundAuthorization,
   makeUserHandoffOutboundAuthorization,
   makeDelegateOutboundAuthorization,
   ScreenRelayTracker,
@@ -184,7 +183,7 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
     persistCardToConversation: async (card: UIMessagePartCrossDeviceCard): Promise<void> => {
       persistedCards.push(card);
     },
-  }));
+  }), [], 'c1');
 
   // 1. device_list
   const listTool: AgentTool = findTool(tools, 'device_list');
@@ -260,9 +259,9 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   // 6. handoff_to_device (requires approval + host outbound authorization, inserts handoff card)
   const handoffTool: AgentTool = findTool(tools, 'handoff_to_device');
   assert.equal(toolInvocationPolicy(handoffTool, {}).needsApproval, true);
-  const handoffOut: UIMessagePart[] = await withCrossDeviceOutboundAuthorization(
-    makeUserHandoffOutboundAuthorization(undefined, 'dev-mac-1', 'continue'),
-    () => handoffTool.execute({ deviceId: 'dev-mac-1', pendingTask: '继续看测试' }),
+  const handoffOut: UIMessagePart[] = await handoffTool.execute(
+    { deviceId: 'dev-mac-1', pendingTask: '继续看测试' }, undefined,
+    makeUserHandoffOutboundAuthorization('c1', 'dev-mac-1', 'continue'),
   );
   assert.equal(handoffOut[0].type, 'crossDeviceCard');
   const hoCard = handoffOut[0] as UIMessagePartCrossDeviceCard;
@@ -274,9 +273,8 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   // 7. delegate_to (requires approval + host outbound authorization, inserts result card + persists)
   const delegateTool: AgentTool = findTool(tools, 'delegate_to');
   assert.equal(toolInvocationPolicy(delegateTool, { target: 'mac', task: '截桌面图' }).needsApproval, true);
-  const delOut: UIMessagePart[] = await withCrossDeviceOutboundAuthorization(
-    makeDelegateOutboundAuthorization('mac'),
-    () => delegateTool.execute({ target: 'mac', task: '截桌面图' }),
+  const delOut: UIMessagePart[] = await delegateTool.execute(
+    { target: 'mac', task: '截桌面图' }, undefined, makeDelegateOutboundAuthorization('mac', 'c1'),
   );
   assert.equal(delOut[0].type, 'crossDeviceCard');
   const resCard = delOut[0] as UIMessagePartCrossDeviceCard;
@@ -543,13 +541,13 @@ test('§2.4 inbox normalization, L2 biometric vs L3 local-only approval, and 404
   const tools404: AgentTool[] = createCrossDeviceTools(makeMockPort({
     listDevices: async (): Promise<DeviceCapabilitiesSnapshot[]> => { throw new MockHttpError(404, 'Not Found'); },
     callDevice: async (): Promise<CrossDeviceCallResponse> => { throw new MockHttpError(404, 'Not Found'); },
-  }));
+  }), [], 'c1');
   const list404 = await findTool(tools404, 'device_list').execute({});
   assert.equal((list404[0] as { text: string }).text, '[]');
 
   const call404 = await findTool(tools404, 'device_call').execute({
     deviceId: 'dev-mac-1', tool: 'mac_run_task', arguments: {},
-  });
+  }, undefined, { action: 'device_task', scope: 'delegate_task_body', conversationId: 'c1', target: 'dev-mac-1' });
   const parsedCall404 = JSON.parse((call404[0] as { text: string }).text) as Record<string, unknown>;
   assert.equal(parsedCall404['status'], 'failed');
   assert.equal((parsedCall404['error'] as Record<string, unknown>)['code'], 'unsupported');

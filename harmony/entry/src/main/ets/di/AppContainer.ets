@@ -153,14 +153,14 @@ const subAgents: SubAgentRuntime = createSubAgentRuntime({
     configureRecipeLoop: async (loop: ToolLoopOptions, request: SubAgentGenerationRequest, parentConversationId: string | null): Promise<void> => {
         const review = createEntryJevAutoApprovalReview(request.messages);
         const runtime: AgentRuntimeSnapshot = await loadAgentRuntimeSnapshot(resources.getChatKvStore());
-        loop.dispatcher = new AgentToolDispatcher({ autoApprovalReview: review, toolPolicyOverrides: runtime.toolPolicyOverrides });
+        loop.dispatcher = new AgentToolDispatcher({ conversationId: parentConversationId ?? undefined, autoApprovalReview: review, toolPolicyOverrides: runtime.toolPolicyOverrides });
         if (!loop.tools.some((tool: AgentTool): boolean => tool.name.startsWith('recipe_') || tool.name === 'recipes_list' || tool.name.startsWith('plugin_') || tool.name === 'plugins_list'))
             return;
         const hasTerminal: boolean = loop.tools.some((tool: AgentTool): boolean => tool.name.startsWith('terminal_'));
         const guard: TerminalApprovalGuard | null = hasTerminal ? createTerminalApprovalGuard(await getTerminalRuntime(), await getSSHProfileStore(), await getMoshRuntime()) : null;
         const pluginStore: PluginStore = await getPluginStore();
         await configureEntryScopedRecipeLoop(loop, await getRecipeStore(), guard, { store: pluginStore,
-            createAdapter: (installed: InstalledPlugin[], primitives: AgentTool[]): PluginLoopAdapter => createEntryPluginAdapter(pluginStore, installed, primitives, parentConversationId) }, review, runtime.toolPolicyOverrides);
+            createAdapter: (installed: InstalledPlugin[], primitives: AgentTool[]): PluginLoopAdapter => createEntryPluginAdapter(pluginStore, installed, primitives, parentConversationId) }, review, runtime.toolPolicyOverrides, parentConversationId ?? undefined);
     },
     hydrateSubAgentSetting: agentSettings.hydrateSubAgentSetting,
     getHydratedSubAgentSetting: agentSettings.getHydratedSubAgentSetting,

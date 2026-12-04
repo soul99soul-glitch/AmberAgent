@@ -303,7 +303,7 @@ export const resolveCrossDeviceApproval = async (
           && (trustContext === undefined || await isMacDecisionUnlockedForeground());
       }, trustContext,
     );
-    if (!isApprovalResolveWaitingOrSuspended(result.status, result.resolved)) {
+    if (!isApprovalResolveWaitingOrSuspended(result.status)) {
       closedApprovals.set(item.id, Date.now() + APPROVAL_CLOSE_GRACE_MS);
     }
     return result;

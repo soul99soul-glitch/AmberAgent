@@ -14,7 +14,7 @@ import {
   isApprovalResolveDeniedOrRejected,
   isApprovalResolveWaitingOrSuspended,
 } from '@amber/chat-domain';
-import { MacGatewayError } from './MacGatewayClient.ets';
+import { MacGatewayError, describeMacGatewayError } from './MacGatewayClient.ets';
 
 const GCM_ALG: string = 'AES256|GCM|NoPadding';
 const GCM_TAG_LEN: number = 16;
@@ -159,26 +159,6 @@ export interface CrossDeviceApprovalUiFeedback {
   keepPending: boolean;
 }
 
-const isRemoteL3SuspendedCode = (code: string): boolean => {
-  const norm: string = code.trim().toLowerCase();
-  if (norm.length === 0) return false;
-  if (
-    norm === 'local_approval_required'
-    || norm === 'remote_approval_forbidden'
-    || norm === 'remote_l3_suspended'
-    || norm === 'remote_l3_approval_suspended'
-    || norm === 'remote_approval_suspended'
-    || norm === 'l3_remote_approval_suspended'
-    || norm === 'high_risk_remote_approval_suspended'
-    || norm === 'approval_suspended'
-    || norm === 'remote_approval_disabled'
-    || norm === 'awaiting_local_approval'
-  ) {
-    return true;
-  }
-  return norm.includes('suspend') && (norm.includes('approval') || norm.includes('l3') || norm.includes('remote'));
-};
-
 const isApprovalDeniedCode = (code: string): boolean => {
   const norm: string = code.trim().toLowerCase();
   return norm === 'denied' || norm === 'rejected' || norm === 'approval_denied' || norm === 'approval_rejected';
@@ -187,7 +167,7 @@ const isApprovalDeniedCode = (code: string): boolean => {
 export const describeCrossDeviceApprovalResult = (
   res: ApprovalResolveResponse,
 ): CrossDeviceApprovalUiFeedback => {
-  if (isApprovalResolveWaitingOrSuspended(res.status, res.resolved)) {
+  if (isApprovalResolveWaitingOrSuspended(res.status)) {
     return {
       message: REMOTE_L3_SUSPENDED_FEEDBACK,
       isError: false,
@@ -236,10 +216,10 @@ export const describeCrossDeviceApprovalResult = (
     };
   }
   return {
-    message: '这项确认仍处于等待状态，请稍后刷新查看。',
-    isError: false,
-    nextCardStatus: 'pending',
-    keepPending: true,
+    message: '这项审批处理失败，请刷新查看。',
+    isError: true,
+    nextCardStatus: 'failed',
+    keepPending: false,
   };
 };
 
@@ -264,7 +244,7 @@ export const describeCrossDeviceApprovalError = (
         keepPending: false,
       };
     }
-    if (err.requiresMacApproval || isRemoteL3SuspendedCode(code) || err.statusCode === 403) {
+    if (err.requiresMacApproval) {
       return {
         message: REMOTE_L3_SUSPENDED_FEEDBACK,
         isError: false,
@@ -274,7 +254,8 @@ export const describeCrossDeviceApprovalError = (
     }
   }
   return {
-    message: err.message && err.message.trim().length > 0 ? err.message : '操作未能完成，请稍后重试',
+    message: err instanceof MacGatewayError && err.statusCode === 403
+      ? '对方设备未允许这次审批请求，请检查权限后重试。' : describeMacGatewayError(err),
     isError: true,
     nextCardStatus: 'pending',
     keepPending: true,

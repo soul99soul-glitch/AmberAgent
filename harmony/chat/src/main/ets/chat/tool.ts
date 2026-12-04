@@ -8,6 +8,7 @@
 //   - Kotlin 函数类型默认值 → makeAgentTool opts 可选字段(默认同 Android)
 //   - systemPrompt 的 Model 参 → ChatModel(provider_model.ts 既有抽象)
 
+import type { CrossDeviceOutboundAuthorization } from './cross_device_tools.ts';
 import type { JsonObject, JsonValue } from './json.ts';
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import type { UIMessage, UIMessagePart } from './message.ts';
@@ -48,7 +49,7 @@ export interface AgentTool {
   mcpTarget?: McpToolIdentity;
   // signal:调用方(工具循环)的取消信号 — 网络/长任务工具(MCP、搜索)应消费;
   //   其余工具忽略即可(可选参数,全部既有实现兼容)
-  execute: (input: JsonValue, signal?: AbortSignalLike) => Promise<UIMessagePart[]>;
+  execute: (input: JsonValue, signal?: AbortSignalLike, authorization?: CrossDeviceOutboundAuthorization) => Promise<UIMessagePart[]>;
 }
 
 export interface AgentToolOpts {
@@ -62,7 +63,7 @@ export interface AgentToolOpts {
   recipeEnvelope?: RecipeEnvelope;
   pluginEnvelope?: PluginEnvelope;
   mcpTarget?: McpToolIdentity;
-  execute: (input: JsonValue, signal?: AbortSignalLike) => Promise<UIMessagePart[]>;
+  execute: (input: JsonValue, signal?: AbortSignalLike, authorization?: CrossDeviceOutboundAuthorization) => Promise<UIMessagePart[]>;
 }
 
 export const makeAgentTool = (opts: AgentToolOpts): AgentTool => ({

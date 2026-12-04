@@ -840,7 +840,7 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     riskExplicit = true;
     needsApproval = !knownReadOnlyRemote;
     autoApprovable = knownReadOnlyRemote;
-    mandatoryApprovalEffective = remoteTool === 'screen.snapshot'
+    mandatoryApprovalEffective = remoteTool === 'mac_run_task' || remoteTool === 'screen.snapshot'
       || remoteTool === 'android_virtual_screen_screenshot'
       || remoteTool === 'screen.record';
     concurrencySafe = knownReadOnlyRemote;

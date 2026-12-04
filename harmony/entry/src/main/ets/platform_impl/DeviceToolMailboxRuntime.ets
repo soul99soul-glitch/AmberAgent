@@ -69,13 +69,16 @@ export const resolveClipboardReadMaxChars = (args: JsonObject): number => {
 
 export const clipClipboardReadText = (text: string, maxChars: number): ClipboardReadClipped => {
   const limit: number = Math.max(1, Math.min(MAX_CLIPBOARD_READ_CHARS, Math.floor(maxChars)));
-  const codePoints: string[] = Array.from(text);
-  const clipped: string = codePoints.length > limit ? codePoints.slice(0, limit).join('') : text;
+  let end: number = 0;
+  for (let count = 0; count < limit && end < text.length; count++) {
+    end += (text.codePointAt(end) ?? 0) > 0xffff ? 2 : 1;
+  }
+  const clipped: string = text.slice(0, end);
   return {
     text: clipped,
     length: clipped.length,
     totalLength: text.length,
-    truncated: codePoints.length > limit,
+    truncated: end < text.length,
     maxChars: limit,
   };
 };

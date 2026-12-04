@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  createCrossDeviceTools,
+  createCrossDeviceTools, createToolRegistry,
   PermissionDecisionResolver,
   AgentToolDispatcher,
   toolInvocationPolicy,
@@ -62,7 +62,7 @@ function makeCountingPort(): {
 
 test('H-01: handoff_to_device and delegate_to always ask with target+scope and upload zero times when unauthorized', async () => {
   const { port, counts } = makeCountingPort();
-  const tools: AgentTool[] = createCrossDeviceTools(port);
+  const tools: AgentTool[] = createToolRegistry(createCrossDeviceTools(port, [], 'conversation-a')).tools();
   const handoffTool: AgentTool = tools.find((t: AgentTool): boolean => t.name === 'handoff_to_device')!;
   const delegateTool: AgentTool = tools.find((t: AgentTool): boolean => t.name === 'delegate_to')!;
 
@@ -122,12 +122,19 @@ test('H-01: handoff_to_device and delegate_to always ask with target+scope and u
   assert.equal(counts.isSlotPaired, 0);
 
   // Dispatcher parks auto calls in pending (0 uploads), and authorizes once approved
-  const dispatcher = new AgentToolDispatcher();
+  const dispatcher = new AgentToolDispatcher({ conversationId: 'conversation-a' });
   const parked = await dispatcher.execute(delegatePart, delegateTool, true, true, [], 'normal');
   assert.equal(parked?.approvalState.type, 'pending');
   assert.equal(counts.delegate, 0);
 
   const approvedPart: UIMessagePartTool = { ...delegatePart, approvalState: { type: 'approved' } };
+  const other = new AgentToolDispatcher({ conversationId: 'conversation-b' });
+  const foreign = await other.execute(approvedPart, delegateTool, true, true, [], 'normal');
+  assert.equal(JSON.parse((foreign!.output[0] as { text: string }).text).status, 'pending_confirmation');
+  assert.equal(counts.delegate, 0);
+  const macCall = tools.find(t => t.name === 'device_call')!;
+  const macPart = { ...delegatePart, toolName: 'device_call', input: JSON.stringify({ tool: 'mac_run_task', deviceId: 'mac-1' }) };
+  assert.equal((await dispatcher.execute(macPart, macCall, true, true))?.approvalState.type, 'pending');
   const ran = await dispatcher.execute(approvedPart, delegateTool, true, true, [], 'normal');
   assert.equal(counts.delegate, 1);
   assert.ok(ran !== null && ran.output.some(p => p.type === 'crossDeviceCard'));
@@ -141,14 +148,14 @@ test('H-02: normalizeApprovalResolveResponse accepts suspended/waiting and rejec
   assert.ok(suspended !== null);
   assert.equal(suspended.resolved, false);
   assert.equal(suspended.status, 'suspended');
-  assert.equal(isApprovalResolveWaitingOrSuspended(suspended.status, suspended.resolved), true);
+  assert.equal(isApprovalResolveWaitingOrSuspended(suspended.status), true);
 
   const awaitingLocal = normalizeApprovalResolveResponse(
     { resolved: false, id: 'apr-l3-2', status: 'awaiting_local_approval' },
     'apr-l3-2',
   );
   assert.ok(awaitingLocal !== null);
-  assert.equal(isApprovalResolveWaitingOrSuspended(awaitingLocal.status, awaitingLocal.resolved), true);
+  assert.equal(isApprovalResolveWaitingOrSuspended(awaitingLocal.status), true);
 
   const rejected = normalizeApprovalResolveResponse(
     { resolved: true, id: 'apr-l3-3', status: 'rejected' },
@@ -156,5 +163,5 @@ test('H-02: normalizeApprovalResolveResponse accepts suspended/waiting and rejec
   );
   assert.ok(rejected !== null);
   assert.equal(isApprovalResolveDeniedOrRejected(rejected.status), true);
-  assert.equal(isApprovalResolveWaitingOrSuspended(rejected.status, rejected.resolved), false);
+  assert.equal(isApprovalResolveWaitingOrSuspended(rejected.status), false);
 });

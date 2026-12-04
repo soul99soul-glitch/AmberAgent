@@ -251,7 +251,6 @@ import {
   persistCloudDeviceCallReceipt,
   trySubmitCloudMacTask,
   type AcceptHandoffConversationResult,
-  type ApplyReturnResultOutcome,
 } from '../platform_impl/CrossDeviceToolsRuntime.ets';
 import type {
   PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse, CloudDialogueAttachmentInput,
@@ -443,6 +442,7 @@ struct ChatPage {
   private macTaskPollTimer: number = -1;
   private macTaskRefreshInFlight: boolean = false;
   @State private busyCrossDeviceCardId: string = '';
+  private handoffSourceId: string = '';
   @State private handoffSheetOpen: boolean = false;
   @State private handoffTargetDevices: DeviceCapabilitiesSnapshot[] = [];
   @State private handoffSelectedDeviceId: string = '';
@@ -750,11 +750,7 @@ struct ChatPage {
       item.pairedDeviceId = cloud.deviceId;
       if (item.kind === 'return_result') {
         await crossDeviceInboxTail;
-        const res: ApplyReturnResultOutcome = await applyIncomingReturnResultHandoff(item, kv, conv.id).catch(
-          (): ApplyReturnResultOutcome => ({ applied: false, targetConversationId: '', usedFallbackConversation: false }));
-        if (res.applied && res.usedFallbackConversation && this.pageAlive && this.pageVisible) {
-          promptAction.showToast({ message: `原对话已删除，已将 ${item.sourceDeviceName} 的结果写入当前对话`, duration: 2400 });
-        }
+        await applyIncomingReturnResultHandoff(item, kv);
         return;
       }
       const msgList: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
@@ -935,12 +931,8 @@ struct ChatPage {
       for (let i: number = 0; i < res.handoffs.length; i++) {
         const h: ConversationHandoffItem = res.handoffs[i];
         if (h.kind === 'return_result') {
-          const applied: ApplyReturnResultOutcome = await applyIncomingReturnResultHandoff(h, kv, conv.id).catch(
-            (): ApplyReturnResultOutcome => ({ applied: false, targetConversationId: '', usedFallbackConversation: false }));
-          if (!applied.applied) unappliedHandoff = true;
-          if (applied.applied && applied.usedFallbackConversation && this.pageAlive && this.pageVisible) {
-            promptAction.showToast({ message: `原对话已删除，已将 ${h.sourceDeviceName} 的结果写入当前对话`, duration: 2400 });
-          }
+          const handled = await applyIncomingReturnResultHandoff(h, kv).catch((): boolean => false);
+          if (!handled) unappliedHandoff = true;
           continue;
         }
         const msgList: HandoffRecentMessage[] = h.messages.length > 0 ? h.messages : h.recentMessages;
@@ -1039,22 +1031,19 @@ struct ChatPage {
         (d: DeviceCapabilitiesSnapshot): boolean => d.online !== false && (selfId.length === 0 || d.deviceId !== selfId),
       );
       const defaultTarget: DeviceCapabilitiesSnapshot | null = selectDefaultHandoffTarget(devices, selfId);
-      if (!this.pageAlive) return;
-      if (others.length === 0) {
-        this.executeHandoffToDevice(undefined, undefined);
-        return;
-      }
+      if (!this.pageAlive || this.presentation.conversation?.id !== conv.id) return;
+      this.handoffSourceId = conv.id;
       this.handoffTargetDevices = others;
-      this.handoffSelectedDeviceId = defaultTarget !== null ? defaultTarget.deviceId : others[0].deviceId;
+      this.handoffSelectedDeviceId = defaultTarget?.deviceId ?? others[0]?.deviceId ?? '';
       this.handoffSheetOpen = true;
     }).catch((): void => {
-      this.executeHandoffToDevice(undefined, undefined);
+      if (this.pageAlive) promptAction.showToast({ message: '无法获取接力目标，请稍后重试。', duration: 2000 });
     });
   }
 
   private executeHandoffToDevice(targetDeviceId?: string, targetDeviceName?: string): void {
     const conv: Conversation | null = this.presentation.conversation;
-    if (this.handoffBusy || conv === null) return;
+    if (this.handoffBusy || conv === null || conv.id !== this.handoffSourceId) return;
     this.handoffBusy = true;
     this.handoffSheetOpen = false;
     sendStoredConversationHandoff(
@@ -1118,7 +1107,8 @@ struct ChatPage {
       .catch((err: Error): void => {
         if (!this.pageAlive || !this.pageVisible) return;
         if (err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode)) return;
-        promptAction.showToast({ message: '带回结果失败，请检查云端连接后重试。', duration: 2200 });
+        const message = err.message === '当前还没有可带回的助手结果。' ? err.message : '带回结果失败，请检查云端连接后重试。';
+        promptAction.showToast({ message, duration: 2200 });
       })
       .finally((): void => {
         if (this.pageAlive) this.handoffOriginReturnBusy = false;
@@ -3592,13 +3582,14 @@ struct ChatPage {
           .width('100%').padding({ left: 16, right: 16 })
 
           Row({ space: 10 }) {
-            Text('任意在线设备')
+            Text('任意已配对设备')
               .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
               .padding({ left: 14, right: 14, top: 10, bottom: 10 })
               .borderRadius(999).backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
               .onClick((): void => { this.executeHandoffToDevice(undefined, undefined); })
             Blank()
             Text(this.handoffBusy ? '接力中…' : '发出接力')
+              .enabled(this.handoffSelectedDeviceId.length > 0 && !this.handoffBusy)
               .fontSize(14).fontFamily(FONT_SANS_SEMIBOLD).fontColor(ACCENT_INK)
               .padding({ left: 20, right: 20, top: 10, bottom: 10 })
               .borderRadius(999).backgroundColor(this.accentColorStore)
@@ -3606,7 +3597,7 @@ struct ChatPage {
                 const picked: DeviceCapabilitiesSnapshot | undefined = this.handoffTargetDevices.find(
                   (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === this.handoffSelectedDeviceId,
                 );
-                this.executeHandoffToDevice(picked?.deviceId, picked?.deviceName);
+                if (picked !== undefined) this.executeHandoffToDevice(picked.deviceId, picked.deviceName);
               })
           }
           .width('100%').padding({ left: 16, right: 16, bottom: 28 })

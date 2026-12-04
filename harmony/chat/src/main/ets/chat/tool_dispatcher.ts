@@ -33,7 +33,6 @@ import { isSideEffectToolName } from './tool_safety_net.ts';
 import type { CrossDeviceOutboundAuthorization } from './cross_device_tools.ts';
 import {
   buildCrossDeviceOutboundAuthorizationFromTool,
-  withCrossDeviceOutboundAuthorization,
 } from './cross_device_tools.ts';
 
 const textPart = (text: string): UIMessagePartText => ({ type: 'text', text, metadata: null });
@@ -214,6 +213,7 @@ export type AutoApprovalReview = (part: UIMessagePartTool, decision: PermissionD
   signal?: AbortSignalLike) => Promise<string[]>;
 
 export interface AgentToolDispatcherDeps {
+  conversationId?: string;
   autoApprovalReview?: AutoApprovalReview;
   resolver?: PermissionDecisionResolver;
   hooks?: ToolInvocationHook[];
@@ -231,6 +231,7 @@ export interface ToolBatchResultPair {
 }
 
 export class AgentToolDispatcher {
+  private readonly conversationId?: string;
   private readonly resolver: PermissionDecisionResolver;
   private readonly autoApprovalReview: AutoApprovalReview | undefined;
   private readonly reviewedCalls: Map<string, Promise<string[]>> = new Map();
@@ -241,6 +242,7 @@ export class AgentToolDispatcher {
   private toolPolicyOverrides: Record<string, PerToolPolicyOverride> | undefined;
 
   constructor(deps: AgentToolDispatcherDeps = {}) {
+    this.conversationId = deps.conversationId;
     this.resolver = deps.resolver ?? new PermissionDecisionResolver();
     this.autoApprovalReview = deps.autoApprovalReview;
     this.hooks = deps.hooks ?? [];
@@ -537,13 +539,11 @@ export class AgentToolDispatcher {
         }
       }
       const outboundAuth: CrossDeviceOutboundAuthorization | null = tool.approvalState.type === 'approved'
-        ? buildCrossDeviceOutboundAuthorizationFromTool(resolved.name, args)
+        ? buildCrossDeviceOutboundAuthorizationFromTool(resolved.name, args, this.conversationId)
         : null;
       const executed: UIMessagePartTool = await this.executeResolvedToolWithRetry(
         tool, resolved, retrySetting,
-        (): Promise<UIMessagePart[]> => outboundAuth !== null
-          ? withCrossDeviceOutboundAuthorization(outboundAuth, (): Promise<UIMessagePart[]> => resolved.execute(args, signal))
-          : resolved.execute(args, signal),
+        (): Promise<UIMessagePart[]> => resolved.execute(args, signal, outboundAuth ?? undefined),
         signal);
       const hooked: ToolInvocationResult = await this.runAfterHooks(
         request, { output: executed.output, metadata: {} });

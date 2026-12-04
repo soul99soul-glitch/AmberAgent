@@ -37,7 +37,7 @@ export const buildConversationToolLoop = async (
   ctx.baseTools = snapshot.baseTools;
   const tools: AgentTool[] = scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore);
   const options: ToolLoopOptions = {
-    dispatcher: new AgentToolDispatcher({ autoApprovalReview: ports.createAutoApprovalReview(ctx),
+    dispatcher: new AgentToolDispatcher({ conversationId: ctx.conversationId, autoApprovalReview: ports.createAutoApprovalReview(ctx),
       toolPolicyOverrides: runtime.toolPolicyOverrides,
       hooks: terminalGuard === null
       ? defaultToolInvocationHooks() : [...defaultToolInvocationHooks(), terminalGuard.hook] }),

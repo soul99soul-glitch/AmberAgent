@@ -139,6 +139,8 @@ import {
   normalizeSyncMemory,
   normalizePendingApprovalsResponse,
   normalizeApprovalResolveResponse,
+  isApprovalResolveWaitingOrSuspended,
+  isApprovalResolveDeniedOrRejected,
   normalizeDeviceContextStatusResponse,
   normalizeTodoSyncListResponse,
   normalizeTodoSyncBatchResponse,
@@ -1249,7 +1251,9 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const parsed: RawApprovalResolveResponse = this.parseJson<RawApprovalResolveResponse>(response.text);
     const normalized: ApprovalResolveResponse | null = normalizeApprovalResolveResponse(parsed, cleanId);
     const expected: string = req.decision === 'approve' ? 'approved' : (req.decision === 'deny' ? 'denied' : 'answered');
-    if (normalized === null || (normalized.status !== 'already_resolved' && normalized.status !== expected)) {
+    if (normalized === null || !(normalized.status === expected || normalized.status === 'already_resolved'
+      || normalized.status === 'expired' || normalized.status === 'failed'
+      || isApprovalResolveDeniedOrRejected(normalized.status) || isApprovalResolveWaitingOrSuspended(normalized.status))) {
       throw new MacGatewayError('invalid', 'invalid approval resolve response');
     }
     return normalized;
@@ -1836,7 +1840,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
       let soulConflictCurrent: CloudAgentSoulPayload | undefined;
       try {
         const parsed: ErrorBody = JSON.parse(text) as ErrorBody;
-        localApprovalRequired = parsed.riskLevel === 'L3' ? true : parsed.requiresLocalApproval;
+        localApprovalRequired = parsed.requiresLocalApproval;
         if (parsed.error !== undefined) {
           message = parsed.error;
           errorCode = parsed.error;
@@ -1854,7 +1858,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
         // 非 JSON 错误体沿用 HTTP 状态码
       }
       const error = new MacGatewayError('server', message, response.statusCode, errorCode);
-      error.localApprovalRequired = localApprovalRequired ?? (path === '/v1/amber/decision' && response.statusCode === 403);
+      error.localApprovalRequired = localApprovalRequired;
       if (soulConflictCurrent !== undefined) {
         error.soulConflictCurrent = soulConflictCurrent;
       }

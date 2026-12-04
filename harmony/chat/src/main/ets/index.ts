@@ -1976,7 +1976,7 @@ export {
   validateHandoffCreateRequest, buildHandoffCreateRequestFromMessages, serializeHandoffWirePayload,
   pickLatestIncomingHandoff, buildHandoffContinuationDraft, buildHandoffContinuationConversation,
   extractHandoffOriginFromConversation, selectDefaultHandoffTarget,
-  buildReturnResultHandoffRequest, buildReturnResultCrossDeviceCard,
+  latestHandoffResult, buildReturnResultHandoffRequest, buildReturnResultCrossDeviceCard,
 } from './chat/conversation_handoff.ts';
 export type {
   HandoffHost, HandoffKind, HandoffOriginPointer,
@@ -2027,9 +2027,6 @@ export type {
 
 export {
   createCrossDeviceTools,
-  withCrossDeviceOutboundAuthorization,
-  peekActiveCrossDeviceOutboundAuthorization,
-  consumeActiveCrossDeviceOutboundAuthorization,
   makeUserHandoffOutboundAuthorization,
   makeDelegateOutboundAuthorization,
   buildCrossDeviceOutboundAuthorizationFromTool,

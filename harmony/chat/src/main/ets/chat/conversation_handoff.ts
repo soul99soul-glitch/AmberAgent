@@ -327,7 +327,8 @@ export const buildHandoffCreateRequestFromMessages = (
   for (let i: number = 0; i < messages.length; i++) {
     const m: UIMessage = messages[i];
     if (m.role !== 'user' && m.role !== 'assistant') continue;
-    const text: string = messageTextForHandoff(m);
+    const text: string = options?.kind === 'return_result'
+      ? clipText(toText(m).trim(), HANDOFF_MAX_MESSAGE_CHARS) : messageTextForHandoff(m);
     const atts: HandoffMessageAttachment[] | undefined = options?.attachmentsByMessageId?.[m.id];
     if (text.length === 0 && (atts === undefined || atts.length === 0)) continue;
     const entry: HandoffRecentMessage = { role: m.role, text };
@@ -633,6 +634,16 @@ export const selectDefaultHandoffTarget = (
 /**
  * §1.3 构造「把结果带回原设备」（kind="return_result"）接力请求。
  */
+export const latestHandoffResult = (messages: UIMessage[]): UIMessage[] => {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role !== 'assistant' || message.parts.some(p => p.type === 'tool')) continue;
+    if (message.parts.some(p => (p.type === 'text' && p.text.trim().length > 0)
+      || p.type === 'document' || p.type === 'image')) return [message];
+  }
+  return [];
+};
+
 export const buildReturnResultHandoffRequest = (
   origin: HandoffOriginPointer,
   currentConversationId: string,
@@ -646,7 +657,7 @@ export const buildReturnResultHandoffRequest = (
     currentConversationId,
     title || '处理结果',
     'local',
-    messages,
+    latestHandoffResult(messages),
     undefined,
     undefined,
     origin.sourceDeviceId || undefined,

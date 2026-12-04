@@ -19,15 +19,18 @@ export type ApprovalResolveStatus =
   | 'suspended'
   | 'awaiting_local_approval'
   | 'local_approval_required'
+  | 'failed'
+  | 'deferred'
+  | 'remote_l3_suspended'
+  | 'remote_l3_approval_suspended'
+  | 'remote_approval_suspended'
   | 'expired';
 
 export const isApprovalResolveWaitingOrSuspended = (
   status: string,
-  resolved: boolean = true,
 ): boolean => {
   const norm: string = status.trim().toLowerCase();
-  if (
-    norm === 'pending'
+  return norm === 'pending'
     || norm === 'waiting'
     || norm === 'suspended'
     || norm === 'awaiting_local_approval'
@@ -35,17 +38,7 @@ export const isApprovalResolveWaitingOrSuspended = (
     || norm === 'deferred'
     || norm === 'remote_l3_suspended'
     || norm === 'remote_l3_approval_suspended'
-    || norm === 'remote_approval_suspended'
-  ) {
-    return true;
-  }
-  return !resolved
-    && norm !== 'approved'
-    && norm !== 'denied'
-    && norm !== 'rejected'
-    && norm !== 'answered'
-    && norm !== 'already_resolved'
-    && norm !== 'expired';
+    || norm === 'remote_approval_suspended';
 };
 
 export const isApprovalResolveDeniedOrRejected = (status: string): boolean => {
@@ -239,18 +232,15 @@ export const normalizeApprovalResolveResponse = (
   const id: string = typeof raw.id === 'string' ? raw.id.trim() : '';
   if (id !== fallbackId.trim()) return null;
   const statusRaw: string = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : '';
-  const isWaitingStatus: boolean = statusRaw === 'pending'
-    || statusRaw === 'waiting'
-    || statusRaw === 'suspended'
-    || statusRaw === 'awaiting_local_approval'
-    || statusRaw === 'local_approval_required';
+  const isWaitingStatus: boolean = isApprovalResolveWaitingOrSuspended(statusRaw);
   const isTerminalStatus: boolean = statusRaw === 'approved'
     || statusRaw === 'denied'
     || statusRaw === 'rejected'
     || statusRaw === 'answered'
     || statusRaw === 'already_resolved'
-    || statusRaw === 'expired';
-  if (!isWaitingStatus && (!isTerminalStatus || raw.resolved !== true)) {
+    || statusRaw === 'expired'
+    || statusRaw === 'failed';
+  if (!isWaitingStatus && (!isTerminalStatus || (raw.resolved !== true && statusRaw !== 'expired' && statusRaw !== 'failed'))) {
     return null;
   }
   return {

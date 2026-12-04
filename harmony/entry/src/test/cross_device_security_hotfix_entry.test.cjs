@@ -97,7 +97,13 @@ test('H-01 entry: sendStoredConversationHandoff blocks unauthorized calls with 0
         },
       };
     }
-    if (name === './ChatKvStoreProvider.ets') return { resolveChatKvStore: () => kv };
+    if (name === './chat/ChatAttachmentIO.ets') return {
+      readUriBytes: () => new Uint8Array([1, 2, 3]), mimeByName: () => 'image/jpeg',
+    };
+    if (name === './ChatKvStoreProvider.ets') return {
+      resolveChatKvStore: () => kv,
+      resolveChatRepository: () => ({ getById: async (id) => { assert.equal(id, 'deleted-origin'); return null; } }),
+    };
     if (name === './MacGatewayClient.ets') {
       return {
         MacGatewayClient: { of: () => fakeClient },
@@ -143,8 +149,15 @@ test('H-01 entry: sendStoredConversationHandoff blocks unauthorized calls with 0
 
   // 2. Explicit user handoff authorization succeeds in one step
   const auth = domain.makeUserHandoffOutboundAuthorization('conv-local-1', 'mac-1', 'continue');
+  for (const wrong of [domain.makeUserHandoffOutboundAuthorization('another', 'mac-1'),
+    domain.makeUserHandoffOutboundAuthorization(undefined, 'mac-1'), domain.makeUserHandoffOutboundAuthorization(conv.id)]) {
+    await assert.rejects(() => runtime.sendStoredConversationHandoff(conv, kv, 'mac-1', undefined, 'continue', wrong));
+  }
+  await assert.rejects(() => runtime.sendStoredConversationHandoff(conv, kv, undefined, undefined, 'continue', auth));
+  assert.equal(relayUploads, 0);
   const sent = await runtime.sendStoredConversationHandoff(conv, kv, 'mac-1', undefined, 'continue', auth);
   assert.equal(sent.id, 'ho-1');
+  assert.equal(relayUploads, 1);
   assert.equal(handoffUploads, 1);
 
   // 3. return_result strictly bound to origin device + origin conversation
@@ -178,10 +191,24 @@ test('H-01 entry: sendStoredConversationHandoff blocks unauthorized calls with 0
     'return_result',
     'origin-conv-99',
   );
+  await assert.rejects(() => runtime.sendStoredConversationHandoff(
+    handoffConv, kv, undefined, undefined, 'return_result', validReturnAuth), /还没有可带回/);
+  handoffConv.messageNodes.push(domain.makeMessageNode([userMsg]));
+  const finalAnswer = domain.makeAssistantMessage('整理完毕');
+  finalAnswer.parts.push({ type: 'image', url: 'file:///data/output.jpg', metadata: null });
+  handoffConv.messageNodes.push(domain.makeMessageNode([finalAnswer]));
   await runtime.sendStoredConversationHandoff(handoffConv, kv, undefined, '已完成', 'return_result', validReturnAuth);
   assert.equal(handoffUploads, 2);
+  assert.equal(relayUploads, 2);
+  assert.deepEqual(lastHandoffReq.messages.map(m => m.text), ['整理完毕']);
+  assert.equal(lastHandoffReq.messages[0].attachments[0].name, 'output.jpg');
+  assert.equal(lastHandoffReq.summary, '已完成');
   assert.equal(lastHandoffReq.targetDeviceId, 'origin-mac');
   assert.equal(lastHandoffReq.targetConversationId, 'origin-conv-99');
+  // Neither a deleted conversation nor a foreign destination can reach attachment download or persistence.
+  const incoming = { kind: 'return_result', id: 'r', targetDeviceId: 'self', pairedDeviceId: 'self', targetConversationId: 'deleted-origin' };
+  assert.equal(await runtime.applyIncomingReturnResultHandoff(incoming, kv), true);
+  assert.equal(await runtime.applyIncomingReturnResultHandoff({ ...incoming, targetConversationId: 'private', targetDeviceId: 'other' }, kv), true);
 });
 
 test('H-02 entry: MacGatewayTrustAuth returns clear non-error feedback for suspended/waiting and denied L3 approvals', () => {
@@ -222,6 +249,26 @@ test('H-02 entry: MacGatewayTrustAuth returns clear non-error feedback for suspe
   assert.equal(errBiometricFb.isError, false);
   assert.equal(errBiometricFb.keepPending, true);
   assert.match(errBiometricFb.message, /等待/);
+});
+
+test('H-02 network client accepts waiting and terminal feedback only for the requested approval', async () => {
+  const gateway = loadGatewayExports();
+  const client = new gateway.MacGatewayClient([], 443, '', null);
+  const req = { decision: 'approve' };
+  const fixture = (id, status, resolved) => {
+    client.sendWithResponse = async () => ({ text: JSON.stringify({ id, status, resolved }) });
+    return client.resolveApproval('item', req);
+  };
+  const ui = loadTrustAuthExports(gateway);
+  assert.equal(ui.describeCrossDeviceApprovalResult(await fixture('item', 'suspended', false)).keepPending, true);
+  for (const status of ['failed', 'denied', 'expired']) {
+    assert.equal(ui.describeCrossDeviceApprovalResult(await fixture('item', status, status === 'denied')).keepPending, false);
+  }
+  await assert.rejects(fixture('other', 'suspended', false));
+  await assert.rejects(fixture('item', 'unknown', false));
+  await assert.rejects(fixture('item', 'approved', false));
+  const forbidden = new gateway.MacGatewayError('server', 'untrusted_device', 403, 'untrusted_device');
+  assert.equal(ui.describeCrossDeviceApprovalError(forbidden).isError, true);
 });
 
 test('L-03 entry: DeviceToolMailboxRuntime clips clipboard read by maxChars and enforces clipboard write upper limit', () => {
