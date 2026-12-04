@@ -93,6 +93,8 @@ const TOOL_STATIC_LABELS: Record<string, string> = {
   'todo_list': '查看待办清单',
   'leave_note': '发布动态便签',
   'episode_recall': '回忆归档话题',
+  'handoff_to_device': '接力对话到其他设备',
+  'delegate_to': '委派跨端执行',
 };
 
 const stringField = (obj: JsonObject, key: string): string | null => {
@@ -549,6 +551,38 @@ export const buildToolApprovalSummary = (
       return summaryOf(title, toolName, out, '将在网页中执行点击或输入操作。', 'caution');
     }
     return summaryOf(title, toolName, out);
+  }
+  if (toolName === 'handoff_to_device') {
+    const kindRaw: string | null = scalarText(input, 'kind');
+    const isReturn: boolean = kindRaw !== null && kindRaw.toLowerCase() === 'return_result';
+    const target: string = isReturn
+      ? '原发起设备与原会话'
+      : (scalarText(input, 'deviceId') ?? '当前在线的已配对设备');
+    out.add('目标', target);
+    out.add('范围', isReturn ? '回传本会话最近最多 30 条消息与附件' : '上传本会话最近最多 30 条消息与附件');
+    out.add('备注', scalarText(input, 'pendingTask'));
+    return summaryOf(
+      isReturn ? '将结果带回原设备' : title,
+      toolName,
+      out,
+      '批准后将把本机对话内容通过云端发往目标设备。',
+      'caution',
+    );
+  }
+  if (toolName === 'delegate_to') {
+    const targetRaw: string | null = scalarText(input, 'target');
+    const targetLower: string = targetRaw !== null ? targetRaw.toLowerCase() : '';
+    const targetLabel: string = targetLower === 'mac' ? 'Mac' : (targetLower === 'cloud' ? 'Amber 云端' : (targetRaw ?? '远端设备'));
+    out.add('目标', targetLabel);
+    out.add('范围', '仅发送本次委派的任务正文（不含完整本地历史）');
+    out.add('任务', scalarText(input, 'task'));
+    return summaryOf(
+      `委派给 ${targetLabel} 执行`,
+      toolName,
+      out,
+      '批准后将把该任务正文发往远端执行。',
+      'caution',
+    );
   }
   if (SSH_PROFILE_TOOL_NAMES.indexOf(toolName) >= 0) {
     return sshProfileApprovalSummary(title, toolName, input, context.sshProfile ?? null);

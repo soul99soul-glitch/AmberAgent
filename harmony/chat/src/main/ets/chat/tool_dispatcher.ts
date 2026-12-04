@@ -30,6 +30,11 @@ import { captureSecretToolInput, clearSecretToolPart, restoreSecretToolInput } f
 type BeforeSideEffect = (original: UIMessagePartTool, checked: UIMessagePartTool) => Promise<void>;
 
 import { isSideEffectToolName } from './tool_safety_net.ts';
+import type { CrossDeviceOutboundAuthorization } from './cross_device_tools.ts';
+import {
+  buildCrossDeviceOutboundAuthorizationFromTool,
+  withCrossDeviceOutboundAuthorization,
+} from './cross_device_tools.ts';
 
 const textPart = (text: string): UIMessagePartText => ({ type: 'text', text, metadata: null });
 
@@ -531,9 +536,15 @@ export class AgentToolDispatcher {
           throw new ToolInvocationBarrierError('无法保存工具执行检查点，操作未启动');
         }
       }
+      const outboundAuth: CrossDeviceOutboundAuthorization | null = tool.approvalState.type === 'approved'
+        ? buildCrossDeviceOutboundAuthorizationFromTool(resolved.name, args)
+        : null;
       const executed: UIMessagePartTool = await this.executeResolvedToolWithRetry(
         tool, resolved, retrySetting,
-        (): Promise<UIMessagePart[]> => resolved.execute(args, signal), signal);
+        (): Promise<UIMessagePart[]> => outboundAuth !== null
+          ? withCrossDeviceOutboundAuthorization(outboundAuth, (): Promise<UIMessagePart[]> => resolved.execute(args, signal))
+          : resolved.execute(args, signal),
+        signal);
       const hooked: ToolInvocationResult = await this.runAfterHooks(
         request, { output: executed.output, metadata: {} });
       return withHookMetadata({ ...executed, output: hooked.output }, hooked.metadata);

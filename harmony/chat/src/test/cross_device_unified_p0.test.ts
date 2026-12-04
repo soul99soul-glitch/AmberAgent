@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 
 import {
   createCrossDeviceTools,
+  withCrossDeviceOutboundAuthorization,
+  makeUserHandoffOutboundAuthorization,
+  makeDelegateOutboundAuthorization,
   ScreenRelayTracker,
   normalizeRelayItemMeta,
   canRefreshScreenCard,
@@ -254,10 +257,13 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   assert.equal(readFileCardPayload(recvFileCard).name, 'spec.pdf');
   assert.equal(readFileCardPayload(recvFileCard).localPath, '/data/relay_files/spec.pdf');
 
-  // 6. handoff_to_device (no approval required, inserts handoff card)
+  // 6. handoff_to_device (requires approval + host outbound authorization, inserts handoff card)
   const handoffTool: AgentTool = findTool(tools, 'handoff_to_device');
-  assert.equal(toolInvocationPolicy(handoffTool, {}).needsApproval, false);
-  const handoffOut: UIMessagePart[] = await handoffTool.execute({ deviceId: 'dev-mac-1', pendingTask: '继续看测试' });
+  assert.equal(toolInvocationPolicy(handoffTool, {}).needsApproval, true);
+  const handoffOut: UIMessagePart[] = await withCrossDeviceOutboundAuthorization(
+    makeUserHandoffOutboundAuthorization(undefined, 'dev-mac-1', 'continue'),
+    () => handoffTool.execute({ deviceId: 'dev-mac-1', pendingTask: '继续看测试' }),
+  );
   assert.equal(handoffOut[0].type, 'crossDeviceCard');
   const hoCard = handoffOut[0] as UIMessagePartCrossDeviceCard;
   assert.equal(hoCard.kind, 'handoff');
@@ -265,10 +271,13 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   assert.equal(readHandoffCardPayload(hoCard).direction, 'out');
   assert.equal(JSON.parse((handoffOut[1] as { text: string }).text).handoffId, 'ho-888');
 
-  // 7. delegate_to (inserts result card + persists to local conversation)
+  // 7. delegate_to (requires approval + host outbound authorization, inserts result card + persists)
   const delegateTool: AgentTool = findTool(tools, 'delegate_to');
-  assert.equal(toolInvocationPolicy(delegateTool, { target: 'mac', task: '截桌面图' }).needsApproval, false);
-  const delOut: UIMessagePart[] = await delegateTool.execute({ target: 'mac', task: '截桌面图' });
+  assert.equal(toolInvocationPolicy(delegateTool, { target: 'mac', task: '截桌面图' }).needsApproval, true);
+  const delOut: UIMessagePart[] = await withCrossDeviceOutboundAuthorization(
+    makeDelegateOutboundAuthorization('mac'),
+    () => delegateTool.execute({ target: 'mac', task: '截桌面图' }),
+  );
   assert.equal(delOut[0].type, 'crossDeviceCard');
   const resCard = delOut[0] as UIMessagePartCrossDeviceCard;
   assert.equal(resCard.kind, 'result');

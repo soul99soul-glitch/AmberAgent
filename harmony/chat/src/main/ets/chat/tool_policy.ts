@@ -287,9 +287,10 @@ export const toolMutatesState = (name: string): boolean => {
   if (name === 'memory_tool') return true;
   if (name === 'deep_read_open') return true;
   if (name === 'run_plan_update' || name === 'health_summary' || name === 'cross_device_list'
-    || name === 'device_list' || name === 'handoff_to_device' || name === 'delegate_to' || name === 'relay_receive_item'
+    || name === 'device_list' || name === 'relay_receive_item'
     || name === 'soul_preview' || name === 'device_status' || name === 'device_clipboard_read'
     || name === 'device_media_search' || name === 'device_media_latest' || name === 'device_media_read') return false;
+  if (name === 'handoff_to_device' || name === 'delegate_to') return true;
   if (['soul_import', 'soul_rollback', 'generate_image', 'javascript_execute',
     'wm_oauth_connect', 'wm_oauth_refresh', 'wm_visual_read', 'wm_run_goal',
     'mcp_import_from_skill'].includes(name)) return true;
@@ -352,13 +353,13 @@ export const toolRiskProfile = (name: string): RiskProfile => {
   if (name === 'theme_pack_import') return { risk: 'high', explicit: true };
   if (name === 'voice_call') return { risk: 'normal', explicit: true };
   if (name === 'health_summary' || name === 'weather_read' || name === 'cross_device_list'
-    || name === 'device_list' || name === 'handoff_to_device' || name === 'delegate_to' || name === 'relay_receive_item'
+    || name === 'device_list' || name === 'relay_receive_item'
     || name === 'device_status' || name === 'device_media_search' || name === 'device_media_latest'
     || name === 'device_media_read' || name === 'soul_preview') {
     return { risk: 'normal', explicit: true };
   }
   if (['amber_drop_send', 'device_screen_snapshot', 'device_screen_record', 'device_send_file', 'relay_send_file',
-    'device_clipboard_read', 'device_clipboard_write'].includes(name)) {
+    'handoff_to_device', 'delegate_to', 'device_clipboard_read', 'device_clipboard_write'].includes(name)) {
     return { risk: 'sensitive', explicit: true };
   }
   if (L1_WORKSPACE_WRITE_TOOLS.includes(name)) return { risk: 'normal', explicit: true };
@@ -809,7 +810,15 @@ export const toolInvocationPolicy = (tool: AgentTool, input: JsonValue | null): 
     autoApprovable = false;
     mandatoryApprovalEffective = true;
     concurrencySafe = false;
-  } else if (name === 'device_list' || name === 'handoff_to_device' || name === 'delegate_to' || name === 'relay_receive_item') {
+  } else if (name === 'handoff_to_device' || name === 'delegate_to') {
+    mutates = true;
+    risk = 'sensitive';
+    riskExplicit = true;
+    needsApproval = true;
+    autoApprovable = false;
+    mandatoryApprovalEffective = true;
+    concurrencySafe = false;
+  } else if (name === 'device_list' || name === 'relay_receive_item') {
     mutates = false;
     risk = 'normal';
     riskExplicit = true;

@@ -534,7 +534,10 @@ test('delegate_to resumes an accepted request after restart and updates its orig
   const tools = loadRuntime().createEntryCrossDeviceTools({
     conversationId: 'original-conversation', kv, getConversation: () => savedConversation,
   });
-  const [card] = await tools.find(tool => tool.name === 'delegate_to').execute({ target: 'mac', task: '执行单测' });
+  const [card] = await domain.withCrossDeviceOutboundAuthorization(
+    domain.makeDelegateOutboundAuthorization('mac', 'original-conversation'),
+    () => tools.find(tool => tool.name === 'delegate_to').execute({ target: 'mac', task: '执行单测' }),
+  );
   assert.equal(card.status, 'running');
   savedConversation = domain.upsertCrossDeviceCardInConversation(savedConversation, card);
   finished = true;

@@ -182,7 +182,15 @@ import {
 } from '../platform_impl/MacGatewayClient.ets';
 import type { CloudDialogueCardModel, MacDecisionTrustContext } from '@amber/chat-domain';
 import { Icon } from '../components/ui/Icon.ets';
-import { authenticateForMacDecision, isMacDecisionUnlockedForeground } from '../platform_impl/MacGatewayTrustAuth.ets';
+import {
+  authenticateForMacDecision,
+  isMacDecisionUnlockedForeground,
+  describeCrossDeviceApprovalResult,
+  describeCrossDeviceApprovalError,
+  FOREGROUND_BIOMETRIC_WAITING_FEEDBACK,
+  REMOTE_L3_SUSPENDED_FEEDBACK,
+  type CrossDeviceApprovalUiFeedback,
+} from '../platform_impl/MacGatewayTrustAuth.ets';
 import { ChatModelContextSession } from '../platform_impl/chat/ChatModelContextSession.ets';
 import { ChatModelMenuOverlay, ChatContextMeterOverlay, ChatCompactSummaryHost } from '../components/chat/ChatModelContextView.ets';
 import { CloudModelPickerOverlay } from '../components/chat/CloudModelPickerSheet.ets';
@@ -263,6 +271,7 @@ import {
   canRefreshScreenCard, collectProcessScreenshots,
   parseSseDialogueProcess,
   makeApprovalCrossDeviceCard, makeFileCrossDeviceCard, makeHandoffCrossDeviceCard,
+  makeUserHandoffOutboundAuthorization,
   readApprovalCardPayload, readFileCardPayload, readHandoffCardPayload, readScreenCardPayload,
   updateCrossDeviceCardStatus, upsertCrossDeviceCardInConversation, findCrossDeviceCardInConversation,
   CrossDeviceInboxDeduper, sameGatewaySlotPairing,
@@ -1048,7 +1057,14 @@ struct ChatPage {
     if (this.handoffBusy || conv === null) return;
     this.handoffBusy = true;
     this.handoffSheetOpen = false;
-    sendStoredConversationHandoff(conv, getChatKvStore(), targetDeviceId).then(async (item: ConversationHandoffItem): Promise<void> => {
+    sendStoredConversationHandoff(
+      conv,
+      getChatKvStore(),
+      targetDeviceId,
+      undefined,
+      'continue',
+      makeUserHandoffOutboundAuthorization(conv.id, targetDeviceId, 'continue'),
+    ).then(async (item: ConversationHandoffItem): Promise<void> => {
       const outCard: UIMessagePartCrossDeviceCard = makeHandoffCrossDeviceCard({
         cardId: `handoff-out-${item.id}`,
         sourceDeviceId: item.sourceDeviceId || 'harmony-local',
@@ -1082,7 +1098,19 @@ struct ChatPage {
     const origin: HandoffOriginPointer | null = this.activeHandoffOrigin();
     if (conv === null || origin === null || this.handoffOriginReturnBusy) return;
     this.handoffOriginReturnBusy = true;
-    sendStoredConversationHandoff(conv, getChatKvStore(), origin.sourceDeviceId || undefined, undefined, 'return_result')
+    sendStoredConversationHandoff(
+      conv,
+      getChatKvStore(),
+      origin.sourceDeviceId || undefined,
+      undefined,
+      'return_result',
+      makeUserHandoffOutboundAuthorization(
+        conv.id,
+        origin.sourceDeviceId || undefined,
+        'return_result',
+        origin.sourceConversationId || undefined,
+      ),
+    )
       .then((): void => {
         if (!this.pageAlive || !this.pageVisible) return;
         promptAction.showToast({ message: `已将处理结果带回 ${origin.sourceDeviceName}`, duration: 2200 });
@@ -1250,13 +1278,13 @@ struct ChatPage {
         let biometricVerified: boolean = false;
         if (decision === 'approve') {
           if (!canApprovePendingWithBiometrics(item)) {
-            promptAction.showToast({ message: '无法远程批准此操作', duration: 2200 });
+            promptAction.showToast({ message: REMOTE_L3_SUSPENDED_FEEDBACK, duration: 2400 });
             return;
           }
           if (needsBiometricForPendingApproval(item)) {
             const ok: boolean = await authenticateForMacDecision(`验证身份以批准 ${ap.actionSummary || card.title}`);
             if (!ok) {
-              promptAction.showToast({ message: '前台生物识别未通过，已取消批准', duration: 2200 });
+              promptAction.showToast({ message: FOREGROUND_BIOMETRIC_WAITING_FEEDBACK, duration: 2400 });
               return;
             }
             biometricVerified = true;
@@ -1269,23 +1297,22 @@ struct ChatPage {
             item, decision, action.answerText, undefined, kv, false, biometricVerified,
           );
         } catch (aprErr) {
-          if (aprErr instanceof MacGatewayError && aprErr.statusCode === 403) {
-            if (this.pageAlive && this.pageVisible) {
-              promptAction.showToast({ message: '需要保持前台并完成生物识别后才能批准', duration: 2400 });
-            }
-            return;
+          const errObj: Error = aprErr instanceof Error ? aprErr : new Error(String(aprErr));
+          const errFb: CrossDeviceApprovalUiFeedback = describeCrossDeviceApprovalError(errObj);
+          if (!errFb.keepPending && errFb.nextCardStatus !== card.status) {
+            await this.updatePersistedCardStatus(conversation, card, errFb.nextCardStatus);
           }
-          throw aprErr instanceof Error ? aprErr : new Error(String(aprErr));
+          if (this.pageAlive && this.pageVisible) {
+            promptAction.showToast({ message: errFb.message, duration: 2600 });
+          }
+          return;
         }
-        const nextStatus: CrossDeviceCardStatus = res.status === 'already_resolved'
-          ? 'expired'
-          : (decision === 'deny' ? 'failed' : 'done');
-        await this.updatePersistedCardStatus(conversation, card, nextStatus);
+        const fb: CrossDeviceApprovalUiFeedback = describeCrossDeviceApprovalResult(res);
+        if (!fb.keepPending || fb.nextCardStatus !== card.status) {
+          await this.updatePersistedCardStatus(conversation, card, fb.nextCardStatus);
+        }
         if (!this.pageAlive || !this.pageVisible) return;
-        const toastMsg: string = res.status === 'already_resolved'
-          ? '这条确认已结束'
-          : (decision === 'approve' ? '已批准远程操作' : (decision === 'deny' ? '已拒绝远程操作' : '已提交回复'));
-        promptAction.showToast({ message: toastMsg, duration: 1800 });
+        promptAction.showToast({ message: fb.message, duration: fb.keepPending ? 2600 : 1800 });
         return;
       }
 
@@ -3171,7 +3198,7 @@ struct ChatPage {
         if (source === null) return;
         const verified: boolean = await authenticateForMacDecision(`批准执行 ${card.targetSummary || card.title}`);
         if (!verified) {
-          this.presentation.errorMsg = '前台生物识别未通过，已取消发送批准';
+          this.presentation.errorMsg = FOREGROUND_BIOMETRIC_WAITING_FEEDBACK;
           return;
         }
         const trustContext: MacDecisionTrustContext = {

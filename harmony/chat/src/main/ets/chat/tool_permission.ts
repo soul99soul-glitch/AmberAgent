@@ -17,6 +17,7 @@ import type { ToolInvocationPolicy } from './tool_policy.ts';
 import { toolInvocationPolicyFromText } from './tool_policy.ts';
 import { webMountActHasTapText } from './webmount/parity.ts';
 import { requiresSSHHostTrustConfirmation } from './terminal/host_trust_approval.ts';
+import { describeCrossDeviceOutboundConfirmation } from './cross_device_tools.ts';
 
 // ===== ToolInvocationContext(ToolInvocationContext.kt 全文 9 行) =====
 
@@ -255,8 +256,14 @@ export class PermissionDecisionResolver {
         'ssh_host_trust_confirmation', policy);
     }
     if (policy.mandatoryApproval && ['device_screen_snapshot', 'device_screen_record', 'device_send_file',
-      'relay_send_file', 'device_call', 'amber_drop_send'].includes(tool.toolName)) {
-      return decision('ask', '查看或录制屏幕、发送文件需要本次确认。', 'cross_device_confirmation', policy);
+      'relay_send_file', 'device_call', 'amber_drop_send', 'handoff_to_device', 'delegate_to'].includes(tool.toolName)) {
+      const detail: string | null = describeCrossDeviceOutboundConfirmation(tool.toolName, tool.input);
+      return decision(
+        'ask',
+        detail ?? '查看或录制屏幕、发送文件需要本次确认。',
+        'cross_device_confirmation',
+        policy,
+      );
     }
     // 完全托管（向下兼容 L1 + L2）：除显式禁用与 L3 人机交互外全部自动放行，
     // 旧单项策略残留 ASK、wm_tap/wm_fetch_replay、mandatory/alwaysAsk/subagent 均不再突发弹窗。

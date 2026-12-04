@@ -46,7 +46,7 @@ import {
   loadProviders, newId, normalizedCloudModelBaseUrl,
   mapLocalProviderTypeToCloudKind,
   defaultDeviceToolConsent, validateRelayCreateRequest, sameGatewaySlotPairing, AMBER_RELAY_MAX_BYTES,
-  makeHandoffCrossDeviceCard, upsertCrossDeviceCardInConversation, isCrossDeviceEndpointUnsupportedStatus,
+  makeHandoffCrossDeviceCard, makeUserHandoffOutboundAuthorization, upsertCrossDeviceCardInConversation, isCrossDeviceEndpointUnsupportedStatus,
   buildRecentCrossDeviceActivities, deviceSupportsScreenPeek, deviceSupportsSendFile, deviceSupportsHandoff,
   humanCapabilityLabel, humanPlatformLabel, findOnlineCloudMacDevice, evaluateMacMigrationStatus,
   type MacMigrationStatus,
@@ -828,7 +828,14 @@ struct SettingMacGatewayPage {
         this.showNotice('当前还没有可接力的对话记录。', true);
         return;
       }
-      const item: ConversationHandoffItem = await sendStoredConversationHandoff(conv, getChatKvStore(), dev.deviceId);
+      const item: ConversationHandoffItem = await sendStoredConversationHandoff(
+        conv,
+        getChatKvStore(),
+        dev.deviceId,
+        undefined,
+        'continue',
+        makeUserHandoffOutboundAuthorization(conv.id, dev.deviceId, 'continue'),
+      );
       const card = makeHandoffCrossDeviceCard({
         cardId: `handoff-out-${item.id}`,
         sourceDeviceId: item.sourceDeviceId,

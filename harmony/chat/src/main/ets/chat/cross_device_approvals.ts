@@ -8,7 +8,50 @@ import type { PendingVoiceInteraction } from '../voice/voice_interactive_decisio
 export type PendingApprovalKind = 'tool_approval' | 'ask_user';
 export type PendingApprovalRiskLevel = 'L1' | 'L2' | 'L3';
 export type ApprovalResolveDecision = 'approve' | 'deny' | 'answer';
-export type ApprovalResolveStatus = 'approved' | 'denied' | 'answered' | 'already_resolved';
+export type ApprovalResolveStatus =
+  | 'approved'
+  | 'denied'
+  | 'rejected'
+  | 'answered'
+  | 'already_resolved'
+  | 'pending'
+  | 'waiting'
+  | 'suspended'
+  | 'awaiting_local_approval'
+  | 'local_approval_required'
+  | 'expired';
+
+export const isApprovalResolveWaitingOrSuspended = (
+  status: string,
+  resolved: boolean = true,
+): boolean => {
+  const norm: string = status.trim().toLowerCase();
+  if (
+    norm === 'pending'
+    || norm === 'waiting'
+    || norm === 'suspended'
+    || norm === 'awaiting_local_approval'
+    || norm === 'local_approval_required'
+    || norm === 'deferred'
+    || norm === 'remote_l3_suspended'
+    || norm === 'remote_l3_approval_suspended'
+    || norm === 'remote_approval_suspended'
+  ) {
+    return true;
+  }
+  return !resolved
+    && norm !== 'approved'
+    && norm !== 'denied'
+    && norm !== 'rejected'
+    && norm !== 'answered'
+    && norm !== 'already_resolved'
+    && norm !== 'expired';
+};
+
+export const isApprovalResolveDeniedOrRejected = (status: string): boolean => {
+  const norm: string = status.trim().toLowerCase();
+  return norm === 'denied' || norm === 'rejected';
+};
 
 export interface PendingApprovalItem {
   id: string;
@@ -194,20 +237,26 @@ export const normalizeApprovalResolveResponse = (
 ): ApprovalResolveResponse | null => {
   if (raw === null || raw === undefined || typeof raw !== 'object') return null;
   const id: string = typeof raw.id === 'string' ? raw.id.trim() : '';
-  if (raw.resolved !== true || id !== fallbackId.trim()) return null;
+  if (id !== fallbackId.trim()) return null;
   const statusRaw: string = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : '';
-  if (
-    statusRaw !== 'approved'
-    && statusRaw !== 'denied'
-    && statusRaw !== 'answered'
-    && statusRaw !== 'already_resolved'
-  ) {
+  const isWaitingStatus: boolean = statusRaw === 'pending'
+    || statusRaw === 'waiting'
+    || statusRaw === 'suspended'
+    || statusRaw === 'awaiting_local_approval'
+    || statusRaw === 'local_approval_required';
+  const isTerminalStatus: boolean = statusRaw === 'approved'
+    || statusRaw === 'denied'
+    || statusRaw === 'rejected'
+    || statusRaw === 'answered'
+    || statusRaw === 'already_resolved'
+    || statusRaw === 'expired';
+  if (!isWaitingStatus && (!isTerminalStatus || raw.resolved !== true)) {
     return null;
   }
   return {
-    resolved: raw.resolved === true,
+    resolved: raw.resolved === true && !isWaitingStatus,
     id,
-    status: statusRaw,
+    status: statusRaw as ApprovalResolveStatus,
   };
 };
 

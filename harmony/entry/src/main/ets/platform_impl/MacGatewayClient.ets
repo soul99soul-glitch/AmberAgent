@@ -408,7 +408,17 @@ export class MacGatewayError extends Error {
   soulConflictCurrent?: CloudAgentSoulPayload;
 
   get requiresMacApproval(): boolean {
-    return this.errorCode === 'local_approval_required' || this.errorCode === 'remote_approval_forbidden'
+    const code: string = this.errorCode.trim().toLowerCase();
+    return code === 'local_approval_required'
+      || code === 'remote_approval_forbidden'
+      || code === 'remote_l3_suspended'
+      || code === 'remote_l3_approval_suspended'
+      || code === 'remote_approval_suspended'
+      || code === 'l3_remote_approval_suspended'
+      || code === 'high_risk_remote_approval_suspended'
+      || code === 'approval_suspended'
+      || code === 'remote_approval_disabled'
+      || code === 'awaiting_local_approval'
       || (this.statusCode === 403 && this.localApprovalRequired === true);
   }
 
@@ -445,6 +455,13 @@ export const describeMacGatewayError = (e: Error | MacGatewayError): string => {
         || e.errorCode === 'configuration_unavailable' || e.errorCode === 'request_too_large'
         || e.errorCode === 'invalid_configuration') {
         return describeCloudConfigErrorCode(e.statusCode, e.errorCode);
+      }
+      if (e.errorCode === 'foreground_biometric_required') {
+        return '未完成本机前台生物识别验证，该操作仍处于等待确认状态。';
+      }
+      if (e.errorCode === 'denied' || e.errorCode === 'rejected'
+        || e.errorCode === 'approval_denied' || e.errorCode === 'approval_rejected') {
+        return '该操作已被拒绝，不会继续执行。';
       }
       if (e.requiresMacApproval) {
         return CLOUD_LOCAL_APPROVAL_NOTICE;

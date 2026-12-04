@@ -46,6 +46,45 @@ const TAG: string = 'Amber.DeviceMailbox';
 const MAX_MEDIA_THUMBNAIL_BYTES: number = 2 * 1024 * 1024;
 const DEFAULT_MEDIA_LATEST_LIMIT: number = 5;
 const MAX_MEDIA_LATEST_LIMIT: number = 10;
+export const DEFAULT_CLIPBOARD_READ_MAX_CHARS: number = 4000;
+export const MAX_CLIPBOARD_READ_CHARS: number = 16000;
+export const MAX_CLIPBOARD_WRITE_CHARS: number = 16000;
+
+export interface ClipboardReadClipped {
+  text: string;
+  length: number;
+  totalLength: number;
+  truncated: boolean;
+  maxChars: number;
+}
+
+export const resolveClipboardReadMaxChars = (args: JsonObject): number => {
+  const rawMax: number = args['maxChars'] !== undefined
+    ? readIntField(args, 'maxChars', DEFAULT_CLIPBOARD_READ_MAX_CHARS)
+    : readIntField(args, 'max_chars', DEFAULT_CLIPBOARD_READ_MAX_CHARS);
+  if (rawMax < 1) return 1;
+  if (rawMax > MAX_CLIPBOARD_READ_CHARS) return MAX_CLIPBOARD_READ_CHARS;
+  return rawMax;
+};
+
+export const clipClipboardReadText = (text: string, maxChars: number): ClipboardReadClipped => {
+  const limit: number = Math.max(1, Math.min(MAX_CLIPBOARD_READ_CHARS, Math.floor(maxChars)));
+  const codePoints: string[] = Array.from(text);
+  const clipped: string = codePoints.length > limit ? codePoints.slice(0, limit).join('') : text;
+  return {
+    text: clipped,
+    length: clipped.length,
+    totalLength: text.length,
+    truncated: codePoints.length > limit,
+    maxChars: limit,
+  };
+};
+
+export const validateClipboardWriteText = (text: string): string | null => {
+  if (text.length === 0) return 'empty_text';
+  if (text.length > MAX_CLIPBOARD_WRITE_CHARS) return 'clipboard_text_too_large';
+  return null;
+};
 
 const readAppVersion = (): string => {
   try {
@@ -137,7 +176,7 @@ class HarmonyDeviceToolExecutor implements DeviceToolExecutorPort {
       return this.executeDeviceStatus();
     }
     if (tool === 'device_clipboard_read') {
-      return await this.executeClipboardRead();
+      return await this.executeClipboardRead(args);
     }
     if (tool === 'device_clipboard_write') {
       return await this.executeClipboardWrite(args);
@@ -176,7 +215,7 @@ class HarmonyDeviceToolExecutor implements DeviceToolExecutorPort {
     return { status: 'ok', result: payload };
   }
 
-  private async executeClipboardRead(): Promise<DeviceToolExecutionOutcome> {
+  private async executeClipboardRead(args: JsonObject): Promise<DeviceToolExecutionOutcome> {
     if (!isAppForeground()) {
       return {
         status: 'device_locked',
@@ -185,9 +224,17 @@ class HarmonyDeviceToolExecutor implements DeviceToolExecutorPort {
     }
     try {
       const text: string = await createEntryClipboardPort().readText();
+      const maxChars: number = resolveClipboardReadMaxChars(args);
+      const clipped: ClipboardReadClipped = clipClipboardReadText(text, maxChars);
       return {
         status: 'ok',
-        result: { text, length: text.length },
+        result: {
+          text: clipped.text,
+          length: clipped.length,
+          totalLength: clipped.totalLength,
+          truncated: clipped.truncated,
+          maxChars: clipped.maxChars,
+        },
       };
     } catch (e) {
       return {
@@ -199,8 +246,20 @@ class HarmonyDeviceToolExecutor implements DeviceToolExecutorPort {
 
   private async executeClipboardWrite(args: JsonObject): Promise<DeviceToolExecutionOutcome> {
     const text: string = readStringField(args, 'text');
-    if (text.length === 0) {
+    const validationErr: string | null = validateClipboardWriteText(text);
+    if (validationErr === 'empty_text') {
       return { status: 'error', result: { error: 'empty_text', message: '写入剪贴板的文本不能为空' } };
+    }
+    if (validationErr === 'clipboard_text_too_large') {
+      return {
+        status: 'error',
+        result: {
+          error: 'clipboard_text_too_large',
+          message: `写入剪贴板的文本超过长度上限（${MAX_CLIPBOARD_WRITE_CHARS} 字符）`,
+          maxChars: MAX_CLIPBOARD_WRITE_CHARS,
+          length: text.length,
+        },
+      };
     }
     try {
       await createEntryClipboardPort().writeText(text);

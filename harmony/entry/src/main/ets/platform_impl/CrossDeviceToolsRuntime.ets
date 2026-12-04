@@ -20,6 +20,9 @@ import type {
   CrossDeviceCardAttachment,
   CrossDeviceDelegateOutcome,
   CrossDeviceHandoffOutcome,
+  CrossDeviceOutboundAction,
+  CrossDeviceOutboundAuthorization,
+  CrossDeviceOutboundScope,
   CrossDeviceRelayReceiveOutcome,
   CrossDeviceScreenRecordOutcome,
   CrossDeviceScreenSnapshotOutcome,
@@ -53,6 +56,8 @@ import {
   isScreenCaptureTool,
   makeResultCrossDeviceCard,
   makeScreenCrossDeviceCard,
+  matchesCrossDeviceOutboundAuthorization,
+  peekActiveCrossDeviceOutboundAuthorization,
   findCrossDeviceCardInConversation,
   readDeviceCallResult,
   readDeviceCallScreenshot,
@@ -529,16 +534,49 @@ export const sendStoredConversationHandoff = async (
   deviceId?: string,
   pendingTask?: string,
   kind: HandoffKind = 'continue',
+  authorization?: CrossDeviceOutboundAuthorization,
 ): Promise<ConversationHandoffItem> => {
-  const msgs: UIMessage[] = currentMessages(conv).filter((message: UIMessage): boolean =>
-    message.role === 'user' || message.role === 'assistant').slice(-30);
-  const conn: MacGatewayConnection | null = (await loadDualSlotGateways(kv)).cloud;
   const origin: HandoffOriginPointer | null = kind === 'return_result'
     ? extractHandoffOriginFromConversation(conv)
     : null;
-  const resolvedTargetDeviceId: string | undefined = deviceId !== undefined && deviceId.trim().length > 0
-    ? deviceId.trim()
-    : (origin?.sourceDeviceId && origin.sourceDeviceId.length > 0 ? origin.sourceDeviceId : undefined);
+  const requestedDeviceId: string = deviceId !== undefined ? deviceId.trim() : '';
+  let resolvedTargetDeviceId: string | undefined;
+  let boundTargetConversationId: string | undefined;
+  if (kind === 'return_result') {
+    const originDeviceId: string = origin !== null ? origin.sourceDeviceId.trim() : '';
+    const originConvId: string = origin !== null ? origin.sourceConversationId.trim() : '';
+    if (originDeviceId.length === 0 || originConvId.length === 0) {
+      throw new Error('找不到这次接力的原设备和原会话，无法回传结果。');
+    }
+    if (requestedDeviceId.length > 0 && requestedDeviceId !== originDeviceId) {
+      throw new Error('结果回传只能发回原设备和原会话。');
+    }
+    resolvedTargetDeviceId = originDeviceId;
+    boundTargetConversationId = originConvId;
+  } else {
+    resolvedTargetDeviceId = requestedDeviceId.length > 0 ? requestedDeviceId : undefined;
+  }
+  const expectedAction: CrossDeviceOutboundAction = kind === 'return_result'
+    ? 'handoff_return_result'
+    : 'handoff_continue';
+  const expectedScope: CrossDeviceOutboundScope = kind === 'return_result'
+    ? 'return_result_to_origin'
+    : 'conversation_history_and_attachments';
+  const effectiveAuth: CrossDeviceOutboundAuthorization | null =
+    authorization ?? peekActiveCrossDeviceOutboundAuthorization();
+  if (!matchesCrossDeviceOutboundAuthorization(
+    effectiveAuth,
+    expectedAction,
+    expectedScope,
+    conv.id,
+    resolvedTargetDeviceId,
+    boundTargetConversationId,
+  )) {
+    throw new Error('需要你先确认接力目标与发送范围后，才能发送本机对话。');
+  }
+  const msgs: UIMessage[] = currentMessages(conv).filter((message: UIMessage): boolean =>
+    message.role === 'user' || message.role === 'assistant').slice(-30);
+  const conn: MacGatewayConnection | null = (await loadDualSlotGateways(kv)).cloud;
   const attachmentsByMessageId: Record<string, HandoffMessageAttachment[]> = {};
   // 尽最大努力把最近 30 条消息里的本地附件上传为 relayId，确保 §1.3 完整上下文
   if (conn !== null) {
@@ -1024,6 +1062,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       deviceId?: string,
       pendingTask?: string,
       kind?: HandoffKind,
+      authorization?: CrossDeviceOutboundAuthorization,
     ): Promise<CrossDeviceHandoffOutcome> => {
       const conv: Conversation = ctx.getConversation();
       const item: ConversationHandoffItem = await sendStoredConversationHandoff(
@@ -1032,6 +1071,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         deviceId,
         pendingTask,
         kind ?? 'continue',
+        authorization,
       );
       return {
         ok: true,
@@ -1047,8 +1087,30 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
     delegateTask: async (
       target: 'mac' | 'cloud',
       task: string,
+      authorization?: CrossDeviceOutboundAuthorization,
     ): Promise<CrossDeviceDelegateOutcome> => {
       const targetLabel: string = target === 'mac' ? 'Mac' : '云端';
+      const effectiveAuth: CrossDeviceOutboundAuthorization | null =
+        authorization ?? peekActiveCrossDeviceOutboundAuthorization();
+      if (!matchesCrossDeviceOutboundAuthorization(
+        effectiveAuth,
+        'delegate',
+        'delegate_task_body',
+        ctx.conversationId,
+        target,
+      )) {
+        return {
+          ok: false,
+          target,
+          targetLabel,
+          title: `${targetLabel}执行结果`,
+          summary: '等待确认后才可委派',
+          detailText: '需要你先确认委派目标与发送范围后，才能发出任务。',
+          status: 'failed',
+          errorCode: 'outbound_authorization_required',
+          message: '需要你先确认委派目标与发送范围后，才能发出任务。',
+        };
+      }
       const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kvStore());
       if (target === 'mac') {
         const cloudOutcome: CrossDeviceDelegateOutcome | null = await trySubmitCloudMacTask(

@@ -112,6 +112,160 @@ export interface CrossDeviceRelayReceiveOutcome {
   message?: string;
 }
 
+export type CrossDeviceOutboundAction = 'handoff_continue' | 'handoff_return_result' | 'delegate';
+export type CrossDeviceOutboundScope =
+  | 'conversation_history_and_attachments'
+  | 'return_result_to_origin'
+  | 'delegate_task_body';
+
+export interface CrossDeviceOutboundAuthorization {
+  action: CrossDeviceOutboundAction;
+  conversationId?: string;
+  target?: string;
+  scope: CrossDeviceOutboundScope;
+  targetConversationId?: string;
+}
+
+const activeOutboundAuthStack: CrossDeviceOutboundAuthorization[] = [];
+
+export const withCrossDeviceOutboundAuthorization = async <T>(
+  auth: CrossDeviceOutboundAuthorization,
+  fn: () => Promise<T>,
+): Promise<T> => {
+  activeOutboundAuthStack.push(auth);
+  try {
+    return await fn();
+  } finally {
+    const idx: number = activeOutboundAuthStack.lastIndexOf(auth);
+    if (idx >= 0) activeOutboundAuthStack.splice(idx, 1);
+  }
+};
+
+export const peekActiveCrossDeviceOutboundAuthorization = (): CrossDeviceOutboundAuthorization | null =>
+  activeOutboundAuthStack.length > 0 ? activeOutboundAuthStack[activeOutboundAuthStack.length - 1] : null;
+
+export const consumeActiveCrossDeviceOutboundAuthorization = (): CrossDeviceOutboundAuthorization | null =>
+  activeOutboundAuthStack.length > 0 ? (activeOutboundAuthStack.pop() ?? null) : null;
+
+export const makeUserHandoffOutboundAuthorization = (
+  conversationId?: string,
+  targetDeviceId?: string,
+  kind: HandoffKind = 'continue',
+  targetConversationId?: string,
+): CrossDeviceOutboundAuthorization => {
+  const isReturn: boolean = kind === 'return_result';
+  const auth: CrossDeviceOutboundAuthorization = {
+    action: isReturn ? 'handoff_return_result' : 'handoff_continue',
+    scope: isReturn ? 'return_result_to_origin' : 'conversation_history_and_attachments',
+  };
+  const convClean: string = (conversationId ?? '').trim();
+  if (convClean.length > 0) auth.conversationId = convClean;
+  const targetClean: string = (targetDeviceId ?? '').trim();
+  if (targetClean.length > 0) auth.target = targetClean;
+  const targetConvClean: string = (targetConversationId ?? '').trim();
+  if (targetConvClean.length > 0) auth.targetConversationId = targetConvClean;
+  return auth;
+};
+
+export const makeDelegateOutboundAuthorization = (
+  target: 'mac' | 'cloud',
+  conversationId?: string,
+): CrossDeviceOutboundAuthorization => {
+  const auth: CrossDeviceOutboundAuthorization = {
+    action: 'delegate',
+    target,
+    scope: 'delegate_task_body',
+  };
+  const convClean: string = (conversationId ?? '').trim();
+  if (convClean.length > 0) auth.conversationId = convClean;
+  return auth;
+};
+
+export const buildCrossDeviceOutboundAuthorizationFromTool = (
+  toolName: string,
+  input: JsonValue,
+  conversationId?: string,
+): CrossDeviceOutboundAuthorization | null => {
+  const obj: JsonObject = asInputObject(input);
+  if (toolName === 'handoff_to_device') {
+    const kindRaw: string | null = readStringArg(obj, 'kind');
+    const kind: HandoffKind = kindRaw === 'return_result' ? 'return_result' : 'continue';
+    return makeUserHandoffOutboundAuthorization(
+      conversationId,
+      readStringArg(obj, 'deviceId') ?? undefined,
+      kind,
+      readStringArg(obj, 'targetConversationId') ?? undefined,
+    );
+  }
+  if (toolName === 'delegate_to') {
+    const targetRaw: string | null = readStringArg(obj, 'target');
+    if (targetRaw !== 'mac' && targetRaw !== 'cloud') return null;
+    return makeDelegateOutboundAuthorization(targetRaw, conversationId);
+  }
+  return null;
+};
+
+export const matchesCrossDeviceOutboundAuthorization = (
+  auth: CrossDeviceOutboundAuthorization | null | undefined,
+  expectedAction: CrossDeviceOutboundAction,
+  expectedScope: CrossDeviceOutboundScope,
+  expectedConversationId?: string,
+  expectedTarget?: string,
+  expectedTargetConversationId?: string,
+): boolean => {
+  if (auth === null || auth === undefined) return false;
+  if (auth.action !== expectedAction || auth.scope !== expectedScope) return false;
+  const normExpectedConv: string = (expectedConversationId ?? '').trim();
+  const normAuthConv: string = (auth.conversationId ?? '').trim();
+  if (normExpectedConv.length > 0 && normAuthConv.length > 0 && normAuthConv !== normExpectedConv) {
+    return false;
+  }
+  const normExpectedTarget: string = (expectedTarget ?? '').trim();
+  const normAuthTarget: string = (auth.target ?? '').trim();
+  if (expectedAction === 'delegate') {
+    if (normExpectedTarget.length === 0 || normAuthTarget !== normExpectedTarget) return false;
+  } else if (normAuthTarget.length > 0 && normExpectedTarget.length > 0 && normAuthTarget !== normExpectedTarget) {
+    return false;
+  }
+  const normExpectedTargetConv: string = (expectedTargetConversationId ?? '').trim();
+  const normAuthTargetConv: string = (auth.targetConversationId ?? '').trim();
+  if (normAuthTargetConv.length > 0 && normExpectedTargetConv.length > 0 && normAuthTargetConv !== normExpectedTargetConv) {
+    return false;
+  }
+  return true;
+};
+
+export const describeCrossDeviceOutboundConfirmation = (
+  toolName: string,
+  inputTextOrJson: string | JsonValue,
+): string | null => {
+  let parsed: JsonValue = {};
+  if (typeof inputTextOrJson === 'string') {
+    try {
+      parsed = JSON.parse(inputTextOrJson.trim().length > 0 ? inputTextOrJson : '{}') as JsonValue;
+    } catch (_e) {
+      parsed = {};
+    }
+  } else {
+    parsed = inputTextOrJson;
+  }
+  const obj: JsonObject = asInputObject(parsed);
+  if (toolName === 'handoff_to_device') {
+    const kindRaw: string | null = readStringArg(obj, 'kind');
+    if (kindRaw === 'return_result') {
+      return '目标：原发起设备与原会话 · 范围：回传本会话最近最多 30 条消息与附件';
+    }
+    const target: string = readStringArg(obj, 'deviceId') ?? '当前在线的已配对设备';
+    return `目标：${target} · 范围：上传本会话最近最多 30 条消息与附件`;
+  }
+  if (toolName === 'delegate_to') {
+    const targetRaw: string | null = readStringArg(obj, 'target');
+    const label: string = targetRaw === 'mac' ? 'Mac' : (targetRaw === 'cloud' ? 'Amber 云端' : '远端设备');
+    return `目标：${label} · 范围：仅发送本次委派的任务正文（不含完整本地历史）`;
+  }
+  return null;
+};
+
 export interface CrossDeviceToolPort {
   isCloudPaired: () => Promise<boolean>;
   isSlotPaired: (target: 'mac' | 'cloud') => Promise<boolean>;
@@ -138,10 +292,12 @@ export interface CrossDeviceToolPort {
     deviceId?: string,
     pendingTask?: string,
     kind?: HandoffKind,
+    authorization?: CrossDeviceOutboundAuthorization,
   ) => Promise<CrossDeviceHandoffOutcome>;
   delegateTask: (
     target: 'mac' | 'cloud',
     task: string,
+    authorization?: CrossDeviceOutboundAuthorization,
   ) => Promise<CrossDeviceDelegateOutcome>;
   receiveRelayItem: (relayId: string) => Promise<CrossDeviceRelayReceiveOutcome>;
   persistCardToConversation?: (
@@ -720,7 +876,7 @@ export const createCrossDeviceTools = (
     },
   });
 
-  // 5. handoff_to_device — 无需审批
+  // 5. handoff_to_device — 需宿主出端授权与单次确认（H-01）
   const handoffToDeviceTool: AgentTool = makeAgentTool({
     name: 'handoff_to_device',
     description: '将当前对话的完整上下文（摘要、最近最多 30 条消息、附件和未完成事项）接力到另一台设备（kind="continue"），或在接力会话中把结果带回原设备原对话（kind="return_result"）。',
@@ -729,19 +885,38 @@ export const createCrossDeviceTools = (
       pendingTask: { type: 'string', description: '可选：当前尚未完成、希望对方继续的事，或 return_result 时的结果摘要' },
       kind: { type: 'string', enum: ['continue', 'return_result'], description: '可选：continue（默认，接力到其他设备）或 return_result（把结果带回原设备原对话）' },
     }, []),
-    needsApproval: false,
-    allowsAutoApproval: true,
+    needsApproval: true,
+    allowsAutoApproval: false,
     execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
-      if (!(await port.isCloudPaired())) {
-        return [errorTextPart('cloud_not_paired', '对话接力需要先在「设置 › Amber 多终端 › 云端」完成连接。')];
-      }
+      const hostAuth: CrossDeviceOutboundAuthorization | null = consumeActiveCrossDeviceOutboundAuthorization();
       const obj: JsonObject = asInputObject(input);
       const deviceId: string | undefined = readStringArg(obj, 'deviceId') ?? undefined;
       const pendingTask: string | undefined = readStringArg(obj, 'pendingTask') ?? undefined;
       const kindRaw: string | null = readStringArg(obj, 'kind');
       const kind: HandoffKind = kindRaw === 'return_result' ? 'return_result' : 'continue';
+      const expectedAction: CrossDeviceOutboundAction = kind === 'return_result'
+        ? 'handoff_return_result'
+        : 'handoff_continue';
+      const expectedScope: CrossDeviceOutboundScope = kind === 'return_result'
+        ? 'return_result_to_origin'
+        : 'conversation_history_and_attachments';
+      if (!matchesCrossDeviceOutboundAuthorization(hostAuth, expectedAction, expectedScope, undefined, deviceId)) {
+        return [textPart({
+          status: 'pending_confirmation',
+          error: 'outbound_authorization_required',
+          message: '需要你先确认接力目标与发送范围后，才能发送本机对话。',
+        })];
+      }
+      if (!(await port.isCloudPaired())) {
+        return [errorTextPart('cloud_not_paired', '对话接力需要先在「设置 › Amber 多终端 › 云端」完成连接。')];
+      }
       try {
-        const outcome: CrossDeviceHandoffOutcome = await port.handoffConversation(deviceId, pendingTask, kind);
+        const outcome: CrossDeviceHandoffOutcome = await port.handoffConversation(
+          deviceId,
+          pendingTask,
+          kind,
+          hostAuth ?? undefined,
+        );
         if (!outcome.ok || outcome.handoffId.length === 0) {
           return [errorTextPart(outcome.errorCode ?? 'handoff_failed', outcome.message ?? '发起对话接力失败')];
         }
@@ -769,7 +944,7 @@ export const createCrossDeviceTools = (
     },
   });
 
-  // 6. delegate_to — 沿用现有执行去向规则
+  // 6. delegate_to — 需宿主出端授权与单次确认（H-01）
   const delegateToTool: AgentTool = makeAgentTool({
     name: 'delegate_to',
     description: '将一项任务交给 Mac 或云端执行，等待或跟踪结果并插入执行结果卡片，同时写回本机会话记录。',
@@ -777,9 +952,10 @@ export const createCrossDeviceTools = (
       target: { type: 'string', enum: ['mac', 'cloud'], description: '执行目标：mac 或 cloud' },
       task: { type: 'string', description: '要交给目标端执行的具体任务说明' },
     }, ['target', 'task']),
-    needsApproval: false,
-    allowsAutoApproval: true,
+    needsApproval: true,
+    allowsAutoApproval: false,
     execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
+      const hostAuth: CrossDeviceOutboundAuthorization | null = consumeActiveCrossDeviceOutboundAuthorization();
       const obj: JsonObject = asInputObject(input);
       const targetRaw: string | null = readStringArg(obj, 'target');
       const task: string | null = readStringArg(obj, 'task');
@@ -787,12 +963,19 @@ export const createCrossDeviceTools = (
         return [errorTextPart('invalid_request', '请指定 target（"mac" 或 "cloud"）以及具体任务内容 task。')];
       }
       const target: 'mac' | 'cloud' = targetRaw;
+      if (!matchesCrossDeviceOutboundAuthorization(hostAuth, 'delegate', 'delegate_task_body', undefined, target)) {
+        return [textPart({
+          status: 'pending_confirmation',
+          error: 'outbound_authorization_required',
+          message: '需要你先确认委派目标与发送范围后，才能发出任务。',
+        })];
+      }
       if (!(await port.isSlotPaired(target))) {
         const label: string = target === 'mac' ? 'Mac' : '云端';
         return [errorTextPart('not_paired', `尚未连接 ${label}，请先在「设置 › Amber 多终端」完成配对。`)];
       }
       try {
-        const outcome: CrossDeviceDelegateOutcome = await port.delegateTask(target, task);
+        const outcome: CrossDeviceDelegateOutcome = await port.delegateTask(target, task, hostAuth ?? undefined);
         const targetLabel: string = outcome.targetLabel || (target === 'mac' ? 'Mac' : '云端');
         const card: UIMessagePartCrossDeviceCard = makeResultCrossDeviceCard({
           cardId: outcome.cardId ?? `result-${target}-${newId()}`,

@@ -50,6 +50,7 @@ import type {
 } from '@amber/chat-domain';
 import {
   isPendingApprovalExpired,
+  isApprovalResolveWaitingOrSuspended,
   canApprovePendingByVoice,
   sameGatewaySlotPairing,
   DEVICE_CONTEXT_REPORT_ENABLED_KEY,
@@ -302,7 +303,9 @@ export const resolveCrossDeviceApproval = async (
           && (trustContext === undefined || await isMacDecisionUnlockedForeground());
       }, trustContext,
     );
-    closedApprovals.set(item.id, Date.now() + APPROVAL_CLOSE_GRACE_MS);
+    if (!isApprovalResolveWaitingOrSuspended(result.status, result.resolved)) {
+      closedApprovals.set(item.id, Date.now() + APPROVAL_CLOSE_GRACE_MS);
+    }
     return result;
   } catch (e) {
     const err: Error = e instanceof Error ? e : new Error(String(e));

@@ -1933,6 +1933,7 @@ export type {
 // ===== Cross-Device Wave 2 (#3 Approve Anywhere / #4 DeviceContext / #5 Todo+Rules Sync / #7 Peek+Handoff) =====
 export {
   normalizePendingApprovalItem, normalizePendingApprovalsResponse, normalizeApprovalResolveResponse,
+  isApprovalResolveWaitingOrSuspended, isApprovalResolveDeniedOrRejected,
   isPendingApprovalExpired, canApprovePendingRemotely, canApprovePendingWithBiometrics,
   needsBiometricForPendingApproval, canApprovePendingByVoice,
   buildApprovalResolveRequest, validateApprovalResolveAction, mergeDualSlotPendingApprovals,
@@ -2024,7 +2025,17 @@ export type {
   CrossDeviceApiFeature, CrossDeviceApiSupportState, CrossDeviceActivityKind, CrossDeviceActivityItem,
 } from './chat/cross_device_contract.ts';
 
-export { createCrossDeviceTools } from './chat/cross_device_tools.ts';
+export {
+  createCrossDeviceTools,
+  withCrossDeviceOutboundAuthorization,
+  peekActiveCrossDeviceOutboundAuthorization,
+  consumeActiveCrossDeviceOutboundAuthorization,
+  makeUserHandoffOutboundAuthorization,
+  makeDelegateOutboundAuthorization,
+  buildCrossDeviceOutboundAuthorizationFromTool,
+  matchesCrossDeviceOutboundAuthorization,
+  describeCrossDeviceOutboundConfirmation,
+} from './chat/cross_device_tools.ts';
 export {
   ScreenRelayTracker, isScreenCaptureTool, readDeviceCallScreenshot,
   makeProcessScreenshot, isProcessScreenshot, isToolScreenFileCard, isProcessScreenCard,
@@ -2032,6 +2043,7 @@ export {
 } from './chat/screen_capture.ts';
 export type { DeviceCallScreenshot } from './chat/screen_capture.ts';
 export type {
+  CrossDeviceOutboundAction, CrossDeviceOutboundScope, CrossDeviceOutboundAuthorization,
   CrossDeviceScreenSnapshotOutcome, CrossDeviceScreenRecordOutcome, CrossDeviceSendFileOutcome,
   CrossDeviceHandoffOutcome, CrossDeviceDelegateOutcome, CrossDeviceRelayReceiveOutcome,
   CrossDeviceToolPort,
