@@ -26,6 +26,7 @@ import app.amber.core.settings.Settings
 import app.amber.core.settings.secret.SecretStore
 import app.amber.core.utils.JsonInstant
 import app.amber.feature.runtime.AgentToolActivityStore
+import app.amber.feature.tools.CrossDeviceOutboundAuthorization
 import app.amber.feature.tools.CrossDeviceToolGateway
 import app.amber.feature.tools.CrossDeviceTools
 import app.amber.feature.tools.SharedScreenDisplay
@@ -345,6 +346,7 @@ class CrossDeviceUnifiedP0Test {
             val context = object : ContextWrapper(null) {
                 override fun getCacheDir(): File = tempDir
             }
+            val convId = Uuid.random()
             val tools = CrossDeviceTools(
                 context = context,
                 gateway = fakeGateway,
@@ -363,7 +365,7 @@ class CrossDeviceUnifiedP0Test {
                     )
                 },
                 nowMs = { 100_000L },
-            ).getTools(conversationId = Uuid.random())
+            ).getTools(conversationId = convId)
 
             assertEquals(
                 setOf(
@@ -430,14 +432,21 @@ class CrossDeviceUnifiedP0Test {
             assertTrue(remoteCard.payload["imageRef"]?.jsonPrimitive?.content.orEmpty().startsWith("file://"))
             assertTrue(remoteSnapOut.any { it is UIMessagePart.Image })
 
-            // 4. handoff_to_device (no approval, returns handoffId + outgoing handoff card)
-            assertFalse(byName.getValue(TOOL_HANDOFF_TO_DEVICE).needsApproval)
-            val handoffOut = byName.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
-                buildJsonObject {
-                    put("deviceId", "mac-studio-1")
-                    put("pendingTask", "继续看编译报错")
-                },
-            )
+            // 4. handoff_to_device (requires host outbound authorization, returns handoffId + outgoing handoff card)
+            assertTrue(byName.getValue(TOOL_HANDOFF_TO_DEVICE).needsApproval)
+            val handoffOut = kotlinx.coroutines.withContext(
+                CrossDeviceOutboundAuthorization.forUserHandoff(
+                    conversationId = convId.toString(),
+                    targetDeviceId = "mac-studio-1",
+                ),
+            ) {
+                byName.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
+                    buildJsonObject {
+                        put("deviceId", "mac-studio-1")
+                        put("pendingTask", "继续看编译报错")
+                    },
+                )
+            }
             val handoffCard = handoffOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
             assertEquals(CrossDeviceUnifiedContract.CARD_KIND_HANDOFF, handoffCard.kind)
             assertEquals("out", handoffCard.payload["direction"]?.jsonPrimitive?.content)
@@ -446,13 +455,21 @@ class CrossDeviceUnifiedP0Test {
             ).jsonObject
             assertEquals("ho-out-1", handoffJson["handoffId"]?.jsonPrimitive?.content)
 
-            // 5. delegate_to (returns execution result + persisted result card)
-            val delegateOut = byName.getValue(TOOL_DELEGATE_TO).execute(
-                buildJsonObject {
-                    put("target", "mac")
-                    put("task", "把桌面截个图")
-                },
-            )
+            // 5. delegate_to (requires host outbound authorization, returns execution result + persisted result card)
+            assertTrue(byName.getValue(TOOL_DELEGATE_TO).needsApproval)
+            val delegateOut = kotlinx.coroutines.withContext(
+                CrossDeviceOutboundAuthorization.forDelegate(
+                    conversationId = convId.toString(),
+                    target = "mac",
+                ),
+            ) {
+                byName.getValue(TOOL_DELEGATE_TO).execute(
+                    buildJsonObject {
+                        put("target", "mac")
+                        put("task", "把桌面截个图")
+                    },
+                )
+            }
             val resultCard = delegateOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
             assertEquals(CrossDeviceUnifiedContract.CARD_KIND_RESULT, resultCard.kind)
             assertEquals("Mac", resultCard.payload["targetLabel"]?.jsonPrimitive?.content)

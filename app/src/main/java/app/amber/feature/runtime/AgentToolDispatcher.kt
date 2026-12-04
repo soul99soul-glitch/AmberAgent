@@ -417,6 +417,7 @@ class AgentToolDispatcher(
                 retrySetting = retrySetting,
                 ledgerContext = ledgerContext,
                 approvalHistory = approvalHistory,
+                permissionContext = permissionContext,
             )
         }
     }
@@ -499,6 +500,7 @@ class AgentToolDispatcher(
         retrySetting: GenerationRetrySetting,
         ledgerContext: ToolLedgerContext? = null,
         approvalHistory: CapabilityPermissionStore? = null,
+        permissionContext: CapabilityPermissionContext? = null,
     ): UIMessagePart.Tool {
         var request = ToolInvocationRequest(
             tool = tool,
@@ -524,15 +526,28 @@ class AgentToolDispatcher(
                 SshApprovalTargetGuard.executionArgs(tool, args)
             }
             logInfo("execute: ${resolved.name} argKeys=${(args as? JsonObject)?.keys.orEmpty()}")
+            val outboundAuth = if (tool.approvalState is ToolApprovalState.Approved) {
+                app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(
+                    toolName = resolved.name,
+                    conversationId = permissionContext?.conversationId,
+                    args = executionArgs,
+                )
+            } else {
+                null
+            }
             val executeNested = suspend {
                 executeResolvedToolWithRetry(
                     tool = tool,
                     toolDef = resolved,
                     retrySetting = retrySetting,
                     execute = {
-                        if (resolved.name == "screen_run_goal" && decision.action == PermissionDecisionAction.ALLOW) {
-                            kotlinx.coroutines.withContext(ApprovedScreenGoal) { resolved.execute(executionArgs) }
-                        } else resolved.execute(executionArgs)
+                        when {
+                            resolved.name == "screen_run_goal" && decision.action == PermissionDecisionAction.ALLOW ->
+                                kotlinx.coroutines.withContext(ApprovedScreenGoal) { resolved.execute(executionArgs) }
+                            outboundAuth != null ->
+                                kotlinx.coroutines.withContext(outboundAuth) { resolved.execute(executionArgs) }
+                            else -> resolved.execute(executionArgs)
+                        }
                     },
                 )
             }

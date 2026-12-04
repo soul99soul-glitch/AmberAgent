@@ -581,6 +581,22 @@ internal fun toolDisplayTitle(
     )
     "screen_screenshot" -> stringResource(R.string.chat_message_tool_screen_screenshot)
     "vlm_task" -> stringResource(R.string.chat_message_tool_vlm_task)
+    app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE -> {
+        val kind = arguments.getStringContent("kind")?.trim()?.lowercase()
+        if (kind == app.amber.feature.macgateway.CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT) {
+            "将结果带回原设备"
+        } else {
+            "接力对话到其他设备"
+        }
+    }
+    app.amber.feature.tools.TOOL_DELEGATE_TO -> {
+        val target = when (arguments.getStringContent("target")?.trim()?.lowercase()) {
+            "mac" -> "Mac"
+            "cloud" -> "云端"
+            else -> "远端"
+        }
+        "委派给 $target 执行"
+    }
     else -> if (toolName.startsWith("mcp__")) {
         stringResource(
             R.string.chat_message_tool_mcp,

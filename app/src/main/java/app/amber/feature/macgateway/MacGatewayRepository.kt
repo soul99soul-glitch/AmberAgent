@@ -1156,7 +1156,9 @@ class MacGatewayRepository(
                 pairingMutex.withLock { target.removeApprovalLocked(source, entry.item.id) }
                 throw missing
             }
-            pairingMutex.withLock { target.removeApprovalLocked(source, entry.item.id) }
+            if (!response.isAwaitingOrSuspended) {
+                pairingMutex.withLock { target.removeApprovalLocked(source, entry.item.id) }
+            }
             response
         }
     }

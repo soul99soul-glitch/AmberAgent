@@ -1,0 +1,369 @@
+package app.amber.feature.macgateway
+
+import android.content.ContextWrapper
+import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.ToolApprovalState
+import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessagePart
+import app.amber.core.model.Conversation
+import app.amber.core.model.MessageNode
+import app.amber.feature.runtime.AgentToolActivityStore
+import app.amber.feature.runtime.PermissionDecisionAction
+import app.amber.feature.runtime.PermissionDecisionResolver
+import app.amber.feature.runtime.ToolInvocationContext
+import app.amber.feature.tools.CrossDeviceOutboundAuthorization
+import app.amber.feature.tools.CrossDeviceToolGateway
+import app.amber.feature.tools.CrossDeviceTools
+import app.amber.feature.tools.TOOL_DELEGATE_TO
+import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
+import app.amber.feature.tools.ToolRegistry
+import app.amber.feature.ui.pages.setting.toApprovalFeedback
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Targeted security hotfix tests for H-01 (outbound handoff/delegate host authorization gate)
+ * and H-02 (client human-readable feedback when cloud suspends or rejects remote L3 approval).
+ */
+class CrossDeviceSecurityHotfixTest {
+
+    private class CountingGateway : CrossDeviceToolGateway {
+        val listDevicesCalls = AtomicInteger(0)
+        val relayUploadCalls = AtomicInteger(0)
+        val handoffUploadCalls = AtomicInteger(0)
+        val delegateCalls = AtomicInteger(0)
+        var lastHandoffRequest: ConversationHandoffCreateRequest? = null
+
+        override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> {
+            listDevicesCalls.incrementAndGet()
+            return listOf(
+                DeviceCapabilitiesSnapshot(
+                    deviceId = "mac-1",
+                    deviceName = "MacBook Pro",
+                    platform = "macos",
+                    live = true,
+                ),
+            )
+        }
+
+        override suspend fun createDeviceCall(targetDeviceId: String, request: DeviceCallCreateRequest) =
+            DeviceCallStatusResponse(callId = "c-1", status = CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED)
+
+        override suspend fun getDeviceCall(callId: String) =
+            DeviceCallStatusResponse(callId = callId, status = CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED)
+
+        override suspend fun screenPeek(request: DeviceScreenPeekRequest) = DeviceScreenPeekResponse()
+
+        override suspend fun createRelayItem(request: RelayItemCreateRequest): RelayItemMeta {
+            relayUploadCalls.incrementAndGet()
+            return RelayItemMeta(
+                id = "rel-${relayUploadCalls.get()}",
+                kind = request.kind,
+                sourceDeviceId = "android-self",
+                sourceDeviceName = "Android",
+                sourcePlatform = "android",
+                mimeType = request.mimeType,
+                filename = request.filename,
+                byteSize = 4,
+                createdAtMs = 1_000L,
+                expiresAtMs = 999_000L,
+            )
+        }
+
+        override suspend fun getRelayItem(relayId: String) = throw UnsupportedOperationException()
+
+        override suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem {
+            handoffUploadCalls.incrementAndGet()
+            lastHandoffRequest = request
+            return ConversationHandoffItem(
+                id = "ho-${handoffUploadCalls.get()}",
+                kind = request.kind ?: CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
+                targetConversationId = request.targetConversationId,
+                sourceDeviceId = "android-self",
+                sourceDeviceName = "Android",
+                sourcePlatform = "android",
+                summary = request.summary,
+                createdAtMs = 1_000L,
+                expiresAtMs = 999_000L,
+            )
+        }
+
+        override suspend fun delegateTask(
+            target: GatewayEndpointRole,
+            conversationId: String,
+            task: String,
+        ): CrossDeviceToolGateway.DelegateOutcome {
+            delegateCalls.incrementAndGet()
+            return CrossDeviceToolGateway.DelegateOutcome(
+                status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+                targetLabel = if (target == GatewayEndpointRole.MAC) "Mac" else "云端",
+                summary = "ok",
+                detailText = "ok",
+            )
+        }
+
+        override fun localDeviceId(): String = "android-self"
+        override fun localDeviceName(): String = "Android"
+        override fun localCapabilities(): List<String> = emptyList()
+    }
+
+    @Test
+    fun `H-01 permission resolver requires confirmation for handoff and delegate across all modes`() {
+        val gateway = CountingGateway()
+        val tools = CrossDeviceTools(
+            context = ContextWrapper(null),
+            gateway = gateway,
+            conversationStore = null,
+            workspaceManager = null,
+            filesManager = null,
+            screenAutomationTools = null,
+            activityStore = AgentToolActivityStore(),
+        ).getTools(Uuid.random())
+        val registry = ToolRegistry.from(tools)
+        val byName = registry.tools().associateBy { it.name }
+        val resolver = PermissionDecisionResolver()
+
+        val handoffTool = UIMessagePart.Tool(
+            toolCallId = "tc-handoff",
+            toolName = TOOL_HANDOFF_TO_DEVICE,
+            input = """{"deviceId":"mac-1","kind":"continue"}""",
+            approvalState = ToolApprovalState.Auto,
+        )
+        val delegateTool = UIMessagePart.Tool(
+            toolCallId = "tc-delegate",
+            toolName = TOOL_DELEGATE_TO,
+            input = """{"target":"cloud","task":"总结这段隐私对话"}""",
+            approvalState = ToolApprovalState.Auto,
+        )
+
+        // Normal local chat with full-auto enabled must still ASK and disclose target + scope
+        val handoffDecision = resolver.resolve(
+            toolDef = byName[TOOL_HANDOFF_TO_DEVICE],
+            tool = handoffTool,
+            autoApproveTools = true,
+            autoApproveHighRiskTools = true,
+            invocationContext = ToolInvocationContext.Normal,
+        )
+        assertEquals(PermissionDecisionAction.ASK, handoffDecision.action)
+        assertTrue(handoffDecision.reason.contains("mac-1"))
+        assertTrue(handoffDecision.reason.contains("范围"))
+
+        val delegateDecision = resolver.resolve(
+            toolDef = byName[TOOL_DELEGATE_TO],
+            tool = delegateTool,
+            autoApproveTools = true,
+            autoApproveHighRiskTools = true,
+            invocationContext = ToolInvocationContext.Normal,
+        )
+        assertEquals(PermissionDecisionAction.ASK, delegateDecision.action)
+        assertTrue(delegateDecision.reason.contains("云端"))
+        assertTrue(delegateDecision.reason.contains("范围"))
+
+        // SubAgent / background without approval also parks at ASK (pending confirmation)
+        val bgDecision = resolver.resolve(
+            toolDef = byName[TOOL_DELEGATE_TO],
+            tool = delegateTool,
+            autoApproveTools = true,
+            autoApproveHighRiskTools = true,
+            invocationContext = ToolInvocationContext.SubAgent,
+        )
+        assertEquals(PermissionDecisionAction.ASK, bgDecision.action)
+    }
+
+    @Test
+    fun `H-01 unauthorized local turn uploads zero bodies and zero attachments while user handoff and origin-bound return succeed`() =
+        runBlocking {
+            val tempDir = Files.createTempDirectory("h01-android-test").toFile()
+            try {
+                val attachmentFile = File(tempDir, "secret.txt").apply { writeText("local-only-secret") }
+                val convId = Uuid.random()
+                val conversation = Conversation(
+                    id = convId,
+                    assistantId = Uuid.random(),
+                    title = "私密本机对话",
+                    messageNodes = listOf(
+                        MessageNode.of(
+                            UIMessage(
+                                role = MessageRole.USER,
+                                parts = listOf(
+                                    UIMessagePart.Text("这是一条本机私密消息"),
+                                    UIMessagePart.Document(
+                                        url = attachmentFile.toURI().toString(),
+                                        fileName = "secret.txt",
+                                        mime = "text/plain",
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                val gateway = CountingGateway()
+                val crossDeviceTools = CrossDeviceTools(
+                    context = ContextWrapper(null),
+                    gateway = gateway,
+                    conversationStore = null,
+                    workspaceManager = null,
+                    filesManager = null,
+                    screenAutomationTools = null,
+                    activityStore = AgentToolActivityStore(),
+                )
+                val toolMap = crossDeviceTools.getTools(convId).associateBy { it.name }
+
+                // 1. Unauthorized handoff tool suggestion -> 0 body uploads, 0 attachment uploads
+                val blockedHandoff = toolMap.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
+                    buildJsonObject { put("deviceId", "mac-1") },
+                )
+                val blockedHandoffJson = MacGatewayJson.parseToJsonElement(
+                    blockedHandoff.filterIsInstance<UIMessagePart.Text>().single().text,
+                ).jsonObject
+                assertEquals("pending_confirmation", blockedHandoffJson["status"]?.jsonPrimitive?.content)
+                assertEquals(0, gateway.handoffUploadCalls.get())
+                assertEquals(0, gateway.relayUploadCalls.get())
+                assertEquals(0, gateway.listDevicesCalls.get())
+
+                // 2. Unauthorized direct sendHandoff -> 0 body uploads, 0 attachment uploads
+                val blockedDirect = crossDeviceTools.sendHandoff(
+                    conversation = conversation,
+                    deviceId = "mac-1",
+                    targetDeviceName = "MacBook Pro",
+                )
+                assertTrue(blockedDirect.none { it is UIMessagePart.CrossDeviceCard })
+                assertEquals(0, gateway.handoffUploadCalls.get())
+                assertEquals(0, gateway.relayUploadCalls.get())
+
+                // 3. Unauthorized delegate_to(cloud) -> 0 delegate calls
+                val blockedDelegate = toolMap.getValue(TOOL_DELEGATE_TO).execute(
+                    buildJsonObject {
+                        put("target", "cloud")
+                        put("task", "把私密对话发到云端")
+                    },
+                )
+                val blockedDelegateJson = MacGatewayJson.parseToJsonElement(
+                    blockedDelegate.filterIsInstance<UIMessagePart.Text>().single().text,
+                ).jsonObject
+                assertEquals("pending_confirmation", blockedDelegateJson["status"]?.jsonPrimitive?.content)
+                assertEquals(0, gateway.delegateCalls.get())
+
+                // 4. User-initiated handoff with explicit host authorization succeeds in one step
+                val userHandoff = crossDeviceTools.sendHandoff(
+                    conversation = conversation,
+                    deviceId = "mac-1",
+                    targetDeviceName = "MacBook Pro",
+                    authorization = CrossDeviceOutboundAuthorization.forUserHandoff(
+                        conversationId = convId.toString(),
+                        targetDeviceId = "mac-1",
+                    ),
+                )
+                assertEquals(1, userHandoff.filterIsInstance<UIMessagePart.CrossDeviceCard>().size)
+                assertEquals(1, gateway.handoffUploadCalls.get())
+
+                // 5. return_result strictly bound to origin device & origin conversation
+                HandoffOriginStore.resetForTest()
+                HandoffOriginStore.record(
+                    context = null,
+                    conversationId = convId.toString(),
+                    pointer = HandoffOriginPointer(
+                        sourceDeviceId = "origin-mac",
+                        sourceDeviceName = "Origin Mac",
+                        sourceConversationId = "origin-conv-42",
+                        createdAtMs = 1_000L,
+                    ),
+                )
+                val mismatchReturn = withContext(
+                    CrossDeviceOutboundAuthorization.forUserHandoff(
+                        conversationId = convId.toString(),
+                        targetDeviceId = "attacker-dev",
+                        kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+                        targetConversationId = "attacker-conv",
+                    ),
+                ) {
+                    toolMap.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
+                        buildJsonObject {
+                            put("kind", "return_result")
+                            put("deviceId", "attacker-dev")
+                            put("targetConversationId", "attacker-conv")
+                        },
+                    )
+                }
+                assertTrue(mismatchReturn.none { it is UIMessagePart.CrossDeviceCard })
+                assertEquals(1, gateway.handoffUploadCalls.get())
+
+                val boundReturn = withContext(
+                    CrossDeviceOutboundAuthorization.forUserHandoff(
+                        conversationId = convId.toString(),
+                        targetDeviceId = null,
+                        kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+                    ),
+                ) {
+                    toolMap.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
+                        buildJsonObject { put("kind", "return_result") },
+                    )
+                }
+                assertEquals(1, boundReturn.filterIsInstance<UIMessagePart.CrossDeviceCard>().size)
+                assertEquals(2, gateway.handoffUploadCalls.get())
+                assertEquals("origin-mac", gateway.lastHandoffRequest?.targetDeviceId)
+                assertEquals("origin-conv-42", gateway.lastHandoffRequest?.targetConversationId)
+            } finally {
+                HandoffOriginStore.resetForTest()
+                tempDir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `H-02 suspended waiting and denied remote L3 approval produce clear non-error human feedback`() {
+        val suspendedResp = ApprovalResolveResponse(
+            resolved = false,
+            id = "ap-l3-1",
+            status = CrossDeviceWave2Contract.STATUS_SUSPENDED,
+        )
+        assertTrue(suspendedResp.isAwaitingOrSuspended)
+        val suspendedFb = suspendedResp.toApprovalFeedback()
+        assertFalse(suspendedFb.isError)
+        assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_PENDING, suspendedFb.cardStatus)
+        assertTrue(suspendedFb.message.contains("原设备"))
+        assertTrue(suspendedFb.message.contains("等待") || suspendedFb.message.contains("暂挂"))
+
+        val deniedResp = ApprovalResolveResponse(
+            resolved = true,
+            id = "ap-l3-2",
+            status = CrossDeviceWave2Contract.STATUS_DENIED,
+        )
+        assertTrue(deniedResp.isDeniedOrRejected)
+        val deniedFb = deniedResp.toApprovalFeedback()
+        assertFalse(deniedFb.isError)
+        assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_FAILED, deniedFb.cardStatus)
+        assertTrue(deniedFb.message.contains("拒绝"))
+
+        val forbiddenSuspended = MacGatewayException.Forbidden(
+            code = "remote_l3_approval_suspended",
+            requiresLocalApproval = true,
+            riskLevel = "L3",
+        ).toApprovalFeedback()
+        assertFalse(forbiddenSuspended.isError)
+        assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_PENDING, forbiddenSuspended.cardStatus)
+        assertTrue(forbiddenSuspended.message.contains("暂挂"))
+        assertTrue(forbiddenSuspended.message.contains("原设备"))
+
+        val biometricWaiting = MacGatewayException.Forbidden(
+            code = "foreground_biometric_required",
+            requiresLocalApproval = true,
+            riskLevel = "L3",
+        ).toApprovalFeedback()
+        assertFalse(biometricWaiting.isError)
+        assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_PENDING, biometricWaiting.cardStatus)
+        assertTrue(biometricWaiting.message.contains("等待"))
+    }
+}

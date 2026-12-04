@@ -121,6 +121,7 @@ import app.amber.feature.ui.context.LocalToaster
 import app.amber.feature.ui.context.Navigator
 import app.amber.feature.ui.hooks.ChatInputState
 import app.amber.feature.ui.pages.setting.describe
+import app.amber.feature.ui.pages.setting.toApprovalFeedback
 import app.amber.feature.ui.pages.setting.verifyGatewayApproval
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
@@ -1311,25 +1312,25 @@ internal fun ChatPageScaffold(
                                 { host.verifyGatewayApproval(entry.item.riskLevel, entry.item.toolName) }
                             },
                         )
-                        val nextStatus = when (response.status) {
-                            CrossDeviceWave2Contract.STATUS_APPROVED,
-                            CrossDeviceWave2Contract.STATUS_ANSWERED,
-                            CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED,
-                            -> app.amber.feature.macgateway.CrossDeviceUnifiedContract.CARD_STATUS_DONE
-                            else -> app.amber.feature.macgateway.CrossDeviceUnifiedContract.CARD_STATUS_FAILED
+                        val fb = response.toApprovalFeedback()
+                        if (fb.cardStatus != card.status) {
+                            conversationStore.upsertCrossDeviceCard(conversation.id, card.copy(status = fb.cardStatus))
                         }
-                        conversationStore.upsertCrossDeviceCard(conversation.id, card.copy(status = nextStatus))
-                        val msg = when (response.status) {
-                            CrossDeviceWave2Contract.STATUS_APPROVED -> "已批准操作"
-                            CrossDeviceWave2Contract.STATUS_ANSWERED -> "已提交你的回答"
-                            CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED -> "这项确认已在其他设备处理"
-                            else -> "已拒绝该操作"
-                        }
-                        toaster.show(msg)
+                        toaster.show(
+                            fb.message,
+                            type = if (fb.isError) ToastType.Error else ToastType.Info,
+                        )
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
-                        toaster.show(error.describe(context), type = ToastType.Error)
+                        val fb = error.toApprovalFeedback(context)
+                        if (fb.cardStatus != card.status) {
+                            conversationStore.upsertCrossDeviceCard(conversation.id, card.copy(status = fb.cardStatus))
+                        }
+                        toaster.show(
+                            fb.message,
+                            type = if (fb.isError) ToastType.Error else ToastType.Info,
+                        )
                     }
                 }
             },
@@ -1670,6 +1671,12 @@ internal fun ChatPageScaffold(
                                             dialogueRole = dialogueRole,
                                             kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
                                             targetConversationId = origin.sourceConversationId,
+                                            authorization = app.amber.feature.tools.CrossDeviceOutboundAuthorization.forUserHandoff(
+                                                conversationId = source.id.toString(),
+                                                targetDeviceId = origin.sourceDeviceId,
+                                                kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+                                                targetConversationId = origin.sourceConversationId,
+                                            ),
                                         ).filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
                                         conversationStore.upsertCrossDeviceCard(source.id, card)
                                         app.amber.feature.macgateway.HandoffOriginStore.clear(context, source.id.toString())
@@ -1700,17 +1707,19 @@ internal fun ChatPageScaffold(
                                                 { host.verifyGatewayApproval(entry.item.riskLevel, entry.item.toolName) }
                                             },
                                         )
-                                        val msg = when (response.status) {
-                                            CrossDeviceWave2Contract.STATUS_APPROVED -> "已批准跨端操作"
-                                            CrossDeviceWave2Contract.STATUS_ANSWERED -> "已提交你的回答"
-                                            CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED -> "这项确认已在其他设备处理"
-                                            else -> "已拒绝该操作"
-                                        }
-                                        toaster.show(msg)
+                                        val fb = response.toApprovalFeedback()
+                                        toaster.show(
+                                            fb.message,
+                                            type = if (fb.isError) ToastType.Error else ToastType.Info,
+                                        )
                                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                                         throw cancelled
                                     } catch (error: Exception) {
-                                        toaster.show(error.describe(context), type = ToastType.Error)
+                                        val fb = error.toApprovalFeedback(context)
+                                        toaster.show(
+                                            fb.message,
+                                            type = if (fb.isError) ToastType.Error else ToastType.Info,
+                                        )
                                     } finally {
                                         wave2OverlayBusy = false
                                     }
@@ -2226,6 +2235,10 @@ internal fun ChatPageScaffold(
                                     deviceId = singleTarget?.deviceId,
                                     targetDeviceName = singleTarget?.deviceName,
                                     dialogueRole = dialogueRole,
+                                    authorization = app.amber.feature.tools.CrossDeviceOutboundAuthorization.forUserHandoff(
+                                        conversationId = source.id.toString(),
+                                        targetDeviceId = singleTarget?.deviceId,
+                                    ),
                                 ).filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
                                 conversationStore.upsertCrossDeviceCard(source.id, card)
                                 val label = singleTarget?.deviceName?.takeIf { it.isNotBlank() } ?: "其他设备"
@@ -2263,6 +2276,10 @@ internal fun ChatPageScaffold(
                                                 deviceId = dev.deviceId,
                                                 targetDeviceName = label,
                                                 dialogueRole = dialogueRole,
+                                                authorization = app.amber.feature.tools.CrossDeviceOutboundAuthorization.forUserHandoff(
+                                                    conversationId = source.id.toString(),
+                                                    targetDeviceId = dev.deviceId,
+                                                ),
                                             ).filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
                                             conversationStore.upsertCrossDeviceCard(source.id, card)
                                             toaster.show("已发往$label，可在对方设备继续")

@@ -11,6 +11,7 @@ import app.amber.feature.runtime.AgentToolActivityStore
 import app.amber.feature.runtime.PermissionDecisionAction
 import app.amber.feature.runtime.PermissionDecisionResolver
 import app.amber.feature.runtime.ToolInvocationContext
+import app.amber.feature.tools.CrossDeviceOutboundAuthorization
 import app.amber.feature.tools.CrossDeviceToolGateway
 import app.amber.feature.tools.CrossDeviceTools
 import app.amber.feature.tools.TOOL_DEVICE_CALL
@@ -992,7 +993,16 @@ class CrossDevicePhase2Test {
         assertEquals(listOf("file:///tmp/vd-poster.jpg"), CrossDeviceCardContextTransformer.extractImageRefs(videoCard))
 
         // §1: handoff_to_device(kind="return_result") auto-resolves origin device & conversation
-        val retParts = toolMap[TOOL_HANDOFF_TO_DEVICE]!!.execute(buildJsonObject { put("kind", "return_result") })
+        val retParts = kotlinx.coroutines.withContext(
+            CrossDeviceOutboundAuthorization.forUserHandoff(
+                conversationId = convId.toString(),
+                targetDeviceId = "dev-mac",
+                kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+                targetConversationId = "orig-conv-1",
+            ),
+        ) {
+            toolMap[TOOL_HANDOFF_TO_DEVICE]!!.execute(buildJsonObject { put("kind", "return_result") })
+        }
         val retCard = retParts.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
         assertEquals("已将结果带回 MacBook Pro", retCard.title)
         assertEquals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, capturedHandoff.get()?.kind)

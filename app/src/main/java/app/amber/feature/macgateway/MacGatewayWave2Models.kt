@@ -17,8 +17,15 @@ object CrossDeviceWave2Contract {
     const val DECISION_ANSWER = "answer"
     const val STATUS_APPROVED = "approved"
     const val STATUS_DENIED = "denied"
+    const val STATUS_REJECTED = "rejected"
     const val STATUS_ANSWERED = "answered"
     const val STATUS_ALREADY_RESOLVED = "already_resolved"
+    const val STATUS_PENDING = "pending"
+    const val STATUS_WAITING = "waiting"
+    const val STATUS_SUSPENDED = "suspended"
+    const val STATUS_AWAITING_LOCAL_APPROVAL = "awaiting_local_approval"
+    const val STATUS_LOCAL_APPROVAL_REQUIRED = "local_approval_required"
+    const val STATUS_EXPIRED = "expired"
 
     // #4 DeviceContextSnapshot
     const val FOREGROUND_ACTIVE = "active"
@@ -153,7 +160,36 @@ data class ApprovalResolveResponse(
     val resolved: Boolean,
     val id: String,
     val status: String,
-)
+) {
+    val normalizedStatus: String
+        get() = status.trim().lowercase()
+
+    val isAwaitingOrSuspended: Boolean
+        get() = normalizedStatus in setOf(
+            CrossDeviceWave2Contract.STATUS_PENDING,
+            CrossDeviceWave2Contract.STATUS_WAITING,
+            CrossDeviceWave2Contract.STATUS_SUSPENDED,
+            CrossDeviceWave2Contract.STATUS_AWAITING_LOCAL_APPROVAL,
+            CrossDeviceWave2Contract.STATUS_LOCAL_APPROVAL_REQUIRED,
+            "deferred",
+            "remote_l3_suspended",
+            "remote_l3_approval_suspended",
+            "remote_approval_suspended",
+        ) || (!resolved && normalizedStatus !in setOf(
+            CrossDeviceWave2Contract.STATUS_APPROVED,
+            CrossDeviceWave2Contract.STATUS_DENIED,
+            CrossDeviceWave2Contract.STATUS_REJECTED,
+            CrossDeviceWave2Contract.STATUS_ANSWERED,
+            CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED,
+            CrossDeviceWave2Contract.STATUS_EXPIRED,
+        ))
+
+    val isDeniedOrRejected: Boolean
+        get() = normalizedStatus in setOf(
+            CrossDeviceWave2Contract.STATUS_DENIED,
+            CrossDeviceWave2Contract.STATUS_REJECTED,
+        )
+}
 
 data class CrossDeviceApprovalEntry(
     val slotRole: GatewayEndpointRole,

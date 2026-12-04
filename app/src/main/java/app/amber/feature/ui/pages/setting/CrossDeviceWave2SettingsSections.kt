@@ -113,16 +113,13 @@ internal fun CrossDeviceApprovalsSettingsSection(
                                     reason = if (decision == CrossDeviceWave2Contract.DECISION_DENY) "用户在手机上拒绝" else null,
                                     verifyForeground = activity?.let { host -> { host.verifyGatewayApproval(item.riskLevel, item.toolName) } },
                                 )
-                                feedback = when (response.status) {
-                                    CrossDeviceWave2Contract.STATUS_APPROVED -> "已批准操作" to false
-                                    CrossDeviceWave2Contract.STATUS_ANSWERED -> "已提交你的回答" to false
-                                    CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED -> "这项确认已在其他设备处理" to false
-                                    else -> "已拒绝操作" to false
-                                }
+                                val fb = response.toApprovalFeedback()
+                                feedback = fb.message to fb.isError
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (error: Exception) {
-                                feedback = error.describe(context) to true
+                                val fb = error.toApprovalFeedback(context)
+                                feedback = fb.message to fb.isError
                             } finally {
                                 busy = false
                             }

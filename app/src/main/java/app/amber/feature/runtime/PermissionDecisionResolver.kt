@@ -339,7 +339,9 @@ class PermissionDecisionResolver(
             app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT,
             app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD,
             app.amber.feature.tools.TOOL_DEVICE_SEND_FILE,
-            app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE -> true
+            app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE,
+            app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE,
+            app.amber.feature.tools.TOOL_DELEGATE_TO -> true
             app.amber.feature.tools.TOOL_DEVICE_CALL -> ((tool.inputAsJson() as? JsonObject)?.get("tool") as? JsonPrimitive)
                 ?.contentOrNull?.trim() in setOf(
                 app.amber.feature.macgateway.DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
@@ -349,7 +351,11 @@ class PermissionDecisionResolver(
             else -> false
         }
         if (crossDeviceApproval) {
-            return decision(PermissionDecisionAction.ASK, localized.mandatoryApproval, "cross_device_approval", policy)
+            val reason = app.amber.feature.tools.describeCrossDeviceOutboundConfirmation(
+                toolName = tool.toolName,
+                args = tool.inputAsJson(),
+            ) ?: localized.mandatoryApproval
+            return decision(PermissionDecisionAction.ASK, reason, "cross_device_approval", policy)
         }
         // This switch is itself explicit consent for unattended execution;
         // it must not silently depend on the separate regular-tool switch.

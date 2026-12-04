@@ -220,7 +220,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 onApprove = { onToolApproval?.invoke(tool.toolCallId, true, "") },
                 actionsEnabled = onToolApproval != null,
                 approveEnabled = sshCanApprove,
-                notice = jevApprovalNotice(tool),
+                notice = app.amber.feature.tools.describeCrossDeviceOutboundConfirmation(tool.toolName, arguments)
+                    ?: jevApprovalNotice(tool),
                 riskBanner = a11yNotice,
                 highRisk = a11yNotice != null,
                 extraContent = sshExtraContent ?: a11yExtraContent,

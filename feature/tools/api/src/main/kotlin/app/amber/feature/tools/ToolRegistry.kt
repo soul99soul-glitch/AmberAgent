@@ -201,7 +201,9 @@ class ToolRegistry private constructor(
             val riskProfile = riskProfile()
             val risk = riskProfile.risk
             val mandatoryApprovalEffective = mandatoryApproval ||
-                name in ACCESSIBILITY_L3_ACTION_TOOLS
+                name in ACCESSIBILITY_L3_ACTION_TOOLS ||
+                name == "handoff_to_device" ||
+                name == "delegate_to"
             val effectiveNeedsApproval = mandatoryApprovalEffective ||
                 needsApproval ||
                 (mutates && name !in APPROVAL_FREE_MUTATION_TOOLS) ||
@@ -343,7 +345,9 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     var risk = baseRisk
     var riskExplicit = baseRiskProfile.explicit
     var mandatoryApprovalEffective = mandatoryApproval ||
-        name in ACCESSIBILITY_L3_ACTION_TOOLS
+        name in ACCESSIBILITY_L3_ACTION_TOOLS ||
+        name == "handoff_to_device" ||
+        name == "delegate_to"
     val externalMcpCall = isExternalMcpCall()
     var needsApproval = mandatoryApprovalEffective || externalMcpCall ||
         needsApproval ||
@@ -390,6 +394,16 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
             risk = if (consumesItem) ToolRisk.High else ToolRisk.Normal
             needsApproval = consumesItem
             autoApprovable = !consumesItem
+        }
+
+        "handoff_to_device", "delegate_to" -> {
+            mutates = true
+            risk = ToolRisk.Sensitive
+            riskExplicit = true
+            mandatoryApprovalEffective = true
+            needsApproval = true
+            autoApprovable = false
+            concurrencySafe = false
         }
 
         "memory_tool" -> {
