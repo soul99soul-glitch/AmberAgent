@@ -473,5 +473,8 @@ export const describeCloudConfigErrorCode = (status: number, code: string): stri
   if (code === 'import_key_changed') {
     return '云端导入公钥与已固定的不一致：可能是服务端重装或网络被劫持。确认 Mac 状态后重新信任再继续';
   }
-  return code || `HTTP ${status}`;
+  if (code) return code;
+  if (status >= 500) return '云端服务暂时不可用，请稍后重试';
+  if (status === 429) return '请求过于频繁，请稍后再试';
+  return '云端请求未能完成，请稍后重试';
 };

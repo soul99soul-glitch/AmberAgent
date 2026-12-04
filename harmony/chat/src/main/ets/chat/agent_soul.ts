@@ -178,7 +178,7 @@ export const normalizeAgentSoulAvatarPresetId = (raw: string): string => {
 };
 
 // 两处人设表单都会回传未改字段，仅规范化实际修改的内容。
-const changedInput = (input: string | undefined, current: string, normalize: (raw: string) => string): string =>
+const changedInput = (input: string | null | undefined, current: string, normalize: (raw: string) => string): string =>
   typeof input === 'string' && input !== current ? normalize(input) : current;
 
 export const computeIsAgentSoulDefault = (
@@ -588,7 +588,9 @@ export class AgentSoulStore {
       nextDisplayName, nextTagline, nextSoulMarkdown, nextUserAddressing, nextAvatarPresetId,
     );
     const nowMs: number = patch.nowMs !== undefined ? Math.max(0, Math.floor(patch.nowMs)) : Date.now();
-    const nextSource: string = patch.source.trim().length > 0 ? patch.source.trim() : 'harmony_ui';
+    const nextSource: string = typeof patch.source === 'string' && patch.source.trim().length > 0
+      ? patch.source.trim()
+      : 'harmony_ui';
     const nextHistory: AgentSoulHistoryEntry[] = pushCurrentToHistory(current.history, current, nextContent);
     const next: AgentSoulState = {
       revision: current.revision,
