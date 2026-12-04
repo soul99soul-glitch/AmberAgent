@@ -42,18 +42,24 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -735,6 +741,95 @@ class CrossDeviceUnifiedP0Test {
             assertEquals(DeviceToolContract.STATUS_OK, result.status)
         }
         assertEquals(listOf("iphone-requester"), uploads.map { it.targetDeviceId })
+        val upload = uploads.single()
+        assertEquals(RelayContract.TOOL_SCREEN_FILENAME, upload.filename)
+        assertTrue(RelayContract.isToolScreenImage(upload.kind, upload.mimeType, upload.filename))
+        assertFalse(RelayContract.isToolScreenImage(upload.kind, upload.mimeType, "virtual-screen.jpg"))
+    }
+
+    @Test
+    fun legacyRelayIdIsReadOnlyFromScreenCallReceipts() {
+        val receipt = CrossDeviceCallReceipt(
+            tool = DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN,
+            result = buildJsonObject {
+                put("screenshot", buildJsonObject { put("relayId", "old-frame") })
+            },
+        )
+        assertEquals("old-frame", receipt.screenRelayId())
+        assertNull(receipt.copy(tool = DeviceToolContract.TOOL_MEDIA_READ).screenRelayId())
+        assertTrue(RelayContract.isToolScreenImage("image", "image/jpeg", null, "amber:tool-screen-capture"))
+    }
+
+    @Test
+    fun relayInboxKeepsOrdinaryImagesWhileLegacyPeekIsFinishing() = runBlocking {
+        val tempDir = Files.createTempDirectory("xdev-screen-inbox").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val workers = Executors.newCachedThreadPool()
+        val peekStarted = CompletableDeferred<Unit>()
+        val finishPeek = CountDownLatch(1)
+        val ordinary = RelayItemMeta(
+            id = "user-image", kind = RelayContract.KIND_IMAGE, mimeType = "image/jpeg",
+            sourceDeviceId = "xiaomi", targetDeviceId = "android-1", filename = "virtual-screen.jpg",
+        )
+        val relays = listOf(
+            ordinary,
+            ordinary.copy(id = "unnamed-image", filename = null),
+            ordinary.copy(id = "marked-shot", filename = RelayContract.TOOL_SCREEN_FILENAME),
+            ordinary.copy(id = "peek-shot", filename = null),
+        )
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = workers
+        server.createContext("/") { exchange ->
+            val (status, body) = when (exchange.requestURI.path) {
+                "/v1/pair" -> 200 to """{"deviceId":"android-1","token":"tok","gatewayId":"cloud","gatewayName":"Cloud"}"""
+                "/v1/status" -> 200 to """{"gateway":{"id":"cloud","name":"Cloud"},"device":{"id":"android-1","name":"Android"},"sessions":[]}"""
+                "/v2/devices/screen-peek" -> {
+                    peekStarted.complete(Unit)
+                    if (finishPeek.await(10, TimeUnit.SECONDS)) 200 to """{"status":"ok","relayId":"peek-shot"}"""
+                    else 504 to "{}"
+                }
+                "/v2/cross-device/inbox" -> 200 to wireJson.encodeToString(CrossDeviceInboxResponse(relayItems = relays))
+                "/v2/relay/items" -> 200 to wireJson.encodeToString(RelayItemListResponse(items = relays))
+                else -> 404 to "{}"
+            }
+            val bytes = body.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val repo = MacGatewayRepository(
+                context = ContextWrapper(null),
+                appScope = scope,
+                secretStore = SecretStore(InMemorySecretBackend(), NoopSecretCipher()),
+                dataStore = PreferenceDataStoreFactory.create(scope = scope) { File(tempDir, "prefs.preferences_pb") },
+                clientFactory = { conn, token ->
+                    MacGatewayClient(conn.addrs, conn.port, conn.fingerprint, token, scheme = "http", endpointRole = conn.role)
+                },
+            )
+            repo.pair(MacGatewayPairingPayload(
+                v = 1, id = "cloud", name = "Cloud", addrs = listOf("127.0.0.1"),
+                port = server.address.port, fp = "fp", s = "sec", role = GatewayEndpointRole.CLOUD,
+            ))
+            val peek = async { repo.screenPeek(DeviceScreenPeekRequest(deviceId = "xiaomi")) }
+            try {
+                withTimeout(5_000L) { peekStarted.await() }
+                repo.pollCrossDeviceInbox()
+                assertEquals(listOf("user-image"), repo.incomingRelayItems.value.map { it.id })
+                assertEquals(listOf("user-image"), repo.listRelayItems().items.map { it.id })
+            } finally {
+                finishPeek.countDown()
+            }
+            assertEquals("peek-shot", peek.await().relayId)
+            assertEquals(setOf("user-image", "unnamed-image"), repo.incomingRelayItems.value.map { it.id }.toSet())
+            assertTrue(repo.isToolScreenRelay("peek-shot", "image", "image/jpeg", null, null))
+        } finally {
+            scope.cancel()
+            server.stop(0)
+            workers.shutdownNow()
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test

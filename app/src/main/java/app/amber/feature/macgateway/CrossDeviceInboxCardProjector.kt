@@ -237,7 +237,11 @@ object CrossDeviceInboxCardProjector {
             )
         }
         relayItems
-            .filter { it.kind != RelayContract.KIND_CLIPBOARD }
+            .filterNot {
+                it.kind == RelayContract.KIND_CLIPBOARD ||
+                    RelayContract.isToolScreenImage(it.kind, it.mimeType, it.filename, it.textPreview)
+            }
+            .distinctBy { it.id }
             .forEach { item ->
                 conversationStore.upsertCrossDeviceCard(
                     conversationId = conversationId,

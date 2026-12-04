@@ -7,6 +7,8 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.dialogueHostSource
 import app.amber.core.model.MessageNode
+import app.amber.feature.macgateway.CrossDeviceUnifiedContract
+import app.amber.feature.macgateway.RelayContract
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -101,6 +103,28 @@ internal fun UIMessagePart.Image.isProcessScreenshotMetadata(): Boolean {
     return kind in PROCESS_SCREENSHOT_SOURCE_KINDS
 }
 
+internal fun UIMessagePart.CrossDeviceCard.isRelayScreenCard(): Boolean =
+    kind.equals(CrossDeviceUnifiedContract.CARD_KIND_SCREEN, ignoreCase = true) &&
+        (cardId.startsWith("screen:relay:") || cardId.startsWith("file:in:"))
+
+private fun UIMessagePart.CrossDeviceCard.isRelayScreenshotMirror(screenRelayIds: Set<String>): Boolean {
+    val imageName = payload.jsonString("name") ?: title
+    val relayId = when {
+        cardId.startsWith("screen:relay:") -> cardId.removePrefix("screen:relay:")
+        cardId.startsWith("file:in:") -> cardId.removePrefix("file:in:")
+        cardId.startsWith("file:relay:") -> cardId.removePrefix("file:relay:")
+        kind.equals(CrossDeviceUnifiedContract.CARD_KIND_FILE, ignoreCase = true) &&
+            !cardId.startsWith("file:out:") && payload.jsonString("targetDeviceId") == null ->
+            payload.jsonString("relayId") ?: cardId.removePrefix("file:")
+        else -> return false
+    }
+    return relayId in screenRelayIds ||
+        RelayContract.isToolScreenImage(RelayContract.KIND_IMAGE, payload.jsonString("mimeType").orEmpty(), imageName)
+}
+
+private fun UIMessagePart.Image.relayId(): String? =
+    metadata?.jsonString("relay_id") ?: metadata?.jsonString("relayId")
+
 internal fun isScreenCaptureFilenameOrPath(raw: String?): Boolean {
     val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return false
     if (SCREEN_PROCESS_DIR_REGEX.containsMatchIn(value)) return true
@@ -114,21 +138,22 @@ internal fun isScreenCaptureFilenameOrPath(raw: String?): Boolean {
 internal fun nodeMayContainProcessScreenshot(node: MessageNode?): Boolean {
     val message = node?.currentMessage ?: return false
     if (message.role != MessageRole.ASSISTANT) return false
-    if (!message.virtualScreenRunId.isNullOrBlank()) {
-        return message.parts.any { part ->
-            part is UIMessagePart.Image ||
-                (part is UIMessagePart.Tool && part.output.any { it is UIMessagePart.Image })
-        }
-    }
     return message.parts.any { part ->
         when (part) {
             is UIMessagePart.Image -> part.url.isNotBlank() && (
-                part.isProcessScreenshotMetadata() ||
+                !message.virtualScreenRunId.isNullOrBlank() ||
+                    part.relayId() != null ||
+                    part.isProcessScreenshotMetadata() ||
                     isScreenCaptureFilenameOrPath(part.metadata?.jsonString("name")) ||
                     isScreenCaptureFilenameOrPath(part.url)
                 )
-            is UIMessagePart.Tool -> part.toolName in setOf("send_to_chat", "device_call", "relay_receive_item") &&
-                part.output.any { it is UIMessagePart.Image }
+            is UIMessagePart.CrossDeviceCard -> part.kind == CrossDeviceUnifiedContract.CARD_KIND_SCREEN ||
+                part.kind == CrossDeviceUnifiedContract.CARD_KIND_FILE
+            is UIMessagePart.Tool ->
+                part.output.any { it is UIMessagePart.CrossDeviceCard && it.kind == CrossDeviceUnifiedContract.CARD_KIND_SCREEN } ||
+                    (part.toolName in setOf("device_call", "relay_receive_item") && part.isExecuted) ||
+                    ((part.toolName == "send_to_chat" || !message.virtualScreenRunId.isNullOrBlank()) &&
+                        part.output.any { it is UIMessagePart.Image })
             else -> false
         }
     }
@@ -179,6 +204,18 @@ internal fun buildProcessScreenshotTimelineProjection(
 
     var activeScreenRunId: String? = null
     val relayIdToRunKey = HashMap<String, String>()
+    val screenCardRelayIds = HashSet<String>()
+    val screenCardImageRefs = HashSet<String>()
+
+    fun indexScreenCard(part: UIMessagePart) {
+        if (part is UIMessagePart.CrossDeviceCard &&
+            part.kind.equals(CrossDeviceUnifiedContract.CARD_KIND_SCREEN, ignoreCase = true) && !part.isRelayScreenCard()
+        ) {
+            val imageRef = part.payload.jsonString("imageRef") ?: return
+            screenCardImageRefs.add(imageRef)
+            part.payload.jsonString("relayId")?.let(screenCardRelayIds::add)
+        }
+    }
 
     nodes.forEachIndexed { msgIndex, node ->
         val message = node.currentMessage
@@ -194,8 +231,10 @@ internal fun buildProcessScreenshotTimelineProjection(
         }
 
         message.parts.forEachIndexed { partIndex, part ->
+            indexScreenCard(part)
             when (part) {
                 is UIMessagePart.Tool -> {
+                    part.output.forEach(::indexScreenCard)
                     when (part.toolName) {
                         "screen_open_app", "screen_screenshot" -> {
                             val outObj = part.outputJsonObjectOrNull()
@@ -234,20 +273,6 @@ internal fun buildProcessScreenshotTimelineProjection(
                                 }
                             }
                         }
-                        "relay_receive_item" -> {
-                            if (part.isEligibleMediaTool()) {
-                                collectRelayReceiveProcessScreenshots(
-                                    msgIndex = msgIndex,
-                                    partIndex = partIndex,
-                                    message = message,
-                                    tool = part,
-                                    activeScreenRunId = activeScreenRunId,
-                                    relayIdToRunKey = relayIdToRunKey,
-                                    groupsByRunKey = groupsByRunKey,
-                                    perMessage = perMessage,
-                                )
-                            }
-                        }
                     }
                 }
 
@@ -263,8 +288,7 @@ internal fun buildProcessScreenshotTimelineProjection(
                         }
                         val caption = part.metadata?.jsonString("caption")
                             ?: part.metadata?.jsonString("title")
-                        val relayId = part.metadata?.jsonString("relay_id")
-                            ?: part.metadata?.jsonString("relayId")
+                        val relayId = part.relayId()
                         val acc = groupsByRunKey.getOrPut(runKey) {
                             val msgAcc = perMessage.getOrPut(msgIndex) { MessagePartAccumulation() }
                             msgAcc.anchorRunKeysByPart.getOrPut(partIndex) { mutableListOf() }.add(runKey)
@@ -290,10 +314,44 @@ internal fun buildProcessScreenshotTimelineProjection(
         }
     }
 
-    if (groupsByRunKey.isEmpty()) return ProcessScreenshotTimelineProjection.Empty
+    val screenRelayIds = HashSet(screenCardRelayIds)
+    screenRelayIds.addAll(relayIdToRunKey.keys)
+    groupsByRunKey.values.forEach { group -> group.items.mapNotNullTo(screenRelayIds) { it.relayId } }
+    val seenRelayIds = HashSet(screenCardRelayIds)
 
-    val builtGroups = groupsByRunKey.mapValues { (_, acc) ->
-        ProcessScreenshotGroup(runKey = acc.runKey, items = acc.items.toList())
+    // An inbox card or receive tool can precede the device call that identifies its relay.
+    nodes.forEachIndexed { msgIndex, node ->
+        val message = node.currentMessage
+        if (message.role != MessageRole.ASSISTANT) return@forEachIndexed
+        message.parts.forEachIndexed { partIndex, part ->
+            when {
+                part is UIMessagePart.Tool && part.toolName == "relay_receive_item" && part.isEligibleMediaTool() -> {
+                    collectRelayReceiveProcessScreenshots(
+                        msgIndex, partIndex, message, part, screenRelayIds, relayIdToRunKey, groupsByRunKey, perMessage,
+                    )
+                }
+                (part is UIMessagePart.CrossDeviceCard && part.isRelayScreenshotMirror(screenRelayIds)) ||
+                    (part is UIMessagePart.Image &&
+                        (part.relayId() in screenCardRelayIds || part.url in screenCardImageRefs)) -> {
+                    perMessage.getOrPut(msgIndex, ::MessagePartAccumulation).absorbedParts.add(partIndex)
+                }
+            }
+        }
+    }
+    if (perMessage.isEmpty()) return ProcessScreenshotTimelineProjection.Empty
+
+    val builtGroups = buildMap {
+        groupsByRunKey.forEach { (runKey, acc) ->
+            val images = acc.items.filter { item ->
+                if (item.url in screenCardImageRefs) return@filter false
+                val relayId = item.relayId ?: return@filter true
+                val deviceCallGroup = relayIdToRunKey[relayId]?.let(groupsByRunKey::get)
+                val mirrorsDeviceCall = deviceCallGroup != null && deviceCallGroup.runKey != runKey &&
+                    deviceCallGroup.items.any { it.relayId == relayId }
+                !mirrorsDeviceCall && seenRelayIds.add(relayId)
+            }
+            if (images.isNotEmpty()) put(runKey, ProcessScreenshotGroup(runKey, images))
+        }
     }
 
     val messagePolicies = HashMap<Int, MessageProcessScreenshotPolicy>()
@@ -318,7 +376,7 @@ internal fun buildProcessScreenshotTimelineProjection(
             } else {
                 omittedMessageIndices.add(msgIndex)
                 val anchorMsgIndex = msgAcc.touchedRunKeys.firstNotNullOfOrNull { key ->
-                    groupsByRunKey[key]?.anchorMessageIndex
+                    groupsByRunKey[key]?.anchorMessageIndex?.takeIf { key in builtGroups }
                 }
                 if (anchorMsgIndex != null) {
                     absorbedToAnchorMessageIndex[msgIndex] = anchorMsgIndex
@@ -340,7 +398,7 @@ internal fun buildProcessScreenshotTimelineProjection(
     }
 
     return ProcessScreenshotTimelineProjection(
-        hasAnyScreenshots = true,
+        hasAnyScreenshots = builtGroups.isNotEmpty(),
         messagePolicies = messagePolicies,
         standaloneGroupsByMessageIndex = standaloneGroupsByMessageIndex,
         omittedMessageIndices = omittedMessageIndices,
@@ -494,7 +552,7 @@ private fun collectDeviceCallProcessScreenshots(
         else -> "tool:${tool.toolCallId.ifBlank { "${message.id}:$partIndex" }}"
     }
     if (!relayIdFromResult.isNullOrBlank() && (remoteTool in REMOTE_SCREEN_TOOL_NAMES || screenshotImages.isNotEmpty())) {
-        relayIdToRunKey[relayIdFromResult] = resolvedRunKey
+        relayIdToRunKey.putIfAbsent(relayIdFromResult, resolvedRunKey)
     }
 
     if (screenshotImages.isEmpty()) return remoteRunId
@@ -508,11 +566,9 @@ private fun collectDeviceCallProcessScreenshots(
         GroupAccumulator(resolvedRunKey, msgIndex, partIndex)
     }
     screenshotImages.forEachIndexed { idx, img ->
-        val relayId = img.metadata?.jsonString("relay_id")
-            ?: img.metadata?.jsonString("relayId")
-            ?: relayIdFromResult
+        val relayId = img.relayId() ?: relayIdFromResult
         if (!relayId.isNullOrBlank()) {
-            relayIdToRunKey[relayId] = resolvedRunKey
+            relayIdToRunKey.putIfAbsent(relayId, resolvedRunKey)
         }
         val caption = img.metadata?.jsonString("caption")
             ?: img.metadata?.jsonString("title")
@@ -530,6 +586,9 @@ private fun collectDeviceCallProcessScreenshots(
     val msgAcc = perMessage.getOrPut(msgIndex) { MessagePartAccumulation() }
     msgAcc.absorbedParts.add(partIndex)
     msgAcc.touchedRunKeys.add(resolvedRunKey)
+    if (screenshotImages.size < images.size || tool.output.any { it is UIMessagePart.CrossDeviceCard }) {
+        msgAcc.partialTools[partIndex] = tool.copy(output = tool.output - screenshotImages.toSet())
+    }
     return remoteRunId
 }
 
@@ -538,45 +597,53 @@ private fun collectRelayReceiveProcessScreenshots(
     partIndex: Int,
     message: UIMessage,
     tool: UIMessagePart.Tool,
-    activeScreenRunId: String?,
+    screenRelayIds: Set<String>,
     relayIdToRunKey: Map<String, String>,
     groupsByRunKey: LinkedHashMap<String, GroupAccumulator>,
     perMessage: HashMap<Int, MessagePartAccumulation>,
 ) {
     val images = tool.output.filterIsInstance<UIMessagePart.Image>().filter { it.url.isNotBlank() }
-    if (images.isEmpty()) return
-
     val outputObj = tool.outputJsonObjectOrNull()
     val inputObj = tool.inputJsonObjectOrNull()
     val toolRelayId = outputObj?.jsonString("id") ?: inputObj?.jsonString("id")
     val processImages = images.filter { img ->
-        val relayId = img.metadata?.jsonString("relay_id") ?: toolRelayId
-        (relayId != null && relayId in relayIdToRunKey) ||
+        val relayId = img.relayId() ?: toolRelayId
+        relayId in screenRelayIds ||
             img.isProcessScreenshotMetadata() ||
-            !message.virtualScreenRunId.isNullOrBlank() ||
-            isScreenCaptureFilenameOrPath(img.metadata?.jsonString("name")) ||
-            isScreenCaptureFilenameOrPath(img.url)
+            img.metadata?.jsonString("name") == RelayContract.TOOL_SCREEN_FILENAME
+    }
+    val filteredOutput = tool.output.filterNot { part ->
+        (part is UIMessagePart.Image && part in processImages) ||
+            (part is UIMessagePart.CrossDeviceCard && part.isRelayScreenshotMirror(screenRelayIds))
+    }
+    if (filteredOutput.size == tool.output.size) return
+
+    val msgAcc = perMessage.getOrPut(msgIndex, ::MessagePartAccumulation)
+    msgAcc.absorbedParts.add(partIndex)
+    if (filteredOutput.any {
+        it is UIMessagePart.Image || it is UIMessagePart.Video || it is UIMessagePart.Audio ||
+            it is UIMessagePart.Document || it is UIMessagePart.CrossDeviceCard
+    }) {
+        msgAcc.partialTools[partIndex] = tool.copy(output = filteredOutput)
     }
     if (processImages.isEmpty()) return
 
-    val firstRelayId = processImages.firstNotNullOfOrNull { it.metadata?.jsonString("relay_id") } ?: toolRelayId
+    val firstRelayId = processImages.firstNotNullOfOrNull { it.relayId() } ?: toolRelayId
     val explicitRunId = processImages.firstNotNullOfOrNull { img ->
         img.metadata?.jsonString("run_id") ?: img.metadata?.jsonString("runId")
     } ?: message.virtualScreenRunId?.trim()?.takeIf { it.isNotEmpty() }
 
     val runKey = firstRelayId?.let { relayIdToRunKey[it] }
         ?: explicitRunId?.let { "run:$it" }
-        ?: activeScreenRunId?.let { "run:$it" }
         ?: "tool:${tool.toolCallId.ifBlank { "${message.id}:$partIndex" }}"
 
     val acc = groupsByRunKey.getOrPut(runKey) {
-        val msgAcc = perMessage.getOrPut(msgIndex) { MessagePartAccumulation() }
         msgAcc.anchorRunKeysByPart.getOrPut(partIndex) { mutableListOf() }.add(runKey)
         GroupAccumulator(runKey, msgIndex, partIndex)
     }
     val deviceName = outputObj?.jsonString("source_device_name")
     processImages.forEachIndexed { idx, img ->
-        val relayId = img.metadata?.jsonString("relay_id") ?: toolRelayId
+        val relayId = img.relayId() ?: toolRelayId
         val caption = img.metadata?.jsonString("caption")
             ?: img.metadata?.jsonString("title")
             ?: deviceName?.let { "$it · 远程过程截图" }
@@ -591,18 +658,7 @@ private fun collectRelayReceiveProcessScreenshots(
         )
     }
 
-    val msgAcc = perMessage.getOrPut(msgIndex) { MessagePartAccumulation() }
-    msgAcc.absorbedParts.add(partIndex)
     msgAcc.touchedRunKeys.add(runKey)
-
-    val hasNonScreenshotMedia = processImages.size < images.size || tool.output.any {
-        it is UIMessagePart.Video || it is UIMessagePart.Audio || it is UIMessagePart.Document || it is UIMessagePart.CrossDeviceCard
-    }
-    if (hasNonScreenshotMedia) {
-        val absorbedUrls = processImages.mapTo(HashSet()) { it.url }
-        val filteredOutput = tool.output.filterNot { it is UIMessagePart.Image && it.url in absorbedUrls }
-        msgAcc.partialTools[partIndex] = tool.copy(output = filteredOutput)
-    }
 }
 
 private fun isSendToChatProcessScreenshot(
@@ -653,7 +709,8 @@ private fun messageHasOtherVisibleContent(
     return message.parts.withIndex().any { (idx, part) ->
         if (idx in absorbedParts) {
             // If an absorbed device_call also carried a CrossDeviceCard, keep the message so the card renders.
-            return@any part is UIMessagePart.Tool && part.output.any { it is UIMessagePart.CrossDeviceCard }
+            return@any part is UIMessagePart.Tool && part.toolName == "device_call" &&
+                part.output.any { it is UIMessagePart.CrossDeviceCard }
         }
         when (part) {
             is UIMessagePart.Text -> part.text.isNotBlank()

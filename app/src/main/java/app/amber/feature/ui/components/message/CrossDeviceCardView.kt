@@ -171,6 +171,8 @@ private fun CrossDeviceScreenCard(
     } else null
 
     val isVideoCard = liveRun == null && !videoRef.isNullOrBlank()
+    val canRefreshRemoteScreen = !isVideoCard && liveSessionId.isNullOrBlank() && !card.isRelayScreenCard() &&
+        !card.payload.str("deviceId").isNullOrBlank()
     val displayPosterRef = posterRef?.takeIf { it.startsWith("file://") || it.startsWith("content://") || it.startsWith("http") }
         ?: imageRef
     val durationText = remember(durationMs) { formatVideoDuration(durationMs) }
@@ -371,7 +373,7 @@ private fun CrossDeviceScreenCard(
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Text(
-                        text = "画面已结束，点击下方「再看一次」重新获取",
+                        text = if (canRefreshRemoteScreen) "暂无画面，点击「刷新画面」获取" else "暂无可查看的画面",
                         color = tokens.ink3,
                         fontSize = 12.5.sp,
                         lineHeight = 18.sp,
@@ -404,11 +406,6 @@ private fun CrossDeviceScreenCard(
                     enabled = !loadingVideo,
                     onClick = { startVideoPlayback() },
                 )
-                CardPillButton(
-                    label = "再看一次",
-                    primary = false,
-                    onClick = { actions.onScreenRefresh(card) },
-                )
             } else {
                 if (hasPreviewableImage) {
                     CardPillButton(
@@ -420,11 +417,13 @@ private fun CrossDeviceScreenCard(
                         },
                     )
                 }
-                CardPillButton(
-                    label = "再看一次",
-                    primary = true,
-                    onClick = { actions.onScreenRefresh(card) },
-                )
+                if (canRefreshRemoteScreen) {
+                    CardPillButton(
+                        label = "刷新画面",
+                        primary = true,
+                        onClick = { actions.onScreenRefresh(card) },
+                    )
+                }
             }
         }
     }

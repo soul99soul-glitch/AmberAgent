@@ -133,7 +133,12 @@ class AndroidDeviceToolExecutor(
         val authorizedUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)? = relayUploader?.let { upload ->
             { request ->
                 if (!consentProvider().isAllowed(consentKey)) throw SecurityException()
-                upload(request)
+                val isScreenImage = request.kind == RelayContract.KIND_IMAGE && when (tool) {
+                    DeviceToolContract.TOOL_SCREEN_SNAPSHOT, DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
+                    DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN, DeviceToolContract.TOOL_SCREEN_RECORD -> true
+                    else -> false
+                }
+                upload(if (isScreenImage) request.copy(filename = RelayContract.TOOL_SCREEN_FILENAME) else request)
             }
         }
         val outcome = try {

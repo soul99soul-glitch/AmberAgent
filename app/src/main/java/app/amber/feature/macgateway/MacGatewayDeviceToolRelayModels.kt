@@ -101,6 +101,18 @@ object RelayContract {
     const val KIND_FILE = "file"
 
     const val KIND_VIDEO = "video"
+    // The filename marks tool transport without adding fields to the Relay wire format.
+    internal const val TOOL_SCREEN_FILENAME = "virtual-screen-amber-tool.jpg"
+    private const val TOOL_SCREEN_TEXT_PREVIEW = "amber:tool-screen-capture"
+
+    internal fun isToolScreenImage(
+        kind: String,
+        mimeType: String,
+        filename: String?,
+        textPreview: String? = null,
+    ): Boolean =
+        kind == KIND_IMAGE && mimeType.startsWith("image/", ignoreCase = true) &&
+            (filename.equals(TOOL_SCREEN_FILENAME, ignoreCase = true) || textPreview == TOOL_SCREEN_TEXT_PREVIEW)
 
     val ALLOWED_KINDS: Set<String> = setOf(KIND_CLIPBOARD, KIND_IMAGE, KIND_FILE, KIND_VIDEO)
     val ALLOWED_PLATFORMS: Set<String> = setOf("ios", "macos", "android", "harmony")

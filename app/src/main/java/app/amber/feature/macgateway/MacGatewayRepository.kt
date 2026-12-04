@@ -650,6 +650,26 @@ class MacGatewayRepository(
 
     private val _slotRelayItems = MutableStateFlow<List<RelayItemMeta>>(emptyList())
     private val _slotCallReceipts = MutableStateFlow<List<CrossDeviceCallReceipt>>(emptyList())
+    private val screenPeekRelayIds = MutableStateFlow<Set<String>>(emptySet())
+    private val activeScreenPeekTargets = MutableStateFlow<List<String?>>(emptyList())
+
+    internal fun isToolScreenRelay(
+        id: String,
+        kind: String,
+        mimeType: String,
+        filename: String?,
+        textPreview: String?,
+    ): Boolean =
+        RelayContract.isToolScreenImage(kind, mimeType, filename, textPreview) || id in screenPeekRelayIds.value ||
+            _slotCallReceipts.value.any { it.screenRelayId() == id }
+
+    private fun isVisibleRelayInboxItem(item: RelayItemMeta): Boolean {
+        if (isToolScreenRelay(item.id, item.kind, item.mimeType, item.filename, item.textPreview)) return false
+        // Old screen-peek gateways create a nameless, targeted relay before returning its ID.
+        val targets = activeScreenPeekTargets.value
+        return !(item.kind == RelayContract.KIND_IMAGE && item.filename.isNullOrBlank() &&
+            item.targetDeviceId != null && (null in targets || item.sourceDeviceId in targets))
+    }
 
     private val crossDeviceSyncMutex = Mutex()
     private val _crossDeviceSyncSummary = MutableStateFlow(CrossDeviceSyncSummary())
@@ -1007,6 +1027,8 @@ class MacGatewayRepository(
                     lastInboxSinceMs = 0L
                     _slotRelayItems.value = emptyList()
                     _slotCallReceipts.value = emptyList()
+                    screenPeekRelayIds.value = emptySet()
+                    activeScreenPeekTargets.value = emptyList()
                     _crossDeviceFeatures.value = CrossDeviceFeatureAvailability()
                     _crossDeviceSyncSummary.value = CrossDeviceSyncSummary()
                     rebuildAggregatedWave2Inboxes()
@@ -1230,7 +1252,8 @@ class MacGatewayRepository(
     ): RelayItemListResponse {
         val activeClient = requireClient(expectedGeneration)
         return try {
-            activeClient.listRelayItems(sinceMs = sinceMs, targetSelf = targetSelf)
+            val response = activeClient.listRelayItems(sinceMs = sinceMs, targetSelf = targetSelf)
+            response.copy(items = response.items.filter(::isVisibleRelayInboxItem))
         } catch (auth: MacGatewayException.Unauthorized) {
             forget(activeClient, auth)
             throw auth
@@ -1698,7 +1721,7 @@ class MacGatewayRepository(
         owner._incomingReturnResultHandoffs.value = allHandoffs.filter { it.item.isReturnResult }
 
         owner._incomingRelayItems.value = cloudSlots
-            .flatMap { it._slotRelayItems.value }
+            .flatMap { slot -> slot._slotRelayItems.value.filter(slot::isVisibleRelayInboxItem) }
             .distinctBy { it.id }
             .sortedByDescending { it.createdAtMs }
 
@@ -2169,8 +2192,14 @@ class MacGatewayRepository(
         expectedGeneration: Long? = null,
     ): DeviceScreenPeekResponse {
         val activeClient = requireClient(expectedGeneration)
+        val target = request.deviceId?.trim()?.takeIf { it.isNotEmpty() }
+        pairingMutex.withLock {
+            if (client === activeClient) activeScreenPeekTargets.update { it + target }
+        }
+        var screenRelayId: String? = null
         return try {
             val response = activeClient.screenPeek(request)
+            screenRelayId = response.relayId?.trim()?.takeIf { it.isNotEmpty() && response.error == null }
             _crossDeviceFeatures.update { it.copy(screenPeekSupported = true) }
             response
         } catch (auth: MacGatewayException.Unauthorized) {
@@ -2181,6 +2210,18 @@ class MacGatewayRepository(
                 _crossDeviceFeatures.update { it.copy(screenPeekSupported = false) }
             }
             throw error
+        } finally {
+            withContext(NonCancellable) {
+                pairingMutex.withLock {
+                    if (client === activeClient) {
+                        screenRelayId?.let { id ->
+                            screenPeekRelayIds.update { (it.toList() - id + id).takeLast(64).toSet() }
+                        }
+                        activeScreenPeekTargets.update { it - target }
+                        rebuildAggregatedWave2Inboxes()
+                    }
+                }
+            }
         }
     }
 
@@ -2291,7 +2332,7 @@ class MacGatewayRepository(
                     return response.copy(
                         approvals = response.approvals.distinctBy { it.id },
                         handoffs = response.handoffs.distinctBy { it.id },
-                        relayItems = response.relayItems.distinctBy { it.id },
+                        relayItems = response.relayItems.filter(::isVisibleRelayInboxItem).distinctBy { it.id },
                         callReceipts = response.callReceipts.distinctBy { it.callId.trim().ifEmpty { "${it.tool}:${it.createdAtMs}" } },
                     )
                 }
@@ -2323,7 +2364,7 @@ class MacGatewayRepository(
                 now = nowMs(),
                 approvals = _pendingApprovals.value,
                 handoffs = _latestHandoffs.value,
-                relayItems = _slotRelayItems.value,
+                relayItems = _slotRelayItems.value.filter(::isVisibleRelayInboxItem),
                 callReceipts = _slotCallReceipts.value,
             )
         }
@@ -3104,6 +3145,8 @@ class MacGatewayRepository(
                     lastInboxSinceMs = 0L
                     _slotRelayItems.value = emptyList()
                     _slotCallReceipts.value = emptyList()
+                    screenPeekRelayIds.value = emptySet()
+                    activeScreenPeekTargets.value = emptyList()
                     _crossDeviceFeatures.value = CrossDeviceFeatureAvailability()
                     _crossDeviceSyncSummary.value = CrossDeviceSyncSummary()
                     rebuildAggregatedWave2Inboxes()

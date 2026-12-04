@@ -3,6 +3,8 @@ package app.amber.feature.macgateway
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /**
  * Frozen P0 cross-device unified wire models (contract 2026-12-03 §2 & §4).
@@ -143,6 +145,19 @@ data class CrossDeviceCallReceipt(
     val error: DeviceCallError? = null,
     val createdAtMs: Long = 0L,
 )
+
+/** Old tool results identify their private Relay image even when the upload was unmarked. */
+internal fun CrossDeviceCallReceipt.screenRelayId(): String? {
+    val payload = result as? JsonObject ?: return null
+    val ref = when (tool.trim().lowercase()) {
+        DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN, DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
+        DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT, "screen_screenshot" ->
+            (payload["screenshot"] as? JsonObject)?.get("relayId") ?: payload["relayId"]
+        DeviceToolContract.TOOL_SCREEN_RECORD -> payload["posterRef"] ?: payload["posterRelayId"]
+        else -> null
+    }
+    return (ref as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+}
 
 @Serializable
 data class CrossDeviceInboxResponse(

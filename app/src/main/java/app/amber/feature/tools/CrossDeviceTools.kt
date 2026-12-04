@@ -707,7 +707,7 @@ class CrossDeviceTools(
                 Triple(
                     RelayContract.decodeBase64Capped(b64),
                     resolvedMime,
-                    detail.filename?.takeIf { it.isNotBlank() } ?: "virtual-screen.jpg",
+                    detail.filename?.takeIf { it.isNotBlank() && it != RelayContract.TOOL_SCREEN_FILENAME } ?: "virtual-screen.jpg",
                 )
             } else {
                 val resolvedMime = (shotObj["mimeType"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -1056,7 +1056,8 @@ class CrossDeviceTools(
             runCatching {
                 val pDetail = gateway.getRelayItem(pId)
                 val pBytes = pDetail.dataBase64?.let { RelayContract.decodeBase64Capped(it) } ?: return@runCatching null
-                saveBytesToChatMedia(pBytes, pDetail.filename ?: "remote-screen-poster.jpg", "image/jpeg", conversationId)
+                val posterName = pDetail.filename?.takeUnless { it == RelayContract.TOOL_SCREEN_FILENAME }
+                saveBytesToChatMedia(pBytes, posterName ?: "remote-screen-poster.jpg", "image/jpeg", conversationId)
             }.getOrNull()
         }
         val videoRef = Uri.fromFile(savedVideo).toString()
@@ -1296,7 +1297,7 @@ class CrossDeviceTools(
                 Triple(
                     RelayContract.decodeBase64Capped(b64),
                     detail.mimeType.ifBlank { "image/jpeg" },
-                    detail.filename ?: "remote-screen.jpg",
+                    detail.filename?.takeUnless { it == RelayContract.TOOL_SCREEN_FILENAME } ?: "remote-screen.jpg",
                 )
             }
             !peek.dataBase64.isNullOrBlank() -> Triple(
@@ -1327,17 +1328,24 @@ class CrossDeviceTools(
             payload = buildJsonObject {
                 put("imageRef", imageRef)
                 put("deviceId", deviceId)
+                peek.relayId?.takeIf { it.isNotBlank() }?.let { put("relayId", it) }
             },
         )
         val summaryJson = buildJsonObject {
             put("status", "ok")
             put("deviceId", deviceId)
             put("imageRef", imageRef)
+            peek.relayId?.takeIf { it.isNotBlank() }?.let { put("relayId", it) }
             peek.width?.let { put("width", it) }
             peek.height?.let { put("height", it) }
         }
         return listOf(
-            UIMessagePart.Image(url = imageRef),
+            UIMessagePart.Image(
+                url = imageRef,
+                metadata = peek.relayId?.takeIf { it.isNotBlank() }?.let { id ->
+                    buildJsonObject { put("relay_id", id) }
+                },
+            ),
             card,
             UIMessagePart.Text(summaryJson.toString()),
         )

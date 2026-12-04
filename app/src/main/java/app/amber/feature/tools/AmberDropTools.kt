@@ -264,6 +264,12 @@ class AmberDropTools(
                     ?: error("跨端接力收件箱里暂时没有待接收的内容。")
 
                 val detail = slot.getRelayItem(targetId, generation)
+                if (slot.isToolScreenRelay(detail.id, detail.kind, detail.mimeType, detail.filename, detail.textPreview)) {
+                    return@trackRelayTool listOf(UIMessagePart.Text(buildJsonObject {
+                        put("status", "internal_tool_screenshot")
+                        put("message", "这是远程看屏工具的内部截图，请查看原看屏回执。")
+                    }.toString()))
+                }
                 val copyToClipboard = input.optBool("copy_to_clipboard") ?: true
                 val showInChat = input.optBool("send_to_chat") ?: true
                 val saveToGallery = input.optBool("save_to_gallery") ?: false

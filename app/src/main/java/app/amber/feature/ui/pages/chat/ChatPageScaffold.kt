@@ -1237,12 +1237,10 @@ internal fun ChatPageScaffold(
             onScreenRefresh = { card ->
                 val deviceId = (card.payload["deviceId"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()
                     ?.takeIf { it.isNotEmpty() }
-                val prompt = if (deviceId != null) {
-                    "再帮我看一次 ${card.sourceDeviceName.ifBlank { deviceId }} 的屏幕画面"
-                } else {
-                    "再帮我看一次本机虚拟屏画面"
+                if (deviceId != null) {
+                    val prompt = "刷新 ${card.sourceDeviceName.ifBlank { deviceId }} 的屏幕画面"
+                    vm.handleMessageSend(listOf(UIMessagePart.Text(prompt)))
                 }
-                vm.handleMessageSend(listOf(UIMessagePart.Text(prompt)))
             },
             onOpenFile = { card ->
                 cloudScope.launch {

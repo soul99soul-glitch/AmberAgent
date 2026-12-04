@@ -10,6 +10,7 @@ import app.amber.core.model.Conversation
 import app.amber.core.model.toMessageNode
 import app.amber.feature.macgateway.ConversationHandoffCreateRequest
 import app.amber.feature.macgateway.ConversationHandoffItem
+import app.amber.feature.macgateway.CrossDeviceInboxCardProjector
 import app.amber.feature.macgateway.CrossDeviceUnifiedContract
 import app.amber.feature.macgateway.DeviceCallCreateRequest
 import app.amber.feature.macgateway.DeviceCallStatusResponse
@@ -292,14 +293,41 @@ class ProcessScreenshotGroupingTest {
             caption = "另一台设备 · 截图",
         )
 
+        val relayFile = CrossDeviceInboxCardProjector.incomingRelayFileCard(
+            RelayItemMeta(id = "rel-2", kind = RelayContract.KIND_IMAGE, mimeType = "image/jpeg", filename = "virtual-screen.jpg"),
+        )
+        val relayScreen = relayFile.copy(kind = CrossDeviceUnifiedContract.CARD_KIND_SCREEN, cardId = "screen:relay:rel-2")
+        val cloudImage = UIMessagePart.Image(
+            url = "file:///chat/legacy_virtual-screen.jpg",
+            metadata = buildJsonObject {
+                put("source", "cloud_dialogue_attachment")
+                put("name", "virtual-screen.jpg")
+                put("relay_id", "rel-2")
+            },
+        )
+        val ordinaryPhoto = UIMessagePart.Tool(
+            toolCallId = "keep-photo",
+            toolName = "relay_receive_item",
+            input = """{"id":"ordinary-photo"}""",
+            output = listOf(
+                cloudImage.copy(metadata = buildJsonObject {
+                    put("source", "relay_receive_item")
+                    put("name", "virtual-screen.jpg")
+                    put("relay_id", "ordinary-photo")
+                }),
+                UIMessagePart.Text("""{"status":"received","id":"ordinary-photo"}"""),
+            ),
+        )
         val nodes = listOf(
             UIMessage(role = MessageRole.ASSISTANT, parts = listOf(step1)).toMessageNode(),
-            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(step2, dupRelayReceive)).toMessageNode(),
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(cloudImage, relayFile, relayScreen, dupRelayReceive)).toMessageNode(),
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(step2)).toMessageNode(),
             UIMessage(
                 role = MessageRole.ASSISTANT,
                 parts = listOf(step3, UIMessagePart.Text("远程任务已完成。")),
             ).toMessageNode(),
             UIMessage(role = MessageRole.ASSISTANT, parts = listOf(otherRun)).toMessageNode(),
+            UIMessage(role = MessageRole.ASSISTANT, virtualScreenRunId = "remote-vd-99", parts = listOf(ordinaryPhoto)).toMessageNode(),
         )
 
         val plan = buildPlan(nodes)
@@ -313,12 +341,42 @@ class ProcessScreenshotGroupingTest {
         assertEquals("run:remote-vd-99", cards[1].group.runKey)
         assertEquals(listOf("file:///chat/other.jpg"), cards[1].group.items.map { it.url })
 
-        val conclusion = plan.entries.filterIsInstance<ChatTimelineEntry.Message>().single { it.messageIndex == 2 }
+        val visibleMessages = plan.entries.filterIsInstance<ChatTimelineEntry.Message>()
+        assertTrue(visibleMessages.none { it.messageIndex == 1 })
+        assertTrue(visibleMessages.any { it.messageIndex == 5 })
+        val conclusion = visibleMessages.single { it.messageIndex == 3 }
         val conclusionTexts = conclusion.node.currentMessage.parts
             .groupMessageParts(conclusion.processScreenshotPolicy)
             .filterIsInstance<MessagePartBlock.ContentBlock>()
             .map { (it.part as UIMessagePart.Text).text }
         assertEquals(listOf("远程任务已完成。"), conclusionTexts)
+    }
+
+    @Test
+    fun explicitRemotePeekUsesOneScreenCardEvenWhenCloudAlsoContainsItsImageAndFileCard() {
+        val frame = "file:///chat/screen.jpg"
+        val relayId = "peek-relay"
+        val peekCard = UIMessagePart.CrossDeviceCard(
+            kind = CrossDeviceUnifiedContract.CARD_KIND_SCREEN,
+            cardId = "screen:xiaomi:123",
+            payload = buildJsonObject {
+                put("deviceId", "xiaomi")
+                put("imageRef", frame)
+                put("relayId", relayId)
+            },
+        )
+        val inboxFile = CrossDeviceInboxCardProjector.incomingRelayFileCard(
+            RelayItemMeta(id = relayId, kind = RelayContract.KIND_IMAGE, mimeType = "image/jpeg"),
+        )
+        val nodes = listOf(
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(inboxFile)).toMessageNode(),
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Image(url = frame))).toMessageNode(),
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(peekCard)).toMessageNode(),
+        )
+
+        val plan = buildPlan(nodes)
+        assertEquals(listOf(2), plan.entries.filterIsInstance<ChatTimelineEntry.Message>().map { it.messageIndex })
+        assertTrue(plan.entries.none { it is ChatTimelineEntry.ProcessScreenshots })
     }
 
     @Test
