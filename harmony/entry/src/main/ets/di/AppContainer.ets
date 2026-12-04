@@ -75,6 +75,8 @@ import { getMcpFilesStore } from '../platform_impl/McpFilesStore.ets';
 import { configureEntryScopedRecipeLoop } from '../platform_impl/ScopedRecipeLoop.ets';
 import { createEntryPluginAdapter } from '../platform_impl/EntryPluginRuntime.ets';
 import { ensureSearchSdk } from '../platform_impl/SearchSdkInit.ets';
+import { registerChatKvStoreProvider, registerChatRepositoryProvider, registerFilesRepositoryProvider, registerRuntimeHttpClientProvider, registerConversationRunServiceProvider } from '../platform_impl/ChatKvStoreProvider.ets';
+import { getFilesRepository } from '../platform_impl/ManagedFileStore.ets';
 // The root wires concrete platform adapters. Each runtime owns its cached resources and lifecycle.
 const resources: AppResources = createAppResources({
     initializeHost: (httpClient: HttpClient): void => {
@@ -87,6 +89,11 @@ const resources: AppResources = createAppResources({
     ensureSearchSdk: ensureSearchSdk,
     createChatRdbRepository: createChatRdbRepository
 });
+registerChatKvStoreProvider(resources.getChatKvStore);
+registerChatRepositoryProvider(resources.getChatRepository);
+registerFilesRepositoryProvider(getFilesRepository);
+registerRuntimeHttpClientProvider((): HttpClient => resources.getAppContainer().httpClient);
+registerConversationRunServiceProvider((): ConversationRunService => getConversationRunService());
 const tasks: AgentTaskRuntime = createAgentTaskRuntime();
 const localExecution: LocalExecutionResources = createLocalExecutionResources({
     getChatKvStore: resources.getChatKvStore,

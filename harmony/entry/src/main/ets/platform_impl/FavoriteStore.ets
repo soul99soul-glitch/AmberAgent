@@ -6,7 +6,7 @@
 
 import { nodeCurrentMessage, stripAssistantBubbleSplitMarkers, toText } from '@amber/chat-domain';
 import type { Conversation, MessageNode } from '@amber/chat-domain';
-import { getChatKvStore, getChatRepository } from '../di/AppContainer.ets';
+import { resolveChatKvStore, resolveChatRepository } from './ChatKvStoreProvider.ets';
 
 const FAVORITES_KEY: string = 'favorites_json';
 
@@ -82,7 +82,7 @@ const decodeStatus = (raw: string | null): FavoriteDecode => {
 const readFavorites = async (): Promise<FavoriteDecode> => {
   let raw: string | null;
   try {
-    raw = await getChatKvStore().get(FAVORITES_KEY);
+    raw = await resolveChatKvStore().get(FAVORITES_KEY);
   } catch {
     blockedReason = '收藏数据读取失败,已阻止写入';
     const failed: FavoriteDecode = { status: 'io_error', items: [] };
@@ -132,7 +132,7 @@ export const addFavorite = (entry: FavoriteEntry): Promise<void> =>
     if (list.some((item: FavoriteEntry): boolean => item.id === entry.id
       || ((entry.nodeId ?? '').length > 0 && item.conversationId === entry.conversationId && item.nodeId === entry.nodeId))) return;
     list.push(entry);
-    await getChatKvStore().put(FAVORITES_KEY, encode(list));
+    await resolveChatKvStore().put(FAVORITES_KEY, encode(list));
     blockedReason = '';
   });
 
@@ -150,12 +150,12 @@ export const setNodeFavorite = (conversationId: string, nodeId: string, selected
     if (!selected) {
       const next: FavoriteEntry[] = list.filter((entry: FavoriteEntry): boolean => !matches(entry));
       if (next.length === list.length) return;
-      await getChatKvStore().put(FAVORITES_KEY, encode(next));
+      await resolveChatKvStore().put(FAVORITES_KEY, encode(next));
       blockedReason = '';
       return;
     }
     if (list.some(matches)) return;
-    const conversation: Conversation | null = await getChatRepository().getById(conversationId);
+    const conversation: Conversation | null = await resolveChatRepository().getById(conversationId);
     if (conversation === null) throw new Error('来源会话已不存在');
     const node: MessageNode | undefined = conversation.messageNodes.find((item: MessageNode): boolean => item.id === nodeId);
     if (node === undefined) throw new Error('待收藏消息已不存在');
@@ -169,7 +169,7 @@ export const setNodeFavorite = (conversationId: string, nodeId: string, selected
       content: preview, createdAt: Date.now(),
     };
     list.push(entry);
-    await getChatKvStore().put(FAVORITES_KEY, encode(list));
+    await resolveChatKvStore().put(FAVORITES_KEY, encode(list));
     blockedReason = '';
   });
 
@@ -179,7 +179,7 @@ export interface FavoriteSource {
 }
 
 export const resolveFavoriteSource = async (favorite: FavoriteEntry): Promise<FavoriteSource> => {
-  const conversation: Conversation | null = await getChatRepository().getById(favorite.conversationId);
+  const conversation: Conversation | null = await resolveChatRepository().getById(favorite.conversationId);
   if (conversation === null) throw new Error('来源会话已不存在');
   const nodeId: string = favorite.nodeId ?? '';
   if (nodeId.length > 0 && !conversation.messageNodes.some((node: MessageNode): boolean => node.id === nodeId)) {
@@ -192,7 +192,7 @@ export const removeFavorite = (id: string): Promise<void> =>
   enqueueFavoriteWrite(async (): Promise<void> => {
     const next: FavoriteEntry[] =
       (await requireWritable()).filter((f: FavoriteEntry): boolean => f.id !== id);
-    await getChatKvStore().put(FAVORITES_KEY, encode(next));
+    await resolveChatKvStore().put(FAVORITES_KEY, encode(next));
     blockedReason = '';
   });
 
@@ -201,6 +201,6 @@ export const removeFavoritesOfConversation = (conversationId: string): Promise<v
   enqueueFavoriteWrite(async (): Promise<void> => {
     const next: FavoriteEntry[] = (await requireWritable())
       .filter((f: FavoriteEntry): boolean => f.conversationId !== conversationId);
-    await getChatKvStore().put(FAVORITES_KEY, encode(next));
+    await resolveChatKvStore().put(FAVORITES_KEY, encode(next));
     blockedReason = '';
   });

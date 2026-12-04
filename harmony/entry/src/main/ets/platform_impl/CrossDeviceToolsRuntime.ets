@@ -67,7 +67,7 @@ import {
   sortCloudDialogueEventsAscending,
   sameGatewaySlotPairing,
 } from '@amber/chat-domain';
-import { getChatKvStore, getChatRepository, getConversationRunService } from '../di/AppContainer.ets';
+import { resolveChatKvStore, resolveChatRepository, resolveConversationRunService } from './ChatKvStoreProvider.ets';
 import {
   MacGatewayClient,
   MacGatewayError,
@@ -167,7 +167,7 @@ export const persistCloudDeviceCallReceipt = async (
       // The video remains available independently of its optional poster.
     }
   }
-  await getConversationRunService().mutateStoredConversation(owner.conversationId,
+  await resolveConversationRunService().mutateStoredConversation(owner.conversationId,
     (latest: Conversation): Conversation | null => {
       const orchestration: UIMessagePartCrossDeviceCard | null = owner.orchestrationCardId
         ? findCrossDeviceCardInConversation(latest, owner.orchestrationCardId) : null;
@@ -237,7 +237,7 @@ const submitCloudMacTask = async (
     tool: 'mac_run_task' };
   if (recordInput !== undefined) await recordInput(response.callId);
   const card: UIMessagePartCrossDeviceCard = buildDeviceCallResultCard(response, owner);
-  await getConversationRunService().mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
+  await resolveConversationRunService().mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
     upsertCrossDeviceCardInConversation(latest, card, { modelId: 'mac-gateway' }));
   if (response.status === 'pending') {
     await kv.put(deviceCallOwnerKey(connection, response.callId), JSON.stringify(owner));
@@ -381,7 +381,7 @@ export const refreshPendingCrossDeviceDelegations = async (kv: KeyValueStore, is
   if (delegationRefreshInFlight) return;
   delegationRefreshInFlight = true;
   try {
-    const runService = getConversationRunService();
+    const runService = resolveConversationRunService();
     const pending: PendingDelegation[] = await readPendingDelegations(kv);
     if (pending.length === 0 || !isForeground()) return;
     const config: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
@@ -632,7 +632,7 @@ export const acceptIncomingHandoffConversation = async (
     assistantId,
     attachments,
   );
-  await getChatRepository().save(newConv);
+  await resolveChatRepository().save(newConv);
   await setActiveDialogueHost('local', kv);
   // 本地会话写入成功后再删除云端接力项，防止中途退出丢单
   await dismissIncomingHandoff(item, kv);
@@ -653,7 +653,7 @@ export const applyIncomingReturnResultHandoff = async (
   kv: KeyValueStore,
   fallbackConversationId?: string,
 ): Promise<ApplyReturnResultOutcome> => {
-  const repo = getChatRepository();
+  const repo = resolveChatRepository();
   const preferredId: string = (item.targetConversationId ?? '').trim();
   let destination: Conversation | null = preferredId.length > 0 ? await repo.getById(preferredId) : null;
   let usedFallback: boolean = false;
@@ -696,7 +696,7 @@ export const applyIncomingReturnResultHandoff = async (
     }
   }
   const card: UIMessagePartCrossDeviceCard = buildReturnResultCrossDeviceCard(item, cardAttachments);
-  const saved: Conversation | null = await getConversationRunService().mutateStoredConversation(
+  const saved: Conversation | null = await resolveConversationRunService().mutateStoredConversation(
     destId, (latest: Conversation): Conversation => upsertCrossDeviceCardInConversation(latest, card, { modelId: 'cloud-gateway' }),
   );
   if (saved === null) return { applied: false, targetConversationId: '', usedFallbackConversation: false };
@@ -734,7 +734,7 @@ export const downloadHandoffAttachments = async (
 };
 
 export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): AgentTool[] => {
-  const kvStore = (): KeyValueStore => ctx.kv ?? getChatKvStore();
+  const kvStore = (): KeyValueStore => ctx.kv ?? resolveChatKvStore();
 
   let knownDevices: DeviceCapabilitiesSnapshot[] = [];
 
@@ -1190,7 +1190,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       card: UIMessagePartCrossDeviceCard,
       modelId?: string | null,
     ): Promise<void> => {
-      await getConversationRunService().mutateStoredConversation(
+      await resolveConversationRunService().mutateStoredConversation(
         ctx.conversationId,
         (latest: Conversation): Conversation | null =>
           upsertCrossDeviceCardInConversation(latest, preserveSettledOrchestrationSteps(latest, card),

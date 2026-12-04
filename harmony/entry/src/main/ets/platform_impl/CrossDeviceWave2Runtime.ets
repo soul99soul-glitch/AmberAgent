@@ -71,7 +71,7 @@ import {
   newId,
   ScreenRelayTracker,
 } from '@amber/chat-domain';
-import { getChatKvStore } from '../di/AppContainer.ets';
+import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
 import { getPersonalTodoStore } from './PersonalTodoRuntime.ets';
 import { syncMemoryNow, type MemorySyncRunResult } from './MemorySync.ets';
 import { getAgentSoulSynchronizer } from './AgentSoulSync.ets';
@@ -131,7 +131,7 @@ export const updateCachedOnlineDevicePresence = (snapshot: DeviceCapabilitiesSna
 };
 
 export const refreshCachedOnlineDevices = async (kv?: KeyValueStore): Promise<DeviceCapabilitiesSnapshot[]> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   if (cfg.cloud === null) {
     cachedOnlineDevices = [];
@@ -210,7 +210,7 @@ const APPROVAL_CLOSE_GRACE_MS: number = 120_000;
 export const fetchDualSlotPendingApprovals = async (
   kv?: KeyValueStore,
 ): Promise<PendingApprovalItem[]> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   const cloudItems: PendingApprovalItem[] = [];
   const macItems: PendingApprovalItem[] = [];
@@ -276,7 +276,7 @@ export const resolveCrossDeviceApproval = async (
   if (byVoice && decision === 'approve' && !canApprovePendingByVoice(item)) {
     throw new Error('此操作需要在屏幕上确认');
   }
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   const conn: MacGatewayConnection | null = item.slot === 'mac' ? cfg.mac
     : (item.slot === 'cloud' ? cfg.cloud : null);
@@ -356,7 +356,7 @@ const readHarmonyNetworkType = (): string | undefined => {
 
 export const loadDeviceContextReportEnabled = async (kv?: KeyValueStore): Promise<boolean> => {
   try {
-    const store: KeyValueStore = kv ?? getChatKvStore();
+    const store: KeyValueStore = kv ?? resolveChatKvStore();
     const raw: string | null = await store.get(DEVICE_CONTEXT_REPORT_ENABLED_KEY);
     return raw !== 'false' && raw !== '0';
   } catch (_e) {
@@ -368,7 +368,7 @@ export const setDeviceContextReportEnabled = async (
   enabled: boolean,
   kv?: KeyValueStore,
 ): Promise<boolean> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   await store.put(DEVICE_CONTEXT_REPORT_ENABLED_KEY, enabled ? 'true' : 'false');
   const inFlight: Promise<DeviceContextSnapshotStatusResponse | null> | null = deviceContextInFlight;
   stopDeviceContextReporting();
@@ -419,7 +419,7 @@ export const reportHarmonyDeviceContext = async (
 ): Promise<DeviceContextSnapshotStatusResponse | null> => {
   if (foregroundState === 'active') deviceContextLastActiveAtMs = Date.now();
   const running: Promise<DeviceContextSnapshotStatusResponse | null> | null = deviceContextInFlight;
-  pendingDeviceContext = { foregroundState, activity, force, kv: kv ?? getChatKvStore(), epoch: deviceContextEpoch };
+  pendingDeviceContext = { foregroundState, activity, force, kv: kv ?? resolveChatKvStore(), epoch: deviceContextEpoch };
   if (running !== null) return await running;
   const drain: Promise<DeviceContextSnapshotStatusResponse | null> = drainDeviceContextReports();
   deviceContextInFlight = drain;
@@ -536,7 +536,7 @@ const executePersonalTodoSync = async (
 ): Promise<TodoSyncRunResult> => {
   let conn: MacGatewayConnection | null = null;
   let localCount: number = 0;
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   try {
     const todoStore = getPersonalTodoStore();
     localCount = (await todoStore.ensureLoaded()).items.length;
@@ -602,7 +602,7 @@ export const syncRulesWithCloud = async (
   kv?: KeyValueStore,
   explicitConn?: MacGatewayConnection | null,
 ): Promise<RulesSyncRunResult> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   let conn: MacGatewayConnection | null = null;
   try {
     conn = explicitConn !== undefined ? explicitConn : await loadCloudPreferredGatewayConnection(store);
@@ -640,7 +640,7 @@ export const syncRulesWithCloud = async (
 };
 
 export const syncAllCrossDeviceState = async (kv?: KeyValueStore): Promise<UnifiedSyncRunResult> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const results = await Promise.all([
     syncPersonalTodosWithCloud(store),
     Promise.resolve().then((): Promise<MemorySyncRunResult> => syncMemoryNow('manual'))
@@ -716,7 +716,7 @@ export const sendConversationHandoff = async (
   kv?: KeyValueStore,
   source?: MacGatewayConnection,
 ): Promise<ConversationHandoffItem> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   const conn: MacGatewayConnection | null = cfg.cloud;
   syncApiSupportGatewayKey(conn);
@@ -744,7 +744,7 @@ export const sendConversationHandoff = async (
 export const fetchLatestIncomingHandoff = async (
   kv?: KeyValueStore,
 ): Promise<ConversationHandoffItem | null> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   const collected: ConversationHandoffItem[] = [];
   const selfDeviceIds: string[] = [];
@@ -806,7 +806,7 @@ export const dismissIncomingHandoff = async (
   const until: number = item.localExpiresAtMs ?? item.expiresAtMs;
   if (until <= Date.now()) return;
   dismissedHandoffs.set(item.id, until);
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const saveDismissed: Promise<void> = handoffDismissWrites.then(async (): Promise<void> => {
     const raw: string | null = await store.get(DISMISSED_HANDOFFS_KEY);
     let entries: Record<string, number> = {};
@@ -852,7 +852,7 @@ export const fetchCrossDeviceInbox = async (
   sinceMs?: number,
   kv?: KeyValueStore,
 ): Promise<CrossDeviceInboxPollResult> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   const primary: MacGatewayConnection | null = cfg.cloud ?? cfg.mac;
   syncApiSupportGatewayKey(cfg.cloud);
@@ -1092,7 +1092,7 @@ export const requestRemoteScreenPeek = async (
   kv?: KeyValueStore,
   options?: RemoteScreenPeekOptions,
 ): Promise<RemoteScreenPeekResult> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   const conn: MacGatewayConnection | null = cfg.cloud;
   syncApiSupportGatewayKey(conn);
@@ -1361,7 +1361,7 @@ export const requestRemoteScreenRecord = async (
 ): Promise<RemoteScreenRecordResult> => {
   const cleanTarget: string = targetDeviceId.trim();
   const safeSeconds: number = Math.max(1, Math.min(30, Math.round(Number.isFinite(seconds) ? seconds : 10)));
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   const conn: MacGatewayConnection | null = cfg.cloud;
   syncApiSupportGatewayKey(conn);

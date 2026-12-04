@@ -34,7 +34,7 @@ import {
   markUnknownUidsDirtyAfterReset,
   purgeExpiredConfirmedTombstones,
 } from '@amber/chat-domain';
-import { getChatKvStore } from '../di/AppContainer.ets';
+import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
 import {
   MacGatewayClient,
   MacGatewayError,
@@ -665,7 +665,7 @@ let listenerRegistered: boolean = false;
 
 export const getMemorySynchronizer = (): MemoryCloudSynchronizer => {
   if (defaultSynchronizer === null) {
-    const kv: KeyValueStore = getChatKvStore();
+    const kv: KeyValueStore = resolveChatKvStore();
     defaultSynchronizer = new MemoryCloudSynchronizer({
       kvStore: kv,
       store: getMemorySyncStorePort(),

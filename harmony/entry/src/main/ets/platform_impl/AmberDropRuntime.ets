@@ -7,7 +7,7 @@ import type {
   DeviceCapabilitiesSnapshot,
 } from '@amber/chat-domain';
 import { createAmberDropTools } from '@amber/chat-domain';
-import { getChatKvStore } from '../di/AppContainer.ets';
+import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
 import { createEntryClipboardPort } from './EntryLocalToolPorts.ets';
 import { getDeviceToolMailboxRuntime } from './DeviceToolMailboxRuntime.ets';
 import { saveBase64MediaToLocalFile } from './CrossDeviceWave2Runtime.ets';
@@ -19,7 +19,7 @@ import {
 } from './MacGatewayClient.ets';
 
 export const resolveAmberDropConnection = async (kv?: KeyValueStore): Promise<MacGatewayConnection | null> => {
-  const store: KeyValueStore = kv ?? getChatKvStore();
+  const store: KeyValueStore = kv ?? resolveChatKvStore();
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   // Amber Drop 优先走云端中继（跨公网四端互通），未配云端时回退到 Mac 网关
   return cfg.cloud ?? cfg.mac;
@@ -78,7 +78,7 @@ export const sendImageDataUrlViaAmberDrop = async (
 export const createEntryAmberDropTools = (kv?: KeyValueStore): AgentTool[] => {
   const clipboardPort = createEntryClipboardPort();
   const requireClipboardConsent = async (): Promise<void> => {
-    if (!(await getDeviceToolMailboxRuntime().canUseClipboard(kv ?? getChatKvStore()))) {
+    if (!(await getDeviceToolMailboxRuntime().canUseClipboard(kv ?? resolveChatKvStore()))) {
       throw new Error('请在前台开启「跨端剪贴板」授权后再使用');
     }
   };

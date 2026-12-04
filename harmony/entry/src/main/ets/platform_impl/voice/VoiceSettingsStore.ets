@@ -11,7 +11,7 @@ import {
   upsertVoiceTtsProfile, deleteVoiceTtsProfile, cloneTtsProfile,
   ttsProviderDefaultBaseUrl, loadProviders, isRedactedSecretPlaceholder,
 } from '@amber/chat-domain';
-import { getChatKvStore } from '../../di/AppContainer.ets';
+import { resolveChatKvStore } from '../ChatKvStoreProvider.ets';
 import { createEntrySecretFieldStore } from '../ProviderKeyVault.ets';
 import { loadCodexTokens, clearCodexTokens, type CodexTokens } from '../CodexOAuthClient.ets';
 
@@ -33,13 +33,13 @@ const secretStore: SecretFieldStore = createEntrySecretFieldStore();
 const ttsKeyRefFor = (profileId: string): string => `voice_tts:${profileId}`;
 
 export const readVoiceSettings = (): Promise<VoiceSettings> =>
-  loadVoiceSettings(getChatKvStore());
+  loadVoiceSettings(resolveChatKvStore());
 
 export const writeVoiceSettings = (settings: VoiceSettings): Promise<void> =>
-  saveVoiceSettings(getChatKvStore(), settings);
+  saveVoiceSettings(resolveChatKvStore(), settings);
 
 export const listOpenAICompatibleChatProviders = async (): Promise<OpenAICompatibleProviderOption[]> => {
-  const providers: ProviderSetting[] | null = await loadProviders(getChatKvStore());
+  const providers: ProviderSetting[] | null = await loadProviders(resolveChatKvStore());
   if (providers === null) return [];
   const out: OpenAICompatibleProviderOption[] = [];
   for (let i: number = 0; i < providers.length; i++) {
@@ -61,7 +61,7 @@ export const listOpenAICompatibleChatProviders = async (): Promise<OpenAICompati
 const findOpenAIChatProviderById = async (id: string): Promise<ProviderSettingOpenAIVariant | null> => {
   const target: string = id.trim().toLowerCase();
   if (target.length === 0) return null;
-  const providers: ProviderSetting[] | null = await loadProviders(getChatKvStore());
+  const providers: ProviderSetting[] | null = await loadProviders(resolveChatKvStore());
   if (providers === null) return null;
   for (let i: number = 0; i < providers.length; i++) {
     const p: ProviderSetting = providers[i];
@@ -175,7 +175,7 @@ export const resolveActiveVoiceTtsCredentials = async (): Promise<ResolvedTtsCre
 // Checks enabled Codex providers first, then dedicated __amber_codex_voice__ slot.
 // Never reads or modifies official chatgpt_siwc providers.
 export const resolveSignedInCodexVoiceAccount = async (): Promise<CodexVoiceAccountSummary | null> => {
-  const providers: ProviderSetting[] | null = await loadProviders(getChatKvStore());
+  const providers: ProviderSetting[] | null = await loadProviders(resolveChatKvStore());
   const codexProviders: ProviderSettingOpenAIVariant[] = [];
   if (providers !== null) {
     for (let i: number = 0; i < providers.length; i++) {

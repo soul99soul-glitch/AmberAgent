@@ -194,7 +194,9 @@ export default class EntryAbility extends UIAbility {
       if (!display.isFoldable()) return;
       try {
         publishFoldStatus(display.getFoldStatus());
-      } catch (_e) {}
+      } catch (e) {
+        hilog.debug(DOMAIN, TAG, 'initial foldStatus read skipped: %{public}s', String(e));
+      }
       const listener = (status: display.FoldStatus): void => {
         publishFoldStatus(status);
       };
@@ -211,7 +213,9 @@ export default class EntryAbility extends UIAbility {
     this.foldStatusListener = null;
     try {
       display.off('foldStatusChange', listener);
-    } catch (_e) {}
+    } catch (e) {
+      hilog.debug(DOMAIN, TAG, 'foldStatusChange detach skipped: %{public}s', String(e));
+    }
   }
 
   private startSoulNetworkMonitor(): void {
@@ -221,9 +225,13 @@ export default class EntryAbility extends UIAbility {
       netCon.on('netAvailable', (): void => {
         notifyAgentSoulNetworkRecovered();
         notifyMemorySyncNetworkRecovered();
-        syncPersonalTodosWithCloud(getChatKvStore()).catch((): void => {});
+        syncPersonalTodosWithCloud(getChatKvStore()).catch((e: Error): void => {
+          hilog.warn(DOMAIN, TAG, 'todo cloud sync on network recovery failed: %{public}s', e.message);
+        });
         if (AppStorage.get<boolean>('appBackgrounded') !== true) {
-          reportHarmonyDeviceContext('active').catch((): void => {});
+          reportHarmonyDeviceContext('active').catch((e: Error): void => {
+            hilog.warn(DOMAIN, TAG, 'device context report on network recovery failed: %{public}s', e.message);
+          });
           getCrossDeviceSseRuntime().onNetworkRecovered(getChatKvStore());
         }
       });
@@ -546,7 +554,16 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<boolean>(WANT_ROUTE_READY_KEY, false);
     this.stopFoldStatusMonitor();
     if (this.avoidAreaWindow !== null) {
-      try { this.avoidAreaWindow.off('avoidAreaChange'); } catch (_e) {}
+      try {
+        this.avoidAreaWindow.off('windowSizeChange');
+      } catch (e) {
+        hilog.debug(DOMAIN, TAG, 'windowSizeChange detach skipped: %{public}s', String(e));
+      }
+      try {
+        this.avoidAreaWindow.off('avoidAreaChange');
+      } catch (e) {
+        hilog.debug(DOMAIN, TAG, 'avoidAreaChange detach skipped: %{public}s', String(e));
+      }
       this.avoidAreaWindow = null;
     }
     themeWindow = null;
@@ -588,7 +605,9 @@ export default class EntryAbility extends UIAbility {
     }
     // 生成中切后台:声明 desired,由活动集驱动 DATA_TRANSFER 申请(E13;
     //   无活动 run 时不会凭空申请;申请失败经 generationKeepAliveLastError 可观测)
-    setGenerationKeepAliveBackground(this.context, true).catch((): void => {});
+    setGenerationKeepAliveBackground(this.context, true).catch((e: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'background keep-alive activation failed: %{public}s', e.message);
+    });
   }
 
   onDestroy(): void {
@@ -599,7 +618,11 @@ export default class EntryAbility extends UIAbility {
     this.motionPreferences.stop();
     getCrossDeviceSseRuntime().onDestroy();
     getDeviceToolMailboxRuntime().onDestroy();
-    disposeVoiceCallKeepAlive(this.context).catch((): void => {});
-    disposeGenerationKeepAlive(this.context).catch((): void => {});
+    disposeVoiceCallKeepAlive(this.context).catch((e: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'voice keep-alive dispose failed: %{public}s', e.message);
+    });
+    disposeGenerationKeepAlive(this.context).catch((e: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'generation keep-alive dispose failed: %{public}s', e.message);
+    });
   }
 }

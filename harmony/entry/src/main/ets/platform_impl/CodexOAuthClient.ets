@@ -10,7 +10,7 @@
 import { util } from '@kit.ArkTS';
 import type { KeyValueStore, ProviderSetting, ProviderSettingOpenAIVariant } from '@amber/chat-domain';
 import { loadProviders, saveProviders } from '@amber/chat-domain';
-import { getAppContainer, getChatKvStore } from '../di/AppContainer.ets';
+import { resolveChatKvStore, resolveRuntimeHttpClient } from './ChatKvStoreProvider.ets';
 import type { HttpRequest } from '@amber/deepread-domain';
 
 interface HttpTextResult {
@@ -58,7 +58,7 @@ const postJson = async (url: string, jsonBody: string, extraHeaders?: Record<str
     Object.keys(extraHeaders).forEach((k: string): void => { headers[k] = extraHeaders[k]; });
   }
   const req: HttpRequest = { url, method: 'POST', headers, body: jsonBody };
-  const resp = await getAppContainer().httpClient.fetch(req, { signal: undefined });
+  const resp = await resolveRuntimeHttpClient().fetch(req, { signal: undefined });
   return { status: resp.status, body: resp.body };
 };
 
@@ -124,7 +124,7 @@ const buildTokens = (
 };
 
 export const loadCodexTokens = async (providerId: string): Promise<CodexTokens | null> => {
-  const raw: string | null = await getChatKvStore().get(tokensKey(providerId));
+  const raw: string | null = await resolveChatKvStore().get(tokensKey(providerId));
   if (raw === null) return null;
   try {
     return JSON.parse(raw) as CodexTokens;
@@ -134,16 +134,16 @@ export const loadCodexTokens = async (providerId: string): Promise<CodexTokens |
 };
 
 const saveCodexTokens = async (providerId: string, tokens: CodexTokens): Promise<void> => {
-  await getChatKvStore().put(tokensKey(providerId), JSON.stringify(tokens));
+  await resolveChatKvStore().put(tokensKey(providerId), JSON.stringify(tokens));
 };
 
 export const clearCodexTokens = async (providerId: string): Promise<void> => {
-  await getChatKvStore().delete(tokensKey(providerId));
+  await resolveChatKvStore().delete(tokensKey(providerId));
 };
 
 // 登录成功/刷新后:把当前 access token 写回 provider.apiKey(请求层同步读它)
 const syncAccessTokenToProvider = async (providerId: string, accessToken: string): Promise<void> => {
-  const list: ProviderSetting[] | null = await loadProviders(getChatKvStore());
+  const list: ProviderSetting[] | null = await loadProviders(resolveChatKvStore());
   if (list === null) return;
   let dirty: boolean = false;
   const next: ProviderSetting[] = list.map((p: ProviderSetting): ProviderSetting => {
@@ -159,7 +159,7 @@ const syncAccessTokenToProvider = async (providerId: string, accessToken: string
       authMode: v.authMode, brand: v.brand,
     } as ProviderSettingOpenAIVariant;
   });
-  if (dirty) await saveProviders(getChatKvStore(), next);
+  if (dirty) await saveProviders(resolveChatKvStore(), next);
 };
 
 // ===== 设备码流程 =====
@@ -207,7 +207,7 @@ const exchangeAuthorizationCode = async (
     },
     body: form,
   };
-  const resp = await getAppContainer().httpClient.fetch(req, { signal: undefined });
+  const resp = await resolveRuntimeHttpClient().fetch(req, { signal: undefined });
   if (resp.status < 200 || resp.status >= 300) {
     throw new Error(`Codex 令牌交换失败(${resp.status})`);
   }
@@ -332,7 +332,7 @@ export const fetchCodexModels = async (providerId: string): Promise<CodexModelIt
       method: 'GET',
       headers,
     };
-    const resp = await getAppContainer().httpClient.fetch(modelsReq, { signal: undefined });
+    const resp = await resolveRuntimeHttpClient().fetch(modelsReq, { signal: undefined });
     if (resp.status === 401) {
       const retry: CodexTokens | null = await getValidCodexToken(providerId, true);
       if (retry === null) return FALLBACK_MODELS;
@@ -342,7 +342,7 @@ export const fetchCodexModels = async (providerId: string): Promise<CodexModelIt
         method: 'GET',
         headers,
       };
-      const resp2 = await getAppContainer().httpClient.fetch(retryReq, { signal: undefined });
+      const resp2 = await resolveRuntimeHttpClient().fetch(retryReq, { signal: undefined });
       return parseCodexModels(resp2.body);
     }
     return parseCodexModels(resp.body);
