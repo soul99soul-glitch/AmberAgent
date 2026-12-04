@@ -23,7 +23,9 @@ import { Icon } from './ui/Icon.ets';
 @Component
 export struct ChatDrawer {
   @StorageProp('themeEpoch') themeEpoch: number = 0;
+  @StorageProp('statusBarHeight') statusBarHeight: number = 44;
   @StorageProp('navBarHeight') navBarHeight: number = 0;
+  @Prop sideOverlayMode: boolean = false;
   @StorageProp('uiColorMode') themeMode: string = 'system';
   @StorageProp('systemDarkMode') systemDarkMode: boolean = false;
   @StorageProp('themePackId') themePackId: string = '';
@@ -176,6 +178,7 @@ export struct ChatDrawer {
         .width('100%')
         .height(44)
         .padding({ left: 18, right: 18, top: 4 })
+        .margin({ top: this.sideOverlayMode ? this.statusBarHeight + 8 : 0 })
 
         Scroll() {
           Column({ space: 18 }) {

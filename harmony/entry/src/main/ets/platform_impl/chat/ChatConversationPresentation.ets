@@ -37,6 +37,7 @@ export interface ChatPresentationPorts {
   settleScroll: () => void;
   isGenerationActive: () => boolean;
   closeModelMenu: () => void;
+  onRecapVisibilityChange: (open: boolean) => void;
   locateRecap: (conversation: Conversation, nodeId: string, index: number) => void;
   loadTaskPrompts: () => Promise<TaskPrompts>;
   resolveTitleChoice: () => Promise<ChatProviderChoice | null>;
@@ -451,9 +452,11 @@ export class ChatConversationPresentation {
   }
 
   closeRecap(): void {
+    const wasOpen: boolean = this.recapOpen;
     this.recapOpen = false;
     this.recapSourceLoading = false;
     this.recapOpenSeq++;
+    if (wasOpen) this.ports?.onRecapVisibilityChange(false);
   }
 
   async openRecap(force: boolean = false): Promise<void> {
@@ -465,8 +468,10 @@ export class ChatConversationPresentation {
     // The window's keyboard avoidance can otherwise move the anchored panel off screen.
     try { await inputMethod.getController().stopInputSession(); } catch (_error) {}
     if (!this.pageAlive || !this.pageVisible || this.recapOpenSeq !== seq || this.conversation?.id !== id) return;
+    const wasOpen: boolean = this.recapOpen;
     this.recapOpen = true;
     this.recapSourceLoading = true;
+    if (!wasOpen) this.deps.onRecapVisibilityChange(true);
     try {
       // Read the full branch: the timeline may currently display only its tail window.
       const full: Conversation | null = await this.deps.repository.getById(id);

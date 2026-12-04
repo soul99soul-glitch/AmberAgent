@@ -32,6 +32,7 @@ export struct AmberTaskCenterSheet {
   @StorageProp('darkMode') darkMode: boolean = false;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @Prop inbox: TaskInboxProjection;
+  @Prop embeddedInStage: boolean = false;
 
   onBackToChat: () => void = (): void => {};
   onJumpToConversation: (conversationId: string) => void = (_conversationId: string): void => {};
@@ -482,37 +483,39 @@ export struct AmberTaskCenterSheet {
 
   build(): void {
     Column({ space: 8 }) {
-      // 顶栏：标题「任务」+ 短副标题「待办、建议与回顾」，右侧仅保留干净圆形关闭钮
-      Row({ space: 10 }) {
-        Column({ space: 2 }) {
-          Text('任务')
-            .fontSize(16.5)
-            .fontFamily(FONT_SANS_SEMIBOLD)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(INK)
-          Text('待办、建议与回顾')
-            .fontSize(12)
-            .fontFamily(FONT_SANS)
-            .fontColor(INK3)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+      if (!this.embeddedInStage) {
+        // 顶栏：标题「任务」+ 短副标题「待办、建议与回顾」，右侧仅保留干净圆形关闭钮
+        Row({ space: 10 }) {
+          Column({ space: 2 }) {
+            Text('任务')
+              .fontSize(16.5)
+              .fontFamily(FONT_SANS_SEMIBOLD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(INK)
+            Text('待办、建议与回顾')
+              .fontSize(12)
+              .fontFamily(FONT_SANS)
+              .fontColor(INK3)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
 
-        Row() {
-          Icon({ name: 'close', iconSize: 15, color: INK2 })
+          Row() {
+            Icon({ name: 'close', iconSize: 15, color: INK2 })
+          }
+          .width(34)
+          .height(34)
+          .borderRadius(999)
+          .backgroundColor(SURFACE2)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityText('关闭任务面板')
+          .onClick((): void => { this.onBackToChat(); })
         }
-        .width(34)
-        .height(34)
-        .borderRadius(999)
-        .backgroundColor(SURFACE2)
-        .justifyContent(FlexAlign.Center)
+        .width('100%')
         .alignItems(VerticalAlign.Center)
-        .accessibilityText('关闭任务面板')
-        .onClick((): void => { this.onBackToChat(); })
+        .padding({ left: 2, right: 2, bottom: 2 })
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .padding({ left: 2, right: 2, bottom: 2 })
 
       if (this.isEmptyProjection(this.inbox)) {
         this.EmptyStateView()
@@ -523,6 +526,8 @@ export struct AmberTaskCenterSheet {
     .opacity(this.themeEpoch >= 0 ? 1 : 1)
     .width('100%')
     .height('100%')
-    .padding({ left: 16, right: 16, top: 2, bottom: 10 })
+    .padding(this.embeddedInStage
+      ? { left: 20, right: 20, top: 8, bottom: 16 }
+      : { left: 16, right: 16, top: 2, bottom: 10 })
   }
 }

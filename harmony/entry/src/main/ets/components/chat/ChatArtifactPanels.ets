@@ -6,13 +6,14 @@ import { ChatArtifactSession } from '../../platform_impl/chat/ChatArtifactSessio
 @Component
 export struct ChatArtifactPanels {
   @ObjectLink session: ChatArtifactSession;
+  @Prop useStageHost: boolean = false;
   onDraft: (text: string) => void = (_text: string): void => {};
   onRunMiniApp: (appId: string) => void = (_appId: string): void => {};
 
   @Builder
   private artifactShelfSheet() {
     ChatArtifactShelf({ artifacts: this.session.shelfArtifacts,
-      onDismiss: (): void => { this.session.artifactShelfOpen = false; },
+      onDismiss: (): void => { this.session.closeArtifactShelf(); },
       onOpenDocument: (part: UIMessagePartDocument): void => {
         this.session.artifactShelfOpen = false;
         this.session.openDocumentPreview(part);
@@ -68,24 +69,39 @@ export struct ChatArtifactPanels {
 
   build() {
     Column() {
-      // bindSheet 按宿主节点注册；每张 sheet 保持独立且稳定的宿主。
+      // bindSheet 按宿主节点注册；非 compact 宽屏下由 ChatStageHost 承载，不弹阻塞式 sheet。
       Column() {}
         .width(0).height(0)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.session.documentPreviewOpen, this.documentPreviewSheet(), {
+        .bindSheet(!this.useStageHost && this.session.documentPreviewOpen, this.documentPreviewSheet(), {
           height: '85%', showClose: false,
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (!this.useStageHost) this.session.documentPreviewOpen = false;
+            action.dismiss();
+          },
         })
       Column() {}
         .width(0).height(0)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.session.artifactShelfOpen, this.artifactShelfSheet(), {
+        .bindSheet(!this.useStageHost && this.session.artifactShelfOpen
+          && !this.session.documentPreviewOpen && !this.session.artifactDiffOpen, this.artifactShelfSheet(), {
           height: SheetSize.FIT_CONTENT, showClose: false,
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (!this.useStageHost && !this.session.documentPreviewOpen && !this.session.artifactDiffOpen) {
+              this.session.closeArtifactShelf();
+            }
+            action.dismiss();
+          },
         })
       Column() {}
         .width(0).height(0)
         .hitTestBehavior(HitTestMode.None)
-        .bindSheet($$this.session.artifactDiffOpen, this.artifactDiffSheet(), {
+        .bindSheet(!this.useStageHost && this.session.artifactDiffOpen && !this.session.documentPreviewOpen, this.artifactDiffSheet(), {
           height: '85%', showClose: false,
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (!this.useStageHost && !this.session.documentPreviewOpen) this.session.artifactDiffOpen = false;
+            action.dismiss();
+          },
         })
     }.width(0).height(0)
   }

@@ -1,11 +1,15 @@
 import type { SpecialistBot } from '@amber/chat-domain';
 import { ChatConversationDrawerSession } from '../../platform_impl/chat/ChatConversationDrawerSession.ets';
 import { ChatDrawer } from '../ChatDrawer.ets';
-import { BG } from '../../design/tokens.ets';
+import { BG, HOME_GLASS_SHADOW, INK, LINE } from '../../design/tokens.ets';
+import { WIDE_DRAWER_WIDTH_VP } from '../../design/adaptive.ets';
 
 @Component
 export struct ChatConversationDrawerView {
   @ObjectLink session: ChatConversationDrawerSession;
+  @StorageProp('themeEpoch') themeEpoch: number = 0;
+  @StorageProp('reduceMotion') reduceMotion: boolean = false;
+  @Prop useSideDrawer: boolean = false;
   @Prop userNickname: string = '用户';
   @Prop userAvatar: string = '';
   @Prop currentConversationId: string = '';
@@ -24,9 +28,10 @@ export struct ChatConversationDrawerView {
   onOpenAppearance: () => void = (): void => {};
 
   @Builder
-  private DrawerSheetContent(): void {
+  private DrawerSheetContent(sideMode: boolean): void {
     ChatDrawer({
       show: true,
+      sideOverlayMode: sideMode,
       userNickname: this.userNickname,
       userAvatar: this.userAvatar,
       currentConversationId: this.currentConversationId,
@@ -67,18 +72,69 @@ export struct ChatConversationDrawerView {
     })
   }
 
+  private sideDrawerTransition(): TransitionEffect {
+    if (this.reduceMotion) {
+      return TransitionEffect.OPACITY.animation({ duration: 140, curve: Curve.EaseOut });
+    }
+    return TransitionEffect.OPACITY
+      .combine(TransitionEffect.translate({ x: -WIDE_DRAWER_WIDTH_VP }))
+      .animation({ duration: 280, curve: Curve.FastOutSlowIn });
+  }
+
+  private scrimTransition(): TransitionEffect {
+    return TransitionEffect.OPACITY.animation({
+      duration: this.reduceMotion ? 140 : 240,
+      curve: Curve.FastOutSlowIn,
+    });
+  }
+
   build(): void {
-    // 底部弹出大浮层工作台（.bindSheet + SheetSize.LARGE + showClose: false）
-    Column() {}
-      .width(0)
-      .height(0)
-      .hitTestBehavior(HitTestMode.None)
-      .bindSheet(this.session.drawerOpen, this.DrawerSheetContent(), {
-        height: SheetSize.LARGE,
-        showClose: false,
-        dragBar: true,
-        backgroundColor: BG,
-        onDisappear: (): void => { this.session.closeDrawer(); },
-      })
+    Stack({ alignContent: Alignment.TopStart }) {
+      // compact 态保持原底部大浮层（.bindSheet + SheetSize.LARGE + showClose: false）
+      Column() {}
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet(!this.useSideDrawer && this.session.drawerOpen, this.DrawerSheetContent(false), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          dragBar: true,
+          backgroundColor: BG,
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (!this.useSideDrawer && this.session.drawerOpen) {
+              this.session.closeDrawer();
+            }
+            action.dismiss();
+          },
+        })
+
+      // medium / expanded 态：左侧 320vp 滑出浮层工作台（右圆角 20vp + 柔和中性阴影 + INK 8% 暗幕）
+      if (this.useSideDrawer && this.session.drawerOpen) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor(INK)
+          .opacity(0.08)
+          .onClick((): void => { this.session.closeDrawer(); })
+          .transition(this.scrimTransition())
+
+        Column() {
+          this.DrawerSheetContent(true)
+        }
+        .width(WIDE_DRAWER_WIDTH_VP)
+        .height('100%')
+        .backgroundColor(BG)
+        .borderRadius({ topRight: 20, bottomRight: 20 })
+        .border({ width: { right: 0.75 }, color: LINE })
+        .shadow({ radius: 24, color: HOME_GLASS_SHADOW, offsetX: 4, offsetY: 0 })
+        .clip(true)
+        .onClick((): void => {})
+        .transition(this.sideDrawerTransition())
+      }
+    }
+    .opacity(this.themeEpoch >= 0 ? 1 : 1)
+    .width(this.useSideDrawer && this.session.drawerOpen ? '100%' : 0)
+    .height(this.useSideDrawer && this.session.drawerOpen ? '100%' : 0)
+    .hitTestBehavior(this.useSideDrawer && this.session.drawerOpen ? HitTestMode.Default : HitTestMode.None)
   }
 }

@@ -30,6 +30,7 @@ export struct AmberBottomModeBar {
   @Prop attentionTaskCount: number = 0;
   @Prop runningTaskCount: number = 0;
   @Prop unreadNotesCount: number = 0;
+  @Prop horizontalPadding: number = 20;
   @State private indicatorX: number = 0;
   @State private indicatorW: number = 48;
   @State private indicatorReady: boolean = false;
@@ -362,6 +363,6 @@ export struct AmberBottomModeBar {
     }
     .opacity(this.themeEpoch >= 0 ? 1 : 1)
     .width('100%')
-    .padding({ left: 20, right: 20 })
+    .padding({ left: this.horizontalPadding, right: this.horizontalPadding })
   }
 }

@@ -27,7 +27,9 @@ export class ChatArtifactSession {
   shelfArtifacts: ConversationArtifactIndex = {
     images: [], videos: [], docs: [], miniApps: [], widgets: [], svg: [], scenes: [], uiSnapshots: [], duplicateDocumentNames: [],
   };
+  private shelfOpenSeq: number = 0;
   private documentPreviewSeq: number = 0;
+  private artifactDiffSeq: number = 0;
   private previewReader: ((part: UIMessagePartDocument) => Promise<string>) | null = null;
   private alive: boolean = false;
   private visible: boolean = false;
@@ -56,6 +58,11 @@ export class ChatArtifactSession {
   hide(): void { this.visible = false; }
   dispose(): void { this.alive = false; this.visible = false; }
 
+  closeArtifactShelf(): void {
+    this.artifactShelfOpen = false;
+    this.shelfOpenSeq++;
+  }
+
   // 产物架使用完整已提交历史，不受聊天首屏分页窗口限制。
   async openArtifactShelf(): Promise<void> {
     const repository: ConversationRepository | null = this.repository;
@@ -63,17 +70,20 @@ export class ChatArtifactSession {
     if (repository === null || runService === null) return;
     const current: Conversation | null = this.callbacks.currentConversation();
     if (current === null) return;
+    const seq: number = ++this.shelfOpenSeq;
+    this.artifactShelfOpen = true;
     try {
       const stored: Conversation | null = this.callbacks.fullyLoaded()
         ? current : await repository.getById(current.id);
-      if (!this.alive || !this.visible || this.callbacks.currentConversation()?.id !== current.id) return;
+      if (!this.alive || !this.visible || seq !== this.shelfOpenSeq || this.callbacks.currentConversation()?.id !== current.id) return;
       const active: ConversationRunSnapshot | null = runService.snapshot(current.id);
       const full: Conversation | null = active?.conversation ?? stored;
       if (full === null) { this.callbacks.error('会话已不存在'); return; }
       this.shelfArtifacts = collectConversationArtifacts(full, this.callbacks.enableGenerativeWidgets());
-      this.artifactShelfOpen = true;
     } catch (error) {
-      if (this.alive && this.callbacks.currentConversation()?.id === current.id) this.callbacks.error(`无法打开产物架：${(error as Error).message}`);
+      if (this.alive && seq === this.shelfOpenSeq && this.callbacks.currentConversation()?.id === current.id) {
+        this.callbacks.error(`无法打开产物架：${(error as Error).message}`);
+      }
     }
   }
 
@@ -82,17 +92,20 @@ export class ChatArtifactSession {
     const runService: ConversationRunService | null = this.runService;
     if (repository === null || runService === null) return;
     if (this.callbacks.currentConversation()?.id !== source.conversationId) { this.callbacks.error('来源会话已切换'); return; }
+    const seq: number = this.shelfOpenSeq;
     try {
       const stored: Conversation | null = await repository.getById(source.conversationId);
-      if (!this.alive || !this.visible || this.callbacks.currentConversation()?.id !== source.conversationId) return;
+      if (!this.alive || !this.visible || seq !== this.shelfOpenSeq || this.callbacks.currentConversation()?.id !== source.conversationId) return;
       const active: ConversationRunSnapshot | null = runService.snapshot(source.conversationId);
       const full: Conversation | null = active?.conversation ?? stored;
       const index: number = full === null ? -1 : artifactSourceNodeIndex(full, source);
       if (full === null || index < 0) { this.callbacks.error('来源消息已不存在或不在当前分支'); return; }
-      this.artifactShelfOpen = false;
+      this.closeArtifactShelf();
       this.callbacks.locateSource(full, source.nodeId, index);
     } catch (error) {
-      if (this.alive && this.callbacks.currentConversation()?.id === source.conversationId) this.callbacks.error(`无法定位来源：${(error as Error).message}`);
+      if (this.alive && seq === this.shelfOpenSeq && this.callbacks.currentConversation()?.id === source.conversationId) {
+        this.callbacks.error(`无法定位来源：${(error as Error).message}`);
+      }
     }
   }
 
@@ -105,16 +118,21 @@ export class ChatArtifactSession {
       (d: UIMessagePartDocument): boolean =>
         (d.fileName.length > 0 ? d.fileName : '(未命名)') === fileName);
     if (matches.length < 2) return;
+    const seq: number = ++this.artifactDiffSeq;
     this.artifactDiffTitle = `版本对比:${fileName}`;
     this.artifactDiffText = '正在读取两个版本…';
     this.artifactDiffOpen = true;
     try {
       const older: string = await readDocumentPreview(matches[matches.length - 2]);
       const newer: string = await readDocumentPreview(matches[matches.length - 1]);
-      this.artifactDiffText = this.diffTextSummary(older, newer);
+      if (this.alive && this.artifactDiffOpen && seq === this.artifactDiffSeq) {
+        this.artifactDiffText = this.diffTextSummary(older, newer);
+      }
     } catch (e) {
-      const msg: string = e instanceof Error ? e.message : String(e);
-      this.artifactDiffText = `无法对比:${msg}`;
+      if (this.alive && this.artifactDiffOpen && seq === this.artifactDiffSeq) {
+        const msg: string = e instanceof Error ? e.message : String(e);
+        this.artifactDiffText = `无法对比:${msg}`;
+      }
     }
   }
 

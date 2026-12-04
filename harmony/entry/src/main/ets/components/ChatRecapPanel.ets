@@ -15,6 +15,7 @@ export struct ChatRecapPanel {
   @Prop error: string = '';
   @Prop stale: boolean = false;
   @Prop topInset: number = 80;
+  @Prop embeddedInStage: boolean = false;
   onClose: () => void = (): void => {};
   onRefresh: () => void = (): void => {};
   onLocate: (node: ConversationRecapNode) => void = (_node: ConversationRecapNode): void => {};
@@ -123,54 +124,69 @@ export struct ChatRecapPanel {
   }
 
   build(): void {
-    Stack({ alignContent: Alignment.Top }) {
-      Column()
-        .width('100%').height('100%').backgroundColor('#14000000')
-        .onClick((): void => { this.onClose(); })
-        .transition(TransitionEffect.OPACITY
-          .animation({ duration: MOTION_OVERLAY, curve: Curve.EaseOut }))
-      Row() {
+    if (this.embeddedInStage) {
+      Scroll() {
         Column() {
-          Row() {
-            Icon({ name: 'history', iconSize: 18, color: this.accentColorStore })
-            Text('对话回顾').fontSize(HEADER).fontWeight(FontWeight.Bold).fontColor(INK)
-              .layoutWeight(1).margin({ left: 8 })
-            Row() {
-              Icon({ name: 'retry', iconSize: 18, color: this.loading ? INK3 : this.accentColorStore })
-            }
-            .width(44).height(44).justifyContent(FlexAlign.Center)
-            .enabled(!this.loading).onClick((): void => { this.onRefresh(); })
-            .accessibilityText('刷新回顾')
-            Row() {
-              Icon({ name: 'close', iconSize: 18, color: INK2 })
-            }
-            .width(44).height(44).justifyContent(FlexAlign.Center)
-            .onClick((): void => { this.onClose(); }).accessibilityText('关闭回顾')
+          this.StatusContent()
+          if (this.recap !== null) {
+            this.RecapContent(this.recap)
           }
-          .width('100%').padding({ left: 16, right: 4, top: 8, bottom: 8 })
-          Divider().color(LINE).strokeWidth(0.5)
-          Scroll() {
-            Column() {
-              this.StatusContent()
-              if (this.recap !== null) {
-                this.RecapContent(this.recap)
-              }
-            }
-            .width('100%').alignItems(HorizontalAlign.Start).padding(16)
-          }
-          .width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
         }
-        .width('100%').height('100%')
-        .backgroundColor(SURFACE2).borderRadius(20).border({ width: 1, color: LINE }).clip(true)
-        .onClick((): void => {})
-        .transition(TransitionEffect.OPACITY
-          .combine(TransitionEffect.scale({ x: 0.96, y: 0.96, centerX: '50%', centerY: '0%' }))
-          .combine(TransitionEffect.translate({ y: -3 }))
-          .animation({ duration: MOTION_OVERLAY, curve: Curve.EaseOut }))
+        .width('100%').alignItems(HorizontalAlign.Start)
+        .padding({ left: 20, right: 20, top: 8, bottom: 24 })
       }
-      .width('100%').height('65%').constraintSize({ maxHeight: 520 })
-      .padding({ left: 20, right: 20 }).margin({ top: this.topInset })
+      .width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Auto)
+      .opacity(this.themeEpoch >= 0 ? 1 : 1)
+    } else {
+      Stack({ alignContent: Alignment.Top }) {
+        Column()
+          .width('100%').height('100%').backgroundColor('#14000000')
+          .onClick((): void => { this.onClose(); })
+          .transition(TransitionEffect.OPACITY
+            .animation({ duration: MOTION_OVERLAY, curve: Curve.EaseOut }))
+        Row() {
+          Column() {
+            Row() {
+              Icon({ name: 'history', iconSize: 18, color: this.accentColorStore })
+              Text('对话回顾').fontSize(HEADER).fontWeight(FontWeight.Bold).fontColor(INK)
+                .layoutWeight(1).margin({ left: 8 })
+              Row() {
+                Icon({ name: 'retry', iconSize: 18, color: this.loading ? INK3 : this.accentColorStore })
+              }
+              .width(44).height(44).justifyContent(FlexAlign.Center)
+              .enabled(!this.loading).onClick((): void => { this.onRefresh(); })
+              .accessibilityText('刷新回顾')
+              Row() {
+                Icon({ name: 'close', iconSize: 18, color: INK2 })
+              }
+              .width(44).height(44).justifyContent(FlexAlign.Center)
+              .onClick((): void => { this.onClose(); }).accessibilityText('关闭回顾')
+            }
+            .width('100%').padding({ left: 16, right: 4, top: 8, bottom: 8 })
+            Divider().color(LINE).strokeWidth(0.5)
+            Scroll() {
+              Column() {
+                this.StatusContent()
+                if (this.recap !== null) {
+                  this.RecapContent(this.recap)
+                }
+              }
+              .width('100%').alignItems(HorizontalAlign.Start).padding(16)
+            }
+            .width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
+          }
+          .width('100%').height('100%')
+          .backgroundColor(SURFACE2).borderRadius(20).border({ width: 1, color: LINE }).clip(true)
+          .onClick((): void => {})
+          .transition(TransitionEffect.OPACITY
+            .combine(TransitionEffect.scale({ x: 0.96, y: 0.96, centerX: '50%', centerY: '0%' }))
+            .combine(TransitionEffect.translate({ y: -3 }))
+            .animation({ duration: MOTION_OVERLAY, curve: Curve.EaseOut }))
+        }
+        .width('100%').height('65%').constraintSize({ maxHeight: 520 })
+        .padding({ left: 20, right: 20 }).margin({ top: this.topInset })
+      }
+      .width('100%').height('100%').opacity(this.themeEpoch >= 0 ? 1 : 1)
     }
-    .width('100%').height('100%').opacity(this.themeEpoch >= 0 ? 1 : 1)
   }
 }

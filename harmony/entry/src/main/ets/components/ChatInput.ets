@@ -56,6 +56,7 @@ export struct ChatInput {
   @Prop pasteLongTextAsFile: boolean = false;
   @Prop pasteLongTextThreshold: number = 1000;
   @Prop voiceCallAvailable: boolean = false;
+  @Prop horizontalPadding: number = 20;
   // D0-8:@提及角色候选(ChatPage 装配;空数组 = 不启用面板)
   @Prop mentionRoles: MentionRoleItem[] = [];
   onTextChange: (value: string) => void = (_v: string): void => {};
@@ -428,7 +429,7 @@ export struct ChatInput {
         .width('100%')
         .enabled(!this.disabled || this.sending)
         .opacity(this.disabled ? 0.55 : 1)
-        .padding({ left: 20, right: 20, top: 6, bottom: 8 })
+        .padding({ left: this.horizontalPadding, right: this.horizontalPadding, top: 6, bottom: 8 })
         .alignItems(VerticalAlign.Center)
 
       }

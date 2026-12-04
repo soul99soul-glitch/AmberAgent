@@ -26,6 +26,7 @@ export struct ChatArtifactShelf {
   @Prop artifacts: ConversationArtifactIndex = {
     images: [], videos: [], docs: [], miniApps: [], widgets: [], svg: [], scenes: [], uiSnapshots: [], duplicateDocumentNames: [],
   };
+  @Prop embeddedInStage: boolean = false;
   onDismiss: () => void = (): void => {};
   onOpenDocument: (part: UIMessagePartDocument) => void = (_part: UIMessagePartDocument): void => {};
   onOpenDiff: (name: string) => void = (_name: string): void => {};
@@ -584,15 +585,23 @@ export struct ChatArtifactShelf {
   build(): void {
     Stack({ alignContent: Alignment.TopStart }) {
       Column({ space: 12 }) {
-        Row() {
-          if (this.hasSelection()) {
-            Text('返回').fontSize(META).fontColor(ACCENT).constraintSize({ minWidth: 44, minHeight: 44 })
+        if (!this.embeddedInStage) {
+          Row() {
+            if (this.hasSelection()) {
+              Text('返回').fontSize(META).fontColor(ACCENT).constraintSize({ minWidth: 44, minHeight: 44 })
+                .padding({ right: 12 }).onClick((): void => { this.clearSelection(); })
+            }
+            Text(this.hasSelection() ? '产物预览' : '产物架').fontSize(18).fontColor(INK).layoutWeight(1)
+            Text('关闭').fontSize(META).fontColor(ACCENT).constraintSize({ minWidth: 44, minHeight: 44 })
+              .padding({ left: 12 }).onClick((): void => { this.onDismiss(); })
+          }.width('100%')
+        } else if (this.hasSelection()) {
+          Row() {
+            Text('‹ 返回列表').fontSize(META).fontColor(ACCENT).constraintSize({ minWidth: 44, minHeight: 36 })
               .padding({ right: 12 }).onClick((): void => { this.clearSelection(); })
-          }
-          Text(this.hasSelection() ? '产物预览' : '产物架').fontSize(18).fontColor(INK).layoutWeight(1)
-          Text('关闭').fontSize(META).fontColor(ACCENT).constraintSize({ minWidth: 44, minHeight: 44 })
-            .padding({ left: 12 }).onClick((): void => { this.onDismiss(); })
-        }.width('100%')
+            Blank()
+          }.width('100%')
+        }
         if (this.selected !== null) {
           this.WidgetPreview()
         } else if (this.selectedVideo !== null) {
@@ -607,8 +616,13 @@ export struct ChatArtifactShelf {
           this.ArtifactList()
         }
       }.width('100%')
-        .padding({ left: 20, right: 20, top: 12, bottom: 20 + this.navBarHeight }).backgroundColor(BG)
+        .height(this.embeddedInStage ? '100%' : undefined)
+        .padding(this.embeddedInStage
+          ? { left: 20, right: 20, top: 8, bottom: 20 + this.navBarHeight }
+          : { left: 20, right: 20, top: 12, bottom: 20 + this.navBarHeight })
+        .backgroundColor(this.embeddedInStage ? Color.Transparent : BG)
     }.width('100%')
+      .height(this.embeddedInStage ? '100%' : undefined)
       .bindContentCover(this.imagePreview.length > 0, this.ImagePreviewCover(), {
         onWillDismiss: (): void => { this.imagePreview = ''; },
       })

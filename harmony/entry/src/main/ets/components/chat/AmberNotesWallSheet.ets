@@ -81,6 +81,7 @@ export struct AmberNotesWallSheet {
   @StorageProp(APP_STORAGE_SPECIALIST_BOTS_EPOCH) botsEpoch: number = 0;
   @StorageProp(APP_STORAGE_MAIN_CONVERSATION_ID) mainConversationIdStore: string = '';
   @ObjectLink cloudDialogue: ChatCloudDialogueSession;
+  @Prop embeddedInStage: boolean = false;
 
   onBackToChat: () => void = (): void => {};
   onOpenProactiveSettings: () => void = (): void => {};
@@ -645,49 +646,51 @@ export struct AmberNotesWallSheet {
 
   build(): void {
     Column({ space: 8 }) {
-      // 顶栏：标题「动态」+ 副标题「主动留言与发现」+ 右侧简洁齿轮钮与圆形关闭钮
-      Row({ space: 8 }) {
-        Column({ space: 2 }) {
-          Text('动态')
-            .fontSize(16.5)
-            .fontFamily(FONT_SANS_SEMIBOLD)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(INK)
-          Text('主动留言与发现')
-            .fontSize(12)
-            .fontFamily(FONT_SANS)
-            .fontColor(INK3)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+      if (!this.embeddedInStage) {
+        // 顶栏：标题「动态」+ 副标题「主动留言与发现」+ 右侧简洁齿轮钮与圆形关闭钮
+        Row({ space: 8 }) {
+          Column({ space: 2 }) {
+            Text('动态')
+              .fontSize(16.5)
+              .fontFamily(FONT_SANS_SEMIBOLD)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(INK)
+            Text('主动留言与发现')
+              .fontSize(12)
+              .fontFamily(FONT_SANS)
+              .fontColor(INK3)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
 
-        Row() {
-          Icon({ name: 'gear', iconSize: 16, color: INK2 })
-        }
-        .width(34)
-        .height(34)
-        .borderRadius(999)
-        .backgroundColor(SURFACE2)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(VerticalAlign.Center)
-        .accessibilityText('主动任务与定时设置')
-        .onClick((): void => { this.onOpenProactiveSettings(); })
+          Row() {
+            Icon({ name: 'gear', iconSize: 16, color: INK2 })
+          }
+          .width(34)
+          .height(34)
+          .borderRadius(999)
+          .backgroundColor(SURFACE2)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityText('主动任务与定时设置')
+          .onClick((): void => { this.onOpenProactiveSettings(); })
 
-        Row() {
-          Icon({ name: 'close', iconSize: 15, color: INK2 })
+          Row() {
+            Icon({ name: 'close', iconSize: 15, color: INK2 })
+          }
+          .width(34)
+          .height(34)
+          .borderRadius(999)
+          .backgroundColor(SURFACE2)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityText('关闭动态面板')
+          .onClick((): void => { this.onBackToChat(); })
         }
-        .width(34)
-        .height(34)
-        .borderRadius(999)
-        .backgroundColor(SURFACE2)
-        .justifyContent(FlexAlign.Center)
+        .width('100%')
         .alignItems(VerticalAlign.Center)
-        .accessibilityText('关闭动态面板')
-        .onClick((): void => { this.onBackToChat(); })
+        .padding({ left: 2, right: 2, bottom: 2 })
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .padding({ left: 2, right: 2, bottom: 2 })
 
       if (this.isEmptyProjection(this.currentProjection())) {
         this.EmptyStateView()
@@ -698,7 +701,9 @@ export struct AmberNotesWallSheet {
     .opacity(this.themeEpoch >= 0 ? 1 : 1)
     .width('100%')
     .height('100%')
-    .padding({ left: 16, right: 16, top: 2, bottom: 10 })
+    .padding(this.embeddedInStage
+      ? { left: 20, right: 20, top: 8, bottom: 16 }
+      : { left: 16, right: 16, top: 2, bottom: 10 })
     .bindSheet($$this.detailOpen, this.NoteDetailSheetContent(), {
       height: SheetSize.LARGE,
       detents: [SheetSize.MEDIUM, SheetSize.LARGE],

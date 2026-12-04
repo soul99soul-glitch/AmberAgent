@@ -45,7 +45,7 @@ import { runChatVisualFixture } from '../platform_impl/ChatVisualFixture.ets';
 import { cancelNativePluginJsSessions } from '../platform_impl/NativePluginJsTransport.ets';
 import { getMemoryTopicCoordinator } from '../platform_impl/MemoryTopicOps.ets';
 import { getWebMountOAuthRuntime } from '../platform_impl/WebMountOAuthRuntime.ets';
-import { publishWindowSize } from '../design/adaptive.ets';
+import { publishFoldStatus, publishWindowSize } from '../design/adaptive.ets';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.EntryAbility';
@@ -185,6 +185,34 @@ export default class EntryAbility extends UIAbility {
   private systemBottomPx: number = 0;
   private navIndicatorBottomPx: number = 0;
   private systemDarkMode: boolean = false;
+  private foldStatusListener: ((status: display.FoldStatus) => void) | null = null;
+
+  private startFoldStatusMonitor(): void {
+    if (this.foldStatusListener !== null) return;
+    try {
+      if (!canIUse('SystemCapability.Window.SessionManager')) return;
+      if (!display.isFoldable()) return;
+      try {
+        publishFoldStatus(display.getFoldStatus());
+      } catch (_e) {}
+      const listener = (status: display.FoldStatus): void => {
+        publishFoldStatus(status);
+      };
+      display.on('foldStatusChange', listener);
+      this.foldStatusListener = listener;
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'foldStatusChange monitor skipped: %{public}s', String(e));
+    }
+  }
+
+  private stopFoldStatusMonitor(): void {
+    if (this.foldStatusListener === null) return;
+    const listener = this.foldStatusListener;
+    this.foldStatusListener = null;
+    try {
+      display.off('foldStatusChange', listener);
+    } catch (_e) {}
+  }
 
   private startSoulNetworkMonitor(): void {
     if (this.soulNetConnection !== null) return;
@@ -429,6 +457,7 @@ export default class EntryAbility extends UIAbility {
         this.syncBottomNavBarHeight();
         publishWindowSize(size.width, size.height, this.displayDensity);
       });
+      this.startFoldStatusMonitor();
       // 字体走 UIContext 注册(全局 font.registerFont 本机实测不生效,见 design/fonts.ets);
       // 独立 try:getUIContext 竞态抛异常时不得连累沉浸式设置
       try {
@@ -515,6 +544,7 @@ export default class EntryAbility extends UIAbility {
   onWindowStageDestroy(): void {
     wantRouteRouter = null;
     AppStorage.setOrCreate<boolean>(WANT_ROUTE_READY_KEY, false);
+    this.stopFoldStatusMonitor();
     if (this.avoidAreaWindow !== null) {
       try { this.avoidAreaWindow.off('avoidAreaChange'); } catch (_e) {}
       this.avoidAreaWindow = null;
@@ -563,6 +593,7 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'onDestroy — 清理后台任务与进度发布');
+    this.stopFoldStatusMonitor();
     this.stopSoulNetworkMonitor();
     stopDeviceContextReporting();
     this.motionPreferences.stop();

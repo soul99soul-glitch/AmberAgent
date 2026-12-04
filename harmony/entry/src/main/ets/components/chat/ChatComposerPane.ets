@@ -15,6 +15,7 @@ import { Icon } from '../ui/Icon.ets';
 import { VoiceCallController } from '../../platform_impl/voice/VoiceCallController.ets';
 import { VoiceCallTalkBar } from '../voice/VoiceCallTalkBar.ets';
 import { ACCENT, BG, BG_FADE_END, BG_FADE_START, ERROR, ERROR_BG, HOME_GLASS_EDGE, HOME_GLASS_SHADOW, INK2, INK3, LINE, META, OVERLAY, SURFACE2 } from '../../design/tokens.ets';
+import type { StageMode } from '../../design/adaptive.ets';
 
 @Component
 export struct ChatComposerPane {
@@ -27,6 +28,8 @@ export struct ChatComposerPane {
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
   @StorageProp('agentSoulDisplayName') agentSoulDisplayName: string = 'Amber';
   @Prop navBarHeight: number = 0;
+  @Prop stageMode: StageMode = 'sheet';
+  @Prop horizontalPadding: number = 20;
   @Prop keyboardVisible: boolean = false;
   @Prop storageDegraded: boolean = false;
   @Prop retryStatus: string = '';
@@ -137,7 +140,7 @@ export struct ChatComposerPane {
 
   @Builder
   InlineDockPanel(): void {
-    if (this.activeTab !== 'chat') {
+    if (this.stageMode === 'sheet' && this.activeTab !== 'chat') {
       Column() {
         // 顶部拖拽握把：支持下拉跟手收起回「对话」
         Row() {
@@ -442,6 +445,7 @@ export struct ChatComposerPane {
               pasteLongTextAsFile: this.presentation.displaySettings.pasteLongTextAsFile,
               pasteLongTextThreshold: this.presentation.displaySettings.pasteLongTextThreshold,
               voiceCallAvailable: !this.cloudDialogue.isActiveMode(),
+              horizontalPadding: this.horizontalPadding,
               onTextChange: (v: string): void => {
                 this.composer.setInputText(v);
               },
@@ -466,8 +470,8 @@ export struct ChatComposerPane {
           }
         }
         .width('100%')
-        .opacity(this.activeTab === 'chat' ? 1 : 0)
-        .visibility(this.activeTab === 'chat' ? Visibility.Visible : Visibility.None)
+        .opacity(this.stageMode !== 'sheet' || this.activeTab === 'chat' ? 1 : 0)
+        .visibility(this.stageMode !== 'sheet' || this.activeTab === 'chat' ? Visibility.Visible : Visibility.None)
 
         AmberBottomModeBar({
           cloudDialogue: this.cloudDialogue,
@@ -478,6 +482,7 @@ export struct ChatComposerPane {
           attentionTaskCount: this.taskInbox.attentionCount,
           runningTaskCount: this.taskInbox.badgeCount - this.taskInbox.attentionCount,
           unreadNotesCount: this.unreadNotesCount,
+          horizontalPadding: this.horizontalPadding,
           onSelectTab: (tab: BottomDockTab): void => { this.onSelectTab(tab); },
           onOpenGatewaySettings: (): void => { this.onOpenGatewaySettings(); },
         })

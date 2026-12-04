@@ -78,14 +78,14 @@ export class ChatConversationDrawerSession {
     this.dependencies?.onNavigate('conversation', id);
   }
   newChat(): void { this.dependencies?.onNavigate('newChat', ''); }
-  openDrawerTasks(): void { this.drawerOpen = false; this.dependencies?.onNavigate('tasks', ''); }
-  openDrawerHistory(): void { this.drawerOpen = false; this.dependencies?.onNavigate('history', ''); }
-  openDrawerPersona(): void { this.drawerOpen = false; this.dependencies?.onNavigate('persona', ''); }
-  openDrawerCouncil(): void { this.drawerOpen = false; this.dependencies?.onNavigate('council', ''); }
-  openDrawerWebMount(): void { this.drawerOpen = false; this.dependencies?.onNavigate('webmount', ''); }
-  openDrawerApps(): void { this.drawerOpen = false; this.dependencies?.onNavigate('apps', ''); }
-  openDrawerSettings(): void { this.drawerOpen = false; this.dependencies?.onNavigate('settings', ''); }
-  editDrawerNickname(_name: string): void { this.drawerOpen = false; this.dependencies?.onNavigate('profile', ''); }
+  openDrawerTasks(): void { this.closeDrawer(); this.dependencies?.onNavigate('tasks', ''); }
+  openDrawerHistory(): void { this.closeDrawer(); this.dependencies?.onNavigate('history', ''); }
+  openDrawerPersona(): void { this.closeDrawer(); this.dependencies?.onNavigate('persona', ''); }
+  openDrawerCouncil(): void { this.closeDrawer(); this.dependencies?.onNavigate('council', ''); }
+  openDrawerWebMount(): void { this.closeDrawer(); this.dependencies?.onNavigate('webmount', ''); }
+  openDrawerApps(): void { this.closeDrawer(); this.dependencies?.onNavigate('apps', ''); }
+  openDrawerSettings(): void { this.closeDrawer(); this.dependencies?.onNavigate('settings', ''); }
+  editDrawerNickname(_name: string): void { this.closeDrawer(); this.dependencies?.onNavigate('profile', ''); }
 
   deleteDrawerConversation(item: ConversationSummary): void {
     const deps = this.dependencies;

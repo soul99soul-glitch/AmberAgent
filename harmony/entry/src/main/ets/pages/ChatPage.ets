@@ -131,10 +131,15 @@ import type { ChatMessageArchiveSource } from '@amber/chat-domain';
 import { ChatMessageToolPreviewSheet } from '../components/ChatMessageToolPreviewSheet.ets';
 import { ChatMessageActionsSheet } from '../components/ChatMessageActionsSheet.ets';
 import { AgentMessageActionsSheet } from '../components/AgentMessageActionsSheet.ets';
-import { HomeListPane } from '../components/HomeListPane.ets';
 import {
-  isTwoPaneWindow, twoPaneListWidth, WINDOW_HEIGHT_VP_KEY, WINDOW_WIDTH_VP_KEY,
+  composerHorizontalPadding, conversationOffsetX, FOLD_TICK_KEY, headerEdgeBlurHeight,
+  headerTopSpacerHeight, resolveShellLayout, WIDE_STAGE_PINNED_KV_KEY,
+  WINDOW_HEIGHT_VP_KEY, WINDOW_WIDTH_VP_KEY, type ShellLayout,
 } from '../design/adaptive.ets';
+import {
+  ChatStageSession, type PersonaStageTab, type StageArtifactSubKind, type StageContentKind, type StageRunSubKind,
+} from '../platform_impl/chat/ChatStageSession.ets';
+import { ChatStageHost } from '../components/chat/ChatStageHost.ets';
 import { sha256HexUtf8 } from '../platform_impl/EntryLocalToolPorts.ets';
 import { ensureSearchSdk } from '../platform_impl/SearchSdkInit.ets';
 import {
@@ -339,10 +344,21 @@ struct ChatPage {
   @StorageProp(APP_STORAGE_MAIN_CONVERSATION_ID) mainConversationIdStore: string = '';
   @StorageProp('activeArtifactInteraction') activeArtifactInteraction: string = '';
   @StorageProp('chatStorageDegraded') storageDegraded: boolean = false;
-  // 两栏(平板 / 折叠屏展开横屏):左侧首页窄栏 + 右侧本页聊天,见 design/adaptive.ets
-  @StorageProp(WINDOW_WIDTH_VP_KEY) windowWidthVp: number = 0;
-  @StorageProp(WINDOW_HEIGHT_VP_KEY) windowHeightVp: number = 0;
-  @State homePaneVisible: boolean = false;
+  @StorageProp('reduceMotion') reduceMotion: boolean = false;
+  // 折叠屏 / 宽屏三档布局订阅（design/adaptive.ets）：窗口尺寸与折叠态变化驱动无损迁移
+  @StorageProp(WINDOW_WIDTH_VP_KEY) @Watch('onWindowMetricsChanged') windowWidthVp: number = 0;
+  @StorageProp(WINDOW_HEIGHT_VP_KEY) @Watch('onWindowMetricsChanged') windowHeightVp: number = 0;
+  @StorageProp(FOLD_TICK_KEY) @Watch('onFoldTickChanged') foldTick: number = 0;
+  @State stage: ChatStageSession = new ChatStageSession();
+  @State timelineReflowOpacity: number = 1;
+  private foldAnchorAtBottom: boolean = true;
+  private foldAnchorMessageId: string = '';
+  private foldAnchorPending: boolean = false;
+  private foldAnchorCapturedAt: number = 0;
+  private foldRestoreTimer: number = -1;
+  private lastObservedArtifactCount: number = -1;
+  private lastObservedTaskBadge: number = -1;
+  private lastObservedNotesBadge: number = -1;
   // 两栏左栏高亮的会话(conversation 非响应式,在 attachConversationRun 统一入口同步)
   // conversation 非响应式:尾窗先置 conversationLoaded,全量会话晚一拍才到;
   //   到达时递增,让空态 hero 的判断重算(否则两步间若有重绘,hero 永远不出现)
@@ -410,7 +426,6 @@ struct ChatPage {
   // D-108:拒绝理由弹窗态(ToolDenyReasonDialog;空 = 关闭)
   // D-110:上下文用量指示(ContextUsageIndicator)— compacts/窗口快照 + 压缩活动计数
   // TopModelMenu:顶部模型快速切换下拉(Android TopModelMenu.kt)
-  @State chatHeaderHeight: number = 108;
   @State composerHeight: number = 132;
   @State @Watch('syncMacTaskPolling') bottomDockTab: BottomDockTab = 'chat';
   @State private macTaskSessions: MacGatewaySession[] = [];
@@ -469,6 +484,7 @@ struct ChatPage {
 
   private syncStreamingFrameRate(): void {
     this.presentation.setAppBackgrounded(this.appBackgrounded);
+    this.syncMacTaskPolling();
     const conversationId: string | null = this.presentation.conversation?.id ?? null;
     if (this.appBackgrounded) {
       this.clearBotConversationViewed();
@@ -547,6 +563,10 @@ struct ChatPage {
     if (this.greetTimer !== -1) { clearInterval(this.greetTimer); this.greetTimer = -1; }
     if (this.cursorTimer !== -1) { clearInterval(this.cursorTimer); this.cursorTimer = -1; }
     if (this.highlightTimer !== -1) { clearTimeout(this.highlightTimer); this.highlightTimer = -1; }
+    if (this.foldRestoreTimer !== undefined && this.foldRestoreTimer !== -1) {
+      clearTimeout(this.foldRestoreTimer);
+      this.foldRestoreTimer = -1;
+    }
     this.stopCrossDevicePolling();
   }
 
@@ -626,7 +646,7 @@ struct ChatPage {
       const target: CrossDeviceDeepLinkTarget = JSON.parse(raw) as CrossDeviceDeepLinkTarget;
       this.refreshCrossDeviceInbox();
       if (target.kind === 'proactive') {
-        this.bottomDockTab = 'notes';
+        this.selectBottomDockTab('notes');
       } else if (target.kind === 'cloud_dialogue') {
         this.cloudDialogue.pollOnce(true).catch((): void => {});
       }
@@ -1177,7 +1197,7 @@ struct ChatPage {
             return;
           }
           const docUrl: string = localPath.startsWith('file://') ? localPath : `file://${localPath}`;
-          this.artifacts.openDocumentPreview({
+          this.openDocumentPreviewSurface({
             type: 'document',
             url: docUrl,
             fileName: name,
@@ -1357,7 +1377,6 @@ struct ChatPage {
     this.pageVisible = true;
     setVoiceCallPageVisible(this.voiceCall, true);
     this.syncMacTaskPolling();
-    this.homePaneVisible = true;
     markWantRoutingReady(this.getUIContext().getRouter());
     this.syncStreamingFrameRate();
     if (getCrossDeviceSseRuntime().isConnected()) this.cloudDialogue.pollOnce(true).catch((): void => {});
@@ -1419,7 +1438,9 @@ struct ChatPage {
     this.syncMacTaskPolling();
     this.clearBotConversationViewed();
     this.resetTopBarMood();
-    this.homePaneVisible = false;
+    if (this.stage.content === 'run' && (this.stage.runSubKind === 'subagent' || this.stage.runSubKind === 'council')) {
+      this.closeStageSurface();
+    }
     this.presentation.hide();
     this.composer.hide();
     this.cloudDialogue.hide();
@@ -1436,16 +1457,30 @@ struct ChatPage {
 
   onBackPress(): boolean {
     if (this.messageActions.workspacePanelOpen) { this.messageActions.workspacePanelOpen = false; return true; }
-    if (this.runDetails.councilSheetOpen) { this.runDetails.councilSheetOpen = false; return true; }
-    if (this.presentation.recapOpen) { this.presentation.closeRecap(); return true; }
-    if (this.messageActions.exportSheetOpen) { this.messageActions.exportSheetOpen = false; return true; }
-    if (this.artifacts.documentPreviewOpen) { this.artifacts.documentPreviewOpen = false; return true; }
     if (this.runDetails.denyDialogOpen) { this.runDetails.dismissDenyDialog(); return true; }
+    if (this.messageActions.exportSheetOpen) { this.messageActions.exportSheetOpen = false; return true; }
     if (this.modelContext.modelMenuOpen || this.modelContext.modelMenuLoading) { this.modelContext.closeModelMenu(); return true; }
     if (this.modelContext.contextMeterOpen) { this.modelContext.contextMeterOpen = false; return true; }
     if (this.botEditorOpen) { this.botEditorOpen = false; return true; }
-    if (this.bottomDockTab !== 'chat') { this.selectBottomDockTab('chat'); return true; }
+    if (this.embodimentSheetOpen) { this.embodimentSheetOpen = false; return true; }
     if (this.drawer.drawerOpen) { this.drawer.closeDrawer(); return true; }
+    if (this.stage.isOpen()) {
+      const inArtifactDetail: boolean = (this.stage.content === 'artifacts'
+        || (this.stage.content === 'persona' && this.stage.personaTab === 'artifacts'))
+        && this.stage.artifactSubKind !== 'shelf';
+      if (inArtifactDetail) {
+        this.returnToStageArtifactShelf();
+      } else {
+        this.closeStageSurface();
+      }
+      return true;
+    }
+    if (this.runDetails.councilSheetOpen) { this.runDetails.councilSheetOpen = false; return true; }
+    if (this.presentation.recapOpen) { this.presentation.closeRecap(); return true; }
+    if (this.artifacts.documentPreviewOpen) { this.artifacts.documentPreviewOpen = false; return true; }
+    if (this.artifacts.artifactDiffOpen) { this.artifacts.artifactDiffOpen = false; return true; }
+    if (this.artifacts.artifactShelfOpen) { this.artifacts.closeArtifactShelf(); return true; }
+    if (this.bottomDockTab !== 'chat') { this.selectBottomDockTab('chat'); return true; }
     return false;
   }
 
@@ -1453,16 +1488,356 @@ struct ChatPage {
     if (!this.onBackPress()) router.back();
   }
 
-  private twoPane(): boolean {
-    return isTwoPaneWindow(this.windowWidthVp, this.windowHeightVp);
+  private shellLayout(): ShellLayout {
+    return resolveShellLayout(this.windowWidthVp, this.windowHeightVp);
   }
 
-  pageTransition(): void {
-    // 两栏:左栏在前后两页里是同一份列表,换会话/返回首页都不滑动整页
-    if (this.twoPane()) {
-      PageTransitionEnter({ type: RouteType.None, duration: 0 })
-      PageTransitionExit({ type: RouteType.None, duration: 0 })
+  private isInlineStageOpen(): boolean {
+    return this.shellLayout().stageMode === 'inline' && this.stage.isOpen();
+  }
+
+  private activeArtifactSubKind(): StageArtifactSubKind | null {
+    if (this.artifacts.documentPreviewOpen) return 'document';
+    if (this.artifacts.artifactDiffOpen) return 'diff';
+    if (this.artifacts.artifactShelfOpen) return 'shelf';
+    return null;
+  }
+
+  private activeRunSubKind(): StageRunSubKind {
+    if (this.runDetails.subAgentSheetOpen) return 'subagent';
+    if (this.runDetails.councilSheetOpen) return 'council';
+    if (this.runDetails.toolPreviewSheetOpen && this.runDetails.toolPreviewPart !== null) return 'tool';
+    if (this.runDetails.sandboxSheetOpen) return 'sandbox';
+    if (this.turnStepsSheetOpen) return 'turn_steps';
+    return '';
+  }
+
+  private captureTimelineAnchor(): void {
+    this.foldAnchorAtBottom = this.timeline.atBottomApprox;
+    const rows: MsgRow[] = this.timeline.rows;
+    if (rows.length === 0) {
+      this.foldAnchorMessageId = '';
+      this.foldAnchorPending = false;
+      return;
     }
+    const lastIdx: number = this.timeline.lastVisibleListIndex;
+    let chosen: MsgRow = rows[rows.length - 1];
+    if (lastIdx >= 0) {
+      for (let i: number = rows.length - 1; i >= 0; i--) {
+        if (this.timeline.listIndexForRow(i) <= lastIdx) {
+          chosen = rows[i];
+          break;
+        }
+      }
+    }
+    this.foldAnchorMessageId = chosen.message.id;
+    this.foldAnchorCapturedAt = Date.now();
+    this.foldAnchorPending = true;
+  }
+
+  private scheduleTimelineAnchorRestore(): void {
+    if (!this.foldAnchorPending || !this.pageAlive) return;
+    if (this.foldRestoreTimer !== -1) {
+      clearTimeout(this.foldRestoreTimer);
+      this.foldRestoreTimer = -1;
+    }
+    this.timelineReflowOpacity = 0.86;
+    this.foldRestoreTimer = setTimeout((): void => {
+      this.foldRestoreTimer = -1;
+      if (!this.pageAlive) return;
+      this.foldAnchorPending = false;
+      if (!this.pageVisible || this.timeline.userTouchActive) {
+        this.timelineReflowOpacity = 1;
+        return;
+      }
+      if (this.foldAnchorAtBottom) {
+        this.timeline.scrollToBottom();
+      } else if (this.foldAnchorMessageId.length > 0) {
+        const rowIdx: number = this.timeline.rows.findIndex(
+          (r: MsgRow): boolean => r.message.id === this.foldAnchorMessageId,
+        );
+        if (rowIdx >= 0) {
+          const listIdx: number = this.timeline.listIndexForRow(rowIdx);
+          if (listIdx >= 0) {
+            try {
+              this.timeline.scroller.scrollToIndex(listIdx, false, ScrollAlign.END);
+            } catch (_e) {}
+          }
+        }
+      }
+      animateTo({ duration: this.reduceMotion ? 100 : 180, curve: Curve.EaseOut }, (): void => {
+        this.timelineReflowOpacity = 1;
+      });
+    }, 50);
+  }
+
+  private onFoldTickChanged(): void {
+    if (!this.pageAlive) return;
+    if (!this.foldAnchorPending || Date.now() - this.foldAnchorCapturedAt > 400) this.captureTimelineAnchor();
+  }
+
+  private clearUnderlyingStageOverlays(): void {
+    this.artifacts.closeArtifactShelf();
+    this.artifacts.documentPreviewOpen = false;
+    this.artifacts.artifactDiffOpen = false;
+    this.presentation.closeRecap();
+    if (this.runDetails.subAgentSheetOpen) this.runDetails.finishSubAgentSheet();
+    if (this.runDetails.councilSheetOpen) this.runDetails.closeCouncilSheet();
+    if (this.runDetails.toolPreviewSheetOpen) this.runDetails.finishToolPreview();
+    if (this.runDetails.sandboxSheetOpen) this.runDetails.closeSandboxSheet();
+    this.turnStepsSheetOpen = false;
+  }
+
+  private onWindowMetricsChanged(): void {
+    if (!this.pageAlive) return;
+    const nextLayout: ShellLayout = this.shellLayout();
+    const prevMode = this.stage.lastStageMode;
+    if (this.foldRestoreTimer === -1 && Date.now() - this.foldAnchorCapturedAt > 400) this.foldAnchorPending = false;
+    if (prevMode !== nextLayout.stageMode && !this.foldAnchorPending) {
+      this.captureTimelineAnchor();
+    }
+    const preserveUserStage: boolean = this.stage.openedByUser;
+    const res = this.stage.reconcileTransition(nextLayout.stageMode, {
+      bottomDockTab: this.bottomDockTab,
+      activeArtifactSubKind: this.activeArtifactSubKind(),
+      recapOpen: this.presentation.recapOpen,
+      activeRunSubKind: this.activeRunSubKind(),
+    });
+    if (res.clearPinOnlyOverlays) {
+      this.clearUnderlyingStageOverlays();
+    }
+    if (res.nextBottomDockTab !== null && this.bottomDockTab !== res.nextBottomDockTab) {
+      this.bottomDockTab = res.nextBottomDockTab;
+    }
+    if (prevMode !== nextLayout.stageMode && this.drawer.drawerOpen &&
+      ((nextLayout.stageMode === 'overlay' && this.stage.isOpen()) ||
+        (prevMode === 'inline' && nextLayout.stageMode === 'sheet' && preserveUserStage))) {
+      this.drawer.closeDrawer();
+    }
+    if (res.openedStage !== null && this.isShowingStageArtifactShelf() && !this.artifacts.artifactShelfOpen) {
+      this.artifacts.openArtifactShelf().catch((): void => {});
+    }
+    this.syncMacTaskPolling();
+    if (this.foldAnchorPending) {
+      this.scheduleTimelineAnchorRestore();
+    }
+  }
+
+  private isShowingStageArtifactShelf(): boolean {
+    if (this.shellLayout().stageMode === 'sheet') return false;
+    return (this.stage.content === 'artifacts'
+      || (this.stage.content === 'persona' && this.stage.personaTab === 'artifacts'))
+      && this.stage.artifactSubKind === 'shelf';
+  }
+
+  private persistStagePinIfNeeded(): void {
+    if (!this.stage.pinnedOnExpanded) return;
+    this.stage.rememberPinnedContent();
+    getChatKvStore().put(WIDE_STAGE_PINNED_KV_KEY, this.stage.serializePinPreference()).catch((): void => {});
+  }
+
+  private closeStageSurface(): void {
+    this.updateStage((): void => { this.stage.close(); });
+    this.clearUnderlyingStageOverlays();
+  }
+
+  private updateStage(action: () => void, tab: BottomDockTab = 'chat'): void {
+    animateTo({ duration: this.reduceMotion ? 140 : 280, curve: Curve.FastOutSlowIn }, (): void => {
+      action();
+      if (this.bottomDockTab !== tab) this.bottomDockTab = tab;
+    });
+    this.syncMacTaskPolling();
+  }
+
+  private openConversationDrawer(): void {
+    if (this.shellLayout().stageMode === 'overlay') this.closeStageSurface();
+    this.drawer.openDrawer();
+  }
+
+  private prepareWideStage(): boolean {
+    const mode = this.shellLayout().stageMode;
+    if (mode === 'sheet') return false;
+    if (mode === 'overlay' && this.drawer.drawerOpen) this.drawer.closeDrawer();
+    if (this.stage.content === 'recap') this.stage.close();
+    this.clearUnderlyingStageOverlays();
+    return true;
+  }
+
+  private openPersonaEditorSheet(): void {
+    const activeBot: SpecialistBot | null = this.activeSpecialistBot();
+    if (activeBot !== null) this.openBotEditor(activeBot);
+    else this.embodimentSheetOpen = true;
+  }
+
+  private openPersonaSurface(): void {
+    if (this.shellLayout().stageMode === 'sheet') {
+      this.openPersonaEditorSheet();
+      return;
+    }
+    if (this.stage.content === 'persona') {
+      this.closeStageSurface();
+      return;
+    }
+    this.prepareWideStage();
+    this.updateStage((): void => { this.stage.openPersona(); });
+    if (this.stage.personaTab === 'artifacts') {
+      this.artifacts.openArtifactShelf().catch((): void => {});
+    }
+    this.persistStagePinIfNeeded();
+  }
+
+  private selectPersonaStageTab(tab: PersonaStageTab): void {
+    if (this.stage.content !== 'persona') return;
+    if (this.stage.personaTab === tab && this.stage.artifactSubKind === 'shelf') return;
+    this.artifacts.documentPreviewOpen = false;
+    this.artifacts.artifactDiffOpen = false;
+    this.stage.selectPersonaTab(tab);
+    if (tab === 'artifacts') {
+      this.artifacts.openArtifactShelf().catch((): void => {});
+    } else if (this.artifacts.artifactShelfOpen) {
+      this.artifacts.closeArtifactShelf();
+    }
+    this.persistStagePinIfNeeded();
+    this.syncMacTaskPolling();
+  }
+
+  private personaStageStatusText(): string {
+    if (this.cloudDialogue.uiTick < 0) return '本机';
+    if (this.hasCurrentTurnActivity()) {
+      const activeText: string = this.cloudDialogue.isActiveMode()
+        ? this.cloudDialogue.activeProgressText.trim()
+        : this.presentation.thinkingHeadline.trim();
+      return activeText.length > 0 ? activeText : '正在思考';
+    }
+    const target: string = this.cloudDialogue.activeExecutionTarget();
+    if (target === 'cloud') {
+      const name: string = this.cloudDialogue.cloudGatewayName.trim();
+      return name.length > 0 ? `云端 · ${name}` : '云端';
+    }
+    if (target === 'mac') {
+      const name: string = this.cloudDialogue.macGatewayName.trim();
+      return name.length > 0 ? `Mac · ${name}` : 'Mac';
+    }
+    return this.activeSpecialistBot() !== null ? '本机 · 专职助手' : '本机';
+  }
+
+  private openArtifactShelfSurface(): void {
+    const wide: boolean = this.prepareWideStage();
+    this.artifacts.openArtifactShelf().catch((): void => {});
+    if (wide) {
+      this.updateStage((): void => { this.stage.openArtifact('shelf'); });
+      this.persistStagePinIfNeeded();
+    }
+  }
+
+  private returnToStageArtifactShelf(): void {
+    this.artifacts.documentPreviewOpen = false;
+    this.artifacts.artifactDiffOpen = false;
+    if (!this.artifacts.artifactShelfOpen) this.artifacts.openArtifactShelf().catch((): void => {});
+    this.stage.openArtifact('shelf');
+  }
+
+  private openDocumentPreviewSurface(part: UIMessagePartDocument): void {
+    const wide: boolean = this.prepareWideStage();
+    this.artifacts.openDocumentPreview(part);
+    if (wide) this.updateStage((): void => { this.stage.openArtifact('document'); });
+  }
+
+  private openRecapSurface(): void {
+    if (this.stage.isOpen() && this.stage.content !== 'recap') this.closeStageSurface();
+    this.presentation.openRecap();
+  }
+
+  private onRecapVisibilityChange(open: boolean): void {
+    if (!open) {
+      if (this.stage.content === 'recap') this.updateStage((): void => { this.stage.close(); });
+      return;
+    }
+    if (this.shellLayout().stageMode === 'sheet') return;
+    if (this.shellLayout().stageMode === 'overlay' && this.drawer.drawerOpen) this.drawer.closeDrawer();
+    this.updateStage((): void => { this.stage.open('recap'); });
+  }
+
+  private openSubAgentSurface(runId: string, tools: UIMessagePartTool[]): void {
+    const wide: boolean = this.prepareWideStage();
+    this.runDetails.openSubAgentSheet(runId, tools);
+    if (wide) this.updateStage((): void => { this.stage.openRun('subagent'); });
+  }
+
+  private openCouncilSurface(runId: string, tools: UIMessagePartTool[]): void {
+    const wide: boolean = this.prepareWideStage();
+    this.runDetails.openCouncilSheet(runId, tools);
+    if (wide) this.updateStage((): void => { this.stage.openRun('council'); });
+  }
+
+  private openToolPreviewSurface(part: UIMessagePartTool, locator?: ToolApprovalPartLocator): void {
+    const wide: boolean = this.prepareWideStage();
+    this.runDetails.openToolPreview(part, locator);
+    if (wide) this.updateStage((): void => { this.stage.openRun('tool'); });
+  }
+
+  private openSandboxSurface(): void {
+    const wide: boolean = this.prepareWideStage();
+    this.runDetails.sandboxSheetOpen = true;
+    if (wide) this.updateStage((): void => { this.stage.openRun('sandbox'); });
+  }
+
+  private openTurnStepsSurface(headline: string, tools: UIMessagePartTool[], reasoning: string[]): void {
+    const wide: boolean = this.prepareWideStage();
+    this.turnStepsTitle = headline;
+    this.turnStepsTools = tools;
+    this.turnStepsReasoning = reasoning;
+    this.turnStepsSheetOpen = true;
+    if (wide) this.updateStage((): void => { this.stage.openRun('turn_steps'); });
+  }
+
+  private toggleStagePinned(): void {
+    const pinned: boolean = this.stage.togglePinnedOnExpanded();
+    getChatKvStore().put(WIDE_STAGE_PINNED_KV_KEY, this.stage.serializePinPreference()).catch((): void => {});
+    const message: string = pinned
+      ? (this.stage.content === 'persona' ? '已固定人设伴生舞台' : '已固定右侧舞台')
+      : '已取消固定右侧舞台';
+    promptAction.showToast({ message, duration: 1400 });
+  }
+
+  private openStageFromAmberSeam(): void {
+    const target: StageContentKind = this.stage.unseenTarget;
+    this.stage.clearUnseen();
+    if (target === 'artifacts') {
+      this.openArtifactShelfSurface();
+      return;
+    }
+    if (target === 'tasks' || target === 'notes') {
+      this.selectBottomDockTab(target);
+      return;
+    }
+    if (target === 'recap') {
+      this.openRecapSurface();
+      return;
+    }
+    this.stage.open(target, true);
+  }
+
+  private observeQuietUnseenSignals(): void {
+    if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+    const signal: boolean = this.shellLayout().stageMode !== 'sheet' && !this.stage.isOpen();
+    const artifactCount: number = this.countTimelineArtifacts();
+    if (signal && this.lastObservedArtifactCount >= 0 && artifactCount > this.lastObservedArtifactCount) {
+      this.stage.markUnseen('artifacts', artifactCount - this.lastObservedArtifactCount);
+    }
+    this.lastObservedArtifactCount = artifactCount;
+
+    const taskBadge: number = this.taskInboxProjectionSnapshot().badgeCount;
+    if (signal && this.lastObservedTaskBadge >= 0 && taskBadge > this.lastObservedTaskBadge) {
+      this.stage.markUnseen('tasks', taskBadge - this.lastObservedTaskBadge);
+    }
+    this.lastObservedTaskBadge = taskBadge;
+
+    const notesBadge: number = this.unreadNotesBadgeCount();
+    if (signal && this.lastObservedNotesBadge >= 0 && notesBadge > this.lastObservedNotesBadge) {
+      this.stage.markUnseen('notes', notesBadge - this.lastObservedNotesBadge);
+    }
+    this.lastObservedNotesBadge = notesBadge;
   }
 
   aboutToAppear(): void {
@@ -1487,6 +1862,9 @@ struct ChatPage {
           this.timeline.setRows(buildRowsFromNodes(next.messageNodes.slice(start), this.timeline.rows));
           this.timeline.timelineLoadState = applyTailWindow(this.timeline.timelineLoadState, start, next.messageNodes.length - start, next.messageNodes.length);
         } else this.timeline.refreshRowsAfterConversationChange(previous, next);
+        if (this.isShowingStageArtifactShelf() && !this.artifacts.artifactShelfOpen) {
+          this.artifacts.openArtifactShelf().catch((): void => {});
+        }
         this.tryAutoStartVoiceCall();
       },
       resetTimeline: (conversation: Conversation): void => {
@@ -1498,6 +1876,7 @@ struct ChatPage {
       settleScroll: (): void => { if (!this.timeline.userTouchActive && this.timeline.followMode !== 'paused') this.timeline.scrollToBottom(); },
       isGenerationActive: (): boolean => this.timeline.isGenerationActive(),
       closeModelMenu: (): void => { this.modelContext.closeModelMenu(); },
+      onRecapVisibilityChange: (open: boolean): void => { this.onRecapVisibilityChange(open); },
       locateRecap: (full: Conversation, nodeId: string, index: number): void => {
         this.timeline.followMode = 'paused';
         if (index < this.timeline.timelineLoadState.oldestLoadedIndex) {
@@ -1730,6 +2109,10 @@ struct ChatPage {
       enableGenerativeWidgets: (): boolean => this.presentation.displaySettings.enableGenerativeWidgets,
       error: (message: string): void => { this.presentation.errorMsg = message; },
       locateSource: (full: Conversation, nodeId: string, index: number): void => {
+        if (this.stage.content === 'artifacts'
+          || (this.stage.content === 'persona' && this.shellLayout().stageMode === 'overlay')) {
+          this.closeStageSurface();
+        }
         this.presentation.conversation = full;
         this.smartUi.reconcileSmartUiSources(full);
         this.timeline.setRows(buildRows(full, this.timeline.rows));
@@ -1757,7 +2140,7 @@ struct ChatPage {
       },
       isSending: (): boolean => this.presentation.sending,
       currentSuggestions: (): string[] => this.presentation.suggestions,
-      headerHeight: (): number => this.chatHeaderHeight,
+      headerHeight: (): number => headerTopSpacerHeight(this.statusBarHeight, this.shellLayout().compactHeader) - this.statusBarHeight,
       statusBarHeight: (): number => this.statusBarHeight,
       activeArtifactInteraction: (): string => this.activeArtifactInteraction,
       compactBoundaryCount: (id: string): number => this.modelContext.compactBoundaryCount(id),
@@ -1787,6 +2170,21 @@ struct ChatPage {
     });
     this.timeline.enableKeyboardAvoidance();
     this.pageAlive = true;
+    this.stage.lastStageMode = this.shellLayout().stageMode;
+    getChatKvStore().get(WIDE_STAGE_PINNED_KV_KEY).then((raw: string | null): void => {
+      if (!this.pageAlive) return;
+      const mode = this.shellLayout().stageMode;
+      const opened: boolean = this.stage.hydratePinned(raw, mode);
+      if (opened) {
+        if (this.stage.content === 'tasks' || this.stage.content === 'notes') {
+          this.bottomDockTab = this.stage.content;
+        } else if (this.stage.content === 'artifacts'
+          || (this.stage.content === 'persona' && this.stage.personaTab === 'artifacts')) {
+          this.artifacts.openArtifactShelf().catch((): void => {});
+        }
+        this.syncMacTaskPolling();
+      }
+    }).catch((): void => {});
     this.smartUi.start(getChatSmartUiDraftStore(getChatKvStore()), (message: string): void => {
       if (this.pageAlive) this.presentation.errorMsg = message;
     });
@@ -1977,6 +2375,9 @@ struct ChatPage {
           this.presentation.conversation = full;
           this.tryAutoStartVoiceCall();
           this.smartUi.reconcileSmartUiSources(full);
+          if (this.isShowingStageArtifactShelf() && !this.artifacts.artifactShelfOpen) {
+            this.artifacts.openArtifactShelf().catch((): void => {});
+          }
           this.presentation.conversationArrivedTick++;
           this.composer.restoreInputDraft(`chat_input_draft/${full.id}`);
           this.modelContext.refreshEffectiveModelState();
@@ -2205,9 +2606,9 @@ struct ChatPage {
     return count;
   }
 
-  @StorageProp(APP_STORAGE_TASK_INBOX_SUB_AGENT_RUNS) private taskInboxSubAgentRuns: SubAgentRun[] = [];
-  @StorageProp(APP_STORAGE_PERSONAL_TODOS_EPOCH) private personalTodosEpoch: number = 0;
-  @StorageProp(APP_STORAGE_AGENT_NOTES_EPOCH) private agentNotesEpoch: number = 0;
+  @StorageProp(APP_STORAGE_TASK_INBOX_SUB_AGENT_RUNS) @Watch('observeQuietUnseenSignals') private taskInboxSubAgentRuns: SubAgentRun[] = [];
+  @StorageProp(APP_STORAGE_PERSONAL_TODOS_EPOCH) @Watch('observeQuietUnseenSignals') private personalTodosEpoch: number = 0;
+  @StorageProp(APP_STORAGE_AGENT_NOTES_EPOCH) @Watch('observeQuietUnseenSignals') private agentNotesEpoch: number = 0;
 
   private buildExternalInputs(): ExternalTaskProjectionInput[] {
     const out: ExternalTaskProjectionInput[] = [];
@@ -2413,6 +2814,7 @@ struct ChatPage {
       hasBlockedError: hasBlocked,
     }, Date.now());
     if (res.mood !== this.topBarMood) this.topBarMood = res.mood;
+    this.observeQuietUnseenSignals();
     if (res.recheckAfterMs !== null) {
       this.moodTimer = setTimeout((): void => {
         this.moodTimer = -1;
@@ -2458,8 +2860,13 @@ struct ChatPage {
     return notices;
   }
 
+  private shouldPollMacTasks(): boolean {
+    return this.pageAlive && this.pageVisible && !this.appBackgrounded && (this.bottomDockTab === 'tasks'
+      || (this.stage.content === 'persona' && this.stage.personaTab === 'tasks'));
+  }
+
   private syncMacTaskPolling(): void {
-    if (!this.pageVisible || this.bottomDockTab !== 'tasks') {
+    if (!this.shouldPollMacTasks()) {
       if (this.macTaskPollTimer !== -1) {
         clearInterval(this.macTaskPollTimer);
         this.macTaskPollTimer = -1;
@@ -2467,24 +2874,25 @@ struct ChatPage {
       return;
     }
     if (this.macTaskPollTimer === -1) {
-      this.refreshMacTaskSessions();
       this.macTaskPollTimer = setInterval((): void => { this.refreshMacTaskSessions(); }, 3500);
+      this.refreshMacTaskSessions();
     }
   }
 
   private async refreshMacTaskSessions(): Promise<void> {
-    if (!this.pageAlive || !this.pageVisible || this.bottomDockTab !== 'tasks' || this.macTaskRefreshInFlight) return;
+    if (!this.shouldPollMacTasks() || this.macTaskRefreshInFlight) return;
+    const timer: number = this.macTaskPollTimer;
     this.macTaskRefreshInFlight = true;
     try {
       const dualCfg: DualSlotGatewayConfig = await loadDualSlotGateways(getChatKvStore());
       const conn: MacGatewayConnection | null = dualCfg.mac;
-      if (!this.pageAlive || !this.pageVisible || this.bottomDockTab !== 'tasks') return;
+      if (timer !== this.macTaskPollTimer || !this.shouldPollMacTasks()) return;
       if (conn === null) {
         this.macTaskSessions = [];
         return;
       }
       const status = await MacGatewayClient.of(conn).status();
-      if (this.pageAlive && Array.isArray(status.sessions)) {
+      if (timer === this.macTaskPollTimer && this.shouldPollMacTasks() && Array.isArray(status.sessions)) {
         this.macTaskSessions = status.sessions;
       }
     } catch {
@@ -2495,6 +2903,20 @@ struct ChatPage {
   }
 
   private selectBottomDockTab(tab: BottomDockTab): void {
+    const mode = this.shellLayout().stageMode;
+    if (mode !== 'sheet') {
+      if (tab === 'chat') {
+        if (this.stage.isOpen() || this.bottomDockTab !== 'chat') {
+          this.closeStageSurface();
+        }
+        return;
+      }
+      if (this.stage.content === tab && this.bottomDockTab === tab) return;
+      this.prepareWideStage();
+      this.updateStage((): void => { this.stage.open(tab); }, tab);
+      this.persistStagePinIfNeeded();
+      return;
+    }
     if (this.bottomDockTab === tab) return;
     // 任务 ⇄ 动态在已展开浮层内切换时，由 ChatComposerPane 与 AmberBottomModeBar 各自独立驱动方向性滑动动画
     if (this.bottomDockTab !== 'chat' && tab !== 'chat') {
@@ -2996,6 +3418,7 @@ struct ChatPage {
 
     ChatArtifactPanels({
       session: this.artifacts,
+      useStageHost: this.shellLayout().stageMode !== 'sheet',
       onDraft: (text: string): void => { this.composer.setInputText(text); },
       onRunMiniApp: (appId: string): void => { router.pushUrl({ url: 'pages/MiniAppRunnerPage', params: { appId: appId } }); },
     })
@@ -3005,12 +3428,15 @@ struct ChatPage {
     Column() {}
       .width(0).height(0)
       .hitTestBehavior(HitTestMode.None)
-      .bindSheet(this.turnStepsSheetOpen, this.TurnStepsSheet(), {
+      .bindSheet(this.shellLayout().stageMode === 'sheet' && this.turnStepsSheetOpen, this.TurnStepsSheet(), {
         height: SheetSize.MEDIUM,
         showClose: false,
         dragBar: true,
         backgroundColor: BG,
-        onDisappear: (): void => { this.turnStepsSheetOpen = false; },
+        onWillDismiss: (action: DismissSheetAction): void => {
+          if (this.shellLayout().stageMode === 'sheet') this.turnStepsSheetOpen = false;
+          action.dismiss();
+        },
       })
 
     Column() {}
@@ -3055,7 +3481,12 @@ struct ChatPage {
   }
 
   @Builder
-  sandboxContent(): void { ChatSandboxStrip({ session: this.runDetails }) }
+  sandboxContent(): void {
+    ChatSandboxStrip({
+      session: this.runDetails,
+      onOpenSandbox: (): void => { this.openSandboxSurface(); },
+    })
+  }
   @Builder
   runtimeContent(): void { ChatRunActivityStrip({ session: this.runDetails }) }
 
@@ -3155,417 +3586,465 @@ struct ChatPage {
   }
 
   build() {
-    Row() {
-    if (this.twoPane()) {
-      HomeListPane({
-        hostVisible: this.homePaneVisible,
-        twoPane: true,
-        inChat: true,
-        activeId: this.presentation.homePaneActiveId,
-      })
-        .width(twoPaneListWidth(this.windowWidthVp))
-        .height('100%')
-      // 整 1 物理像素:1vp 落在小数像素上,边缘发虚、显粗
-      ForEach([this.themeEpoch], (_e: number): void => {
-        Column().width(this.getUIContext().px2vp(1)).height('100%').backgroundColor(LINE2)
-      }, (e: number): string => `pane-line-${e}`)
-    }
-    Stack({ alignContent: Alignment.Top }) {
-      // 主题纪元重挂载(勿拆):epoch 变化 → 整页子树销毁重建,全量重读令牌
-      ForEach([this.themeEpoch], (_e: number): void => {
-    this.chatSheetHosts()
-    ChatRunDetailsView({ session: this.runDetails })
-
-    // ── 主舞台 Stack：底层全屏 Timeline ⇄ 顶部 54vp 窄模糊带 + 悬垂形象岛 ⇄ 底部悬浮胶囊输入与双态底栏 ──
-    Stack({ alignContent: Alignment.Top }) {
-      ChatTimelineView({
-        timeline: this.timeline, presentation: this.presentation, smartUi: this.smartUi,
-        activeArtifactInteraction: this.activeArtifactInteraction,
-        favoriteNodeIds: this.messageActions.favoriteNodeIds, contextCompacts: this.modelContext.contextCompacts,
-        topSpacerHeight: this.statusBarHeight + 114,
-        bottomSpacerHeight: this.composerHeight,
-        onMessageCommand: (command: string, row: MsgRow, index: number): void => {
-          if (command === 'switch') this.presentation.switchBranch(row.nodeId, index);
-          else if (command === 'regenerate') this.presentation.regenerate(row.nodeId);
-          else if (command === 'edit') this.composer.startEditMessage(row);
-          else if (command === 'actions') this.messageActions.openActionsSheet(row);
-          else if (command === 'fork') this.messageActions.forkAt(row);
-          else if (command === 'copy') this.messageActions.openCopySheet(row.nodeId === this.presentation.regenNodeId && this.presentation.regenTail !== null ? this.presentation.regenTail : row.message);
-          else if (command === 'favorite') this.messageActions.toggleFavorite(row);
-        },
-        onApprove: (id: string, locator?: ToolApprovalPartLocator): void => { this.runDetails.handleToolApproval(id, true, '', locator); },
-        onDeny: (id: string, locator?: ToolApprovalPartLocator): void => { this.runDetails.openDenyDialog(id, locator); },
-        onResolveToolOutcome: (id: string, toolName: string, resolution: ToolOutcomeResolution, locator?: ToolApprovalPartLocator): void => {
-          const convId: string = this.presentation.conversation?.id ?? '';
-          if (convId.length === 0) return;
-          getConversationRunService().mutateStoredConversation(convId, (latest: Conversation): Conversation =>
-            applyToolOutcomeResolutionToConversation(latest, id, resolution, locator),
-          ).catch((): void => {});
-          if (resolution === 'recheck_requested') {
-            this.composer.setInputText(`请先只读核查刚才中断的工具（${toolName}）当前实际状态，再决定下一步，不要直接重复执行写操作。`);
-            promptAction.showToast({ message: '已填入只读核查提示，可直接发送确认状态', duration: 1800 });
-          }
-        },
-        onAnswer: (id: string, answer: string, locator?: ToolApprovalPartLocator): void => { this.runDetails.handleToolAnswer(id, answer, locator); },
-        onToolPreview: (part: UIMessagePartTool, locator?: ToolApprovalPartLocator): void => { this.runDetails.openToolPreview(part, locator); },
-        subjectHash: (part: UIMessagePartTool, locator?: ToolApprovalPartLocator): string => this.runDetails.jevSubjectHash(part, locator),
-        onRunDetails: (kind: string, id: string, tools: UIMessagePartTool[]): void => {
-          if (kind === 'council') this.runDetails.openCouncilSheet(id, tools); else this.runDetails.openSubAgentSheet(id, tools);
-        },
-        onDocument: (part: UIMessagePartDocument): void => { this.artifacts.openDocumentPreview(part); },
-        onDraft: (text: string): void => { this.composer.setInputText(text); },
-        onModifyImage: (url: string): void => { this.composer.modifyGeneratedImage(url); },
-        onSmartUiDraft: (nodeId: string, key: string): void => { this.onSmartUiDraft(nodeId, key); },
-        onShowCompact: (messageId: string): void => { this.modelContext.showCompactSummary(messageId); },
-        onSendSuggestion: (text: string): void => { this.composer.sendSuggestion(text); },
-        onNavigate: (kind: string, id: string): void => { router.pushUrl({ url: kind === 'miniApp' ? 'pages/MiniAppRunnerPage' : 'pages/MiniAppListPage', params: { appId: id } }); },
-        onOpenTurnDetails: (headline: string, tools: UIMessagePartTool[], reasoning: string[]): void => {
-          this.turnStepsTitle = headline;
-          this.turnStepsTools = tools;
-          this.turnStepsReasoning = reasoning;
-          this.turnStepsSheetOpen = true;
-        },
-        busyCloudCardKey: this.busyCloudCardKey,
-        busyCloudCardAction: this.busyCloudCardAction,
-        onApproveCloudCard: (card: CloudDialogueCardModel): void => {
-          this.handleApproveCloudSmartCard(card).catch((): void => {});
-        },
-        onRejectCloudCard: (card: CloudDialogueCardModel): void => {
-          this.handleRejectCloudSmartCard(card).catch((): void => {});
-        },
-        onReviseCloudCard: (card: CloudDialogueCardModel): void => {
-          this.cloudDialogue.requestSmartCardRevision(card);
-        },
-        onOpenTaskCenter: (): void => {
-          this.selectBottomDockTab('tasks');
-        },
-        highlightedMessageId: this.highlightedMessageId,
-        animatedReactionMessageIds: this.cloudDialogue.animatedReactionMessageIds,
-        cloudDialogue: this.cloudDialogue,
-        agentDisplayName: this.activeAgentDisplayName(),
-        specialistBotEmoji: this.activeSpecialistBotEmoji(),
-        onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.handleLocateReplyTarget(reply),
-        onToggleUserReaction: (row: MsgRow, emoji: string | null): void => { this.handleToggleMessageReaction(row, emoji); },
-        onReactionAnimationConsumed: (messageId: string): void => { this.cloudDialogue.clearAnimatedReaction(messageId); },
-        onOpenVoiceCall: (card: VoiceCallCardModel): void => { this.openVoiceCallSheet(card); },
-        busyCrossDeviceCardId: this.busyCrossDeviceCardId,
-        onCrossDeviceCardAction: (action: CrossDeviceCardAction): void => {
-          this.handleCrossDeviceCardAction(action).catch((): void => {});
-        },
-      })
-
-      // 空状态 hero：居中于消息舞台上，顶栏已展示形象徽章，此处不再重复渲染第二枚头像
-      if (this.presentation.conversationArrivedTick >= 0 && this.presentation.conversationLoaded && this.presentation.conversation !== null
-        && this.timeline.rows.length === 0 && !this.presentation.sending) {
-        Column() {
-          Row() {
-            if (this.activeSpecialistBot() !== null) {
-              Text(this.activeSpecialistBot()!.name)
-                .fontSize(26).fontWeight(FontWeight.Bold).fontColor(INK)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            } else if (this.agentSoulIsDefault || this.agentSoulDisplayName === 'Amber') {
-              DotText({ text: 'AMBER', dotScale: 3.4, color: INK, glow: true })
-            } else {
-              Text(this.agentSoulDisplayName)
-                .fontSize(28).fontWeight(FontWeight.Bold).fontColor(INK)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            Text('')
-              .width(11).height(28).backgroundColor(this.accentColorStore).borderRadius(2)
-              .margin({ left: 4 })
-              .opacity(this.cursorOn ? 1 : 0)
-          }
-          .constraintSize({ minHeight: 44 })
-          .alignItems(VerticalAlign.Center)
-          .accessibilityText(this.activeSpecialistBot() !== null ? '编辑专职 Bot' : '形象人设')
-          .onClick((): void => {
-            const activeBot: SpecialistBot | null = this.activeSpecialistBot();
-            if (activeBot !== null) this.openBotEditor(activeBot);
-            else this.embodimentSheetOpen = true;
+    Stack({ alignContent: Alignment.TopStart }) {
+      Stack({ alignContent: Alignment.TopStart }) {
+        // 主题纪元重挂载(勿拆):epoch 变化 → 整页子树销毁重建,全量重读令牌
+        ForEach([this.themeEpoch], (_e: number): void => {
+          Column().width('100%').height('100%').backgroundColor(BG).hitTestBehavior(HitTestMode.None)
+          this.chatSheetHosts()
+          ChatRunDetailsView({
+            session: this.runDetails,
+            useStageHost: this.shellLayout().stageMode !== 'sheet',
           })
 
-          Text(this.activeSpecialistBot() !== null
-            ? (this.activeSpecialistBot()!.tagline.trim().length > 0 ? this.activeSpecialistBot()!.tagline : '专职小 Bot 已就绪，直接交代任务即可')
-            : (this.agentSoulTagline.trim().length > 0 ? this.agentSoulTagline : GREETINGS[this.greetIdx]))
-            .fontSize(15).fontColor(INK3)
-            .margin({ top: 10 })
-            .opacity(this.activeSpecialistBot() !== null || this.agentSoulTagline.trim().length > 0 ? 1 : this.greetOpacity)
-        }
-        .alignItems(HorizontalAlign.Center)
-        .width('100%')
-        .position({ top: '34%' })
-      }
-
-      // 底层窄渐进模糊带（statusBarHeight + 54vp，不覆盖悬垂胶囊下方正文）
-      ChatProgressiveEdgeBlur({
-        top: true,
-        bandHeight: this.statusBarHeight + 54,
-        active: true,
-      })
-
-      // 上层 overlay 居中悬垂岛（76vp 形象 + 32vp 胶囊 + 左右玻璃圆钮，正文触控透明穿透）
-      ChatTopBarOverlay({
-        twoPane: this.twoPane(),
-        cloudPaired: this.cloudDialogue.cloudPaired,
-        title: this.presentation.title,
-        episodeTitle: this.episodeHeaderTitle,
-        editingTitle: this.presentation.editingTitle,
-        titleInput: this.presentation.titleInput,
-        sending: this.hasCurrentTurnActivity(),
-        mood: this.topBarMood,
-        sheetOpen: this.hasOverlaySheetOpen(),
-        recapLoading: this.presentation.recapState.loading,
-        activityLabel: this.cloudDialogue.isActiveMode() ? this.cloudDialogue.activeProgressText : '',
-        agentSoulDisplayName: this.agentSoulDisplayName,
-        agentSoulIsDefault: this.agentSoulIsDefault,
-        artifactCount: this.countTimelineArtifacts(),
-        notices: this.buildTopBarNotices(),
-        hasUnreadOtherBots: this.hasUnreadOtherBots(),
-        activeSpecialistBot: this.activeSpecialistBot(),
-        botSlotCount: this.botSlotCount(),
-        activeBotSlotIndex: this.activeBotSlotIndex(),
-        onOpenDrawer: (): void => { this.drawer.openDrawer(); },
-        onOpenPersona: (): void => {
-          const activeBot: SpecialistBot | null = this.activeSpecialistBot();
-          if (activeBot !== null) this.openBotEditor(activeBot);
-          else this.embodimentSheetOpen = true;
-        },
-        onSwipeBot: (delta: number): void => { this.switchToBotSlot(delta); },
-        onOpenRecap: (): void => {
-          if (!this.presentation.editingTitle) this.presentation.openRecap();
-        },
-        onScrollToActiveTail: (): void => { this.scrollToActiveTail(); },
-        onStopGeneration: (): void => { this.presentation.requestStop(); },
-        onTitleInputChange: (v: string): void => { this.presentation.titleInput = v; },
-        onSaveTitle: (): void => { this.presentation.saveTitle(); },
-        onCancelEditTitle: (): void => { this.presentation.editingTitle = false; },
-        onOpenArtifactShelf: (): void => { this.artifacts.openArtifactShelf(); },
-        onNewTopic: (): void => { this.startNewTopicAction(); },
-        onNewChat: (): void => { this.newChat(); },
-        onExportChat: (): void => { this.messageActions.exportSheetOpen = true; },
-        onHandoffChat: (): void => { this.handleHandoffCurrentConversation(); },
-        onOpenNotice: (notice: TopBarNoticeItem): void => { this.openTopBarNotice(notice); },
-        onClearNotices: (): void => { this.clearTopBarNotices(); },
-        onControlsHeightChange: (h: number): void => { this.chatHeaderHeight = h; },
-      })
-
-      // 底部悬浮胶囊输入栏 + 原位双态底栏
-      Column() {
-        // §1.3 接力续聊会话：展示「来自 {sourceDeviceName}」与「把结果带回 {sourceDeviceName}」
-        if (this.activeHandoffOrigin() !== null) {
-          Row({ space: 8 }) {
-            Icon({ name: 'share', iconSize: 14, color: this.accentColorStore })
-            Text(`来自 ${this.activeHandoffOrigin()?.sourceDeviceName ?? '原设备'}`)
-              .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
-              .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(this.handoffOriginReturnBusy ? '带回中…' : `把结果带回 ${this.activeHandoffOrigin()?.sourceDeviceName ?? '原设备'}`)
-              .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
-              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-              .borderRadius(999).backgroundColor(this.accentColorStore)
-              .opacity(this.handoffOriginReturnBusy ? 0.65 : 1)
-              .onClick((): void => { this.handleReturnHandoffResult(); })
-          }
-          .width('100%')
-          .padding({ left: 14, right: 12, top: 8, bottom: 8 })
-          .margin({ left: 14, right: 14, bottom: 6 })
-          .borderRadius(14).backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
-          .alignItems(VerticalAlign.Center)
-        }
-
-        // §3.4 D4：纯 Mac 存量用户对话页「升级到 Amber 云端」迁移提示
-        if (this.cloudDialogue.macPaired && !this.cloudDialogue.cloudPaired && !this.macUpgradeBannerDismissed) {
-          Row({ space: 8 }) {
-            Icon({ name: 'ph_globe', iconSize: 14, color: this.accentColorStore })
-            Text('升级到 Amber 云端，开启跨设备实时协同')
-              .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
-              .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text('去升级')
-              .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
-              .padding({ left: 11, right: 11, top: 5, bottom: 5 })
-              .borderRadius(999).backgroundColor(this.accentColorStore)
-              .onClick((): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); })
-            Row() {
-              Icon({ name: 'close', iconSize: 12, color: INK3 })
+          // ── 主对话列 Stack：宽屏固定 readingWidth，开合右侧并排舞台仅靠 translateX 零重排平移 ──
+          Stack({ alignContent: Alignment.Top }) {
+            Column() {
+              ChatTimelineView({
+                timeline: this.timeline, presentation: this.presentation, smartUi: this.smartUi,
+                activeArtifactInteraction: this.activeArtifactInteraction,
+                favoriteNodeIds: this.messageActions.favoriteNodeIds, contextCompacts: this.modelContext.contextCompacts,
+                topSpacerHeight: headerTopSpacerHeight(this.statusBarHeight, this.shellLayout().compactHeader),
+                bottomSpacerHeight: this.composerHeight,
+                onMessageCommand: (command: string, row: MsgRow, index: number): void => {
+                  if (command === 'switch') this.presentation.switchBranch(row.nodeId, index);
+                  else if (command === 'regenerate') this.presentation.regenerate(row.nodeId);
+                  else if (command === 'edit') this.composer.startEditMessage(row);
+                  else if (command === 'actions') this.messageActions.openActionsSheet(row);
+                  else if (command === 'fork') this.messageActions.forkAt(row);
+                  else if (command === 'copy') this.messageActions.openCopySheet(row.nodeId === this.presentation.regenNodeId && this.presentation.regenTail !== null ? this.presentation.regenTail : row.message);
+                  else if (command === 'favorite') this.messageActions.toggleFavorite(row);
+                },
+                onApprove: (id: string, locator?: ToolApprovalPartLocator): void => { this.runDetails.handleToolApproval(id, true, '', locator); },
+                onDeny: (id: string, locator?: ToolApprovalPartLocator): void => { this.runDetails.openDenyDialog(id, locator); },
+                onResolveToolOutcome: (id: string, toolName: string, resolution: ToolOutcomeResolution, locator?: ToolApprovalPartLocator): void => {
+                  const convId: string = this.presentation.conversation?.id ?? '';
+                  if (convId.length === 0) return;
+                  getConversationRunService().mutateStoredConversation(convId, (latest: Conversation): Conversation =>
+                    applyToolOutcomeResolutionToConversation(latest, id, resolution, locator),
+                  ).catch((): void => {});
+                  if (resolution === 'recheck_requested') {
+                    this.composer.setInputText(`请先只读核查刚才中断的工具（${toolName}）当前实际状态，再决定下一步，不要直接重复执行写操作。`);
+                    promptAction.showToast({ message: '已填入只读核查提示，可直接发送确认状态', duration: 1800 });
+                  }
+                },
+                onAnswer: (id: string, answer: string, locator?: ToolApprovalPartLocator): void => { this.runDetails.handleToolAnswer(id, answer, locator); },
+                onToolPreview: (part: UIMessagePartTool, locator?: ToolApprovalPartLocator): void => { this.openToolPreviewSurface(part, locator); },
+                subjectHash: (part: UIMessagePartTool, locator?: ToolApprovalPartLocator): string => this.runDetails.jevSubjectHash(part, locator),
+                onRunDetails: (kind: string, id: string, tools: UIMessagePartTool[]): void => {
+                  if (kind === 'council') this.openCouncilSurface(id, tools); else this.openSubAgentSurface(id, tools);
+                },
+                onDocument: (part: UIMessagePartDocument): void => { this.openDocumentPreviewSurface(part); },
+                onDraft: (text: string): void => { this.composer.setInputText(text); },
+                onModifyImage: (url: string): void => { this.composer.modifyGeneratedImage(url); },
+                onSmartUiDraft: (nodeId: string, key: string): void => { this.onSmartUiDraft(nodeId, key); },
+                onShowCompact: (messageId: string): void => { this.modelContext.showCompactSummary(messageId); },
+                onSendSuggestion: (text: string): void => { this.composer.sendSuggestion(text); },
+                onNavigate: (kind: string, id: string): void => { router.pushUrl({ url: kind === 'miniApp' ? 'pages/MiniAppRunnerPage' : 'pages/MiniAppListPage', params: { appId: id } }); },
+                onOpenTurnDetails: (headline: string, tools: UIMessagePartTool[], reasoning: string[]): void => {
+                  this.openTurnStepsSurface(headline, tools, reasoning);
+                },
+                busyCloudCardKey: this.busyCloudCardKey,
+                busyCloudCardAction: this.busyCloudCardAction,
+                onApproveCloudCard: (card: CloudDialogueCardModel): void => {
+                  this.handleApproveCloudSmartCard(card).catch((): void => {});
+                },
+                onRejectCloudCard: (card: CloudDialogueCardModel): void => {
+                  this.handleRejectCloudSmartCard(card).catch((): void => {});
+                },
+                onReviseCloudCard: (card: CloudDialogueCardModel): void => {
+                  this.cloudDialogue.requestSmartCardRevision(card);
+                },
+                onOpenTaskCenter: (): void => {
+                  this.selectBottomDockTab('tasks');
+                },
+                highlightedMessageId: this.highlightedMessageId,
+                animatedReactionMessageIds: this.cloudDialogue.animatedReactionMessageIds,
+                cloudDialogue: this.cloudDialogue,
+                agentDisplayName: this.activeAgentDisplayName(),
+                specialistBotEmoji: this.activeSpecialistBotEmoji(),
+                onLocateReplyTarget: (reply: MessageReplyTo): boolean => this.handleLocateReplyTarget(reply),
+                onToggleUserReaction: (row: MsgRow, emoji: string | null): void => { this.handleToggleMessageReaction(row, emoji); },
+                onReactionAnimationConsumed: (messageId: string): void => { this.cloudDialogue.clearAnimatedReaction(messageId); },
+                onOpenVoiceCall: (card: VoiceCallCardModel): void => { this.openVoiceCallSheet(card); },
+                busyCrossDeviceCardId: this.busyCrossDeviceCardId,
+                onCrossDeviceCardAction: (action: CrossDeviceCardAction): void => {
+                  this.handleCrossDeviceCardAction(action).catch((): void => {});
+                },
+              })
             }
-            .width(24).height(24).borderRadius(12)
-            .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-            .onClick((): void => { this.macUpgradeBannerDismissed = true; })
-          }
-          .width('100%')
-          .padding({ left: 14, right: 10, top: 7, bottom: 7 })
-          .margin({ left: 14, right: 14, bottom: 6 })
-          .borderRadius(14).backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
-          .alignItems(VerticalAlign.Center)
-        }
+            .width('100%')
+            .height('100%')
+            .opacity(this.timelineReflowOpacity)
 
-        ChatComposerPane({
-          composer: this.composer, presentation: this.presentation, cloudDialogue: this.cloudDialogue,
-          modelContext: this.modelContext, voiceCall: this.voiceCall,
-          navBarHeight: this.navBarHeight,
-          keyboardVisible: this.timeline.imeKeyboardHeightVp > 0,
-          storageDegraded: this.storageDegraded,
-          manualCompacting: this.modelContext.manualCompacting, retryStatus: this.runDetails.retryStatus,
-          activeTab: this.bottomDockTab,
-          taskInbox: this.taskInboxProjectionSnapshot(),
-          unreadNotesCount: this.unreadNotesBadgeCount(),
-          pendingApprovalCount: this.pendingApprovalCount(),
-          consecutiveErrorCount: this.consecutiveErrorCount(),
-          hasUnrecoveredError: this.consecutiveErrorCount() >= 4,
-          onCompact: (): void => { this.modelContext.compactCurrentConversation(); },
-          onRetryStorage: (): void => { getChatRepository().list().catch((error: Error): void => { this.presentation.errorMsg = error.message; }); },
-          onSelectTab: (tab: BottomDockTab): void => { this.selectBottomDockTab(tab); },
-          onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
-          onOpenVoiceSettings: (): void => { router.pushUrl({ url: 'pages/SettingVoicePage' }); },
-          onOpenTasksSettings: (): void => { router.pushUrl({ url: 'pages/SettingCronTasksPage' }); },
-          onOpenConversation: (id: string): void => {
-            if (id.length > 0 && id !== (this.presentation.conversation?.id ?? '')) {
-              router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: id } });
-            }
-          },
-          onDelegateSuggestion: (item: PersonalTodoItem): void => {
-            this.delegateTodoSuggestionToMain(item);
-          },
-          onContinueNoteInChat: (entry: NotesWallEntry): void => {
-            this.continueNoteInChat(entry);
-          },
-          sandboxContent: (): void => { this.sandboxContent(); },
-          runtimeContent: (): void => { this.runtimeContent(); },
-        })
-      }
-      .width('100%')
-      .position({ left: 0, bottom: 0 })
-      .onAreaChange((_old: Area, area: Area): void => {
-        const h: number = Number(area.height);
-        if (Number.isFinite(h) && h > 0) {
-          const grew: boolean = h > this.composerHeight + 4;
-          this.composerHeight = h;
-          if (grew && !this.timeline.userTouchActive && this.timeline.atBottomApprox) {
-            setTimeout((): void => {
-              if (this.pageAlive && !this.timeline.userTouchActive && this.timeline.atBottomApprox) {
-                this.timeline.scrollToBottom();
+            // 空状态 hero：居中于消息舞台上，顶栏已展示形象徽章，此处不再重复渲染第二枚头像
+            if (this.presentation.conversationArrivedTick >= 0 && this.presentation.conversationLoaded && this.presentation.conversation !== null
+              && this.timeline.rows.length === 0 && !this.presentation.sending) {
+              Column() {
+                Row() {
+                  if (this.activeSpecialistBot() !== null) {
+                    Text(this.activeSpecialistBot()!.name)
+                      .fontSize(26).fontWeight(FontWeight.Bold).fontColor(INK)
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  } else if (this.agentSoulIsDefault || this.agentSoulDisplayName === 'Amber') {
+                    DotText({ text: 'AMBER', dotScale: 3.4, color: INK, glow: true })
+                  } else {
+                    Text(this.agentSoulDisplayName)
+                      .fontSize(28).fontWeight(FontWeight.Bold).fontColor(INK)
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  Text('')
+                    .width(11).height(28).backgroundColor(this.accentColorStore).borderRadius(2)
+                    .margin({ left: 4 })
+                    .opacity(this.cursorOn ? 1 : 0)
+                }
+                .constraintSize({ minHeight: 44 })
+                .alignItems(VerticalAlign.Center)
+                .accessibilityText(this.activeSpecialistBot() !== null ? '编辑专职 Bot' : '形象人设')
+                .onClick((): void => {
+                  this.openPersonaSurface();
+                })
+
+                Text(this.activeSpecialistBot() !== null
+                  ? (this.activeSpecialistBot()!.tagline.trim().length > 0 ? this.activeSpecialistBot()!.tagline : '专职小 Bot 已就绪，直接交代任务即可')
+                  : (this.agentSoulTagline.trim().length > 0 ? this.agentSoulTagline : GREETINGS[this.greetIdx]))
+                  .fontSize(15).fontColor(INK3)
+                  .margin({ top: 10 })
+                  .opacity(this.activeSpecialistBot() !== null || this.agentSoulTagline.trim().length > 0 ? 1 : this.greetOpacity)
               }
-            }, 40);
+              .alignItems(HorizontalAlign.Center)
+              .width('100%')
+              .position({ top: '34%' })
+            }
+
+            // 底部悬浮胶囊输入栏 + 原位双态底栏（宽屏跟随对话列宽且永不隐藏输入框）
+            Column() {
+              // §1.3 接力续聊会话：展示「来自 {sourceDeviceName}」与「把结果带回 {sourceDeviceName}」
+              if (this.activeHandoffOrigin() !== null) {
+                Row({ space: 8 }) {
+                  Icon({ name: 'share', iconSize: 14, color: this.accentColorStore })
+                  Text(`来自 ${this.activeHandoffOrigin()?.sourceDeviceName ?? '原设备'}`)
+                    .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
+                    .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(this.handoffOriginReturnBusy ? '带回中…' : `把结果带回 ${this.activeHandoffOrigin()?.sourceDeviceName ?? '原设备'}`)
+                    .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
+                    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                    .borderRadius(999).backgroundColor(this.accentColorStore)
+                    .opacity(this.handoffOriginReturnBusy ? 0.65 : 1)
+                    .onClick((): void => { this.handleReturnHandoffResult(); })
+                }
+                .width('100%')
+                .padding({ left: 14, right: 12, top: 8, bottom: 8 })
+                .margin({ left: 14, right: 14, bottom: 6 })
+                .borderRadius(14).backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+                .alignItems(VerticalAlign.Center)
+              }
+
+              // §3.4 D4：纯 Mac 存量用户对话页「升级到 Amber 云端」迁移提示
+              if (this.cloudDialogue.macPaired && !this.cloudDialogue.cloudPaired && !this.macUpgradeBannerDismissed) {
+                Row({ space: 8 }) {
+                  Icon({ name: 'ph_globe', iconSize: 14, color: this.accentColorStore })
+                  Text('升级到 Amber 云端，开启跨设备实时协同')
+                    .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
+                    .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text('去升级')
+                    .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
+                    .padding({ left: 11, right: 11, top: 5, bottom: 5 })
+                    .borderRadius(999).backgroundColor(this.accentColorStore)
+                    .onClick((): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); })
+                  Row() {
+                    Icon({ name: 'close', iconSize: 12, color: INK3 })
+                  }
+                  .width(24).height(24).borderRadius(12)
+                  .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+                  .onClick((): void => { this.macUpgradeBannerDismissed = true; })
+                }
+                .width('100%')
+                .padding({ left: 14, right: 10, top: 7, bottom: 7 })
+                .margin({ left: 14, right: 14, bottom: 6 })
+                .borderRadius(14).backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+                .alignItems(VerticalAlign.Center)
+              }
+
+              ChatComposerPane({
+                composer: this.composer, presentation: this.presentation, cloudDialogue: this.cloudDialogue,
+                modelContext: this.modelContext, voiceCall: this.voiceCall,
+                navBarHeight: this.navBarHeight,
+                stageMode: this.shellLayout().stageMode,
+                horizontalPadding: composerHorizontalPadding(this.shellLayout().tier),
+                keyboardVisible: this.timeline.imeKeyboardHeightVp > 0,
+                storageDegraded: this.storageDegraded,
+                manualCompacting: this.modelContext.manualCompacting, retryStatus: this.runDetails.retryStatus,
+                activeTab: this.bottomDockTab,
+                taskInbox: this.taskInboxProjectionSnapshot(),
+                unreadNotesCount: this.unreadNotesBadgeCount(),
+                pendingApprovalCount: this.pendingApprovalCount(),
+                consecutiveErrorCount: this.consecutiveErrorCount(),
+                hasUnrecoveredError: this.consecutiveErrorCount() >= 4,
+                onCompact: (): void => { this.modelContext.compactCurrentConversation(); },
+                onRetryStorage: (): void => { getChatRepository().list().catch((error: Error): void => { this.presentation.errorMsg = error.message; }); },
+                onSelectTab: (tab: BottomDockTab): void => { this.selectBottomDockTab(tab); },
+                onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
+                onOpenVoiceSettings: (): void => { router.pushUrl({ url: 'pages/SettingVoicePage' }); },
+                onOpenTasksSettings: (): void => { router.pushUrl({ url: 'pages/SettingCronTasksPage' }); },
+                onOpenConversation: (id: string): void => {
+                  if (id.length > 0 && id !== (this.presentation.conversation?.id ?? '')) {
+                    router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: id } });
+                  }
+                },
+                onDelegateSuggestion: (item: PersonalTodoItem): void => {
+                  this.delegateTodoSuggestionToMain(item);
+                },
+                onContinueNoteInChat: (entry: NotesWallEntry): void => {
+                  this.continueNoteInChat(entry);
+                },
+                sandboxContent: (): void => { this.sandboxContent(); },
+                runtimeContent: (): void => { this.runtimeContent(); },
+              })
+            }
+            .width('100%')
+            .position({ left: 0, bottom: 0 })
+            .onAreaChange((_old: Area, area: Area): void => {
+              const h: number = Number(area.height);
+              if (Number.isFinite(h) && h > 0) {
+                const grew: boolean = h > this.composerHeight + 4;
+                this.composerHeight = h;
+                if (grew && !this.timeline.userTouchActive && this.timeline.atBottomApprox) {
+                  setTimeout((): void => {
+                    if (this.pageAlive && !this.timeline.userTouchActive && this.timeline.atBottomApprox) {
+                      this.timeline.scrollToBottom();
+                    }
+                  }, 40);
+                }
+              }
+            })
+
+            // ContextUsagePanel：锚定在底栏上下文胶囊正上方，绝不遮挡顶部状态栏与头像
+            ChatContextMeterOverlay({ session: this.modelContext, bottomInset: this.composerHeight + 8 })
           }
-        }
-      })
-    }
-    .width('100%').height('100%').backgroundColor(BG)
+          .width(this.shellLayout().tier === 'compact' ? '100%' : this.shellLayout().readingWidth)
+          .height('100%')
+          .translate({ x: conversationOffsetX(this.shellLayout(), this.isInlineStageOpen()) })
+          .animation({ duration: this.reduceMotion ? 140 : 280, curve: Curve.FastOutSlowIn })
 
-    // ContextUsagePanel：锚定在底栏上下文胶囊正上方，绝不遮挡顶部状态栏与头像
-    ChatContextMeterOverlay({ session: this.modelContext, bottomInset: this.composerHeight + 8 })
+          // 底层窄渐进模糊带（随 compactHeader 自适应高度，不覆盖悬垂胶囊下方正文）
+          ChatProgressiveEdgeBlur({
+            top: true,
+            bandHeight: headerEdgeBlurHeight(this.statusBarHeight, this.shellLayout().compactHeader),
+            active: true,
+          })
 
-    // 模型与服务商底部悬浮面板（对齐 iOS ComposerModelSheet）
-    ChatModelMenuOverlay({ session: this.modelContext,
-      onOpenFullPicker: (assistantId: string): void => { router.pushUrl({ url: 'pages/ChatModelPickerPage', params: { assistantId: assistantId } }); },
-      onOpenProviderSettings: (): void => { router.pushUrl({ url: 'pages/ChatProviderSettingsPage' }); },
-    })
+          // 上层 overlay 居中悬垂岛 + 永远可见的左上 ☰ + 右上 ▤
+          ChatTopBarOverlay({
+            compactHeader: this.shellLayout().compactHeader,
+            readingWidth: this.shellLayout().tier === 'compact' ? 0 : this.shellLayout().readingWidth,
+            conversationOffsetX: conversationOffsetX(this.shellLayout(), this.isInlineStageOpen()),
+            stageInlineOpen: this.isInlineStageOpen(),
+            stageWidth: this.shellLayout().stageWidth,
+            cloudPaired: this.cloudDialogue.cloudPaired,
+            title: this.presentation.title,
+            episodeTitle: this.episodeHeaderTitle,
+            editingTitle: this.presentation.editingTitle,
+            titleInput: this.presentation.titleInput,
+            sending: this.hasCurrentTurnActivity(),
+            mood: this.topBarMood,
+            sheetOpen: this.hasOverlaySheetOpen(),
+            recapLoading: this.presentation.recapState.loading,
+            activityLabel: this.cloudDialogue.isActiveMode() ? this.cloudDialogue.activeProgressText : '',
+            agentSoulDisplayName: this.agentSoulDisplayName,
+            agentSoulIsDefault: this.agentSoulIsDefault,
+            artifactCount: this.countTimelineArtifacts(),
+            notices: this.buildTopBarNotices(),
+            hasUnreadOtherBots: this.hasUnreadOtherBots(),
+            activeSpecialistBot: this.activeSpecialistBot(),
+            botSlotCount: this.botSlotCount(),
+            activeBotSlotIndex: this.activeBotSlotIndex(),
+            onOpenDrawer: (): void => { this.openConversationDrawer(); },
+            onOpenPersona: (): void => { this.openPersonaSurface(); },
+            onSwipeBot: (delta: number): void => { this.switchToBotSlot(delta); },
+            onOpenRecap: (): void => {
+              if (!this.presentation.editingTitle) this.openRecapSurface();
+            },
+            onScrollToActiveTail: (): void => { this.scrollToActiveTail(); },
+            onStopGeneration: (): void => { this.presentation.requestStop(); },
+            onTitleInputChange: (v: string): void => { this.presentation.titleInput = v; },
+            onSaveTitle: (): void => { this.presentation.saveTitle(); },
+            onCancelEditTitle: (): void => { this.presentation.editingTitle = false; },
+            onOpenArtifactShelf: (): void => { this.openArtifactShelfSurface(); },
+            onNewTopic: (): void => { this.startNewTopicAction(); },
+            onNewChat: (): void => { this.newChat(); },
+            onExportChat: (): void => { this.messageActions.exportSheetOpen = true; },
+            onHandoffChat: (): void => { this.handleHandoffCurrentConversation(); },
+            onOpenNotice: (notice: TopBarNoticeItem): void => { this.openTopBarNotice(notice); },
+            onClearNotices: (): void => { this.clearTopBarNotices(); },
+          })
 
-    // 云端目标下的独立模型切换面板（严禁改写本机聊天模型）
-    CloudModelPickerOverlay({
-      session: this.cloudDialogue,
-      onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
-    })
+          // 右侧统一联动舞台宿主（inline 并排 / overlay 浮层）+ 琥珀缝指示器
+          ChatStageHost({
+            stage: this.stage,
+            cloudDialogue: this.cloudDialogue,
+            artifacts: this.artifacts,
+            runDetails: this.runDetails,
+            stageMode: this.shellLayout().stageMode,
+            stageWidth: this.shellLayout().stageWidth,
+            taskInbox: this.taskInboxProjectionSnapshot(),
+            unreadNotesCount: this.unreadNotesBadgeCount(),
+            artifactCount: this.countTimelineArtifacts(),
+            recap: this.presentation.displayedRecap(),
+            recapLoading: this.presentation.recapSourceLoading || this.presentation.recapState.loading,
+            recapError: this.presentation.recapState.error,
+            recapStale: this.presentation.recapNeedsRefresh(),
+            turnStepsTitle: this.turnStepsTitle,
+            turnStepsTools: this.turnStepsTools,
+            turnStepsReasoning: this.turnStepsReasoning,
+            agentDisplayName: this.activeAgentDisplayName(),
+            agentSoulIsDefault: this.agentSoulIsDefault,
+            activeSpecialistBot: this.activeSpecialistBot(),
+            sending: this.hasCurrentTurnActivity(),
+            mood: this.topBarMood,
+            personaStatusText: this.personaStageStatusText(),
+            personaIsLocal: this.cloudDialogue.activeExecutionTarget() === 'local',
+            modalOverlayOpen: this.hasOverlaySheetOpen(),
+            onClose: (): void => { this.closeStageSurface(); },
+            onBackToArtifactShelf: (): void => { this.returnToStageArtifactShelf(); },
+            onTogglePin: (): void => { this.toggleStagePinned(); },
+            onOpenFromSeam: (): void => { this.openStageFromAmberSeam(); },
+            onOpenPersonaEditor: (): void => { this.openPersonaEditorSheet(); },
+            onSelectPersonaTab: (tab: PersonaStageTab): void => { this.selectPersonaStageTab(tab); },
+            onJumpToConversation: (id: string): void => {
+              if (id.length > 0 && id !== (this.presentation.conversation?.id ?? '')) {
+                router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: id } });
+              }
+            },
+            onDelegateSuggestion: (item: PersonalTodoItem): void => {
+              this.delegateTodoSuggestionToMain(item);
+            },
+            onOpenProactiveSettings: (): void => { router.pushUrl({ url: 'pages/SettingCronTasksPage' }); },
+            onContinueNoteInChat: (entry: NotesWallEntry): void => {
+              this.continueNoteInChat(entry);
+            },
+            onDraft: (text: string): void => {
+              if (this.stage.content === 'recap') this.closeStageSurface();
+              this.composer.setInputText(text);
+            },
+            onRunMiniApp: (appId: string): void => { router.pushUrl({ url: 'pages/MiniAppRunnerPage', params: { appId: appId } }); },
+            onRefreshRecap: (): void => { this.presentation.openRecap(true); },
+            onLocateRecapNode: (node: ConversationRecapNode): void => { this.presentation.locateRecapNode(node); },
+            onOpenToolFromTurnSteps: (tool: UIMessagePartTool): void => {
+              this.turnStepsSheetOpen = false;
+              this.openToolPreviewSurface(tool);
+            },
+          })
 
-    if (this.presentation.recapOpen) {
-      ChatRecapPanel({
-        recap: this.presentation.displayedRecap(),
-        loading: this.presentation.recapSourceLoading || this.presentation.recapState.loading,
-        error: this.presentation.recapState.error,
-        stale: this.presentation.recapNeedsRefresh(),
-        topInset: this.statusBarHeight + 114,
-        onClose: (): void => { this.presentation.closeRecap(); },
-        onRefresh: (): void => { this.presentation.openRecap(true); },
-        onLocate: (node: ConversationRecapNode): void => { this.presentation.locateRecapNode(node); },
-        onNextStep: (text: string): void => { this.presentation.closeRecap(); this.composer.setInputText(text); },
-      })
-    }
+          // 模型与服务商底部悬浮面板（对齐 iOS ComposerModelSheet）
+          ChatModelMenuOverlay({ session: this.modelContext,
+            onOpenFullPicker: (assistantId: string): void => { router.pushUrl({ url: 'pages/ChatModelPickerPage', params: { assistantId: assistantId } }); },
+            onOpenProviderSettings: (): void => { router.pushUrl({ url: 'pages/ChatProviderSettingsPage' }); },
+          })
 
-    ChatConversationDrawerView({
-      session: this.drawer,
-      currentConversationId: this.presentation.conversation?.id ?? '',
-      isViewingMainConversation: this.presentation.conversation?.id === this.mainConversationIdStore,
-      gatewaySummaryText: this.gatewaySummaryLabel(),
-      specialistBots: this.specialistBotsSnapshot(),
-      runningIds: this.presentation.runningConversationIds,
-      userNickname: this.presentation.userNickname,
-      userAvatar: this.presentation.userAvatar,
-      onSelectMainConversation: (): void => { this.openPrimaryMainConversation(); },
-      onSelectBot: (bot: SpecialistBot): void => { this.openSpecialistBotConversation(bot); },
-      onCreateBot: (): void => {
-        setTimeout((): void => {
-          if (this.pageAlive) this.openBotEditor(null);
-        }, 160);
-      },
-      onEditBot: (bot: SpecialistBot): void => {
-        setTimeout((): void => {
-          if (this.pageAlive) this.openBotEditor(bot);
-        }, 160);
-      },
-      onDeleteBot: (bot: SpecialistBot): void => {
-        AlertDialog.show({
-          title: '删除专职 Bot',
-          message: `确定删除「${bot.name}」吗？删除后如正在查看该会话会自动回到主对话。`,
-          primaryButton: { value: '取消', action: (): void => {} },
-          secondaryButton: {
-            value: '删除',
-            fontColor: ERROR,
-            action: (): void => {
-              this.deleteSpecialistBot(bot).catch((err: Error): void => {
-                if (this.pageAlive) this.presentation.errorMsg = err.message;
+          // 云端目标下的独立模型切换面板（严禁改写本机聊天模型）
+          CloudModelPickerOverlay({
+            session: this.cloudDialogue,
+            onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
+          })
+
+          if (this.presentation.recapOpen && this.shellLayout().stageMode === 'sheet') {
+            ChatRecapPanel({
+              recap: this.presentation.displayedRecap(),
+              loading: this.presentation.recapSourceLoading || this.presentation.recapState.loading,
+              error: this.presentation.recapState.error,
+              stale: this.presentation.recapNeedsRefresh(),
+              topInset: headerTopSpacerHeight(this.statusBarHeight, this.shellLayout().compactHeader),
+              onClose: (): void => { this.presentation.closeRecap(); },
+              onRefresh: (): void => { this.presentation.openRecap(true); },
+              onLocate: (node: ConversationRecapNode): void => { this.presentation.locateRecapNode(node); },
+              onNextStep: (text: string): void => { this.presentation.closeRecap(); this.composer.setInputText(text); },
+            })
+          }
+
+          ChatConversationDrawerView({
+            session: this.drawer,
+            useSideDrawer: this.shellLayout().tier !== 'compact',
+            currentConversationId: this.presentation.conversation?.id ?? '',
+            isViewingMainConversation: this.presentation.conversation?.id === this.mainConversationIdStore,
+            gatewaySummaryText: this.gatewaySummaryLabel(),
+            specialistBots: this.specialistBotsSnapshot(),
+            runningIds: this.presentation.runningConversationIds,
+            userNickname: this.presentation.userNickname,
+            userAvatar: this.presentation.userAvatar,
+            onSelectMainConversation: (): void => { this.openPrimaryMainConversation(); },
+            onSelectBot: (bot: SpecialistBot): void => { this.openSpecialistBotConversation(bot); },
+            onCreateBot: (): void => {
+              setTimeout((): void => {
+                if (this.pageAlive) this.openBotEditor(null);
+              }, 160);
+            },
+            onEditBot: (bot: SpecialistBot): void => {
+              setTimeout((): void => {
+                if (this.pageAlive) this.openBotEditor(bot);
+              }, 160);
+            },
+            onDeleteBot: (bot: SpecialistBot): void => {
+              AlertDialog.show({
+                title: '删除专职 Bot',
+                message: `确定删除「${bot.name}」吗？删除后如正在查看该会话会自动回到主对话。`,
+                primaryButton: { value: '取消', action: (): void => {} },
+                secondaryButton: {
+                  value: '删除',
+                  fontColor: ERROR,
+                  action: (): void => {
+                    this.deleteSpecialistBot(bot).catch((err: Error): void => {
+                      if (this.pageAlive) this.presentation.errorMsg = err.message;
+                    });
+                  },
+                },
               });
             },
-          },
-        });
-      },
-      onOpenCronTasks: (): void => { router.pushUrl({ url: 'pages/SettingCronTasksPage' }); },
-      onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
-      onOpenArtifactShelf: (): void => { this.artifacts.openArtifactShelf(); },
-      onOpenAppearance: (): void => { router.pushUrl({ url: 'pages/SettingAppearancePage' }); },
-    })
+            onOpenCronTasks: (): void => { router.pushUrl({ url: 'pages/SettingCronTasksPage' }); },
+            onOpenGatewaySettings: (): void => { router.pushUrl({ url: 'pages/SettingMacGatewayPage' }); },
+            onOpenArtifactShelf: (): void => { this.openArtifactShelfSurface(); },
+            onOpenAppearance: (): void => { router.pushUrl({ url: 'pages/SettingAppearancePage' }); },
+          })
 
-    if (this.messageActions.workspacePanelOpen && this.presentation.conversation !== null) {
-      ChatWorkspacePanel({ conversation: this.presentation.conversation, initialMessageId: this.messageActions.archiveInitialMessageId,
-        onDismiss: (): void => { this.messageActions.workspacePanelOpen = false; },
-        onOpenSource: (source: ChatMessageArchiveSource): void => {
-          this.messageActions.openArchiveSource(source).catch((error: Error): void => { this.presentation.errorMsg = error.message; });
-        },
-      })
-    }
-    if (this.messageActions.exportSheetOpen && this.presentation.conversation !== null) {
-      ChatExportSheet({
-        show: true,
-        conversation: this.presentation.conversation,
-        messages: currentMessages(this.presentation.conversation),
-        initialSelectedMessageIds: this.messageActions.exportInitialMessageIds,
-        onDismiss: (): void => { this.messageActions.exportSheetOpen = false; },
-      })
-    }
+          if (this.messageActions.workspacePanelOpen && this.presentation.conversation !== null) {
+            ChatWorkspacePanel({ conversation: this.presentation.conversation, initialMessageId: this.messageActions.archiveInitialMessageId,
+              onDismiss: (): void => { this.messageActions.workspacePanelOpen = false; },
+              onOpenSource: (source: ChatMessageArchiveSource): void => {
+                this.messageActions.openArchiveSource(source).catch((error: Error): void => { this.presentation.errorMsg = error.message; });
+              },
+            })
+          }
+          if (this.messageActions.exportSheetOpen && this.presentation.conversation !== null) {
+            ChatExportSheet({
+              show: true,
+              conversation: this.presentation.conversation,
+              messages: currentMessages(this.presentation.conversation),
+              initialSelectedMessageIds: this.messageActions.exportInitialMessageIds,
+              onDismiss: (): void => { this.messageActions.exportSheetOpen = false; },
+            })
+          }
 
-    // ===== D-108:拒绝理由弹窗(ToolDenyReasonDialog :428-461 逐字) =====
-    //   title '拒绝工具执行'/hint '原因（可选）'/confirm '拒绝'/dismiss '取消'
-    //   (strings.xml:204/:203/:202);AlertDialog → Stack overlay(同 D-101 先例)
-    ChatToolDenyOverlay({ session: this.runDetails })
-
-    // 方案 B 极速语音轻量 1×1 隐藏 ArkWeb WebRTC 音频桥（仅在极速通话期间按需挂载，绝不接触任何 OAuth Token）
-    if (this.voiceCall.webRtcHostMounted) {
-      VoiceWebRtcBridgeHost({ bridge: this.voiceCall.getWebRtcBridge() })
-    }
-    
-      }, (e: number): string => `theme-${e}`)
-}
+          // ===== D-108:拒绝理由弹窗(ToolDenyReasonDialog :428-461 逐字) =====
+          ChatToolDenyOverlay({ session: this.runDetails })
+        }, (e: number): string => `theme-${e}`)
+      }
       .enabled(this.themeEpoch >= 0)
-    .width('100%').height('100%')
-    // 1:1 原型 slideInR .28s ease-out:整页入场 translateX 20→0 + opacity 0→1
-    //   乘 themeTick 读取建依赖:主题变更 onPageShow 后 build 重读令牌
-    .opacity(this.pageEnterOpacity * (this.themeTick >= 0 ? 1 : 1))
-    .translate({ x: this.pageEnterX })
-    .onAppear((): void => {
-      animateTo({ duration: 280, curve: Curve.EaseOut }, (): void => {
-        this.pageEnterOpacity = 1;
-        this.pageEnterX = 0;
-      });
-    })
-    .layoutWeight(1)
+      .width('100%').height('100%')
+      // 1:1 原型 slideInR .28s ease-out:整页入场 translateX 20→0 + opacity 0→1
+      //   乘 themeTick 读取建依赖:主题变更 onPageShow 后 build 重读令牌
+      .opacity(this.pageEnterOpacity * (this.themeTick >= 0 ? 1 : 1))
+      .translate({ x: this.pageEnterX })
+      .onAppear((): void => {
+        animateTo({ duration: 280, curve: Curve.EaseOut }, (): void => {
+          this.pageEnterOpacity = 1;
+          this.pageEnterX = 0;
+        });
+      })
+
+      // 方案 B 极速语音轻量 1×1 隐藏 ArkWeb WebRTC 音频桥（固定挂载于最外层稳定槽位，折叠/展开及主题重挂载零中断）
+      if (this.voiceCall.webRtcHostMounted) {
+        VoiceWebRtcBridgeHost({ bridge: this.voiceCall.getWebRtcBridge() })
+      }
     }
     .width('100%').height('100%')
     .onTouch((event: TouchEvent): void => { clearArtifactInteractionOutside(event); })

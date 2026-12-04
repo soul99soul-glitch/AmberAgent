@@ -15,6 +15,7 @@ import { Icon } from '../ui/Icon.ets';
 export struct ChatRunDetailsView {
   @ObjectLink session: ChatRunDetailsSession;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  @Prop useStageHost: boolean = false;
 
   @Builder
   sandboxStatusIcon(status: string) {
@@ -163,26 +164,38 @@ export struct ChatRunDetailsView {
           onDisappear: (): void => { this.session.webmountSheetDidDisappear(); },
         })
       Column() {}.width(0).height(0).hitTestBehavior(HitTestMode.None)
-        .bindSheet(this.session.sandboxSheetOpen, this.sandboxSheet(this.timeline(this.session.snapshotVersion)), {
+        .bindSheet(!this.useStageHost && this.session.sandboxSheetOpen, this.sandboxSheet(this.timeline(this.session.snapshotVersion)), {
           height: SheetSize.LARGE,
           showClose: false,
           dragBar: true,
-          onDisappear: (): void => { this.session.closeSandboxSheet(); },
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (!this.useStageHost && this.session.sandboxSheetOpen) this.session.closeSandboxSheet();
+            action.dismiss();
+          },
         })
       Column() {}.width(0).height(0).hitTestBehavior(HitTestMode.None)
-        .bindSheet(this.session.subAgentSheetOpen, this.subAgentSheetBuilder(), {
+        .bindSheet(!this.useStageHost && this.session.subAgentSheetOpen, this.subAgentSheetBuilder(), {
           height: SheetSize.LARGE, showClose: false, backgroundColor: SURFACE,
-          onDisappear: (): void => { this.session.finishSubAgentSheet(); },
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (!this.useStageHost && this.session.subAgentSheetOpen) this.session.finishSubAgentSheet();
+            action.dismiss();
+          },
         })
       Column() {}.width(0).height(0).hitTestBehavior(HitTestMode.None)
-        .bindSheet(this.session.councilSheetOpen, this.CouncilSheet(), {
+        .bindSheet(!this.useStageHost && this.session.councilSheetOpen, this.CouncilSheet(), {
           height: SheetSize.LARGE, showClose: false, backgroundColor: SURFACE,
-          onDisappear: (): void => { this.session.closeCouncilSheet(); },
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (!this.useStageHost && this.session.councilSheetOpen) this.session.closeCouncilSheet();
+            action.dismiss();
+          },
         })
       Column() {}.width(0).height(0).hitTestBehavior(HitTestMode.None)
-        .bindSheet(this.session.toolPreviewSheetOpen, this.toolPreviewSheetBuilder(this.session.snapshotVersion), {
+        .bindSheet(!this.useStageHost && this.session.toolPreviewSheetOpen, this.toolPreviewSheetBuilder(this.session.snapshotVersion), {
           height: SheetSize.LARGE, showClose: false, backgroundColor: SURFACE,
-          onDisappear: (): void => { this.session.finishToolPreview(); },
+          onWillDismiss: (action: DismissSheetAction): void => {
+            if (!this.useStageHost && this.session.toolPreviewSheetOpen) this.session.finishToolPreview();
+            action.dismiss();
+          },
         })
       WebMountHost({ visible: this.session.webmountHostVisible })
       if (this.session.jsSandboxNeeded) { JsSandboxHost() }
@@ -233,6 +246,7 @@ struct ChatRunBrowserSheet {
 export struct ChatSandboxStrip {
   @ObjectLink session: ChatRunDetailsSession;
   @StorageProp('accentColor') accentColorStore: string = ACCENT;
+  onOpenSandbox: (() => void) | null = null;
 
   @Builder
   sandboxStatusIcon(status: string) {
@@ -296,7 +310,13 @@ export struct ChatSandboxStrip {
     .borderRadius(999)
     .border({ width: 1, color: LINE })
     .margin({ left: 20, right: 20, bottom: 4 })
-    .onClick((): void => { this.session.sandboxSheetOpen = true; })
+    .onClick((): void => {
+      if (this.onOpenSandbox !== null) {
+        this.onOpenSandbox();
+      } else {
+        this.session.sandboxSheetOpen = true;
+      }
+    })
   }
 
   private timeline(_version: number): SandboxActivityUiState[] { return this.session.sandboxTimeline(); }
