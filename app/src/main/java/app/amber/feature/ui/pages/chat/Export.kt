@@ -685,6 +685,12 @@ private fun ExportedChatMessage(
                             }
                         }
                     }
+
+                    is MessagePartBlock.ProcessScreenshotsBlock -> {
+                        app.amber.feature.ui.components.message.ProcessScreenshotCard(
+                            group = block.group,
+                        )
+                    }
                 }
             }
         }

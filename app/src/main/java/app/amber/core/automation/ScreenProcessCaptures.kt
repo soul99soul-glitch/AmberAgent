@@ -47,15 +47,20 @@ internal fun String.localImageFile(): File? =
 private val MAIN_CHAT_VISIBLE_MEDIA_TOOLS = setOf("send_to_chat", "generate_image")
 
 internal fun UIMessagePart.Tool.isVisibleMainChatMediaDelivery(): Boolean =
-    toolName in MAIN_CHAT_VISIBLE_MEDIA_TOOLS &&
-        isExecuted &&
+    isExecuted &&
         !isPending &&
         approvalState !is app.amber.ai.ui.ToolApprovalState.Denied &&
-        output.any {
-            it is UIMessagePart.Image ||
-                it is UIMessagePart.Video ||
-                it is UIMessagePart.Audio ||
-                it is UIMessagePart.Document
+        when {
+            toolName in MAIN_CHAT_VISIBLE_MEDIA_TOOLS -> output.any {
+                it is UIMessagePart.Image ||
+                    it is UIMessagePart.Video ||
+                    it is UIMessagePart.Audio ||
+                    it is UIMessagePart.Document
+            }
+            toolName == "device_call" || toolName == "relay_receive_item" -> output.any {
+                it is UIMessagePart.Image && it.url.isNotBlank()
+            }
+            else -> false
         }
 
 /** Keep the full tool transcript in storage for approvals, resumption and the run detail. */

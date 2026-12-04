@@ -147,6 +147,7 @@ internal fun MessagePartsBlock(
     onStreamingVisualActiveChange: ((Boolean) -> Unit)? = null,
     deferStreamingParse: Boolean = false,
     messageId: String? = null,
+    processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
 ) {
     val appearedDuringLiveTurn = remember(messageId) {
         val consumedLiveArrival = messageId != null &&
@@ -176,7 +177,9 @@ internal fun MessagePartsBlock(
     }
 
     // Render parts in original order (group thinking/tool as chain-of-thought)
-    val groupedParts = remember(parts) { parts.groupMessageParts() }
+    val groupedParts = remember(parts, processScreenshotPolicy) {
+        parts.groupMessageParts(processScreenshotPolicy)
+    }
     val contentBlockKeys = remember(groupedParts) { groupedParts.stableContentBlockKeys() }
     val hasVisibleWidgetContent = remember(parts, generativeWidgetCopy) {
         parts.filterIsInstance<UIMessagePart.Text>().any { part ->
@@ -1051,6 +1054,10 @@ internal fun MessagePartsBlock(
                     step = block.step,
                     loading = loading,
                 )
+            }
+
+            is MessagePartBlock.ProcessScreenshotsBlock -> key("process-screenshots-${block.group.runKey}") {
+                ProcessScreenshotCard(group = block.group)
             }
         }
     }

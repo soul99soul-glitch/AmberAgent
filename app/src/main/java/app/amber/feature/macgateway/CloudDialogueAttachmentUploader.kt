@@ -269,7 +269,15 @@ internal suspend fun receiveCloudDialogueAttachments(
         }
         val url = Uri.fromFile(destination).toString()
         when {
-            mime.startsWith("image/", true) -> UIMessagePart.Image(url)
+            mime.startsWith("image/", true) -> UIMessagePart.Image(
+                url = url,
+                metadata = kotlinx.serialization.json.buildJsonObject {
+                    put("source", kotlinx.serialization.json.JsonPrimitive("cloud_dialogue_attachment"))
+                    put("name", kotlinx.serialization.json.JsonPrimitive(name))
+                    put("mime_type", kotlinx.serialization.json.JsonPrimitive(mime))
+                    if (relayId != null) put("relay_id", kotlinx.serialization.json.JsonPrimitive(relayId))
+                },
+            )
             mime.startsWith("video/", true) -> UIMessagePart.Video(url = url, mime = mime)
             mime.startsWith("audio/", true) -> UIMessagePart.Audio(url = url, fileName = name, mime = mime)
             else -> UIMessagePart.Document(url = url, fileName = name, mime = mime)

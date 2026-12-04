@@ -6,7 +6,9 @@ import app.amber.core.model.MessageNode
 import app.amber.core.model.AssistantRegex
 import app.amber.feature.macgateway.ProactiveCard
 import app.amber.feature.ui.components.message.ChatMessageVirtualItem
+import app.amber.feature.ui.components.message.MessageProcessScreenshotPolicy
 import app.amber.feature.ui.components.message.buildChatMessageVirtualItems
+import app.amber.feature.ui.components.message.nodeMayContainProcessScreenshot
 import kotlin.uuid.Uuid
 import kotlinx.datetime.TimeZone
 import androidx.compose.runtime.getValue
@@ -79,7 +81,10 @@ internal class ChatTimelinePlanReuseCache {
         }
         val priorNodes = previousNodes
         val priorPlan = previousPlan
+        val tailHasProcessScreenshots = nodeMayContainProcessScreenshot(nodes.lastOrNull()) ||
+            nodeMayContainProcessScreenshot(priorNodes?.lastOrNull())
         val prefixStart = if (
+            !tailHasProcessScreenshots &&
             priorNodes != null && priorPlan != null && previousInputs == inputs &&
             nodes.size == priorNodes.size && nodes.isNotEmpty() &&
             (0 until nodes.lastIndex).all { index -> nodes[index] === priorNodes[index] }
@@ -337,6 +342,7 @@ internal class ChatVirtualItemCache(
         loading: Boolean,
         lastMessage: Boolean,
         forceSingleItem: Boolean = false,
+        processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
     ): List<ChatMessageVirtualItem>? {
         val key = ChatVirtualItemCacheKey.of(
             node = node,
@@ -345,6 +351,7 @@ internal class ChatVirtualItemCache(
             loading = loading,
             lastMessage = lastMessage,
             forceSingleItem = forceSingleItem,
+            processScreenshotPolicy = processScreenshotPolicy,
         )
         val previous = entries[key]
         if (previous != null && previous.preparations.none {
@@ -377,6 +384,7 @@ internal class ChatVirtualItemCache(
                     }
                 }
             },
+            processScreenshotPolicy = processScreenshotPolicy,
         )
         val markdownChars = value.markdownCharCost()
         // Acquire new references before releasing the previous entry: a
@@ -435,6 +443,7 @@ private data class ChatVirtualItemCacheKey(
     val loading: Boolean,
     val lastMessage: Boolean,
     val forceSingleItem: Boolean,
+    val processScreenshotSignature: Int,
 ) {
     companion object {
         fun of(
@@ -444,6 +453,7 @@ private data class ChatVirtualItemCacheKey(
             loading: Boolean,
             lastMessage: Boolean,
             forceSingleItem: Boolean,
+            processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
         ): ChatVirtualItemCacheKey {
             val message = node.currentMessage
             return ChatVirtualItemCacheKey(
@@ -456,6 +466,7 @@ private data class ChatVirtualItemCacheKey(
                 loading = loading,
                 lastMessage = lastMessage,
                 forceSingleItem = forceSingleItem,
+                processScreenshotSignature = processScreenshotPolicy?.signature ?: 0,
             )
         }
     }

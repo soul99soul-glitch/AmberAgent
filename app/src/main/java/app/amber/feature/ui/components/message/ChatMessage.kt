@@ -79,18 +79,20 @@ internal fun List<UIMessagePart>.hasVisibleChatMessageContent(
     loading: Boolean,
     replyDeliveryMode: ReplyDeliveryMode,
     regexes: List<AssistantRegex> = emptyList(),
+    processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
 ): Boolean {
     if (role != MessageRole.ASSISTANT || replyDeliveryMode != ReplyDeliveryMode.SEGMENTED_BLOCKS) {
         return hasRenderableChatMessageContent()
     }
-    val grouped = groupMessageParts()
+    val grouped = groupMessageParts(processScreenshotPolicy)
     if (grouped.isEmpty()) return false
     val lastIdx = grouped.lastIndex
     return grouped.withIndex().any { (idx, block) ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> block.steps.any { it !is ThinkingStep.ReasoningStep }
             is MessagePartBlock.SubAgentBlock,
-            is MessagePartBlock.CouncilBlock -> true
+            is MessagePartBlock.CouncilBlock,
+            is MessagePartBlock.ProcessScreenshotsBlock -> true
             is MessagePartBlock.ContentBlock -> when (val part = block.part) {
                 is UIMessagePart.Text -> {
                     val displayText = MessageRenderCache.displayMarkdownText(
@@ -150,6 +152,7 @@ fun ChatMessage(
     onStreamingVisibleFrame: (() -> Unit)? = null,
     onStreamingVisualActiveChange: ((Boolean) -> Unit)? = null,
     deferStreamingParse: Boolean = false,
+    processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
 ) {
     val message = node.messages[node.selectIndex]
     val voiceCallSummary = message.voiceCallSummary
@@ -178,6 +181,7 @@ fun ChatMessage(
         loading = loading,
         replyDeliveryMode = settings.replyDeliveryMode,
         regexes = regexes,
+        processScreenshotPolicy = processScreenshotPolicy,
     )
     Column(
         modifier = modifier
@@ -253,6 +257,7 @@ fun ChatMessage(
                     onStreamingVisibleFrame = onStreamingVisibleFrame,
                     onStreamingVisualActiveChange = onStreamingVisualActiveChange,
                     deferStreamingParse = deferStreamingParse,
+                    processScreenshotPolicy = processScreenshotPolicy,
                 )
             }
         }

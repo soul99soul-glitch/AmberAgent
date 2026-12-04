@@ -24,6 +24,10 @@ import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.ProactiveCard
 import app.amber.feature.ui.components.message.ChatMessageVirtualItem
+import app.amber.feature.ui.components.message.MessageProcessScreenshotPolicy
+import app.amber.feature.ui.components.message.ProcessScreenshotGroup
+import app.amber.feature.ui.components.message.ProcessScreenshotTimelineProjection
+import app.amber.feature.ui.components.message.buildProcessScreenshotTimelineProjection
 import app.amber.feature.ui.utils.ChatPerfTrace
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -267,6 +271,14 @@ internal sealed interface ChatTimelineEntry {
     data class Message(
         override val messageIndex: Int,
         val node: MessageNode,
+        val processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
+    ) : ChatTimelineEntry
+
+    @Immutable
+    data class ProcessScreenshots(
+        override val messageIndex: Int,
+        val anchorNode: MessageNode,
+        val group: ProcessScreenshotGroup,
     ) : ChatTimelineEntry
 
     @Immutable
@@ -348,6 +360,11 @@ internal fun buildChatTimelinePlan(
     // lazy index 0 must be the visual bottom (newest content). A flat reversal
     // flips both the inter-message order and the intra-message virtual slice
     // order in one step.
+    val screenshotProjection = if (reusedPrefix == null) {
+        buildProcessScreenshotTimelineProjection(conversation.messageNodes)
+    } else {
+        ProcessScreenshotTimelineProjection.Empty
+    }
     val tailEntries = if (reusedPrefix == null) {
         val sortedCards = sortProactiveCardsForTimeline(proactiveCards)
         buildList {
@@ -361,10 +378,27 @@ internal fun buildChatTimelinePlan(
                         nextCardIndex++
                     }
                 }
+                if (index in screenshotProjection.omittedMessageIndices) {
+                    return@forEachIndexed
+                }
+                val standaloneGroups = screenshotProjection.standaloneGroupsByMessageIndex[index]
+                if (standaloneGroups != null) {
+                    standaloneGroups.forEach { group ->
+                        add(
+                            ChatTimelineEntry.ProcessScreenshots(
+                                messageIndex = index,
+                                anchorNode = node,
+                                group = group,
+                            ),
+                        )
+                    }
+                    return@forEachIndexed
+                }
                 addTimelineMessageEntries(
                     index, node, conversation.messageNodes.lastIndex, regexes,
                     showAssistantBubble, timelineLoading, postSendState,
                     virtualItemCache, protectedStreamingNodeIds,
+                    processScreenshotPolicy = screenshotProjection.messagePolicies[index],
                 )
             }
             while (nextCardIndex < sortedCards.size) {
@@ -409,6 +443,11 @@ internal fun buildChatTimelinePlan(
         tailIndexes.forEachIndexed { lazyIndex, messageIndex ->
             if (messageIndex != null && !containsKey(messageIndex)) {
                 put(messageIndex, lazyIndex)
+            }
+        }
+        screenshotProjection.absorbedToAnchorMessageIndex.forEach { (absorbedIndex, anchorIndex) ->
+            if (!containsKey(absorbedIndex)) {
+                this[anchorIndex]?.let { put(absorbedIndex, it) }
             }
         }
     }
@@ -490,6 +529,7 @@ private fun MutableList<ChatTimelineEntry>.addTimelineMessageEntries(
     postSendState: PostSendTimelineState,
     virtualItemCache: ChatVirtualItemCache,
     protectedStreamingNodeIds: Set<Uuid>,
+    processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
 ) {
     val keepAsSingleItem = node.id in protectedStreamingNodeIds ||
         (index == lastIndex && index == postSendState.hiddenAssistantMessageIndex)
@@ -506,9 +546,10 @@ private fun MutableList<ChatTimelineEntry>.addTimelineMessageEntries(
         loading = isLoadingMessage,
         lastMessage = isLastMessage,
         forceSingleItem = keepAsSingleItem,
+        processScreenshotPolicy = processScreenshotPolicy,
     )
     if (virtualItems == null) {
-        add(ChatTimelineEntry.Message(index, node))
+        add(ChatTimelineEntry.Message(index, node, processScreenshotPolicy = processScreenshotPolicy))
     } else {
         virtualItems.forEachIndexed { virtualIndex, virtualItem ->
             add(

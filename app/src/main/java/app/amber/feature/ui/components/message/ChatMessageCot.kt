@@ -85,6 +85,9 @@ sealed interface MessagePartBlock {
 
     /** Same as [SubAgentBlock] but for Model Council runs. */
     data class CouncilBlock(val step: ThinkingStep.CouncilTaskStep) : MessagePartBlock
+
+    /** Collapsible process-screenshot card anchored at the first step of a run. */
+    data class ProcessScreenshotsBlock(val group: ProcessScreenshotGroup) : MessagePartBlock
 }
 
 /**
@@ -179,7 +182,9 @@ private inline fun coalesceTaskSteps(
  * 将 parts 分组成 ThinkingBlock 和 ContentBlock
  * 连续的 Reasoning 和 Tool 会被分组到一个 ThinkingBlock 中
  */
-fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
+fun List<UIMessagePart>.groupMessageParts(
+    processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
+): List<MessagePartBlock> {
     val result = mutableListOf<MessagePartBlock>()
     var currentThinkingSteps = mutableListOf<ThinkingStep>()
     var pendingText: UIMessagePart.Text? = null
@@ -228,6 +233,30 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
     }
 
     this.fastForEachIndexed { index, part ->
+        val anchoredGroup = processScreenshotPolicy?.anchoredGroupsByPartIndex?.get(index)
+        val isAbsorbed = processScreenshotPolicy != null && index in processScreenshotPolicy.absorbedPartIndices
+        val partialTool = processScreenshotPolicy?.partialToolReplacements?.get(index)
+        if (anchoredGroup != null) {
+            flushText()
+            flushThinkingSteps()
+            result.add(MessagePartBlock.ProcessScreenshotsBlock(anchoredGroup))
+            if (partialTool != null) {
+                currentThinkingSteps.add(ThinkingStep.ToolStep(partialTool))
+            } else if (part is UIMessagePart.Tool && part.toolName == "device_call") {
+                currentThinkingSteps.add(ThinkingStep.ToolStep(part))
+            }
+            return@fastForEachIndexed
+        }
+        if (isAbsorbed) {
+            // Keep pre/post text separated as distinct blocks rather than gluing them together.
+            flushText()
+            if (partialTool != null) {
+                currentThinkingSteps.add(ThinkingStep.ToolStep(partialTool))
+            } else if (part is UIMessagePart.Tool && part.toolName == "device_call") {
+                currentThinkingSteps.add(ThinkingStep.ToolStep(part))
+            }
+            return@fastForEachIndexed
+        }
         when (part) {
             is UIMessagePart.Reasoning -> {
                 if (part.reasoning.isNotBlank()) {

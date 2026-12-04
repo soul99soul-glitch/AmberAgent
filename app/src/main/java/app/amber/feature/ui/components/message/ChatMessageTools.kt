@@ -128,6 +128,9 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     val isGenerateImage = tool.toolName == "generate_image"
     val isSendToChat = tool.toolName == "send_to_chat" || tool.toolName == "relay_receive_item"
     val isViewImage = tool.toolName == "view_image"
+    val isDeviceCallProcessScreenshot = tool.toolName == "device_call" &&
+        images.isNotEmpty() &&
+        images.all { it.isProcessScreenshotMetadata() || isScreenCaptureFilenameOrPath(it.url) }
     val hasCrossDeviceCard = remember(tool.output) { tool.output.any { it is UIMessagePart.CrossDeviceCard } }
     val videos = remember(tool.output) { tool.output.filterIsInstance<UIMessagePart.Video>() }
     val audios = remember(tool.output) { tool.output.filterIsInstance<UIMessagePart.Audio>() }
@@ -139,7 +142,14 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         !isDenied &&
         status !in setOf(AgentToolStatus.FAILED, AgentToolStatus.TIMED_OUT, AgentToolStatus.INTERRUPTED) &&
         (images.isNotEmpty() || videos.isNotEmpty() || audios.isNotEmpty() || documents.isNotEmpty())
-    val hasExtraContent = isDenied || (images.isNotEmpty() && !isGenerateImage && !isSendToChat && !isViewImage && !hasCrossDeviceCard)
+    val hasExtraContent = isDenied || (
+        images.isNotEmpty() &&
+            !isGenerateImage &&
+            !isSendToChat &&
+            !isViewImage &&
+            !isDeviceCallProcessScreenshot &&
+            !hasCrossDeviceCard
+        )
     val toolKind = getToolKind(tool.toolName)
     val context = LocalContext.current
     val screenReceipt = remember(tool.toolName, tool.isExecuted, arguments, content, context) {

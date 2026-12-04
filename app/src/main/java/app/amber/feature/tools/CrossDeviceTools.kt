@@ -634,6 +634,17 @@ class CrossDeviceTools(
                     (resultObj?.get("relayId") as? JsonPrimitive)?.contentOrNull,
                 )
 
+                val screenshotPart = materializeDeviceCallScreenshot(
+                    deviceId = deviceId,
+                    targetDeviceName = targetDeviceName,
+                    tool = tool,
+                    arguments = arguments,
+                    resultObj = resultObj,
+                    orchestrationId = orchestrationId,
+                    stepTitle = stepTitle,
+                    conversationId = conversationId,
+                )
+
                 val json = buildJsonObject {
                     put("callId", response.callId)
                     put("status", response.status)
@@ -656,10 +667,100 @@ class CrossDeviceTools(
                         orchCard?.let { add(it) }
                     }
                     add(UIMessagePart.Text(json.toString()))
+                    if (screenshotPart != null) add(screenshotPart)
                 }
             }
         },
     )
+
+    private suspend fun materializeDeviceCallScreenshot(
+        deviceId: String,
+        targetDeviceName: String,
+        tool: String,
+        arguments: JsonObject,
+        resultObj: JsonObject?,
+        orchestrationId: String?,
+        stepTitle: String?,
+        conversationId: Uuid?,
+    ): UIMessagePart.Image? {
+        if (resultObj == null) return null
+        val nestedShot = resultObj["screenshot"] as? JsonObject
+        val lowerTool = tool.lowercase()
+        val isScreenTool = lowerTool in setOf(
+            DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN,
+            DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
+            "screen.snapshot",
+            "screen_screenshot",
+        )
+        val shotObj = nestedShot ?: resultObj.takeIf { isScreenTool } ?: return null
+        val relayId = (shotObj["relayId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val inlineBase64 = ((shotObj["dataBase64"] ?: shotObj["thumbnailBase64"]) as? JsonPrimitive)
+            ?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        if (relayId == null && inlineBase64 == null) return null
+
+        return try {
+            val (bytes, mimeType, filename) = if (relayId != null) {
+                val detail = gateway.getRelayItem(relayId)
+                val b64 = detail.dataBase64?.takeIf { it.isNotBlank() } ?: return null
+                val resolvedMime = detail.mimeType.ifBlank { "image/jpeg" }
+                if (!resolvedMime.startsWith("image/", ignoreCase = true)) return null
+                Triple(
+                    RelayContract.decodeBase64Capped(b64),
+                    resolvedMime,
+                    detail.filename?.takeIf { it.isNotBlank() } ?: "virtual-screen.jpg",
+                )
+            } else {
+                val resolvedMime = (shotObj["mimeType"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: "image/jpeg"
+                if (!resolvedMime.startsWith("image/", ignoreCase = true)) return null
+                Triple(
+                    RelayContract.decodeBase64Capped(requireNotNull(inlineBase64)),
+                    resolvedMime,
+                    (shotObj["filename"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: "virtual-screen.jpg",
+                )
+            }
+            if (bytes.isEmpty()) return null
+            val savedFile = saveBytesToChatMedia(bytes, filename, mimeType, conversationId)
+            val remoteRunId = (shotObj["runId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: (resultObj["runId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: (arguments["runId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: (arguments["run_id"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: orchestrationId
+            val action = (resultObj["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+                ?: (arguments["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+            val caption = stepTitle?.takeIf { it.isNotBlank() }
+                ?: when (action) {
+                    "open" -> "$targetDeviceName · 打开虚拟屏应用"
+                    "tap" -> "$targetDeviceName · 点击屏幕"
+                    "swipe" -> "$targetDeviceName · 滑动屏幕"
+                    "type" -> "$targetDeviceName · 输入文字"
+                    "key" -> "$targetDeviceName · 按键操作"
+                    "run" -> "$targetDeviceName · 虚拟屏操作"
+                    else -> (shotObj["summary"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "$targetDeviceName · 远程屏幕截图"
+                }
+            UIMessagePart.Image(
+                url = Uri.fromFile(savedFile).toString(),
+                metadata = buildJsonObject {
+                    put("source", TOOL_DEVICE_CALL)
+                    put("source_kind", "remote_virtual_screen_capture")
+                    put("tool", tool)
+                    put("device_id", deviceId)
+                    put("device_name", targetDeviceName)
+                    if (!remoteRunId.isNullOrBlank()) put("run_id", remoteRunId)
+                    if (!relayId.isNullOrBlank()) put("relay_id", relayId)
+                    if (!action.isNullOrBlank()) put("action", action)
+                    put("caption", caption)
+                    put("name", savedFile.name)
+                    put("mime_type", mimeType)
+                },
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     private suspend fun updateOrchestrationStep(
         conversationId: Uuid?,

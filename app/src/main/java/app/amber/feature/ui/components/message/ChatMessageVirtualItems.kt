@@ -154,6 +154,13 @@ internal sealed interface ChatMessageVirtualItem {
         override val keySuffix: String = "council-${block.step.runId}"
     }
 
+    /** Standalone collapsible process-screenshot card anchored to a run. */
+    data class ProcessScreenshots(
+        val block: MessagePartBlock.ProcessScreenshotsBlock,
+    ) : ChatMessageVirtualItem {
+        override val keySuffix: String = "process-screenshots-${block.group.runKey}"
+    }
+
     data class MarkdownChild(
         val block: MessagePartBlock.ContentBlock,
         val content: String,
@@ -232,6 +239,7 @@ internal fun buildChatMessageVirtualItems(
     forceSingleItem: Boolean = false,
     replyDeliveryMode: ReplyDeliveryMode = ReplyDeliveryMode.LIVE_STREAMING,
     parseMarkdown: (String) -> app.amber.feature.ui.components.richtext.MarkdownParseResult? = MessageRenderCache::markdownParseResult,
+    processScreenshotPolicy: MessageProcessScreenshotPolicy? = null,
 ): List<ChatMessageVirtualItem>? {
     val message = node.currentMessage
     if (message.isVoiceCallSummary || message.role != MessageRole.ASSISTANT || forceSingleItem || (loading && lastMessage)) {
@@ -250,7 +258,7 @@ internal fun buildChatMessageVirtualItems(
         return null
     }
 
-    val groupedParts = message.parts.groupMessageParts()
+    val groupedParts = message.parts.groupMessageParts(processScreenshotPolicy)
     val shouldSplitComplexMessage = groupedParts.size > 2 || message.parts.size > 4
     val searchPresentation = searchPresentationFor(message.parts)
     val imageAnchorResolver = if (searchPresentation.images.isNotEmpty()) {
@@ -370,6 +378,10 @@ internal fun buildChatMessageVirtualItems(
 
                 is MessagePartBlock.CouncilBlock -> {
                     add(ChatMessageVirtualItem.Council(block))
+                }
+
+                is MessagePartBlock.ProcessScreenshotsBlock -> {
+                    add(ChatMessageVirtualItem.ProcessScreenshots(block))
                 }
             }
         }
@@ -594,6 +606,10 @@ internal fun ChatMessageVirtualItemContent(
                         loading = loading,
                     )
                 }
+            }
+
+            is ChatMessageVirtualItem.ProcessScreenshots -> {
+                ProcessScreenshotCard(group = item.block.group)
             }
 
             ChatMessageVirtualItem.Footer -> {

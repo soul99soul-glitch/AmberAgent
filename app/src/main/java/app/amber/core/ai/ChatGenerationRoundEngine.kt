@@ -507,7 +507,7 @@ internal fun withScreenCaptureForModel(messages: List<UIMessage>, vision: Boolea
                 part.approvalState !is app.amber.ai.ui.ToolApprovalState.Denied
             if (newest && imgs.isNotEmpty()) {
                 when (part.toolName) {
-                    "screen_screenshot" -> latestScreen = imgs.last()
+                    "screen_screenshot", "device_call" -> latestScreen = imgs.last()
                     "view_image" -> viewedImages.addAll(imgs)
                 }
             }
@@ -534,7 +534,7 @@ internal fun withScreenCaptureForModel(messages: List<UIMessage>, vision: Boolea
     )
 }
 
-private val MODEL_TOOL_IMAGE_HANDLING_TOOLS = setOf("screen_screenshot", "view_image", "send_to_chat")
+private val MODEL_TOOL_IMAGE_HANDLING_TOOLS = setOf("screen_screenshot", "view_image", "send_to_chat", "device_call")
 
 private fun UIMessage.replyContextPart(visible: List<UIMessage>): UIMessagePart.Text? {
     val reply = replyTo ?: return null

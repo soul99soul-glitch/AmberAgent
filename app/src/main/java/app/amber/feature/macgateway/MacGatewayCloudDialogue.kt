@@ -1720,7 +1720,26 @@ class CloudDialogueCoordinator(
                         )
                     }
                 }
-                val replyAttachments = attachments
+                val cloudRunId = event.parentRunId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: event.workItemId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: event.topicId.trim().takeIf { it.isNotEmpty() }
+                val replyAttachments = if (cloudRunId != null && attachments.isNotEmpty()) {
+                    attachments.map { part ->
+                        if (part is UIMessagePart.Image) {
+                            val mergedMeta = kotlinx.serialization.json.buildJsonObject {
+                                part.metadata?.forEach { (k, v) -> put(k, v) }
+                                if (part.metadata?.containsKey("run_id") != true) {
+                                    put("run_id", kotlinx.serialization.json.JsonPrimitive(cloudRunId))
+                                }
+                            }
+                            part.copy(metadata = mergedMeta)
+                        } else {
+                            part
+                        }
+                    }
+                } else {
+                    attachments
+                }
                 if (resolvedConvId != null && (event.text.isNotBlank() || replyAttachments.isNotEmpty())) {
                     val originRef = provenConversation?.let { MessageOriginRef(it, resolvedLedger, event.id) }
                     richTimelineSink?.appendAssistantReplyWithParts(

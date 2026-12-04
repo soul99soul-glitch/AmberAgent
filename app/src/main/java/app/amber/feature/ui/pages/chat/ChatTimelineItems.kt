@@ -38,6 +38,7 @@ import app.amber.core.service.ConversationTimelineLoadState
 import app.amber.core.service.PendingUserMessage
 import app.amber.feature.ui.components.message.ChatMessage
 import app.amber.feature.ui.components.message.ChatMessageVirtualItemContent
+import app.amber.feature.ui.components.message.ProcessScreenshotCard
 import app.amber.feature.ui.components.message.hasVisibleChatMessageContent
 import app.amber.feature.ui.components.ui.ListSelectableItem
 import app.amber.feature.ui.utils.AmberTraceSection
@@ -90,6 +91,7 @@ internal fun ChatTimelineEntry.lazyItemKey(
     ChatTimelineEntry.HistoryLoading -> HistoryLoadingItemKey
     is ChatTimelineEntry.PostSendHiddenAssistant -> node.id
     is ChatTimelineEntry.Message -> node.id
+    is ChatTimelineEntry.ProcessScreenshots -> "process-screenshots:${group.runKey}"
     is ChatTimelineEntry.VirtualMessage -> "${node.id}:${item.keySuffix}"
     ChatTimelineEntry.PostSendWaitingAssistant ->
         "post-send-waiting-${postSendState.sentUserMessageId ?: conversationId}"
@@ -103,6 +105,7 @@ internal fun ChatTimelineEntry.lazyContentType(): String = when (this) {
     ChatTimelineEntry.HistoryLoading -> "history-loading"
     is ChatTimelineEntry.PostSendHiddenAssistant -> "post-send-hidden-assistant"
     is ChatTimelineEntry.Message -> "message-${node.currentMessage.role}"
+    is ChatTimelineEntry.ProcessScreenshots -> "process-screenshots"
     is ChatTimelineEntry.VirtualMessage ->
         "message-${node.currentMessage.role}-virtual-${item.keySuffix.substringBefore('-')}"
     ChatTimelineEntry.PostSendWaitingAssistant -> "post-send-waiting-assistant"
@@ -210,6 +213,7 @@ internal fun LazyListScope.chatTimelineItems(
                         loading = isLoadingMessage || isPendingEmptyAssistantShell,
                         replyDeliveryMode = settings.displaySetting.replyDeliveryMode,
                         regexes = chatRegexes,
+                        processScreenshotPolicy = entry.processScreenshotPolicy,
                     )
                 } else {
                     true
@@ -344,11 +348,48 @@ internal fun LazyListScope.chatTimelineItems(
                             onGenerativeWidgetAction = onGenerativeWidgetAction,
                             onMiniAppModify = onMiniAppModify,
                             lastMessage = isLastMessage,
+                            processScreenshotPolicy = entry.processScreenshotPolicy,
                         )
                         }
                         }
                         }
                     }
+                }
+            }
+
+            is ChatTimelineEntry.ProcessScreenshots -> {
+                val index = entry.messageIndex
+                val nextEntry = chatTimelinePlan.entries.getOrNull(planIndex - 1)
+                val nextRole = when (nextEntry) {
+                    is ChatTimelineEntry.Message -> nextEntry.node.currentMessage.role
+                    is ChatTimelineEntry.VirtualMessage -> nextEntry.node.currentMessage.role
+                    is ChatTimelineEntry.ProcessScreenshots -> MessageRole.ASSISTANT
+                    else -> conversation.messageNodes.getOrNull(index + 1)?.currentMessage?.role
+                }
+                val itemBottomSpacing = resolveTimelineMessageBottomSpacing(
+                    currentRole = MessageRole.ASSISTANT,
+                    nextRole = nextRole,
+                    hasVisibleContent = true,
+                )
+                val isPreCompacted = compaction.visualCompactedTimelineEndIndex?.let { index <= it } == true
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = itemBottomSpacing),
+                ) {
+                    TimelineCompactMarkers(
+                        timelineEndIndex = index - 1,
+                        completedMarkersByTimelineEndIndex = compaction.completedMarkersByTimelineEndIndex,
+                        lifecycleCompletedTimelineEndIndex = compaction.lifecycleCompletedTimelineEndIndex,
+                        compactLifecycleState = compactLifecycleState,
+                        activeCompactTimelineEndIndex = compaction.activeCompactTimelineEndIndex,
+                        activeCompactStreamingSummary = compaction.activeCompactStreamingSummary,
+                        modifier = Modifier.padding(bottom = TimelineItemSpacing),
+                    )
+                    ProcessScreenshotCard(
+                        group = entry.group,
+                        modifier = if (isPreCompacted) Modifier.alpha(0.4f) else Modifier,
+                    )
                 }
             }
 
