@@ -2,11 +2,54 @@ package app.amber.core.context
 
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.ToolApprovalState
+import app.amber.core.automation.mainChatScreenProjection
+import kotlin.uuid.Uuid
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVirtualScreenHandoffTrigger
+import app.amber.ai.ui.isVoiceCallSummary
+import app.amber.ai.ui.isVoiceDelegationTrigger
 
 object PreparedContextEditor {
+    /** Approvals, playback and history still use the original nodes. */
+    fun projectHistory(messages: List<UIMessage>, currentUserId: Uuid?): List<UIMessage> {
+        val currentTurn = if (currentUserId == null) {
+            messages.size
+        } else {
+            messages.indexOfFirst { it.id == currentUserId }.takeIf { it >= 0 }
+                ?: messages.indexOfLast { it.role == MessageRole.USER }.coerceAtLeast(0)
+        }
+        return messages.mapIndexedNotNull { index, message ->
+            if (message.isEphemeralInterjectionMessage || message.isVoiceCallSummary) return@mapIndexedNotNull null
+            if (index >= currentTurn) return@mapIndexedNotNull message
+
+            val visible = message.mainChatScreenProjection(showPending = false) ?: return@mapIndexedNotNull null
+            val tools = visible.getTools()
+            if (tools.isEmpty() && visible.virtualScreenRunId == null) return@mapIndexedNotNull visible
+            if (tools.any { !it.isExecuted }) return@mapIndexedNotNull visible
+
+            val reference = "[Source message: ${message.id}" +
+                (message.virtualScreenRunId?.let { "; task: $it" } ?: "") + "]"
+            val receipts = tools.takeLast(3).joinToString("\n") { it.historyReceipt() }
+            val visibleReply = visible.parts.filterNot { it is UIMessagePart.Tool || it is UIMessagePart.Reasoning }
+            val receipt = UIMessagePart.Text(listOf(receipts, reference).filter { it.isNotBlank() }.joinToString("\n"))
+            visible.copy(parts = visibleReply + receipt)
+        }
+    }
+
+    private fun UIMessagePart.Tool.historyReceipt(): String {
+        val outcome = output.filterIsInstance<UIMessagePart.Text>().take(2)
+            .joinToString(" ") { ContextFactRedaction.redact(it.text.takeMiddle(250)) }
+        return "Tool result excerpt ($toolName): ${outcome.ifBlank { "Available in the original message" }}"
+    }
+
+    fun memorySources(messages: List<UIMessage>): List<UIMessage> =
+        messages.filterNot { it.isVirtualScreenHandoffTrigger || it.isVoiceDelegationTrigger }
+            .let { projectHistory(it, currentUserId = null) }
+
     /**
      * @param retainedToolCallIds Jev 压缩保留判定需保留原文的结果：只跳过清空，
      *   超长结果仍按 trim 规则截成预览。

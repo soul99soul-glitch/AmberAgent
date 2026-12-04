@@ -73,7 +73,7 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ModelAbility
-import app.amber.ai.registry.ModelRegistry
+import app.amber.core.context.ConversationContextPlanner
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.ContextFootprintEstimator
 import app.amber.core.context.ConversationCompact
@@ -97,7 +97,6 @@ internal enum class ComposerFocusPopover {
     CONTEXT,
 }
 
-private const val DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000
 
 /**
  * Real context usage snapshot for the composer context ring & popover, aligned with iOS
@@ -115,7 +114,7 @@ internal data class ComposerContextSnapshot(
     val hasModel: Boolean = false,
 ) {
     val resolvedWindowTokens: Int
-        get() = windowTokens.takeIf { it > 0 } ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+        get() = ConversationContextPlanner.estimateContextWindow(windowTokens)
 
     val fillFraction: Float
         get() {
@@ -245,9 +244,7 @@ internal fun rememberComposerContextSnapshot(
         }
     }
     val usedTokens = measuredPromptTokens ?: estimatedInputTokens
-    val contextWindowTokens = currentChatModel?.let { model ->
-        ModelRegistry.MODEL_CONTEXT_WINDOW.getData(model.modelId) ?: model.contextWindowTokens
-    } ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+    val contextWindowTokens = ConversationContextPlanner.resolveContextWindow(currentChatModel)
     val elapsedMs = lastAssistant?.finishedAt?.let { finished ->
         val zone = TimeZone.currentSystemDefault()
         (finished.toInstant(zone).toEpochMilliseconds() -

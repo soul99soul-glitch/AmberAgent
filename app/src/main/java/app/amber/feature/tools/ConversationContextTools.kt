@@ -17,8 +17,6 @@ import app.amber.core.context.ContextFactRedaction
 import app.amber.core.context.ContextSearchBudget
 import app.amber.core.context.ConversationContextEngine
 import app.amber.core.settings.Settings
-import app.amber.core.settings.getCurrentChatModel
-import app.amber.core.settings.toCompactPolicy
 import app.amber.core.model.Conversation
 
 class ConversationContextTools(
@@ -31,7 +29,6 @@ class ConversationContextTools(
         contextStatusTool(),
         contextSearchTool(),
         contextExpandTool(),
-        contextCompactTool(),
     )
 
     private fun contextStatusTool() = Tool(
@@ -156,44 +153,6 @@ class ConversationContextTools(
                         )
                     }
                 })
-            }
-            listOf(UIMessagePart.Text(payload.toString()))
-        }
-    )
-
-    private fun contextCompactTool() = Tool(
-        name = "conversation_compact",
-        description = "Manually compact older context into a structured, expandable summary without deleting original messages.",
-        parameters = {
-            InputSchema.Obj(
-                properties = buildJsonObject {
-                    put("additional_prompt", buildJsonObject {
-                        put("type", "string")
-                        put("description", "Optional instructions about what to preserve")
-                    })
-                }
-            )
-        },
-        execute = { input ->
-            val conversation = conversationProvider()
-            val settings = settingsProvider()
-            val additionalPrompt = input.jsonObject["additional_prompt"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val result = contextEngine.compactConversation(
-                conversation = conversation,
-                settings = settings,
-                policy = settings.agentRuntime.contextCompaction.toCompactPolicy().copy(enabled = true),
-                model = settings.getCurrentChatModel(),
-                reason = "manual_compact_tool",
-                additionalPrompt = additionalPrompt,
-                force = true,
-            )
-            val payload = buildJsonObject {
-                put("status", result.status)
-                result.summaryId?.let { put("summary_id", it) }
-                put("source_message_count", result.sourceMessageCount)
-                put("estimated_tokens_before", result.estimatedTokensBefore)
-                put("estimated_tokens_after", result.estimatedTokensAfter)
-                result.error?.let { put("error", it) }
             }
             listOf(UIMessagePart.Text(payload.toString()))
         }

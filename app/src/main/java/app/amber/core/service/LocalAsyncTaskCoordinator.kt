@@ -682,6 +682,15 @@ class LocalAsyncTaskCoordinator(
         publishUiState()
     }
 
+    internal fun otherActiveTaskAnchors(conversationId: Uuid, excludingTaskId: String): Set<Uuid> =
+        tasksById.values.asSequence()
+            .filter { task ->
+                task.conversationId == conversationId &&
+                    task.taskId != excludingTaskId &&
+                    !task.status.isTerminal
+            }
+            .mapTo(HashSet()) { it.anchorUserNodeId }
+
     internal fun activeBackgroundScreenSummaries(
         conversationId: Uuid,
         excludingRunId: String? = null,
@@ -2351,17 +2360,17 @@ internal fun formatBackgroundScreenStatusContext(
     summaries: List<BackgroundScreenStatusSummary>,
 ): String? {
     if (summaries.isEmpty()) return null
-    val lines = summaries.map { summary ->
+    val lines = summaries.take(8).map { summary ->
         val statusLabel = when {
             summary.waitingApproval -> "等待用户确认操作"
             summary.status == LocalTaskStatus.QUEUED -> "排队等待执行"
             else -> "运行中"
         }
-        "- 任务「${summary.title}」：状态=$statusLabel，当前进度=${summary.progressText}，已完成 ${summary.completedToolCount} 步，已运行 ${summary.elapsedSeconds} 秒"
+        "- 任务「${summary.title.take(80)}」 (task ID: ${summary.taskId})：状态=$statusLabel，当前进度=${summary.progressText}，已完成 ${summary.completedToolCount} 步，已运行 ${summary.elapsedSeconds} 秒"
     }
     return buildString {
         appendLine("<background_virtual_screen_status>")
-        appendLine("当前对话有后台虚拟屏任务正在进行（过程细节不写入主对话历史，完成后结果会自动汇报给你并衔接后续）：")
+        appendLine("当前对话有后台虚拟屏任务正在进行。过程可在任务详情查阅，完成后会回报结果：")
         lines.forEach { appendLine(it) }
         appendLine("如果用户询问后台进展，请结合以上状态直接如实答复；如状态为等待用户确认操作，可提醒用户在对话中确认。不要编造未完成的细节。")
         append("</background_virtual_screen_status>")

@@ -76,7 +76,9 @@ internal fun rememberTimelineCompactionPresentation(
     val lastNodeAnchor = nodes.lastOrNull()?.let { it.id to it.currentMessage.createdAt }
 
     val completedCompacts = remember(contextCompacts) {
-        contextCompacts.filter { compact -> compact.status == "completed" }
+        contextCompacts.filter { compact ->
+            compact.status == "completed" && !CompactSummaryPayloads.isBackgroundArchive(compact.summary)
+        }
     }
     val completedMarkersByTimelineEndIndex = remember(
         conversation.id,

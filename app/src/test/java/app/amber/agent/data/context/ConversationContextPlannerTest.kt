@@ -1,6 +1,7 @@
 package app.amber.core.context
 
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.core.MessageRole
 import app.amber.core.model.MessageNode
@@ -10,6 +11,56 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationContextPlannerTest {
+    @Test
+    fun backgroundArchiveKeepsTheRecentUserTurnAcrossHiddenEvents() {
+        val oldTurn = listOf(UIMessage.user("Old question"), UIMessage.assistant("Old answer"))
+        val recentTurn = listOf(UIMessage.user("Recent question"), UIMessage.assistant("Recent answer"))
+        val hiddenStatus = UIMessage.user("Status check").copy(
+            annotations = listOf(UIMessageAnnotation.LiveInterjection(kind = "status")),
+        )
+        val plan = ConversationContextPlanner.planCompaction(
+            nodes = (oldTurn + recentTurn + hiddenStatus).map { MessageNode.of(it) },
+            activeCompacts = emptyList(),
+            policy = CompactPolicy(keepRecentTurns = 1, precompactRatio = 0f),
+            modelContextWindowTokens = 1_000,
+            completeTurnsOnly = true,
+        )
+        assertTrue(plan.shouldCompact)
+        assertEquals(oldTurn.map { it.id.toString() }, plan.sourceMessageIds)
+    }
+
+    @Test
+    fun archivedAndWindowClippedHistoryDoNotRaiseEffectivePressure() {
+        val covered = UIMessage.user("x".repeat(20_000))
+        val clipped = UIMessage.assistant("y".repeat(20_000))
+        val recent = UIMessage.user("New prompt")
+        val messages = listOf(covered, clipped, recent)
+        val ready = ConversationCompact(
+            id = "ready",
+            conversationId = "conversation",
+            summary = "Ready handoff",
+            level = 1,
+            sourceStartIndex = 0,
+            sourceEndIndex = 0,
+            sourceMessageIds = listOf(covered.id.toString()),
+            tokenEstimate = 10,
+            createdAt = 1,
+            updatedAt = 1,
+            status = "completed",
+        )
+        val policy = CompactPolicy()
+        val pressure = ConversationContextPlanner.prepareMessages(messages, listOf(ready), policy, 1, currentUserId = recent.id)
+        val plan = ConversationContextPlanner.planCompaction(
+            nodes = messages.map { MessageNode.of(it) },
+            activeCompacts = listOf(ready),
+            policy = policy,
+            modelContextWindowTokens = 1_000,
+            pressureMessages = pressure,
+        )
+        assertEquals("below_threshold", plan.reason)
+        assertEquals(listOf(recent.id), pressure.filter { it.role != MessageRole.SYSTEM }.map { it.id })
+    }
+
     @Test
     fun softFitKeepsCurrentUserAndToolContinuationEvenWhenTheyExceedTarget() {
         val summary = UIMessage.system("Earlier facts")

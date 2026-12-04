@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.Json
+import kotlin.uuid.Uuid
 
 /**
  * P1-04 — final token budget hard fit.
@@ -41,7 +42,6 @@ import kotlinx.serialization.json.Json
  */
 object TokenBudgetFitter {
 
-    private const val DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
     private const val DEFAULT_OUTPUT_RESERVE_TOKENS = 4_096
     // ContextFootprintEstimator counts multimodal parts at 4_500 weighted
     // chars (≈1125 tokens). Provider-specific deltas below.
@@ -69,10 +69,12 @@ object TokenBudgetFitter {
         json: Json,
         conversationId: String? = null,
         runId: String? = null,
+        currentUserId: Uuid? = null,
+        promptOverheadTokens: Int = 0,
     ): TokenFitResult {
         val budget = hardBudgetTokens(model, maxTokens)
         val toolSchemaTokens = estimateToolSchemaTokens(tools, json)
-        val classified = classifyMessages(messages)
+        val classified = classifyMessages(messages, currentUserId)
         val estimatedBefore = estimateTokens(messages, provider) + toolSchemaTokens
 
         if (estimatedBefore <= budget) {
@@ -87,6 +89,7 @@ object TokenBudgetFitter {
                 toolSchemaTokens = toolSchemaTokens,
                 trimmedMessages = emptyList(),
                 contextTooLarge = false,
+                promptOverheadTokens = promptOverheadTokens,
             )
             record(receipt)
             return TokenFitResult(messages = messages, tools = tools, receipt = receipt)
@@ -101,15 +104,27 @@ object TokenBudgetFitter {
         for (provenance in listOf(TokenFitProvenance.HISTORY, TokenFitProvenance.STEER)) {
             var count = 0
             var savedTokens = 0
-            while (total > budget) {
+            while (true) {
+                if (total <= budget) {
+                    total = estimateTokens(remaining.map { it.first }, provider) + toolSchemaTokens
+                    if (total <= budget) break
+                }
                 val index = remaining.indexOfFirst { it.second == provenance }
                 if (index < 0) break
-                val (dropped, _) = remaining.removeAt(index)
-                val droppedTokens = estimateTokens(listOf(dropped), provider)
+                var end = index + 1
+                if (currentUserId != null && provenance == TokenFitProvenance.HISTORY) {
+                    // Move the oldest whole historical turn out of the request.
+                    while (end < remaining.size && remaining[end].second == provenance &&
+                        remaining[end].first.role != MessageRole.USER) end++
+                }
+                val batch = remaining.subList(index, end)
+                val dropped = batch.map { it.first }
+                batch.clear()
+                val droppedTokens = estimateTokens(dropped, provider)
                 total -= droppedTokens
-                count++
+                count += dropped.size
                 savedTokens += droppedTokens
-                trimmedMessageIds += dropped.id.toString()
+                trimmedMessageIds += dropped.map { it.id.toString() }
             }
             if (count > 0) {
                 trimmed += TrimmedSegment(provenance = provenance, count = count, savedTokens = savedTokens)
@@ -131,6 +146,7 @@ object TokenBudgetFitter {
                 toolSchemaTokens = toolSchemaTokens,
                 trimmedMessages = trimmed,
                 contextTooLarge = true,
+                promptOverheadTokens = promptOverheadTokens,
             )
             record(receipt)
             throw ContextTooLargeException(
@@ -149,6 +165,7 @@ object TokenBudgetFitter {
             toolSchemaTokens = toolSchemaTokens,
             trimmedMessages = trimmed,
             contextTooLarge = false,
+            promptOverheadTokens = promptOverheadTokens,
         )
         // Trim outcomes are observable via TokenFitReceiptStore (debug page);
         // no android.util.Log here so the fitter stays pure-JVM testable.
@@ -161,8 +178,7 @@ object TokenBudgetFitter {
      * request that fits still leaves room for the generated response.
      */
     fun hardBudgetTokens(model: Model, maxTokens: Int?): Int {
-        val contextWindow = model.contextWindowTokens?.takeIf { it > 0 }
-            ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+        val contextWindow = ConversationContextPlanner.resolveContextWindow(model)
         val outputReserve = (maxTokens ?: DEFAULT_OUTPUT_RESERVE_TOKENS).coerceIn(1, contextWindow)
         return contextWindow - outputReserve
     }
@@ -210,12 +226,18 @@ object TokenBudgetFitter {
      * unless they are the current request; executed tool messages are
      * TOOL_RESULT (kept whole — call and result live in the same message).
      */
-    internal fun classifyMessages(messages: List<UIMessage>): List<Pair<UIMessage, TokenFitProvenance>> {
+    internal fun classifyMessages(
+        messages: List<UIMessage>,
+        currentUserId: Uuid? = null,
+    ): List<Pair<UIMessage, TokenFitProvenance>> {
+        val firstActiveIndex = messages.indexOfFirst { it.id == currentUserId }
         val lastUserIndex = messages.indexOfLast { it.role == MessageRole.USER }
         val lastAssistantIndex = messages.indexOfLast { it.role == MessageRole.ASSISTANT }
         return messages.mapIndexed { index, message ->
             val provenance = when {
                 message.role == MessageRole.SYSTEM -> TokenFitProvenance.SYSTEM
+                firstActiveIndex >= 0 && index >= firstActiveIndex -> TokenFitProvenance.CURRENT_USER
+                firstActiveIndex >= 0 -> TokenFitProvenance.HISTORY
                 index == lastUserIndex -> TokenFitProvenance.CURRENT_USER
                 message.role == MessageRole.USER && lastAssistantIndex >= 0 && index > lastAssistantIndex ->
                     TokenFitProvenance.STEER
@@ -277,6 +299,7 @@ data class TokenFitReceipt(
     val trimmedMessages: List<TrimmedSegment>,
     val contextTooLarge: Boolean,
     val atMillis: Long = System.currentTimeMillis(),
+    val promptOverheadTokens: Int = 0,
 )
 
 data class TokenFitResult(

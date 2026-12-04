@@ -32,7 +32,7 @@ import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withDocumentProseOr
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withGenerativeUiVisibleFallbackPrompt
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withLocalGenerativeUiFallbackWidget
 import app.amber.core.context.ConversationContextEngine
-import app.amber.core.context.ConversationContextPlanner
+import app.amber.core.context.PreparedContextEditor
 import app.amber.core.context.quotePreview
 import app.amber.core.utils.appLocale
 import app.amber.core.memory.recall.MemoryRecallStore
@@ -115,26 +115,50 @@ class ChatGenerationRoundEngine(
         val generativeWidgetCopy = GenerativeWidgetCopy.from(context)
 
         var messages: List<UIMessage> = request.messages
+        val sessionDefaults = settings.defaults
+        val contextStartedAt = if (perfEnabled) System.nanoTime() else 0L
+        val history = if (conversation != null) {
+            PreparedContextEditor.projectHistory(messages, request.firstTurnUserId)
+        } else {
+            messages
+        }
+        val vision = Modality.IMAGE in model.inputModalities
+        val withObservations = withScreenCaptureForModel(history, vision, request.firstTurnUserId)
+        val observation = withObservations.getOrNull(history.size)
+        val preparedContext = conversationContextEngine.prepareContext(
+            conversation = conversation,
+            settings = settings.context,
+            messages = if (observation == null) withObservations else withObservations.dropLast(1),
+            tools = tools,
+            contextMessageSize = sessionDefaults.contextMessageSize,
+            currentUserId = request.firstTurnUserId,
+            jevRunKey = request.runId,
+        )
+        if (perfEnabled) {
+            Log.d(PERF_TAG, "round.prepareContext step=${request.stepIndex} messages=${preparedContext.messages.size} elapsedMs=${(System.nanoTime() - contextStartedAt) / 1_000_000.0}")
+        }
+
         val quotedInputs = mutableMapOf<Uuid, MutableList<UIMessage>>()
-        var inCurrentTurn = false
-        val promptMessages = sanitizeMessagesForModelRound(messages) { user, providerUserId ->
-            if (user.id == request.firstTurnUserId) inCurrentTurn = true
+        var providerCurrentUserId: Uuid? = null
+        val promptMessages = sanitizeMessagesForModelRound(preparedContext.messages) { user, providerUserId ->
+            if (user.id == request.firstTurnUserId) providerCurrentUserId = providerUserId
             val reply = user.replyTo
-            if (inCurrentTurn && reply != null && !reply.unavailable && reply.conversationId == conversation?.id?.toString()) {
+            if (providerCurrentUserId != null && reply != null && !reply.unavailable && reply.conversationId == conversation?.id?.toString()) {
                 quotedInputs.getOrPut(providerUserId) { mutableListOf() }.add(user)
             }
         }
-        val sessionDefaults = settings.defaults
         val memoryStartedAt = if (perfEnabled) System.nanoTime() else 0L
         val memoryContextPrompt = memoryRecallStore.buildPrompt(
             settings = settings.memory,
-            messages = promptMessages,
+            messages = promptMessages.filterNot { it.role == MessageRole.SYSTEM },
             locale = context.appLocale(),
             runKey = request.runId,
+            allowSemantic = conversation == null,
         )
         if (perfEnabled) {
             Log.d(PERF_TAG, "round.memory step=${request.stepIndex} elapsedMs=${(System.nanoTime() - memoryStartedAt) / 1_000_000.0}")
         }
+        val observedPrompt = observation?.let { sanitizeMessagesForModelRound(promptMessages + it) } ?: promptMessages
         val systemParts = buildSystemPromptParts(
             settings = settings,
             model = model,
@@ -143,25 +167,10 @@ class ChatGenerationRoundEngine(
             memoryContextPrompt = memoryContextPrompt,
             loopBudgetPrompt = loopBudgetPrompt,
         )
-        val system = systemParts.filterIsInstance<UIMessagePart.Text>().joinToString("\n\n") { it.text }
-        val contextStartedAt = if (perfEnabled) System.nanoTime() else 0L
-        val preparedContext = conversationContextEngine.prepareContext(
-            conversation = conversation,
-            settings = settings.context,
-            model = model,
-            messages = promptMessages,
-            tools = tools,
-            contextMessageSize = sessionDefaults.contextMessageSize,
-            promptOverheadTokens = ConversationContextPlanner.estimateTokens(listOf(UIMessage.system(system))),
-            jevRunKey = request.runId,
-        )
-        if (perfEnabled) {
-            Log.d(PERF_TAG, "round.prepareContext step=${request.stepIndex} messages=${preparedContext.messages.size} elapsedMs=${(System.nanoTime() - contextStartedAt) / 1_000_000.0}")
-        }
         suspend fun prepareInternalMessages(forceImageToText: Boolean = false): List<UIMessage> =
             buildList {
                 if (systemParts.isNotEmpty()) add(UIMessage(role = MessageRole.SYSTEM, parts = systemParts))
-                addAll(withScreenCaptureForModel(preparedContext.messages, Modality.IMAGE in model.inputModalities))
+                addAll(observedPrompt)
             }.transforms(
                 transformers = transformers,
                 context = context,
@@ -186,6 +195,8 @@ class ChatGenerationRoundEngine(
             events = request.events,
             durablePath = request.durablePath,
             perfEnabled = perfEnabled,
+            currentUserId = providerCurrentUserId,
+            budgetOwnerId = request.budgetOwnerId,
             withReplyContext = { providerMessages ->
                 if (quotedInputs.isEmpty() || conversation == null) providerMessages
                 else {
@@ -493,7 +504,12 @@ class ChatGenerationRoundEngine(
  * provider role alternation stays strictly valid without altering timeline bubbles.
  */
 /** Tool-result image support varies by provider. Deliver inspection frames through their shared vision input. */
-internal fun withScreenCaptureForModel(messages: List<UIMessage>, vision: Boolean): List<UIMessage> {
+internal fun withScreenCaptureForModel(
+    messages: List<UIMessage>,
+    vision: Boolean,
+    currentUserId: Uuid? = null,
+): List<UIMessage> {
+    val currentStart = messages.indexOfFirst { it.id == currentUserId }.takeIf { it >= 0 } ?: messages.lastIndex
     var latestScreen: UIMessagePart.Image? = null
     val viewedImages = mutableListOf<UIMessagePart.Image>()
     val prompt = messages.mapIndexed { index, message ->
@@ -503,17 +519,19 @@ internal fun withScreenCaptureForModel(messages: List<UIMessage>, vision: Boolea
         message.copy(parts = message.parts.map { part ->
             if (part !is UIMessagePart.Tool || part.toolName !in MODEL_TOOL_IMAGE_HANDLING_TOOLS) return@map part
             val imgs = part.output.filterIsInstance<UIMessagePart.Image>()
-            val newest = index == messages.lastIndex && !part.isPending &&
+            val active = index >= currentStart && !part.isPending &&
                 part.approvalState !is app.amber.ai.ui.ToolApprovalState.Denied
-            if (newest && imgs.isNotEmpty()) {
+            if (active && imgs.isNotEmpty()) {
                 when (part.toolName) {
                     "screen_screenshot", "device_call" -> latestScreen = imgs.last()
                     "view_image" -> viewedImages.addAll(imgs)
                 }
             }
             val textOutput = part.output.filterNot { it is UIMessagePart.Image }
-            val output = if (newest && !vision && part.toolName == "view_image" && imgs.isNotEmpty()) {
+            val output = if (active && !vision && part.toolName == "view_image" && imgs.isNotEmpty()) {
                 textOutput + UIMessagePart.Text("The current model cannot see images. Use ocr_image for text in the image.")
+            } else if (imgs.isNotEmpty() && textOutput.isEmpty()) {
+                listOf(UIMessagePart.Text("Image result is available in the original tool receipt."))
             } else textOutput
             part.copy(output = output)
         })

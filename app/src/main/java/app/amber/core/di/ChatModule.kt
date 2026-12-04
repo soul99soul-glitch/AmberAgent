@@ -138,6 +138,7 @@ val chatModule = module {
             screenCaptureManager = get(),
             aiAuxiliaryGenerator = get(),
             memoryExtractor = get(),
+            contextEngine = get(),
             agentEventStore = get(),
             runTerminalStore = get(),
             runRecovery = get(),

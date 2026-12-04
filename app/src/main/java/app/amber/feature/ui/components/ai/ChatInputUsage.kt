@@ -29,7 +29,7 @@ import app.amber.ai.provider.Model
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.providers.openai.OpenAICodexUsageStatus
 import app.amber.ai.provider.providers.openai.OpenAICodexUsageWindow
-import app.amber.ai.registry.ModelRegistry
+import app.amber.core.context.ConversationContextPlanner
 import app.amber.agent.R
 import app.amber.core.context.CompactLifecycleState
 import app.amber.core.context.CompactLifecycleStatus
@@ -88,17 +88,8 @@ internal fun ContextUsageIndicator(
         ContextFootprintEstimator.estimateConversationInputTokens(conversation, contextCompacts)
     }
     val usedTokens = estimatedTokens
-    val contextWindow = remember(model?.modelId, model?.contextWindowTokens) {
-        // Prefer registry (kept up-to-date) over persisted model value (may be stale
-        // from an old fetch). Fall back to persisted value for unknown/custom models.
-        model?.modelId?.let { ModelRegistry.MODEL_CONTEXT_WINDOW.getData(it) }
-            ?: model?.contextWindowTokens
-    }
-    val ratio = if (contextWindow != null && contextWindow > 0) {
-        (usedTokens.toFloat() / contextWindow.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
+    val contextWindow = ConversationContextPlanner.resolveContextWindow(model)
+    val ratio = (usedTokens.toFloat() / contextWindow).coerceIn(0f, 1f)
     val compactActive = compactLifecycleState.status == CompactLifecycleStatus.PLANNING ||
         compactLifecycleState.status == CompactLifecycleStatus.COMPACTING
     val ringColor = when {
@@ -135,7 +126,7 @@ internal fun ContextUsageIndicator(
             text = if (compactActive) {
                 stringResource(R.string.chat_context_auto_compacting)
             } else {
-                "Context ${usedTokens.formatContextTokens()} / ${contextWindow?.formatNumber() ?: "--"}"
+                "Context ${usedTokens.formatContextTokens()} / ${contextWindow.formatNumber()}"
             },
             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
             color = workspace.muted.copy(alpha = 0.72f),

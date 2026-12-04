@@ -92,6 +92,14 @@ class ContextExpandBudgetTest : DurableRuntimeTestBase() {
         modelProvider = { null },
     ).tools()
 
+    @Test
+    fun conversationToolsExposeInspectionWithoutStartingCompressionInTheModelLoop() {
+        val conversation = Conversation.ofId(kotlin.uuid.Uuid.random())
+        val names = tools(engine(repository()), conversation).map { it.name }.toSet()
+
+        assertEquals(setOf("conversation_context_status", "conversation_search", "conversation_expand"), names)
+    }
+
     private suspend fun expand(
         conversation: Conversation,
         engine: ConversationContextEngine,

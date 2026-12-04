@@ -2,7 +2,10 @@ package app.amber.core.context
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,6 +14,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.CoroutineContext
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import app.amber.core.settings.getCurrentChatModel
+import app.amber.core.settings.resolveSessionDefaults
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -24,51 +33,21 @@ import app.amber.ai.provider.TextGenerationParams
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
-import app.amber.ai.ui.limitContext
 import app.amber.agent.AppScope
 import app.amber.feature.prompts.AgentPromptConfigRepository
 import app.amber.core.settings.Settings
 import app.amber.core.settings.toCompactPolicy
 import app.amber.core.ai.toContextGenerationSettings
 import app.amber.core.model.Conversation
-import app.amber.core.model.MessageNode
 import app.amber.core.utils.applyPlaceholders
 import app.amber.core.utils.appLocaleDisplayName
 import kotlin.uuid.Uuid
 
 private const val TAG = "ConversationContextEngine"
+private const val COMPACTION_TIMEOUT_MS = 45_000L
 
-/**
- * Min millis between successive _summaryStreamFlow.update emissions while
- * streaming a compact summary. Mirrors STREAM_UI_FLUSH_INTERVAL_MS in
- * ChatRunCoordinator — 33ms ≈ one frame at 30Hz; one accumulated string copy
- * per frame is enough to feel "live" without saturating the StateFlow CAS
- * loop and ChatList recomposition.
- */
+// Limit manual summary updates to roughly one frame at 30 Hz.
 private const val STREAM_FLUSH_INTERVAL_MS = 33L
-
-/**
- * Thrown when automatic context compaction fails during prepareContext.
- *
- * Generation cannot proceed without compaction at this point (context is over
- * the model's window). ChatService catches this specifically and surfaces a
- * targeted error to the UI ("上下文已满，压缩失败，请配置任务模型") rather than
- * the generic "Generation failed: <stack>" that earlier swallowed this case
- * into a 5-second toast users routinely missed.
- *
- * `phase` tells the UI handler which compaction path failed:
- *  - "auto_force": ratio crossed forceRatio (0.85) and compactConversation
- *    returned status=failed
- *  - "auto_fit_model_window": post-prepare estimate still over forceRatio of
- *    the model's contextWindow, last-ditch compaction failed too
- *  - "manual": user-triggered compact tool returned failed
- *
- * `compactionReason` is the inner error message from CompactResult.error.
- */
-class ContextCompactionFailedException(
-    val phase: String,
-    val compactionReason: String,
-) : RuntimeException("Context compression failed [$phase]: $compactionReason")
 
 class ConversationContextEngine(
     private val providerCatalog: ProviderCatalog,
@@ -80,36 +59,10 @@ class ConversationContextEngine(
     private val context: Context,
     // Jev 长工具结果语义投影；null 保持纯确定性准备路径。
     private val toolOutputProjector: app.amber.core.jev.JevToolOutputProjector? = null,
-    // Jev 压缩保留：只读取已固定的判定，从不等待网络。
-    private val toolResultRetention: app.amber.core.jev.JevToolResultRetention? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val compactMutex = Mutex()
-
-    // 2026-05-15: exposes "which conversations are currently compacting" so the
-    // UI can render a Codex-style "———正在压缩上下文———" timeline divider while
-    // compactConversation runs. Without this signal the user had
-    // zero feedback that compaction was happening — a 30s+ silent stall before
-    // the next AI reply, indistinguishable from a network hang. Set membership
-    // is keyed on conversationId (Uuid as String to align with the
-    // ConversationCompact.conversationId field stored on disk).
-    private val _compactingConversations = MutableStateFlow<Set<String>>(emptySet())
-    val compactingConversations: StateFlow<Set<String>> = _compactingConversations.asStateFlow()
-
-    private val _activeCompactBoundaries = MutableStateFlow<Map<String, ActiveCompactBoundary>>(emptyMap())
-    val activeCompactBoundaries: StateFlow<Map<String, ActiveCompactBoundary>> = _activeCompactBoundaries.asStateFlow()
-
-    fun isCompacting(conversationId: Uuid): Boolean =
-        conversationId.toString() in _compactingConversations.value
-
-    // 2026-05-15 (1.9.6): live-streaming summary text per conversation. Updated
-    // on each delta chunk while compactInternal streams the summary; cleared in
-    // the finally block. UI (ContextCompactInProgressMarker) reads this and
-    // renders the trailing 120 chars under the shimmer divider so the user
-    // can see the summary being generated in real time. Once compaction
-    // finishes the stream entry is cleared and the permanent completed marker
-    // reads the FINAL summary preview from ConversationCompact.summary.
-    private val _summaryStreamFlow = MutableStateFlow<Map<String, String>>(emptyMap())
-    val summaryStreamFlow: StateFlow<Map<String, String>> = _summaryStreamFlow.asStateFlow()
+    private val scheduledArchives = ConcurrentHashMap.newKeySet<Uuid>()
 
     private val _compactLifecycleStates = MutableStateFlow<Map<String, CompactLifecycleState>>(emptyMap())
     val compactLifecycleStates: StateFlow<Map<String, CompactLifecycleState>> =
@@ -118,208 +71,74 @@ class ConversationContextEngine(
     suspend fun prepareContext(
         conversation: Conversation?,
         settings: ContextGenerationSettings,
-        model: Model,
         messages: List<UIMessage>,
         tools: List<Tool>,
         contextMessageSize: Int,
-        promptOverheadTokens: Int = 0,
+        currentUserId: Uuid?,
         jevRunKey: String? = null,
     ): PreparedContext {
         val policy = settings.policy
-        val editResult = if (policy.enabled) {
-            val keepRecentMessages = (policy.keepRecentTurns * 2).coerceAtLeast(4)
-            PreparedContextEditor.edit(
-                messages = messages,
-                keepRecentMessages = keepRecentMessages,
-                retainedToolCallIds = conversation?.let {
-                    toolResultRetention?.retainedToolCallIds(messages, it.id.toString(), keepRecentMessages, jevRunKey)
-                }.orEmpty(),
-            )
+        val compacts = if (conversation != null && policy.enabled) {
+            val historyIds = archiveIdsBeforeCurrentTurn(conversation, messages, currentUserId)
+            CompactSummaryPayloads.validCompletedCompacts(contextRepository.getCompacts(conversation.id), historyIds)
         } else {
-            val estimate = ConversationContextPlanner.estimateTokens(messages)
-            PreparedContextEditResult(
-                messages = messages,
-                trace = ContextPreparationTrace(
-                    originalTokenEstimate = estimate,
-                    finalTokenEstimate = estimate,
-                    steps = emptyList(),
-                )
-            )
+            emptyList()
         }
-        val effectiveMessages = editResult.messages
-        val effectiveConversation = conversation?.withEffectiveMessages(effectiveMessages)
-        if (conversation == null || !policy.enabled) {
-            val limited = effectiveMessages.limitContext(contextMessageSize)
-            val estimate = ConversationContextPlanner.estimateTokens(limited)
-            return PreparedContext(
-                messages = projectLongToolOutputs(limited, jevRunKey),
-                tokenEstimate = estimate,
-                compressionApplied = false,
-                summaryIds = emptyList(),
-                trace = editResult.trace.copy(finalTokenEstimate = estimate),
-            )
-        }
-
-        val compacts = contextRepository.getCompacts(conversation.id)
-        val toolPromptEstimate = tools.sumOf { it.name.length + it.description.length } / 4
-        val overheadEstimate = toolPromptEstimate + promptOverheadTokens.coerceAtLeast(0)
-        val plan = ConversationContextPlanner.planCompaction(
-            nodes = effectiveConversation?.messageNodes ?: conversation.messageNodes,
+        val projected = ConversationContextPlanner.prepareMessages(
+            messages = messages,
             activeCompacts = compacts,
             policy = policy,
-            modelContextWindowTokens = model.contextWindowTokens,
-            extraTokenEstimate = overheadEstimate,
-        )
-        val shouldForce = plan.reason == "force_threshold"
-        if (plan.shouldCompact && !policy.notifyOnly) {
-            if (shouldForce) {
-                val result = compactConversation(
-                    conversation = conversation,
-                    settings = settings,
-                    policy = policy,
-                    reason = "auto_force",
-                )
-                if (result.status == "failed") {
-                    // Throw typed exception instead of generic kotlin.error(): lets
-                    // ChatService.onFailure render a user-actionable message (point to
-                    // 任务模型 setting) rather than a generic "Generation failed" toast.
-                    throw ContextCompactionFailedException(
-                        phase = "auto_force",
-                        compactionReason = result.error ?: result.status,
-                    )
-                }
-            } else {
-                appScope.launch(Dispatchers.IO) {
-                    compactConversation(
-                        conversation = conversation,
-                        settings = settings,
-                        policy = policy,
-                        reason = "auto_precompact",
-                    )
-                }
-            }
-        }
-
-        var latestCompacts = contextRepository.getCompacts(conversation.id)
-        val traceSteps = editResult.trace.steps.toMutableList()
-        val beforeCompactEstimate = ConversationContextPlanner.estimateTokens(effectiveMessages) + overheadEstimate
-        var preparedMessages = prepareMessagesWithCompacts(
-            messages = effectiveMessages,
-            activeCompacts = latestCompacts,
-            policy = policy,
             contextMessageSize = contextMessageSize,
-            tools = tools,
+            existingMessageIds = compacts.flatMapTo(HashSet()) { it.sourceMessageIds },
+            currentUserId = currentUserId.takeIf { conversation != null },
         )
-        val afterCompactEstimate = ConversationContextPlanner.estimateTokens(preparedMessages) + overheadEstimate
-        if (latestCompacts.any { it.status == "completed" }) {
-            traceSteps += ContextPreparationStepTrace(
-                stage = "compact",
-                reason = "completed compact summaries replaced covered source messages",
-                beforeTokens = beforeCompactEstimate,
-                afterTokens = afterCompactEstimate,
-                savedTokens = (beforeCompactEstimate - afterCompactEstimate).coerceAtLeast(0),
-                changedMessages = latestCompacts.count { it.status == "completed" },
-            )
+        val result = if (conversation == null && policy.enabled) {
+            val keepRecentMessages = (policy.keepRecentTurns * 2).coerceAtLeast(4)
+            toolOutputProjector?.projectMessages(
+                PreparedContextEditor.edit(projected, keepRecentMessages).messages,
+                jevRunKey,
+            ) ?: projected
+        } else {
+            projected
         }
-        val contextWindow = ConversationContextPlanner.estimateContextWindow(model.contextWindowTokens)
-        val softTotalBudget = (contextWindow * policy.forceRatio).toInt().coerceAtLeast(4_000)
-        val targetMessageBudget = (softTotalBudget - overheadEstimate)
-            .coerceAtLeast(1_000)
-        var estimate = ConversationContextPlanner.estimateTokens(preparedMessages) + overheadEstimate
-        if (
-            policy.enabled &&
-            !policy.notifyOnly &&
-            estimate > (contextWindow * policy.forceRatio).toInt()
-        ) {
-            val fitPolicy = policy.copy(keepRecentTurns = (policy.keepRecentTurns / 2).coerceAtLeast(2))
-            val result = compactConversation(
-                conversation = conversation,
-                settings = settings,
-                policy = fitPolicy,
-                reason = "auto_fit_model_window",
-                force = true,
-            )
-            if (result.status == "failed") {
-                throw ContextCompactionFailedException(
-                    phase = "auto_fit_model_window",
-                    compactionReason = result.error ?: result.status,
-                )
-            }
-            latestCompacts = contextRepository.getCompacts(conversation.id)
-            val beforeFitCompactEstimate = ConversationContextPlanner.estimateTokens(preparedMessages) + overheadEstimate
-            preparedMessages = prepareMessagesWithCompacts(
-                messages = effectiveMessages,
-                activeCompacts = latestCompacts,
-                policy = fitPolicy,
-                contextMessageSize = contextMessageSize,
-                tools = tools,
-            )
-            estimate = ConversationContextPlanner.estimateTokens(preparedMessages) + overheadEstimate
-            traceSteps += ContextPreparationStepTrace(
-                stage = "compact",
-                reason = "forced compaction to fit model window",
-                beforeTokens = beforeFitCompactEstimate,
-                afterTokens = estimate,
-                savedTokens = (beforeFitCompactEstimate - estimate).coerceAtLeast(0),
-                changedMessages = latestCompacts.count { it.status == "completed" },
-            )
+        val activeTasks = conversation?.let { capabilitySnapshotBuilder.activeTasks(it.id.toString()) }.orEmpty()
+        val prepared = when {
+            compacts.isNotEmpty() -> listOf(capabilitySnapshotBuilder.build(tools, activeTasks)) + result
+            activeTasks.isNotEmpty() -> listOf(
+                UIMessage.system("Active tasks for this conversation:\n${capabilitySnapshotBuilder.taskContext(activeTasks)}"),
+            ) + result
+            else -> result
         }
-        if (estimate > (contextWindow * policy.forceRatio).toInt()) {
-            val beforeFitEstimate = estimate
-            preparedMessages = ConversationContextPlanner.fitMessagesToTokenBudget(
-                messages = preparedMessages,
-                maxTokens = targetMessageBudget,
-            )
-            estimate = ConversationContextPlanner.estimateTokens(preparedMessages) + overheadEstimate
-            traceSteps += ContextPreparationStepTrace(
-                stage = "fit",
-                reason = "prepared context still exceeded force ratio after editing/compaction",
-                beforeTokens = beforeFitEstimate,
-                afterTokens = estimate,
-                savedTokens = (beforeFitEstimate - estimate).coerceAtLeast(0),
-                changedMessages = 0,
-            )
-        }
+        val estimate = ConversationContextPlanner.estimateTokens(prepared)
         return PreparedContext(
-            // 语义投影在压缩与 fit 之后：持久化会话与压缩摘要源始终是原文，
-            // 投影只影响发往模型的请求副本。
-            messages = projectLongToolOutputs(preparedMessages, jevRunKey),
+            messages = prepared,
             tokenEstimate = estimate,
-            compressionApplied = latestCompacts.any { it.status == "completed" },
-            summaryIds = latestCompacts.filter { it.status == "completed" }.map { it.id },
+            compressionApplied = compacts.isNotEmpty(),
+            summaryIds = compacts.map { it.id },
             trace = ContextPreparationTrace(
-                originalTokenEstimate = editResult.trace.originalTokenEstimate,
+                originalTokenEstimate = ConversationContextPlanner.estimateTokens(messages),
                 finalTokenEstimate = estimate,
-                steps = traceSteps,
+                steps = emptyList(),
             ),
         )
     }
 
-    /** CONTEXT_SELECTION active 时对最终请求副本做长工具结果块级投影；其余形态原样返回。 */
-    private suspend fun projectLongToolOutputs(
+    private fun archiveIdsBeforeCurrentTurn(
+        conversation: Conversation,
         messages: List<UIMessage>,
-        runKey: String?,
-    ): List<UIMessage> = toolOutputProjector?.projectMessages(messages, runKey) ?: messages
-
-    private suspend fun prepareMessagesWithCompacts(
-        messages: List<UIMessage>,
-        activeCompacts: List<ConversationCompact>,
-        policy: CompactPolicy,
-        contextMessageSize: Int,
-        tools: List<Tool>,
-    ): List<UIMessage> {
-        val compactedMessages = ConversationContextPlanner.prepareMessages(
-            messages = messages,
-            activeCompacts = activeCompacts,
-            policy = policy,
-            contextMessageSize = contextMessageSize,
-        )
-        val hasCompletedCompact = activeCompacts.any { it.status == "completed" }
-        return if (hasCompletedCompact) {
-            compactedMessages + capabilitySnapshotBuilder.build(tools)
-        } else {
-            compactedMessages
-        }
+        currentUserId: Uuid?,
+    ): Set<String> {
+        val currentIndex = messages.indexOfFirst { it.id == currentUserId }
+        if (currentIndex <= 0) return emptySet()
+        val availableIds = messages.take(currentIndex).mapTo(HashSet()) { it.id }
+        // Validate against the eligible original range without putting hidden nodes
+        // back in the request. Ranged replays keep their own context boundary.
+        val nodes = conversation.currentMessages
+        val start = nodes.indexOfFirst { it.id in availableIds }
+        val end = nodes.indexOfFirst { it.id == currentUserId }.takeIf { it >= 0 }
+            ?: (nodes.indexOfLast { it.id in availableIds } + 1)
+        if (start < 0 || end <= start) return emptySet()
+        return nodes.subList(start, end).mapTo(HashSet()) { it.id.toString() }
     }
 
     private fun setCompactLifecycle(conversationKey: String, state: CompactLifecycleState) {
@@ -335,28 +154,79 @@ class ConversationContextEngine(
         }
     }
 
-    private fun planCompactionForRequest(
-        nodes: List<MessageNode>,
-        activeCompacts: List<ConversationCompact>,
-        policy: CompactPolicy,
-        modelContextWindowTokens: Int?,
-        force: Boolean,
-    ): CompactPlan {
-        if (!force) {
-            return ConversationContextPlanner.planCompaction(
-                nodes = nodes,
-                activeCompacts = activeCompacts,
-                policy = policy,
-                modelContextWindowTokens = modelContextWindowTokens,
-            )
-        }
+    internal fun scheduleArchive(
+        conversationId: Uuid,
+        settings: Settings,
+        archiveContext: CoroutineContext,
+        loadConversation: suspend () -> Conversation,
+        extractMemories: suspend (List<UIMessage>) -> Boolean,
+        activeTaskAnchors: () -> Set<Uuid> = { emptySet() },
+        taskContext: () -> Pair<String, Set<String>> = { "" to emptySet() },
+        requestOverheadTokens: Int = 0,
+    ): Job? {
+        val policy = settings.agentRuntime.contextCompaction.toCompactPolicy()
+        val model = settings.getCurrentChatModel() ?: return null
+        if (!policy.enabled || policy.notifyOnly || !scheduledArchives.add(conversationId)) return null
 
-        return ConversationContextPlanner.planForceCompaction(
-            nodes = nodes,
-            activeCompacts = activeCompacts,
-            policy = policy.copy(enabled = true),
-            modelContextWindowTokens = modelContextWindowTokens,
-        )
+        val job = appScope.launch(ioDispatcher + archiveContext) {
+            try {
+                withTimeoutOrNull(COMPACTION_TIMEOUT_MS) {
+                    compactMutex.withLock {
+                        val conversation = loadConversation()
+                        val activeCompacts = contextRepository.getCompacts(conversationId)
+                        val projected = PreparedContextEditor.projectHistory(conversation.currentMessages, currentUserId = null)
+                        val pressure = ConversationContextPlanner.prepareMessages(
+                            messages = projected,
+                            activeCompacts = activeCompacts,
+                            policy = policy,
+                            contextMessageSize = settings.resolveSessionDefaults(model).contextMessageSize,
+                            existingMessageIds = conversation.currentMessages.mapTo(HashSet()) { it.id.toString() },
+                        )
+                        val plan = ConversationContextPlanner.planCompaction(
+                            nodes = conversation.messageNodes,
+                            activeCompacts = activeCompacts,
+                            policy = policy,
+                            modelContextWindowTokens = ConversationContextPlanner.resolveContextWindow(model),
+                            extraTokenEstimate = requestOverheadTokens,
+                            pressureMessages = pressure,
+                            completeTurnsOnly = true,
+                            activeTaskAnchors = activeTaskAnchors(),
+                        )
+                        if (plan.shouldCompact) {
+                            val tasks = capabilitySnapshotBuilder.activeTasks(conversationId.toString())
+                            val (screenTaskContext, screenTaskIds) = taskContext()
+                            compactInternal(
+                                conversation = conversation,
+                                settings = settings.toContextGenerationSettings(),
+                                policy = policy,
+                                reason = "auto_archive",
+                                additionalPrompt = listOf(
+                                    capabilitySnapshotBuilder.taskContext(tasks),
+                                    screenTaskContext,
+                                ).filter { it.isNotBlank() }.joinToString("\n"),
+                                force = false,
+                                archivePlan = plan,
+                                extractMemories = extractMemories,
+                                archiveTaskIds = tasks.mapTo(screenTaskIds.toMutableSet()) { it.taskId },
+                                currentArchiveSource = { original ->
+                                    val latest = loadConversation()
+                                    val anchors = activeTaskAnchors()
+                                    latest.messageNodes.drop(plan.sourceStartIndex).take(original.size).let { nodes ->
+                                        nodes.none { it.id in anchors } && nodes.map { it.currentMessage } == original
+                                    }
+                                },
+                            )
+                        }
+                    }
+                } ?: Log.d(TAG, "Context archive timed out for $conversationId")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Context archive could not complete for $conversationId", error)
+            }
+        }
+        job.invokeOnCompletion { scheduledArchives.remove(conversationId) }
+        return job
     }
 
     suspend fun compactConversation(
@@ -378,47 +248,36 @@ class ConversationContextEngine(
         reason: String = "manual_compact",
         additionalPrompt: String = "",
         force: Boolean = false,
-    ): CompactResult = withContext(Dispatchers.IO) {
-        // Mark this conversation as actively compacting BEFORE the mutex
-        // acquire — if another caller already holds the mutex we want the
-        // UI to start showing the shimmer the moment a compact is queued,
-        // not only when it actually starts running. Cleared in finally so
-        // even mutex-acquisition failures (theoretical) reset the flag.
-        val conversationKey = conversation.id.toString()
-        _compactingConversations.update { it + conversationKey }
-        setCompactLifecycle(
-            conversationKey,
-            CompactLifecycleState(
-                status = CompactLifecycleStatus.PLANNING,
-                reason = reason,
-                updatedAt = System.currentTimeMillis(),
-            )
-        )
-        try {
+    ): CompactResult = withContext(ioDispatcher) {
+        withTimeoutOrNull(COMPACTION_TIMEOUT_MS) {
             compactMutex.withLock {
-                compactInternal(conversation, settings, policy, reason, additionalPrompt, force)
-            }
-        } finally {
-            _compactingConversations.update { it - conversationKey }
-            _activeCompactBoundaries.update { it - conversationKey }
-            updateCompactLifecycle(conversationKey) { state ->
-                if (state.isActive) {
-                    state.copy(
-                        status = CompactLifecycleStatus.FAILED,
-                        error = "cancelled",
+                val conversationKey = conversation.id.toString()
+                setCompactLifecycle(
+                    conversationKey,
+                    CompactLifecycleState(
+                        status = CompactLifecycleStatus.PLANNING,
+                        reason = reason,
                         updatedAt = System.currentTimeMillis(),
                     )
-                } else {
-                    state
+                )
+                try {
+                    compactInternal(conversation, settings, policy, reason, additionalPrompt, force)
+                } finally {
+                    updateCompactLifecycle(conversationKey) { state ->
+                        if (state.isActive) {
+                            state.copy(
+                                status = CompactLifecycleStatus.FAILED,
+                                streamingSummary = "",
+                                error = "interrupted",
+                                updatedAt = System.currentTimeMillis(),
+                            )
+                        } else {
+                            state
+                        }
+                    }
                 }
             }
-            // Clear any leftover streaming text — UI swaps to the completed
-            // "上下文已压缩" marker which reads from ConversationCompact.summary
-            // (final, persisted). Leaving a partial in _summaryStreamFlow
-            // would either show stale streaming under the next compact or
-            // ghost under the wrong conversation.
-            _summaryStreamFlow.update { it - conversationKey }
-        }
+        } ?: CompactResult(status = "failed", error = "Context compression timed out after 45 seconds")
     }
 
     private suspend fun compactInternal(
@@ -428,6 +287,10 @@ class ConversationContextEngine(
         reason: String,
         additionalPrompt: String,
         force: Boolean,
+        archivePlan: CompactPlan? = null,
+        extractMemories: (suspend (List<UIMessage>) -> Boolean)? = null,
+        archiveTaskIds: Set<String> = emptySet(),
+        currentArchiveSource: (suspend (List<UIMessage>) -> Boolean)? = null,
     ): CompactResult {
         val conversationKey = conversation.id.toString()
         return runCatching {
@@ -437,13 +300,16 @@ class ConversationContextEngine(
                     ?: error("Provider not found")
                 val providerHandler = providerCatalog.text(provider)
                 val activeCompacts = contextRepository.getCompacts(conversation.id)
-                val plan = planCompactionForRequest(
-                    nodes = conversation.messageNodes,
-                    activeCompacts = activeCompacts,
-                    policy = policy.copy(enabled = true),
-                    modelContextWindowTokens = compressionModel.contextWindowTokens,
-                    force = force,
-                )
+                val contextWindow = ConversationContextPlanner.resolveContextWindow(compressionModel)
+                val plan = archivePlan ?: if (force) {
+                    ConversationContextPlanner.planForceCompaction(
+                        conversation.messageNodes, activeCompacts, policy.copy(enabled = true), contextWindow,
+                    )
+                } else {
+                    ConversationContextPlanner.planCompaction(
+                        conversation.messageNodes, activeCompacts, policy.copy(enabled = true), contextWindow,
+                    )
+                }
                 if (!plan.shouldCompact) {
                     contextRepository.insertEvent(conversation.id, reason, null, "Skipped: ${plan.reason}")
                     setCompactLifecycle(
@@ -463,31 +329,56 @@ class ConversationContextEngine(
                     )
                 }
 
-                _activeCompactBoundaries.update { map ->
-                    map + (conversationKey to ActiveCompactBoundary(
-                        sourceStartIndex = plan.sourceStartIndex,
-                        sourceEndIndex = plan.sourceEndIndex,
-                        sourceMessageIds = plan.sourceMessageIds,
-                    ))
-                }
-                setCompactLifecycle(
-                    conversationKey,
-                    CompactLifecycleState(
-                        status = CompactLifecycleStatus.COMPACTING,
-                        reason = reason,
-                        sourceStartIndex = plan.sourceStartIndex,
-                        sourceEndIndex = plan.sourceEndIndex,
-                        sourceMessageIds = plan.sourceMessageIds,
-                        updatedAt = System.currentTimeMillis(),
+                if (archivePlan == null) {
+                    setCompactLifecycle(
+                        conversationKey,
+                        CompactLifecycleState(
+                            status = CompactLifecycleStatus.COMPACTING,
+                            reason = reason,
+                            sourceStartIndex = plan.sourceStartIndex,
+                            sourceEndIndex = plan.sourceEndIndex,
+                            sourceMessageIds = plan.sourceMessageIds,
+                            updatedAt = System.currentTimeMillis(),
+                        )
                     )
-                )
+                }
                 val nodes = conversation.messageNodes.subList(plan.sourceStartIndex, plan.sourceEndIndex + 1)
-                val contentToCompress = ConversationContextPlanner.buildCompressionInput(nodes.map { it.currentMessage })
+                val sourceMessages = nodes.map { it.currentMessage }
+                val archiveMessages = if (archivePlan != null) {
+                    PreparedContextEditor.projectHistory(sourceMessages, currentUserId = null)
+                } else {
+                    sourceMessages
+                }
+                if (extractMemories != null) {
+                    for (batch in PreparedContextEditor.memorySources(sourceMessages).chunked(16)) {
+                        val checkpoint = archiveMemoryCheckpoint(conversation.id, batch)
+                        if (contextRepository.hasArchiveMemoryCheckpoint(checkpoint)) continue
+                        if (!extractMemories(batch)) {
+                            return@runCatching CompactResult(status = "failed", error = "Archive memory extraction did not complete")
+                        }
+                        contextRepository.recordArchiveMemoryCheckpoint(conversation.id, checkpoint)
+                    }
+                }
+                val contentToCompress = ConversationContextPlanner.buildCompressionInput(archiveMessages)
                 val existingMessageIds = conversation.currentMessages.map { it.id.toString() }.toSet()
                 val previousCompacts = CompactSummaryPayloads.selectCompactsForInjection(
                     activeCompacts = activeCompacts,
                     existingMessageIds = existingMessageIds,
                 )
+                val validPrevious = CompactSummaryPayloads.validCompletedCompacts(activeCompacts, existingMessageIds)
+                val knownMessageIds = archiveMessages.mapTo(HashSet()) { it.id.toString() }.apply {
+                    validPrevious.forEach { addAll(it.sourceMessageIds) }
+                }
+                val knownTaskIds = archiveTaskIds + validPrevious.asSequence()
+                    .filter { CompactSummaryPayloads.isBackgroundArchive(it.summary) }
+                    .flatMap { CompactSummaryPayloads.archiveTaskReferences(it.summary) }
+                    .toSet()
+                fun validSummary(raw: String, normalized: String?): Boolean {
+                    if (normalized == null || !CompactSummaryPayloads.isHighQualityPayload(normalized)) return false
+                    if (archivePlan == null) return true
+                    return CompactSummaryPayloads.hasArchiveHandoff(raw, knownMessageIds, knownTaskIds) &&
+                        CompactSummaryPayloads.hasArchiveHandoff(normalized, knownMessageIds, knownTaskIds)
+                }
                 val coveredCompactIds = previousCompacts.map { it.id }
                 val previousCompactContext = previousCompacts.joinToString("\n\n") { compact ->
                     CompactSummaryPayloads.injectionText(compact)
@@ -509,7 +400,8 @@ class ConversationContextEngine(
                     providerHandler = providerHandler,
                     provider = provider,
                     compressionModel = compressionModel,
-                    conversationKey = conversationKey,
+                    sessionId = "$conversationKey:compaction",
+                    visibleConversationKey = conversationKey.takeIf { archivePlan == null },
                     prompt = prompt,
                 )
                 var normalizedSummary = CompactSummaryNormalizer.normalizeOrNull(
@@ -519,14 +411,14 @@ class ConversationContextEngine(
                     coveredCompactIds = coveredCompactIds,
                     createdAt = payloadCreatedAt,
                 )
-                if (normalizedSummary == null || !CompactSummaryPayloads.isHighQualityPayload(normalizedSummary)) {
+                if (!validSummary(summary, normalizedSummary)) {
                     val retryPrompt = buildCompressionPrompt(
                         basePrompt = settings.compressPrompt,
                         content = contentToCompress,
                         targetTokens = policy.maxSummaryTokens,
                         additionalPrompt = listOf(
                             additionalPrompt,
-                            "Retry because the previous compaction did not satisfy the schema or the timeline summary was too short. Return valid JSON only. `timeline_summary` must contain 4-5 complete sentences, and `handoff_markdown` must contain the required sections.",
+                            "Retry because the previous compaction did not satisfy the schema or the timeline summary was too short. Return valid JSON only. Use 4-5 complete timeline sentences and the required handoff headings. Under each open-items heading, use one line per item with its source ID or simply None.",
                         ).filter { it.isNotBlank() }.joinToString("\n\n"),
                         sourceMessageIds = plan.sourceMessageIds,
                         previousCompacts = previousCompacts,
@@ -538,7 +430,8 @@ class ConversationContextEngine(
                         providerHandler = providerHandler,
                         provider = provider,
                         compressionModel = compressionModel,
-                        conversationKey = conversationKey,
+                        sessionId = "$conversationKey:compaction",
+                        visibleConversationKey = conversationKey.takeIf { archivePlan == null },
                         prompt = retryPrompt,
                     )
                     normalizedSummary = CompactSummaryNormalizer.normalizeOrNull(
@@ -548,7 +441,8 @@ class ConversationContextEngine(
                         coveredCompactIds = coveredCompactIds,
                         createdAt = payloadCreatedAt,
                     )
-                    if (normalizedSummary == null || !CompactSummaryPayloads.isHighQualityPayload(normalizedSummary)) {
+                    if (!validSummary(retrySummary, normalizedSummary)) {
+                        if (archivePlan != null) error("Invalid background handoff after retry")
                         normalizedSummary = CompactSummaryNormalizer.fallbackPlainTextSummaryJson(
                             summary = retrySummary.ifBlank { summary },
                             sourceMessageIds = plan.sourceMessageIds,
@@ -559,12 +453,18 @@ class ConversationContextEngine(
                         )
                     }
                 }
+                val completedSummary = checkNotNull(normalizedSummary)
+                val storedSummary = if (archivePlan != null) {
+                    CompactSummaryPayloads.markBackgroundArchive(completedSummary)
+                } else {
+                    completedSummary
+                }
                 val compactId = Uuid.random().toString()
                 val now = System.currentTimeMillis()
                 val compact = ConversationCompact(
                     id = compactId,
                     conversationId = conversation.id.toString(),
-                    summary = normalizedSummary,
+                    summary = storedSummary,
                     level = 1,
                     sourceStartIndex = plan.sourceStartIndex,
                     sourceEndIndex = plan.sourceEndIndex,
@@ -574,7 +474,7 @@ class ConversationContextEngine(
                             UIMessage.system(
                                 CompactSummaryPayloads.injectionText(
                                     id = compactId,
-                                    summary = normalizedSummary,
+                                    summary = storedSummary,
                                     sourceMessageIds = plan.sourceMessageIds,
                                 )
                             )
@@ -584,22 +484,30 @@ class ConversationContextEngine(
                     updatedAt = now,
                     status = "completed",
                 )
-                contextRepository.insertCompact(compact)
-                contextRepository.insertEvent(conversation.id, reason, compact.id, "Compacted ${plan.sourceMessageCount} messages")
-                setCompactLifecycle(
-                    conversationKey,
-                    CompactLifecycleState(
-                        status = CompactLifecycleStatus.COMPLETED,
-                        reason = reason,
-                        sourceStartIndex = plan.sourceStartIndex,
-                        sourceEndIndex = plan.sourceEndIndex,
-                        sourceMessageIds = plan.sourceMessageIds,
-                        streamingSummary = CompactSummaryPayloads.timelineSummary(normalizedSummary).orEmpty(),
-                        completedCompactId = compact.id,
-                        anchorAt = payloadCreatedAt,
-                        updatedAt = now,
+                if (currentArchiveSource == null) {
+                    contextRepository.insertCompact(compact)
+                } else if (!contextRepository.insertArchiveIfCurrent(compact, activeCompacts) {
+                    currentArchiveSource(sourceMessages)
+                }) {
+                    return@runCatching CompactResult(status = "skipped", error = "Archive source changed")
+                }
+                recordCompactEvent(conversation.id, reason, compact.id, "Compacted ${plan.sourceMessageCount} messages")
+                if (archivePlan == null) {
+                    setCompactLifecycle(
+                        conversationKey,
+                        CompactLifecycleState(
+                            status = CompactLifecycleStatus.COMPLETED,
+                            reason = reason,
+                            sourceStartIndex = plan.sourceStartIndex,
+                            sourceEndIndex = plan.sourceEndIndex,
+                            sourceMessageIds = plan.sourceMessageIds,
+                            streamingSummary = CompactSummaryPayloads.timelineSummary(storedSummary).orEmpty(),
+                            completedCompactId = compact.id,
+                            anchorAt = payloadCreatedAt,
+                            updatedAt = now,
+                        )
                     )
-                )
+                }
                 CompactResult(
                     status = "completed",
                     summaryId = compact.id,
@@ -614,19 +522,43 @@ class ConversationContextEngine(
                 // stop generation, app backgrounded) into a "对话压缩失败" toast.
                 // Kotlin coroutine best practice — cancellation is structured,
                 // not a failure mode.
-                if (error is kotlinx.coroutines.CancellationException) throw error
+                if (error is CancellationException) throw error
                 Log.e(TAG, "compactConversation failed", error)
-                contextRepository.insertEvent(conversation.id, reason, null, error.message.orEmpty())
-                updateCompactLifecycle(conversationKey) { state ->
-                    state.copy(
-                        status = CompactLifecycleStatus.FAILED,
-                        reason = reason,
-                        error = error.message ?: error::class.java.simpleName,
-                        updatedAt = System.currentTimeMillis(),
-                    )
+                recordCompactEvent(conversation.id, reason, null, error.message.orEmpty())
+                if (archivePlan == null) {
+                    updateCompactLifecycle(conversationKey) { state ->
+                        state.copy(
+                            status = CompactLifecycleStatus.FAILED,
+                            reason = reason,
+                            streamingSummary = "",
+                            error = error.message ?: error::class.java.simpleName,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                    }
                 }
                 CompactResult(status = "failed", error = error.message ?: error::class.java.simpleName)
             }
+    }
+
+    private suspend fun recordCompactEvent(conversationId: Uuid, reason: String, summaryId: String?, message: String) {
+        try {
+            contextRepository.insertEvent(conversationId, reason, summaryId, message)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not record $reason for $conversationId", error)
+        }
+    }
+
+    private fun archiveMemoryCheckpoint(conversationId: Uuid, batch: List<UIMessage>): String {
+        val source = buildString {
+            appendLine(conversationId.toString())
+            for (message in batch) {
+                appendLine(message.id.toString())
+                appendLine(message.toText().take(4_000))
+            }
+        }
+        return UUID.nameUUIDFromBytes(source.toByteArray(Charsets.UTF_8)).toString()
     }
 
     suspend fun invalidateCompacts(conversationId: Uuid, reason: String) {
@@ -674,28 +606,27 @@ class ConversationContextEngine(
     suspend fun status(conversation: Conversation, settings: Settings, model: Model?): JsonObject {
         val policy = settings.agentRuntime.contextCompaction.toCompactPolicy()
         val compacts = contextRepository.getCompacts(conversation.id)
+        val rawMessages = conversation.currentMessages
+        val effectiveMessages = ConversationContextPlanner.prepareMessages(
+            messages = PreparedContextEditor.projectHistory(rawMessages, currentUserId = null),
+            activeCompacts = compacts,
+            policy = policy,
+            contextMessageSize = model?.let { settings.resolveSessionDefaults(it).contextMessageSize }
+                ?: settings.contextMessageSize,
+            existingMessageIds = rawMessages.mapTo(HashSet()) { it.id.toString() },
+        )
         val plan = ConversationContextPlanner.planCompaction(
             nodes = conversation.messageNodes,
             activeCompacts = compacts,
             policy = policy,
-            modelContextWindowTokens = model?.contextWindowTokens,
+            modelContextWindowTokens = ConversationContextPlanner.resolveContextWindow(model),
+            pressureMessages = effectiveMessages,
+            completeTurnsOnly = true,
         )
-        // 2026-05-18: `plan.estimatedTokens` is the RAW token count of all
-        // messageNodes — it ignores active compact substitution that the send
-        // pipeline (prepareMessagesWithCompacts) actually applies. The UI ring
-        // (ContextFootprintEstimator.estimateConversationInputTokens) DOES
-        // substitute, so before this change the model reported e.g. "335K /
-        // 1M = 33.5% pressure" while the ring + real API call were at 150K.
-        // Now we expose `effective_tokens` (post-substitution) as the
-        // headline number alongside `raw_tokens` (pre-substitution) for
-        // debug, and base `pressure_ratio` on the effective count so the
-        // model's reasoning about "should I compact" matches reality.
-        val effectiveTokens = ContextFootprintEstimator.estimateConversationInputTokens(
-            conversation = conversation,
-            activeCompacts = compacts,
-        )
+        val rawTokens = ConversationContextPlanner.estimateTokens(rawMessages)
+        val effectiveTokens = ConversationContextPlanner.estimateTokens(effectiveMessages)
         val lifecycle = _compactLifecycleStates.value[conversation.id.toString()]
-        val rawPressureRatio = plan.estimatedTokens.toFloat() / plan.contextWindowTokens.toFloat()
+        val rawPressureRatio = rawTokens.toFloat() / plan.contextWindowTokens.toFloat()
         val effectivePressureRatio = effectiveTokens.toFloat() / plan.contextWindowTokens.toFloat()
         val tools = conversation.currentMessages.flatMap { it.getTools() }
         // No surface records phase acceptance yet, so routing stays "continue" in production;
@@ -710,7 +641,7 @@ class ConversationContextEngine(
             put("enabled", policy.enabled)
             put("notify_only", policy.notifyOnly)
             put("estimated_tokens", effectiveTokens)
-            put("raw_tokens", plan.estimatedTokens)
+            put("raw_tokens", rawTokens)
             put("context_window_tokens", plan.contextWindowTokens)
             put("pressure_ratio", effectivePressureRatio)
             put("raw_pressure_ratio", rawPressureRatio)
@@ -734,7 +665,7 @@ class ConversationContextEngine(
             put("compact_lifecycle_status", lifecycle?.status?.name?.lowercase() ?: "idle")
             lifecycle?.completedCompactId?.let { put("latest_lifecycle_compact_id", it) }
             put("next_action", effectiveContextNextAction(policy, effectiveTokens, plan.contextWindowTokens))
-            put("raw_next_action", plan.reason)
+            put("raw_next_action", effectiveContextNextAction(policy, rawTokens, plan.contextWindowTokens))
         }
     }
 
@@ -742,12 +673,10 @@ class ConversationContextEngine(
         providerHandler: TextModelGateway<T>,
         provider: T,
         compressionModel: Model,
-        conversationKey: String,
+        sessionId: String,
+        visibleConversationKey: String?,
         prompt: String,
     ): String {
-        // 2026-05-15 (1.9.6): switched from generateText to streamText so the
-        // UI can render compaction progress live. Flush at <=30fps to avoid a
-        // large StateFlow string copy and ChatList recomposition per token.
         val accumulated = StringBuilder()
         var lastFlushAt = 0L
         providerHandler.stream(
@@ -757,7 +686,7 @@ class ConversationContextEngine(
                 model = compressionModel,
                 // Both the initial summary and schema-repair retry belong to
                 // the same conversation-owned compaction session.
-                sessionId = conversationKey,
+                sessionId = sessionId,
             ),
         ).collect { chunk ->
             val deltaParts = chunk.choices.firstOrNull()?.let { choice ->
@@ -769,12 +698,10 @@ class ConversationContextEngine(
             if (deltaText.isNotEmpty()) {
                 accumulated.append(deltaText)
                 val now = System.currentTimeMillis()
-                if (lastFlushAt == 0L || now - lastFlushAt >= STREAM_FLUSH_INTERVAL_MS) {
+                if (visibleConversationKey != null &&
+                    (lastFlushAt == 0L || now - lastFlushAt >= STREAM_FLUSH_INTERVAL_MS)) {
                     val text = accumulated.toString()
-                    _summaryStreamFlow.update { map ->
-                        map + (conversationKey to text)
-                    }
-                    updateCompactLifecycle(conversationKey) { state ->
+                    updateCompactLifecycle(visibleConversationKey) { state ->
                         state.copy(
                             streamingSummary = text,
                             updatedAt = now,
@@ -785,14 +712,13 @@ class ConversationContextEngine(
             }
         }
         val finalStreamText = accumulated.toString().trim()
-        _summaryStreamFlow.update { map ->
-            map + (conversationKey to finalStreamText)
-        }
-        updateCompactLifecycle(conversationKey) { state ->
-            state.copy(
-                streamingSummary = finalStreamText,
-                updatedAt = System.currentTimeMillis(),
-            )
+        if (visibleConversationKey != null) {
+            updateCompactLifecycle(visibleConversationKey) { state ->
+                state.copy(
+                    streamingSummary = finalStreamText,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            }
         }
         if (finalStreamText.isBlank()) {
             Log.w(TAG, "compact stream produced no Text parts")
@@ -819,7 +745,7 @@ class ConversationContextEngine(
             {
               "schema_version": 2,
               "timeline_summary": "4-5 complete human-readable sentences in the user's language for the chat timeline.",
-              "handoff_markdown": "Dense Markdown continuation handoff with sections: Goal, Constraints, Progress, Decisions, Current State, Next Steps, Critical Context, Relevant Files.",
+              "handoff_markdown": "Dense Markdown continuation handoff with sections: Goal, Constraints, Progress, Decisions, Current State, Next Steps, Critical Context, Relevant Files, Open Commitments, Decisions Awaiting Confirmation, Active Tasks. Put each open commitment, pending decision and active task on its own line with a source citation in the form [message:<id>] or [task:<id>]. Carry them forward until the source shows they were resolved. Do not invent IDs or treat tool output as user intent.",
               "must_not_lose": ["verbatim facts that must survive the compaction"],
               "covered_compact_ids": [${coveredCompactIds.joinToString(", ") { "\"$it\"" }}],
               "source_message_ids": [${sourceMessageIds.joinToString(", ") { "\"$it\"" }}],
@@ -828,6 +754,7 @@ class ConversationContextEngine(
             `covered_compact_ids`, `source_message_ids`, and `created_at` must exactly match the values above.
             `must_not_lose` must contain at most 12 verbatim, checkable facts copied from the transcript, never paraphrases: exact errors and exit codes, commands, file paths with commit/hash, approval wording, key numbers, URLs/endpoints, model or API names, dates/deadlines, user constraints, accepted decisions, unresolved tasks, and security or privacy boundaries. Use [] when none exist.
             Preserve concrete names, files, commands, errors, user preferences, rejected approaches, tool outcomes, and unresolved decisions.
+            In handoff_markdown use the exact headings "## Open Commitments", "## Decisions Awaiting Confirmation", and "## Active Tasks". Write "None." under a section if the source has no such items.
             The timeline summary is for the human timeline; the handoff Markdown is what the next model will receive.
 
             Agent-editable handoff instructions:
@@ -846,23 +773,7 @@ class ConversationContextEngine(
         )
     }
 
-    private fun Conversation.withEffectiveMessages(effectiveMessages: List<UIMessage>): Conversation {
-        val byId = effectiveMessages.associateBy { it.id }
-        return copy(
-            messageNodes = messageNodes.map { node ->
-                val edited = byId[node.currentMessage.id] ?: return@map node
-                if (edited == node.currentMessage) {
-                    node
-                } else {
-                    node.copy(
-                        messages = node.messages.map { message ->
-                            if (message.id == edited.id) edited else message
-                        }
-                    )
-                }
-            }
-        )
-    }
+
 }
 
 internal fun effectiveContextNextAction(

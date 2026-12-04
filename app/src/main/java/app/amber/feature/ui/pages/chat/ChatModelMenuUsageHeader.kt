@@ -15,7 +15,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.datetime.toInstant
 import app.amber.ai.core.MessageRole
 import app.amber.ai.provider.Model
-import app.amber.ai.registry.ModelRegistry
+import app.amber.core.context.ConversationContextPlanner
 import app.amber.core.context.ContextFootprintEstimator
 import app.amber.core.context.ConversationCompact
 
@@ -48,9 +48,7 @@ private fun rememberContextUsage(
     }
     val usedTokens = measuredPromptTokens ?: estimatedInputTokens
     // total: 优先使用持续维护的 registry，未知/自定义模型再退回 provider 配置。
-    val contextWindowTokens = currentChatModel?.let { model ->
-        ModelRegistry.MODEL_CONTEXT_WINDOW.getData(model.modelId) ?: model.contextWindowTokens
-    }
+    val contextWindowTokens = ConversationContextPlanner.resolveContextWindow(currentChatModel)
     // 速度算的是端到端 (含网络/排队)：createdAt 是第一字符落地时刻, finishedAt 是最后字符。
     val elapsedMs = lastAssistant?.finishedAt?.let { finished ->
         val zone = kotlinx.datetime.TimeZone.currentSystemDefault()
@@ -59,7 +57,7 @@ private fun rememberContextUsage(
     }
     return ContextUsageSnapshot(
         usedK = ((usedTokens + 999) / 1000).coerceAtLeast(0),
-        totalK = (((contextWindowTokens ?: 200_000) + 999) / 1000).coerceAtLeast(1),
+        totalK = ((contextWindowTokens + 999) / 1000).coerceAtLeast(1),
         lastTurnTotalTokens = usage?.totalTokens,
         lastTurnCompletionTokens = usage?.completionTokens,
         lastTurnCachedTokens = usage?.cachedTokens,

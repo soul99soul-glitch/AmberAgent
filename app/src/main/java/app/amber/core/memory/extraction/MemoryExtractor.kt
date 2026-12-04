@@ -14,6 +14,7 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.provider.ProviderCatalog
 import app.amber.ai.provider.TextGenerationParams
 import app.amber.ai.ui.UIMessage
+import app.amber.core.context.PreparedContextEditor
 import app.amber.core.settings.DEFAULT_AUTO_MODEL_ID
 import app.amber.core.settings.Settings
 import app.amber.core.settings.prefs.SettingsAggregator
@@ -56,33 +57,51 @@ class MemoryExtractor(
     private val lastRunAt = ConcurrentHashMap<Uuid, Long>()
 
     suspend fun extractAfterConversation(conversation: Conversation) {
+        extract(
+            conversation.id,
+            PreparedContextEditor.memorySources(conversation.currentMessages.takeLast(16)),
+            forArchive = false,
+        )
+    }
+
+    internal suspend fun extractBeforeArchive(conversationId: Uuid, sourceMessages: List<UIMessage>): Boolean =
+        extract(conversationId, sourceMessages, forArchive = true)
+
+    private suspend fun extract(
+        id: Uuid,
+        sourceMessages: List<UIMessage>,
+        forArchive: Boolean,
+    ): Boolean {
         // ChatService supplies the epoch captured before dispatching this work.
         // Standalone extraction captures the current generation before any model
         // call; repository writes then reject the result if restore starts later.
         val writeContext = captureWriteContext()
-        withContext(Dispatchers.IO + writeContext) {
+        return withContext(Dispatchers.IO + writeContext) {
             val settings = settingsStore.settingsFlow.value
             val worker = settings.agentRuntime.memoryWorker
-            val conversationId = conversation.id.toString()
+            val conversationId = id.toString()
+            if (sourceMessages.none { it.role == MessageRole.USER && it.toText().isNotBlank() }) {
+                return@withContext true
+            }
             if (!worker.enabled || !worker.extractionEnabled) {
                 eventLogger.log(
                     type = MemoryEventType.EXTRACTION_SKIPPED,
                     conversationId = conversationId,
                     message = "Memory worker disabled.",
-                    messageCount = conversation.currentMessages.size,
+                    messageCount = sourceMessages.size,
                 )
-                return@withContext
+                return@withContext true
             }
             val now = System.currentTimeMillis()
-            val previous = lastRunAt[conversation.id] ?: 0L
-            if (now - previous < 120_000L) {
+            val previous = lastRunAt[id] ?: 0L
+            if (!forArchive && now - previous < 120_000L) {
                 eventLogger.log(
                     type = MemoryEventType.EXTRACTION_SKIPPED,
                     conversationId = conversationId,
                     message = "Debounced.",
-                    messageCount = conversation.currentMessages.size,
+                    messageCount = sourceMessages.size,
                 )
-                return@withContext
+                return@withContext false
             }
             val todayStart = now - (now % 86_400_000L)
             val runsToday = memoryRepository.countEventsSince(MemoryEventType.EXTRACTION_STARTED, todayStart)
@@ -91,11 +110,11 @@ class MemoryExtractor(
                     type = MemoryEventType.EXTRACTION_SKIPPED,
                     conversationId = conversationId,
                     message = "Daily memory worker limit reached.",
-                    messageCount = conversation.currentMessages.size,
+                    messageCount = sourceMessages.size,
                 )
-                return@withContext
+                return@withContext false
             }
-            lastRunAt[conversation.id] = now
+            if (!forArchive) lastRunAt[id] = now
 
             val model = resolveMemoryModel(settings)
             if (model == null) {
@@ -103,9 +122,9 @@ class MemoryExtractor(
                     type = MemoryEventType.EXTRACTION_SKIPPED,
                     conversationId = conversationId,
                     message = "No memory worker model available.",
-                    messageCount = conversation.currentMessages.size,
+                    messageCount = sourceMessages.size,
                 )
-                return@withContext
+                return@withContext false
             }
             val provider = model.findProvider(settings.providers)
             if (provider == null) {
@@ -114,9 +133,9 @@ class MemoryExtractor(
                     conversationId = conversationId,
                     modelId = model.id.toString(),
                     message = "Memory worker model provider not found.",
-                    messageCount = conversation.currentMessages.size,
+                    messageCount = sourceMessages.size,
                 )
-                return@withContext
+                return@withContext false
             }
 
             val startedAt = System.currentTimeMillis()
@@ -124,11 +143,10 @@ class MemoryExtractor(
                 type = MemoryEventType.EXTRACTION_STARTED,
                 conversationId = conversationId,
                 modelId = model.id.toString(),
-                messageCount = conversation.currentMessages.size,
+                messageCount = sourceMessages.size,
             )
 
             runCatching {
-                val sourceMessages = conversation.currentMessages.takeLast(16)
                 val sourceIds = sourceMessages.map { it.id.toString() }
                 val activeRecords = memoryRepository.getAllActiveRecords()
                 val shownRecords = selectRelevantRecords(activeRecords, sourceMessages)
@@ -155,6 +173,7 @@ class MemoryExtractor(
                     raw = text,
                     conversationId = conversationId,
                     sourceMessageIds = sourceIds,
+                    requireCandidatesArray = forArchive,
                 )
                 val grounded = parsedCandidates.map { parsed ->
                     validateEvidence(parsed, sourceMessages)
@@ -201,7 +220,8 @@ class MemoryExtractor(
                 memoryRepository.addCandidates(filtered.rejected)
                 filtered.accepted.forEach { candidate ->
                     val meta = parseMetaById[candidate.id]
-                    val autoWrite = shouldAutoWriteCandidate(
+                    // Historical evidence can propose a memory without overriding newer user decisions.
+                    val autoWrite = !forArchive && shouldAutoWriteCandidate(
                         candidate = candidate,
                         explicitScope = meta?.explicitScope == true,
                         explicitKind = meta?.explicitKind == true,
@@ -273,7 +293,7 @@ class MemoryExtractor(
                         // Confirm re-affirms an existing record: reinforce it
                         // without rewriting. Non-destructive, so it applies
                         // even when the candidate itself is below the write gate.
-                        meta?.action == ExtractionAction.CONFIRM &&
+                        !forArchive && meta?.action == ExtractionAction.CONFIRM &&
                             updateTarget != null && !updateTarget.archived ->
                             runCatching {
                                 memoryRepository.reinforceMemory(updateTarget.id)
@@ -354,9 +374,9 @@ class MemoryExtractor(
                     modelId = model.id.toString(),
                     message = error.message ?: error::class.java.simpleName,
                     durationMs = System.currentTimeMillis() - startedAt,
-                    messageCount = conversation.currentMessages.size,
+                    messageCount = sourceMessages.size,
                 )
-            }
+            }.isSuccess
         }
     }
 
@@ -462,6 +482,7 @@ class MemoryExtractor(
             raw: String,
             conversationId: String,
             sourceMessageIds: List<String>,
+            requireCandidatesArray: Boolean = false,
         ): List<ParsedMemoryCandidate> {
             val cleaned = raw.trim()
                 .removePrefix("```json")
@@ -474,9 +495,12 @@ class MemoryExtractor(
                     if (start >= 0 && end > start) text.substring(start, end + 1) else text
                 }
             val root = json.parseToJsonElement(cleaned).jsonObject
-            return root["candidates"]?.jsonArray.orEmpty().take(5).mapNotNull { item ->
+            val candidates = root["candidates"]?.jsonArray
+            require(!requireCandidatesArray || candidates != null) { "Missing memory candidates array" }
+            return candidates.orEmpty().take(5).mapNotNull { item ->
                 val obj = item.jsonObject
                 val content = obj["content"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                require(!requireCandidatesArray || content.isNotBlank()) { "Memory candidate is missing content" }
                 if (content.isBlank()) return@mapNotNull null
                 val expiresInDays = obj["expires_in_days"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
                 val scopeValue = obj["scope"]?.jsonPrimitive?.contentOrNull

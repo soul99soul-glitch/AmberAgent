@@ -423,6 +423,7 @@ class DefaultRunKernel(
                     events = session.toolLifecycleEvents,
                     durablePath = durablePath,
                     firstTurnUserId = firstTurnUserId,
+                    budgetOwnerId = session.screenRunId ?: runId,
                 )
                 val transformRoundUpdate: suspend (GenerationUpdate) -> GenerationChunk.Messages = { update ->
                     messages = update.messages.transforms(

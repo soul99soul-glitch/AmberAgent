@@ -73,4 +73,5 @@ class GenerationRoundRequest(
     val durablePath: Boolean = false,
     /** First user input belonging to this run, followed by any live steer inputs. */
     val firstTurnUserId: Uuid? = messages.lastOrNull { it.role == MessageRole.USER }?.id,
+    val budgetOwnerId: String? = runId,
 )

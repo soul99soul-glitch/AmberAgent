@@ -13,6 +13,8 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.finishReasoning
 import app.amber.core.ai.tools.LocalTools
 import app.amber.core.automation.ScreenCaptureManager
+import app.amber.core.context.ConversationContextEngine
+import app.amber.core.context.TokenBudgetFitter
 import app.amber.core.memory.extraction.MemoryExtractor
 import app.amber.core.model.AMBER_AGENT_ID
 import app.amber.core.model.Conversation
@@ -67,6 +69,7 @@ class ChatRunHooksFactory(
     private val screenCaptureManager: ScreenCaptureManager,
     private val aiAuxiliaryGenerator: AiAuxiliaryGenerator,
     private val memoryExtractor: MemoryExtractor,
+    private val contextEngine: ConversationContextEngine,
     private val agentEventStore: app.amber.core.agent.runtime.AgentEventStore? = null,
     private val runTerminalStore: RunTerminalStore? = null,
     private val runRecovery: RunRecoveryService? = null,
@@ -439,6 +442,26 @@ class ChatRunHooksFactory(
                                 generateRecap(conversationId, force = false)
                             }
                         }
+                        if (completed && runReply?.getTools().orEmpty().none { !it.isExecuted }) {
+                            val budgetOwner = managedTask?.taskId ?: runId
+                            val receipt = TokenBudgetFitter.receipts.value.firstOrNull { it.runId == budgetOwner }
+                            contextEngine.scheduleArchive(
+                                conversationId = conversationId,
+                                settings = turnSettings,
+                                archiveContext = restoreWriteContext(generationRestoreEpoch),
+                                loadConversation = { conversationStore.loadFullConversationForGeneration(conversationId) },
+                                extractMemories = { source -> memoryExtractor.extractBeforeArchive(conversationId, source) },
+                                activeTaskAnchors = {
+                                    localAsyncTaskCoordinator?.otherActiveTaskAnchors(conversationId, budgetOwner).orEmpty()
+                                },
+                                taskContext = {
+                                    val tasks = localAsyncTaskCoordinator
+                                        ?.activeBackgroundScreenSummaries(conversationId, budgetOwner).orEmpty().take(8)
+                                    formatBackgroundScreenStatusContext(tasks).orEmpty() to tasks.mapTo(HashSet()) { it.taskId }
+                                },
+                                requestOverheadTokens = receipt?.let { it.promptOverheadTokens + it.toolSchemaTokens } ?: 0,
+                            )
+                        }
                         if (!finalConversation.hasPendingOrUnexecutedTools()) {
                             appScope.launch(Dispatchers.IO + restoreWriteContext(generationRestoreEpoch)) {
                                 memoryExtractor.extractAfterConversation(
@@ -492,15 +515,6 @@ class ChatRunHooksFactory(
     private fun surfaceGenerationFailure(conversationId: Uuid, cause: Throwable) {
         if (cause is CancellationException) return
         val (errorTitle, surfacedError) = when (cause) {
-            is app.amber.core.context.ContextCompactionFailedException -> {
-                val hint = context.getString(
-                    R.string.error_auto_compact_failed_hint,
-                    cause.phase,
-                    cause.compactionReason,
-                )
-                context.getString(R.string.error_title_compress_conversation) to RuntimeException(hint, cause)
-            }
-
             // P1-04: the final token fit could not satisfy the hard budget
             // even after trimming — the request was never sent.
             is app.amber.core.context.ContextTooLargeException ->

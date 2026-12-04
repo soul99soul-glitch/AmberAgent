@@ -21,6 +21,20 @@ class MemoryExtractionReconcileTest {
     private val json = Json
 
     @Test
+    fun `an archive extraction must return a candidates array even when it is empty`() {
+        for (invalid in listOf("{}", """{"candidates":[{}]}""")) {
+            assertTrue(runCatching {
+                MemoryExtractor.parseCandidates(json, invalid, "conv-1", listOf("old-source"), requireCandidatesArray = true)
+            }.isFailure)
+        }
+        assertTrue(
+            MemoryExtractor.parseCandidates(
+                json, """{"candidates": []}""", "conv-1", listOf("old-source"), requireCandidatesArray = true,
+            ).isEmpty()
+        )
+    }
+
+    @Test
     fun `update action parses update memory id`() {
         val parsed = MemoryExtractor.parseCandidates(
             json = json,

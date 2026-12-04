@@ -390,6 +390,8 @@ class ChatService(
             }
             throw IllegalStateException(reason)
         }
+    }.onFailure { error ->
+        if (error is CancellationException) throw error
     }
 
     override fun updateConversation(conversationId: Uuid, conversation: Conversation, checkDeletedFiles: Boolean) =

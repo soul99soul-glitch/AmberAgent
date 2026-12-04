@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -34,6 +35,7 @@ internal object CompactSummaryPayloads {
     private val json = Json { ignoreUnknownKeys = true }
     private val whitespace = Regex("\\s+")
     private val sentenceEnd = Regex("""[。！？.!?]+""")
+    private val archiveReference = Regex("""\[(message|task):([^\]\s]+)]""")
     private val legacyKeys = listOf(
         "goals",
         "facts",
@@ -54,6 +56,41 @@ internal object CompactSummaryPayloads {
         "source_message_ids",
         "created_at",
     )
+
+    fun markBackgroundArchive(summary: String): String {
+        val payload = json.parseToJsonElement(summary).jsonObject
+        return JsonObject(payload + ("background_archive" to JsonPrimitive(true))).toString()
+    }
+
+    fun isBackgroundArchive(summary: String): Boolean =
+        runCatching {
+            (json.parseToJsonElement(summary).jsonObject["background_archive"] as? JsonPrimitive)?.booleanOrNull == true
+        }.getOrDefault(false)
+
+    fun hasArchiveHandoff(summary: String, messageIds: Set<String>, taskIds: Set<String>): Boolean {
+        val located = locateJsonObject(cleanRaw(summary)) ?: return false
+        val payload = runCatching { json.parseToJsonElement(located.jsonText).jsonObject }.getOrNull() ?: return false
+        val handoff = payload.stringValue("handoff_markdown").orEmpty()
+        if (sentenceCount(payload.stringValue("timeline_summary").orEmpty()) < 4) return false
+        val lines = handoff.lines().map { it.trim() }
+        return listOf("Open Commitments", "Decisions Awaiting Confirmation", "Active Tasks").all { section ->
+            val heading = lines.indexOfFirst { it.startsWith("#") && it.trimStart('#').trim().equals(section, ignoreCase = true) }
+            val items = if (heading < 0) emptyList() else lines.drop(heading + 1)
+                .takeWhile { !it.startsWith("#") }.filter { it.isNotBlank() }
+            items == listOf("None.") || items.isNotEmpty() && items.all { item ->
+                val references = archiveReference.findAll(item).toList()
+                references.isNotEmpty() && references.all {
+                    val (kind, id) = it.destructured
+                    id in (if (kind == "message") messageIds else taskIds)
+                }
+            }
+        }
+    }
+
+    fun archiveTaskReferences(summary: String): Sequence<String> =
+        archiveReference.findAll(parse(summary)?.handoffMarkdown.orEmpty())
+            .filter { it.groupValues[1] == "task" }
+            .map { it.groupValues[2] }
 
     fun remapCoveredCompactIds(summary: String, idMapping: Map<String, String>): String {
         if (idMapping.isEmpty()) return summary
@@ -304,7 +341,9 @@ internal object CompactSummaryPayloads {
         val mustNotLose = payload?.mustNotLose.orEmpty()
         return buildString {
             appendLine("[Conversation compact handoff: $id]")
-            appendLine("Source message ids: ${sourceMessageIds.joinToString(", ")}")
+            append("Source message ids: ${sourceMessageIds.takeLast(12).joinToString(", ")}")
+            if (sourceMessageIds.size > 12) append(" (full range available by compact id)")
+            appendLine()
             if (covered.isNotEmpty()) {
                 appendLine("Covered compact ids: ${covered.joinToString(", ")}")
             }

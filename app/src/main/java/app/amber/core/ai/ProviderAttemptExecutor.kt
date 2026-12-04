@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
+import kotlin.uuid.Uuid
 
 private const val TAG = "GenerationRoundEngine"
 private const val PERF_TAG = "AmberChatPerf"
@@ -45,6 +46,8 @@ internal class ProviderAttemptExecutor(
     private val events: AgentEventWriter?,
     private val durablePath: Boolean,
     private val perfEnabled: Boolean,
+    private val currentUserId: Uuid? = null,
+    private val budgetOwnerId: String? = runId,
     private val withReplyContext: suspend (List<UIMessage>) -> List<UIMessage> = { it },
 ) {
     private var nextAttempt = 0
@@ -119,6 +122,11 @@ internal class ProviderAttemptExecutor(
             maxTokens = params.maxTokens,
             json = json,
             conversationId = conversationId,
+            runId = budgetOwnerId,
+            currentUserId = currentUserId,
+            promptOverheadTokens = TokenBudgetFitter.estimateTokens(
+                listOf(UIMessage(role = app.amber.ai.core.MessageRole.SYSTEM, parts = systemParts)), provider,
+            ),
         )
         if (perfEnabled) {
             Log.d(PERF_TAG, "round.fit.$transport step=$stepIndex attempt=$attempt elapsedMs=${(System.nanoTime() - startedAt) / 1_000_000.0}")

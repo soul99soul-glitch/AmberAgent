@@ -2,14 +2,21 @@ package app.amber.core.context
 
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
+import app.amber.ai.provider.Model
+import app.amber.ai.registry.ModelRegistry
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVirtualScreenHandoffTrigger
+import app.amber.ai.ui.isVoiceDelegationTrigger
 import app.amber.ai.ui.limitContext
 import app.amber.core.model.MessageNode
 import app.amber.core.utils.JsonInstant
 import app.amber.core.utils.maskSensitiveJson
+import kotlin.uuid.Uuid
 
 object ConversationContextPlanner {
     private const val DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
+    private const val ARCHIVE_BATCH_MESSAGES = 24
 
     fun estimateTokens(messages: List<UIMessage>): Int {
         val chars = messages.sumOf { message ->
@@ -22,18 +29,27 @@ object ConversationContextPlanner {
         return modelContextWindowTokens?.takeIf { it > 0 } ?: DEFAULT_CONTEXT_WINDOW_TOKENS
     }
 
+    fun resolveContextWindow(model: Model?): Int = estimateContextWindow(
+        model?.contextWindowTokens?.takeIf { it > 0 }
+            ?: model?.let { ModelRegistry.MODEL_CONTEXT_WINDOW.getData(it.modelId) }
+    )
+
     fun planCompaction(
         nodes: List<MessageNode>,
         activeCompacts: List<ConversationCompact>,
         policy: CompactPolicy,
         modelContextWindowTokens: Int?,
         extraTokenEstimate: Int = 0,
+        pressureMessages: List<UIMessage>? = null,
+        completeTurnsOnly: Boolean = false,
+        activeTaskAnchors: Set<Uuid> = emptySet(),
     ): CompactPlan {
         if (!policy.enabled || nodes.isEmpty()) {
             return skipped("disabled", nodes, modelContextWindowTokens)
         }
         val messages = nodes.map { it.currentMessage }
-        val estimatedTokens = estimateTokens(messages) + extraTokenEstimate.coerceAtLeast(0)
+        val pressure = pressureMessages ?: prepareMessages(messages, activeCompacts, policy, contextMessageSize = 0)
+        val estimatedTokens = estimateTokens(pressure) + extraTokenEstimate.coerceAtLeast(0)
         val contextWindow = estimateContextWindow(modelContextWindowTokens)
         val ratio = estimatedTokens.toFloat() / contextWindow.toFloat()
         if (ratio < policy.precompactRatio) {
@@ -41,7 +57,14 @@ object ConversationContextPlanner {
         }
 
         val keepCount = (policy.keepRecentTurns * 2).coerceAtLeast(2)
-        val sourceEnd = (nodes.lastIndex - keepCount).coerceAtMost(nodes.lastIndex)
+        val sourceEnd = if (completeTurnsOnly) {
+            val turnStarts = nodes.indices.filter { messages[it].isArchiveTurnStart() }
+            val recentStart = turnStarts.getOrNull(turnStarts.size - policy.keepRecentTurns.coerceAtLeast(1)) ?: 0
+            val activeStart = nodes.indexOfFirst { it.id in activeTaskAnchors }.takeIf { it >= 0 } ?: recentStart
+            minOf(recentStart, activeStart) - 1
+        } else {
+            nodes.lastIndex - keepCount
+        }
         if (sourceEnd < 1) {
             return CompactPlan(false, "not_enough_history", estimatedTokens, contextWindow, 0, -1, emptyList())
         }
@@ -62,6 +85,24 @@ object ConversationContextPlanner {
 
         var start = (latestCoveredEnd + 1).coerceAtLeast(0)
         var end = sourceEnd
+        if (completeTurnsOnly) {
+            val pending = nodes.subList(start, end + 1).indexOfFirst { node ->
+                node.currentMessage.getTools().any { !it.isExecuted }
+            }
+            if (pending >= 0) {
+                val pendingTurnStart = (start..start + pending).lastOrNull {
+                    messages[it].isArchiveTurnStart()
+                } ?: start
+                end = pendingTurnStart - 1
+            }
+            // Archive bounded batches, with one whole turn as the fallback for a long tool loop.
+            val boundaries = (start + 1..end + 1).filter {
+                messages[it].isArchiveTurnStart()
+            }
+            val batchBoundary = boundaries.lastOrNull { it - start <= ARCHIVE_BATCH_MESSAGES }
+                ?: boundaries.firstOrNull()
+            if (batchBoundary != null) end = batchBoundary - 1
+        }
         while (start <= end && nodes[start].currentMessage.role == MessageRole.ASSISTANT &&
             nodes[start].currentMessage.getTools().any { it.isExecuted }
         ) {
@@ -84,6 +125,10 @@ object ConversationContextPlanner {
             sourceMessageIds = nodes.subList(start, end + 1).map { it.currentMessage.id.toString() },
         )
     }
+
+    private fun UIMessage.isArchiveTurnStart(): Boolean =
+        role == MessageRole.USER && !isEphemeralInterjectionMessage &&
+            !isVirtualScreenHandoffTrigger && !isVoiceDelegationTrigger
 
     fun planForceCompaction(
         nodes: List<MessageNode>,
@@ -147,27 +192,27 @@ object ConversationContextPlanner {
         activeCompacts: List<ConversationCompact>,
         policy: CompactPolicy,
         contextMessageSize: Int,
+        existingMessageIds: Set<String> = messages.mapTo(HashSet()) { it.id.toString() },
+        currentUserId: Uuid? = null,
     ): List<UIMessage> {
-        if (!policy.enabled || activeCompacts.isEmpty()) {
-            return messages.limitContext(contextMessageSize)
-        }
-        val existingMessageIds = messages.map { it.id.toString() }.toSet()
-        val completedCompacts = CompactSummaryPayloads.validCompletedCompacts(activeCompacts, existingMessageIds)
-        if (completedCompacts.isEmpty()) return messages.limitContext(contextMessageSize)
-
-        val compactSummaryMessages = CompactSummaryPayloads
-            .selectCompactsForInjection(activeCompacts, existingMessageIds)
-            .map { compact ->
-                UIMessage.system(CompactSummaryPayloads.injectionText(compact))
-            }
-        val coveredMessageIds = completedCompacts.flatMap { it.sourceMessageIds }.toSet()
-        val recentMessages = messages.filter { it.id.toString() !in coveredMessageIds }
-        val keepLimit = if (contextMessageSize > 0) {
-            contextMessageSize
+        val completedCompacts = if (policy.enabled) {
+            CompactSummaryPayloads.validCompletedCompacts(activeCompacts, existingMessageIds)
         } else {
-            (policy.keepRecentTurns * 2).coerceAtLeast(12)
+            emptyList()
         }
-        return compactSummaryMessages + recentMessages.limitContext(keepLimit)
+        val summaries = CompactSummaryPayloads
+            .selectCompactsForInjection(completedCompacts, existingMessageIds)
+            .map { UIMessage.system(CompactSummaryPayloads.injectionText(it)) }
+        val coveredIds = completedCompacts.flatMapTo(HashSet()) { it.sourceMessageIds }
+        val recent = messages.filterNot { it.id.toString() in coveredIds }
+        if (contextMessageSize <= 0 || recent.size <= contextMessageSize) return summaries + recent
+        if (currentUserId == null) return summaries + recent.limitContext(contextMessageSize)
+
+        val start = recent.size - contextMessageSize
+        val current = recent.indexOfFirst { it.id == currentUserId }.takeIf { it >= 0 } ?: start
+        val boundary = (minOf(start, current) downTo 0)
+            .firstOrNull { recent[it].role == MessageRole.USER } ?: 0
+        return summaries + recent.drop(boundary)
     }
 
     fun fitMessagesToTokenBudget(

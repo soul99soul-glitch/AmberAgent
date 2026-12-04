@@ -2,19 +2,33 @@ package app.amber.core.context
 
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessage
+import app.amber.feature.task.AgentTaskSnapshot
 import app.amber.feature.task.AgentTaskStore
+import app.amber.feature.task.running
 import app.amber.feature.tools.ToolRegistry
 
 class AgentCapabilitySnapshotBuilder(
     private val agentTaskStore: AgentTaskStore? = null,
 ) {
-    suspend fun build(tools: List<Tool>, maxChars: Int = DEFAULT_MAX_CHARS): UIMessage {
-        return build(tools = tools, tasks = agentTaskStore?.list().orEmpty(), maxChars = maxChars)
-    }
+    internal fun activeTasks(conversationId: String): List<AgentTaskSnapshot> =
+        agentTaskStore?.tasksFlow?.value.orEmpty()
+            .asSequence()
+            .filter { task ->
+                task.sourceConversationId == conversationId && task.type != "generation" && task.status.running
+            }
+            .take(8)
+            .toList()
+
+    internal fun taskContext(tasks: List<AgentTaskSnapshot>): String =
+        tasks.take(8).joinToString("\n") { task ->
+            val retry = if (task.retryPolicy.retryable) " · retryable" else ""
+            val output = if (task.outputRef?.exists == true) " · output readable" else ""
+            "- ${task.taskId} · ${task.type} · ${task.status.name.lowercase()} · ${task.recoveryState.name.lowercase()}$retry$output · ${task.title.take(80)}"
+        }
 
     internal fun build(
         tools: List<Tool>,
-        tasks: List<app.amber.feature.task.AgentTaskSnapshot>,
+        tasks: List<AgentTaskSnapshot>,
         maxChars: Int = DEFAULT_MAX_CHARS,
     ): UIMessage {
         val metadata = runCatching { ToolRegistry.from(tools).metadata }.getOrDefault(emptyList())
@@ -30,13 +44,7 @@ class AgentCapabilitySnapshotBuilder(
             .take(24)
             .joinToString(", ") { "${it.name}:${it.risk.name.lowercase()}" }
             .ifBlank { "No mutating or sensitive tools in this run." }
-        val taskSummary = tasks.take(8).joinToString("\n") { task ->
-            val retry = if (task.retryPolicy.retryable) " · retryable" else ""
-            val output = if (task.outputRef?.exists == true) " · output readable" else ""
-            "- ${task.taskId} · ${task.type} · ${task.status.name.lowercase()} · ${task.recoveryState.name.lowercase()}$retry$output · ${task.title.take(80)}"
-        }.ifBlank {
-            "- No known background tasks."
-        }
+        val taskSummary = taskContext(tasks).ifBlank { "- No known background tasks." }
         val screenAutomationGuidance = if (metadata.any { it.name == "screen_run_goal" }) {
             """
 

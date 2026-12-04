@@ -37,6 +37,17 @@ class ConversationContextRepository(
         insertCompactInternal(compact)
     }
 
+    internal suspend fun insertArchiveIfCurrent(
+        compact: ConversationCompact,
+        previousCompacts: List<ConversationCompact>,
+        sourceStillCurrent: suspend () -> Boolean,
+    ): Boolean = withDurableWrite {
+        val id = Uuid.parse(compact.conversationId)
+        if (!sourceStillCurrent() || getCompacts(id) != previousCompacts) return@withDurableWrite false
+        insertCompactInternal(compact)
+        true
+    }
+
     suspend fun copyValidCompactsToConversation(
         sourceConversationId: Uuid,
         targetConversation: Conversation,
@@ -86,6 +97,12 @@ class ConversationContextRepository(
             insertEventInternal(conversationId, eventType, summaryId, message)
         }
 
+    internal suspend fun hasArchiveMemoryCheckpoint(id: String): Boolean = eventDAO.existsById(id)
+
+    internal suspend fun recordArchiveMemoryCheckpoint(conversationId: Uuid, id: String) = withDurableWrite {
+        insertEventInternal(conversationId, "archive_memory_extracted", null, "", eventId = id)
+    }
+
     private suspend fun insertCompactInternal(compact: ConversationCompact) {
         compactDAO.insert(compact.toEntity())
     }
@@ -95,10 +112,11 @@ class ConversationContextRepository(
         eventType: String,
         summaryId: String?,
         message: String,
+        eventId: String = Uuid.random().toString(),
     ) {
         eventDAO.insert(
             ConversationContextEventEntity(
-                id = Uuid.random().toString(),
+                id = eventId,
                 conversationId = conversationId.toString(),
                 eventType = eventType,
                 summaryId = summaryId,

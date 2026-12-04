@@ -66,7 +66,7 @@ fun Settings.toMemoryRecallSettings() = MemoryRecallSettings(
     recall = agentRuntime.memoryRecall,
 )
 
-/** Auto-compaction uses the current run model; manual callers can select their task model. */
+/** Prefer an explicitly supplied model, otherwise resolve the configured compression task model. */
 fun Settings.toContextGenerationSettings(model: Model? = null): ContextGenerationSettings {
     val compressionModel = model ?: resolveTaskChatModel(compressModelId)
     return ContextGenerationSettings(

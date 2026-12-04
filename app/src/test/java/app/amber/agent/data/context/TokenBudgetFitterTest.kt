@@ -9,6 +9,7 @@ import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.context.ContextTooLargeException
+import app.amber.core.context.ConversationContextPlanner
 import app.amber.core.context.TokenBudgetFitter
 import app.amber.core.context.TokenFitProvenance
 import kotlinx.serialization.json.buildJsonObject
@@ -68,6 +69,18 @@ class TokenBudgetFitterTest {
     }
 
     @Test
+    fun explicitWindowOverridesRegistryAndUnknownModelsUseSharedDefault() {
+        val registered = Model(modelId = "gpt-4.1", displayName = "Known")
+        assertEquals(1_000_000, ConversationContextPlanner.resolveContextWindow(registered))
+        assertEquals(995_904, TokenBudgetFitter.hardBudgetTokens(registered, null))
+
+        val override = registered.copy(contextWindowTokens = 32_000)
+        assertEquals(32_000, ConversationContextPlanner.resolveContextWindow(override))
+        assertEquals(27_904, TokenBudgetFitter.hardBudgetTokens(override, null))
+        assertEquals(128_000, ConversationContextPlanner.resolveContextWindow(registered.copy(modelId = "local_untitled")))
+    }
+
+    @Test
     fun ocrExpandedRequestOverBudgetTrimsHistoryAndKeepsCurrentUser() {
         // Simulates: history + system below budget before injection, then the
         // current user message is expanded by the OCR transformer → total over
@@ -102,6 +115,22 @@ class TokenBudgetFitterTest {
         )
         assertTrue(result.receipt.estimatedBefore > result.receipt.estimatedAfter)
         assertTrue(result.receipt.estimatedAfter <= result.receipt.budgetTokens)
+    }
+
+    @Test
+    fun anchoredFitTrimsOldToolTurnsAsAUnitAndKeepsTheActiveContinuation() {
+        val current = user("Current request")
+        val activeTool = toolResultMessage("active")
+        val result = TokenBudgetFitter.fit(
+            messages = listOf(
+                user("Old task " + "x".repeat(16_000)), toolResultMessage("old"), current, activeTool,
+                user("Continue the current task"),
+            ),
+            tools = emptyList(), model = model, provider = ProviderSetting.OpenAI(), maxTokens = null,
+            json = json, currentUserId = current.id,
+        )
+        assertEquals(current.id, result.messages.first().id)
+        assertEquals(listOf("active"), result.messages.flatMap { it.getTools() }.map { it.toolCallId })
     }
 
     @Test

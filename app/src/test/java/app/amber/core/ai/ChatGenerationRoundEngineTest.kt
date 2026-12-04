@@ -29,7 +29,13 @@ import app.amber.core.ai.transformers.MessageTransformer
 import app.amber.core.ai.transformers.OcrTransformer
 import app.amber.feature.chat.api.ChatEventPayload
 import app.amber.feature.runtime.sha256Hex
+import app.amber.feature.task.AgentTaskSnapshot
+import app.amber.feature.task.AgentTaskStatus
+import app.amber.feature.task.AgentTaskStore
 import app.amber.core.context.AgentCapabilitySnapshotBuilder
+import app.amber.core.context.CompactLifecycleStatus
+import app.amber.core.context.CompactSummaryPayloads
+import app.amber.core.context.ConversationCompact
 import app.amber.core.context.ConversationContextEngine
 import app.amber.core.context.ConversationContextRepository
 import app.amber.core.infra.AppScope
@@ -42,6 +48,7 @@ import app.amber.core.settings.AgentRuntimeSetting
 import app.amber.core.settings.ContextCompactionSetting
 import app.amber.core.settings.GenerativeUiSetting
 import app.amber.core.settings.Settings
+import app.amber.core.settings.toCompactPolicy
 import app.amber.core.settings.ModelGroupSessionDefault
 import app.amber.feature.prompts.AgentSoulStore
 import app.amber.feature.prompts.AgentPromptConfigRepository
@@ -49,6 +56,16 @@ import app.amber.feature.runtime.DurableRuntimeTestBase
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.coroutines.flow.Flow
@@ -56,12 +73,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.koin.core.context.startKoin
@@ -98,6 +118,7 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
         data class Attempt(
             val chunks: List<MessageChunk>,
             val errorAfterChunks: Throwable? = null,
+            val beforeChunks: suspend () -> Unit = {},
         )
 
         val received = mutableListOf<List<UIMessage>>()
@@ -115,6 +136,7 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             received += messages
             receivedParams += params
             val attempt = attempts.getOrNull(call++) ?: error("no script for wire attempt $call")
+            attempt.beforeChunks()
             attempt.errorAfterChunks?.let { throw it }
             return attempt.chunks.single()
         }
@@ -128,6 +150,7 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             received += messages
             receivedParams += params
             val attempt = attempts.getOrNull(call++) ?: error("no script for wire attempt $call")
+            attempt.beforeChunks()
             attempt.chunks.forEach { emit(it) }
             attempt.errorAfterChunks?.let { throw it }
         }
@@ -178,6 +201,7 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
         gateway: ScriptedGateway,
         providerCatalog: ProviderCatalog = providerCatalog(gateway),
         agentSoulStore: AgentSoulStore? = null,
+        contextEngine: ConversationContextEngine = contextEngine(providerCatalog),
     ): ChatGenerationRoundEngine {
         val conversationRepo = conversationRepository()
         val memoryRepo = MemoryRepository(
@@ -185,19 +209,6 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             candidateDAO = database.memoryCandidateDao(),
             eventDAO = database.memoryEventDao(),
             appDatabase = database,
-        )
-        val contextEngine = ConversationContextEngine(
-            providerCatalog = providerCatalog,
-            json = json,
-            contextRepository = ConversationContextRepository(
-                compactDAO = database.conversationCompactDao(),
-                eventDAO = database.conversationContextEventDao(),
-                conversationRepository = conversationRepo,
-            ),
-            appScope = AppScope(),
-            capabilitySnapshotBuilder = AgentCapabilitySnapshotBuilder(),
-            promptConfigRepository = AgentPromptConfigRepository(context),
-            context = context,
         )
         return ChatGenerationRoundEngine(
             context = context,
@@ -210,6 +221,27 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             agentSoulStore = agentSoulStore,
         )
     }
+
+    private fun contextRepository() = ConversationContextRepository(
+        compactDAO = database.conversationCompactDao(),
+        eventDAO = database.conversationContextEventDao(),
+        conversationRepository = conversationRepository(),
+    )
+
+    private fun contextEngine(
+        catalog: ProviderCatalog,
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        taskStore: AgentTaskStore? = null,
+    ) = ConversationContextEngine(
+        providerCatalog = catalog,
+        json = json,
+        contextRepository = contextRepository(),
+        appScope = AppScope(),
+        capabilitySnapshotBuilder = AgentCapabilitySnapshotBuilder(taskStore),
+        promptConfigRepository = AgentPromptConfigRepository(context),
+        context = context,
+        ioDispatcher = dispatcher,
+    )
 
     private suspend fun request(
         model: Model,
@@ -244,6 +276,242 @@ class ChatGenerationRoundEngineTest : DurableRuntimeTestBase() {
             firstTurnUserId = firstTurnUserId,
         )
     }
+
+    @Test
+    fun `long screen history stays off the wire and current tool pairs keep only the latest frame`() = runBlocking {
+        val oldUser = UIMessage.user("Older task")
+        val oldScreen = UIMessage.assistant("PRIVATE PROCESS " + "x".repeat(240_000))
+            .copy(virtualScreenRunId = "old-screen-task")
+        val oldAnswer = "Old confirmed result " + "r".repeat(2_000) + " with its final detail."
+        val finishedScreen = UIMessage.assistant(oldAnswer)
+            .copy(virtualScreenRunId = "old-screen-task", virtualScreenResult = true)
+        val oldTool = screenResult("old-tool-frame")
+        val userImage = "https://example.com/user-upload.jpg"
+        val current = UIMessage.user("Continue from the current observation").let {
+            it.copy(parts = it.parts + UIMessagePart.Image(userImage))
+        }
+        val screen = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(screenResult("current-old-frame"), screenResult("current-latest-frame")),
+        )
+        val messages = listOf(
+            oldUser, oldScreen, finishedScreen, screen.copy(parts = listOf(oldTool)), current, screen.copy(id = Uuid.random()),
+            UIMessage.user("Compare this with my upload"),
+        )
+        val model = visionModel().copy(contextWindowTokens = 12_000)
+        val gateway = ScriptedGateway(listOf(ScriptedGateway.Attempt(listOf(completeChunk("Ready")))))
+        val configured = archiveSettings(model)
+        val conversation = conversationFor(messages)
+        val tasks = AgentTaskStore(context, json)
+        val active = AgentTaskSnapshot(
+            taskId = "active-screen", type = "terminal", title = "Running in background",
+            sourceConversationId = conversation.id.toString(), status = AgentTaskStatus.RUNNING, createdAtMs = 1L,
+        )
+        tasks.upsert(active)
+        tasks.upsert(active.copy(taskId = "other-conversation", sourceConversationId = Uuid.random().toString()))
+        val engine = engine(gateway, contextEngine = contextEngine(providerCatalog(gateway), taskStore = tasks))
+        engine.generateRound(request(model, configured, messages, conversation, stream = false, firstTurnUserId = current.id)) {}
+
+        val sent = gateway.received.single()
+        assertTrue(sent.any { "active-screen" in it.toText() })
+        assertFalse(sent.any { "other-conversation" in it.toText() })
+        assertFalse(sent.any { "PRIVATE PROCESS" in it.toText() })
+        assertTrue(sent.any { oldAnswer in it.toText() })
+        assertTrue(sent.any { "Source message:" in it.toText() })
+        assertFalse(sent.any { message -> message.getTools().any { it.toolCallId == oldTool.toolCallId } })
+        assertEquals(2, sent.flatMap { it.getTools() }.count { it.isExecuted })
+        val frames = sent.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>()
+        assertEquals(listOf(userImage, "https://example.com/current-latest-frame.jpg"), frames.map { it.url })
+        assertTrue(sent.any { it.id == current.id })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `archive and manual compaction share their respective deadlines with chat unblocked`() = runBlocking {
+        val clock = TestCoroutineScheduler()
+        val archiveCalls = ScriptedGateway(
+            listOf(
+                ScriptedGateway.Attempt(listOf(completeChunk("Incomplete")), beforeChunks = { delay(30_000) }),
+                ScriptedGateway.Attempt(emptyList(), beforeChunks = { awaitCancellation() }),
+                ScriptedGateway.Attempt(emptyList(), beforeChunks = { awaitCancellation() }),
+            )
+        )
+        val contextEngine = contextEngine(providerCatalog(archiveCalls), StandardTestDispatcher(clock))
+        val messages = archiveHistory()
+        val conversation = conversationFor(messages)
+        val previous = ConversationCompact(
+            id = "previous-ready",
+            conversationId = conversation.id.toString(),
+            summary = validHandoff("Previous durable commitment"),
+            level = 1,
+            sourceStartIndex = 0,
+            sourceEndIndex = 1,
+            sourceMessageIds = messages.take(2).map { it.id.toString() },
+            tokenEstimate = 120,
+            createdAt = 1,
+            updatedAt = 1,
+            status = "completed",
+        )
+        contextRepository().insertCompact(previous)
+        val model = visionModel().copy(contextWindowTokens = 12_000)
+        val configured = archiveSettings(model)
+        val job = requireNotNull(contextEngine.scheduleArchive(
+            conversation.id, configured, EmptyCoroutineContext, { conversation }, { true },
+        ))
+        waitForArchive(clock) { archiveCalls.received.size == 1 }
+        assertNull(contextEngine.scheduleArchive(
+            conversation.id, configured, EmptyCoroutineContext, { conversation }, { error("duplicate job") },
+        ))
+
+        val mainCalls = ScriptedGateway(listOf(ScriptedGateway.Attempt(listOf(completeChunk("Ready")))))
+        val followup = UIMessage.user("你还记得之前答应了什么吗？")
+        withTimeout(5_000) {
+            engine(mainCalls, contextEngine = contextEngine).generateRound(
+                request(model, configured, messages + followup, conversation, stream = false),
+            ) {}
+        }
+        assertTrue(mainCalls.received.single().any { "Previous durable commitment" in it.toText() })
+        assertTrue(contextEngine.compactLifecycleStates.value.isEmpty())
+
+        clock.advanceTimeBy(30_000)
+        waitForArchive(clock) { archiveCalls.received.size == 2 }
+        val manual = async(StandardTestDispatcher(clock)) {
+            contextEngine.compactConversation(
+                conversation = conversation,
+                settings = configured,
+                policy = configured.agentRuntime.contextCompaction.toCompactPolicy(),
+                force = true,
+            )
+        }
+        clock.runCurrent()
+        assertTrue(contextEngine.compactLifecycleStates.value.isEmpty())
+        clock.advanceTimeBy(14_999)
+        assertTrue(job.isActive)
+        clock.advanceTimeBy(1)
+        waitForArchive(clock) { job.isCompleted }
+        assertFalse(job.isCancelled)
+        waitForArchive(clock) { archiveCalls.received.size == 3 }
+        assertEquals(CompactLifecycleStatus.COMPACTING, contextEngine.compactLifecycleStates.value[conversation.id.toString()]?.status)
+        clock.advanceTimeBy(30_000)
+        waitForArchive(clock) { manual.isCompleted }
+        assertTrue(manual.await().error.orEmpty().contains("45 seconds"))
+        assertEquals(CompactLifecycleStatus.FAILED, contextEngine.compactLifecycleStates.value[conversation.id.toString()]?.status)
+        assertEquals(listOf(previous.id), contextRepository().getCompacts(conversation.id).map { it.id })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `archive requires memory extraction and skips its checkpoint on summary retry in a later turn`() = runBlocking {
+        val clock = TestCoroutineScheduler()
+        val messages = archiveHistory()
+        val calls = ScriptedGateway(
+            listOf(
+                ScriptedGateway.Attempt(listOf(completeChunk(validHandoff("Invented source")))),
+                ScriptedGateway.Attempt(listOf(completeChunk("Still incomplete"))),
+                ScriptedGateway.Attempt(listOf(completeChunk(validHandoff("Old commitment, source available", messages.first().id.toString())))),
+            )
+        )
+        val contextEngine = contextEngine(providerCatalog(calls), StandardTestDispatcher(clock))
+        val conversation = conversationFor(messages)
+        val model = visionModel().copy(contextWindowTokens = 12_000)
+        val configured = archiveSettings(model)
+        suspend fun archive(extract: suspend (List<UIMessage>) -> Boolean) {
+            val job = requireNotNull(contextEngine.scheduleArchive(
+                conversation.id, configured, EmptyCoroutineContext, { conversation }, extract,
+            ))
+            waitForArchive(clock) { job.isCompleted }
+        }
+
+        archive { false }
+        assertTrue(calls.received.isEmpty())
+        assertTrue(contextRepository().getCompacts(conversation.id).isEmpty())
+
+        var extractedIds = emptyList<Uuid>()
+        archive { batch -> extractedIds = batch.map { it.id }; true }
+        assertEquals(messages.dropLast(2).map { it.id }, extractedIds)
+        assertEquals(2, calls.received.size)
+        assertTrue(contextRepository().getCompacts(conversation.id).isEmpty())
+
+        archive { error("The same source has already been extracted") }
+        val ready = contextRepository().getCompacts(conversation.id).single()
+        assertEquals(extractedIds.map { it.toString() }, ready.sourceMessageIds)
+        assertTrue(CompactSummaryPayloads.isBackgroundArchive(ready.summary))
+        assertTrue(CompactSummaryPayloads.hasArchiveHandoff(ready.summary, ready.sourceMessageIds.toSet(), emptySet()))
+        assertTrue(contextEngine.compactLifecycleStates.value.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `archive does not resurrect a handoff invalidated while its successor streamed`() = runBlocking {
+        val clock = TestCoroutineScheduler()
+        val messages = archiveHistory()
+        val conversation = conversationFor(messages)
+        val repo = contextRepository()
+        val previousId = messages.first().id.toString()
+        repo.insertCompact(ConversationCompact(
+            id = "previous-invalidated", conversationId = conversation.id.toString(),
+            summary = validHandoff("Prior commitment", previousId), level = 1,
+            sourceStartIndex = 0, sourceEndIndex = 1, sourceMessageIds = messages.take(2).map { it.id.toString() },
+            tokenEstimate = 120, createdAt = 1, updatedAt = 1, status = "completed",
+        ))
+        val gateway = ScriptedGateway(listOf(ScriptedGateway.Attempt(
+            listOf(completeChunk(validHandoff("Carried prior commitment", previousId))),
+            beforeChunks = { repo.invalidateCompacts(conversation.id, "message_edited") },
+        )))
+        val engine = contextEngine(providerCatalog(gateway), StandardTestDispatcher(clock))
+        val job = requireNotNull(engine.scheduleArchive(
+            conversation.id, archiveSettings(visionModel().copy(contextWindowTokens = 12_000)),
+            EmptyCoroutineContext, { conversation }, { true },
+        ))
+        waitForArchive(clock) { job.isCompleted }
+        assertEquals(1, gateway.received.size)
+        assertTrue(repo.getCompacts(conversation.id).isEmpty())
+    }
+
+    private fun archiveSettings(model: Model): Settings {
+        val base = settings(model, providerSetting(model))
+        return base.copy(
+            chatModelId = model.id,
+            agentRuntime = base.agentRuntime.copy(
+                contextCompaction = ContextCompactionSetting(precompactRatio = 0.15f, keepRecentTurns = 1),
+            ),
+        )
+    }
+
+    private fun archiveHistory() = (1..4).flatMap { turn ->
+        listOf(UIMessage.user("Turn $turn " + "a".repeat(4_000)), UIMessage.assistant("Resolved point $turn"))
+    }
+
+    private fun validHandoff(commitment: String, sourceId: String = "source-example") = buildJsonObject {
+        put("schema_version", 2)
+        put("timeline_summary", "The request was recorded. The earlier options were considered. One decision is pending. The conversation can continue.")
+        put("handoff_markdown", """
+            ## Open Commitments
+            - $commitment [message:$sourceId]
+
+            ## Decisions Awaiting Confirmation
+            None.
+
+            ## Active Tasks
+            None.
+        """.trimIndent())
+    }.toString()
+
+    private suspend fun waitForArchive(clock: TestCoroutineScheduler, ready: () -> Boolean) {
+        withTimeout(5_000) {
+            while (!ready()) {
+                clock.runCurrent()
+                if (!ready()) delay(5)
+            }
+        }
+    }
+
+    private fun screenResult(id: String) = UIMessagePart.Tool(
+        toolCallId = id,
+        toolName = "screen_screenshot",
+        input = "{}",
+        output = listOf(UIMessagePart.Image("https://example.com/$id.jpg")),
+    )
 
     @Test
     fun `provider receives exactly the turn persona and retains execution rules`() = runBlocking {
