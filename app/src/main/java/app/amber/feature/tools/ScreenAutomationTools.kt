@@ -64,6 +64,13 @@ class ScreenAutomationTools(
     internal suspend fun captureVirtualFrame(session: app.amber.core.automation.display.PhoneDisplaySession) =
         scope.buildVirtualScreenshotProvider(session)("remote_virtual_screen")
 
+    internal fun isOperationActive(): Boolean = operations.isActive
+
+    internal fun hasJevPhoneConfiguration(): Boolean = scope.hasJevPhoneConfiguration()
+
+    internal suspend fun <T> tryWithScreenLock(block: suspend () -> T): Pair<Boolean, T?> =
+        operations.tryWithScreenLock(block)
+
     fun getTools(runId: String? = null): List<Tool> {
         return listOf(
             scope.screenStatusTool(runId),

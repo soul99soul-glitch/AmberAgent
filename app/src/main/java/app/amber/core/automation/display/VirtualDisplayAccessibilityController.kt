@@ -60,7 +60,7 @@ class VirtualDisplayAccessibilityController(
 
     override fun back(): Boolean = dispatchKeyPress(KeyEvent.KEYCODE_BACK)
 
-    fun pressEnter(): Boolean = dispatchKeyPress(KeyEvent.KEYCODE_ENTER)
+    override fun pressEnter(): Boolean = dispatchKeyPress(KeyEvent.KEYCODE_ENTER)
 
     private fun dispatchKeyPress(keyCode: Int): Boolean {
         val inject = keyInjector ?: return false

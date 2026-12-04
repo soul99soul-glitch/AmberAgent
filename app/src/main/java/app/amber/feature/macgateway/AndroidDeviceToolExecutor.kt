@@ -436,13 +436,62 @@ class AndroidDeviceToolExecutor(
             )
             DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> DeviceToolSpec(
                 name = tool,
-                description = "Open an allowlisted app or run a bounded automation goal in Android virtual display.",
+                description = "Control an allowlisted app in Android virtual display. Take a screenshot first (android_virtual_screen_screenshot or action=open), then operate step by step using tap/swipe/type/key with coordinates in the latest screenshot's pixel space (coordinateSpace width x height). Every control action returns a fresh screenshot and coordinateSpace.",
                 parameters = buildJsonObject {
                     put("type", "object")
                     put("properties", buildJsonObject {
-                        put("action", buildJsonObject { put("type", "string"); put("description", "status|open|run|stop") })
-                        put("appPackage", buildJsonObject { put("type", "string") })
-                        put("instruction", buildJsonObject { put("type", "string") })
+                        put("action", buildJsonObject {
+                            put("type", "string")
+                            put("description", "status|open|run|stop|tap|swipe|type|key")
+                        })
+                        put("appPackage", buildJsonObject {
+                            put("type", "string")
+                            put("description", "Allowlisted Android package name (for open/run).")
+                        })
+                        put("instruction", buildJsonObject {
+                            put("type", "string")
+                            put("description", "Bounded goal text (for action=run when Jev is enabled).")
+                        })
+                        put("runId", buildJsonObject {
+                            put("type", "string")
+                            put("description", "Optional active virtual screen runId.")
+                        })
+                        put("x", buildJsonObject {
+                            put("type", "number")
+                            put("description", "Tap X pixel in the latest screenshot coordinateSpace.")
+                        })
+                        put("y", buildJsonObject {
+                            put("type", "number")
+                            put("description", "Tap Y pixel in the latest screenshot coordinateSpace.")
+                        })
+                        put("x1", buildJsonObject {
+                            put("type", "number")
+                            put("description", "Swipe start X pixel.")
+                        })
+                        put("y1", buildJsonObject {
+                            put("type", "number")
+                            put("description", "Swipe start Y pixel.")
+                        })
+                        put("x2", buildJsonObject {
+                            put("type", "number")
+                            put("description", "Swipe end X pixel.")
+                        })
+                        put("y2", buildJsonObject {
+                            put("type", "number")
+                            put("description", "Swipe end Y pixel.")
+                        })
+                        put("durationMs", buildJsonObject {
+                            put("type", "integer")
+                            put("description", "Swipe duration in ms (optional, default 350, max 5000).")
+                        })
+                        put("text", buildJsonObject {
+                            put("type", "string")
+                            put("description", "Text to enter into the focused editable field (action=type).")
+                        })
+                        put("key", buildJsonObject {
+                            put("type", "string")
+                            put("description", "Key to press (action=key): back|home|enter.")
+                        })
                     })
                 },
             )
@@ -908,8 +957,23 @@ class SystemAndroidDeviceToolDelegate(
             is VirtualScreenRemoteResult.JsonOutcome -> {
                 val merged = if (outcome.screenshot != null) {
                     val shotJson = packageScreenshotPayload(outcome.screenshot, relayUploader)
+                    val shotWidth = (shotJson["width"] as? JsonPrimitive)?.intOrNull
+                    val shotHeight = (shotJson["height"] as? JsonPrimitive)?.intOrNull
                     buildJsonObject {
-                        outcome.payload.forEach { (k, v) -> put(k, v) }
+                        outcome.payload.forEach { (k, v) ->
+                            if (k != "coordinateSpace" || shotWidth == null || shotHeight == null) {
+                                put(k, v)
+                            }
+                        }
+                        if (shotWidth != null && shotHeight != null) {
+                            put(
+                                "coordinateSpace",
+                                buildJsonObject {
+                                    put("width", shotWidth)
+                                    put("height", shotHeight)
+                                },
+                            )
+                        }
                         put("screenshot", shotJson)
                     }
                 } else {
@@ -985,6 +1049,9 @@ class SystemAndroidDeviceToolDelegate(
 
         val width = scaled?.second ?: data.width
         val height = scaled?.third ?: data.height
+        if (width > 0 && height > 0) {
+            virtualScreenBridge()?.recordScreenshotSize(data.runId, width, height)
+        }
         val summary = buildString {
             append("Android 虚拟屏截图")
             data.packageName.takeIf { it.isNotBlank() }?.let { append("（").append(it).append("）") }

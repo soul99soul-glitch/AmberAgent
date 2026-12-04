@@ -38,6 +38,8 @@ interface AccessibilityController {
 
     fun home(): Boolean
 
+    fun pressEnter(): Boolean = false
+
     /**
      * Captures the current active accessibility window. Implementations may
      * return null when the service cannot safely read the active window.

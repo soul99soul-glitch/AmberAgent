@@ -33,6 +33,15 @@ internal class ScreenOperationOwner(
 
     val isActive: Boolean get() = screenOwner.isLocked
 
+    suspend fun <T> tryWithScreenLock(block: suspend () -> T): Pair<Boolean, T?> {
+        if (!screenOwner.tryLock()) return false to null
+        return try {
+            true to block()
+        } finally {
+            screenOwner.unlock()
+        }
+    }
+
     fun stop(runId: String) { stoppedRuns += runId }
 
     suspend fun trackScreenTool(
