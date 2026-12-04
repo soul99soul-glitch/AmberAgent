@@ -1153,7 +1153,9 @@ class MacGatewayRepository(
                 target.forget(source, auth)
                 throw auth
             } catch (missing: MacGatewayException.NotFound) {
-                pairingMutex.withLock { target.removeApprovalLocked(source, entry.item.id) }
+                if (missing.code == "approval_not_found") {
+                    pairingMutex.withLock { target.removeApprovalLocked(source, entry.item.id) }
+                }
                 throw missing
             }
             if (!response.isAwaitingOrSuspended) {

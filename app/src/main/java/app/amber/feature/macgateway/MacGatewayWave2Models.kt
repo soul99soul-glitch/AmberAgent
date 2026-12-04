@@ -175,14 +175,7 @@ data class ApprovalResolveResponse(
             "remote_l3_suspended",
             "remote_l3_approval_suspended",
             "remote_approval_suspended",
-        ) || (!resolved && normalizedStatus !in setOf(
-            CrossDeviceWave2Contract.STATUS_APPROVED,
-            CrossDeviceWave2Contract.STATUS_DENIED,
-            CrossDeviceWave2Contract.STATUS_REJECTED,
-            CrossDeviceWave2Contract.STATUS_ANSWERED,
-            CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED,
-            CrossDeviceWave2Contract.STATUS_EXPIRED,
-        ))
+        )
 
     val isDeniedOrRejected: Boolean
         get() = normalizedStatus in setOf(
@@ -348,6 +341,11 @@ data class ConversationHandoffItem(
     val createdAtMs: Long,
     val expiresAtMs: Long,
 ) {
+    fun returnDestination(localDeviceId: String?): kotlin.uuid.Uuid? {
+        if (!isReturnResult || localDeviceId.isNullOrBlank() || targetDeviceId != localDeviceId) return null
+        return targetConversationId?.let { runCatching { kotlin.uuid.Uuid.parse(it) }.getOrNull() }
+    }
+
     val isReturnResult: Boolean
         get() = kind.equals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, ignoreCase = true)
 

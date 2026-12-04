@@ -498,7 +498,7 @@ internal fun ChatPageScaffold(
     LaunchedEffect(context) {
         app.amber.feature.macgateway.HandoffOriginStore.load(context)
     }
-    var handoffDevicePickerChoices by remember {
+    var handoffDevicePickerChoices by remember(conversation.id) {
         mutableStateOf<List<app.amber.feature.macgateway.DeviceCapabilitiesSnapshot>?>(null)
     }
     var wave2OverlayBusy by remember { mutableStateOf(false) }
@@ -1167,16 +1167,15 @@ internal fun ChatPageScaffold(
     }
 
     // Phase 2 §1.3 #4: auto-materialize incoming `kind="return_result"` handoffs as `crossDeviceCard(kind="result")`
-    // directly into the original `targetConversationId` (falling back to the current open conversation if deleted).
-    LaunchedEffect(incomingReturnResultHandoffs, conversation.id) {
+    // only after resolving the original device and conversation.
+    LaunchedEffect(incomingReturnResultHandoffs) {
         if (incomingReturnResultHandoffs.isEmpty()) return@LaunchedEffect
         incomingReturnResultHandoffs.forEach { entry ->
             try {
                 val item = entry.item
                 val source = macGatewayRepository.slot(entry.slotRole)
-                val requestedConvId = item.targetConversationId?.let { runCatching { kotlin.uuid.Uuid.parse(it) }.getOrNull() }
-                val targetExists = requestedConvId != null && conversationStore.existsConversation(requestedConvId)
-                val destinationId = if (targetExists) requestedConvId!! else conversation.id
+                val destinationId = item.returnDestination(source.state.value.connection?.deviceId) ?: return@forEach
+                if (!conversationStore.existsConversation(destinationId)) return@forEach
                 val downloaded = item.resolvedMessages()
                     .flatMap { it.attachments }
                     .distinctBy { it.relayId }
@@ -1195,11 +1194,7 @@ internal fun ChatPageScaffold(
                 if (!persisted) return@forEach
                 macGatewayRepository.dismissHandoff(entry)
                 val sourceLabel = item.sourceLabel()
-                if (!targetExists && requestedConvId != null) {
-                    toaster.show("原会话已删除，已将来自 $sourceLabel 的结果放入当前对话")
-                } else {
-                    toaster.show("已收到来自 $sourceLabel 的处理结果")
-                }
+                toaster.show("已收到来自 $sourceLabel 的处理结果")
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -1663,8 +1658,8 @@ internal fun ChatPageScaffold(
                                 wave2OverlayBusy = true
                                 cloudScope.launch {
                                     try {
-                                        val source = vm.conversation.value
-                                        val card = crossDeviceTools.sendHandoff(
+                                        val source = conversation
+                                        val result = crossDeviceTools.sendHandoff(
                                             conversation = source,
                                             deviceId = origin.sourceDeviceId,
                                             targetDeviceName = origin.sourceDeviceName,
@@ -1677,7 +1672,12 @@ internal fun ChatPageScaffold(
                                                 kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
                                                 targetConversationId = origin.sourceConversationId,
                                             ),
-                                        ).filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
+                                        )
+                                        val card = result.filterIsInstance<UIMessagePart.CrossDeviceCard>().singleOrNull()
+                                        if (card == null) {
+                                            toaster.show("当前没有可带回的助手结果，或接力来源已失效。")
+                                            return@launch
+                                        }
                                         conversationStore.upsertCrossDeviceCard(source.id, card)
                                         app.amber.feature.macgateway.HandoffOriginStore.clear(context, source.id.toString())
                                         toaster.show("已将结果带回 ${origin.sourceDeviceName}")
@@ -2224,24 +2224,29 @@ internal fun ChatPageScaffold(
                                     cloudSlot.listPairedDeviceCapabilities(cloudGatewayState.generation)
                                 }.getOrDefault(cloudSlot.deviceToolLoopState.value.pairedDevices)
                                     .filter { it.live && it.deviceId != selfId }
+                                if (conversation.id != vm.conversation.value.id) return@launch
+                                if (peers.isEmpty()) {
+                                    toaster.show("当前没有可接力的在线设备")
+                                    return@launch
+                                }
                                 if (peers.size > 1) {
                                     handoffDevicePickerChoices = peers
                                     return@launch
                                 }
-                                val singleTarget = peers.singleOrNull()
-                                val source = vm.conversation.value
+                                val singleTarget = peers.single()
+                                val source = conversation
                                 val card = crossDeviceTools.sendHandoff(
                                     conversation = source,
-                                    deviceId = singleTarget?.deviceId,
-                                    targetDeviceName = singleTarget?.deviceName,
+                                    deviceId = singleTarget.deviceId,
+                                    targetDeviceName = singleTarget.deviceName,
                                     dialogueRole = dialogueRole,
                                     authorization = app.amber.feature.tools.CrossDeviceOutboundAuthorization.forUserHandoff(
                                         conversationId = source.id.toString(),
-                                        targetDeviceId = singleTarget?.deviceId,
+                                        targetDeviceId = singleTarget.deviceId,
                                     ),
                                 ).filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
                                 conversationStore.upsertCrossDeviceCard(source.id, card)
-                                val label = singleTarget?.deviceName?.takeIf { it.isNotBlank() } ?: "其他设备"
+                                val label = singleTarget.deviceName.ifBlank { "其他设备" }
                                 toaster.show("已发往$label，可在对方设备继续")
                             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                                 throw cancelled
@@ -2270,7 +2275,7 @@ internal fun ChatPageScaffold(
                                     handoffDevicePickerChoices = null
                                     cloudScope.launch {
                                         try {
-                                            val source = vm.conversation.value
+                                            val source = conversation
                                             val card = crossDeviceTools.sendHandoff(
                                                 conversation = source,
                                                 deviceId = dev.deviceId,

@@ -6,6 +6,7 @@ import android.os.Build
 import app.amber.ai.core.InputSchema
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
+import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.automation.display.VirtualDisplayLastFrameCache
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
@@ -88,6 +89,7 @@ enum class CrossDeviceOutboundAction {
     HANDOFF_CONTINUE,
     HANDOFF_RETURN_RESULT,
     DELEGATE,
+    DEVICE_TASK,
 }
 
 enum class CrossDeviceOutboundScope {
@@ -115,22 +117,15 @@ data class CrossDeviceOutboundAuthorization(
         expectedTargetConversationId: String? = null,
     ): Boolean {
         if (action != expectedAction || scope != expectedScope) return false
-        val normExpectedConv = expectedConversationId?.trim()?.takeIf { it.isNotEmpty() }
-        val normAuthConv = conversationId?.trim()?.takeIf { it.isNotEmpty() }
-        if (normExpectedConv != null && normAuthConv != normExpectedConv) return false
-        val normExpectedTarget = expectedTarget?.trim()?.takeIf { it.isNotEmpty() }
-        val normAuthTarget = target?.trim()?.takeIf { it.isNotEmpty() }
-        if (expectedAction == CrossDeviceOutboundAction.DELEGATE) {
-            if (normExpectedTarget == null || normAuthTarget != normExpectedTarget) return false
-        } else if (normAuthTarget != null && normExpectedTarget != null && normAuthTarget != normExpectedTarget) {
-            return false
+        val source = expectedConversationId?.trim()
+        if (source.isNullOrEmpty() || conversationId != source) return false
+        if (action == CrossDeviceOutboundAction.HANDOFF_RETURN_RESULT) {
+            // Omitted return arguments mean the persisted origin of this specific conversation.
+            return !expectedTarget.isNullOrBlank() && !expectedTargetConversationId.isNullOrBlank() &&
+                (target == null || target == expectedTarget) &&
+                (targetConversationId == null || targetConversationId == expectedTargetConversationId)
         }
-        val normExpectedTargetConv = expectedTargetConversationId?.trim()?.takeIf { it.isNotEmpty() }
-        val normAuthTargetConv = targetConversationId?.trim()?.takeIf { it.isNotEmpty() }
-        if (normAuthTargetConv != null && normExpectedTargetConv != null && normAuthTargetConv != normExpectedTargetConv) {
-            return false
-        }
-        return true
+        return target == expectedTarget && targetConversationId == expectedTargetConversationId
     }
 
     companion object Key : CoroutineContext.Key<CrossDeviceOutboundAuthorization> {
@@ -167,13 +162,24 @@ data class CrossDeviceOutboundAuthorization(
     }
 }
 
+private fun JsonObject.optPrimitive(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
 internal fun buildCrossDeviceOutboundAuthorization(
     toolName: String,
     conversationId: String?,
     args: JsonElement?,
 ): CrossDeviceOutboundAuthorization? {
-    val obj = args as? JsonObject ?: JsonObject(emptyMap())
+    if (conversationId.isNullOrBlank()) return null
+    val obj = args as? JsonObject ?: return null
     return when (toolName) {
+        TOOL_DEVICE_CALL -> {
+            if (obj.optPrimitive("tool") != "mac_run_task") return null
+            val deviceId = obj.optPrimitive("deviceId") ?: return null
+            CrossDeviceOutboundAuthorization(
+                CrossDeviceOutboundAction.DEVICE_TASK, conversationId, deviceId, CrossDeviceOutboundScope.DELEGATE_TASK_BODY,
+            )
+        }
         TOOL_HANDOFF_TO_DEVICE -> {
             val kind = CrossDeviceWave2Contract.normalizeHandoffKind(
                 (obj["kind"] as? JsonPrimitive)?.contentOrNull,
@@ -204,12 +210,15 @@ internal fun describeCrossDeviceOutboundConfirmation(
 ): String? {
     val obj = args as? JsonObject ?: JsonObject(emptyMap())
     return when (toolName) {
+        TOOL_DEVICE_CALL -> if (obj.optPrimitive("tool") == "mac_run_task") {
+            "目标：${obj.optPrimitive("deviceId").orEmpty()} · 范围：本次 Mac 任务的参数"
+        } else null
         TOOL_HANDOFF_TO_DEVICE -> {
             val kind = CrossDeviceWave2Contract.normalizeHandoffKind(
                 (obj["kind"] as? JsonPrimitive)?.contentOrNull,
             )
             if (kind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT) {
-                "目标：原发起设备与原会话 · 范围：回传本会话最近最多 30 条消息与附件"
+                "目标：原发起设备与原会话 · 范围：仅回传最近完成的助手答复及其产出文件，或本次结果摘要"
             } else {
                 val target = (obj["deviceId"] as? JsonPrimitive)?.contentOrNull?.trim()
                     ?.takeIf { it.isNotEmpty() } ?: "当前在线的已配对设备"
@@ -525,6 +534,7 @@ class CrossDeviceTools(
     private val localVirtualScreenCaptureOverride: (suspend () -> LocalVirtualScreenShot?)? = null,
     private val localVirtualScreenRecordOverride: (suspend (Int) -> LocalVirtualScreenRecording?)? = null,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val handoffConversation: (Uuid) -> Conversation? = { conversationStore?.getConversationFlowOrNull(it)?.value },
 ) {
     constructor(
         context: Context,
@@ -698,6 +708,11 @@ class CrossDeviceTools(
             trackTool(TOOL_DEVICE_CALL, "调用其他设备") {
                 val deviceId = input.reqString("deviceId")
                 val tool = input.reqString("tool")
+                if (tool == "mac_run_task" && currentCoroutineContext()[CrossDeviceOutboundAuthorization]?.matches(
+                        CrossDeviceOutboundAction.DEVICE_TASK, conversationId?.toString(), deviceId,
+                        CrossDeviceOutboundScope.DELEGATE_TASK_BODY,
+                    ) != true
+                ) return@trackTool outboundAuthorizationRequiredPart("需要你先确认目标设备与本次 Mac 任务。")
                 val arguments = (input.jsonObject["arguments"] as? JsonObject) ?: JsonObject(emptyMap())
                 val orchestrationId = input.optString("orchestrationId")
                 val orchestrationTitle = input.optString("orchestrationTitle")
@@ -1640,7 +1655,7 @@ class CrossDeviceTools(
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
-                    put("deviceId", strProp("Target deviceId from device_list. May be omitted when returning to the origin or when exactly one other device is online."))
+                    put("deviceId", strProp("Target deviceId from device_list. Required for continuing on another device. Omit to return to the origin."))
                     put("kind", enumProp("Handoff direction: 'continue' (default) or 'return_result'.", listOf(CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE, CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT)))
                     put("targetConversationId", strProp("Optional original conversationId when kind='return_result'."))
                     put("pendingTask", strProp("Optional description of unfinished work or concise result note."))
@@ -1659,51 +1674,21 @@ class CrossDeviceTools(
                 val origin = if (isReturn && conversationId != null) {
                     HandoffOriginStore.get(context, conversationId.toString())
                 } else null
-                if (isReturn) {
-                    val originDeviceId = origin?.sourceDeviceId?.trim()?.takeIf { it.isNotEmpty() }
-                    val originConversationId = origin?.sourceConversationId?.trim()?.takeIf { it.isNotEmpty() }
-                    if (originDeviceId == null || originConversationId == null) {
-                        return@trackTool listOf(UIMessagePart.Text("找不到这次接力的原设备和原会话"))
-                    }
-                    if ((requestedDeviceId != null && requestedDeviceId != originDeviceId) ||
-                        (requestedTargetConversationId != null && requestedTargetConversationId != originConversationId)
-                    ) {
-                        return@trackTool outboundAuthorizationRequiredPart("结果回传必须发回原设备和原会话。")
-                    }
-                }
-                val expectedAction = if (isReturn) {
-                    CrossDeviceOutboundAction.HANDOFF_RETURN_RESULT
-                } else {
-                    CrossDeviceOutboundAction.HANDOFF_CONTINUE
-                }
-                val expectedScope = if (isReturn) {
-                    CrossDeviceOutboundScope.RETURN_RESULT_TO_ORIGIN
-                } else {
-                    CrossDeviceOutboundScope.CONVERSATION_HISTORY_AND_ATTACHMENTS
-                }
-                val authTargetCheck = if (isReturn) origin!!.sourceDeviceId else requestedDeviceId
-                val authTargetConvCheck = if (isReturn) origin!!.sourceConversationId else requestedTargetConversationId
+                val deviceId = if (isReturn) origin?.sourceDeviceId else requestedDeviceId
+                val targetConversationId = if (isReturn) origin?.sourceConversationId else requestedTargetConversationId
+                if (isReturn && ((requestedDeviceId != null && requestedDeviceId != deviceId) ||
+                        (requestedTargetConversationId != null && requestedTargetConversationId != targetConversationId))
+                ) return@trackTool outboundAuthorizationRequiredPart("结果回传必须发回原设备和原会话。")
                 val hostAuth = currentCoroutineContext()[CrossDeviceOutboundAuthorization]
-                if (hostAuth == null || !hostAuth.matches(
-                        expectedAction = expectedAction,
-                        expectedConversationId = conversationId?.toString(),
-                        expectedTarget = authTargetCheck,
-                        expectedScope = expectedScope,
-                        expectedTargetConversationId = authTargetConvCheck,
-                    )
-                ) {
+                val action = if (isReturn) CrossDeviceOutboundAction.HANDOFF_RETURN_RESULT else CrossDeviceOutboundAction.HANDOFF_CONTINUE
+                val scope = if (isReturn) CrossDeviceOutboundScope.RETURN_RESULT_TO_ORIGIN else CrossDeviceOutboundScope.CONVERSATION_HISTORY_AND_ATTACHMENTS
+                if (hostAuth?.matches(action, conversationId?.toString(), deviceId, scope, targetConversationId) != true) {
                     return@trackTool outboundAuthorizationRequiredPart("需要你先确认接力目标与发送范围后，才能发送本机对话。")
                 }
-                val deviceId = if (isReturn) {
-                    origin!!.sourceDeviceId
-                } else {
-                    requestedDeviceId
-                        ?: gateway.listDevices().filter { it.live && it.deviceId != gateway.localDeviceId() }.singleOrNull()?.deviceId
-                        ?: return@trackTool listOf(UIMessagePart.Text("请先选择接力目标设备"))
-                }
-                val targetConversationId = if (isReturn) origin!!.sourceConversationId else requestedTargetConversationId
+                if (deviceId == null) return@trackTool listOf(UIMessagePart.Text("请先选择接力目标设备"))
                 val pendingTask = input.optString("pendingTask")
-                val conversation = conversationId?.let { conversationStore?.getConversationFlowOrNull(it)?.value }
+                val conversation = conversationId?.let(handoffConversation)
+                    ?: return@trackTool listOf(UIMessagePart.Text("当前会话不可用，无法发起接力"))
                 val targetName = origin?.sourceDeviceName?.takeIf { deviceId == origin.sourceDeviceId && it.isNotBlank() }
                     ?: gateway.listDevices().firstOrNull { it.deviceId == deviceId }?.deviceName
                 sendHandoff(
@@ -1720,7 +1705,7 @@ class CrossDeviceTools(
     )
 
     internal suspend fun sendHandoff(
-        conversation: Conversation?,
+        conversation: Conversation,
         deviceId: String? = null,
         targetDeviceName: String? = null,
         pendingTask: String? = null,
@@ -1736,7 +1721,7 @@ class CrossDeviceTools(
         var effectiveDeviceId = requestedDeviceId
         var effectiveTargetConversationId = requestedTargetConversationId
         if (isReturnResult) {
-            val origin = conversation?.id?.toString()?.let { HandoffOriginStore.get(context, it) }
+            val origin = HandoffOriginStore.get(context, conversation.id.toString())
             if (origin != null) {
                 val originDeviceId = origin.sourceDeviceId.trim()
                 val originConvId = origin.sourceConversationId?.trim().orEmpty()
@@ -1750,7 +1735,7 @@ class CrossDeviceTools(
                 }
                 effectiveDeviceId = originDeviceId
                 effectiveTargetConversationId = originConvId
-            } else if (effectiveDeviceId == null || effectiveTargetConversationId == null) {
+            } else {
                 return outboundAuthorizationRequiredPart("找不到这次接力的原设备和原会话。")
             }
         }
@@ -1767,7 +1752,7 @@ class CrossDeviceTools(
         val effectiveAuth = authorization ?: currentCoroutineContext()[CrossDeviceOutboundAuthorization]
         if (effectiveAuth == null || !effectiveAuth.matches(
                 expectedAction = expectedAction,
-                expectedConversationId = conversation?.id?.toString(),
+                expectedConversationId = conversation.id.toString(),
                 expectedTarget = effectiveDeviceId,
                 expectedScope = expectedScope,
                 expectedTargetConversationId = effectiveTargetConversationId,
@@ -1777,7 +1762,11 @@ class CrossDeviceTools(
         }
         val mediaResolver = resolver
         val uploaded = mutableMapOf<String, app.amber.feature.macgateway.HandoffAttachmentRef>()
-        val attachmentRefs = handoffSourceMessages(conversation).associate { message ->
+        val sourceMessages = handoffSourceMessages(conversation, isReturnResult)
+        if (isReturnResult && sourceMessages.isEmpty() && pendingTask.isNullOrBlank()) {
+            return listOf(UIMessagePart.Text("当前还没有可带回的助手结果。"))
+        }
+        val attachmentRefs = sourceMessages.associate { message ->
             val paths = message.parts.mapNotNull { part ->
                 when (part) {
                     is UIMessagePart.Image -> part.url
@@ -1789,7 +1778,7 @@ class CrossDeviceTools(
             }.distinct().take(10)
             message.id to if (mediaResolver == null) emptyList() else paths.map { path ->
                 uploaded[path] ?: run {
-                    val media = mediaResolver.resolve(path, conversation?.id?.toString())
+                    val media = mediaResolver.resolve(path, conversation.id.toString())
                     val bytes = media.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
                     val relay = gateway.createRelayItem(RelayItemCreateRequest(
                         kind = if (media.isImage) RelayContract.KIND_IMAGE else RelayContract.KIND_FILE,
@@ -1811,6 +1800,7 @@ class CrossDeviceTools(
             pendingTask = pendingTask,
             dialogueRole = dialogueRole,
             attachmentsByMessage = attachmentRefs,
+            sourceMessages = sourceMessages,
             kind = normalizedKind,
             targetConversationId = effectiveTargetConversationId,
         )
@@ -1882,7 +1872,7 @@ class CrossDeviceTools(
                 ) {
                     return@trackTool outboundAuthorizationRequiredPart("需要你先确认委派目标与发送范围后，才能发出任务。")
                 }
-                val convIdStr = conversationId?.toString() ?: Uuid.random().toString()
+                val convIdStr = requireNotNull(conversationId).toString()
                 val outcome = gateway.delegateTask(role, convIdStr, task)
                 val card = UIMessagePart.CrossDeviceCard(
                     kind = CrossDeviceUnifiedContract.CARD_KIND_RESULT,
@@ -2155,10 +2145,22 @@ class CrossDeviceTools(
             )
         }
 
-        private fun handoffSourceMessages(conversation: Conversation?) = conversation?.messageNodes.orEmpty()
-            .asSequence().map { it.currentMessage }
-            .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
-            .toList().takeLast(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGES)
+        private fun handoffSourceMessages(conversation: Conversation?, returnResult: Boolean): List<UIMessage> {
+            val nodes = conversation?.messageNodes.orEmpty()
+            if (returnResult) {
+                // Imported history has no local completion stamp. Only return a finished answer and its files.
+                val result = nodes.asReversed().asSequence().map { it.currentMessage }.firstOrNull { message ->
+                    message.role == MessageRole.ASSISTANT && message.finishedAt != null &&
+                        message.parts.none { it is UIMessagePart.Tool } && message.parts.any { part ->
+                            (part is UIMessagePart.Text && part.text.isNotBlank()) || part is UIMessagePart.Image ||
+                                part is UIMessagePart.Document || part is UIMessagePart.Audio || part is UIMessagePart.Video
+                        }
+                }
+                return listOfNotNull(result)
+            }
+            return nodes.map { it.currentMessage }.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+                .takeLast(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGES)
+        }
 
         internal fun buildUnifiedHandoffRequest(
             conversation: Conversation?,
@@ -2170,8 +2172,10 @@ class CrossDeviceTools(
             attachmentsByMessage: Map<Uuid, List<app.amber.feature.macgateway.HandoffAttachmentRef>> = emptyMap(),
             kind: String = CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
             targetConversationId: String? = null,
+            sourceMessages: List<UIMessage> = handoffSourceMessages(conversation, kind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT),
         ): ConversationHandoffCreateRequest {
-            val messages = handoffSourceMessages(conversation)
+            val returning = kind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT
+            val messages = sourceMessages
                 .mapNotNull { msg ->
                     val text = buildString {
                         msg.parts.forEach { part ->
@@ -2180,7 +2184,7 @@ class CrossDeviceTools(
                                     if (isNotEmpty()) append('\n')
                                     append(part.text.trim())
                                 }
-                                is UIMessagePart.CrossDeviceCard -> {
+                                is UIMessagePart.CrossDeviceCard -> if (!returning) {
                                     if (isNotEmpty()) append('\n')
                                     append(part.toModelContextSummary())
                                 }
@@ -2201,10 +2205,13 @@ class CrossDeviceTools(
                 GatewayEndpointRole.MAC -> CrossDeviceWave2Contract.HANDOFF_HOST_MAC
                 null -> CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL
             }
-            val title = conversation?.title?.trim()
+            val title = if (returning) "处理结果" else conversation?.title?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?.take(CrossDeviceWave2Contract.MAX_HANDOFF_TITLE_CHARS)
-            val summary = buildString {
+            val summary = if (returning) {
+                (pendingTask?.trim()?.takeIf { it.isNotEmpty() } ?: messages.singleOrNull()?.text.orEmpty().ifBlank { "处理结果" })
+                    .take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS)
+            } else buildString {
                 if (!title.isNullOrBlank()) {
                     append(title)
                     append("：")

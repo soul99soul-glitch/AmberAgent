@@ -1170,18 +1170,15 @@ internal fun ApprovalResolveResponse.toApprovalFeedback(): CrossDeviceApprovalFe
         cardStatus = CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED,
     )
     else -> CrossDeviceApprovalFeedback(
-        message = "这项确认仍处于等待状态，请稍后刷新查看。",
-        isError = false,
-        cardStatus = CrossDeviceUnifiedContract.CARD_STATUS_PENDING,
+        message = "这项审批处理失败，请刷新查看。",
+        isError = true,
+        cardStatus = CrossDeviceUnifiedContract.CARD_STATUS_FAILED,
     )
 }
 
 private fun String?.isRemoteL3SuspendedCode(): Boolean {
     val norm = this?.trim()?.lowercase().orEmpty()
-    if (norm.isEmpty()) return false
-    return norm in SUSPENDED_REMOTE_APPROVAL_CODES ||
-        (norm.contains("suspend") && (norm.contains("approval") || norm.contains("l3") || norm.contains("remote"))) ||
-        norm.contains("local_approval_required")
+    return norm in SUSPENDED_REMOTE_APPROVAL_CODES
 }
 
 private fun String?.isApprovalDeniedCode(): Boolean {
@@ -1201,17 +1198,22 @@ internal fun Throwable.toApprovalFeedback(context: Context? = null): CrossDevice
             isError = false,
             cardStatus = CrossDeviceUnifiedContract.CARD_STATUS_FAILED,
         )
-        code.isRemoteL3SuspendedCode() || requiresLocalApproval || riskLevel.equals("L3", ignoreCase = true) ->
+        code.isRemoteL3SuspendedCode() || requiresLocalApproval ->
             CrossDeviceApprovalFeedback(
                 message = REMOTE_L3_SUSPENDED_FEEDBACK,
                 isError = false,
                 cardStatus = CrossDeviceUnifiedContract.CARD_STATUS_PENDING,
             )
         else -> CrossDeviceApprovalFeedback(
-            message = "当前无法远程批准此操作，请前往原设备确认，也可在此拒绝。",
-            isError = false,
+            message = "对方设备未允许这次审批请求，请检查权限后重试。",
+            isError = true,
             cardStatus = CrossDeviceUnifiedContract.CARD_STATUS_PENDING,
         )
+    }
+    is MacGatewayException.NotFound -> if (code == "approval_not_found") {
+        CrossDeviceApprovalFeedback("这项确认已不存在或已处理", false, CrossDeviceUnifiedContract.CARD_STATUS_EXPIRED)
+    } else {
+        CrossDeviceApprovalFeedback("当前服务端不支持此项审批", true, CrossDeviceUnifiedContract.CARD_STATUS_PENDING)
     }
     is MacGatewayException.Conflict -> when {
         code.isApprovalDeniedCode() -> CrossDeviceApprovalFeedback(
@@ -1270,7 +1272,7 @@ internal fun Throwable.describe(context: Context): String = when (this) {
     is MacGatewayException.Forbidden -> when {
         code == "foreground_biometric_required" -> FOREGROUND_BIOMETRIC_WAITING_FEEDBACK
         code.isApprovalDeniedCode() -> APPROVAL_DENIED_FEEDBACK
-        code.isRemoteL3SuspendedCode() || requiresLocalApproval || riskLevel.equals("L3", ignoreCase = true) ->
+        code.isRemoteL3SuspendedCode() || requiresLocalApproval ->
             REMOTE_L3_SUSPENDED_FEEDBACK
         else -> "对方设备未允许这项操作"
     }

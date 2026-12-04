@@ -347,7 +347,8 @@ fun Tool.invocationPolicy(input: JsonElement?): ToolInvocationPolicy {
     var mandatoryApprovalEffective = mandatoryApproval ||
         name in ACCESSIBILITY_L3_ACTION_TOOLS ||
         name == "handoff_to_device" ||
-        name == "delegate_to"
+        name == "delegate_to" ||
+        (name == "device_call" && input.stringValue("tool")?.trim() == "mac_run_task")
     val externalMcpCall = isExternalMcpCall()
     var needsApproval = mandatoryApprovalEffective || externalMcpCall ||
         needsApproval ||

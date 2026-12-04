@@ -1041,9 +1041,12 @@ class MacGatewayClient(
             CrossDeviceWave2Contract.DECISION_DENY -> CrossDeviceWave2Contract.STATUS_DENIED
             else -> CrossDeviceWave2Contract.STATUS_ANSWERED
         }
-        if (!response.resolved || response.id != validId ||
-            response.status !in setOf(expectedStatus, CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED)
-        ) throw MacGatewayException.InvalidResponse()
+        val status = response.normalizedStatus
+        val validOutcome = response.isAwaitingOrSuspended || status == "failed" ||
+            status == CrossDeviceWave2Contract.STATUS_EXPIRED ||
+            (response.resolved && (response.isDeniedOrRejected || status == expectedStatus ||
+                status == CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED))
+        if (response.id != validId || !validOutcome) throw MacGatewayException.InvalidResponse()
         return response
     }
 

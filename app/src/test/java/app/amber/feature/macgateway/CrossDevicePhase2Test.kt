@@ -912,6 +912,7 @@ class CrossDevicePhase2Test {
             context = ContextWrapper(null),
             gateway = fakeGateway,
             conversationStore = null,
+            handoffConversation = { id -> app.amber.core.model.Conversation.ofId(id) },
             workspaceManager = null,
             filesManager = null,
             screenAutomationTools = null,
@@ -968,16 +969,22 @@ class CrossDevicePhase2Test {
         assertEquals("orch:orch_1", cardAfter1.cardId)
         assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_RUNNING, cardAfter1.status)
 
-        val step2Parts = deviceCallTool.execute(
-            buildJsonObject {
-                put("deviceId", "dev-mac")
-                put("tool", "mac_run_task")
-                put("orchestrationId", "orch_1")
-                put("stepId", "s2")
-                put("stepTitle", "整理重点")
-                put("finalSummary", "已整理完成 3 条要点")
-            },
-        )
+        val step2Parts = kotlinx.coroutines.withContext(
+            requireNotNull(app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(
+                "device_call", convId.toString(), buildJsonObject { put("tool", "mac_run_task"); put("deviceId", "dev-mac") },
+            )),
+        ) {
+            deviceCallTool.execute(
+                buildJsonObject {
+                    put("deviceId", "dev-mac")
+                    put("tool", "mac_run_task")
+                    put("orchestrationId", "orch_1")
+                    put("stepId", "s2")
+                    put("stepTitle", "整理重点")
+                    put("finalSummary", "已整理完成 3 条要点")
+                },
+            )
+        }
         val cardAfter2 = step2Parts.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
         assertEquals("orch:orch_1", cardAfter2.cardId)
         assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_DONE, cardAfter2.status)
@@ -1001,7 +1008,10 @@ class CrossDevicePhase2Test {
                 targetConversationId = "orig-conv-1",
             ),
         ) {
-            toolMap[TOOL_HANDOFF_TO_DEVICE]!!.execute(buildJsonObject { put("kind", "return_result") })
+            toolMap[TOOL_HANDOFF_TO_DEVICE]!!.execute(buildJsonObject {
+                put("kind", "return_result")
+                put("pendingTask", "已完成本次整理")
+            })
         }
         val retCard = retParts.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
         assertEquals("已将结果带回 MacBook Pro", retCard.title)

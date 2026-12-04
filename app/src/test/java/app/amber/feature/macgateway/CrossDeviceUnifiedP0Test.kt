@@ -114,6 +114,7 @@ class CrossDeviceUnifiedP0Test {
     @Test
     fun unifiedCloudEndpointsRoundTripWithFrozenContractFields() = runBlocking {
         val requests = CopyOnWriteArrayList<Triple<String, String, String>>()
+        var approvalReceipt = ""
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
             val pathWithQuery = exchange.requestURI.rawPath +
@@ -130,6 +131,9 @@ class CrossDeviceUnifiedP0Test {
 
                 exchange.requestMethod == "POST" && exchange.requestURI.rawPath == "/v2/devices/screen-peek" ->
                     200 to """{"status":"ok","deviceId":"mac-1","deviceName":"Mac Studio","relayId":"rel-screen-1","width":1280,"height":720}"""
+
+                exchange.requestMethod == "POST" && exchange.requestURI.rawPath == "/v2/approvals/item/resolve" ->
+                    200 to approvalReceipt
 
                 exchange.requestMethod == "POST" && exchange.requestURI.rawPath == "/v2/handoff" ->
                     201 to """{"id":"ho-p0","sourceConversationId":"conv-1","sourceDeviceId":"android-1","sourceDeviceName":"Xiaomi 17","sourcePlatform":"android","title":"跨端调试","summary":"测试完整上下文接力","messages":[{"role":"user","text":"帮我看日志"},{"role":"assistant","text":"已定位"}],"pendingTask":"继续修复","createdAtMs":10000,"expiresAtMs":910000}"""
@@ -208,6 +212,21 @@ class CrossDeviceUnifiedP0Test {
             assertEquals(1, inbox.relayItems.size)
             assertEquals(1, inbox.callReceipts.size)
             assertTrue(requests[4].second.contains("since=1000"))
+
+            suspend fun receipt(id: String, status: String, resolved: Boolean): ApprovalResolveResponse {
+                approvalReceipt = buildJsonObject {
+                    put("id", id)
+                    put("status", status)
+                    put("resolved", resolved)
+                }.toString()
+                return client.resolvePendingApproval("item", ApprovalResolveRequest("approve"))
+            }
+            assertTrue(receipt("item", "suspended", false).isAwaitingOrSuspended)
+            assertEquals("failed", receipt("item", "failed", false).status)
+            assertTrue(receipt("item", "rejected", true).isDeniedOrRejected)
+            assertTrue(runCatching { receipt("other", "suspended", false) }.exceptionOrNull() is MacGatewayException.InvalidResponse)
+            assertTrue(runCatching { receipt("item", "unknown", false) }.exceptionOrNull() is MacGatewayException.InvalidResponse)
+            assertTrue(runCatching { receipt("item", "approved", false) }.exceptionOrNull() is MacGatewayException.InvalidResponse)
         } finally {
             server.stop(0)
         }
@@ -351,6 +370,7 @@ class CrossDeviceUnifiedP0Test {
                 context = context,
                 gateway = fakeGateway,
                 conversationStore = null,
+                handoffConversation = { id -> app.amber.core.model.Conversation.ofId(id) },
                 workspaceManager = null,
                 filesManager = null,
                 screenAutomationTools = null,
@@ -393,24 +413,36 @@ class CrossDeviceUnifiedP0Test {
             assertTrue(macEntry["capabilities"]!!.jsonArray.any { it.jsonPrimitive.content == "screen.snapshot" })
 
             // 2. device_call (success + 404 degradation)
-            val callOut = byName.getValue(TOOL_DEVICE_CALL).execute(
-                buildJsonObject {
-                    put("deviceId", "mac-studio-1")
-                    put("tool", "mac_run_task")
-                    put("arguments", buildJsonObject { put("task", "check disk") })
-                },
-            )
+            val callOut = kotlinx.coroutines.withContext(
+                requireNotNull(app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(
+                    "device_call", convId.toString(), buildJsonObject { put("tool", "mac_run_task"); put("deviceId", "mac-studio-1") },
+                )),
+            ) {
+                byName.getValue(TOOL_DEVICE_CALL).execute(
+                    buildJsonObject {
+                        put("deviceId", "mac-studio-1")
+                        put("tool", "mac_run_task")
+                        put("arguments", buildJsonObject { put("task", "check disk") })
+                    },
+                )
+            }
             val callJson = wireJson.parseToJsonElement((callOut.first() as UIMessagePart.Text).text).jsonObject
             assertEquals("call-1", callJson["callId"]?.jsonPrimitive?.content)
             assertEquals("completed", callJson["status"]?.jsonPrimitive?.content)
 
             fakeGateway.failDeviceCallWith404 = true
-            val call404Out = byName.getValue(TOOL_DEVICE_CALL).execute(
-                buildJsonObject {
-                    put("deviceId", "mac-studio-1")
-                    put("tool", "mac_run_task")
-                },
-            )
+            val call404Out = kotlinx.coroutines.withContext(
+                requireNotNull(app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(
+                    "device_call", convId.toString(), buildJsonObject { put("tool", "mac_run_task"); put("deviceId", "mac-studio-1") },
+                )),
+            ) {
+                byName.getValue(TOOL_DEVICE_CALL).execute(
+                    buildJsonObject {
+                        put("deviceId", "mac-studio-1")
+                        put("tool", "mac_run_task")
+                    },
+                )
+            }
             val call404Json = wireJson.parseToJsonElement((call404Out.first() as UIMessagePart.Text).text).jsonObject
             assertEquals("failed", call404Json["status"]?.jsonPrimitive?.content)
             assertEquals("unsupported", call404Json["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content)

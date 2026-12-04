@@ -38,6 +38,8 @@ import org.junit.Test
  * Targeted security hotfix tests for H-01 (outbound handoff/delegate host authorization gate)
  * and H-02 (client human-readable feedback when cloud suspends or rejects remote L3 approval).
  */
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk = [34], application = android.app.Application::class)
 class CrossDeviceSecurityHotfixTest {
 
     private class CountingGateway : CrossDeviceToolGateway {
@@ -172,6 +174,10 @@ class CrossDeviceSecurityHotfixTest {
         assertTrue(delegateDecision.reason.contains("云端"))
         assertTrue(delegateDecision.reason.contains("范围"))
 
+        val macTask = delegateTool.copy(toolName = "device_call", input = """{"deviceId":"mac-1","tool":"mac_run_task"}""")
+        assertEquals(PermissionDecisionAction.ASK, resolver.resolve(byName["device_call"], macTask, true, true).action)
+        assertTrue(app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(macTask))
+
         // SubAgent / background without approval also parks at ASK (pending confirmation)
         val bgDecision = resolver.resolve(
             toolDef = byName[TOOL_DELEGATE_TO],
@@ -188,7 +194,14 @@ class CrossDeviceSecurityHotfixTest {
         runBlocking {
             val tempDir = Files.createTempDirectory("h01-android-test").toFile()
             try {
-                val attachmentFile = File(tempDir, "secret.txt").apply { writeText("local-only-secret") }
+                val application = org.robolectric.RuntimeEnvironment.getApplication()
+                val context = object : ContextWrapper(application) {
+                    override fun getFilesDir(): File = tempDir
+                }
+                val attachmentFile = File(tempDir, "upload/secret.txt").apply {
+                    parentFile!!.mkdirs()
+                    writeText("local-only-secret")
+                }
                 val convId = Uuid.random()
                 val conversation = Conversation(
                     id = convId,
@@ -208,14 +221,20 @@ class CrossDeviceSecurityHotfixTest {
                                 ),
                             ),
                         ),
+                        MessageNode.of(UIMessage.assistant("已完成的结论").let { it.copy(finishedAt = it.createdAt) }),
                     ),
                 )
                 val gateway = CountingGateway()
+                var historyReads = 0
                 val crossDeviceTools = CrossDeviceTools(
-                    context = ContextWrapper(null),
+                    context = context,
                     gateway = gateway,
                     conversationStore = null,
-                    workspaceManager = null,
+                    handoffConversation = { id ->
+                        historyReads++
+                        conversation.takeIf { it.id == id }
+                    },
+                    workspaceManager = app.amber.feature.workspace.WorkspaceManager(context),
                     filesManager = null,
                     screenAutomationTools = null,
                     activityStore = AgentToolActivityStore(),
@@ -257,6 +276,21 @@ class CrossDeviceSecurityHotfixTest {
                 assertEquals("pending_confirmation", blockedDelegateJson["status"]?.jsonPrimitive?.content)
                 assertEquals(0, gateway.delegateCalls.get())
 
+                val wrongSession = CrossDeviceOutboundAuthorization.forUserHandoff(Uuid.random().toString(), "mac-1")
+                val scoped = CrossDeviceOutboundAuthorization.forUserHandoff(convId.toString(), "mac-1")
+                for ((grant, target) in listOf(wrongSession to "mac-1", scoped to null)) {
+                    crossDeviceTools.sendHandoff(conversation, deviceId = target, authorization = grant)
+                }
+                crossDeviceTools.sendHandoff(conversation, deviceId = "mac-1", kind = "return_result",
+                    targetConversationId = "unverified", authorization = CrossDeviceOutboundAuthorization.forUserHandoff(
+                        convId.toString(), "mac-1", "return_result", "unverified"))
+                assertEquals(0, gateway.handoffUploadCalls.get())
+                val macTask = toolMap.getValue("device_call").execute(buildJsonObject {
+                    put("tool", "mac_run_task")
+                    put("deviceId", "mac-1")
+                })
+                assertTrue(macTask.filterIsInstance<UIMessagePart.Text>().single().text.contains("pending_confirmation"))
+
                 // 4. User-initiated handoff with explicit host authorization succeeds in one step
                 val userHandoff = crossDeviceTools.sendHandoff(
                     conversation = conversation,
@@ -269,6 +303,8 @@ class CrossDeviceSecurityHotfixTest {
                 )
                 assertEquals(1, userHandoff.filterIsInstance<UIMessagePart.CrossDeviceCard>().size)
                 assertEquals(1, gateway.handoffUploadCalls.get())
+
+                assertEquals(1, gateway.relayUploadCalls.get())
 
                 // 5. return_result strictly bound to origin device & origin conversation
                 HandoffOriginStore.resetForTest()
@@ -301,6 +337,8 @@ class CrossDeviceSecurityHotfixTest {
                 assertTrue(mismatchReturn.none { it is UIMessagePart.CrossDeviceCard })
                 assertEquals(1, gateway.handoffUploadCalls.get())
 
+                assertEquals(0, historyReads)
+
                 val boundReturn = withContext(
                     CrossDeviceOutboundAuthorization.forUserHandoff(
                         conversationId = convId.toString(),
@@ -314,8 +352,17 @@ class CrossDeviceSecurityHotfixTest {
                 }
                 assertEquals(1, boundReturn.filterIsInstance<UIMessagePart.CrossDeviceCard>().size)
                 assertEquals(2, gateway.handoffUploadCalls.get())
+                assertEquals(1, gateway.relayUploadCalls.get())
+                assertEquals(listOf("已完成的结论"), gateway.lastHandoffRequest?.messages?.map { it.text })
+                assertEquals("已完成的结论", gateway.lastHandoffRequest?.summary)
                 assertEquals("origin-mac", gateway.lastHandoffRequest?.targetDeviceId)
                 assertEquals("origin-conv-42", gateway.lastHandoffRequest?.targetConversationId)
+
+                val incoming = ConversationHandoffItem(id = "result", kind = "return_result", targetDeviceId = "android-self",
+                    targetConversationId = convId.toString(), createdAtMs = 1, expiresAtMs = 100)
+                assertEquals(convId, incoming.returnDestination("android-self"))
+                assertEquals(null, incoming.returnDestination("another-device"))
+                assertEquals(null, incoming.copy(targetConversationId = null).returnDestination("android-self"))
             } finally {
                 HandoffOriginStore.resetForTest()
                 tempDir.deleteRecursively()
@@ -356,6 +403,12 @@ class CrossDeviceSecurityHotfixTest {
         assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_PENDING, forbiddenSuspended.cardStatus)
         assertTrue(forbiddenSuspended.message.contains("暂挂"))
         assertTrue(forbiddenSuspended.message.contains("原设备"))
+
+        val failed = ApprovalResolveResponse(false, "ap-l3-1", "failed")
+        assertFalse(failed.isAwaitingOrSuspended)
+        assertTrue(failed.toApprovalFeedback().isError)
+        assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_FAILED, failed.toApprovalFeedback().cardStatus)
+        assertTrue(MacGatewayException.Forbidden("device_revoked", riskLevel = "L3").toApprovalFeedback().isError)
 
         val biometricWaiting = MacGatewayException.Forbidden(
             code = "foreground_biometric_required",

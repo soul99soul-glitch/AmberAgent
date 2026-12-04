@@ -344,6 +344,7 @@ class PermissionDecisionResolver(
             app.amber.feature.tools.TOOL_DELEGATE_TO -> true
             app.amber.feature.tools.TOOL_DEVICE_CALL -> ((tool.inputAsJson() as? JsonObject)?.get("tool") as? JsonPrimitive)
                 ?.contentOrNull?.trim() in setOf(
+                "mac_run_task",
                 app.amber.feature.macgateway.DeviceToolContract.TOOL_SCREEN_SNAPSHOT,
                 app.amber.feature.macgateway.DeviceToolContract.TOOL_SCREEN_RECORD,
                 app.amber.feature.macgateway.DeviceToolContract.TOOL_VIRTUAL_SCREEN_SCREENSHOT,
