@@ -1,21 +1,33 @@
 package app.amber.feature.ui.pages.personalagent
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -39,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -52,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
+import app.amber.feature.ui.adaptive.WIDE_DRAWER_WIDTH_DP
 import app.amber.feature.ui.theme.LocalAmberTokens
 import com.composables.icons.lucide.ArrowRightLeft
 import com.composables.icons.lucide.ChevronRight
@@ -72,10 +86,10 @@ private val BotUnreadRed = Color(0xFFE5484D)
 private val BotRunningGreen = Color(0xFF22A06B)
 
 /**
- * Large bottom Workspace drawer sheet opened by the top-left `≡` button:
- * - Main persona card (single-line title, tap to return to main chat, quick entry to Persona settings)
- * - Specialist Bots group (optional focused assistants with running dot, unread badge, preview & + New Bot)
- * - Common Features & Settings (history archive now lives under Settings -> Data Settings)
+ * On-demand Workspace container opened by the top-left `≡` button:
+ * - On compact phones ([useSideDrawer] == false): preserves the full-width [ModalBottomSheet].
+ * - On wide/unfolded screens ([useSideDrawer] == true): slides in from the left as a 320dp
+ *   rounded floating drawer with a quiet dismissible scrim, never permanently occupying the screen.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
@@ -101,8 +115,117 @@ fun PersonalAgentWorkspaceSheet(
     onOpenPairedGateway: () -> Unit,
     onToggleShelf: () -> Unit,
     onHandoffConversation: (() -> Unit)? = null,
+    visible: Boolean = true,
+    useSideDrawer: Boolean = false,
 ) {
     val tokens = LocalAmberTokens.current
+    val isMainCurrent = currentConversationId == mainConversationId
+
+    if (useSideDrawer) {
+        BackHandler(enabled = visible) { onDismiss() }
+
+        val drawerShape = RoundedCornerShape(topEnd = 20.dp, bottomEnd = 20.dp)
+        Box(modifier = Modifier.fillMaxSize()) {
+            AnimatedVisibility(
+                visible = visible,
+                enter = fadeIn(tween(durationMillis = 220, easing = FastOutSlowInEasing)),
+                exit = fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(tokens.ink.copy(alpha = if (tokens.isDark) 0.36f else 0.08f))
+                        .testTag("personal-agent-wide-drawer-scrim")
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onDismiss,
+                        ),
+                )
+            }
+
+            AnimatedVisibility(
+                visible = visible,
+                enter = slideInHorizontally(
+                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                    initialOffsetX = { -it },
+                ) + fadeIn(tween(durationMillis = 180, easing = FastOutSlowInEasing)),
+                exit = slideOutHorizontally(
+                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                    targetOffsetX = { -it },
+                ) + fadeOut(tween(durationMillis = 160, easing = FastOutSlowInEasing)),
+                modifier = Modifier.align(Alignment.TopStart),
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .width(WIDE_DRAWER_WIDTH_DP.dp)
+                        .fillMaxHeight()
+                        .then(
+                            if (tokens.isDark) {
+                                Modifier
+                            } else {
+                                Modifier.shadow(
+                                    elevation = 16.dp,
+                                    shape = drawerShape,
+                                    ambientColor = Color.Black.copy(alpha = 0.08f),
+                                    spotColor = Color.Black.copy(alpha = 0.08f),
+                                )
+                            },
+                        )
+                        .clip(drawerShape)
+                        .border(0.75.dp, tokens.line, drawerShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        )
+                        .testTag("personal-agent-wide-drawer"),
+                    shape = drawerShape,
+                    color = tokens.bg,
+                    contentColor = tokens.ink,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
+                ) {
+                    PersonalAgentWorkspaceContent(
+                        currentConversationId = currentConversationId,
+                        mainConversationId = mainConversationId,
+                        isMainCurrent = isMainCurrent,
+                        soulDisplayName = soulDisplayName,
+                        pairedGatewayName = pairedGatewayName,
+                        hasMessages = hasMessages,
+                        proactiveBadgeCount = proactiveBadgeCount,
+                        specialistBots = specialistBots,
+                        runningConversationIds = runningConversationIds,
+                        closeThen = { action ->
+                            onDismiss()
+                            action()
+                        },
+                        onOpenSearch = onOpenSearch,
+                        onOpenSettings = onOpenSettings,
+                        onOpenAgentSoul = onOpenAgentSoul,
+                        onSelectMainConversation = onSelectMainConversation,
+                        onSelectSpecialistBot = onSelectSpecialistBot,
+                        onCreateSpecialistBot = onCreateSpecialistBot,
+                        onOpenPhoneAutomation = onOpenPhoneAutomation,
+                        onOpenTasks = onOpenTasks,
+                        onOpenProactiveCenter = onOpenProactiveCenter,
+                        onOpenPairedGateway = onOpenPairedGateway,
+                        onToggleShelf = onToggleShelf,
+                        onHandoffConversation = onHandoffConversation,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .padding(top = 8.dp)
+                            .navigationBarsPadding(),
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    if (!visible) return
+
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var closing by remember { mutableStateOf(false) }
@@ -121,8 +244,6 @@ fun PersonalAgentWorkspaceSheet(
         }
     }
 
-    val isMainCurrent = currentConversationId == mainConversationId
-
     ModalBottomSheet(
         onDismissRequest = { if (!closing) onDismiss() },
         sheetState = sheetState,
@@ -136,13 +257,69 @@ fun PersonalAgentWorkspaceSheet(
             shouldDismissOnClickOutside = !closing,
         ),
     ) {
-        Column(
+        PersonalAgentWorkspaceContent(
+            currentConversationId = currentConversationId,
+            mainConversationId = mainConversationId,
+            isMainCurrent = isMainCurrent,
+            soulDisplayName = soulDisplayName,
+            pairedGatewayName = pairedGatewayName,
+            hasMessages = hasMessages,
+            proactiveBadgeCount = proactiveBadgeCount,
+            specialistBots = specialistBots,
+            runningConversationIds = runningConversationIds,
+            closeThen = ::closeThen,
+            onOpenSearch = onOpenSearch,
+            onOpenSettings = onOpenSettings,
+            onOpenAgentSoul = onOpenAgentSoul,
+            onSelectMainConversation = onSelectMainConversation,
+            onSelectSpecialistBot = onSelectSpecialistBot,
+            onCreateSpecialistBot = onCreateSpecialistBot,
+            onOpenPhoneAutomation = onOpenPhoneAutomation,
+            onOpenTasks = onOpenTasks,
+            onOpenProactiveCenter = onOpenProactiveCenter,
+            onOpenPairedGateway = onOpenPairedGateway,
+            onToggleShelf = onToggleShelf,
+            onHandoffConversation = onHandoffConversation,
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.84f)
-                .semantics { testTagsAsResourceId = true }
                 .navigationBarsPadding(),
-        ) {
+        )
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun PersonalAgentWorkspaceContent(
+    currentConversationId: Uuid,
+    mainConversationId: Uuid,
+    isMainCurrent: Boolean,
+    soulDisplayName: String,
+    pairedGatewayName: String?,
+    hasMessages: Boolean,
+    proactiveBadgeCount: Int,
+    specialistBots: List<SpecialistBot>,
+    runningConversationIds: Set<Uuid>,
+    closeThen: (() -> Unit) -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenAgentSoul: () -> Unit,
+    onSelectMainConversation: () -> Unit,
+    onSelectSpecialistBot: (SpecialistBot) -> Unit,
+    onCreateSpecialistBot: () -> Unit,
+    onOpenPhoneAutomation: () -> Unit,
+    onOpenTasks: () -> Unit,
+    onOpenProactiveCenter: () -> Unit,
+    onOpenPairedGateway: () -> Unit,
+    onToggleShelf: () -> Unit,
+    onHandoffConversation: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalAmberTokens.current
+    Column(
+        modifier = modifier
+            .semantics { testTagsAsResourceId = true },
+    ) {
             // Sheet Top Bar: Search | 工作台 | Settings
             Row(
                 modifier = Modifier
@@ -324,7 +501,6 @@ fun PersonalAgentWorkspaceSheet(
                 Spacer(Modifier.height(12.dp))
             }
         }
-    }
 }
 
 @Composable

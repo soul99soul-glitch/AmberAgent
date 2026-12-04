@@ -68,6 +68,10 @@ data class PersonalAgentTopBarState(
     val onTopicClick: () -> Unit,
     val onStop: () -> Unit,
     val onToggleShelf: () -> Unit,
+    val compactHeader: Boolean = false,
+    val readingWidthDp: Int = 0,
+    val conversationOffsetXPx: () -> Float = { 0f },
+    val trailingEndInsetPx: () -> Float = { 0f },
 )
 
 @Immutable
@@ -76,6 +80,7 @@ data class PersonalAgentStage(
     val bottomChrome: @Composable () -> Unit,
     val workspaceSheet: @Composable (
         visible: Boolean,
+        useSideDrawer: Boolean,
         hasMessages: Boolean,
         soulDisplayName: String,
         onDismiss: () -> Unit,
@@ -87,6 +92,20 @@ data class PersonalAgentStage(
     val dialogueGeneration: Long? = null,
     val isModeOverlayOpen: Boolean = false,
     val activeSpecialistBot: SpecialistBot? = null,
+    val shellLayout: app.amber.feature.ui.adaptive.ShellLayout = app.amber.feature.ui.adaptive.resolveShellLayout(0f, 0f),
+    val stageController: app.amber.feature.ui.adaptive.ChatStageController? = null,
+    val activeBottomTab: app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab =
+        app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab.CHAT,
+    val activeTaskCount: Int = 0,
+    val unreadNotesCount: Int = 0,
+    val personaStatusText: String = "本机",
+    val personaIsLiveReady: Boolean = true,
+    val onSyncBottomTab: (app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab) -> Unit = {},
+    val onPersistPinPreference: () -> Unit = {},
+    val onOpenSpecialistBotEditor: (SpecialistBot) -> Unit = {},
+    val onOpenProactiveSettings: () -> Unit = {},
+    val tasksStageBody: (@Composable () -> Unit)? = null,
+    val notesStageBody: (@Composable () -> Unit)? = null,
 ) {
     val activeBotDisplayName: String? get() = activeSpecialistBot?.let { "${it.avatarEmoji} ${it.name}" }
 }

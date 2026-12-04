@@ -1,6 +1,7 @@
 package app.amber.feature.ui.pages.chat
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.saveable.listSaver
 import app.amber.core.automation.localImageFile
 import app.amber.core.automation.processCaptureFile
 import app.amber.core.automation.screenReceipt
@@ -29,6 +30,17 @@ data class ShelfItem(
     val nodeId: Uuid,
     /** Selected message id of [nodeId] when collected. */
     val messageId: String,
+)
+
+internal val stageArtifactSaver = listSaver<ShelfItem?, String>(
+    save = { item ->
+        item?.let { listOf(it.kind.name, it.label, it.target, it.nodeId.toString(), it.messageId) }.orEmpty()
+    },
+    restore = { values ->
+        if (values.size != 5) null else runCatching {
+            ShelfItem(ShelfItemKind.valueOf(values[0]), values[1], values[2], Uuid.parse(values[3]), values[4])
+        }.getOrNull()
+    },
 )
 
 /**

@@ -29,7 +29,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.core.model.Conversation
-import app.amber.feature.ui.adaptive.LocalTwoPaneLayout
 import app.amber.feature.ui.components.ds.AmberContinuousShape
 import app.amber.feature.ui.components.ds.AmberDepthStyle
 import app.amber.feature.ui.components.ds.amberRim
@@ -312,11 +311,7 @@ private fun HomeEmptyStateContent(modifier: Modifier) {
             textAlign = TextAlign.Center,
         )
         Text(
-            // Two-pane moves the new-session button from the bottom corner into the header.
-            text = stringResource(
-                if (LocalTwoPaneLayout.current != null) R.string.session_home_empty_hint_two_pane
-                else R.string.session_home_empty_hint,
-            ),
+            text = stringResource(R.string.session_home_empty_hint),
             fontSize = 13.5.sp,
             color = tokens.ink3,
             textAlign = TextAlign.Center,

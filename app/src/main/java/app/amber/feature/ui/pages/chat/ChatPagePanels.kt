@@ -20,10 +20,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -160,6 +163,127 @@ internal fun ChatShelfPanelHost(
         val toaster = LocalToaster.current
         val legacy = contents?.legacy.orEmpty()
         ChatShelfPanelContent(items = contents?.items, onOpen = onOpen, onClose = onDismiss) {
+            val runs = contents?.runs.orEmpty()
+            var showRuns by remember(conversationFlow) { mutableStateOf(false) }
+            if (runs.isNotEmpty()) {
+                TextButton(onClick = {
+                    if (runs.size == 1) onOpenRun(runs.single().id) else showRuns = !showRuns
+                }) { Text(stringResource(R.string.screen_process_view_runs)) }
+                if (showRuns && runs.size > 1) {
+                    runs.forEach { run ->
+                        TextButton(onClick = { onOpenRun(run.id) }) { Text(run.label) }
+                    }
+                }
+            }
+            if (legacy.isNotEmpty()) {
+                TextButton(onClick = {
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { captures.migrate(legacy) }
+                        } catch (_: IOException) {
+                            toaster.show(context.getString(R.string.screen_process_migrate_failed))
+                        }
+                    }
+                }) {
+                    Text(stringResource(R.string.screen_process_migrate, legacy.size))
+                }
+            }
+        }
+    }
+}
+
+/** Embedded recap body for the wide-screen companion stage (reuses [ChatRecapPanelContent]). */
+@Composable
+internal fun ChatStageRecapBody(
+    conversationFlow: StateFlow<Conversation>,
+    recapStateFlow: StateFlow<RecapState>,
+    timelineLoadState: StateFlow<ConversationTimelineLoadState>,
+    onRefresh: () -> Unit,
+    onRename: () -> Unit,
+    onJump: (TimelineJumpTarget) -> Unit,
+    onUseNextStep: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val newSessionLabel = stringResource(R.string.chat_page_new_session)
+    val conversation by conversationFlow.collectAsStateWithLifecycle()
+    val recapState by recapStateFlow.collectAsStateWithLifecycle()
+    val freshness = recapState.recap?.freshnessForWindow(conversation)
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+    ) {
+        ChatRecapPanelContent(
+            title = conversation.title.ifBlank { newSessionLabel },
+            state = recapState,
+            freshness = freshness,
+            isJumpable = { node -> node.isJumpableInWindow(conversation, timelineLoadState.value.isFullyLoaded) },
+            onRename = onRename,
+            onRefresh = onRefresh,
+            onJump = { node ->
+                node.nodeId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                    ?.let { onJump(TimelineJumpTarget(it, node.messageId)) }
+            },
+            onUseNextStep = onUseNextStep,
+        )
+    }
+}
+
+/** Embedded artifact shelf list body for the wide-screen companion stage (reuses [ChatShelfPanelContent]). */
+@Composable
+internal fun ChatStageShelfBody(
+    conversationFlow: StateFlow<Conversation>,
+    settingsFlow: StateFlow<Settings>,
+    loadFullConversation: suspend () -> Conversation,
+    onOpen: (ShelfItem) -> Unit,
+    onOpenRun: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val refreshKeyFlow = remember(conversationFlow) {
+        conversationFlow
+            .map { conversation ->
+                conversation.messageNodes.size to conversation.messageNodes.lastOrNull()
+                    ?.let { it.messages.getOrNull(it.selectIndex) }
+            }
+            .distinctUntilChanged { old, new -> old.first == new.first && old.second === new.second }
+    }
+    val refreshKey by refreshKeyFlow.collectAsStateWithLifecycle(initialValue = null)
+    val settings by settingsFlow.collectAsStateWithLifecycle()
+    val generativeUiSetting = settings.agentRuntime.generativeUi
+    val captures = koinInject<ScreenProcessCaptures>()
+    val revision by captures.revision.collectAsStateWithLifecycle()
+    val contents by produceState<ShelfContents?>(null, refreshKey, generativeUiSetting, revision) {
+        if (value != null) delay(400)
+        value = runCatching {
+            val full = loadFullConversation()
+            withContext(Dispatchers.IO) {
+                val items = full.collectShelfItems(generativeUiSetting, captures.savedImages())
+                val regularFiles = items.mapNotNull { it.target.localImageFile() }.toSet()
+                val runs = full.screenCaptureRuns()
+                val legacy = buildMap {
+                    for (run in runs) for (file in run.files) {
+                        if (file !in regularFiles && captures.needsMigration(run.id, file)) put(file, run.id)
+                    }
+                }
+                ShelfContents(items, legacy, runs.filter { captures.frames(it.id, null).isNotEmpty() })
+            }
+        }.getOrElse { error ->
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            value
+        }
+    }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val legacy = contents?.legacy.orEmpty()
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+    ) {
+        ChatShelfPanelContent(items = contents?.items, onOpen = onOpen, onClose = null) {
             val runs = contents?.runs.orEmpty()
             var showRuns by remember(conversationFlow) { mutableStateOf(false) }
             if (runs.isNotEmpty()) {

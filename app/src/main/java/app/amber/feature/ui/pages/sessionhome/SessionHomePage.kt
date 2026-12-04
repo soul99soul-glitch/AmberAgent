@@ -64,7 +64,6 @@ import app.amber.agent.R
 import app.amber.agent.Screen
 import app.amber.agent.LAST_CONVERSATION_ID_PREF
 import app.amber.feature.modelcouncil.CouncilRoomOpResult
-import app.amber.feature.ui.adaptive.LocalTwoPaneLayout
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.ds.AMBER_HDR_IDLE_HEADROOM
 import app.amber.feature.ui.components.ds.supportsAmberHdr
@@ -198,12 +197,8 @@ fun SessionHomePage() {
         }
     }
     val operationError = stringResource(R.string.error_title_operation)
-    // Beside a chat (tablet / unfolded landscape) the composer owns the bottom edge, so the
-    // floating new-session pill moves into the header.
-    val inTwoPane = LocalTwoPaneLayout.current != null
     // 首页是 hub：用 push（保留 SessionHome 在栈底），返回能回到首页；不能用 navigateToChatPage
-    // （其内部 clearAndNavigate 会清掉首页）。popUpTo 在手机上是空操作（首页在栈顶才点得到），
-    // 两栏时把右栏已开的会话换掉，而不是越叠越深。
+    // （其内部 clearAndNavigate 会清掉首页）。
     val openChat = homeChatNavigation(navController)
 
     LaunchedEffect(homeSearchQuery, untitledConversationLabel) {
@@ -289,9 +284,7 @@ fun SessionHomePage() {
                             onOpenSearch = { homeSearchExpanded = true },
                             onOpenSettings = { navController.navigate(Screen.Setting) },
                             onOpenProfile = { navController.navigate(Screen.Profile) },
-                            onNewSession = if (inTwoPane && !imeVisible) {
-                                { openChat(Screen.Chat(id = Uuid.random().toString())) }
-                            } else null,
+                            onNewSession = null,
                         )
                     }
 
@@ -372,23 +365,20 @@ fun SessionHomePage() {
                 modifier = Modifier.align(Alignment.TopCenter),
             )
 
-            if (!inTwoPane) {
-                // 列表底部渐隐，给 FAB 让出视觉空间（对齐设计稿的 mask 渐隐）。
-                // 列表沉浸到小白条下方，渐隐也铺到屏幕底；高度 = navigationBars + 72
-                // （FAB 占位 bottom 24 + 胶囊高 48），盖住胶囊顶缘以上的列表行。
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 72.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, tokens.bg),
-                            )
+            // 列表底部渐隐，给 FAB 让出视觉空间（对齐设计稿的 mask 渐隐）。
+            // 列表沉浸到小白条下方，渐隐也铺到屏幕底；高度 = navigationBars + 72
+            // （FAB 占位 bottom 24 + 胶囊高 48），盖住胶囊顶缘以上的列表行。
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 72.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, tokens.bg),
                         )
-                )
-
-            }
+                    )
+            )
 
             // Measure the complete overlay, including IME/navigation insets. The
             // list reserves the actual height even with large text or two panes.
@@ -401,7 +391,7 @@ fun SessionHomePage() {
                     .padding(bottom = 12.dp),
                 horizontalAlignment = Alignment.End,
             ) {
-                if (!inTwoPane && !imeVisible) {
+                if (!imeVisible) {
                     // Floating new-session button —— iOS 同款胶囊（铅笔 + 新对话）
                     Box(
                         modifier = Modifier

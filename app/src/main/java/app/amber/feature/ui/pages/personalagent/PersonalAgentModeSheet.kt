@@ -651,7 +651,7 @@ private fun ModeSheetHeaderTitleLayer(
 }
 
 @Composable
-private fun PersonalAgentTasksPanelBody(
+internal fun PersonalAgentTasksPanelBody(
     mainConversationId: String,
     onOpenConversation: (String) -> Unit,
     onDelegateSuggestion: (PersonalTodoItem) -> Unit,
@@ -727,7 +727,7 @@ private fun PersonalAgentTasksPanelBody(
 }
 
 @Composable
-private fun PersonalAgentNotesWallPanelBody(
+internal fun PersonalAgentNotesWallPanelBody(
     mainConversationId: String,
     onContinueInChat: (NotesWallEntry) -> Unit,
     onOpenProactiveSettings: () -> Unit,

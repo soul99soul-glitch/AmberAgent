@@ -16,6 +16,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -35,9 +36,17 @@ import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
 import app.amber.feature.macgateway.ProactiveFeedbackAction
 import app.amber.feature.macgateway.ProactiveForegroundStageTracker
+import app.amber.feature.ui.adaptive.ChatStageController
+import app.amber.feature.ui.adaptive.ChatStageState
+import app.amber.feature.ui.adaptive.StageContentKind
+import app.amber.feature.ui.adaptive.StageMode
+import app.amber.feature.ui.adaptive.WIDE_STAGE_PINNED_PREF_KEY
+import app.amber.feature.ui.adaptive.rememberWindowShellLayout
 import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
+import app.amber.feature.ui.hooks.readStringPreference
+import app.amber.feature.ui.hooks.writeStringPreference
 import app.amber.feature.ui.pages.chat.ChatPage
 import app.amber.feature.ui.pages.chat.PersonalAgentStage
 import app.amber.feature.ui.pages.chat.PersonalAgentTopBarState
@@ -158,7 +167,7 @@ fun PersonalAgentPage(
             flowOf(0)
         }
     }
-    val proactiveBadgeCountState = proactiveBadgeCountFlow.collectAsStateWithLifecycle(initialValue = 0)
+    val proactiveBadgeCountState = proactiveBadgeCountFlow.collectAsStateWithLifecycle<Int?>(initialValue = null)
 
     val activeTaskCountFlow = remember(
         personalTodoStore,
@@ -203,12 +212,94 @@ fun PersonalAgentPage(
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
     }
-    val activeTaskCountState = activeTaskCountFlow.collectAsStateWithLifecycle(initialValue = 0)
+    val activeTaskCountState = activeTaskCountFlow.collectAsStateWithLifecycle<Int?>(initialValue = null)
+
+    val context = LocalContext.current
+    val shellLayout = rememberWindowShellLayout()
+    val stageController = rememberSaveable(saver = ChatStageController.Saver) {
+        ChatStageController(ChatStageState(lastStageMode = shellLayout.stageMode))
+    }
+    val stageState = stageController.state
+    val isWideStage = shellLayout.stageMode != StageMode.SHEET
 
     var activeTab by rememberSaveable { mutableStateOf(PersonalAgentModeTab.CHAT) }
+    val persistPinPreference: () -> Unit = {
+        context.writeStringPreference(
+            WIDE_STAGE_PINNED_PREF_KEY,
+            stageController.state.serializePinPreference(),
+        )
+    }
+
+    LaunchedEffect(context) {
+        val rawPin = context.readStringPreference(WIDE_STAGE_PINNED_PREF_KEY)
+        val opened = stageController.hydratePinned(rawPin, stageController.state.lastStageMode)
+        if (opened) {
+            when (stageController.state.content) {
+                StageContentKind.TASKS -> activeTab = PersonalAgentModeTab.TASKS
+                StageContentKind.NOTES -> activeTab = PersonalAgentModeTab.CENTER
+                else -> Unit
+            }
+        }
+    }
+
+    // Restrained background signal tracking: NEVER auto-open the stage; only light up the Amber Seam.
+    var lastObservedTaskCount by remember { mutableStateOf<Int?>(null) }
+    var lastObservedNotesCount by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(activeTaskCountState.value, shellLayout.stageMode, stageState.isOpen) {
+        val count = activeTaskCountState.value ?: return@LaunchedEffect
+        val prev = lastObservedTaskCount
+        lastObservedTaskCount = count
+        if (prev != null && count > prev && shellLayout.stageMode != StageMode.SHEET && !stageController.state.isOpen) {
+            stageController.markUnseen(StageContentKind.TASKS, count - prev)
+        }
+    }
+    LaunchedEffect(proactiveBadgeCountState.value, shellLayout.stageMode, stageState.isOpen) {
+        val count = proactiveBadgeCountState.value ?: return@LaunchedEffect
+        val prev = lastObservedNotesCount
+        lastObservedNotesCount = count
+        if (prev != null && count > prev && shellLayout.stageMode != StageMode.SHEET && !stageController.state.isOpen) {
+            stageController.markUnseen(StageContentKind.NOTES, count - prev)
+        }
+    }
+
+    fun applyBottomTabSelection(target: PersonalAgentModeTab) {
+        if (!isWideStage) {
+            activeTab = target
+            return
+        }
+        when (target) {
+            PersonalAgentModeTab.CHAT -> {
+                activeTab = PersonalAgentModeTab.CHAT
+                stageController.close()
+            }
+            PersonalAgentModeTab.TASKS -> {
+                activeTab = PersonalAgentModeTab.TASKS
+                stageController.open(StageContentKind.TASKS, byUser = true, stageMode = shellLayout.stageMode)
+                if (stageController.state.pinnedOnExpanded) persistPinPreference()
+            }
+            PersonalAgentModeTab.CENTER -> {
+                activeTab = PersonalAgentModeTab.CENTER
+                stageController.open(StageContentKind.NOTES, byUser = true, stageMode = shellLayout.stageMode)
+                if (stageController.state.pinnedOnExpanded) persistPinPreference()
+            }
+        }
+    }
+
+    val effectiveBottomTab = if (isWideStage) {
+        when (stageState.content) {
+            StageContentKind.TASKS -> PersonalAgentModeTab.TASKS
+            StageContentKind.NOTES -> PersonalAgentModeTab.CENTER
+            else -> PersonalAgentModeTab.CHAT
+        }
+    } else {
+        activeTab
+    }
+
     val selectHost: (GatewayEndpointRole?) -> Unit = { role ->
         if (gatewayReady) {
-            activeTab = PersonalAgentModeTab.CHAT
+            if (!isWideStage) {
+                activeTab = PersonalAgentModeTab.CHAT
+            }
             if (role != null && activeSpecialistBot != null) {
                 stageConversationId = mainId
             }
@@ -224,8 +315,109 @@ fun PersonalAgentPage(
     }
     val openGatewayPairing: () -> Unit = {
         activeTab = PersonalAgentModeTab.CHAT
+        if (isWideStage) stageController.closeDrawer()
         navController.navigate(Screen.SettingExperimentalMacGateway) {
             launchSingleTop = true
+        }
+    }
+
+    val openConversationFromPanel: (String) -> Unit = { targetConvId ->
+        if (runCatching { Uuid.parse(targetConvId) }.isSuccess) {
+            stageConversationId = targetConvId
+        }
+    }
+    val delegateSuggestionFromPanel: (PersonalTodoItem) -> Unit = { item ->
+        stageConversationId = mainId
+        personalTodoStore.adoptAndAttachConversation(
+            id = item.id,
+            conversationId = mainId,
+            sourceLabel = "主对话",
+        )
+        val prompt = buildString {
+            append("帮我处理一下：")
+            append(item.title)
+            if (item.note.isNotBlank()) {
+                append("\n补充背景：")
+                append(item.note)
+            }
+        }
+        val targetSlot = readyDialogueRole?.let { macGatewayRepository.slot(it) }
+        if (targetSlot != null && targetSlot.state.value.loaded && targetSlot.state.value.isCloudDialogueActive) {
+            val generation = targetSlot.connectionGeneration.value
+            scope.launch {
+                runCatching {
+                    targetSlot.sendCloudMessage(
+                        conversationId = mainId,
+                        text = prompt,
+                        expectedConnectionGeneration = generation,
+                    )
+                }
+            }
+        } else {
+            koin.get<ChatService>().sendMessage(
+                conversationId = mainUuid,
+                content = listOf(UIMessagePart.Text(prompt)),
+            )
+        }
+    }
+    val openProactiveSettingsFromPanel: () -> Unit = {
+        navController.navigate(Screen.CloudProactiveCenter) {
+            launchSingleTop = true
+        }
+    }
+    val continueNoteInChatFromPanel: (NotesWallEntry) -> Unit = { entry ->
+        val targetConvId = entry.conversationId
+            ?.takeIf { runCatching { Uuid.parse(it) }.isSuccess }
+            ?: mainId
+        val targetUuid = Uuid.parse(targetConvId)
+        stageConversationId = targetConvId
+        val isSpecialistTarget = targetConvId != mainId
+        val followUpPrompt = buildString {
+            append("关于这条动态留言「")
+            append(entry.title)
+            append("」，我们接着聊聊。")
+            val excerpt = entry.body.trim().take(240)
+            if (excerpt.isNotEmpty() && excerpt != entry.title) {
+                append("\n\n原留言摘录：")
+                append(excerpt)
+            }
+        }
+        val cloudCard = entry.cloudCard
+        val targetSlot = if (!isSpecialistTarget) {
+            readyDialogueRole?.let { macGatewayRepository.slot(it) }
+        } else {
+            null
+        }
+        val cloudSendReady = targetSlot != null &&
+            targetSlot.state.value.loaded &&
+            targetSlot.state.value.isCloudDialogueActive
+        if (cloudCard != null && cloudSendReady) {
+            scope.launch {
+                runCatching { proactiveRepository.act(cloudCard, targetConvId) }
+            }
+        } else if (cloudSendReady) {
+            val generation = targetSlot.connectionGeneration.value
+            scope.launch {
+                runCatching {
+                    targetSlot.sendCloudMessage(
+                        conversationId = targetConvId,
+                        text = followUpPrompt,
+                        expectedConnectionGeneration = generation,
+                    )
+                }
+            }
+        } else {
+            koin.get<ChatService>().sendMessage(
+                conversationId = targetUuid,
+                content = listOf(UIMessagePart.Text(followUpPrompt)),
+            )
+            if (cloudCard != null) {
+                scope.launch {
+                    runCatching {
+                        proactiveRepository.sendFeedback(cloudCard, ProactiveFeedbackAction.REPLIED)
+                    }
+                }
+            }
         }
     }
 
@@ -243,20 +435,32 @@ fun PersonalAgentPage(
     val latestRemoteConnection = rememberUpdatedState(remoteConnection)
     val latestActiveConnection = rememberUpdatedState(activeConnection)
     val latestSpecialistBots = rememberUpdatedState(specialistBots)
-    val latestActiveTab = rememberUpdatedState(activeTab)
+    val latestEffectiveBottomTab = rememberUpdatedState(effectiveBottomTab)
+    val latestApplyBottomTabSelection = rememberUpdatedState(::applyBottomTabSelection)
+    val latestOpenConversationFromPanel = rememberUpdatedState(openConversationFromPanel)
+    val latestDelegateSuggestionFromPanel = rememberUpdatedState(delegateSuggestionFromPanel)
+    val latestOpenProactiveSettingsFromPanel = rememberUpdatedState(openProactiveSettingsFromPanel)
+    val latestContinueNoteInChatFromPanel = rememberUpdatedState(continueNoteInChatFromPanel)
+    val latestShellLayout = rememberUpdatedState(shellLayout)
 
     val renderBottomBar: @Composable () -> Unit = remember(activeTaskCountState) {
         {
             PersonalAgentBottomBar(
-                selectedTab = latestActiveTab.value,
-                activeTaskCount = activeTaskCountState.value,
+                selectedTab = latestEffectiveBottomTab.value,
+                activeTaskCount = activeTaskCountState.value ?: 0,
                 selectedRole = latestEffectiveDialogueRole.value,
                 cloud = latestGatewayState.value,
                 mac = latestMacState.value,
-                onSelectChat = { activeTab = PersonalAgentModeTab.CHAT },
-                onOpenTasks = { activeTab = nextModeTabOnTap(latestActiveTab.value, PersonalAgentModeTab.TASKS) },
-                onOpenCenter = { activeTab = nextModeTabOnTap(latestActiveTab.value, PersonalAgentModeTab.CENTER) },
-                onScrubTab = { target -> activeTab = target },
+                onSelectChat = { latestApplyBottomTabSelection.value(PersonalAgentModeTab.CHAT) },
+                onOpenTasks = {
+                    val next = nextModeTabOnTap(latestEffectiveBottomTab.value, PersonalAgentModeTab.TASKS)
+                    latestApplyBottomTabSelection.value(next)
+                },
+                onOpenCenter = {
+                    val next = nextModeTabOnTap(latestEffectiveBottomTab.value, PersonalAgentModeTab.CENTER)
+                    latestApplyBottomTabSelection.value(next)
+                },
+                onScrubTab = { target -> latestApplyBottomTabSelection.value(target) },
                 onSelectHost = { role -> latestSelectHost.value(role) },
                 onOpenGatewayPairing = {
                     if (latestGatewayReady.value) {
@@ -283,14 +487,7 @@ fun PersonalAgentPage(
                 shelfOpen = headerState.shelfOpen,
                 shelfItemCount = headerState.shelfItemCount,
                 onOpenWorkspace = headerState.onOpenWorkspace,
-                onOpenAgentSoul = {
-                    if (currentBot != null) {
-                        editingBot = currentBot
-                        botEditorOpen = true
-                    } else {
-                        headerState.onOpenAgentSoul()
-                    }
-                },
+                onOpenAgentSoul = headerState.onOpenAgentSoul,
                 onTopicClick = headerState.onTopicClick,
                 onStop = headerState.onStop,
                 onToggleShelf = headerState.onToggleShelf,
@@ -306,12 +503,17 @@ fun PersonalAgentPage(
                 } else {
                     null
                 },
+                compactHeader = headerState.compactHeader,
+                readingWidthDp = headerState.readingWidthDp,
+                conversationOffsetXPx = headerState.conversationOffsetXPx,
+                trailingEndInsetPx = headerState.trailingEndInsetPx,
             )
         }
     }
 
     val workspaceSheet: @Composable (
         visible: Boolean,
+        useSideDrawer: Boolean,
         hasMessages: Boolean,
         soulDisplayName: String,
         onDismiss: () -> Unit,
@@ -319,10 +521,12 @@ fun PersonalAgentPage(
         onOpenAgentSoul: () -> Unit,
         onHandoffConversation: (() -> Unit)?,
     ) -> Unit = remember(mainUuid, mainId, navController, proactiveBadgeCountState) {
-        { visible, hasMessages, soulDisplayName, onDismiss, onToggleShelf, onOpenAgentSoul, onHandoffConversation ->
-            if (visible) {
+        { visible, useSideDrawer, hasMessages, soulDisplayName, onDismiss, onToggleShelf, onOpenAgentSoul, onHandoffConversation ->
+            if (visible || useSideDrawer) {
                 val activeConversationIds by koinInject<ChatService>().activeConversationIds.collectAsStateWithLifecycle()
                 PersonalAgentWorkspaceSheet(
+                    visible = visible,
+                    useSideDrawer = useSideDrawer,
                     currentConversationId = latestResolvedUuid.value,
                     mainConversationId = mainUuid,
                     soulDisplayName = soulDisplayName,
@@ -330,7 +534,7 @@ fun PersonalAgentPage(
                         ?: latestActiveConnection.value?.name
                         ?: latestMacState.value.connection?.name,
                     hasMessages = hasMessages,
-                    proactiveBadgeCount = proactiveBadgeCountState.value,
+                    proactiveBadgeCount = proactiveBadgeCountState.value ?: 0,
                     specialistBots = latestSpecialistBots.value,
                     runningConversationIds = activeConversationIds,
                     onDismiss = onDismiss,
@@ -361,10 +565,10 @@ fun PersonalAgentPage(
                         }
                     },
                     onOpenTasks = {
-                        activeTab = PersonalAgentModeTab.TASKS
+                        latestApplyBottomTabSelection.value(PersonalAgentModeTab.TASKS)
                     },
                     onOpenProactiveCenter = {
-                        activeTab = PersonalAgentModeTab.CENTER
+                        latestApplyBottomTabSelection.value(PersonalAgentModeTab.CENTER)
                     },
                     onOpenPairedGateway = { latestOpenGatewayPairing.value() },
                     onToggleShelf = onToggleShelf,
@@ -374,20 +578,86 @@ fun PersonalAgentPage(
         }
     }
 
+    val tasksStageBody: @Composable () -> Unit = remember(mainId) {
+        {
+            PersonalAgentTasksPanelBody(
+                mainConversationId = mainId,
+                onOpenConversation = { convId ->
+                    if (latestShellLayout.value.stageMode == StageMode.OVERLAY) {
+                        stageController.close()
+                    }
+                    latestOpenConversationFromPanel.value(convId)
+                },
+                onDelegateSuggestion = { item ->
+                    if (latestShellLayout.value.stageMode == StageMode.OVERLAY) {
+                        stageController.close()
+                    }
+                    latestDelegateSuggestionFromPanel.value(item)
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+    val notesStageBody: @Composable () -> Unit = remember(mainId) {
+        {
+            PersonalAgentNotesWallPanelBody(
+                mainConversationId = mainId,
+                onContinueInChat = { entry ->
+                    if (latestShellLayout.value.stageMode == StageMode.OVERLAY) {
+                        stageController.close()
+                    }
+                    latestContinueNoteInChatFromPanel.value(entry)
+                },
+                onOpenProactiveSettings = {
+                    latestOpenProactiveSettingsFromPanel.value()
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+
+    val personaStatusText = remember(
+        activeSpecialistBot,
+        effectiveDialogueRole,
+        activeConnection?.name,
+        macState.connection?.name,
+    ) {
+        when {
+            activeSpecialistBot != null -> "专职助手 · 本机"
+            effectiveDialogueRole == GatewayEndpointRole.CLOUD -> {
+                activeConnection?.name?.takeIf { it.isNotBlank() }?.let { "云端 · $it" } ?: "云端"
+            }
+            effectiveDialogueRole == GatewayEndpointRole.MAC -> {
+                macState.connection?.name?.takeIf { it.isNotBlank() }?.let { "Mac · $it" } ?: "Mac"
+            }
+            else -> "本机"
+        }
+    }
+    val personaIsLiveReady = if (effectiveDialogueRole != null) remoteConnection != null else true
+
     val dialogueGeneration = when (effectiveDialogueRole) {
         GatewayEndpointRole.CLOUD -> gatewayState.generation
         GatewayEndpointRole.MAC -> macState.generation
         null -> null
     }
-    val isModeOverlayOpen = activeTab != PersonalAgentModeTab.CHAT
+    val isModeOverlayOpen = !isWideStage && activeTab != PersonalAgentModeTab.CHAT
     val stage = remember(
         effectiveDialogueRole,
         dialogueGeneration,
         isModeOverlayOpen,
         activeSpecialistBot,
+        shellLayout,
+        stageController,
+        activeTab,
+        activeTaskCountState.value,
+        proactiveBadgeCountState.value,
+        personaStatusText,
+        personaIsLiveReady,
         topChrome,
         renderBottomBar,
         workspaceSheet,
+        tasksStageBody,
+        notesStageBody,
     ) {
         PersonalAgentStage(
             dialogueRole = effectiveDialogueRole,
@@ -397,6 +667,22 @@ fun PersonalAgentPage(
             topChrome = topChrome,
             bottomChrome = renderBottomBar,
             workspaceSheet = workspaceSheet,
+            shellLayout = shellLayout,
+            stageController = stageController,
+            activeBottomTab = activeTab,
+            activeTaskCount = activeTaskCountState.value ?: 0,
+            unreadNotesCount = proactiveBadgeCountState.value ?: 0,
+            personaStatusText = personaStatusText,
+            personaIsLiveReady = personaIsLiveReady,
+            onSyncBottomTab = { tab -> activeTab = tab },
+            onPersistPinPreference = persistPinPreference,
+            onOpenSpecialistBotEditor = { bot ->
+                editingBot = bot
+                botEditorOpen = true
+            },
+            onOpenProactiveSettings = openProactiveSettingsFromPanel,
+            tasksStageBody = tasksStageBody,
+            notesStageBody = notesStageBody,
         )
     }
 
@@ -420,108 +706,13 @@ fun PersonalAgentPage(
             }
 
             PersonalAgentModeSheetOverlay(
-                activeTab = activeTab,
+                activeTab = if (isWideStage) PersonalAgentModeTab.CHAT else activeTab,
                 onSelectTab = { activeTab = it },
                 mainConversationId = mainId,
-                onOpenConversation = { targetConvId ->
-                    if (runCatching { Uuid.parse(targetConvId) }.isSuccess) {
-                        stageConversationId = targetConvId
-                    }
-                },
-                onDelegateSuggestion = { item: PersonalTodoItem ->
-                    stageConversationId = mainId
-                    personalTodoStore.adoptAndAttachConversation(
-                        id = item.id,
-                        conversationId = mainId,
-                        sourceLabel = "主对话",
-                    )
-                    val prompt = buildString {
-                        append("帮我处理一下：")
-                        append(item.title)
-                        if (item.note.isNotBlank()) {
-                            append("\n补充背景：")
-                            append(item.note)
-                        }
-                    }
-                    val targetSlot = readyDialogueRole?.let { macGatewayRepository.slot(it) }
-                    if (targetSlot != null && targetSlot.state.value.loaded && targetSlot.state.value.isCloudDialogueActive) {
-                        val generation = targetSlot.connectionGeneration.value
-                        scope.launch {
-                            runCatching {
-                                targetSlot.sendCloudMessage(
-                                    conversationId = mainId,
-                                    text = prompt,
-                                    expectedConnectionGeneration = generation,
-                                )
-                            }
-                        }
-                    } else {
-                        koin.get<ChatService>().sendMessage(
-                            conversationId = mainUuid,
-                            content = listOf(UIMessagePart.Text(prompt)),
-                        )
-                    }
-                },
-                onOpenProactiveSettings = {
-                    navController.navigate(Screen.CloudProactiveCenter) {
-                        launchSingleTop = true
-                    }
-                },
-                onContinueNoteInChat = { entry ->
-                    val targetConvId = entry.conversationId
-                        ?.takeIf { runCatching { Uuid.parse(it) }.isSuccess }
-                        ?: mainId
-                    val targetUuid = Uuid.parse(targetConvId)
-                    stageConversationId = targetConvId
-                    val isSpecialistTarget = targetConvId != mainId
-                    val followUpPrompt = buildString {
-                        append("关于这条动态留言「")
-                        append(entry.title)
-                        append("」，我们接着聊聊。")
-                        val excerpt = entry.body.trim().take(240)
-                        if (excerpt.isNotEmpty() && excerpt != entry.title) {
-                            append("\n\n原留言摘录：")
-                            append(excerpt)
-                        }
-                    }
-                    val cloudCard = entry.cloudCard
-                    val targetSlot = if (!isSpecialistTarget) {
-                        readyDialogueRole?.let { macGatewayRepository.slot(it) }
-                    } else {
-                        null
-                    }
-                    val cloudSendReady = targetSlot != null &&
-                        targetSlot.state.value.loaded &&
-                        targetSlot.state.value.isCloudDialogueActive
-                    if (cloudCard != null && cloudSendReady) {
-                        scope.launch {
-                            runCatching { proactiveRepository.act(cloudCard, targetConvId) }
-                        }
-                    } else if (cloudSendReady) {
-                        val generation = targetSlot.connectionGeneration.value
-                        scope.launch {
-                            runCatching {
-                                targetSlot.sendCloudMessage(
-                                    conversationId = targetConvId,
-                                    text = followUpPrompt,
-                                    expectedConnectionGeneration = generation,
-                                )
-                            }
-                        }
-                    } else {
-                        koin.get<ChatService>().sendMessage(
-                            conversationId = targetUuid,
-                            content = listOf(UIMessagePart.Text(followUpPrompt)),
-                        )
-                        if (cloudCard != null) {
-                            scope.launch {
-                                runCatching {
-                                    proactiveRepository.sendFeedback(cloudCard, ProactiveFeedbackAction.REPLIED)
-                                }
-                            }
-                        }
-                    }
-                },
+                onOpenConversation = openConversationFromPanel,
+                onDelegateSuggestion = delegateSuggestionFromPanel,
+                onOpenProactiveSettings = openProactiveSettingsFromPanel,
+                onContinueNoteInChat = continueNoteInChatFromPanel,
                 bottomBar = renderBottomBar,
             )
 

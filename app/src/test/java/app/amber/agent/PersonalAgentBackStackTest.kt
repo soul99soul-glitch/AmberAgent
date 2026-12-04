@@ -4,9 +4,6 @@ import android.app.Application
 import android.content.Context
 import androidx.navigation3.runtime.NavKey
 import androidx.test.core.app.ApplicationProvider
-import app.amber.feature.ui.adaptive.TwoPaneRole
-import app.amber.feature.ui.adaptive.TwoPaneSlots
-import app.amber.feature.ui.adaptive.twoPaneSlots
 import app.amber.feature.ui.context.Navigator
 import app.amber.feature.ui.hooks.readStringPreference
 import app.amber.feature.ui.hooks.writeStringPreference
@@ -96,27 +93,13 @@ class PersonalAgentBackStackTest {
     }
 
     @Test
-    fun `PersonalAgent entry is single-pane while SessionHome and Chat keep two-pane roles`() {
+    fun `PersonalAgent, SessionHome, and Chat all stay single-pane without legacy two-pane roles`() {
         val entries = appNavigationEntries()
         val chat = Screen.Chat("33333333-3333-3333-3333-333333333333")
 
-        val personalAgentRole = entries(Screen.PersonalAgent).metadata["app.amber.adaptive.twoPaneRole"] as? TwoPaneRole
-        val sessionHomeRole = entries(Screen.SessionHome).metadata["app.amber.adaptive.twoPaneRole"] as? TwoPaneRole
-        val chatRole = entries(chat).metadata["app.amber.adaptive.twoPaneRole"] as? TwoPaneRole
-
-        assertNull("PersonalAgent must be registered as single-pane", personalAgentRole)
-        assertEquals(TwoPaneRole.List, sessionHomeRole)
-        assertEquals(TwoPaneRole.Detail, chatRole)
-
-        assertNull(twoPaneSlots(listOf(personalAgentRole)))
-        assertEquals(
-            TwoPaneSlots(listIndex = 1, detailIndex = null),
-            twoPaneSlots(listOf(personalAgentRole, sessionHomeRole)),
-        )
-        assertEquals(
-            TwoPaneSlots(listIndex = 1, detailIndex = 2),
-            twoPaneSlots(listOf(personalAgentRole, sessionHomeRole, chatRole)),
-        )
+        assertNull(entries(Screen.PersonalAgent).metadata["app.amber.adaptive.twoPaneRole"])
+        assertNull(entries(Screen.SessionHome).metadata["app.amber.adaptive.twoPaneRole"])
+        assertNull(entries(chat).metadata["app.amber.adaptive.twoPaneRole"])
     }
 
     @Test

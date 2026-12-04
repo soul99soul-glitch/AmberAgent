@@ -65,8 +65,6 @@ import app.amber.feature.ui.pages.share.handler.ShareHandlerPage
 import app.amber.feature.ui.pages.stats.StatsPage
 import app.amber.feature.ui.pages.webview.WebViewPage
 import app.amber.feature.ui.pages.webmount.WebMountSessionPage
-import app.amber.feature.ui.adaptive.TwoPaneRole
-import app.amber.feature.ui.adaptive.twoPaneMetadata
 import app.amber.feature.ui.theme.ThemePageChrome
 import app.amber.feature.ui.theme.themePageChromeMetadata
 import kotlin.uuid.Uuid
@@ -78,7 +76,7 @@ internal fun appNavigationEntries(
     },
 ): (NavKey) -> NavEntry<NavKey> = entryProvider {
     entry<Screen.Chat>(
-        metadata = themePageChromeMetadata(ThemePageChrome.ConversationHome) + twoPaneMetadata(TwoPaneRole.Detail),
+        metadata = themePageChromeMetadata(ThemePageChrome.ConversationHome),
     ) { chat -> personalAgentContent(chat) }
 
     // No transition override: fall back to NavDisplay's default
@@ -109,7 +107,7 @@ internal fun appNavigationEntries(
     }
 
     entry<Screen.SessionHome>(
-        metadata = themePageChromeMetadata(ThemePageChrome.Home) + twoPaneMetadata(TwoPaneRole.List),
+        metadata = themePageChromeMetadata(ThemePageChrome.Home),
     ) {
         SessionHomePage()
     }

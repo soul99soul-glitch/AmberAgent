@@ -6,67 +6,87 @@ import app.amber.agent.Screen
 import app.amber.feature.ui.context.Navigator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TwoPaneLayoutTest {
     @Test
-    fun tabletAndUnfoldedLandscapeUseTwoPanes() {
-        assertTrue(isTwoPaneWindow(widthDp = 1280f, heightDp = 800f))
-        assertTrue(isTwoPaneWindow(widthDp = 841f, heightDp = 701f))
+    fun compactPhoneKeepsFullWidthSheetShell() {
+        val portrait = resolveShellLayout(widthDp = 411f, heightDp = 914f)
+        assertEquals(ShellTier.COMPACT, portrait.tier)
+        assertEquals(StageMode.SHEET, portrait.stageMode)
+        assertEquals(411, portrait.readingWidthDp)
+        assertEquals(0, portrait.stageWidthDp)
+        assertFalse(portrait.compactHeader)
+        assertEquals(0, conversationOffsetX(portrait, inlineStageOpen = false))
+        assertEquals(0, conversationOffsetX(portrait, inlineStageOpen = true))
+
+        val edgeCompact = resolveShellLayout(widthDp = 599f, heightDp = 640f)
+        assertEquals(ShellTier.COMPACT, edgeCompact.tier)
+        assertFalse("compact tier never enables compactHeader", edgeCompact.compactHeader)
     }
 
     @Test
-    fun portraitTabletsAndLandscapePhonesStaySinglePane() {
-        assertFalse(isTwoPaneWindow(widthDp = 800f, heightDp = 1280f))
-        assertFalse(isTwoPaneWindow(widthDp = 701f, heightDp = 841f))
-        assertFalse(isTwoPaneWindow(widthDp = 914f, heightDp = 411f))
-        assertFalse(isTwoPaneWindow(widthDp = 411f, heightDp = 914f))
-        // Small landscape tablet window: the chat pane would be narrower than the list.
-        assertFalse(isTwoPaneWindow(widthDp = 700f, heightDp = 520f))
+    fun mediumSquareFoldableUsesCenteredReadingColumnAndOverlayStage() {
+        val squareFold = resolveShellLayout(widthDp = 750f, heightDp = 780f)
+        assertEquals(ShellTier.MEDIUM, squareFold.tier)
+        assertEquals(StageMode.OVERLAY, squareFold.stageMode)
+        assertEquals(600, squareFold.readingWidthDp)
+        assertEquals(436, squareFold.stageWidthDp) // snap4(750 * 0.58 = 435 -> 436)
+        assertFalse(squareFold.compactHeader)
+        assertEquals(75, conversationOffsetX(squareFold, inlineStageOpen = false))
+        assertEquals(75, conversationOffsetX(squareFold, inlineStageOpen = true))
+
+        val smallMedium = resolveShellLayout(widthDp = 600f, heightDp = 680f)
+        assertEquals(ShellTier.MEDIUM, smallMedium.tier)
+        assertEquals(552, smallMedium.readingWidthDp) // min(600 - 48, 600) = 552
+        assertEquals(380, smallMedium.stageWidthDp) // clamp(348, 380, 480) = 380
+        assertTrue(smallMedium.compactHeader)
     }
 
     @Test
-    fun listPaneIsNarrowAndClamped() {
-        assertEquals(384f, twoPaneListWidth(1280.dp).value, 0.01f)
-        assertEquals(360f, twoPaneListWidth(841.dp).value, 0.01f)
-        assertEquals(400f, twoPaneListWidth(1600.dp).value, 0.01f)
+    fun expandedWideFoldableAndTabletUseZeroReflowInlineStage() {
+        val wideFold = resolveShellLayout(widthDp = 940f, heightDp = 665f)
+        assertEquals(ShellTier.EXPANDED, wideFold.tier)
+        assertEquals(StageMode.INLINE, wideFold.stageMode)
+        assertEquals(560, wideFold.readingWidthDp) // clamp(940 - 380 = 560, 480, 560)
+        assertEquals(380, wideFold.stageWidthDp) // max(360, 940 - 560)
+        assertTrue("short landscape foldable uses compactHeader", wideFold.compactHeader)
+
+        // Zero-reflow check: readingWidthDp is constant, only offsetX shifts from centered to 0.
+        assertEquals(190, conversationOffsetX(wideFold, inlineStageOpen = false))
+        assertEquals(0, conversationOffsetX(wideFold, inlineStageOpen = true))
+
+        val tablet = resolveShellLayout(widthDp = 1280f, heightDp = 800f)
+        assertEquals(ShellTier.EXPANDED, tablet.tier)
+        assertEquals(StageMode.INLINE, tablet.stageMode)
+        assertEquals(560, tablet.readingWidthDp)
+        assertEquals(720, tablet.stageWidthDp)
+        assertFalse(tablet.compactHeader)
+        assertEquals(360, conversationOffsetX(tablet, inlineStageOpen = false))
+        assertEquals(0, conversationOffsetX(tablet, inlineStageOpen = true))
+
+        val edgeExpanded = resolveShellLayout(widthDp = 920f, heightDp = 720f)
+        assertEquals(ShellTier.EXPANDED, edgeExpanded.tier)
+        assertEquals(540, edgeExpanded.readingWidthDp) // snap4(920 - 380 = 540)
+        assertEquals(380, edgeExpanded.stageWidthDp)
+        assertFalse("height == 720 does not enable compactHeader", edgeExpanded.compactHeader)
     }
 
     @Test
-    fun chatCentresInAReadingColumnOnlyWhenThePaneIsWider() {
+    fun nonFiniteOrNonPositiveDimensionsFallbackSafelyToCompact() {
+        val nanLayout = resolveShellLayout(Float.NaN, Float.POSITIVE_INFINITY)
+        assertEquals(ShellTier.COMPACT, nanLayout.tier)
+        assertEquals(0, nanLayout.windowWidthDp)
+        assertEquals(0, nanLayout.readingWidthDp)
+        assertEquals(0, conversationOffsetX(nanLayout, inlineStageOpen = true))
+    }
+
+    @Test
+    fun standaloneChatReadingGutterRemainsConsistent() {
         assertEquals(0f, chatReadingGutter(411.dp).value, 0.01f)
         assertEquals(0f, chatReadingGutter(760.dp).value, 0.01f)
-        // Portrait tablet, single pane.
         assertEquals(20f, chatReadingGutter(800.dp).value, 0.01f)
-        // 1280dp landscape tablet: 1280 - 384 list - hairline ≈ 895dp detail.
-        assertEquals(67.5f, chatReadingGutter(895.dp).value, 0.01f)
-    }
-
-    @Test
-    fun homeAloneGetsAnEmptyDetailPane() {
-        assertEquals(TwoPaneSlots(listIndex = 0, detailIndex = null), slotsOf(listOf(Screen.SessionHome)))
-    }
-
-    @Test
-    fun topChatSitsBesideHome() {
-        assertEquals(
-            TwoPaneSlots(listIndex = 0, detailIndex = 1),
-            slotsOf(listOf(Screen.SessionHome, Screen.Chat("a"))),
-        )
-        // A chat pushed on a chat (notification, search result) still shows beside home.
-        assertEquals(
-            TwoPaneSlots(listIndex = 0, detailIndex = 2),
-            slotsOf(listOf(Screen.SessionHome, Screen.Chat("a"), Screen.Chat("b"))),
-        )
-    }
-
-    @Test
-    fun anyOtherScreenAboveHomeStaysFullScreen() {
-        assertNull(slotsOf(listOf(Screen.SessionHome, Screen.Chat("a"), Screen.Setting)))
-        assertNull(slotsOf(listOf(Screen.SessionHome, Screen.Setting, Screen.Chat("a"))))
-        assertNull(slotsOf(listOf(Screen.Setting)))
     }
 
     @Test
@@ -78,24 +98,4 @@ class TwoPaneLayoutTest {
         }
         assertEquals(listOf(Screen.SessionHome, Screen.Chat("b")), stack)
     }
-
-    @Test
-    fun openingASessionOnPhoneStillPushesOverHome() {
-        val stack = mutableListOf<NavKey>(Screen.SessionHome)
-        Navigator(stack).navigate(Screen.Chat("a")) {
-            popUpTo(Screen.SessionHome)
-            launchSingleTop = true
-        }
-        assertEquals(listOf(Screen.SessionHome, Screen.Chat("a")), stack)
-    }
-
-    private fun slotsOf(keys: List<NavKey>): TwoPaneSlots? = twoPaneSlots(
-        keys.map {
-            when (it) {
-                Screen.SessionHome -> TwoPaneRole.List
-                is Screen.Chat -> TwoPaneRole.Detail
-                else -> null
-            }
-        },
-    )
 }

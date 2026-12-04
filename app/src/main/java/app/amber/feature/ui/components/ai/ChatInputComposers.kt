@@ -593,24 +593,21 @@ private fun MentionPopupHost(
 }
 
 /**
- * Beside the session list the chat is the window's trailing pane, so panels centre over that pane
- * instead of the whole window.
+ * Centers composer popups over the active conversation reading column (whether centered on medium,
+ * left-shifted beside an inline stage on expanded, or full-width on compact phones).
  */
 @Composable
 private fun rememberInputPanelPopupPositionProvider(): androidx.compose.ui.window.PopupPositionProvider {
-    val twoPane = app.amber.feature.ui.adaptive.LocalTwoPaneLayout.current
+    val shell = app.amber.feature.ui.adaptive.LocalFoldableShellContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
-    val endInsetPx = WindowInsets.safeDrawing.let {
-        if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Ltr) it.getRight(density, layoutDirection)
-        else it.getLeft(density, layoutDirection)
+    val columnCenterXPx = shell?.takeIf { it.isWide }?.let { wide ->
+        with(density) { (wide.conversationOffsetXDp.dp + wide.layout.readingWidthDp.dp / 2).roundToPx() }
     }
-    val paneCenterFromEndPx = twoPane?.let { endInsetPx + with(density) { it.detailWidth.roundToPx() } / 2 }
-    return remember(paneCenterFromEndPx) { inputPanelPopupPositionProvider(paneCenterFromEndPx) }
+    return remember(columnCenterXPx) { inputPanelPopupPositionProvider(columnCenterXPx) }
 }
 
 private fun inputPanelPopupPositionProvider(
-    paneCenterFromEndPx: Int?,
+    columnCenterXPx: Int?,
     gapPx: Int = 8,
 ): androidx.compose.ui.window.PopupPositionProvider = object : androidx.compose.ui.window.PopupPositionProvider {
     override fun calculatePosition(
@@ -619,11 +616,15 @@ private fun inputPanelPopupPositionProvider(
         layoutDirection: androidx.compose.ui.unit.LayoutDirection,
         popupContentSize: androidx.compose.ui.unit.IntSize,
     ): androidx.compose.ui.unit.IntOffset {
-        val x = when {
-            paneCenterFromEndPx == null -> (windowSize.width - popupContentSize.width) / 2
-            layoutDirection == androidx.compose.ui.unit.LayoutDirection.Ltr ->
-                windowSize.width - paneCenterFromEndPx - popupContentSize.width / 2
-            else -> paneCenterFromEndPx - popupContentSize.width / 2
+        val x = if (columnCenterXPx == null) {
+            (windowSize.width - popupContentSize.width) / 2
+        } else {
+            val center = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Ltr) {
+                columnCenterXPx
+            } else {
+                windowSize.width - columnCenterXPx
+            }
+            (center - popupContentSize.width / 2).coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0))
         }.coerceAtLeast(0)
         val y = (anchorBounds.top - popupContentSize.height - gapPx).coerceAtLeast(0)
         return androidx.compose.ui.unit.IntOffset(x, y)
@@ -631,15 +632,15 @@ private fun inputPanelPopupPositionProvider(
 }
 
 /**
- * Composer-wide panel: the composer insets its pill 16dp from each edge of the pane, or of the
- * reading column when the pane is wider than it.
+ * Composer-wide panel: aligns with the Personal Agent reading column on wide screens,
+ * and preserves the phone width on compact screens.
  */
 @Composable
 internal fun inputPanelWidth(): androidx.compose.ui.unit.Dp {
-    val readingWidth = app.amber.feature.ui.adaptive.ChatReadingWidth
-    app.amber.feature.ui.adaptive.LocalTwoPaneLayout.current?.let {
-        return minOf(it.detailWidth, readingWidth) - 32.dp
+    app.amber.feature.ui.adaptive.LocalFoldableShellContext.current?.takeIf { it.isWide }?.let { wide ->
+        return (wide.layout.readingWidthDp.dp - 32.dp).coerceAtLeast(280.dp)
     }
+    val readingWidth = app.amber.feature.ui.adaptive.ChatReadingWidth
     val screenWidth = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
     // Phone: unchanged legacy width.
     return if (screenWidth > readingWidth) readingWidth - 32.dp else screenWidth - 24.dp
