@@ -29,9 +29,8 @@ import {
   DeviceToolMailboxRunner,
   estimateBase64DecodedBytes,
 } from '@amber/chat-domain';
-import { getChatKvStore } from '../di/AppContainer.ets';
+import { resolveChatKvStore, resolveFilesRepository } from './ChatKvStoreProvider.ets';
 import { createEntryClipboardPort } from './EntryLocalToolPorts.ets';
-import { getFilesRepository } from './ManagedFileStore.ets';
 import { compressImageAsDataUrl } from './ImageCompress.ets';
 import {
   MacGatewayClient,
@@ -236,7 +235,7 @@ class HarmonyDeviceToolExecutor implements DeviceToolExecutorPort {
     const limit: number = Math.max(1, Math.min(MAX_MEDIA_LATEST_LIMIT, readIntField(args, 'limit', DEFAULT_MEDIA_LATEST_LIMIT)));
     const uploadThumbnail: boolean = readBoolField(args, 'uploadThumbnail') || readBoolField(args, 'includeThumbnail');
     try {
-      const repo = getFilesRepository();
+      const repo = resolveFilesRepository();
       const chatImages: ManagedFileEntity[] = await repo.listByFolder(FILE_FOLDERS_CHAT_IMAGES);
       const genImages: ManagedFileEntity[] = await repo.listByFolder(FILE_FOLDERS_IMAGES);
       if (!this.mediaAllowed()) return { status: 'denied', result: { error: 'media_access_revoked' } };
@@ -317,7 +316,7 @@ class DeviceToolMailboxRuntimeController {
   }
 
   refreshAndSync(kv?: KeyValueStore): Promise<void> {
-    const store: KeyValueStore = kv ?? getChatKvStore();
+    const store: KeyValueStore = kv ?? resolveChatKvStore();
     const run: Promise<void> = this.refreshTail.then(async (): Promise<void> => {
       if (!this.consentLoaded) {
         const saved: DeviceToolConsentState = await loadDeviceToolConsent(store);
@@ -423,7 +422,7 @@ class DeviceToolMailboxRuntimeController {
   }
 
   updateConsent(next: DeviceToolConsentState, kv?: KeyValueStore): Promise<DeviceToolConsentState> {
-    const store: KeyValueStore = kv ?? getChatKvStore();
+    const store: KeyValueStore = kv ?? resolveChatKvStore();
     const desired: DeviceToolConsentState = normalizeDeviceToolConsent(next);
     const revision: number = ++this.consentRevision;
     this.consentLoaded = true;

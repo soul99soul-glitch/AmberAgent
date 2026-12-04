@@ -22,7 +22,7 @@ import type {
 import {
   AgentSoulStore, DEFAULT_AGENT_SOUL_NAME,
 } from '@amber/chat-domain';
-import { getChatKvStore } from '../di/AppContainer.ets';
+import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
 import {
   MacGatewayClient, MacGatewayError, clearRevokedGatewayPairing, loadCloudPreferredGatewayConnection, sameApprovalPairing,
   type MacGatewayConnection, type CloudAgentSoulPayload,
@@ -101,7 +101,7 @@ export const loadAgentSoulAvatarPrefs = async (): Promise<AgentSoulAvatarPrefs> 
     // 忽略读取异常
   }
   try {
-    const kv: KeyValueStore = getChatKvStore();
+    const kv: KeyValueStore = resolveChatKvStore();
     const raw: string | null = await kv.get(AGENT_SOUL_AVATAR_PREFS_KEY);
     if (raw !== null && raw.trim().length > 0) {
       const parsed = JSON.parse(raw) as Partial<AgentSoulAvatarPrefs>;
@@ -136,7 +136,7 @@ export const saveAgentSoulAvatarPrefs = async (
     customUri: trimmedUri,
     spriteSheet: spriteSheet && trimmedUri.length > 0,
   };
-  const kv: KeyValueStore = getChatKvStore();
+  const kv: KeyValueStore = resolveChatKvStore();
   await kv.put(AGENT_SOUL_AVATAR_PREFS_KEY, JSON.stringify(prefs));
   publishSoulAvatarPrefsToAppStorage(prefs);
   // 仅同步内置预设 id(默认 'muse' 对应协议空串 '');自定义图片与 sprite 保持纯本机不同步
@@ -686,12 +686,12 @@ let singletonSync: AgentSoulCloudSynchronizer | null = null;
 let singletonKvRef: KeyValueStore | null = null;
 
 export const getAgentSoulSynchronizer = (): AgentSoulCloudSynchronizer => {
-  const kv: KeyValueStore = getChatKvStore();
+  const kv: KeyValueStore = resolveChatKvStore();
   if (singletonSync === null || singletonKvRef !== kv) {
     singletonKvRef = kv;
     singletonSync = new AgentSoulCloudSynchronizer({
       store: new AgentSoulStore(kv),
-      loadConnection: (): Promise<MacGatewayConnection | null> => loadCloudPreferredGatewayConnection(getChatKvStore()),
+      loadConnection: (): Promise<MacGatewayConnection | null> => loadCloudPreferredGatewayConnection(resolveChatKvStore()),
       clientFactory: (c: MacGatewayConnection): SoulGatewayClientLike => MacGatewayClient.of(c),
       onGatewayRevoked: async (conn: MacGatewayConnection, _err: MacGatewayError): Promise<void> => {
         await clearRevokedGatewayPairing(kv, conn);
@@ -722,7 +722,7 @@ export const syncAgentSoulFromCloud = (
   if (conn === undefined) {
     sync.reconcile(trigger).catch((): void => {});
   } else if (conn !== null) {
-    loadCloudPreferredGatewayConnection(getChatKvStore()).then((current: MacGatewayConnection | null): void => {
+    loadCloudPreferredGatewayConnection(resolveChatKvStore()).then((current: MacGatewayConnection | null): void => {
       if (sameApprovalPairing(current, conn)) sync.reconcile(trigger, undefined, conn).catch((): void => {});
     }).catch((): void => {});
   }
@@ -738,7 +738,7 @@ export const observeGatewaySoulRevision = (
   if (conn === undefined) {
     getAgentSoulSynchronizer().observeRemoteSoulRevision(soulRevision).catch((): void => {});
   } else if (conn !== null) {
-    loadCloudPreferredGatewayConnection(getChatKvStore()).then((current: MacGatewayConnection | null): void => {
+    loadCloudPreferredGatewayConnection(resolveChatKvStore()).then((current: MacGatewayConnection | null): void => {
       if (sameApprovalPairing(current, conn)) {
         getAgentSoulSynchronizer().observeRemoteSoulRevision(soulRevision, conn).catch((): void => {});
       }
