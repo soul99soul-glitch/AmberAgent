@@ -260,6 +260,7 @@ import {
   humanPlatformLabel,
   normalizePendingApprovalItem, normalizeConversationHandoffItem,
   normalizeRelayItemMeta,
+  canRefreshScreenCard, collectProcessScreenshots,
   parseSseDialogueProcess,
   makeApprovalCrossDeviceCard, makeFileCrossDeviceCard, makeHandoffCrossDeviceCard,
   readApprovalCardPayload, readFileCardPayload, readHandoffCardPayload, readScreenCardPayload,
@@ -274,6 +275,7 @@ import {
   reportHarmonyDeviceContext,
   dismissIncomingHandoff,
   requestRemoteScreenPeek,
+  screenRelayTracker,
   saveBase64MediaToLocalFile,
   localHarmonyDeviceName,
   type CrossDeviceInboxPollResult,
@@ -784,23 +786,31 @@ struct ChatPage {
 
     if (env.type === 'relay.created') {
       const r: AmberRelayItemMeta | null = normalizeRelayItemMeta(env.payload as Partial<AmberRelayItemMeta>);
-      if (r === null || r.kind === 'clipboard' || r.kind === 'video' || r.sourceDeviceId === cloud.deviceId) return;
-      const card: UIMessagePartCrossDeviceCard = makeFileCrossDeviceCard({
-        cardId: `file-in-${r.id}`,
-        sourceDeviceId: r.sourceDeviceId,
-        sourceDeviceName: r.sourceDeviceName,
-        title: r.filename ?? (r.kind === 'image' ? '图片' : '跨设备文件'),
-        status: 'done',
-        createdAt: r.createdAtMs > 0 ? r.createdAtMs : Date.now(),
-        name: r.filename ?? (r.kind === 'image' ? 'image.jpg' : 'file.bin'),
-        mimeType: r.mimeType,
-        sizeBytes: r.byteSize,
-        relayId: r.id,
-        direction: 'in',
-      });
-      await this.upsertCrossDeviceCards(conv, [card], ['cloud-gateway']);
-      return;
+      if (r === null || r.sourceDeviceId === cloud.deviceId) return;
+      // A capture may still be resolving its relay ID. Keep the event stream free for approvals.
+      this.makeInboxRelayCard(r).then(async (card: UIMessagePartCrossDeviceCard | null): Promise<void> => {
+        if (card === null || !this.pageAlive || !this.pageVisible || this.appBackgrounded ||
+          this.presentation.conversation?.id !== conv.id) return;
+        await this.upsertCrossDeviceCards(conv, [card], ['cloud-gateway']);
+      }).catch((): void => { this.refreshCrossDeviceInbox(); });
     }
+  }
+
+  private async makeInboxRelayCard(relay: AmberRelayItemMeta): Promise<UIMessagePartCrossDeviceCard | null> {
+    if (!(await screenRelayTracker.shouldPresentInInbox(relay))) return null;
+    return makeFileCrossDeviceCard({
+      cardId: `file-in-${relay.id}`,
+      sourceDeviceId: relay.sourceDeviceId,
+      sourceDeviceName: relay.sourceDeviceName,
+      title: relay.filename ?? (relay.kind === 'image' ? '图片' : '跨设备文件'),
+      status: 'done',
+      createdAt: relay.createdAtMs > 0 ? relay.createdAtMs : Date.now(),
+      name: relay.filename ?? (relay.kind === 'image' ? 'image.jpg' : 'file.bin'),
+      mimeType: relay.mimeType,
+      sizeBytes: relay.byteSize,
+      relayId: relay.id,
+      direction: 'in',
+    });
   }
 
   private async upsertCrossDeviceCards(
@@ -815,8 +825,15 @@ struct ChatPage {
     await getConversationRunService().mutateStoredConversation(convId, (latest: Conversation): Conversation | null => {
       let cur: Conversation = latest;
       let changed: boolean = false;
+      const screenRelays: string[] = cards.some((card: UIMessagePartCrossDeviceCard): boolean =>
+        card.cardId.startsWith('file-in-') && readFileCardPayload(card).mimeType.startsWith('image/'))
+        ? collectProcessScreenshots(currentMessages(latest)).relayIds : [];
       for (let i: number = 0; i < cards.length; i++) {
         const card: UIMessagePartCrossDeviceCard = cards[i];
+        if (card.cardId.startsWith('file-in-')) {
+          const relayId: string = readFileCardPayload(card).relayId;
+          if (screenRelayTracker.has(relayId) || screenRelays.includes(relayId)) continue;
+        }
         const prev: UIMessagePartCrossDeviceCard | null = findCrossDeviceCardInConversation(cur, card.cardId);
         // 已经结束的本地卡片（批准/拒绝/已接续/过期）不再被旧轮询覆写回 pending
         if (prev !== null && prev.status !== 'pending' && prev.status !== 'running' && card.status === 'pending') {
@@ -941,21 +958,9 @@ struct ChatPage {
       }
 
       for (let i: number = 0; i < res.relayItems.length; i++) {
-        const r = res.relayItems[i];
-        if (r.kind === 'clipboard' || r.kind === 'video') continue;
-        cards.push(makeFileCrossDeviceCard({
-          cardId: `file-in-${r.id}`,
-          sourceDeviceId: r.sourceDeviceId,
-          sourceDeviceName: r.sourceDeviceName,
-          title: r.filename ?? (r.kind === 'image' ? '图片' : '跨设备文件'),
-          status: 'done',
-          createdAt: r.createdAtMs > 0 ? r.createdAtMs : Date.now(),
-          name: r.filename ?? (r.kind === 'image' ? 'image.jpg' : 'file.bin'),
-          mimeType: r.mimeType,
-          sizeBytes: r.byteSize,
-          relayId: r.id,
-          direction: 'in',
-        }));
+        const card: UIMessagePartCrossDeviceCard | null = await this.makeInboxRelayCard(res.relayItems[i]);
+        if (card === null) continue;
+        cards.push(card);
         modelIds.push('cloud-gateway');
       }
 
@@ -1100,6 +1105,7 @@ struct ChatPage {
     const kv = getChatKvStore();
     try {
       if (action.type === 'peek_again') {
+        if (!canRefreshScreenCard(card)) return;
         const p = readScreenCardPayload(card);
         const convId: string = conversation.id;
         const res: RemoteScreenPeekResult = await requestRemoteScreenPeek(p.targetDeviceId || undefined, kv, {

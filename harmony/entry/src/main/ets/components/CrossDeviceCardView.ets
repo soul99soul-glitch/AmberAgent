@@ -16,6 +16,7 @@ import type {
   UIMessagePartCrossDeviceCard,
 } from '@amber/chat-domain';
 import {
+  canRefreshScreenCard,
   readApprovalCardPayload,
   readFileCardPayload,
   readHandoffCardPayload,
@@ -328,7 +329,7 @@ export struct CrossDeviceCardView {
         .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
       }
 
-      if (this.screenVisualImageRef(card).length > 0 || this.apiPeekSupported) {
+      if (this.screenVisualImageRef(card).length > 0 || (this.apiPeekSupported && canRefreshScreenCard(card))) {
         Row({ space: 8 }) {
           if (this.screenVisualImageRef(card).length > 0) {
             Text('查看大图')
@@ -341,8 +342,8 @@ export struct CrossDeviceCardView {
                 this.onAction({ type: 'preview_image', card, imageUrl: this.screenVisualImageRef(card) });
               })
           }
-          if (this.apiPeekSupported && readScreenCardPayload(card).videoRef.length === 0) {
-            Text(this.isBusy() ? '获取中…' : '再看一次')
+          if (this.apiPeekSupported && canRefreshScreenCard(card)) {
+            Text(this.isBusy() ? '获取中…' : '刷新画面')
               .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
               .lineHeight(lineHeightForSize(12.5))
               .padding({ left: 14, right: 14, top: 7, bottom: 7 })

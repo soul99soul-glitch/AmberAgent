@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 
 import {
   createCrossDeviceTools,
+  ScreenRelayTracker,
+  normalizeRelayItemMeta,
+  canRefreshScreenCard,
+  projectAssistantTurns,
   PermissionDecisionResolver,
   preserveCrossDeviceCardWrites,
   type CrossDeviceToolPort,
@@ -208,17 +212,17 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   assert.equal(callJson['status'], 'completed');
   assert.equal(callJson['error'], null);
 
-  // 3. device_screen_snapshot (mandatory single-shot approval; returns image + screen card)
+  // 3. device_screen_snapshot (mandatory single-shot approval; one process image)
   const peekTool: AgentTool = findTool(tools, 'device_screen_snapshot');
   const peekPolicy = toolInvocationPolicy(peekTool, { deviceId: 'dev-android-1' });
   assert.equal(peekPolicy.needsApproval, true);
   assert.equal(peekPolicy.autoApprovable, false);
   const peekOut: UIMessagePart[] = await peekTool.execute({ deviceId: 'dev-android-1' });
-  assert.equal(peekOut[0].type, 'image');
-  assert.equal(peekOut[1].type, 'crossDeviceCard');
-  const screenCard = peekOut[1] as UIMessagePartCrossDeviceCard;
-  assert.equal(screenCard.kind, 'screen');
-  assert.equal(readScreenCardPayload(screenCard).imageRef, 'file:///data/chat_images/c1/screen.jpg');
+  assert.deepEqual(peekOut.map(part => part.type), ['image', 'text']);
+  assert.deepEqual(peekOut[0], {
+    type: 'image', url: 'file:///data/chat_images/c1/screen.jpg',
+    metadata: { source_kind: 'remote_screen_capture', relay_id: 'rel-screen-1' },
+  });
   // Empty deviceId on Harmony returns clean message without crash
   const emptyPeekOut: UIMessagePart[] = await peekTool.execute({});
   assert.equal(emptyPeekOut[0].type, 'text');
@@ -272,6 +276,70 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   assert.equal(readResultCardPayload(resCard).attachments.length, 1);
   assert.equal(persistedCards.length, 1);
   assert.equal(persistedCards[0].cardId, resCard.cardId);
+});
+
+test('early relay notifications skip internal captures while preserving genuine image drops', async () => {
+  const tracker = new ScreenRelayTracker();
+  const relay = (id: string, filename?: string) => normalizeRelayItemMeta({
+    id, filename, kind: 'image', mimeType: 'image/jpeg', sourceDeviceId: 'dev-android-1',
+  })!;
+  let finish!: (id: string) => void;
+  const request = tracker.track('dev-android-1', new Promise<string>(resolve => { finish = resolve; }), id => id);
+  const screenshot = tracker.shouldPresentInInbox(relay('screen-id'));
+  const ordinary = tracker.shouldPresentInInbox(relay('user-photo', 'screen-design.jpg'));
+  finish('screen-id');
+  await request;
+  assert.equal(await screenshot, false);
+  assert.equal(await ordinary, true);
+  assert.equal(await tracker.shouldPresentInInbox(relay('screen-id')), false);
+  for (const name of ['virtual-screen.jpg', 'virtual-screen-amber-tool.jpg', 'screen-123456.jpg', 'video-poster.jpg']) {
+    assert.equal(await tracker.shouldPresentInInbox(relay(name, name)), false);
+  }
+});
+
+test('device call and relay receive project a single screenshot group and hide the matching old inbox card', async () => {
+  const port = makeMockPort({
+    callDevice: async () => ({
+      callId: 'call-screen', status: 'completed', error: null,
+      result: { screenshot: { relayId: 'rel-screen', thumbnailBase64: 'inline-thumbnail' } },
+    }),
+    loadDeviceCallScreenshot: async () => 'file:///screen-first.jpg',
+    receiveRelayItem: async (relayId: string) => ({
+      ok: true, relayId, kind: 'image', name: 'virtual-screen.jpg', mimeType: 'image/jpeg', sizeBytes: 124,
+      sourceDeviceId: 'dev-android-1', sourceDeviceName: 'Xiaomi', imageUrl: 'file:///screen-again.jpg', summary: '截图',
+    }),
+  });
+  const tools = createCrossDeviceTools(port);
+  const call = await findTool(tools, 'device_call').execute({
+    deviceId: 'dev-android-1', tool: 'android_virtual_screen_run',
+  });
+  const received = await findTool(tools, 'relay_receive_item').execute({ relayId: 'rel-screen' });
+  assert.deepEqual(call.map(part => part.type), ['text', 'image']);
+  assert.ok(call[0].type === 'text' && !call[0].text.includes('inline-thumbnail'));
+  assert.deepEqual(received.map(part => part.type), ['image', 'text']);
+  const legacyFile = makeFileCrossDeviceCard({
+    cardId: 'file-in-rel-screen', sourceDeviceId: 'dev-android-1', sourceDeviceName: 'Xiaomi',
+    name: 'image.jpg', mimeType: 'image/jpeg', sizeBytes: 124, relayId: 'rel-screen', direction: 'in',
+  });
+  const taskMessage = (toolCallId: string, toolName: string, output: UIMessagePart[]): UIMessage =>
+    makeUIMessage('assistant', [{ type: 'tool', toolCallId, toolName, input: '{}', output,
+      approvalState: { type: 'auto' }, metadata: null }]);
+  const projections = projectAssistantTurns([
+    taskMessage('call', 'device_call', call),
+    makeUIMessage('assistant', [legacyFile]),
+    taskMessage('read', 'relay_receive_item', received),
+  ]);
+  assert.deepEqual(projections[0].processScreenshotUrls, ['file:///screen-first.jpg']);
+  assert.deepEqual(projections[0].standaloneToolIds, []);
+  assert.deepEqual(projections[1].hiddenScreenFileIds, ['file-in-rel-screen']);
+  assert.equal(projections[2].processScreenshotUrls, undefined);
+  const screen = makeScreenCrossDeviceCard({
+    cardId: 'snapshot', sourceDeviceId: 'dev-android-1', sourceDeviceName: 'Xiaomi', imageRef: 'file:///screen.jpg',
+  });
+  assert.equal(canRefreshScreenCard(screen), false);
+  assert.equal(canRefreshScreenCard({
+    ...screen, payload: { ...screen.payload, liveSessionId: 'explicit-session' },
+  }), true);
 });
 
 test('§4 five crossDeviceCard kinds persist round-trip, deduplicate, group, and are readable by local models', () => {

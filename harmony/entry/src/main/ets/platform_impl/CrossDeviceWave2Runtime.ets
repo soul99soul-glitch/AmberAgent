@@ -69,6 +69,7 @@ import {
   markCrossDeviceFeatureUnsupported,
   isCrossDeviceEndpointUnsupportedStatus,
   newId,
+  ScreenRelayTracker,
 } from '@amber/chat-domain';
 import { getChatKvStore } from '../di/AppContainer.ets';
 import { getPersonalTodoStore } from './PersonalTodoRuntime.ets';
@@ -86,6 +87,7 @@ import {
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.Wave2';
+export const screenRelayTracker: ScreenRelayTracker = new ScreenRelayTracker();
 
 const RULES_CACHE_KEY_PREFIX: string = 'procedural_rules_cache_v1:';
 // The server limits a batch to 200 rows and 256 KiB; 80 fits the local title/note limits.
@@ -1144,17 +1146,16 @@ export const requestRemoteScreenPeek = async (
     }
   }
   try {
-    let response: RemoteScreenPeekResponse;
-    try {
-      response = await client.requestScreenPeek(targetDeviceId, true);
-    } catch (e) {
-      const err: Error = e instanceof Error ? e : new Error(String(e));
-      if (!(err instanceof MacGatewayError && err.statusCode === 400 && err.errorCode === 'invalid_screen_peek_request')) {
-        throw err;
-      }
-      // Wave 2 gateways reject the new option before dispatching any screen request.
-      response = await client.requestScreenPeek(targetDeviceId, false);
-    }
+    const request: Promise<RemoteScreenPeekResponse> = client.requestScreenPeek(targetDeviceId, true)
+      .catch((err: Error): Promise<RemoteScreenPeekResponse> => {
+        if (!(err instanceof MacGatewayError && err.statusCode === 400 && err.errorCode === 'invalid_screen_peek_request')) {
+          throw err;
+        }
+        // Wave 2 gateways reject the new option before dispatching any screen request.
+        return client.requestScreenPeek(targetDeviceId, false);
+      });
+    const response: RemoteScreenPeekResponse = await screenRelayTracker.track(targetDeviceId ?? '', request,
+      (result: RemoteScreenPeekResponse): string => result.relayId?.trim() ?? '');
     if (response.status === 'offline') {
       return {
         status: 'no_device_online',

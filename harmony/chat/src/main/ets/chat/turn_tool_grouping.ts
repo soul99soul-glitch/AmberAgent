@@ -10,6 +10,8 @@ import { readInterjectionKind } from './inbound_turn_triage.ts';
 import { toolInputDisplayTitle, toolStaticLabel } from './tool_display.ts';
 import type { ToolActivityStatus } from './tool_activity.ts';
 import { toolActivityStatus, toolOutputJson } from './tool_activity.ts';
+import { collectProcessScreenshots, isProcessScreenshot } from './screen_capture.ts';
+import { readFileCardPayload } from './cross_device_card.ts';
 import {
   splitCompletedExplicitAssistantBubbles,
   stripAssistantBubbleSplitMarkers,
@@ -37,6 +39,8 @@ export interface MessageTurnProjection {
   turnProgress: TurnProgressSummary | null;
   tailTurnProgress?: TurnProgressSummary | null;
   standaloneToolIds: string[];
+  processScreenshotUrls?: string[];
+  hiddenScreenFileIds?: string[];
 }
 
 // 整段气泡模式切分器（方案 A）：仅按代码块（``` / ~~~）与 `$$` 块级公式外的显式 `<amber-split/>` 切分；
@@ -63,7 +67,7 @@ const isStandaloneToolPart = (part: UIMessagePartTool): boolean => {
   }
   if (SUBAGENT_OR_COUNCIL_TOOLS.has(part.toolName)) return true;
   for (const out of part.output) {
-    if (out.type === 'image' || out.type === 'document') return true;
+    if ((out.type === 'image' && !isProcessScreenshot(out)) || out.type === 'document') return true;
   }
   return false;
 };
@@ -325,6 +329,7 @@ export const projectAssistantTurns = (
   personaHeadlines?: ReadonlyMap<string, string>,
 ): MessageTurnProjection[] => {
   const result: MessageTurnProjection[] = [];
+  const screenRelayIds: Set<string> = new Set<string>();
   let i: number = 0;
 
   while (i < messages.length) {
@@ -355,6 +360,8 @@ export const projectAssistantTurns = (
 
     const standaloneToolIds: Set<string> = new Set<string>();
     const summary: TurnProgressSummary | null = summarizeAssistantTurn(turnMsgs, isStreamingTurn, standaloneToolIds, personaHeadline);
+    const screenshots = collectProcessScreenshots(turnMsgs);
+    for (const id of screenshots.relayIds) screenRelayIds.add(id);
     for (let k: number = 0; k < turnMsgs.length; k++) {
       const isHead: boolean = k === 0;
       const isTail: boolean = k === turnMsgs.length - 1;
@@ -369,7 +376,22 @@ export const projectAssistantTurns = (
         turnProgress: isHead ? summary : null,
         tailTurnProgress: isTail ? summary : null,
         standaloneToolIds: visible,
+        processScreenshotUrls: isHead && screenshots.urls.length > 0 ? screenshots.urls : undefined,
       });
+    }
+  }
+  if (screenRelayIds.size > 0) {
+    for (let index: number = 0; index < messages.length; index++) {
+      if (messages[index].role !== 'assistant') continue;
+      for (const part of messages[index].parts) {
+        if (part.type !== 'crossDeviceCard' || part.kind !== 'file') continue;
+        const file = readFileCardPayload(part);
+        if (file.direction === 'in' && screenRelayIds.has(file.relayId)) {
+          const ids: string[] = result[index].hiddenScreenFileIds ?? [];
+          ids.push(part.cardId);
+          result[index].hiddenScreenFileIds = ids;
+        }
+      }
     }
   }
   return result;

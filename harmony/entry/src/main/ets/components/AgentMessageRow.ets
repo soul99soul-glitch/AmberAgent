@@ -9,6 +9,7 @@ import type {
 import {
   ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
   miniAppStatusProjection, parseAskUserQuestions, streamToolIndex, stripInternalCloudMessageSuffix,
+  isProcessScreenshot, isProcessScreenCard, isToolScreenFileCard,
 } from '@amber/chat-domain';
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { CrossDeviceCardView, type CrossDeviceCardAction } from './CrossDeviceCardView.ets';
@@ -44,6 +45,7 @@ import { UIAvatar } from './UIAvatar.ets';
 import { ChatUserBubble } from './ChatUserBubble.ets';
 import { ImagePreviewDialog } from './ui/ImagePreviewDialog.ets';
 import { MediaImage } from './MediaImage.ets';
+import { Icon } from './ui/Icon.ets';
 import { MessageVideoCard } from './MessageVideoCard.ets';
 import { MessageRowViewState } from './MessageRowViewState.ets';
 import { MessageReactionBadges, MessageReplyQuoteCard } from './chat/MessageInteractionParts.ets';
@@ -333,6 +335,8 @@ export struct AgentMessageRow {
   @Prop turnRole: string = 'none';
   @Prop isTurnTail: boolean = false;
   @Prop standaloneToolIds: string[] = [];
+  @Prop processScreenshotUrls: string[] = [];
+  @Prop hiddenScreenFileIds: string[] = [];
   @Prop turnHeadline: string = '';
   @Prop turnStatusKind: string = 'completed';
   @Prop turnStepCount: number = 0;
@@ -348,12 +352,18 @@ export struct AgentMessageRow {
   @State imagePreviewOpen: boolean = false;
   @State imagePreviewUrls: string[] = [];
   @State imagePreviewIndex: number = 0;
+  @State private screenshotsExpanded: boolean = false;
 
-  private openImagePreview(url: string): void {
+  private openImagePreview(url: string, gallery?: string[]): void {
     const urls: string[] = [];
-    for (const part of this.message.parts) {
-      if (part.type === 'image') urls.push(part.url);
+    if (gallery !== undefined) {
+      for (const imageUrl of gallery) urls.push(imageUrl);
+    } else {
+      for (const part of this.message.parts) {
+        if (part.type === 'image') urls.push(part.url);
+      }
     }
+    if (!urls.includes(url)) urls.push(url);
     this.imagePreviewUrls = urls;
     this.imagePreviewIndex = Math.max(0, urls.indexOf(url));
     this.imagePreviewOpen = true;
@@ -365,6 +375,49 @@ export struct AgentMessageRow {
       ImagePreviewDialog({ images: this.imagePreviewUrls, initialIndex: this.imagePreviewIndex,
         onDismiss: (): void => { this.imagePreviewOpen = false; } })
     }.width('100%').height('100%')
+  }
+
+  @Builder
+  private ProcessScreenshotGroup(): void {
+    Column({ space: 4 }) {
+      Row({ space: 8 }) {
+        Icon({ name: 'ph_imageSquare', iconSize: 15, color: INK3 })
+        Text(this.processScreenshotUrls.length > 1 ? `过程截图 · ${this.processScreenshotUrls.length} 张` : '过程截图')
+          .fontSize(13).fontColor(INK)
+        Icon({ name: 'chevron_down', iconSize: 12, color: INK3 })
+          .rotate({ angle: this.screenshotsExpanded ? 180 : 0 })
+      }
+      .height(40)
+      .padding({ left: 12, right: 12 })
+      .borderRadius(10)
+      .backgroundColor(SURFACE2)
+      .alignItems(VerticalAlign.Center)
+      .accessibilityText(this.screenshotsExpanded ? '收起过程截图' : '展开过程截图')
+      .onClick((): void => { this.screenshotsExpanded = !this.screenshotsExpanded; })
+
+      if (this.screenshotsExpanded) {
+        ForEach(this.processScreenshotUrls, (url: string): void => {
+          MediaImage({
+            url, frameWidth: 160, frameHeight: 168, radius: 8,
+            onOpen: (selected: string): void => { this.openImagePreview(selected, this.processScreenshotUrls); },
+          })
+        }, (url: string): string => url)
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .margin({ bottom: 4 })
+  }
+
+  private shouldRenderCrossDeviceCard(card: UIMessagePartCrossDeviceCard): boolean {
+    return !isToolScreenFileCard(card) && !this.hiddenScreenFileIds.includes(card.cardId)
+      && (this.turnRole === 'none' || !isProcessScreenCard(card));
+  }
+
+  private hasOnlyHiddenScreenFiles(): boolean {
+    return this.message.role === 'assistant' && this.processScreenshotUrls.length === 0 && this.message.parts.length > 0
+      && this.message.parts.every((part: UIMessagePart): boolean =>
+        part.type === 'crossDeviceCard' && part.kind === 'file' && !this.shouldRenderCrossDeviceCard(part));
   }
 
   aboutToAppear(): void {
@@ -1154,7 +1207,7 @@ export struct AgentMessageRow {
             .borderRadius(this.showAssistantBubble ? 10 : 0)
             .margin({ bottom: 4 })
           }
-        } else if (block.part.type === 'image') {
+        } else if (block.part.type === 'image' && (this.turnRole === 'none' || !isProcessScreenshot(block.part))) {
           Column() {
             MediaImage({
               url: block.part.url, frameWidth: 160, radius: 8,
@@ -1181,7 +1234,7 @@ export struct AgentMessageRow {
           })
         } else if (block.part.type === 'mini_app' && !this.isMergedMiniAppPart(this.getBlocks(), bi)) {
           this.MiniAppCard(bi)
-        } else if (block.part.type === 'crossDeviceCard') {
+        } else if (block.part.type === 'crossDeviceCard' && this.shouldRenderCrossDeviceCard(block.part)) {
           CrossDeviceCardView({
             card: block.part as UIMessagePartCrossDeviceCard,
             busyCardId: this.busyCrossDeviceCardId,
@@ -1278,6 +1331,9 @@ export struct AgentMessageRow {
         })
       }
       this.MessageContent()
+      if (this.processScreenshotUrls.length > 0) {
+        this.ProcessScreenshotGroup()
+      }
       if (this.message.reactions !== undefined
         && (this.message.reactions.user !== undefined || this.message.reactions.agent !== undefined)) {
         MessageReactionBadges({
@@ -1328,6 +1384,7 @@ export struct AgentMessageRow {
       this.hostFooter()
     }
       .enabled(this.themeEpoch >= 0)
+    .visibility(this.hasOnlyHiddenScreenFiles() ? Visibility.None : Visibility.Visible)
     .width('100%')
     .onSizeChange((oldSize: SizeOptions, newSize: SizeOptions): void => {
       if (Number(oldSize.height) !== Number(newSize.height)) this.onTextGrow();

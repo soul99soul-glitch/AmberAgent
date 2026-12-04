@@ -2123,7 +2123,7 @@ struct SettingMacGatewayPage {
                 Row({ space: 10 }) {
                   if (this.selectedDevice !== null && this.selectedDevice.online === true
                     && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport())) {
-                    Text(this.peekLoading ? '获取中…' : '看屏幕')
+                    Text(this.peekLoading ? '获取中…' : (this.peekImage !== undefined ? '刷新画面' : '看屏幕'))
                       .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
                       .layoutWeight(1).textAlign(TextAlign.Center)
                       .constraintSize({ minHeight: 42 })

@@ -25,6 +25,7 @@ import type {
   CrossDeviceScreenSnapshotOutcome,
   CrossDeviceSendFileOutcome,
   CrossDeviceToolPort,
+  DeviceCallScreenshot,
   OrchestrationFinalResult,
   OrchestrationStep,
   DeviceCapabilitiesSnapshot,
@@ -49,10 +50,12 @@ import {
   createCrossDeviceTools,
   extractHandoffOriginFromConversation,
   findOnlineCloudMacDevice,
+  isScreenCaptureTool,
   makeResultCrossDeviceCard,
   makeScreenCrossDeviceCard,
   findCrossDeviceCardInConversation,
   readDeviceCallResult,
+  readDeviceCallScreenshot,
   readOrchestrationCardPayload,
   upsertOrchestrationStep,
   upsertCrossDeviceCardInConversation,
@@ -83,6 +86,7 @@ import {
   requestRemoteScreenPeek,
   requestRemoteScreenRecord,
   saveBase64MediaToLocalFile,
+  screenRelayTracker,
   sendConversationHandoff,
   sendFileWithLanFallback,
   setCachedOnlineDevices,
@@ -144,12 +148,15 @@ export const persistCloudDeviceCallReceipt = async (
   const raw: string | null = await kv.get(key);
   if (raw === null) return;
   const owner: DeviceCallOwner = JSON.parse(raw) as DeviceCallOwner;
+  const screenshot: DeviceCallScreenshot | null = readDeviceCallScreenshot(owner.tool ?? '', response.result);
+  if (screenshot !== null) screenRelayTracker.remember(screenshot.relayId);
   const result: OrchestrationFinalResult = describeDeviceCallResult(response, owner);
   const screenResult: JsonObject | null = owner.tool === 'screen.record' && response.status === 'completed'
     ? response.result as JsonObject : null;
   let localPoster: string | undefined;
   const poster = screenResult?.['posterRef'];
   if (typeof poster === 'string' && poster.length > 0) {
+    screenRelayTracker.remember(poster);
     try {
       const item: AmberRelayItemDetail = await MacGatewayClient.of(connection).getRelayItem(poster);
       if (item.kind === 'image' && item.dataBase64) {
@@ -791,12 +798,16 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       }
       const client: MacGatewayClient = MacGatewayClient.of(conn);
       try {
-        let resp: CrossDeviceCallResponse = await client.createDeviceCall(deviceId, {
+        const request: Promise<CrossDeviceCallResponse> = client.createDeviceCall(deviceId, {
           tool,
           arguments: args,
           waitSeconds: tool === 'screen.record' ? 0 : waitSeconds,
           conversationId: ctx.conversationId,
         });
+        const screenshotRelayId = (response: CrossDeviceCallResponse): string =>
+          readDeviceCallScreenshot(tool, response.result)?.relayId ?? '';
+        let resp: CrossDeviceCallResponse = isScreenCaptureTool(tool)
+          ? await screenRelayTracker.track(deviceId, request, screenshotRelayId) : await request;
         if (resp.callId.length > 0 && resp.status === 'pending') {
           const device: DeviceCapabilitiesSnapshot | undefined = knownDevices.find(
             (item: DeviceCapabilitiesSnapshot): boolean => item.deviceId === deviceId);
@@ -857,6 +868,24 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
         imageUrl: res.imageUrl,
         relayId: res.relayId,
       };
+    },
+
+    loadDeviceCallScreenshot: async (deviceId: string, screenshot: DeviceCallScreenshot): Promise<string | null> => {
+      let base64: string = screenshot.dataBase64;
+      let mime: string = screenshot.mimeType;
+      if (screenshot.relayId.length > 0) {
+        screenRelayTracker.remember(screenshot.relayId);
+        const conn: MacGatewayConnection | null = await resolveCloudConn();
+        if (conn === null) return null;
+        const detail: AmberRelayItemDetail = await MacGatewayClient.of(conn).getRelayItem(screenshot.relayId);
+        if (detail.kind !== 'image' || detail.sourceDeviceId !== deviceId || detail.byteSize > AMBER_RELAY_MAX_BYTES) {
+          return null;
+        }
+        base64 = detail.dataBase64 ?? '';
+        mime = detail.mimeType;
+      }
+      if (base64.length === 0 || !mime.startsWith('image/')) return null;
+      return saveBase64MediaToLocalFile(base64, mime, 'image', undefined, ctx.conversationId);
     },
 
     recordDeviceScreen: async (deviceId: string, seconds: number): Promise<CrossDeviceScreenRecordOutcome> => {
@@ -1117,6 +1146,7 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
           sourceDeviceId: detail.sourceDeviceId,
           sourceDeviceName: detail.sourceDeviceName,
           imageUrl,
+          toolScreenshot: screenRelayTracker.isToolImage(detail),
           summary: `已收到来自 ${detail.sourceDeviceName} 的图片「${name}」`,
         };
       }

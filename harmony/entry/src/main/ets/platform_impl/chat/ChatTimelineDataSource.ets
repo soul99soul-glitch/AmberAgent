@@ -40,6 +40,8 @@ export class ChatTimelineItem {
   tailTurnTools: UIMessagePartTool[] = [];
   tailTurnReasoning: string[] = [];
   standaloneToolIds: string[] = [];
+  processScreenshotUrls: string[] = [];
+  hiddenScreenFileIds: string[] = [];
   isNewEntrance: boolean = false;
   voiceCallCard: VoiceCallCardModel | null = null;
   private readonly stateSlot: MessageViewStateSlot;
@@ -144,6 +146,16 @@ export class ChatTimelineItem {
     if (this.standaloneToolIds.length !== proj.standaloneToolIds.length ||
       proj.standaloneToolIds.some((id: string, i: number): boolean => id !== this.standaloneToolIds[i])) {
       this.standaloneToolIds = proj.standaloneToolIds;
+    }
+    const urls: string[] = proj.processScreenshotUrls ?? [];
+    if (urls.length !== this.processScreenshotUrls.length ||
+      urls.some((url: string, i: number): boolean => url !== this.processScreenshotUrls[i])) {
+      this.processScreenshotUrls = urls;
+    }
+    const hidden: string[] = proj.hiddenScreenFileIds ?? [];
+    if (hidden.length !== this.hiddenScreenFileIds.length ||
+      hidden.some((id: string, i: number): boolean => id !== this.hiddenScreenFileIds[i])) {
+      this.hiddenScreenFileIds = hidden;
     }
   }
 }

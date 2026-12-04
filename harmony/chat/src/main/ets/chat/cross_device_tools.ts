@@ -24,6 +24,8 @@ import {
 } from './cross_device_card.ts';
 import type { HandoffKind } from './conversation_handoff.ts';
 import { newId } from './ids.ts';
+import type { DeviceCallScreenshot } from './screen_capture.ts';
+import { isToolScreenRelayFile, makeProcessScreenshot, readDeviceCallScreenshot } from './screen_capture.ts';
 
 export interface CrossDeviceScreenSnapshotOutcome {
   ok: boolean;
@@ -103,6 +105,7 @@ export interface CrossDeviceRelayReceiveOutcome {
   sourceDeviceName: string;
   text?: string;
   imageUrl?: string;
+  toolScreenshot?: boolean;
   localPath?: string;
   summary: string;
   errorCode?: string;
@@ -124,6 +127,7 @@ export interface CrossDeviceToolPort {
     onPending?: (response: CrossDeviceCallResponse) => Promise<void>,
   ) => Promise<CrossDeviceCallResponse>;
   captureDeviceScreen: (deviceId: string) => Promise<CrossDeviceScreenSnapshotOutcome>;
+  loadDeviceCallScreenshot?: (deviceId: string, screenshot: DeviceCallScreenshot) => Promise<string | null>;
   recordDeviceScreen?: (deviceId: string, seconds: number) => Promise<CrossDeviceScreenRecordOutcome>;
   sendFileToDevice: (
     deviceId: string,
@@ -194,6 +198,16 @@ const extractRelayIdFromResult = (result: JsonValue | null): string | null => {
   const raw: JsonValue | undefined = obj['relayId'];
   if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
   return null;
+};
+
+const withoutScreenshotBytes = (result: JsonValue | null): JsonValue | null => {
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) return result;
+  const safe: JsonObject = {};
+  for (const key of Object.keys(result)) {
+    if (key === 'dataBase64' || key === 'thumbnailBase64') continue;
+    safe[key] = key === 'screenshot' ? withoutScreenshotBytes(result[key] ?? null) : result[key];
+  }
+  return safe;
 };
 
 const summarizeCallResult = (resp: CrossDeviceCallResponse): string | null => {
@@ -386,16 +400,21 @@ export const createCrossDeviceTools = (
         } else {
           pendingFirstStep = doneStep;
         }
+        const screenshot: DeviceCallScreenshot | null = resp.status === 'completed'
+          ? readDeviceCallScreenshot(toolName, resp.result) : null;
+        const imageUrl: string | null = screenshot !== null
+          ? await port.loadDeviceCallScreenshot?.(deviceId, screenshot).catch((): null => null) ?? null : null;
         const out: JsonObject = {
           callId: resp.callId,
           status: resp.status,
-          result: resp.result,
+          result: imageUrl !== null ? withoutScreenshotBytes(resp.result) : resp.result,
           error: resp.error !== null ? { code: resp.error.code, message: resp.error.message } : null,
         };
         if (activeOrchestrationCard !== null) {
           out['orchestrationCardId'] = activeOrchestrationCard.cardId;
         }
-        return [textPart(out)];
+        return imageUrl !== null && screenshot !== null
+          ? [textPart(out), makeProcessScreenshot(imageUrl, screenshot.relayId)] : [textPart(out)];
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));
         const failedStep: OrchestrationStep = {
@@ -436,7 +455,7 @@ export const createCrossDeviceTools = (
   // 3. device_screen_snapshot — 需要审批，单次授权
   const deviceScreenSnapshotTool: AgentTool = makeAgentTool({
     name: 'device_screen_snapshot',
-    description: '获取另一台在线设备的屏幕画面（需目标设备声明 screen.snapshot 能力），返回图片并在对话中插入屏幕画面卡片。',
+    description: '获取另一台在线设备的屏幕画面（需目标设备声明 screen.snapshot 能力）。',
     parameters: (): InputSchemaObj => makeInputSchemaObj({
       deviceId: { type: 'string', description: '目标设备的 deviceId；留空时表示看本机虚拟屏（鸿蒙端无本机虚拟屏，请指定目标 deviceId）' },
     }, []),
@@ -462,32 +481,16 @@ export const createCrossDeviceTools = (
             outcome.message ?? '暂时无法获取该设备的屏幕画面。',
           )];
         }
-        const card: UIMessagePartCrossDeviceCard = makeScreenCrossDeviceCard({
-          cardId: `screen-${newId()}`,
-          sourceDeviceId: outcome.deviceId || deviceId,
-          sourceDeviceName: outcome.deviceName || '远端设备',
-          title: `${outcome.deviceName || '远端设备'} 屏幕画面`,
-          status: 'done',
-          imageRef: outcome.imageUrl,
-          targetDeviceId: outcome.deviceId || deviceId,
-          targetDeviceName: outcome.deviceName || '远端设备',
-        });
-        const imgPart: UIMessagePartImage = {
-          type: 'image',
-          url: outcome.imageUrl,
-          metadata: null,
-        };
         const summaryJson: JsonObject = {
           ok: true,
           deviceId: outcome.deviceId || deviceId,
           deviceName: outcome.deviceName || '远端设备',
           imageRef: outcome.imageUrl,
-          cardId: card.cardId,
         };
         if (outcome.relayId !== undefined && outcome.relayId.length > 0) {
           summaryJson['relayId'] = outcome.relayId;
         }
-        return [imgPart, card, textPart(summaryJson)];
+        return [makeProcessScreenshot(outcome.imageUrl, outcome.relayId), textPart(summaryJson)];
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));
         return [errorTextPart('screen_peek_failed', err.message || '获取远程屏幕画面失败')];
@@ -665,7 +668,9 @@ export const createCrossDeviceTools = (
           return [errorTextPart(outcome.errorCode ?? 'relay_receive_failed', outcome.message ?? '接收文件失败')];
         }
         if (outcome.kind === 'image' && outcome.imageUrl !== undefined && outcome.imageUrl.length > 0) {
-          const img: UIMessagePartImage = { type: 'image', url: outcome.imageUrl, metadata: null };
+          const img: UIMessagePartImage = outcome.toolScreenshot === true || isToolScreenRelayFile(outcome.mimeType, outcome.name)
+            ? makeProcessScreenshot(outcome.imageUrl, outcome.relayId)
+            : { type: 'image', url: outcome.imageUrl, metadata: null };
           return [img, textPart({
             relayId: outcome.relayId,
             kind: 'image',

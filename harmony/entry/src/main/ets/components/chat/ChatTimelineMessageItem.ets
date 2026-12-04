@@ -116,6 +116,8 @@ export struct ChatTimelineMessageItem {
         turnRole: this.item.turnRole,
         isTurnTail: this.item.isTurnTail,
         standaloneToolIds: this.item.standaloneToolIds,
+        processScreenshotUrls: this.item.processScreenshotUrls,
+        hiddenScreenFileIds: this.item.hiddenScreenFileIds,
         turnHeadline: this.item.turnHeadline,
         turnStatusKind: this.item.turnStatusKind,
         turnStepCount: this.item.turnStepCount,

@@ -2025,6 +2025,12 @@ export type {
 } from './chat/cross_device_contract.ts';
 
 export { createCrossDeviceTools } from './chat/cross_device_tools.ts';
+export {
+  ScreenRelayTracker, isScreenCaptureTool, readDeviceCallScreenshot,
+  makeProcessScreenshot, isProcessScreenshot, isToolScreenFileCard, isProcessScreenCard,
+  canRefreshScreenCard, collectProcessScreenshots,
+} from './chat/screen_capture.ts';
+export type { DeviceCallScreenshot } from './chat/screen_capture.ts';
 export type {
   CrossDeviceScreenSnapshotOutcome, CrossDeviceScreenRecordOutcome, CrossDeviceSendFileOutcome,
   CrossDeviceHandoffOutcome, CrossDeviceDelegateOutcome, CrossDeviceRelayReceiveOutcome,
