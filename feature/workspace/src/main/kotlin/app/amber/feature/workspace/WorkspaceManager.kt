@@ -243,7 +243,7 @@ class WorkspaceManager(private val context: Context) {
         if (relative == ".") return null
         val root = mirrorDir.canonicalFile
         val target = mirrorDir.resolve(relative)
-        val parent = target.parentFile.canonicalFile
+        val parent = target.parentFile?.canonicalFile ?: return null
         // Terminal-created symlinks must not redirect mirror mutations outside its root.
         return target.takeIf { parent == root || parent.path.startsWith(root.path + File.separator) }
     }

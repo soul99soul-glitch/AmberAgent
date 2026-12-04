@@ -129,10 +129,10 @@ class OpenAIProvider internal constructor(
 
             val response = client.newCall(request).await()
             if (!response.isSuccessful) {
-                error("Failed to get models: ${response.code} ${response.body?.string()}")
+                error("Failed to get models: ${response.code} ${response.body.string()}")
             }
 
-            val bodyStr = response.body?.string() ?: ""
+            val bodyStr = response.body.string()
             val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
             val data = bodyJson["data"]?.jsonArray ?: return@withContext emptyList()
 
@@ -174,7 +174,7 @@ class OpenAIProvider internal constructor(
             .build()
         val response = client.newCall(request).await()
         if (!response.isSuccessful) {
-            error("Failed to get balance: ${response.code} ${response.body?.string()}")
+            error("Failed to get balance: ${response.code} ${response.body.string()}")
         }
 
         val bodyStr = response.body.string()
@@ -484,9 +484,9 @@ class OpenAIProvider internal constructor(
         val bodyStr = withCancellableCall {
             awaitResponse(client.newCall(request)).use { response ->
                 if (!response.isSuccessful) {
-                    error("Failed to generate image: ${response.code} ${response.body?.string()}")
+                    error("Failed to generate image: ${response.code} ${response.body.string()}")
                 }
-                response.body?.string().orEmpty()
+                response.body.string().orEmpty()
             }
         }
         return parseImagesResponseBody(bodyStr)
@@ -515,9 +515,9 @@ class OpenAIProvider internal constructor(
         val bodyStr = withCancellableCall {
             awaitResponse(client.newCall(request)).use { response ->
                 if (!response.isSuccessful) {
-                    error("Failed to edit image: ${response.code} ${response.body?.string()}")
+                    error("Failed to edit image: ${response.code} ${response.body.string()}")
                 }
-                response.body?.string().orEmpty()
+                response.body.string().orEmpty()
             }
         }
         return parseImagesResponseBody(bodyStr)
@@ -616,7 +616,7 @@ class OpenAIProvider internal constructor(
                 response = awaitResponse(client.newCall(buildRequest(retryToken)))
             }
             if (!response.isSuccessful) {
-                error("Codex image generation failed: ${response.code} ${response.body?.string()}")
+                error("Codex image generation failed: ${response.code} ${response.body.string()}")
             }
 
             response.use { activeResponse ->
@@ -753,7 +753,7 @@ class OpenAIProvider internal constructor(
                 return defaultCodexOAuthModels()
             }
 
-            val bodyStr = resp.body?.string() ?: ""
+            val bodyStr = resp.body.string()
             val root = runCatching { json.parseToJsonElement(bodyStr) }.getOrNull()
                 ?: return defaultCodexOAuthModels()
             val data = root.findModelArray() ?: return defaultCodexOAuthModels()

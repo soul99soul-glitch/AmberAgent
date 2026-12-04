@@ -1064,7 +1064,7 @@ class OpenAIChatGptSiwcOAuthClient internal constructor(
             .build()
         val response = client.newCall(request).await()
         val body = response.use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string().orEmpty()
             if (!resp.isSuccessful) {
                 error("ChatGPT OAuth token exchange failed: HTTP ${resp.code} ${text.toSafeSiwcOAuthError()}")
             }

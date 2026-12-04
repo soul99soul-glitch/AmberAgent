@@ -160,7 +160,7 @@ class ProviderUsageClient(
             .post(body)
             .build()
         val response = client.newCall(request).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             throw ProviderUsageException(
                 code = ProviderUsageErrorCode.KIMI_REQUEST_FAILED,
@@ -197,7 +197,7 @@ class ProviderUsageClient(
                 .get()
                 .build()
         ).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             throw ProviderUsageException(
                 code = ProviderUsageErrorCode.MOONSHOT_BALANCE_REQUEST_FAILED,
@@ -240,7 +240,7 @@ class ProviderUsageClient(
                 .get()
                 .build()
         ).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             throw ProviderUsageException(
                 code = ProviderUsageErrorCode.MINIMAX_REQUEST_FAILED,
@@ -275,7 +275,7 @@ class ProviderUsageClient(
                 .get()
                 .build()
         ).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             throw ProviderUsageException(
                 code = ProviderUsageErrorCode.MINIMAX_REQUEST_FAILED,
@@ -328,7 +328,7 @@ class ProviderUsageClient(
                 .get()
                 .build()
         ).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             throw ProviderUsageException(
                 code = ProviderUsageErrorCode.ZHIPU_REQUEST_FAILED,
@@ -424,7 +424,7 @@ class ProviderUsageClient(
                 .get()
                 .build()
         ).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             throw ProviderUsageException(
                 code = ProviderUsageErrorCode.MIMO_REQUEST_FAILED,
@@ -446,7 +446,7 @@ class ProviderUsageClient(
                 .get()
                 .build()
         ).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             throw ProviderUsageException(
                 code = ProviderUsageErrorCode.GENERIC_BALANCE_REQUEST_FAILED,

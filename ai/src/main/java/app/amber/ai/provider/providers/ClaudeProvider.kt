@@ -109,9 +109,9 @@ class ClaudeProvider(
         val bodyStr = withCancellableCall {
             awaitResponse(client.newCall(request)).use { response ->
                 if (!response.isSuccessful) {
-                    throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+                    throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
                 }
-                response.body?.string().orEmpty()
+                response.body.string().orEmpty()
             }
         }
         val bodyJson = json.parseToJsonElement(bodyStr).jsonObject

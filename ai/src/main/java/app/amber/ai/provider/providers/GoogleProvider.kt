@@ -187,7 +187,7 @@ class GoogleProvider(
             )
             val response = client.newCall(request).await()
             if (response.isSuccessful) {
-                val body = response.body?.string() ?: error("empty body")
+                val body = response.body.string() ?: error("empty body")
                 Log.d(TAG, "listModels: $body")
                 val bodyObject = json.parseToJsonElement(body).jsonObject
                 val models = bodyObject["models"]?.jsonArray ?: return@withContext emptyList()
@@ -216,7 +216,7 @@ class GoogleProvider(
             } else {
                 // 401/403（key 错误）等失败必须抛出让设置页显示"鉴权失败"，
                 // 而不是静默返回空列表；同时读关 body 让连接归还连接池
-                val errorBody = response.body?.string().orEmpty()
+                val errorBody = response.body.string().orEmpty()
                 throw Exception("List models failed: HTTP ${response.code} ${errorBody.take(300)}")
             }
         }
@@ -267,9 +267,9 @@ class GoogleProvider(
         val bodyStr = withCancellableCall {
             awaitResponse(client.newCall(request)).use { response ->
                 if (!response.isSuccessful) {
-                    throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+                    throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
                 }
-                response.body?.string().orEmpty()
+                response.body.string().orEmpty()
             }
         }
         val bodyJson = json.parseToJsonElement(bodyStr).jsonObject

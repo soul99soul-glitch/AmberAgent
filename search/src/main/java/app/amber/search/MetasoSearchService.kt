@@ -75,7 +75,7 @@ object MetasoSearchService : SearchService<SearchServiceOptions.MetasoOptions> {
 
             val response = httpClient.newCall(request).await()
             if (response.isSuccessful) {
-                val bodyRaw = response.body?.string() ?: error("Failed to get response body")
+                val bodyRaw = response.body.string() ?: error("Failed to get response body")
                 val searchResponse = runCatching {
                     json.decodeFromString<MetasoSearchResponse>(bodyRaw)
                 }.onFailure {
@@ -95,7 +95,7 @@ object MetasoSearchService : SearchService<SearchServiceOptions.MetasoOptions> {
                     )
                 )
             } else {
-                error("Metaso search request failed with code ${response.code}: ${response.body?.string()}")
+                error("Metaso search request failed with code ${response.code}: ${response.body.string()}")
             }
         }
     }

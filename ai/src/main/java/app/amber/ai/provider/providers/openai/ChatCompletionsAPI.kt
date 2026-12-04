@@ -143,9 +143,9 @@ class ChatCompletionsAPI(
             }
             response.use {
                 if (!it.isSuccessful) {
-                    throw Exception("Failed to get response: ${it.code} ${it.body?.string()}")
+                    throw Exception("Failed to get response: ${it.code} ${it.body.string()}")
                 }
-                it.body?.string().orEmpty()
+                it.body.string().orEmpty()
             }
         }
         val bodyJson = json.parseToJsonElement(bodyStr).jsonObject

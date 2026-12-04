@@ -91,11 +91,11 @@ object LinkUpService : SearchService<SearchServiceOptions.LinkUpOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
 
                 return@withContext Result.success(
-                    mapLinkUpSearchResponse(response.body?.string().orEmpty(), commonOptions.resultSize)
+                    mapLinkUpSearchResponse(response.body.string().orEmpty(), commonOptions.resultSize)
                 )
             }
         }
@@ -126,10 +126,10 @@ object LinkUpService : SearchService<SearchServiceOptions.LinkUpOptions> {
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
 
-                val responseBody = json.decodeFromString<LinkUpFetchResponse>(response.body?.string().orEmpty())
+                val responseBody = json.decodeFromString<LinkUpFetchResponse>(response.body.string().orEmpty())
                 return@withContext Result.success(
                     ScrapedResult(
                         urls = listOf(

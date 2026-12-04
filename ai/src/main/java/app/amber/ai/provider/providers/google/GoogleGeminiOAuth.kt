@@ -362,7 +362,7 @@ class GoogleGeminiOAuthClient(
         val response = httpClient.newCall(
             Request.Builder().url(GOOGLE_OAUTH_TOKEN_ENDPOINT).post(body).build()
         ).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             error(copy.refreshFailed(response.code))
         }
@@ -702,7 +702,7 @@ class GoogleGeminiOAuthClient(
         // 不在 release 日志中输出 body（含账号元数据）
         Log.i(TAG, "cloudcode-pa $method request")
         val response = httpClient.newCall(request).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         Log.i(TAG, "cloudcode-pa $method response (${response.code})")
         if (!response.isSuccessful) {
             error(copy.cloudRequestFailed(method, response.code, text.take(300)))
@@ -727,7 +727,7 @@ class GoogleGeminiOAuthClient(
             .get()
             .build()
         val response = httpClient.newCall(request).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             error(copy.cloudPollFailed(response.code, text.take(300)))
         }
@@ -779,7 +779,7 @@ class GoogleGeminiOAuthClient(
         val response = httpClient.newCall(
             Request.Builder().url(GOOGLE_OAUTH_TOKEN_ENDPOINT).post(body).build()
         ).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string().orEmpty()
         if (!response.isSuccessful) {
             error(copy.tokenExchangeFailed(response.code))
         }

@@ -126,12 +126,12 @@ object FirecrawlSearchService : SearchService<SearchServiceOptions.FirecrawlOpti
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
 
                 return@withContext Result.success(
                     mapFirecrawlSearchResponse(
-                        response.body?.string().orEmpty(),
+                        response.body.string().orEmpty(),
                         commonOptions.resultSize,
                         sources?.takeIf { it.isNotEmpty() } ?: listOf("web", "news"),
                     )
@@ -168,10 +168,10 @@ object FirecrawlSearchService : SearchService<SearchServiceOptions.FirecrawlOpti
 
             httpClient.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
-                    error("response failed #${response.code}: ${response.body?.string().orEmpty()}")
+                    error("response failed #${response.code}: ${response.body.string().orEmpty()}")
                 }
 
-                val payload = json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject
+                val payload = json.parseToJsonElement(response.body.string().orEmpty()).jsonObject
                 if (payload["success"]?.jsonPrimitive?.booleanOrNull != true) {
                     error("scrape request failed: ${payload["error"]?.jsonPrimitive?.contentOrNull.orEmpty()}")
                 }
