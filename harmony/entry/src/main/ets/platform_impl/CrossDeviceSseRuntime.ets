@@ -381,7 +381,7 @@ class CrossDeviceSseRuntimeController {
         envelope.payload as Partial<DeviceCapabilitiesSnapshot>,
       );
       if (snap !== null) {
-        updateCachedOnlineDevicePresence(snap);
+        updateCachedOnlineDevicePresence(snap, conn);
       }
     } else if (envelope.type === 'sync.hint') {
       const hint = parseSseSyncHint(envelope.payload);
@@ -401,10 +401,13 @@ class CrossDeviceSseRuntimeController {
         item.gatewayId = conn.gatewayId;
         item.pairedDeviceId = conn.deviceId;
         if (item.kind === 'return_result') {
-          await applyIncomingReturnResultHandoff(item, store).catch((): void => {});
+          if (!await applyIncomingReturnResultHandoff(item, store)) throw new Error('接力结果尚未保存');
         } else {
-          await autoAcceptIncomingHandoff(item, store).catch((): void => {});
+          await autoAcceptIncomingHandoff(item, store);
         }
+      } else if (item === null) {
+        // 云端 SSE 只通知有新接力，正文和附件仍从收件箱获取。
+        await getCrossDeviceContinuityRuntime().pullPendingHandoffsNow(store);
       }
     } else if (envelope.type === 'device_call.completed') {
       const response: CrossDeviceCallResponse | null = normalizeCrossDeviceCallResponse(envelope.payload as JsonObject);

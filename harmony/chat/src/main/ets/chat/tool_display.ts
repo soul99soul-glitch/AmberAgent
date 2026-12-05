@@ -930,5 +930,12 @@ export const buildToolHumanDetail = (
     }
   }
 
+  if (toolName === 'device_call') {
+    const subTool: string | null = stringField(input, 'tool');
+    if (subTool !== null && subTool.length > 0) {
+      outputSummary = outputSummary.split(subTool).join(humanRemoteSubToolAction(subTool) || '所请求的操作');
+    }
+    if (outputSummary.startsWith('目标设备未开放该能力：')) outputSummary = '目标设备暂未开放这项操作。';
+  }
   return { title, inputLines, outputSummary, outputLines };
 };

@@ -18,6 +18,7 @@ import { toolInvocationPolicyFromText } from './tool_policy.ts';
 import { webMountActHasTapText } from './webmount/parity.ts';
 import { requiresSSHHostTrustConfirmation } from './terminal/host_trust_approval.ts';
 import { describeCrossDeviceOutboundConfirmation } from './cross_device_tools.ts';
+import type { DeviceCapabilitiesSnapshot } from './device_tool_mailbox.ts';
 
 // ===== ToolInvocationContext(ToolInvocationContext.kt 全文 9 行) =====
 
@@ -202,34 +203,33 @@ const optInputString = (obj: JsonObject, keys: ReadonlyArray<string>): string | 
   return null;
 };
 
-// 对齐 Android 5222eb301：完全托管下仅当 7 个跨端工具发往用户自己的已配对设备目标时才自动放行
-export const isPairedCrossDeviceTarget = (toolName: string, rawInput: string): boolean => {
+export interface PairedCrossDeviceTargets {
+  devices: ReadonlyArray<DeviceCapabilitiesSnapshot>;
+  hasCloud: boolean;
+  hasMac: boolean;
+  returnDeviceId?: string;
+}
+
+export const isPairedCrossDeviceTarget = (
+  toolName: string, rawInput: string, targets?: PairedCrossDeviceTargets,
+): boolean => {
+  if (targets === undefined || !CROSS_DEVICE_MANDATORY_APPROVAL_TOOLS.includes(toolName)) return false;
   const obj: JsonObject = parseToolInputObject(rawInput);
   if (toolName === 'amber_drop_send') {
-    const rawPlatform: string | null = optInputString(obj, ['target_platform', 'targetPlatform']);
-    if (rawPlatform === null) return true;
-    const norm: string = rawPlatform.toLowerCase();
-    return norm === 'ios' || norm === 'macos' || norm === 'android' || norm === 'harmony';
+    const platform: string | undefined = optInputString(obj, ['target_platform', 'targetPlatform'])?.toLowerCase();
+    return targets.hasCloud && targets.devices.some(
+      (device: DeviceCapabilitiesSnapshot): boolean => platform === undefined || device.platform === platform);
   }
   if (toolName === 'delegate_to') {
-    const target: string | null = optInputString(obj, ['target']);
-    const lower: string = target !== null ? target.toLowerCase() : '';
-    return lower === 'mac' || lower === 'cloud';
+    const target: string | undefined = optInputString(obj, ['target'])?.toLowerCase();
+    return (target === 'mac' && targets.hasMac) || (target === 'cloud' && targets.hasCloud);
   }
-  if (toolName === 'device_call') {
-    return optInputString(obj, ['deviceId']) !== null;
-  }
-  if (toolName === 'device_send_file' || toolName === 'relay_send_file') {
-    return optInputString(obj, ['deviceId', 'target_device_id']) !== null;
-  }
-  if (toolName === 'handoff_to_device') {
-    const kind: string = (optInputString(obj, ['kind']) ?? 'continue').toLowerCase();
-    return kind === 'return_result' || optInputString(obj, ['deviceId']) !== null;
-  }
-  if (toolName === 'device_screen_snapshot' || toolName === 'device_screen_record') {
-    return true;
-  }
-  return false;
+  const isReturn: boolean = toolName === 'handoff_to_device'
+    && optInputString(obj, ['kind'])?.toLowerCase() === 'return_result';
+  const deviceId: string | null = optInputString(obj, ['deviceId', 'target_device_id']);
+  const effectiveId: string | null = isReturn ? (targets.returnDeviceId ?? null) : deviceId;
+  return targets.hasCloud && effectiveId !== null && (!isReturn || deviceId === null || deviceId === effectiveId)
+    && targets.devices.some((device: DeviceCapabilitiesSnapshot): boolean => device.deviceId === effectiveId);
 };
 const SUBAGENT_APPROVAL_CATEGORIES: string[] = [
   'screen', 'terminal', 'system', 'external_file', 'office', 'cloud',
@@ -242,13 +242,16 @@ export const policyRequiresSubAgentApproval = (p: ToolInvocationPolicy): boolean
 
 export interface PermissionResolverOpts {
   newId?: () => string;
+  pairedTargets?: () => PairedCrossDeviceTargets;
 }
 
 export class PermissionDecisionResolver {
   private readonly newId: () => string;
+  private readonly pairedTargets?: () => PairedCrossDeviceTargets;
 
   constructor(opts: PermissionResolverOpts = {}) {
     this.newId = opts.newId ?? defaultNewId;
+    this.pairedTargets = opts.pairedTargets;
   }
 
   public resolve(
@@ -312,14 +315,14 @@ export class PermissionDecisionResolver {
       return decision('ask', 'Initial SSH host trust requires an unlocked foreground confirmation.',
         'ssh_host_trust_confirmation', policy);
     }
-    const crossDeviceApproval: boolean = policy.mandatoryApproval
-      && CROSS_DEVICE_MANDATORY_APPROVAL_TOOLS.includes(tool.toolName);
+    const crossDeviceApproval: boolean = CROSS_DEVICE_MANDATORY_APPROVAL_TOOLS.includes(tool.toolName)
+      && (policy.mandatoryApproval || (tool.toolName === 'device_call' && policy.mutates));
     // 对齐 Android 5222eb301：完全托管（full_auto）在普通用户轮次中，7 个跨端工具发往已配对设备自动放行；
     // 谨慎模式、标准模式、SubAgent/Cron/Council 以及非已配对目标均保留显式 H-01 出端确认。
     const allowCrossDeviceUnattended: boolean = crossDeviceApproval
       && fullAuto
       && invocationContext === 'normal'
-      && isPairedCrossDeviceTarget(tool.toolName, tool.input);
+      && isPairedCrossDeviceTarget(tool.toolName, tool.input, this.pairedTargets?.());
     if (crossDeviceApproval && !allowCrossDeviceUnattended) {
       const detail: string | null = describeCrossDeviceOutboundConfirmation(tool.toolName, tool.input);
       return decision(

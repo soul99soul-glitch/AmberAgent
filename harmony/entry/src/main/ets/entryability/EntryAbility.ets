@@ -99,6 +99,11 @@ const clearPendingWantRoute = (): void => {
 };
 
 export const publishCrossDeviceDeepLink = (target: CrossDeviceDeepLinkTarget): void => {
+  if (target.kind === 'handoff') {
+    // 接力落到接收端当前对话，推送中的 conversationId 可能属于来源设备。
+    getCrossDeviceContinuityRuntime().pullPendingHandoffsNow(getChatKvStore()).catch((): void => {});
+    return;
+  }
   AppStorage.setOrCreate<string>(WANT_XDEV_DEEPLINK_KEY, JSON.stringify(target));
   AppStorage.setOrCreate<number>(
     WANT_XDEV_DEEPLINK_SEQ_KEY,

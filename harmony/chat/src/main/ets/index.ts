@@ -220,7 +220,7 @@ export {
 export type {
   ToolInvocationContext, ToolExecutionMode, PerToolPolicyOverride, ExecutionModeFlags,
   PermissionDecisionAction, PermissionDecision,
-  PermissionDecisionTrace, PermissionResolverOpts,
+  PermissionDecisionTrace, PermissionResolverOpts, PairedCrossDeviceTargets,
 } from './chat/tool_permission.ts';
 export {
   PermissionDecisionResolver, permissionDecisionTraceToJson,

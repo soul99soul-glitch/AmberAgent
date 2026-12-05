@@ -652,7 +652,7 @@ struct SettingMacGatewayPage {
       const list: DeviceCapabilitiesSnapshot[] = await MacGatewayClient.of(conn).getDeviceCapabilities();
       if (!this.disposed && this.cloudConnection === conn) {
         this.onlineDevices = list;
-        setCachedOnlineDevices(list);
+        setCachedOnlineDevices(list, conn);
       }
     } catch (e) {
       if (!this.disposed && this.cloudConnection === conn) {

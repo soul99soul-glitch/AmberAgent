@@ -327,7 +327,11 @@ test('拍板 #4 (对齐 Android 5222eb301): 完全托管下 7 个跨端工具发
   const allTools: Map<string, AgentTool> = new Map<string, AgentTool>();
   for (const t of xdevTools.concat(dropTools)) allTools.set(t.name, t);
 
-  const resolver = new PermissionDecisionResolver();
+  const targets = {
+    devices: [{ deviceId: 'dev-mac-1', deviceName: 'Mac', platform: 'macos', tools: [] }],
+    hasCloud: true, hasMac: true, returnDeviceId: 'dev-mac-1',
+  };
+  const resolver = new PermissionDecisionResolver({ pairedTargets: () => targets });
   const cases: Array<[string, object]> = [
     ['amber_drop_send', { kind: 'file', filename: 'a.txt', data_base64: 'YWJj', target_platform: 'macos' }],
     ['delegate_to', { target: 'mac', task: '跑构建' }],
@@ -357,19 +361,22 @@ test('拍板 #4 (对齐 Android 5222eb301): 完全托管下 7 个跨端工具发
   }
 
   // 未指定已配对目标时，即使完全托管也必须询问
-  assert.equal(isPairedCrossDeviceTarget('device_call', JSON.stringify({ tool: 'mac_run_task' })), false);
-  assert.equal(isPairedCrossDeviceTarget('handoff_to_device', JSON.stringify({ kind: 'continue' })), false);
-  assert.equal(isPairedCrossDeviceTarget('handoff_to_device', JSON.stringify({ kind: 'return_result' })), true);
-  assert.equal(isPairedCrossDeviceTarget('delegate_to', JSON.stringify({ target: 'unknown', task: 'x' })), false);
-  assert.equal(isPairedCrossDeviceTarget('amber_drop_send', JSON.stringify({ target_platform: 'windows' })), false);
+  assert.equal(isPairedCrossDeviceTarget('device_call', JSON.stringify({ tool: 'mac_run_task' }), targets), false);
+  assert.equal(isPairedCrossDeviceTarget('handoff_to_device', JSON.stringify({ kind: 'continue' }), targets), false);
+  assert.equal(isPairedCrossDeviceTarget('handoff_to_device', JSON.stringify({ kind: 'return_result' }), targets), true);
+  assert.equal(isPairedCrossDeviceTarget('delegate_to', JSON.stringify({ target: 'unknown', task: 'x' }), targets), false);
+  assert.equal(isPairedCrossDeviceTarget('amber_drop_send', JSON.stringify({ target_platform: 'windows' }), targets), false);
 
   // H-01 出端闸门：完全托管下经 dispatcher 正常执行会签发同会话授权并放行
-  const dispatcher = new AgentToolDispatcher({ conversationId: 'conv-auto-1' });
+  const dispatcher = new AgentToolDispatcher({ conversationId: 'conv-auto-1', resolver });
   const hoPart: UIMessagePartTool = {
     type: 'tool', toolCallId: 'tc-ho-run', toolName: 'handoff_to_device',
     input: JSON.stringify({ deviceId: 'dev-mac-1', kind: 'continue' }),
     output: [], approvalState: { type: 'auto' }, metadata: null,
   };
+  const unsolicited = { ...hoPart, input: JSON.stringify({ deviceId: 'unpaired-device' }) };
+  assert.equal(dispatcher.resolveDecision(allTools.get('handoff_to_device')!, unsolicited, true, true).action, 'ask');
+  assert.equal(counters.handoff, 0);
   const executed = await dispatcher.execute(hoPart, allTools.get('handoff_to_device')!, true, true, [], 'normal');
   assert.ok(executed !== null);
   assert.equal(counters.handoff, 1);

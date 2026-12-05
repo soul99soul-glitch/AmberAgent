@@ -109,6 +109,7 @@ export const APP_STORAGE_XDEV_API_SCREEN_RECORD_SUPPORTED: string = 'xdevApiScre
 let apiSupportState: CrossDeviceApiSupportState = defaultCrossDeviceApiSupport();
 let apiSupportGatewayKey: string = '';
 let cachedOnlineDevices: DeviceCapabilitiesSnapshot[] = [];
+let onlineDevicesPairing: MacGatewayConnection | null = null;
 
 registerCrossDeviceNameResolver((deviceId: string): string | null => {
   const clean: string = deviceId.trim();
@@ -124,11 +125,23 @@ registerCrossDeviceNameResolver((deviceId: string): string | null => {
 
 export const getCachedOnlineDevices = (): DeviceCapabilitiesSnapshot[] => cachedOnlineDevices.slice();
 
-export const setCachedOnlineDevices = (devices: DeviceCapabilitiesSnapshot[]): void => {
+export const getCachedPairedDevices = (connection: MacGatewayConnection): DeviceCapabilitiesSnapshot[] =>
+  sameGatewaySlotPairing(onlineDevicesPairing, connection)
+    ? cachedOnlineDevices.filter((device: DeviceCapabilitiesSnapshot): boolean => device.deviceId !== connection.deviceId)
+    : [];
+
+export const setCachedOnlineDevices = (devices: DeviceCapabilitiesSnapshot[], connection: MacGatewayConnection): void => {
   cachedOnlineDevices = devices.slice();
+  onlineDevicesPairing = connection;
 };
 
-export const updateCachedOnlineDevicePresence = (snapshot: DeviceCapabilitiesSnapshot): void => {
+export const updateCachedOnlineDevicePresence = (
+  snapshot: DeviceCapabilitiesSnapshot, connection: MacGatewayConnection,
+): void => {
+  if (!sameGatewaySlotPairing(onlineDevicesPairing, connection)) {
+    setCachedOnlineDevices([snapshot], connection);
+    return;
+  }
   const next: DeviceCapabilitiesSnapshot[] = [];
   let replaced: boolean = false;
   for (let i: number = 0; i < cachedOnlineDevices.length; i++) {
@@ -149,11 +162,12 @@ export const refreshCachedOnlineDevices = async (kv?: KeyValueStore): Promise<De
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
   if (cfg.cloud === null) {
     cachedOnlineDevices = [];
+    onlineDevicesPairing = null;
     return [];
   }
   try {
     const list: DeviceCapabilitiesSnapshot[] = await MacGatewayClient.of(cfg.cloud).getDeviceCapabilities();
-    cachedOnlineDevices = list.slice();
+    setCachedOnlineDevices(list, cfg.cloud);
     return list;
   } catch (_e) {
     return cachedOnlineDevices.slice();
@@ -808,10 +822,12 @@ const handoffConnection = async (
   return conn;
 };
 
-export const canAcceptIncomingHandoff = async (item: ConversationHandoffItem, store: KeyValueStore): Promise<boolean> => {
+export const canAcceptIncomingHandoff = async (
+  item: ConversationHandoffItem, store: KeyValueStore, includeDismissed: boolean = false,
+): Promise<boolean> => {
   const conn: MacGatewayConnection | null = await handoffConnection(store, item);
   if (conn === null) return false;
-  const dismissed: Set<string> = await loadDismissedHandoffs(store);
+  const dismissed: Set<string> = includeDismissed ? new Set<string>() : await loadDismissedHandoffs(store);
   return pickLatestIncomingHandoff([item], [conn.deviceId], Date.now(), dismissed) !== null;
 };
 

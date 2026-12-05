@@ -1111,14 +1111,19 @@ export class ConversationRunService {
       session.state.regenNodeId = record.visualNodeId;
       this.emit(session);
       if (record.controller.signal.aborted) throw new Error('会话运行已取消');
-      if (finalized === null) {
-        if (!context.isWakeupSynthesis) {
-          context.pendingContinuity = await readPendingConversationContinuity(session.id, this.storage.kv);
-          // §2.3 #4：若上次主动接话失败未产出正文，用户发出新消息时一并标记 autoGreeted=true
-          if (command.kind === 'send' && context.pendingContinuity !== null && !context.pendingContinuity.autoGreeted) {
-            await markContinuityAutoGreeted(session.id, context.pendingContinuity.continuityId, this.storage.kv);
-          }
+      if (finalized === null && !context.isWakeupSynthesis) {
+        context.pendingContinuity = await readPendingConversationContinuity(session.id, this.storage.kv);
+        if (command.kind === 'handoff_open' && (context.pendingContinuity === null
+          || context.pendingContinuity.continuityId !== command.continuityId
+          || context.pendingContinuity.autoGreeted || session.queue.length > 0)) {
+          finalized = context.conversation;
         }
+        // §2.3 #4：若上次主动接话失败未产出正文，用户发出新消息时一并标记 autoGreeted=true
+        if (command.kind === 'send' && context.pendingContinuity !== null && !context.pendingContinuity.autoGreeted) {
+          await markContinuityAutoGreeted(session.id, context.pendingContinuity.continuityId, this.storage.kv);
+        }
+      }
+      if (finalized === null) {
         if ((command.kind === 'send' || command.kind === 'voice_delegation') && !record.resumeMode) {
           const triggerParts: UIMessagePart[] = command.kind === 'send'
             ? command.parts
@@ -1217,7 +1222,6 @@ export class ConversationRunService {
       record.context?.sealSubAgentBatch?.();
       if (command.kind === 'handoff_open') {
         const lockKey: string = this.handoffAutoGreetLockKey(session.id, command.continuityId);
-        this.inFlightAutoGreetIds.delete(lockKey);
         const latestMsgs: UIMessage[] = session.latest !== null ? currentMessages(session.latest) : [];
         const producedReply: boolean = latestMsgs.length > record.historyCount && latestMsgs.slice(record.historyCount).some(
           (msg: UIMessage): boolean => msg.role === 'assistant' && toText(msg).trim().length > 0);
@@ -1225,6 +1229,7 @@ export class ConversationRunService {
         if (producedReply || record.controller.signal.aborted || session.queue.length > 0) {
           await markContinuityAutoGreeted(session.id, command.continuityId, this.storage.kv);
         }
+        this.inFlightAutoGreetIds.delete(lockKey);
       }
       if (session.record === record) {
         session.state.sending = false; session.state.streamingTail = []; session.state.regenTail = null;
@@ -1267,7 +1272,6 @@ export class ConversationRunService {
       this.execution.completeAuxiliary(record.context, finalized, manualToolCallId);
       if (manualToolCallId.length === 0 && session.state.phase === 'completed') {
         this.scheduleCompletion(session, record.id, finalized);
-        getCrossDeviceContinuityRuntime().schedulePassiveCheckpoint(finalized, this.storage.kv);
       }
     }
     if (manualToolCallId.length === 0) this.drain(session);

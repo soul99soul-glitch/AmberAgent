@@ -1,14 +1,21 @@
 // Run-scoped catalog and refresh retain the captured provider and settings.
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
-  AgentTool, ChatStreamProvider, ChatToolDefinition, TextGenerationParams,
+  AgentTool, ChatStreamProvider, ChatToolDefinition, DeviceCapabilitiesSnapshot, DualSlotGatewayConfig,
+  PairedCrossDeviceTargets, TextGenerationParams,
   ToolLoopExecutionStage, ToolLoopOptions, UIMessage,
 } from '@amber/chat-domain';
-import { AgentToolDispatcher, asChatStreamProvider, defaultToolInvocationHooks, makeTextGenerationParams } from '@amber/chat-domain';
+import {
+  AgentToolDispatcher, PermissionDecisionResolver, asChatStreamProvider, defaultToolInvocationHooks,
+  extractHandoffOriginFromConversation, findOnlineCloudMacDevice, makeTextGenerationParams,
+} from '@amber/chat-domain';
 import type { DetachedConversationContext } from './ConversationRunService.ets';
 import type { ConversationRunToolPorts, PreparedConversationTools } from './ConversationRunPorts.ets';
 import type { RunToolCatalogSnapshot } from './RunToolCatalog.ets';
 import { scopeRunTools } from './ConversationRunToolScope.ets';
+import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
+import { getCachedPairedDevices } from './CrossDeviceWave2Runtime.ets';
+import { loadDualSlotGateways } from './MacGatewayClient.ets';
 
 export const buildConversationToolLoop = async (
   ctx: DetachedConversationContext, ports: ConversationRunToolPorts,
@@ -36,8 +43,21 @@ export const buildConversationToolLoop = async (
   let snapshot: RunToolCatalogSnapshot = await catalog();
   ctx.baseTools = snapshot.baseTools;
   const tools: AgentTool[] = scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore);
+  const pairing: DualSlotGatewayConfig | null = runtime.autoApproveHighRiskToolCalls
+    ? await loadDualSlotGateways(resolveChatKvStore()).catch((): null => null) : null;
+  const cloud = pairing?.cloud ?? null;
+  const hasDirectMac: boolean = (pairing?.mac ?? null) !== null;
   const options: ToolLoopOptions = {
     dispatcher: new AgentToolDispatcher({ conversationId: ctx.conversationId, autoApprovalReview: ports.createAutoApprovalReview(ctx),
+      resolver: new PermissionDecisionResolver({ pairedTargets: (): PairedCrossDeviceTargets => {
+        const devices: DeviceCapabilitiesSnapshot[] = cloud === null ? [] : getCachedPairedDevices(cloud);
+        return {
+          devices,
+          hasCloud: cloud !== null,
+          hasMac: hasDirectMac || findOnlineCloudMacDevice(devices) !== null,
+          returnDeviceId: extractHandoffOriginFromConversation(ctx.activeConversation())?.sourceDeviceId,
+        };
+      } }),
       toolPolicyOverrides: runtime.toolPolicyOverrides,
       hooks: terminalGuard === null
       ? defaultToolInvocationHooks() : [...defaultToolInvocationHooks(), terminalGuard.hook] }),

@@ -69,7 +69,10 @@ test('H-01: handoff_to_device and delegate_to always ask with target+scope and u
   assert.equal(toolInvocationPolicy(handoffTool, {}).mandatoryApproval, true);
   assert.equal(toolInvocationPolicy(delegateTool, { target: 'cloud', task: '秘密' }).mandatoryApproval, true);
 
-  const resolver = new PermissionDecisionResolver();
+  const resolver = new PermissionDecisionResolver({ pairedTargets: () => ({
+    devices: [{ deviceId: 'mac-1', deviceName: 'Mac', platform: 'macos', tools: [] }],
+    hasCloud: true, hasMac: true,
+  }) });
   const handoffPart: UIMessagePartTool = {
     type: 'tool',
     toolCallId: 'tc-ho-1',

@@ -113,7 +113,8 @@ test('H-01 entry: sendStoredConversationHandoff blocks unauthorized calls with 0
       registerIncomingHandoffHandlers() {},
       savePendingConversationContinuity: async () => ({}),
     };
-    if (name === './SpecialistBotRuntime.ets') return { getMainConversationIdSync: () => '' };
+    if (name === './SpecialistBotRuntime.ets') return { hydrateMainConversationId: async () => '' };
+    if (name === './AtomicJsonFile.ets') return { KeyedAsyncMutex: class {} };
     if (name === './MacGatewayClient.ets') {
       return {
         MacGatewayClient: { of: () => fakeClient },

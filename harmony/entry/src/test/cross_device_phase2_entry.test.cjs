@@ -118,11 +118,15 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
   }, wave2Module);
 
   const savedContinuities = new Map();
+  const atomicModule = { exports: {} };
+  new Function('exports', 'require', 'module', transpileEts('../main/ets/platform_impl/AtomicJsonFile.ets'))(
+    atomicModule.exports, () => ({}), atomicModule,
+  );
   let activeChatConvId = '';
   const continuityMock = {
     buildContinuityPacketForConversation: async () => undefined,
     getActiveChatConversationId: () => activeChatConvId,
-    setActiveChatConversationId: (id) => { activeChatConvId = id; },
+    selectHandoffConversationIfEmpty: (id) => { activeChatConvId ||= id; },
     getCrossDeviceContinuityRuntime: () => ({ clearHandoffPreviewSignal() {} }),
     registerIncomingHandoffHandlers() {},
     savePendingConversationContinuity: async (convId, item, _kv, continuityId, localAttachments) => {
@@ -152,7 +156,8 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     if (id === './MacGatewayClient.ets') return gatewayModule.exports;
     if (id === './CrossDeviceWave2Runtime.ets') return wave2Module.exports;
     if (id === './CrossDeviceContinuityRuntime.ets') return continuityMock;
-    if (id === './SpecialistBotRuntime.ets') return { getMainConversationIdSync: () => activeChatConvId };
+    if (id === './SpecialistBotRuntime.ets') return { hydrateMainConversationId: async () => activeChatConvId };
+    if (id === './AtomicJsonFile.ets') return atomicModule.exports;
     if (id === './ChatKvStoreProvider.ets') return {
       resolveChatKvStore: ports.getChatKvStore, resolveChatRepository: ports.getChatRepository,
       resolveConversationRunService: ports.getConversationRunService,
@@ -490,6 +495,7 @@ test('incoming handoff continues in current conversation, degrades missing attac
     domain.toMessageNode(domain.makeUserMessage('旧消息')),
   ]);
   const greeted = [];
+  let missingDuringWrite = true;
   const { toolsExports, savedContinuities, rcpCalls } = loadPhase2EntryHarness(async (request) => {
     const path = new URL(request.url).pathname;
     if (request.method === 'DELETE' && path === '/v2/handoff/handoff-file') {
@@ -505,7 +511,8 @@ test('incoming handoff continues in current conversation, degrades missing attac
     getConversationRunService: () => ({
       mutateStoredConversation: async (id, update) => {
         assert.equal(id, conv.id);
-        const updated = update(conv);
+        if (missingDuringWrite) return null;
+        const updated = await update(conv);
         if (updated) conv = updated;
         return updated;
       },
@@ -531,6 +538,11 @@ test('incoming handoff continues in current conversation, degrades missing attac
   item.gatewayId = CLOUD_CONN.gatewayId;
   item.pairedDeviceId = CLOUD_CONN.deviceId;
 
+  await assert.rejects(toolsExports.autoAcceptIncomingHandoff(item, kv, conv.id), /尚未保存/);
+  assert.equal(rcpCalls.some(req => req.method === 'DELETE'), false);
+  assert.equal(savedContinuities.size, 0);
+  assert.equal(greeted.length, 0);
+  missingDuringWrite = false;
   const res1 = await toolsExports.autoAcceptIncomingHandoff(item, kv, conv.id);
   assert.equal(res1.ok, true);
   assert.equal(res1.conversationId, 'conv-current');
@@ -541,6 +553,7 @@ test('incoming handoff continues in current conversation, degrades missing attac
   assert.equal(marker.kind, 'handoff');
   assert.equal(marker.status, 'done');
   assert.equal(domain.readHandoffCardPayload(marker).direction, 'in');
+  assert.match(domain.readHandoffCardPayload(marker).summary, /附件未能下载/);
   assert.equal(savedContinuities.get('conv-current')?.continuityId, 'handoff:handoff-file');
   assert.equal(rcpCalls.some(req => req.method === 'DELETE' && req.url.includes('/v2/handoff/handoff-file')), true);
   assert.equal(greeted.length, 1);
@@ -586,6 +599,70 @@ test('cloud relay decoder accepts private screen recordings and preserves the me
   assert.equal(item.dataBase64, 'eHl6');
 });
 
+test('unsupported device events poll the handoff inbox with SSE connected and stop on background', async () => {
+  const code = transpileEts('../main/ets/platform_impl/CrossDeviceContinuityRuntime.ets');
+  const runtimeModule = {};
+  const win = new Map();
+  const kv = createMemoryKv();
+  const received = [];
+  const intervals = new Map();
+  let nextInterval = 0;
+  let inboxReads = 0;
+  let items = [];
+  class GatewayError extends Error {
+    statusCode = 404;
+  }
+  const client = {
+    async pollSelfDeviceEvents() { throw new GatewayError(); },
+    async getDeviceCheckpoints() { return { checkpoints: [], serverTimeMs: Date.now() }; },
+    async getLatestHandoffs() { inboxReads++; return { items, serverTimeMs: Date.now() }; },
+    cancelSelfDeviceEventsPoll() {},
+  };
+  const atomicModule = {};
+  new Function('exports', 'require', transpileEts('../main/ets/platform_impl/AtomicJsonFile.ets'))(atomicModule, () => ({}));
+  new Function('exports', 'require', 'AppStorage', 'setInterval', 'clearInterval', code)(runtimeModule, id => {
+    if (id === '@amber/chat-domain') return domain;
+    if (id === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {} } };
+    if (id === './AtomicJsonFile.ets') return atomicModule;
+    if (id === './ChatKvStoreProvider.ets') return { resolveChatKvStore: () => kv };
+    if (id === './MacGatewayClient.ets') return {
+      MacGatewayClient: { of: () => client }, MacGatewayError: GatewayError,
+      loadDualSlotGateways: async () => ({ cloud: CLOUD_CONN, mac: null }),
+    };
+    if (id === './AgentSoulSync.ets' || id === './MemorySync.ets') return {};
+    throw new Error(`Unexpected continuity runtime dependency ${id}`);
+  }, { get: key => win.get(key), setOrCreate: (key, value) => win.set(key, value) },
+  handler => { intervals.set(++nextInterval, handler); return nextInterval; },
+  id => intervals.delete(id));
+  runtimeModule.registerIncomingHandoffHandlers(async item => { received.push(item.id); }, async () => {});
+  const runtime = runtimeModule.getCrossDeviceContinuityRuntime();
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    runtime.onSseConnectionChanged(true);
+    runtime.onForeground(kv);
+    await turn();
+    assert.equal(inboxReads, 1);
+    assert.equal(intervals.size, 1);
+    runtime.onSseConnectionChanged(false);
+    runtime.onSseConnectionChanged(true);
+    const tick = intervals.values().next().value;
+    items = [domain.normalizeConversationHandoffItem({
+      id: 'fallback-handoff', sourceDeviceId: 'ios-1', targetDeviceId: CLOUD_CONN.deviceId,
+      summary: '从手机接力', createdAtMs: Date.now(), expiresAtMs: Date.now() + 60000,
+    }, 'cloud')];
+    tick();
+    await turn();
+    assert.deepEqual(received, ['fallback-handoff']);
+    runtime.onBackground();
+    assert.equal(intervals.size, 0);
+    tick();
+    await turn();
+    assert.equal(inboxReads, 2);
+  } finally {
+    runtime.onDestroy();
+  }
+});
+
 test('SSE waits for reset reconciliation, persists the new cursor, and stops on background', async () => {
   const cursorKey = `xdev_sse_cursor_v1:${CLOUD_CONN.gatewayId}:${CLOUD_CONN.deviceId}`;
   const kv = createMemoryKv({ [cursorKey]: '67' });
@@ -605,6 +682,7 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
     },
   };
   const autoAccepted = [];
+  let inboxPulls = 0;
   new Function('exports', 'require', 'AppStorage', code)(runtimeModule, id => {
     if (id === '@amber/chat-domain') return domain;
     if (id === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {} } };
@@ -617,7 +695,10 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
       getDeviceToolMailboxRuntime: () => ({ setSseManaged: managed => mailboxManaged.push(managed) }),
     };
     if (id === './CrossDeviceContinuityRuntime.ets') return {
-      getCrossDeviceContinuityRuntime: () => ({ onSseConnectionChanged() {} }),
+      getCrossDeviceContinuityRuntime: () => ({
+        onSseConnectionChanged() {},
+        pullPendingHandoffsNow: async () => { inboxPulls++; },
+      }),
     };
     if (id === './CrossDeviceToolsRuntime.ets') return {
       autoAcceptIncomingHandoff: async (item) => { autoAccepted.push(item.id); return { ok: true }; },
@@ -652,21 +733,27 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
         summary: '继续讨论', createdAtMs: Date.now(), expiresAtMs: Date.now() + 60000,
       },
     });
+    opened[0].onEvent({
+      type: 'handoff.created',
+      eventSeq: 12,
+      payload: { id: 'ho-sse-notification', sourceDeviceId: 'ios-1' },
+    });
     await turn();
     assert.equal(await kv.get(cursorKey), '67');
     assert.deepEqual(seen, []);
     finishReset();
     await turn();
-    assert.equal(await kv.get(cursorKey), '11');
-    assert.deepEqual(seen, [9, 10, 11]);
+    assert.equal(await kv.get(cursorKey), '12');
+    assert.deepEqual(seen, [9, 10, 11, 12]);
     assert.deepEqual(autoAccepted, ['ho-sse-1']);
+    assert.equal(inboxPulls, 1);
     runtime.onBackground();
     assert.equal(closeCount, 1);
     assert.equal(runtime.isConnected(), false);
     assert.equal(mailboxManaged.includes(false), false);
     runtime.onForeground(kv);
     await turn();
-    assert.equal(opened[1].afterSeq, 11);
+    assert.equal(opened[1].afterSeq, 12);
   } finally {
     runtime.onDestroy();
   }

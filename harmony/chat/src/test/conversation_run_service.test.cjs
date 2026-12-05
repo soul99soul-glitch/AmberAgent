@@ -272,7 +272,7 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
         const waiting = deferred(); waiters.set(index, waiting); return waiting.promise; },
       streamText: (messages, onChunk, opts) => {
         const completed = deferred(); const index = requests.length;
-        const request = { messages: clone(messages), signal: opts.signal, done: completed.promise,
+        const request = { messages: clone(messages), tools: opts.tools, signal: opts.signal, done: completed.promise,
           emit: text => onChunk({ id: id + '-chunk-' + index, model: id + '-model', usage: null,
             choices: [{ index: 0, delta: domain.makeAssistantMessage(text), message: null, finishReason: null }] }),
           emitParts: parts => onChunk({ id: id + '-chunk-' + index, model: id + '-model', usage: null,
@@ -308,6 +308,15 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
     './DocumentAttachmentSupport.ets': documentPort,
     './ConversationBrowserGuard.ets': { releaseConversationBrowserRun: () => {} },
     './NativePluginJsTransport.ets': { cancelNativePluginJsConversation: () => {} },
+    './CrossDeviceContinuityRuntime.ets': {
+      readPendingConversationContinuity: async id => options.continuities?.get(id) ?? null,
+      markContinuityAutoGreeted: async (id, continuityId) => {
+        const active = options.continuities?.get(id);
+        if (active?.continuityId === continuityId) options.continuities.set(id, { ...active, autoGreeted: true });
+      },
+      clearPendingConversationContinuity: async id => { options.continuities?.delete(id); },
+      getCrossDeviceContinuityRuntime: () => ({ recordWakeupWhisper() {} }),
+    },
     './ConversationRunDependencies.ets': {
       prepareConversationSeed: async conversation => ({ runtime: {
         assistant: assistantFor(conversation.id),
@@ -349,6 +358,39 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
   return { domain, memory, kv, service, guard, values, generating, stoppedKeepAlive, providerFor, contexts, textOf, userCount, maximum, writeEvents, toolsByConversation,
     setSaveGate: value => { saveGate = value; }, setSaveFault: value => { saveFault = value; } };
 }
+
+test('handoff greeting waits for the active turn and sends no tools or persisted user trigger', { timeout: 5000 }, async () => {
+  const continuities = new Map();
+  const f = await serviceFixture(['A'], { continuities });
+  const off = f.service.subscribe('A', () => {});
+  try {
+    const turnHandle = f.service.send('A', f.domain.makeUserMessage('上一轮').parts);
+    const normalRequest = await f.providerFor('A').next(0);
+    continuities.set('A', { continuityId: 'handoff:test', sourceDeviceName: 'iPhone', autoGreeted: false });
+    await Promise.all([
+      f.service.enqueueHandoffAutoGreet('A', 'handoff:test', 'iPhone'),
+      f.service.enqueueHandoffAutoGreet('A', 'handoff:test', 'iPhone'),
+    ]);
+    assert.equal(f.providerFor('A').requests.length, 1);
+    normalRequest.emit('上一轮完成');
+    normalRequest.finish();
+    await turnHandle.done;
+    const greeting = await f.providerFor('A').next(1);
+    assert.equal(greeting.tools?.length ?? 0, 0);
+    assert.match(f.domain.toText(greeting.messages.at(-1)), /internal:handoff_open/);
+    greeting.emit('刚才已经确认设计，下一步可以看实现。');
+    greeting.finish();
+    await turn();
+    assert.equal(continuities.get('A').autoGreeted, true);
+    await f.service.enqueueHandoffAutoGreet('A', 'handoff:test', 'iPhone');
+    assert.equal(f.providerFor('A').requests.length, 2);
+    const saved = f.domain.currentMessages(await f.memory.getById('A'));
+    assert.deepEqual(saved.map(message => message.role), ['user', 'assistant', 'assistant']);
+    assert.equal(f.domain.toText(saved.at(-1)), '刚才已经确认设计，下一步可以看实现。');
+  } finally {
+    off();
+  }
+});
 
 test('debug visual replay uses the real service subscription without provider or RDB writes', { timeout: 5000 }, async () => {
   const f = await serviceFixture([]);
@@ -628,7 +670,9 @@ for (const scenario of ['send', 'assistant regenerate']) {
     const states = [], initialSnapshots = []; let effects = 0;
     const f = await serviceFixture(['A'], { autoReviewFactory: (context, domain, kv) => {
       const support = loadEntry('JevAutoApprovalSupport.ets', { '@amber/chat-domain': domain,
-        '../di/AppContainer.ets': { getChatKvStore: () => kv }, './JevSupport.ets': { jevEvaluatePurpose: async (_purpose, state) => {
+        '../di/AppContainer.ets': { getChatKvStore: () => kv },
+        './AgentRuntimePrefs.ets': { loadAgentRuntimeSnapshot: async () => ({ smartRiskReviewEnabled: true }) },
+        './JevSupport.ets': { jevEvaluatePurpose: async (_purpose, state) => {
           states.push(state);
           return { ok: true, shadow: false, reason: '', evaluation: { answers: {
             destructive: { kind: 'noul', probability: .9 }, exfiltration: { kind: 'noul', probability: 0 },

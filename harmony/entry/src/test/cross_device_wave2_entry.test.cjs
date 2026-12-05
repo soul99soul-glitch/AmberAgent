@@ -226,8 +226,8 @@ test('Entry MacGatewayClient: Wave 2 routes (#3 approvals, #4 device-context, #5
     if (req.method === 'POST' && url.pathname === '/v2/handoff') {
       const body = JSON.parse(req.body);
       assert.deepEqual(body, {
-        sourceDeviceName: 'HUAWEI Pura X', sourceConversationId: '', title: '当前对话',
-        summary: '接力摘要', messages: [],
+        sourceDeviceName: 'HUAWEI Pura X', sourceConversationId: '', host: 'cloud', title: '当前对话',
+        summary: '接力摘要', messages: [], recentMessages: [],
       });
       return createJsonResponse(201, {
         id: 'ho-1', host: 'cloud', summary: body.summary,
@@ -486,7 +486,7 @@ test('Handoff dismissal survives an offline delete and does not use a replacemen
   assert.equal(rcpCalls.filter(req => req.method === 'DELETE').length, 1);
 });
 
-test('delegate_to resumes an accepted request after restart and updates its original card', async () => {
+test('delegate_to writes quick and recovered results once as attributed replies in the original conversation', async () => {
   const kv = createMemoryKv({ [domain.MAC_GATEWAY_SLOT_KEY]: JSON.stringify(MAC_CONN) });
   let acceptedRequestId = '';
   let finished = false;
@@ -514,11 +514,11 @@ test('delegate_to resumes an accepted request after restart and updates its orig
       return savedConversation;
     },
   };
-  const loadRuntime = () => {
+  const loadRuntime = (waitForImmediate = false) => {
     const code = transpileEts('../main/ets/platform_impl/CrossDeviceToolsRuntime.ets');
     const runtime = {};
     let timestamp = Date.now();
-    const clock = { now() { timestamp += 40_000; return timestamp; } };
+    const clock = { now() { timestamp += waitForImmediate ? 1 : 40_000; return timestamp; } };
     new Function('exports', 'require', 'Date', code)(runtime, (name) => {
       if (name === '@amber/chat-domain') return domain;
       if (name === '@kit.ArkTS' || name === '@kit.CoreFileKit' || name === './chat/ChatAttachmentIO.ets') return {};
@@ -527,6 +527,9 @@ test('delegate_to resumes an accepted request after restart and updates its orig
       };
       if (name === './MacGatewayClient.ets') return gatewayExports;
       if (name === './CrossDeviceWave2Runtime.ets') return wave2Exports;
+      if (name === './CrossDeviceContinuityRuntime.ets') return { registerIncomingHandoffHandlers() {} };
+      if (name === './SpecialistBotRuntime.ets') return {};
+      if (name === './AtomicJsonFile.ets') return { KeyedAsyncMutex: class {} };
       throw new Error(`Unexpected runtime import: ${name}`);
     }, clock);
     return runtime;
@@ -534,21 +537,33 @@ test('delegate_to resumes an accepted request after restart and updates its orig
   const tools = loadRuntime().createEntryCrossDeviceTools({
     conversationId: 'original-conversation', kv, getConversation: () => savedConversation,
   });
-  const [card] = await tools.find(tool => tool.name === 'delegate_to').execute(
+  const [status] = await tools.find(tool => tool.name === 'delegate_to').execute(
     { target: 'mac', task: '执行单测' }, undefined, domain.makeDelegateOutboundAuthorization('mac', 'original-conversation'),
   );
-  assert.equal(card.status, 'running');
-  savedConversation = domain.upsertCrossDeviceCardInConversation(savedConversation, card);
+  assert.equal(JSON.parse(status.text).status, 'running');
   finished = true;
   const restarted = loadRuntime();
   await restarted.refreshPendingCrossDeviceDelegations(kv, () => false);
-  assert.equal(domain.findCrossDeviceCardInConversation(savedConversation, card.cardId).status, 'running');
+  assert.equal(savedConversation.messageNodes.length, 0);
   await restarted.refreshPendingCrossDeviceDelegations(kv, () => true);
-  const result = domain.findCrossDeviceCardInConversation(savedConversation, card.cardId);
-  assert.equal(result.status, 'done');
-  assert.ok(domain.formatCrossDeviceCardForModel(result).includes('Mac 执行完毕'));
-  assert.equal(savedConversation.messageNodes.length, 1);
+  const [result] = domain.currentMessages(savedConversation);
+  assert.equal(result.role, 'assistant');
+  assert.equal(result.modelId, 'mac-gateway');
+  assert.equal(domain.toText(result), 'Mac 执行完毕');
   await restarted.refreshPendingCrossDeviceDelegations(kv, () => true);
   assert.equal(rcpCalls.filter(req => new URL(req.url).pathname === '/v2/dialogue/events').length, 1);
   assert.equal(rcpCalls.filter(req => new URL(req.url).pathname === '/v2/dialogue/messages').length, 1);
+
+  const immediate = loadRuntime(true);
+  const quickTools = immediate.createEntryCrossDeviceTools({
+    conversationId: 'original-conversation', kv, getConversation: () => savedConversation,
+  });
+  const [quick] = await quickTools.find(tool => tool.name === 'delegate_to').execute(
+    { target: 'mac', task: '再跑一遍' }, undefined, domain.makeDelegateOutboundAuthorization('mac', 'original-conversation'),
+  );
+  assert.equal(JSON.parse(quick.text).status, 'done');
+  assert.doesNotMatch(quick.text, /Mac 执行完毕/);
+  assert.equal(domain.currentMessages(savedConversation).length, 2);
+  await immediate.refreshPendingCrossDeviceDelegations(kv, () => true);
+  assert.equal(domain.currentMessages(savedConversation).length, 2);
 });

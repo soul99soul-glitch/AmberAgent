@@ -955,6 +955,15 @@ export const createCrossDeviceTools = (
       try {
         const outcome: CrossDeviceDelegateOutcome = await port.delegateTask(target, task, hostAuth ?? undefined);
         const targetLabel: string = outcome.targetLabel || (target === 'mac' ? 'Mac' : '云端');
+        if (outcome.persisted === true && outcome.status !== 'running') {
+          return [textPart({
+            ok: outcome.ok,
+            target,
+            targetLabel,
+            status: outcome.status,
+            summary: `${targetLabel}已将结果发回本对话。`,
+          })];
+        }
         const outJson: JsonObject = {
           ok: outcome.ok,
           target,

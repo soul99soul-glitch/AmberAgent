@@ -717,7 +717,10 @@ test('2026-12-03 changelog: inbox event-ID dedup across boundary-ms replays & ha
 
 
 test('cross-device screen and file permissions ask in cautious/standard/subagent and auto-allow paired devices in full auto', () => {
-  const resolver = new PermissionDecisionResolver();
+  const resolver = new PermissionDecisionResolver({ pairedTargets: () => ({
+    devices: [{ deviceId: 'phone', deviceName: 'Phone', platform: 'android', tools: [] }],
+    hasCloud: true, hasMac: false,
+  }) });
   const tools = createCrossDeviceTools(makeMockPort());
   for (const [name, input] of [
     ['device_screen_snapshot', { deviceId: 'phone' }],

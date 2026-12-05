@@ -258,6 +258,7 @@ import {
   APP_STORAGE_CONTINUITY_EVENT_TICK,
   getCrossDeviceContinuityRuntime,
   setActiveChatConversationId,
+  takeInitialHandoffConversationId,
   type TopBarHandoffPreviewSignal,
   type TopBarWhisperSignal,
 } from '../platform_impl/CrossDeviceContinuityRuntime.ets';
@@ -1002,8 +1003,10 @@ struct ChatPage {
       || (trimmed.startsWith('{') && trimmed.endsWith('}'))
       || (trimmed.startsWith('[') && trimmed.endsWith(']'))
       || /^[a-z0-9_.:/-]+$/i.test(trimmed);
-    if (!isJsonOrCode) return trimmed;
     const label: string = humanToolTitle(toolName);
+    if (!isJsonOrCode) {
+      return toolName.length > 0 ? trimmed.split(toolName).join(label) : trimmed;
+    }
     return label !== '工具操作' ? `请求执行：${label}` : '请确认是否允许执行这项操作';
   }
 
@@ -1652,7 +1655,6 @@ struct ChatPage {
         }
         getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`ho:${handoffItem.id}`);
         if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
-        await this.updatePersistedCardStatus(conversation, card, 'done');
         this.scrollToActiveTail();
       }
     } catch (e) {
@@ -2613,7 +2615,8 @@ struct ChatPage {
     });
     this.composer.refreshMentionRoles();
     const params = router.getParams() as Record<string, string>;
-    const convId: string = params ? (params['conversationId'] ?? '') : '';
+    const initialHandoffId: string = takeInitialHandoffConversationId();
+    const convId: string = (params?.['conversationId'] ?? '') || initialHandoffId;
     const voiceCallRoute: string = params ? (params['voiceCallRoute'] ?? '') : '';
     if (voiceCallRoute === 'invite' || voiceCallRoute === 'agent') {
       this.pendingVoiceCallConversationId = convId;
@@ -2770,6 +2773,11 @@ struct ChatPage {
       getChatAssistants().then((assistants): void => {
         // 加载完成时页面可能已销毁:不再写状态、更不得触发 send()(死页开生成)
         if (!this.pageAlive) return;
+        const incomingChatId: string = takeInitialHandoffConversationId();
+        if (incomingChatId.length > 0) {
+          router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: incomingChatId } });
+          return;
+        }
         let picked: Assistant = assistants[0];
         for (const a of assistants) {
           if (a.id === wantAssistantId) {

@@ -1,10 +1,10 @@
-// CrossDeviceContinuityRuntime.ets — Plan A Phase 1 设备级实时事件长轮询、被动会话快照与一次性连续上下文注入
+// CrossDeviceContinuityRuntime.ets — 设备级实时事件、被动会话快照与持久接力上下文
 //
 // 职责：
 //   1. 前台长轮询 GET /v2/devices/self/events?sinceSeq=...&wait=25（指数退避重连、后台暂停、回前台立即补拉、404 静默降级）
 //   2. 维护最新实时信号（handoff.created / handoff.checkpoint / relay.created / approval.* / proactive.whisper）供顶栏动态位消费
-//   3. 每轮正常对话结束后防抖静默调用 PUT /v2/devices/self/checkpoint（不阻塞 UI）
-//   4. 接收接力/快照后按 conversationId 持久化 PendingConversationContinuity，下一轮推理自动注入 <cross-device-continuity> 并在完成后标记已消费
+//   3. 拉取其他设备提供的快照供手动接续
+//   4. 接收接力/快照后按 conversationId 持久化 PendingConversationContinuity，后续推理持续注入
 
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
@@ -17,7 +17,6 @@ import type {
   DeviceEvent,
   DeviceEventsResponse,
   DeviceSessionCheckpoint,
-  DeviceSessionCheckpointUpsertRequest,
   DualSlotGatewayConfig,
   HandoffActiveTaskStatus,
   HandoffContinuityMode,
@@ -26,16 +25,13 @@ import type {
   HandoffRecentMessage,
   JsonObject,
   KeyValueStore,
-  MemoryRecord,
   PendingConversationContinuity,
-  PersonalTodoItem,
   RawConversationHandoffItem,
   RawPendingConversationContinuity,
   UIMessage,
 } from '@amber/chat-domain';
 import {
   DEVICE_EVENTS_DEFAULT_WAIT_SECONDS,
-  buildDeviceSessionCheckpointRequest,
   buildHandoffContinuityPacket,
   computeSseReconnectDelayMs,
   currentMessages,
@@ -47,7 +43,6 @@ import {
   normalizePendingConversationContinuity,
   normalizeRelayItemMeta,
   pickLatestFreshCheckpoint,
-  sameGatewaySlotPairing,
 } from '@amber/chat-domain';
 import { resolveChatKvStore as getChatKvStore } from './ChatKvStoreProvider.ets';
 import {
@@ -59,14 +54,12 @@ import {
 } from './MacGatewayClient.ets';
 import { APP_STORAGE_SOUL_REVISION } from './AgentSoulSync.ets';
 import { getMemorySynchronizer } from './MemorySync.ets';
-import { getMemoryLibraryOps } from './MemoryStore.ets';
-import { getPersonalTodoStore } from './PersonalTodoRuntime.ets';
+import { KeyedAsyncMutex } from './AtomicJsonFile.ets';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.CrossDeviceContinuity';
 const EVENTS_CURSOR_PREFIX: string = 'xdev_device_events_seq_v1:';
 const PENDING_CONTINUITY_PREFIX: string = 'xdev_pending_continuity_v1/';
-const CHECKPOINT_DEBOUNCE_MS: number = 2500;
 const WHISPER_TTL_MS: number = 15 * 60 * 1000;
 const HANDOFF_SIGNAL_TTL_MS: number = 15 * 60 * 1000;
 const FALLBACK_HANDOFF_POLL_INTERVAL_MS: number = 8000;
@@ -75,6 +68,7 @@ export const APP_STORAGE_CONTINUITY_EVENT_TICK: string = 'xdevContinuityEventTic
 export const APP_STORAGE_ACTIVE_CHAT_CONVERSATION_ID: string = 'xdevActiveChatConversationId';
 
 let activeChatConversationId: string = '';
+let initialHandoffConversationId: string = '';
 
 export const setActiveChatConversationId = (conversationId: string): void => {
   const clean: string = conversationId.trim();
@@ -91,6 +85,18 @@ export const getActiveChatConversationId = (): string => {
     if (stored.length > 0) return stored;
   } catch (_e) {}
   return '';
+};
+
+export const selectHandoffConversationIfEmpty = (conversationId: string): void => {
+  if (getActiveChatConversationId().length > 0) return;
+  setActiveChatConversationId(conversationId);
+  initialHandoffConversationId = conversationId;
+};
+
+export const takeInitialHandoffConversationId = (): string => {
+  const conversationId: string = initialHandoffConversationId;
+  initialHandoffConversationId = '';
+  return conversationId;
 };
 
 export type IncomingHandoffAutoAcceptHandler = (
@@ -171,42 +177,6 @@ const readSoulRevisionSafe = (): number | undefined => {
   return undefined;
 };
 
-const collectWorkingMemoriesSafe = async (): Promise<string[]> => {
-  try {
-    const all: MemoryRecord[] = await getMemoryLibraryOps().getAllRecords();
-    const sorted: MemoryRecord[] = all.slice().sort((a: MemoryRecord, b: MemoryRecord): number => {
-      const aCore: number = a.scope === 'core' ? 1 : 0;
-      const bCore: number = b.scope === 'core' ? 1 : 0;
-      if (aCore !== bCore) return bCore - aCore;
-      return b.updatedAt - a.updatedAt;
-    });
-    const out: string[] = [];
-    for (let i: number = 0; i < sorted.length && out.length < 6; i++) {
-      const text: string = sorted[i].content.replace(/\s+/g, ' ').trim();
-      if (text.length > 0) out.push(text.length > 160 ? `${text.substring(0, 159)}…` : text);
-    }
-    return out;
-  } catch (_e) {
-    return [];
-  }
-};
-
-const collectOpenLoopsSafe = (): string[] => {
-  try {
-    const items: PersonalTodoItem[] = getPersonalTodoStore().list();
-    const out: string[] = [];
-    for (let i: number = 0; i < items.length && out.length < 5; i++) {
-      const item: PersonalTodoItem = items[i];
-      if (item.completed) continue;
-      const title: string = item.title.replace(/\s+/g, ' ').trim();
-      if (title.length > 0) out.push(title);
-    }
-    return out;
-  } catch (_e) {
-    return [];
-  }
-};
-
 export const buildContinuityPacketForConversation = async (
   conv: Conversation,
   kv: KeyValueStore,
@@ -219,8 +189,6 @@ export const buildContinuityPacketForConversation = async (
   const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv).catch(
     (): DualSlotGatewayConfig => ({ cloud: null, mac: null, activeHost: 'local', migratedLegacy: false }),
   );
-  const workingMemories: string[] = await collectWorkingMemoriesSafe();
-  const openLoops: string[] = collectOpenLoopsSafe();
   let memoryRev: number | undefined;
   if (cfg.cloud !== null) {
     try {
@@ -234,8 +202,6 @@ export const buildContinuityPacketForConversation = async (
     mode,
     topicTitle: conv.title || '当前对话',
     pendingTask,
-    workingMemories,
-    openLoops,
     memoryRev,
     soulRev,
     activeTaskStatus: activeTaskStatus ?? 'idle',
@@ -246,6 +212,7 @@ export const buildContinuityPacketForConversation = async (
 
 // ── 持久跨端连续上下文存储（接收接力/快照后按会话持久化，后续每一轮持续注入，新接力覆盖旧接力） ──
 
+const continuityWrites: KeyedAsyncMutex = new KeyedAsyncMutex();
 const pendingContinuityCache: Map<string, PendingConversationContinuity> = new Map<string, PendingConversationContinuity>();
 
 export const savePendingConversationContinuity = async (
@@ -258,43 +225,45 @@ export const savePendingConversationContinuity = async (
   const store: KeyValueStore = kv ?? getChatKvStore();
   const cleanConvId: string = conversationId.trim();
   const continuityId: string = (continuityIdOverride ?? makeHandoffContinuityId(item.id)).trim();
-  const existing: PendingConversationContinuity | null = await readPendingConversationContinuity(cleanConvId, store);
-  // §3.3 同一接力重复触发幂等忽略，不覆盖 autoGreeted
-  if (existing !== null && existing.continuityId === continuityId) {
-    return existing;
-  }
-  const sourceDeviceName: string = item.sourceDeviceName.trim() || '其他设备';
-  const topicTitle: string = (item.title ?? item.continuity?.topicTitle ?? '').trim();
-  const rawRecent: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
-  const recentMessages: HandoffRecentMessage[] = rawRecent.length > 6
-    ? rawRecent.slice(rawRecent.length - 6)
-    : rawRecent.slice();
-  const injectedText: string = formatCrossDeviceContinuityBlock(
-    sourceDeviceName,
-    item.continuity,
-    item.summary,
-    item.pendingTask,
-    { recentMessages, localAttachments, topicTitle, compact: false },
-  );
-  const record: PendingConversationContinuity = {
-    continuityId,
-    conversationId: cleanConvId,
-    sourceDeviceId: item.sourceDeviceId,
-    sourceDeviceName,
-    sourcePlatform: item.sourcePlatform || 'unknown',
-    topicTitle,
-    summary: item.summary,
-    pendingTask: item.pendingTask,
-    recentMessages,
-    continuity: item.continuity,
-    localAttachments: localAttachments.slice(),
-    acceptedAtMs: Date.now(),
-    autoGreeted: false,
-    injectedText,
-  };
-  await store.put(`${PENDING_CONTINUITY_PREFIX}${cleanConvId}`, JSON.stringify(record));
-  pendingContinuityCache.set(cleanConvId, record);
-  return record;
+  return continuityWrites.withLock(cleanConvId, async (): Promise<PendingConversationContinuity> => {
+    const existing: PendingConversationContinuity | null = await readPendingConversationContinuity(cleanConvId, store);
+    // §3.3 同一接力重复触发幂等忽略，不覆盖 autoGreeted
+    if (existing !== null && existing.continuityId === continuityId) {
+      return existing;
+    }
+    const sourceDeviceName: string = item.sourceDeviceName.trim() || '其他设备';
+    const topicTitle: string = (item.title ?? item.continuity?.topicTitle ?? '').trim();
+    const rawRecent: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
+    const recentMessages: HandoffRecentMessage[] = rawRecent.length > 6
+      ? rawRecent.slice(rawRecent.length - 6)
+      : rawRecent.slice();
+    const injectedText: string = formatCrossDeviceContinuityBlock(
+      sourceDeviceName,
+      item.continuity,
+      item.summary,
+      item.pendingTask,
+      { recentMessages, localAttachments, topicTitle, compact: false },
+    );
+    const record: PendingConversationContinuity = {
+      continuityId,
+      conversationId: cleanConvId,
+      sourceDeviceId: item.sourceDeviceId,
+      sourceDeviceName,
+      sourcePlatform: item.sourcePlatform || 'unknown',
+      topicTitle,
+      summary: item.summary,
+      pendingTask: item.pendingTask,
+      recentMessages,
+      continuity: item.continuity,
+      localAttachments: localAttachments.slice(),
+      acceptedAtMs: Date.now(),
+      autoGreeted: false,
+      injectedText,
+    };
+    await store.put(`${PENDING_CONTINUITY_PREFIX}${cleanConvId}`, JSON.stringify(record));
+    pendingContinuityCache.set(cleanConvId, record);
+    return record;
+  });
 };
 
 export const readPendingConversationContinuity = async (
@@ -332,30 +301,32 @@ export const markContinuityAutoGreeted = async (
   const cleanContId: string = continuityId.trim();
   if (cleanConvId.length === 0 || cleanContId.length === 0) return;
   const store: KeyValueStore = kv ?? getChatKvStore();
-  const existing: PendingConversationContinuity | null = await readPendingConversationContinuity(cleanConvId, store);
-  if (existing === null || existing.continuityId !== cleanContId || existing.autoGreeted) return;
-  const updated: PendingConversationContinuity = {
-    continuityId: existing.continuityId,
-    conversationId: existing.conversationId,
-    sourceDeviceId: existing.sourceDeviceId,
-    sourceDeviceName: existing.sourceDeviceName,
-    sourcePlatform: existing.sourcePlatform,
-    topicTitle: existing.topicTitle,
-    summary: existing.summary,
-    pendingTask: existing.pendingTask,
-    recentMessages: existing.recentMessages,
-    continuity: existing.continuity,
-    localAttachments: existing.localAttachments,
-    acceptedAtMs: existing.acceptedAtMs,
-    autoGreeted: true,
-    injectedText: existing.injectedText,
-  };
-  pendingContinuityCache.set(cleanConvId, updated);
-  try {
-    await store.put(`${PENDING_CONTINUITY_PREFIX}${cleanConvId}`, JSON.stringify(updated));
-  } catch (_e) {
-    hilog.warn(DOMAIN, TAG, 'failed to persist autoGreeted continuity context');
-  }
+  return continuityWrites.withLock(cleanConvId, async (): Promise<void> => {
+    const existing: PendingConversationContinuity | null = await readPendingConversationContinuity(cleanConvId, store);
+    if (existing === null || existing.continuityId !== cleanContId || existing.autoGreeted) return;
+    const updated: PendingConversationContinuity = {
+      continuityId: existing.continuityId,
+      conversationId: existing.conversationId,
+      sourceDeviceId: existing.sourceDeviceId,
+      sourceDeviceName: existing.sourceDeviceName,
+      sourcePlatform: existing.sourcePlatform,
+      topicTitle: existing.topicTitle,
+      summary: existing.summary,
+      pendingTask: existing.pendingTask,
+      recentMessages: existing.recentMessages,
+      continuity: existing.continuity,
+      localAttachments: existing.localAttachments,
+      acceptedAtMs: existing.acceptedAtMs,
+      autoGreeted: true,
+      injectedText: existing.injectedText,
+    };
+    pendingContinuityCache.set(cleanConvId, updated);
+    try {
+      await store.put(`${PENDING_CONTINUITY_PREFIX}${cleanConvId}`, JSON.stringify(updated));
+    } catch (_e) {
+      hilog.warn(DOMAIN, TAG, 'failed to persist autoGreeted continuity context');
+    }
+  });
 };
 
 export const clearPendingConversationContinuity = async (
@@ -364,16 +335,18 @@ export const clearPendingConversationContinuity = async (
 ): Promise<void> => {
   const cleanId: string = conversationId.trim();
   if (cleanId.length === 0) return;
-  pendingContinuityCache.delete(cleanId);
-  try {
-    const store: KeyValueStore = kv ?? getChatKvStore();
-    await store.delete(`${PENDING_CONTINUITY_PREFIX}${cleanId}`);
-  } catch (_e) {
-    hilog.warn(DOMAIN, TAG, 'failed to delete continuity context');
-  }
+  return continuityWrites.withLock(cleanId, async (): Promise<void> => {
+    pendingContinuityCache.delete(cleanId);
+    try {
+      const store: KeyValueStore = kv ?? getChatKvStore();
+      await store.delete(`${PENDING_CONTINUITY_PREFIX}${cleanId}`);
+    } catch (_e) {
+      hilog.warn(DOMAIN, TAG, 'failed to delete continuity context');
+    }
+  });
 };
 
-// ── 长轮询消费者 + 被动快照上报调度器 ──
+// ── 长轮询与接力收件箱 ──
 
 class CrossDeviceContinuityRuntimeController {
   private foreground: boolean = false;
@@ -383,19 +356,15 @@ class CrossDeviceContinuityRuntimeController {
   private activeClient: MacGatewayClient | null = null;
   private boundGatewayKey: string = '';
   private eventsUnsupportedKey: string = '';
-  private checkpointUnsupportedKey: string = '';
   private checkpointReadUnsupportedKey: string = '';
   private checkpointReadId: number = 0;
-  private checkpointUploadEpoch: number = 0;
-  private checkpointUploadTail: Promise<void> = Promise.resolve();
   private sinceSeq: number = 0;
   private backoffAttempt: number = 0;
   private retryTimer: number = -1;
   private fallbackHandoffPollTimer: number = -1;
-  private handoffPullInFlight: boolean = false;
+  private handoffPullEpoch: number = -1;
   private sseConnected: boolean = false;
   private activeKvStore: KeyValueStore | null = null;
-  private checkpointDebounceTimer: number = -1;
   private signalExpiryTimer: number = -1;
   private listeners: Set<DeviceEventListener> = new Set<DeviceEventListener>();
 
@@ -413,7 +382,7 @@ class CrossDeviceContinuityRuntimeController {
 
   onSseConnectionChanged(connected: boolean): void {
     this.sseConnected = connected;
-    if (connected) {
+    if (connected && this.eventsUnsupportedKey.length === 0) {
       this.stopFallbackHandoffPoll();
     } else if (this.foreground && this.activeKvStore !== null) {
       this.ensureFallbackHandoffPoll(this.activeKvStore);
@@ -433,7 +402,7 @@ class CrossDeviceContinuityRuntimeController {
     this.backoffAttempt = 0;
     this.startLoop(store, true);
     this.pullPendingHandoffsNow(store).catch((): void => {});
-    if (!this.sseConnected) {
+    if (!this.sseConnected || this.eventsUnsupportedKey.length > 0) {
       this.ensureFallbackHandoffPoll(store);
     }
     this.updateSignalExpiry();
@@ -463,7 +432,6 @@ class CrossDeviceContinuityRuntimeController {
     const store: KeyValueStore = kv ?? getChatKvStore();
     this.activeKvStore = store;
     this.eventsUnsupportedKey = '';
-    this.checkpointUnsupportedKey = '';
     this.checkpointReadUnsupportedKey = '';
     this.boundGatewayKey = '';
     this.sinceSeq = 0;
@@ -471,7 +439,6 @@ class CrossDeviceContinuityRuntimeController {
     this.dismissedHandoffKeys.clear();
     this.latestHandoffSignal = null;
     if (this.latestWhisperSignal?.kind === 'proactive_whisper') this.latestWhisperSignal = null;
-    this.cancelPendingCheckpointUpload();
     this.stopFallbackHandoffPoll();
     this.stopLoop();
     if (this.foreground) {
@@ -510,19 +477,21 @@ class CrossDeviceContinuityRuntimeController {
    * 主动拉取待接续的显式接力并自动进入当前对话（支持前台恢复立即补拉、事件通知补拉、以及无实时通道时的降级轮询）。
    */
   async pullPendingHandoffsNow(kv?: KeyValueStore): Promise<void> {
-    if (!this.foreground || this.destroyed || this.handoffPullInFlight) return;
+    const epoch: number = this.pollEpoch;
+    if (!this.isCurrentPoll(epoch) || this.handoffPullEpoch === epoch) return;
     const store: KeyValueStore = kv ?? this.activeKvStore ?? getChatKvStore();
-    this.handoffPullInFlight = true;
+    this.handoffPullEpoch = epoch;
+    let conn: MacGatewayConnection | null = null;
     try {
       const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
-      if (!this.foreground || this.destroyed) return;
+      if (!this.isCurrentPoll(epoch)) return;
       this.updateSelfDeviceIds(cfg);
-      const conn: MacGatewayConnection | null = cfg.cloud;
+      conn = cfg.cloud;
       if (conn === null) return;
       const res: ConversationHandoffListResponse = await MacGatewayClient.of(conn).getLatestHandoffs(undefined, 'cloud');
-      if (!this.foreground || this.destroyed) return;
       const receivedAt: number = Date.now();
-      for (let i: number = 0; i < res.items.length; i++) {
+      // 云端按最新优先返回，按接收顺序回放，最后一条成为当前接力背景。
+      for (let i: number = res.items.length - 1; i >= 0 && this.isCurrentPoll(epoch); i--) {
         const item: ConversationHandoffItem = res.items[i];
         item.gatewayId = conn.gatewayId;
         item.pairedDeviceId = conn.deviceId;
@@ -539,18 +508,17 @@ class CrossDeviceContinuityRuntimeController {
       }
     } catch (e) {
       const err: Error = e instanceof Error ? e : new Error(String(e));
-      if (err instanceof MacGatewayError && (err.kind === 'unauthorized' || err.statusCode === 401)) {
-        await clearRevokedGatewayPairing(store, (await loadDualSlotGateways(store)).cloud!).catch((): void => {});
+      if (conn !== null && err instanceof MacGatewayError && (err.kind === 'unauthorized' || err.statusCode === 401)) {
+        await clearRevokedGatewayPairing(store, conn).catch((): void => {});
       }
     } finally {
-      this.handoffPullInFlight = false;
+      if (this.handoffPullEpoch === epoch) this.handoffPullEpoch = -1;
     }
   }
 
   onDestroy(): void {
     this.destroyed = true;
     this.onBackground();
-    this.cancelPendingCheckpointUpload();
     this.cachedCheckpoints = [];
     this.latestHandoffSignal = null;
     this.latestWhisperSignal = null;
@@ -678,77 +646,6 @@ class CrossDeviceContinuityRuntimeController {
     if (signalId === undefined || this.latestWhisperSignal?.id === signalId) {
       this.latestWhisperSignal = null;
       this.updateSignalExpiry();
-    }
-  }
-
-  // ── 被动活跃会话快照防抖上报（每轮正常对话结束后静默触发，不阻塞 UI） ──
-
-  schedulePassiveCheckpoint(conversation: Conversation, kv?: KeyValueStore): void {
-    if (this.destroyed) return;
-    if (this.checkpointDebounceTimer !== -1) {
-      clearTimeout(this.checkpointDebounceTimer);
-    }
-    const store: KeyValueStore = kv ?? getChatKvStore();
-    const epoch: number = ++this.checkpointUploadEpoch;
-    this.checkpointDebounceTimer = setTimeout((): void => {
-      this.checkpointDebounceTimer = -1;
-      this.checkpointUploadTail = this.checkpointUploadTail.then(async (): Promise<void> => {
-        if (epoch === this.checkpointUploadEpoch) await this.uploadPassiveCheckpoint(conversation, store, epoch);
-      }).catch((): void => {});
-    }, CHECKPOINT_DEBOUNCE_MS);
-  }
-
-  private cancelPendingCheckpointUpload(): void {
-    this.checkpointUploadEpoch++;
-    if (this.checkpointDebounceTimer !== -1) {
-      clearTimeout(this.checkpointDebounceTimer);
-      this.checkpointDebounceTimer = -1;
-    }
-  }
-
-  private async uploadPassiveCheckpoint(conversation: Conversation, store: KeyValueStore, epoch: number): Promise<void> {
-    const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
-    const conn: MacGatewayConnection | null = cfg.cloud;
-    if (conn === null) return;
-    const key: string = `${conn.gatewayId}:${conn.deviceId}:${conn.token}`;
-    if (this.checkpointUnsupportedKey === key) return;
-    const continuity: HandoffContinuityPacket = await buildContinuityPacketForConversation(
-      conversation,
-      store,
-      'passive_checkpoint',
-    );
-    const req: DeviceSessionCheckpointUpsertRequest | null = buildDeviceSessionCheckpointRequest(
-      conversation.id,
-      conversation.title || '当前对话',
-      currentMessages(conversation),
-      {
-        mode: 'passive_checkpoint',
-        topicTitle: continuity.topicTitle,
-        workingMemories: continuity.workingMemories,
-        openLoops: continuity.openLoops,
-        memoryRev: continuity.memoryRev,
-        soulRev: continuity.soulRev,
-        activeTaskStatus: 'idle',
-      },
-    );
-    if (req === null || epoch !== this.checkpointUploadEpoch) return;
-    const latest: DualSlotGatewayConfig = await loadDualSlotGateways(store);
-    if (epoch !== this.checkpointUploadEpoch || !sameGatewaySlotPairing(latest.cloud, conn)) return;
-    req.continuity = continuity;
-    try {
-      await MacGatewayClient.of(conn).putSelfDeviceCheckpoint(req, 'cloud');
-    } catch (e) {
-      if (epoch !== this.checkpointUploadEpoch) return;
-      const err: Error = e instanceof Error ? e : new Error(String(e));
-      if (err instanceof MacGatewayError && (err.kind === 'unauthorized' || err.statusCode === 401)) {
-        await clearRevokedGatewayPairing(store, conn);
-        return;
-      }
-      if (err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode ?? 0)) {
-        this.checkpointUnsupportedKey = key;
-        return;
-      }
-      hilog.warn(DOMAIN, TAG, 'passive checkpoint upload skipped: %{public}s', err.message);
     }
   }
 
@@ -890,7 +787,7 @@ class CrossDeviceContinuityRuntimeController {
         }
         if (err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode ?? 0)) {
           this.eventsUnsupportedKey = key;
-          if (!this.sseConnected) this.ensureFallbackHandoffPoll(store);
+          this.ensureFallbackHandoffPoll(store);
           return;
         }
         throw err;
@@ -910,9 +807,10 @@ class CrossDeviceContinuityRuntimeController {
       }
       let checkpointChanged: boolean = false;
       for (const ev of res.events) {
+        if (!this.isCurrentPoll(epoch)) return;
         if (ev.seq <= requestedSeq || this.selfDeviceIds.indexOf(ev.sourceDeviceId) >= 0) continue;
         if (ev.type === 'handoff.checkpoint') checkpointChanged = true;
-        this.handleDeviceEvent(ev, conn, res.serverTimeMs, store);
+        await this.handleDeviceEvent(ev, conn, res.serverTimeMs, store);
       }
       // Checkpoint events carry a change notification. Only the list contains the resumable conversation.
       if (checkpointChanged) await this.refreshCheckpoints(client, conn, epoch);
@@ -925,12 +823,12 @@ class CrossDeviceContinuityRuntimeController {
     }
   }
 
-  private handleDeviceEvent(
+  private async handleDeviceEvent(
     ev: DeviceEvent,
     conn: MacGatewayConnection,
     serverTimeMs: number,
     store: KeyValueStore,
-  ): void {
+  ): Promise<void> {
     const now: number = Date.now();
     const clockOffset: number = serverTimeMs > 0 ? now - serverTimeMs : 0;
     const localCreatedAt: number = ev.createdAtMs > 0 ? ev.createdAtMs + clockOffset : now;
@@ -944,7 +842,7 @@ class CrossDeviceContinuityRuntimeController {
         if (serverTimeMs > 0) {
           payloadItem.localExpiresAtMs = now + payloadItem.expiresAtMs - serverTimeMs;
         }
-        dispatchIncomingHandoffItem(payloadItem, store).catch((): void => {});
+        await dispatchIncomingHandoffItem(payloadItem, store);
       } else {
         this.pullPendingHandoffsNow(store).catch((): void => {});
       }

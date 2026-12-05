@@ -410,12 +410,15 @@ test('Phase 2 §4 + D-lite + F-lite: orchestration card in-place updates, toolSp
   assert.equal(readOrchestrationCardPayload(finalOrch).steps.length, 2);
   assert.equal(finalOrch.status, 'done');
 
-  // F-lite device_screen_record: mandatory single-shot approval even under full_auto
+  // F-lite device_screen_record: trust a paired target only in a normal full-auto turn
   const recTool = tools.find((t) => t.name === 'device_screen_record')!;
   const recPolicy = toolInvocationPolicy(recTool, { deviceId: 'dev-mac-1', seconds: 8 });
   assert.equal(recPolicy.needsApproval, true);
   assert.equal(recPolicy.autoApprovable, false);
-  const resolver = new PermissionDecisionResolver();
+  const resolver = new PermissionDecisionResolver({ pairedTargets: () => ({
+    devices: [{ deviceId: 'dev-mac-1', deviceName: 'Mac', platform: 'macos', tools: [] }],
+    hasCloud: true, hasMac: true,
+  }) });
   const recPart = {
     type: 'tool' as const,
     toolName: 'device_screen_record',
