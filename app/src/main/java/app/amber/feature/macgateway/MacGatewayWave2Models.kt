@@ -51,7 +51,7 @@ object CrossDeviceWave2Contract {
     const val HANDOFF_TTL_SECONDS = 900
     const val MAX_HANDOFF_SUMMARY_CHARS = 800
     const val MAX_HANDOFF_TITLE_CHARS = 120
-    const val MAX_HANDOFF_SNIPPETS = 6
+    const val MAX_HANDOFF_SNIPPETS = 10
     const val MAX_HANDOFF_SNIPPET_CHARS = 400
 
     val ALLOWED_DECISIONS: Set<String> = setOf(DECISION_APPROVE, DECISION_DENY, DECISION_ANSWER)
@@ -317,6 +317,7 @@ data class ConversationHandoffCreateRequest(
     val pendingTask: String? = null,
     val targetDeviceId: String? = null,
     val targetPlatform: String? = null,
+    val continuity: HandoffContinuityPacket? = null,
 )
 
 @Serializable
@@ -333,6 +334,7 @@ data class ConversationHandoffItem(
     val messages: List<HandoffMessageItem> = emptyList(),
     val recentMessages: List<HandoffMessageSnippet> = emptyList(),
     val pendingTask: String? = null,
+    val continuity: HandoffContinuityPacket? = null,
     val sourceDeviceId: String = "",
     val sourceDeviceName: String = "",
     val sourcePlatform: String = "",

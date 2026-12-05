@@ -17,6 +17,9 @@ import app.amber.core.model.Conversation
 import app.amber.core.service.ConversationStore
 import app.amber.feature.macgateway.ConversationHandoffCreateRequest
 import app.amber.feature.macgateway.ConversationHandoffItem
+import app.amber.feature.macgateway.ContinuityEnrichment
+import app.amber.feature.macgateway.CrossDeviceContinuityBuilder
+import app.amber.feature.macgateway.CrossDeviceContinuityContract
 import app.amber.feature.macgateway.CrossDeviceUnifiedContract
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.macgateway.DeviceCallCreateRequest
@@ -271,6 +274,7 @@ interface CrossDeviceToolGateway {
     suspend fun requestLanTicket(targetDeviceId: String, request: LanTicketRequest): LanTicketResponse? = null
     suspend fun lanUploadFile(ticket: LanTicketResponse, file: File, mimeType: String): Boolean = false
     suspend fun lanFetchScreenFrame(ticket: LanTicketResponse, maxEdgePx: Int): ByteArray? = null
+    suspend fun continuityEnrichment(pendingTask: String? = null, conversationId: String? = null): ContinuityEnrichment = ContinuityEnrichment()
 
     data class DelegateOutcome(
         val status: String,
@@ -512,6 +516,9 @@ internal class MacGatewayCrossDeviceToolGateway(
 
     override fun localCapabilities(): List<String> =
         repository.deviceToolConsent.value.announcedTools()
+
+    override suspend fun continuityEnrichment(pendingTask: String?, conversationId: String?): ContinuityEnrichment =
+        repository.collectContinuityEnrichment(pendingTask = pendingTask, conversationId = conversationId)
 }
 
 /**
@@ -1793,6 +1800,17 @@ class CrossDeviceTools(
                 }
             }
         }
+        val enrichment = if (isReturnResult) {
+            ContinuityEnrichment()
+        } else {
+            try {
+                gateway.continuityEnrichment(pendingTask, conversation?.id?.toString())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                ContinuityEnrichment()
+            }
+        }
         val request = buildUnifiedHandoffRequest(
             conversation = conversation,
             sourceDeviceName = gateway.localDeviceName(),
@@ -1803,6 +1821,7 @@ class CrossDeviceTools(
             sourceMessages = sourceMessages,
             kind = normalizedKind,
             targetConversationId = effectiveTargetConversationId,
+            enrichment = enrichment,
         )
         val created = gateway.createHandoff(request)
         val targetName = targetDeviceName?.takeIf { it.isNotBlank() } ?: "其他设备"
@@ -2173,6 +2192,7 @@ class CrossDeviceTools(
             kind: String = CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
             targetConversationId: String? = null,
             sourceMessages: List<UIMessage> = handoffSourceMessages(conversation, kind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT),
+            enrichment: ContinuityEnrichment = ContinuityEnrichment(),
         ): ConversationHandoffCreateRequest {
             val returning = kind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT
             val messages = sourceMessages
@@ -2230,6 +2250,19 @@ class CrossDeviceTools(
                 }
             }.take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS)
 
+            val continuityPacket = if (returning) {
+                null
+            } else {
+                CrossDeviceContinuityBuilder.buildPacket(
+                    conversation = conversation,
+                    mode = CrossDeviceContinuityContract.MODE_EXPLICIT_HANDOFF,
+                    pendingTask = pendingTask,
+                    sourceMessages = sourceMessages.takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES),
+                    attachmentsByMessage = attachmentsByMessage,
+                    enrichment = enrichment,
+                )
+            }
+
             return ConversationHandoffCreateRequest(
                 kind = CrossDeviceWave2Contract.normalizeHandoffKind(kind),
                 conversationId = conversation?.id?.toString(),
@@ -2242,7 +2275,7 @@ class CrossDeviceTools(
                 summary = summary,
                 messages = messages.takeIf { it.isNotEmpty() },
                 recentMessages = messages
-                    .takeLast(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPETS)
+                    .takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES)
                     .map {
                         HandoffMessageSnippet(
                             role = it.role,
@@ -2252,6 +2285,7 @@ class CrossDeviceTools(
                     .takeIf { it.isNotEmpty() },
                 pendingTask = pendingTask?.trim()?.takeIf { it.isNotEmpty() },
                 targetDeviceId = targetDeviceId?.trim()?.takeIf { it.isNotEmpty() },
+                continuity = continuityPacket,
             )
         }
 

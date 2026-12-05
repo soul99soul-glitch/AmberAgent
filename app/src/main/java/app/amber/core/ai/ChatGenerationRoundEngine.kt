@@ -32,6 +32,7 @@ import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withDocumentProseOr
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withGenerativeUiVisibleFallbackPrompt
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withLocalGenerativeUiFallbackWidget
 import app.amber.core.context.ConversationContextEngine
+import app.amber.feature.macgateway.CrossDeviceContinuityStore
 import app.amber.core.context.PreparedContextEditor
 import app.amber.core.context.quotePreview
 import app.amber.core.utils.appLocale
@@ -95,6 +96,24 @@ class ChatGenerationRoundEngine(
 
     override suspend fun generateRound(
         request: GenerationRoundRequest,
+        onUpdateMessages: suspend (GenerationUpdate) -> Unit,
+    ): GenerationRoundOutcome {
+        val claim = request.conversation?.id?.let {
+            CrossDeviceContinuityStore.claimPendingPrompt(context, it.toString())
+        }
+        var succeeded = false
+        try {
+            val outcome = generateRound(request, claim?.promptBlock.orEmpty(), onUpdateMessages)
+            succeeded = true
+            return outcome
+        } finally {
+            if (claim != null) CrossDeviceContinuityStore.finishPromptClaim(context, claim, consumed = succeeded)
+        }
+    }
+
+    private suspend fun generateRound(
+        request: GenerationRoundRequest,
+        continuityContextPrompt: String,
         onUpdateMessages: suspend (GenerationUpdate) -> Unit,
     ): GenerationRoundOutcome {
         val settings = request.settings
@@ -166,6 +185,7 @@ class ChatGenerationRoundEngine(
             tools = tools,
             memoryContextPrompt = memoryContextPrompt,
             loopBudgetPrompt = loopBudgetPrompt,
+            continuityContextPrompt = continuityContextPrompt,
         )
         suspend fun prepareInternalMessages(forceImageToText: Boolean = false): List<UIMessage> =
             buildList {
@@ -354,6 +374,7 @@ class ChatGenerationRoundEngine(
         tools: List<app.amber.ai.core.Tool>,
         memoryContextPrompt: String,
         loopBudgetPrompt: String,
+        continuityContextPrompt: String = "",
     ): List<UIMessagePart> {
         val staticPrompt = listOf(
             buildAgentSoulPrompt(settings.agentSoulMarkdown),
@@ -372,6 +393,7 @@ class ChatGenerationRoundEngine(
                 add(buildAgentPersonaPrompt(agentSoulStore.state.value))
             }
             if (memoryContextPrompt.isNotBlank()) add(memoryContextPrompt)
+            if (continuityContextPrompt.isNotBlank()) add(continuityContextPrompt)
             if (loopBudgetPrompt.isNotBlank()) add(loopBudgetPrompt)
             buildGenerativeUiPrompt(settings.generativeUi, model).takeIf { it.isNotBlank() }?.let(::add)
             val hasImageGenTool = tools.any { it.name == "generate_image" }

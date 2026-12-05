@@ -23,6 +23,7 @@ import app.amber.ai.ui.MessageReplyTo
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.files.FilesManager
 import app.amber.core.memory.store.MemoryRepository
+import app.amber.core.model.Conversation
 import app.amber.core.settings.secret.SecretStore
 import app.amber.core.settings.secret.createAndroidSecretStore
 import app.amber.feature.prompts.AgentSoulState
@@ -357,7 +358,68 @@ class MacGatewayRepository(
     val eventStreamStatus: StateFlow<CrossDeviceStreamStatus>
         get() = eventStreamCoordinator?.status ?: root?.eventStreamStatus ?: disconnectedStreamStatus
 
-    fun isEventStreamConnected(): Boolean = eventStreamStatus.value.isConnected
+    private val _remoteCheckpoints: MutableStateFlow<List<DeviceSessionCheckpoint>> =
+        root?._remoteCheckpoints ?: MutableStateFlow(emptyList())
+    val remoteCheckpoints: StateFlow<List<DeviceSessionCheckpoint>> = _remoteCheckpoints.asStateFlow()
+
+    private val _latestWhisper: MutableStateFlow<ProactiveWhisperEvent?> =
+        root?._latestWhisper ?: MutableStateFlow(null)
+    val latestWhisper: StateFlow<ProactiveWhisperEvent?> = _latestWhisper.asStateFlow()
+
+    private val checkpointDebounceLock = Any()
+    private var checkpointDebounceJob: Job? = null
+
+    private val deviceEventsCoordinator: DeviceEventsLongPollCoordinator? =
+        if (endpointRole == GatewayEndpointRole.CLOUD) {
+            DeviceEventsLongPollCoordinator(
+                scope = backgroundScope,
+                onEvent = { source, event ->
+                    val sourceClient = (source as? MacGatewayClientDeviceEventsTransport)?.client
+                        ?: return@DeviceEventsLongPollCoordinator
+                    handleDeviceEvent(sourceClient, event)
+                },
+                onForegroundResume = { source ->
+                    val sourceClient = (source as? MacGatewayClientDeviceEventsTransport)?.client
+                        ?: return@DeviceEventsLongPollCoordinator
+                    val generation = pairingMutex.withLock {
+                        if (client !== sourceClient) return@DeviceEventsLongPollCoordinator
+                        _connectionGeneration.value
+                    }
+                    refreshDeviceCheckpoints(expectedGeneration = generation)
+                },
+                onUnsupported = { source ->
+                    val sourceClient = (source as? MacGatewayClientDeviceEventsTransport)?.client
+                        ?: return@DeviceEventsLongPollCoordinator
+                    pairingMutex.withLock {
+                        if (client === sourceClient) {
+                            _crossDeviceFeatures.update { it.copy(deviceEventsSupported = false) }
+                        }
+                    }
+                },
+                onUnauthorized = { source ->
+                    val sourceClient = (source as? MacGatewayClientDeviceEventsTransport)?.client
+                        ?: return@DeviceEventsLongPollCoordinator
+                    forget(sourceClient, MacGatewayException.Unauthorized())
+                },
+                nowMs = nowMs,
+            )
+        } else {
+            null
+        }
+
+    private val idleDeviceEventsStatus = MutableStateFlow(DeviceEventsPollStatus())
+    val deviceEventsStatus: StateFlow<DeviceEventsPollStatus>
+        get() = deviceEventsCoordinator?.status ?: root?.deviceEventsStatus ?: idleDeviceEventsStatus
+
+    fun dismissLatestWhisper(whisperId: String? = null) {
+        val target = root ?: this
+        target._latestWhisper.update { current ->
+            if (current == null || whisperId == null || current.id == whisperId) null else current
+        }
+    }
+
+    fun isEventStreamConnected(): Boolean =
+        eventStreamStatus.value.isConnected || deviceEventsStatus.value.isLive
 
     fun shouldFallbackInboxPoll(): Boolean = eventStreamStatus.value.shouldFallbackPoll(nowMs())
 
@@ -516,6 +578,8 @@ class MacGatewayRepository(
                 if (foreground == previousForeground) return@collect
                 previousForeground = foreground
                 eventStreamCoordinator?.setForeground(foreground)
+                deviceEventsCoordinator?.setForeground(foreground)
+                if (!foreground) synchronized(checkpointDebounceLock) { checkpointDebounceJob?.cancel() }
                 if (foreground) {
                     requestImmediatePoll(REASON_FOREGROUND)
                     deviceToolLoop?.onForeground()
@@ -635,6 +699,7 @@ class MacGatewayRepository(
             client?.let { activeClient ->
                 deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(activeClient))
                 eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(activeClient), isForeground.value)
+                deviceEventsCoordinator?.attach(MacGatewayClientDeviceEventsTransport(activeClient), isForeground.value)
             }
             ready.complete(Unit)
             reconcileCloudPolling()
@@ -737,6 +802,7 @@ class MacGatewayRepository(
                 }
                 deviceToolLoop?.detach()
                 eventStreamCoordinator?.detach()
+                deviceEventsCoordinator?.detach()
                 val enabled = _selectedDialogueRole.value == endpointRole
                 val memorySyncEnabled = memorySyncStateStore.isEnabledFor(connection.gatewayId)
                 cloudCoordinator.restore(enabled = enabled, connection = connection, persisted = null) {
@@ -761,6 +827,10 @@ class MacGatewayRepository(
                     activeScreenPeekTargets.value = emptyList()
                     _crossDeviceFeatures.value = CrossDeviceFeatureAvailability()
                     _crossDeviceSyncSummary.value = CrossDeviceSyncSummary()
+                    if (endpointRole == GatewayEndpointRole.CLOUD) {
+                        _remoteCheckpoints.value = emptyList()
+                        _latestWhisper.value = null
+                    }
                     rebuildAggregatedWave2Inboxes()
                     _state.value = State(
                         loaded = true,
@@ -772,6 +842,7 @@ class MacGatewayRepository(
                 }
                 deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(pairedClient))
                 eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(pairedClient), isForeground.value)
+                deviceEventsCoordinator?.attach(MacGatewayClientDeviceEventsTransport(pairedClient), isForeground.value)
                 previousCredential?.let { runCatching { tokenVault.delete(it) } }
             }
         }
@@ -1376,6 +1447,18 @@ class MacGatewayRepository(
         return target.setCloudDialogueEnabled(false, target.state.value.generation)
     }
 
+    internal suspend fun prepareCheckpointContinuation(checkpoint: DeviceSessionCheckpoint): Boolean {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        val current = pairingMutex.withLock {
+            cloud.client != null &&
+                checkpoint.isFreshAt(cloud.nowMs()) &&
+                cloud._remoteCheckpoints.value.any { it == checkpoint }
+        }
+        if (!current) return false
+        val target = _selectedDialogueRole.value?.let(::slot) ?: return true
+        return target.setCloudDialogueEnabled(false, target.state.value.generation)
+    }
+
     suspend fun dismissHandoff(entry: CrossDeviceHandoffEntry): Boolean {
         val target = slot(entry.slotRole)
         target.ready.await()
@@ -1918,6 +2001,339 @@ class MacGatewayRepository(
     }
 
     /**
+     * Dispatches a single real-time device event received from `GET /v2/devices/self/events`.
+     */
+    internal suspend fun handleDeviceEvent(
+        sourceClient: MacGatewayClient,
+        event: DeviceEvent,
+    ) {
+        val originGeneration = pairingMutex.withLock {
+            if (client !== sourceClient) return
+            _connectionGeneration.value
+        }
+        val localDeviceId = _state.value.connection?.deviceId
+        if (!localDeviceId.isNullOrBlank() &&
+            event.sourceDeviceId.isNotBlank() &&
+            event.sourceDeviceId == localDeviceId &&
+            event.type != DeviceEventType.APPROVAL_RESOLVED &&
+            event.type != DeviceEventType.PROACTIVE_WHISPER
+        ) {
+            return
+        }
+        when (event.type.trim().lowercase()) {
+            DeviceEventType.HANDOFF_CREATED -> {
+                val parsed = event.payload?.let { payload ->
+                    runCatching {
+                        MacGatewayJson.decodeFromJsonElement(ConversationHandoffItem.serializer(), payload)
+                    }.getOrNull()
+                }
+                if (parsed != null) {
+                    pairingMutex.withLock {
+                        if (client !== sourceClient) return
+                        val now = nowMs() + handoffClockOffsetMs
+                        val connection = _state.value.connection ?: return
+                        val dismissed = readHandoffDismissals(dataStore.data.first(), handoffDismissalsKey(connection), now)
+                        if (parsed.isExpiredAt(now) || parsed.id in dismissed) return
+                        _latestHandoffs.update { list ->
+                            (list.filterNot { it.id == parsed.id } + parsed).sortedByDescending { it.createdAtMs }
+                        }
+                        rebuildAggregatedWave2Inboxes()
+                    }
+                } else {
+                    refreshLatestHandoffs(expectedGeneration = originGeneration)
+                }
+            }
+
+            DeviceEventType.HANDOFF_CHECKPOINT -> {
+                val parsed = event.payload?.let { payload ->
+                    runCatching {
+                        MacGatewayJson.decodeFromJsonElement(DeviceSessionCheckpoint.serializer(), payload)
+                    }.getOrNull()
+                }?.let { cp ->
+                    cp.copy(
+                        deviceId = cp.deviceId.ifBlank { event.sourceDeviceId },
+                        deviceName = cp.deviceName.ifBlank { event.sourceDeviceName },
+                        platform = cp.platform.ifBlank { event.sourcePlatform },
+                        updatedAtMs = if (cp.updatedAtMs > 0L) cp.updatedAtMs else event.createdAtMs,
+                    )
+                }
+                if (parsed != null && parsed.deviceId.isNotBlank()) {
+                    pairingMutex.withLock {
+                        if (client !== sourceClient) return
+                        val now = nowMs()
+                        if (!parsed.isExpiredAt(now)) {
+                            val target = root ?: this
+                            target._remoteCheckpoints.update { list ->
+                                val previous = list.firstOrNull { it.deviceId == parsed.deviceId }
+                                if (previous != null && previous.updatedAtMs > parsed.updatedAtMs) return@update list
+                                (list.filterNot { it.deviceId == parsed.deviceId } + parsed)
+                                    .filterNot { it.isExpiredAt(now) }
+                                    .sortedByDescending { it.updatedAtMs }
+                            }
+                        }
+                    }
+                } else {
+                    refreshDeviceCheckpoints(originGeneration)
+                }
+            }
+
+            DeviceEventType.RELAY_CREATED -> {
+                val parsed = event.payload?.let { payload ->
+                    runCatching {
+                        MacGatewayJson.decodeFromJsonElement(RelayItemMeta.serializer(), payload)
+                    }.getOrNull()
+                }
+                if (parsed != null) {
+                    pairingMutex.withLock {
+                        if (client !== sourceClient) return
+                        val now = nowMs() + handoffClockOffsetMs
+                        if (parsed.isExpiredAt(now)) return
+                        _slotRelayItems.update { list ->
+                            (list.filterNot { it.id == parsed.id } + parsed)
+                                .sortedByDescending { it.createdAtMs }
+                                .take(50)
+                        }
+                        rebuildAggregatedWave2Inboxes()
+                    }
+                } else {
+                    pollCrossDeviceInbox(expectedGeneration = originGeneration)
+                }
+            }
+
+            DeviceEventType.APPROVAL_PENDING -> {
+                val parsed = event.payload?.let { payload ->
+                    runCatching {
+                        MacGatewayJson.decodeFromJsonElement(PendingApprovalItem.serializer(), payload)
+                    }.getOrNull()
+                }
+                if (parsed != null) {
+                    pairingMutex.withLock {
+                        if (client !== sourceClient) return
+                        _pendingApprovals.update { list ->
+                            (list.filterNot { it.id == parsed.id } + parsed).sortedByDescending { it.createdAtMs }
+                        }
+                        rebuildAggregatedWave2Inboxes()
+                    }
+                } else {
+                    refreshPendingApprovals(originGeneration)
+                }
+            }
+
+            DeviceEventType.APPROVAL_RESOLVED -> {
+                val parsed = event.payload?.let { payload ->
+                    runCatching {
+                        MacGatewayJson.decodeFromJsonElement(ApprovalResolvedEventPayload.serializer(), payload)
+                    }.getOrNull()
+                }
+                val resolvedId = parsed?.id?.takeIf { it.isNotBlank() } ?: event.entityId.orEmpty()
+                if (resolvedId.isNotBlank()) {
+                    pairingMutex.withLock {
+                        if (client !== sourceClient) return
+                        removeApprovalLocked(sourceClient, resolvedId)
+                        val resolvedEvent = parsed?.copy(id = resolvedId) ?: ApprovalResolvedEventPayload(
+                            id = resolvedId,
+                            status = CrossDeviceWave2Contract.STATUS_ALREADY_RESOLVED,
+                        )
+                        (root ?: this)._resolvedApprovalEvents.tryEmit(resolvedEvent)
+                    }
+                }
+            }
+
+            DeviceEventType.PROACTIVE_WHISPER -> {
+                val whisper = ProactiveWhisperEvent.fromDeviceEvent(event) ?: return
+                pairingMutex.withLock {
+                    if (client !== sourceClient) return
+                    (root ?: this)._latestWhisper.update { previous ->
+                        if (previous != null && previous.createdAtMs > whisper.createdAtMs) previous else whisper
+                    }
+                }
+            }
+
+            else -> Unit
+        }
+    }
+
+    /**
+     * Fetches passive session checkpoints from paired devices (`GET /v2/devices/checkpoints`).
+     */
+    suspend fun refreshDeviceCheckpoints(expectedGeneration: Long? = null): List<DeviceSessionCheckpoint> {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        if (cloud !== this) return cloud.refreshDeviceCheckpoints(expectedGeneration)
+        ready.await()
+        val (source, beforeFetch) = pairingMutex.withLock {
+            if (!_crossDeviceFeatures.value.checkpointsSupported ||
+                (expectedGeneration != null && expectedGeneration != _connectionGeneration.value)
+            ) return emptyList()
+            (client ?: return emptyList()) to _remoteCheckpoints.value
+        }
+        return try {
+            val response = source.getSessionCheckpoints()
+            pairingMutex.withLock {
+                if (client !== source) return emptyList()
+                val selfId = _state.value.connection?.deviceId
+                val now = response.serverTimeMs.takeIf { it > 0L } ?: nowMs()
+                val merged = response.checkpoints.associateByTo(LinkedHashMap()) { it.deviceId }
+                val beforeByDevice = beforeFetch.associateBy { it.deviceId }
+                // A fetch that began before a long-poll update must not overwrite it.
+                for (event in _remoteCheckpoints.value) {
+                    if (event != beforeByDevice[event.deviceId] &&
+                        event.updatedAtMs > (merged[event.deviceId]?.updatedAtMs ?: 0L)
+                    ) merged[event.deviceId] = event
+                }
+                merged.values.filter { it.deviceId.isNotBlank() && it.deviceId != selfId && !it.isExpiredAt(now) }
+                    .sortedByDescending { it.updatedAtMs }
+                    .also { _remoteCheckpoints.value = it }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(source, auth)
+            emptyList()
+        } catch (error: Exception) {
+            disableCheckpointsIfUnsupported(source, error)
+            emptyList()
+        }
+    }
+
+    /** Publishes a passive active-session checkpoint for the current pairing. */
+    suspend fun publishSessionCheckpoint(
+        checkpoint: DeviceSessionCheckpoint,
+        expectedGeneration: Long? = null,
+    ): DeviceSessionCheckpoint? {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        if (cloud !== this) return cloud.publishSessionCheckpoint(checkpoint, expectedGeneration)
+        ready.await()
+        val source = pairingMutex.withLock {
+            if (!_crossDeviceFeatures.value.checkpointsSupported ||
+                (expectedGeneration != null && expectedGeneration != _connectionGeneration.value)
+            ) return null
+            client ?: return null
+        }
+        return try {
+            val result = source.putSessionCheckpoint(checkpoint)
+            pairingMutex.withLock { result.takeIf { client === source } }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (auth: MacGatewayException.Unauthorized) {
+            forget(source, auth)
+            null
+        } catch (error: Exception) {
+            disableCheckpointsIfUnsupported(source, error)
+            null
+        }
+    }
+
+    private suspend fun disableCheckpointsIfUnsupported(source: MacGatewayClient, error: Exception) {
+        if (isEndpointNotFound(error)) pairingMutex.withLock {
+            if (client === source) _crossDeviceFeatures.update { it.copy(checkpointsSupported = false) }
+        }
+    }
+
+    /**
+     * Debounced, non-blocking passive checkpoint reporter called after normal conversation turns.
+     */
+    fun scheduleSessionCheckpoint(
+        conversation: Conversation,
+        activeTaskStatus: String? = null,
+        activeTaskLabel: String? = null,
+        debounceMs: Long = 2_500L,
+    ) {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        if (cloud !== this) {
+            cloud.scheduleSessionCheckpoint(conversation, activeTaskStatus, activeTaskLabel, debounceMs)
+            return
+        }
+        val conn = _state.value.connection ?: return
+        if (!_crossDeviceFeatures.value.checkpointsSupported || !isForeground.value) return
+        if (conversation.messageNodes.isEmpty()) return
+        val expectedGen = _connectionGeneration.value
+        synchronized(checkpointDebounceLock) {
+            checkpointDebounceJob?.cancel()
+            checkpointDebounceJob = backgroundScope.launch {
+                if (debounceMs > 0L) delay(debounceMs)
+                if (!isForeground.value || expectedGen != _connectionGeneration.value) return@launch
+                val enrichment = try {
+                    collectContinuityEnrichment(
+                        activeTaskStatus = activeTaskStatus,
+                        activeTaskLabel = activeTaskLabel,
+                        conversationId = conversation.id.toString(),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    ContinuityEnrichment(activeTaskStatus = activeTaskStatus, activeTaskLabel = activeTaskLabel)
+                }
+                val checkpoint = CrossDeviceContinuityBuilder.buildCheckpoint(
+                    conversation = conversation,
+                    deviceId = conn.deviceId,
+                    deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android",
+                    enrichment = enrichment,
+                    nowMs = nowMs(),
+                )
+                publishSessionCheckpoint(checkpoint, expectedGeneration = expectedGen)
+            }
+        }
+    }
+
+    /**
+     * Collects bounded working memories, open loops, and sync revisions (`memoryRev`, `soulRev`)
+     * for outbound handoffs and passive checkpoints without blocking UI.
+     */
+    suspend fun collectContinuityEnrichment(
+        pendingTask: String? = null,
+        activeTaskStatus: String? = null,
+        activeTaskLabel: String? = null,
+        conversationId: String? = null,
+    ): ContinuityEnrichment {
+        val cloud = slot(GatewayEndpointRole.CLOUD)
+        if (cloud !== this) {
+            return cloud.collectContinuityEnrichment(pendingTask, activeTaskStatus, activeTaskLabel, conversationId)
+        }
+        val gatewayId = _state.value.connection?.gatewayId
+        val memoryRev = gatewayId?.let { gw ->
+            memorySyncStateStore.cursorFor(gw).takeIf { it > 0L }
+        }
+        val soulRev = agentSoulStore?.let { store ->
+            val rev = if (!gatewayId.isNullOrBlank()) store.syncedRevisionFor(gatewayId) else store.syncedRevision
+            rev.takeIf { it > 0L }
+        }
+        val memoryRecords = if (gatewayId != null && memorySyncStateStore.isEnabledFor(gatewayId)) {
+            memoryRepository?.getAllActiveRecords().orEmpty()
+        } else {
+            emptyList()
+        }
+        val workingMemories = memoryRecords
+            .asSequence()
+            .filter { !it.localOnly && !app.amber.core.memory.safety.isSensitiveMemoryContent(it.content) }
+            .filter { MemoryRepository.isSyncEligibleBucketAndClassification(it.assistantId, it.scope.wireName, it.kind.wireName) }
+            .sortedByDescending { it.updatedAt }
+            .map { it.content.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(CrossDeviceContinuityContract.MAX_WORKING_MEMORIES)
+            .toList()
+        val openLoops = buildList {
+            pendingTask?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            personalTodoStore?.state?.value?.items
+                ?.filter { conversationId != null && it.conversationId == conversationId && !it.isDoneBucket }
+                ?.sortedByDescending { it.updatedAtMs }
+                ?.map { it.title.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.take(CrossDeviceContinuityContract.MAX_OPEN_LOOPS)
+                ?.let(::addAll)
+        }.distinct().take(CrossDeviceContinuityContract.MAX_OPEN_LOOPS)
+
+        return ContinuityEnrichment(
+            workingMemories = workingMemories,
+            openLoops = openLoops,
+            memoryRev = memoryRev,
+            soulRev = soulRev,
+            activeTaskStatus = activeTaskStatus,
+            activeTaskLabel = activeTaskLabel,
+        )
+    }
+
+    /**
      * Request a remote device screen snapshot (`POST /v2/devices/screen-peek`, contract §2.2).
      * Automatically marks `screenPeekSupported = false` on HTTP 404/501.
      */
@@ -2001,7 +2417,7 @@ class MacGatewayRepository(
                     val serverNow = response.now.takeIf { it > 0L } ?: now
                     val dismissed = readHandoffDismissals(prefs, dismissalsKey, serverNow)
                     pairingMutex.withLock {
-                        if (client !== source || (fallbackOnly && isEventStreamConnected())) return null
+                        if (client !== source || (fallbackOnly && eventStreamStatus.value.isConnected)) return null
                         if (response.now > 0L) {
                             approvalClockOffsetMs = serverNow - now
                             handoffClockOffsetMs = serverNow - now
@@ -2598,6 +3014,7 @@ class MacGatewayRepository(
             client.also {
                 deviceToolLoop?.detach()
                 eventStreamCoordinator?.detach()
+                deviceEventsCoordinator?.detach()
             }
         }
         val acknowledged = try {
@@ -2609,6 +3026,7 @@ class MacGatewayRepository(
                     if (client != null && this@MacGatewayRepository.client === client) {
                         deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(client))
                         eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(client), isForeground.value)
+                        deviceEventsCoordinator?.attach(MacGatewayClientDeviceEventsTransport(client), isForeground.value)
                     }
                 }
             }
@@ -2857,6 +3275,7 @@ class MacGatewayRepository(
                 if (client !== expectedClient) return@withLock
                 deviceToolLoop?.detach()
                 eventStreamCoordinator?.detach()
+                deviceEventsCoordinator?.detach()
                 val credential = storedCredential(dataStore.data.first())
                 dataStore.edit { clearPairing(it) }
                 cloudCoordinator.restore(enabled = false, connection = null, persisted = null) {
@@ -2883,6 +3302,10 @@ class MacGatewayRepository(
                     activeScreenPeekTargets.value = emptyList()
                     _crossDeviceFeatures.value = CrossDeviceFeatureAvailability()
                     _crossDeviceSyncSummary.value = CrossDeviceSyncSummary()
+                    if (endpointRole == GatewayEndpointRole.CLOUD) {
+                        _remoteCheckpoints.value = emptyList()
+                        _latestWhisper.value = null
+                    }
                     rebuildAggregatedWave2Inboxes()
                     _state.value = State(loaded = true, generation = next, error = reason)
                     _cloudConfigurationState.value = CloudConfigurationUiState()

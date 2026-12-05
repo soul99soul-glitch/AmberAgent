@@ -151,6 +151,9 @@ val chatModule = module {
             recapGenerator = get(),
             recapStore = get(),
             specialistBotStore = get(),
+            publishSessionCheckpoint = { conversation ->
+                get<app.amber.feature.macgateway.MacGatewayRepository>().scheduleSessionCheckpoint(conversation)
+            },
         )
     }
 

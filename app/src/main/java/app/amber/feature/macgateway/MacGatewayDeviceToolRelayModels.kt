@@ -252,7 +252,9 @@ data class RelayItemMeta(
     val textPreview: String? = null,
     val createdAtMs: Long = 0L,
     val expiresAtMs: Long = 0L,
-)
+) {
+    fun isExpiredAt(nowMs: Long): Boolean = expiresAtMs > 0L && nowMs >= expiresAtMs
+}
 
 @Serializable
 data class RelayItemListResponse(

@@ -653,16 +653,20 @@ class ConversationStore(
             )
             messages.takeLast(app.amber.feature.macgateway.CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGES)
                 .forEach { item ->
+                    val sourceRole = item.role.trim().lowercase()
                     val trimmed = item.text.trim()
                     val parts = buildList {
-                        if (trimmed.isNotEmpty()) add(app.amber.ai.ui.UIMessagePart.Text(trimmed))
+                        if (trimmed.isNotEmpty()) {
+                            val text = if (sourceRole == "system") "[来源系统记录] $trimmed" else trimmed
+                            add(app.amber.ai.ui.UIMessagePart.Text(text))
+                        }
                         item.attachments.mapNotNullTo(this) { attachments[it.relayId] }
                     }
                     if (parts.isEmpty()) return@forEach
-                    val role = if (item.role.equals("assistant", ignoreCase = true)) {
-                        app.amber.ai.core.MessageRole.ASSISTANT
-                    } else {
+                    val role = if (sourceRole == "user") {
                         app.amber.ai.core.MessageRole.USER
+                    } else {
+                        app.amber.ai.core.MessageRole.ASSISTANT
                     }
                     add(
                         MessageNode(

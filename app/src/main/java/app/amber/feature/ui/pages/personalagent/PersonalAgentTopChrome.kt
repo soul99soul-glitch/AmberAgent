@@ -1,17 +1,28 @@
 package app.amber.feature.ui.pages.personalagent
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -33,22 +44,31 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -61,21 +81,44 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.amber.agent.R
 import app.amber.feature.bot.SpecialistBot
 import app.amber.feature.ui.components.ds.AmberGlassRole
 import app.amber.feature.ui.components.ds.amberGlass
+import app.amber.feature.ui.pages.chat.ShelfItemKind
+import app.amber.feature.ui.pages.chat.TopRightDynamicSlot
+import app.amber.feature.ui.pages.chat.TopRightSlotPriority
+import app.amber.feature.ui.pages.chat.TopRightSlotTone
 import app.amber.feature.ui.theme.LocalAmberTokens
+import com.composables.icons.lucide.AppWindow
+import com.composables.icons.lucide.ArrowRightLeft
+import com.composables.icons.lucide.Clipboard
+import com.composables.icons.lucide.File
+import com.composables.icons.lucide.Image
+import com.composables.icons.lucide.ImageUp
 import com.composables.icons.lucide.Inbox
+import com.composables.icons.lucide.Layers
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Menu
+import com.composables.icons.lucide.Plus
+import com.composables.icons.lucide.RotateCcw
+import com.composables.icons.lucide.Share
+import com.composables.icons.lucide.ShieldCheck
+import com.composables.icons.lucide.Sparkles
+import com.composables.icons.lucide.Square
+import com.composables.icons.lucide.Video
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal val PersonalAgentTopChromeHeight = 104.dp
 internal val PersonalAgentTopChromeCompactHeight = 60.dp
+internal val TopBarCircleButtonSize = 40.dp
 private val UnreadDotRed = Color(0xFFE5484D)
+private val DynamicSlotDangerRed = Color(0xFFE5484D)
+private val DynamicSlotWarmOrange = Color(0xFFEA7C24)
 
 internal fun personalAgentTopChromeHeight(compactHeader: Boolean): Dp =
     if (compactHeader) PersonalAgentTopChromeCompactHeight else PersonalAgentTopChromeHeight
@@ -87,7 +130,7 @@ internal fun personalAgentTopChromeHeight(compactHeader: Boolean): Dp =
  *   with a restrained red dot when any non-current Specialist Bot has unread replies
  * - Centered 70dp Persona / Specialist Bot Medallion + overlapping bottom pill
  *   (supports horizontal swipe to cycle Main ⇄ Specialist Bots + subtle pagination dots when >=1 bot exists)
- * - Top-right 44dp circular raised Artifact Shelf button with optional artifact count badge
+ * - Top-right 40dp dynamic button, with no reserved space when idle
  */
 @Composable
 fun PersonalAgentTopChrome(
@@ -101,6 +144,11 @@ fun PersonalAgentTopChrome(
     onStop: () -> Unit,
     onToggleShelf: () -> Unit,
     modifier: Modifier = Modifier,
+    dynamicSlot: TopRightDynamicSlot = TopRightDynamicSlot.None,
+    onDynamicSlotClick: (TopRightDynamicSlot.Active) -> Unit = {},
+    onDynamicSlotDismiss: (TopRightDynamicSlot.Active) -> Unit = {},
+    onExportConversation: (() -> Unit)? = null,
+    onNewTopic: (() -> Unit)? = null,
     hasUnreadOtherBots: Boolean = false,
     activeSpecialistBot: SpecialistBot? = null,
     botSlotCount: Int = 1,
@@ -115,7 +163,6 @@ fun PersonalAgentTopChrome(
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val menuA11y = stringResource(R.string.personal_agent_top_menu_a11y)
-    val shelfA11y = stringResource(R.string.personal_agent_top_shelf_a11y)
     val personaA11y = if (activeSpecialistBot != null) {
         stringResource(R.string.specialist_bot_top_a11y)
     } else {
@@ -145,7 +192,7 @@ fun PersonalAgentTopChrome(
             .padding(horizontal = 16.dp, vertical = if (compactHeader) 4.dp else 6.dp)
             .height(resolvedHeight),
     ) {
-        // Left: 44dp raised circular Menu button — ALWAYS visible at all widths.
+        // Left: 40dp raised circular Menu button — ALWAYS visible at all widths.
         Box(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -160,7 +207,7 @@ fun PersonalAgentTopChrome(
                     imageVector = Lucide.Menu,
                     contentDescription = null,
                     tint = tokens.ink,
-                    modifier = Modifier.size(19.dp),
+                    modifier = Modifier.size(18.dp),
                 )
             }
             if (hasUnreadOtherBots) {
@@ -245,6 +292,10 @@ fun PersonalAgentTopChrome(
                                 indication = null,
                                 role = Role.Button,
                                 onClick = onOpenAgentSoul,
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onToggleShelf()
+                                },
                             )
                             .semantics { contentDescription = personaA11y },
                         contentAlignment = Alignment.Center,
@@ -312,6 +363,10 @@ fun PersonalAgentTopChrome(
                             indication = null,
                             role = Role.Button,
                             onClick = onOpenAgentSoul,
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onToggleShelf()
+                            },
                         )
                         .semantics { contentDescription = personaA11y },
                     contentAlignment = Alignment.Center,
@@ -366,7 +421,16 @@ fun PersonalAgentTopChrome(
             }
         }
 
-        // Right: 44dp raised circular Artifact Shelf button (shifts left cleanly when inline stage opens)
+        // Right: Unified 40dp liquid glass dynamic slot (0dp completely empty when idle).
+        val activeDynamicSlot = dynamicSlot as? TopRightDynamicSlot.Active
+        var lastRenderedSlot by remember { mutableStateOf<TopRightDynamicSlot.Active?>(null) }
+        SideEffect {
+            if (activeDynamicSlot != null) lastRenderedSlot = activeDynamicSlot
+        }
+        var fallbackMenuExpanded by remember(activeDynamicSlot?.priority, activeDynamicSlot?.dismissKey) {
+            mutableStateOf(false)
+        }
+
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -375,44 +439,243 @@ fun PersonalAgentTopChrome(
                     translationX = -trailingEndInsetPx()
                 },
         ) {
-            FloatingTopCircleButton(
-                onClick = onToggleShelf,
-                contentDescription = shelfA11y,
-                selected = shelfOpen,
-                modifier = Modifier.testTag("personal-agent-artifact-shelf"),
+            AnimatedVisibility(
+                visible = activeDynamicSlot != null,
+                enter = slideInHorizontally(
+                    animationSpec = spring(
+                        dampingRatio = 0.78f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                    initialOffsetX = { -it * 2 },
+                ) + scaleIn(
+                    animationSpec = spring(
+                        dampingRatio = 0.78f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                    initialScale = 0.68f,
+                ) + fadeIn(tween(durationMillis = 160)),
+                exit = slideOutHorizontally(
+                    animationSpec = spring(
+                        dampingRatio = 0.9f,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                    targetOffsetX = { -it * 2 },
+                ) + scaleOut(
+                    animationSpec = spring(
+                        dampingRatio = 0.9f,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                    targetScale = 0.68f,
+                ) + fadeOut(tween(durationMillis = 140)),
             ) {
-                Icon(
-                    imageVector = Lucide.Inbox,
-                    contentDescription = null,
-                    tint = if (shelfOpen) tokens.accent else tokens.ink,
-                    modifier = Modifier.size(19.dp),
-                )
+                val rendered = activeDynamicSlot ?: lastRenderedSlot
+                if (rendered != null) {
+                    TopRightDynamicGlassButton(
+                        slot = rendered,
+                        interactive = activeDynamicSlot != null,
+                        onClick = { onDynamicSlotClick(rendered) },
+                        onLongClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            fallbackMenuExpanded = true
+                        },
+                        onSwipeUpDismiss = {
+                            if (rendered.dismissible) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onDynamicSlotDismiss(rendered)
+                            }
+                        },
+                    )
+                }
             }
 
-            if (shelfItemCount > 0) {
-                val badgeText = if (shelfItemCount > 99) "99+" else shelfItemCount.toString()
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = 3.dp, y = (-3).dp)
-                        .heightIn(min = 18.dp)
-                        .widthIn(min = 18.dp)
-                        .clip(CircleShape)
-                        .background(tokens.accent)
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = badgeText,
-                        color = tokens.accentInk,
-                        fontSize = 10.sp,
-                        lineHeight = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+            DropdownMenu(
+                expanded = fallbackMenuExpanded && activeDynamicSlot != null,
+                onDismissRequest = { fallbackMenuExpanded = false },
+                modifier = Modifier.testTag("personal-agent-dynamic-fallback-menu"),
+            ) {
+                DropdownMenuItem(
+                    text = { Text("产物架") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Lucide.Inbox,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    onClick = {
+                        fallbackMenuExpanded = false
+                        onToggleShelf()
+                    },
+                )
+                if (onExportConversation != null) {
+                    DropdownMenuItem(
+                        text = { Text("导出") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Lucide.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        onClick = {
+                            fallbackMenuExpanded = false
+                            onExportConversation()
+                        },
+                    )
+                }
+                if (onNewTopic != null) {
+                    DropdownMenuItem(
+                        text = { Text("新话题") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Lucide.Plus,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        onClick = {
+                            fallbackMenuExpanded = false
+                            onNewTopic()
+                        },
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TopRightDynamicGlassButton(
+    slot: TopRightDynamicSlot.Active,
+    interactive: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onSwipeUpDismiss: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    val density = LocalDensity.current
+    val swipeUpThresholdPx = with(density) { 24.dp.toPx() }
+    val latestSwipeDismiss by rememberUpdatedState(onSwipeUpDismiss)
+    var dragOffsetY by remember(slot.dismissKey, slot.priority, interactive) { mutableStateOf(0f) }
+
+    val tint = when (slot.tone) {
+        TopRightSlotTone.ACCENT -> tokens.accent
+        TopRightSlotTone.DANGER_RED -> DynamicSlotDangerRed
+        TopRightSlotTone.WARNING_ORANGE -> DynamicSlotWarmOrange
+        TopRightSlotTone.MONOCHROME -> tokens.ink
+    }
+    val icon: ImageVector = when (slot.priority) {
+        TopRightSlotPriority.L1_APPROVAL -> Lucide.ShieldCheck
+        TopRightSlotPriority.L1_EMERGENCY_STOP -> Lucide.Square
+        TopRightSlotPriority.L1_RETRY -> Lucide.RotateCcw
+        TopRightSlotPriority.L2_CONTINUITY -> Lucide.ArrowRightLeft
+        TopRightSlotPriority.L2_RETURN_DEW -> if (slot.isScreenshotDew) Lucide.ImageUp else Lucide.Clipboard
+        TopRightSlotPriority.L2_WHISPER -> Lucide.Sparkles
+        TopRightSlotPriority.L3_OFFSCREEN_ARTIFACT -> when (slot.artifactKind) {
+            ShelfItemKind.MINI_APP -> Lucide.AppWindow
+            ShelfItemKind.HTML -> Lucide.Layers
+            ShelfItemKind.IMAGE -> Lucide.Image
+            ShelfItemKind.VIDEO -> Lucide.Video
+            else -> Lucide.File
+        }
+    }
+
+    // ONLY L1 Approval carries a restrained slow breathing ring.
+    val breathingAlpha: State<Float>? = if (slot.showBreathingRing) {
+        val transition = rememberInfiniteTransition(label = "l1ApprovalBreath")
+        transition.animateFloat(
+            initialValue = 0.16f,
+            targetValue = 0.62f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "l1ApprovalBreathAlpha",
+        )
+    } else {
+        null
+    }
+
+    // Optional thin 1.5dp accent progress arc when a remote device task is running.
+    val remoteSweepAngle: State<Float>? = if (slot.showRemoteProgressRing && !slot.showBreathingRing) {
+        val transition = rememberInfiniteTransition(label = "remoteProgressRing")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "remoteProgressRotation",
+        )
+    } else {
+        null
+    }
+
+    val ringAccent = tokens.accent
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(0, dragOffsetY.roundToInt()) }
+            .size(TopBarCircleButtonSize)
+            .testTag("personal-agent-dynamic-slot")
+            .amberGlass(CircleShape, AmberGlassRole.Control, highlighted = slot.showBreathingRing)
+            .drawWithContent {
+                drawContent()
+                if (breathingAlpha != null) {
+                    val strokePx = 1.5.dp.toPx()
+                    drawCircle(
+                        color = ringAccent.copy(alpha = breathingAlpha.value),
+                        radius = (size.minDimension - strokePx) * 0.5f,
+                        style = Stroke(width = strokePx),
+                    )
+                } else if (remoteSweepAngle != null) {
+                    val strokePx = 1.5.dp.toPx()
+                    val inset = strokePx * 0.5f
+                    drawArc(
+                        color = ringAccent.copy(alpha = 0.82f),
+                        startAngle = remoteSweepAngle.value - 90f,
+                        sweepAngle = 110f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = Size(size.width - strokePx, size.height - strokePx),
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                    )
+                }
+            }
+            .then(
+                if (slot.dismissible && interactive) {
+                    Modifier.pointerInput(slot.dismissKey, slot.priority, swipeUpThresholdPx) {
+                        detectVerticalDragGestures(
+                            onVerticalDrag = { _, dragAmount ->
+                                dragOffsetY = (dragOffsetY + dragAmount).coerceIn(-swipeUpThresholdPx * 1.4f, 0f)
+                            },
+                            onDragEnd = {
+                                if (dragOffsetY <= -swipeUpThresholdPx) {
+                                    dragOffsetY = 0f
+                                    latestSwipeDismiss()
+                                } else {
+                                    dragOffsetY = 0f
+                                }
+                            },
+                            onDragCancel = { dragOffsetY = 0f },
+                        )
+                    }
+                } else {
+                    Modifier
+                },
+            )
+            .then(if (interactive) Modifier
+                .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
+                .semantics { this.contentDescription = slot.contentDescription }
+            else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 
@@ -487,7 +750,7 @@ private fun FloatingTopCircleButton(
 ) {
     Box(
         modifier = modifier
-            .size(44.dp)
+            .size(TopBarCircleButtonSize)
             .amberGlass(CircleShape, AmberGlassRole.Control, highlighted = selected)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { this.contentDescription = contentDescription },

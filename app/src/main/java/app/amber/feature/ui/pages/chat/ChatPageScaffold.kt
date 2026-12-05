@@ -39,6 +39,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -494,14 +495,61 @@ internal fun ChatPageScaffold(
     val crossDeviceHandoffs by macGatewayRepository.crossDeviceHandoffs.collectAsStateWithLifecycle()
     val incomingRelayItems by macGatewayRepository.incomingRelayItems.collectAsStateWithLifecycle()
     val incomingReturnResultHandoffs by macGatewayRepository.incomingReturnResultHandoffs.collectAsStateWithLifecycle()
+    val remoteCheckpoints by macGatewayRepository.remoteCheckpoints.collectAsStateWithLifecycle()
+    var continuityNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(crossDeviceHandoffs, incomingRelayItems, remoteCheckpoints, crossDeviceApprovals) {
+        val expirations = buildList {
+            crossDeviceHandoffs.forEach { add(it.item.expiresAtMs) }
+            incomingRelayItems.forEach { if (it.expiresAtMs > 0L) add(it.expiresAtMs) }
+            remoteCheckpoints.forEach {
+                add(it.updatedAtMs + app.amber.feature.macgateway.CrossDeviceContinuityContract.FRESH_CHECKPOINT_WINDOW_MS + 1L)
+                if (it.expiresAtMs > 0L) add(it.expiresAtMs)
+            }
+            crossDeviceApprovals.forEach { it.item.expiresAtMs?.let(::add) }
+        }.distinct().sorted()
+        continuityNowMs = System.currentTimeMillis()
+        for (expiry in expirations) {
+            val remaining = expiry - System.currentTimeMillis()
+            if (remaining > 0L) delay(remaining)
+            continuityNowMs = System.currentTimeMillis()
+        }
+    }
+    val latestWhisper by macGatewayRepository.latestWhisper.collectAsStateWithLifecycle()
+    val activeVirtualDisplayRuns by app.amber.core.automation.display.VirtualDisplayRunRegistry.activeRuns.collectAsStateWithLifecycle()
     val handoffOrigins by app.amber.feature.macgateway.HandoffOriginStore.origins.collectAsStateWithLifecycle()
+    val continuityRecords by app.amber.feature.macgateway.CrossDeviceContinuityStore.records.collectAsStateWithLifecycle()
     LaunchedEffect(context) {
         app.amber.feature.macgateway.HandoffOriginStore.load(context)
+        app.amber.feature.macgateway.CrossDeviceContinuityStore.load(context)
     }
     var handoffDevicePickerChoices by remember(conversation.id) {
         mutableStateOf<List<app.amber.feature.macgateway.DeviceCapabilitiesSnapshot>?>(null)
     }
     var wave2OverlayBusy by remember { mutableStateOf(false) }
+    var dismissedTopRightKeys by remember(conversation.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var continuityPreviewCandidate by remember(conversation.id, cloudGatewayState.generation) { mutableStateOf<ContinuityCandidate?>(null) }
+    var whisperPanelCandidate by remember(conversation.id) { mutableStateOf<WhisperCandidate?>(null) }
+    var quickExportOpen by remember(conversation.id) { mutableStateOf(false) }
+    var returnDew by remember(conversation.id) { mutableStateOf<ReturnDewPayload?>(null) }
+    var lastSeenClipboardHash by remember { mutableStateOf<Int?>(null) }
+    var lastSeenScreenshotUri by remember { mutableStateOf<String?>(null) }
+    var returnDewTextBaseline by remember(conversation.id) { mutableStateOf("") }
+    var userTypedSinceDew by remember(conversation.id) { mutableStateOf(false) }
+    var recentVoiceCallDurationSec by remember(conversation.id) { mutableStateOf<Int?>(null) }
+    var wasVoiceCallActive by remember(conversation.id) { mutableStateOf(false) }
+    var peakVoiceCallDurationSec by remember(conversation.id) { mutableStateOf(0) }
+    LaunchedEffect(voiceCallState.phase, voiceCallState.durationSeconds) {
+        if (voiceCallState.phase.isActive) {
+            wasVoiceCallActive = true
+            peakVoiceCallDurationSec = maxOf(peakVoiceCallDurationSec, voiceCallState.durationSeconds)
+        } else if (wasVoiceCallActive) {
+            wasVoiceCallActive = false
+            if (peakVoiceCallDurationSec > ChatTopRightDynamicSlotResolver.VOICE_CALL_SUMMARY_MIN_SEC) {
+                recentVoiceCallDurationSec = peakVoiceCallDurationSec
+            }
+            peakVoiceCallDurationSec = 0
+        }
+    }
     val isCloudHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.CLOUD
     val isMacHostSelected = dialogueRole == app.amber.feature.macgateway.GatewayEndpointRole.MAC
     val effectiveModelDialogueRole = dialogueRole.takeUnless { inputState.isEditing() }
@@ -581,6 +629,64 @@ internal fun ChatPageScaffold(
     val filesManager: app.amber.core.files.FilesManager = koinInject()
     val crossDeviceTools: app.amber.feature.tools.CrossDeviceTools = koinInject()
     val activityLifecycleOwner = LocalLifecycleOwner.current
+    // L2 15-20s Return Dew: detect fresh screenshot or high-intent clipboard text/URL on foreground return.
+    DisposableEffect(activityLifecycleOwner, context, conversation.id) {
+        var wasBackgrounded = false
+        var captureJob: kotlinx.coroutines.Job? = null
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    wasBackgrounded = true
+                    captureJob?.cancel()
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    if (wasBackgrounded) {
+                        wasBackgrounded = false
+                        captureJob = cloudScope.launch {
+                            val currentText = inputState.textContent.text.toString()
+                            val captured = ReturnDewDetector.captureOnForegroundResume(
+                                context = context,
+                                lastSeenClipboardHash = lastSeenClipboardHash,
+                                lastSeenScreenshotUri = lastSeenScreenshotUri,
+                                currentComposerText = currentText,
+                            )
+                            if (captured != null && inputState.textContent.text.toString() == currentText) {
+                                when (captured) {
+                                    is ReturnDewPayload.ClipboardText -> lastSeenClipboardHash = captured.text.hashCode()
+                                    is ReturnDewPayload.RecentScreenshot -> lastSeenScreenshotUri = captured.uri.toString()
+                                }
+                                returnDewTextBaseline = currentText
+                                userTypedSinceDew = false
+                                returnDew = captured
+                            }
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        activityLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            captureJob?.cancel()
+            activityLifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    LaunchedEffect(returnDew?.key) {
+        val activeDew = returnDew ?: return@LaunchedEffect
+        delay(ChatTopRightDynamicSlotResolver.RETURN_DEW_TTL_MS)
+        if (returnDew?.key == activeDew.key) {
+            returnDew = null
+        }
+    }
+    LaunchedEffect(returnDew?.key, inputState) {
+        if (returnDew == null) return@LaunchedEffect
+        snapshotFlow { inputState.textContent.text.toString() }.collect { current ->
+            if (current != returnDewTextBaseline) {
+                userTypedSinceDew = true
+                returnDew = null
+            }
+        }
+    }
     LaunchedEffect(activityCenter, conversation.id, activityLifecycleOwner) {
         activityCenter.consumeWhileResumed(
             activityLifecycleOwner.lifecycle,
@@ -695,7 +801,7 @@ internal fun ChatPageScaffold(
     val shelfNodeCountKey by shelfNodeCountFlow.collectAsStateWithLifecycle(
         initialValue = vm.conversation.value.let { it.id to it.messageNodes.size },
     )
-    val observedShelfCount by produceState<Int?>(
+    val observedShelfItems by produceState<List<ShelfItem>?>(
         initialValue = null,
         shelfNodeCountKey,
         shelfSavedRevision,
@@ -704,14 +810,28 @@ internal fun ChatPageScaffold(
     ) {
         val snapshot = vm.conversation.value
         value = if (snapshot.messageNodes.isEmpty()) {
-            0
+            emptyList()
         } else {
             kotlinx.coroutines.withContext(Dispatchers.IO) {
-                snapshot.collectShelfItems(setting.agentRuntime.generativeUi, shelfCaptures.savedImages()).size
+                snapshot.collectShelfItems(setting.agentRuntime.generativeUi, shelfCaptures.savedImages())
             }
         }
     }
+    val observedShelfCount = observedShelfItems?.size
     val shelfItemCount = observedShelfCount ?: 0
+    val offscreenHighValueArtifact by remember(observedShelfItems, conversation.messageNodes.size) {
+        androidx.compose.runtime.derivedStateOf {
+            val items = observedShelfItems.orEmpty()
+            val visibleKeys = chatListState.layoutInfo.visibleItemsInfo
+                .map { it.key.toString() }
+                .toSet()
+            ChatTopRightDynamicSlotResolver.findOffscreenHighValueArtifact(
+                shelfItems = items,
+                visibleKeyStrings = visibleKeys,
+                hasMessages = conversation.messageNodes.isNotEmpty(),
+            )
+        }
+    }
     var lastObservedShelfCount by remember(conversation.id) { mutableStateOf<Int?>(null) }
     LaunchedEffect(observedShelfCount, isWideStage, stageState.isOpen, conversation.id) {
         val count = observedShelfCount ?: return@LaunchedEffect
@@ -1142,6 +1262,13 @@ internal fun ChatPageScaffold(
             pendingTask = item.pendingTask,
             attachments = attachments,
         )
+        // Persist structured continuity packet in SharedPreferences (zero Room changes)
+        // for collapsible source bar display and single-use <cross-device-continuity> injection.
+        app.amber.feature.macgateway.CrossDeviceContinuityStore.recordForConversation(
+            context = context,
+            conversationId = newConvId.toString(),
+            record = app.amber.feature.macgateway.CrossDeviceContinuityRecord.fromHandoff(item),
+        )
         // Phase 2 §1.3 #3: persist handoff origin pointer locally before deleting the cloud handoff item.
         if (item.sourceDeviceId.isNotBlank()) {
             app.amber.feature.macgateway.HandoffOriginStore.record(
@@ -1164,6 +1291,52 @@ internal fun ChatPageScaffold(
         }
         navController.navigate(Screen.Chat(id = newConvId.toString())) { launchSingleTop = true }
         toaster.show("已进入从 $sourceLabel 接力的新会话")
+    }
+
+    suspend fun continueCheckpoint(checkpoint: app.amber.feature.macgateway.DeviceSessionCheckpoint) {
+        if (!macGatewayRepository.prepareCheckpointContinuation(checkpoint)) {
+            toaster.show("这条远端会话快照已更新或过期", type = ToastType.Error)
+            return
+        }
+        val sourceLabel = checkpoint.sourceLabel()
+        val seed = "checkpoint:${checkpoint.deviceId}:${checkpoint.conversationId ?: checkpoint.updatedAtMs}"
+        val newConvId = kotlin.uuid.Uuid.parse(
+            java.util.UUID.nameUUIDFromBytes(seed.toByteArray(Charsets.UTF_8)).toString(),
+        )
+        val items = checkpoint.recentMessages.map {
+            app.amber.feature.macgateway.HandoffMessageItem(role = it.role, text = it.text)
+        }
+        val title = checkpoint.continuity?.topicTitle?.takeIf { it.isNotBlank() }
+            ?: checkpoint.title?.takeIf { it.isNotBlank() }
+            ?: "从 $sourceLabel 接续"
+        conversationStore.createHandoffConversation(
+            conversationId = newConvId,
+            title = title,
+            sourceLabel = sourceLabel,
+            summary = checkpoint.continuity?.whatJustHappened?.takeIf { it.isNotBlank() } ?: checkpoint.summary,
+            messages = items,
+            pendingTask = checkpoint.continuity?.openLoops?.firstOrNull(),
+            attachments = emptyMap(),
+        )
+        app.amber.feature.macgateway.CrossDeviceContinuityStore.recordForConversation(
+            context = context,
+            conversationId = newConvId.toString(),
+            record = app.amber.feature.macgateway.CrossDeviceContinuityRecord.fromCheckpoint(checkpoint),
+        )
+        if (checkpoint.deviceId.isNotBlank()) {
+            app.amber.feature.macgateway.HandoffOriginStore.record(
+                context = context,
+                conversationId = newConvId.toString(),
+                pointer = app.amber.feature.macgateway.HandoffOriginPointer(
+                    sourceDeviceId = checkpoint.deviceId,
+                    sourceDeviceName = sourceLabel,
+                    sourceConversationId = checkpoint.conversationId,
+                    createdAtMs = System.currentTimeMillis(),
+                ),
+            )
+        }
+        navController.navigate(Screen.Chat(id = newConvId.toString())) { launchSingleTop = true }
+        toaster.show("已从 $sourceLabel 接续对话")
     }
 
     // Phase 2 §1.3 #4: auto-materialize incoming `kind="return_result"` handoffs as `crossDeviceCard(kind="result")`
@@ -1411,6 +1584,174 @@ internal fun ChatPageScaffold(
             }
             val voiceCallActiveOnConversation = voiceCallState.phase.keepsCallSurfaceVisible &&
                 (voiceCallState.conversationId == null || voiceCallState.conversationId == conversation.id)
+            val pendingLocalApprovalNode = remember(conversation.messageNodes) {
+                conversation.messageNodes.lastOrNull { node ->
+                    node.currentMessage.getTools().any { it.isPending }
+                }
+            }
+            val activeVirtualRun = sandboxProjection.virtualRunId?.let(activeVirtualDisplayRuns::get)
+            val virtualRunState = activeVirtualRun?.controlState?.collectAsStateWithLifecycle()?.value
+            val hasActiveVirtualScreen = virtualRunState == app.amber.core.automation.display.VirtualDisplayRunControlState.RUNNING ||
+                virtualRunState == app.amber.core.automation.display.VirtualDisplayRunControlState.PAUSED
+            val hasActiveRemoteControl = loadingJob?.isActive == true &&
+                conversation.messageNodes.lastOrNull()?.currentMessage?.getTools().orEmpty().any { tool ->
+                    !tool.isExecuted && !tool.isPending &&
+                        (tool.toolName == app.amber.feature.tools.TOOL_DEVICE_CALL ||
+                            tool.toolName == app.amber.feature.tools.TOOL_DELEGATE_TO)
+                }
+            val retryError = remember(errors) {
+                errors.lastOrNull { app.amber.core.ai.GenerationFailureClassifier.classify(it.error).retryable }
+            }
+            val topRightApproval = crossDeviceApprovals.firstOrNull {
+                !it.item.isExpiredAt(continuityNowMs)
+            }
+            val topRightDynamicSlot = remember(
+                topRightApproval,
+                pendingLocalApprovalNode?.id,
+                hasActiveVirtualScreen,
+                hasActiveRemoteControl,
+                retryError?.id,
+                loadingJob,
+                continuityNowMs,
+                crossDeviceHandoffs,
+                incomingRelayItems,
+                remoteCheckpoints,
+                returnDew,
+                userTypedSinceDew,
+                latestWhisper,
+                recentVoiceCallDurationSec,
+                offscreenHighValueArtifact,
+                dismissedTopRightKeys,
+            ) {
+                ChatTopRightDynamicSlotResolver.resolve(
+                    TopRightSlotInputs(
+                        hasPendingCrossDeviceApproval = topRightApproval != null,
+                        primaryCrossDeviceApproval = topRightApproval,
+                        hasPendingLocalApproval = pendingLocalApprovalNode != null,
+                        hasActiveVirtualScreenOrControl = hasActiveVirtualScreen,
+                        hasActiveRemoteControl = hasActiveRemoteControl,
+                        hasRecoverableFailure = retryError != null,
+                        recoverableFailureId = retryError?.id?.toString(),
+                        isGenerating = loadingJob != null,
+                        incomingHandoffs = crossDeviceHandoffs,
+                        incomingRelays = incomingRelayItems,
+                        remoteCheckpoints = remoteCheckpoints,
+                        remoteTaskRunning = hasActiveRemoteControl,
+                        returnDew = returnDew,
+                        userStartedTypingSinceDew = userTypedSinceDew,
+                        proactiveWhisper = latestWhisper,
+                        recentVoiceCallDurationSec = recentVoiceCallDurationSec,
+                        offscreenHighValueArtifact = offscreenHighValueArtifact,
+                        dismissedKeys = dismissedTopRightKeys,
+                        nowMs = maxOf(continuityNowMs, System.currentTimeMillis()),
+                    ),
+                )
+            }
+            fun handleDynamicSlotDismiss(active: TopRightDynamicSlot.Active) {
+                active.dismissKey?.let { key ->
+                    dismissedTopRightKeys = dismissedTopRightKeys + key
+                }
+                when (active.priority) {
+                    TopRightSlotPriority.L2_RETURN_DEW -> returnDew = null
+                    TopRightSlotPriority.L2_WHISPER -> {
+                        whisperPanelCandidate = null
+                        val pushedId = active.whisper?.key?.takeIf { it.startsWith("whisper:proactive:") }
+                            ?.removePrefix("whisper:proactive:")
+                        if (pushedId != null) macGatewayRepository.dismissLatestWhisper(pushedId)
+                        if (active.whisper?.isVoiceCallSummary == true) {
+                            recentVoiceCallDurationSec = null
+                        }
+                    }
+                    TopRightSlotPriority.L2_CONTINUITY -> continuityPreviewCandidate = null
+                    else -> Unit
+                }
+            }
+            fun handleDynamicSlotClick(active: TopRightDynamicSlot.Active) {
+                closeHeaderPanels()
+                when (active.priority) {
+                    TopRightSlotPriority.L1_APPROVAL -> {
+                        val approvalNode = active.approvalEntry?.let { approval ->
+                            val cardId = "approval:${approval.slotRole.name}:${approval.item.id}"
+                            conversation.messageNodes.lastOrNull { node ->
+                                node.currentMessage.parts.filterIsInstance<UIMessagePart.CrossDeviceCard>()
+                                    .any { it.cardId == cardId }
+                            }
+                        } ?: pendingLocalApprovalNode
+                        if (approvalNode == null) jumpToLive()
+                        else jumpTarget = TimelineJumpTarget(approvalNode.id, approvalNode.currentMessage.id.toString())
+                    }
+                    TopRightSlotPriority.L1_EMERGENCY_STOP -> {
+                        val run = activeVirtualRun?.takeIf { hasActiveVirtualScreen }
+                        if (run != null) {
+                            cloudScope.launch {
+                                if (app.amber.core.automation.display.VirtualDisplayRunRegistry.get(run.runId) !== run) return@launch
+                                try {
+                                    run.emergencyStop()
+                                } finally {
+                                    localAsyncTaskCoordinator.stopTask(conversation.id, run.runId)
+                                }
+                            }
+                        } else if (hasActiveRemoteControl) stopGeneration()
+                    }
+                    TopRightSlotPriority.L1_RETRY -> {
+                        if (loadingJob?.isActive == true) return
+                        val targetMsg = conversation.messageNodes.asReversed().firstNotNullOfOrNull { node ->
+                            node.currentMessage.takeIf { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+                        } ?: return
+                        val failure = retryError?.takeIf { active.dismissKey == "l1:retry:${it.id}" } ?: return
+                        vm.dismissError(failure.id)
+                        vm.regenerateAtMessage(targetMsg)
+                    }
+                    TopRightSlotPriority.L2_CONTINUITY -> {
+                        val cand = active.continuity ?: return
+                        whisperPanelCandidate = null
+                        continuityPreviewCandidate =
+                            if (continuityPreviewCandidate?.key == cand.key) null else cand
+                    }
+                    TopRightSlotPriority.L2_RETURN_DEW -> {
+                        val dew = active.returnDew ?: return
+                        when (dew) {
+                            is ReturnDewPayload.ClipboardText -> {
+                                val existing = inputState.textContent.text.toString()
+                                if (existing.isBlank()) {
+                                    inputState.setMessageText(dew.text)
+                                } else {
+                                    inputState.appendText("\n${dew.text}")
+                                }
+                                suggestionFillPulseKey += 1
+                            }
+                            is ReturnDewPayload.RecentScreenshot -> {
+                                inputState.addImages(listOf(dew.uri))
+                            }
+                        }
+                        returnDew = null
+                        active.dismissKey?.let { dismissedTopRightKeys = dismissedTopRightKeys + it }
+                    }
+                    TopRightSlotPriority.L2_WHISPER -> {
+                        val w = active.whisper ?: return
+                        continuityPreviewCandidate = null
+                        whisperPanelCandidate = if (whisperPanelCandidate?.key == w.key) null else w
+                    }
+                    TopRightSlotPriority.L3_OFFSCREEN_ARTIFACT -> {
+                        val art = active.offscreenArtifact ?: return
+                        if (art.kind == ShelfItemKind.IMAGE && art.target.isNotBlank()) {
+                            shelfImagePreview = art.target
+                        } else {
+                            jumpTarget = TimelineJumpTarget(art.nodeId, art.messageId)
+                        }
+                    }
+                }
+            }
+            val onExportFallback: () -> Unit = {
+                closeHeaderPanels()
+                quickExportOpen = true
+            }
+            val onNewTopicFallback: () -> Unit = {
+                closeHeaderPanels()
+                navController.navigate(Screen.Chat(id = kotlin.uuid.Uuid.random().toString())) {
+                    launchSingleTop = true
+                }
+            }
             val composerBackdropColor = if (voiceCallActiveOnConversation) {
                 Color.Transparent
             } else {
@@ -1628,10 +1969,17 @@ internal fun ChatPageScaffold(
                                 },
                                 onStop = ::stopGeneration,
                                 onToggleShelf = ::toggleShelf,
+                                dynamicSlot = topRightDynamicSlot,
+                                onDynamicSlotClick = ::handleDynamicSlotClick,
+                                onDynamicSlotDismiss = ::handleDynamicSlotDismiss,
+                                onExportConversation = onExportFallback,
+                                onNewTopic = onNewTopicFallback,
                                 modifier = Modifier.align(Alignment.TopCenter),
                             )
                         }
 
+                        val currentContinuityRecord = continuityRecords[conversation.id.toString()]
+                            ?.takeUnless { it.bannerDismissed }
                         val materializedCardIds = remember(conversation.messageNodes) {
                             conversation.messageNodes.asSequence()
                                 .flatMap { it.currentMessage.parts.asSequence() }
@@ -1647,12 +1995,37 @@ internal fun ChatPageScaffold(
                         }
                         val currentHandoffOrigin = handoffOrigins[conversation.id.toString()]
                             ?.takeIf { cloudGatewayState.connection != null && crossDeviceFeatures.handoffsSupported }
-                        CrossDeviceWave2ChatOverlay(
-                            visible = !recapOpen && !shelfOpen && !modeOverlayOpen,
-                            approval = unmaterializedApproval,
-                            handoff = unmaterializedHandoff,
-                            busy = wave2OverlayBusy,
-                            handoffOrigin = currentHandoffOrigin,
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .padding(top = floatingTopInset),
+                        ) {
+                            if (currentContinuityRecord != null && !recapOpen && !shelfOpen && !modeOverlayOpen) {
+                                CompactContinuitySourceBar(
+                                    record = currentContinuityRecord,
+                                    onToggleCollapsed = {
+                                        app.amber.feature.macgateway.CrossDeviceContinuityStore.setBannerCollapsed(
+                                            context = context,
+                                            conversationId = conversation.id.toString(),
+                                            collapsed = !currentContinuityRecord.bannerCollapsed,
+                                        )
+                                    },
+                                    onDismiss = {
+                                        app.amber.feature.macgateway.CrossDeviceContinuityStore.dismissBanner(
+                                            context = context,
+                                            conversationId = conversation.id.toString(),
+                                        )
+                                    },
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                )
+                            }
+                            CrossDeviceWave2ChatOverlay(
+                                visible = !recapOpen && !shelfOpen && !modeOverlayOpen && continuityPreviewCandidate == null && whisperPanelCandidate == null,
+                                approval = unmaterializedApproval,
+                                handoff = unmaterializedHandoff,
+                                busy = wave2OverlayBusy,
+                                handoffOrigin = currentHandoffOrigin,
                             onReturnHandoffResult = { origin ->
                                 if (wave2OverlayBusy) return@CrossDeviceWave2ChatOverlay
                                 wave2OverlayBusy = true
@@ -1755,9 +2128,151 @@ internal fun ChatPageScaffold(
                                     }
                                 }
                             },
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = floatingTopInset),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        }
+
+                        // Lightweight L2 Continuity Preview Card
+                        val previewCandidate = continuityPreviewCandidate
+                        ChatTopPanel(
+                            visible = previewCandidate != null && !recapOpen && !shelfOpen && !modeOverlayOpen,
+                            onDismiss = { continuityPreviewCandidate = null },
+                            transformOriginX = 0.92f,
+                            modifier = Modifier.padding(panelOverlayPadding),
+                        ) {
+                            if (previewCandidate != null) {
+                                ContinuityPreviewPanelContent(
+                                    candidate = previewCandidate,
+                                    busy = wave2OverlayBusy,
+                                    canPeekScreen = cloudGatewayState.connection != null && crossDeviceFeatures.screenPeekSupported,
+                                    onContinue = {
+                                        if (wave2OverlayBusy) return@ContinuityPreviewPanelContent
+                                        wave2OverlayBusy = true
+                                        continuityPreviewCandidate = null
+                                        cloudScope.launch {
+                                            try {
+                                                when (previewCandidate) {
+                                                    is ContinuityCandidate.Handoff -> continueHandoff(previewCandidate.entry)
+                                                    is ContinuityCandidate.Checkpoint -> continueCheckpoint(previewCandidate.checkpoint)
+                                                    is ContinuityCandidate.Relay -> {
+                                                        val relay = previewCandidate.item
+                                                        if (relay.kind == app.amber.feature.macgateway.RelayContract.KIND_CLIPBOARD) {
+                                                            val text = cloudSlot.getRelayItem(
+                                                                relay.id, expectedGeneration = cloudGatewayState.generation,
+                                                            ).text?.takeIf { it.isNotBlank() } ?: error("empty_relay_text")
+                                                            val prefix = if (inputState.textContent.text.isNotEmpty()) "\n" else ""
+                                                            inputState.appendText(prefix + text)
+                                                        } else {
+                                                            val (file, _, mime) = downloadCrossDeviceFile(
+                                                                relayId = relay.id,
+                                                                name = relay.filename.orEmpty().ifBlank { "cross-device-file" },
+                                                                mimeType = relay.mimeType,
+                                                                destination = conversation.id,
+                                                                generation = cloudGatewayState.generation,
+                                                            ) ?: error("empty_relay_file")
+                                                            if (mime.startsWith("image/", ignoreCase = true)) {
+                                                                shelfImagePreview = android.net.Uri.fromFile(file).toString()
+                                                            } else {
+                                                                app.amber.feature.ui.components.message.openLocalFileUri(
+                                                                    context, file.absolutePath, mime,
+                                                                )
+                                                            }
+                                                        }
+                                                        dismissedTopRightKeys = dismissedTopRightKeys + previewCandidate.key
+                                                    }
+                                                }
+                                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                                throw cancelled
+                                            } catch (_: Exception) {
+                                                toaster.show("接续失败，请重试", type = ToastType.Error)
+                                            } finally {
+                                                wave2OverlayBusy = false
+                                            }
+                                        }
+                                    },
+                                    onPeekScreen = {
+                                        if (wave2OverlayBusy) return@ContinuityPreviewPanelContent
+                                        wave2OverlayBusy = true
+                                        continuityPreviewCandidate = null
+                                        cloudScope.launch {
+                                            try {
+                                                val peek = cloudSlot.screenPeek(
+                                                    app.amber.feature.macgateway.DeviceScreenPeekRequest(
+                                                        deviceId = previewCandidate.sourceDeviceId,
+                                                        maxEdgePx = 1280,
+                                                        uploadToRelay = true,
+                                                    ),
+                                                )
+                                                val relayId = peek.relayId?.takeIf { it.isNotBlank() }
+                                                if (relayId != null) {
+                                                    val dl = downloadCrossDeviceFile(
+                                                        relayId = relayId,
+                                                        name = peek.filename ?: "remote-screen.jpg",
+                                                        mimeType = peek.mimeType ?: "image/jpeg",
+                                                        destination = conversation.id,
+                                                    )
+                                                    if (dl != null) {
+                                                        shelfImagePreview = android.net.Uri.fromFile(dl.first).toString()
+                                                    }
+                                                } else {
+                                                    toaster.show(peek.error?.message?.ifBlank { "暂无法获取对方屏幕" } ?: "暂无法获取对方屏幕")
+                                                }
+                                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                                throw cancelled
+                                            } catch (_: Exception) {
+                                                toaster.show("看屏失败，请稍后重试", type = ToastType.Error)
+                                            } finally {
+                                                wave2OverlayBusy = false
+                                            }
+                                        }
+                                    },
+                                    onDismiss = {
+                                        continuityPreviewCandidate = null
+                                        dismissedTopRightKeys = dismissedTopRightKeys + previewCandidate.key
+                                    },
+                                )
+                            }
+                        }
+
+                        // Lightweight L2 Amber Whisper Floating Card
+                        val activeWhisper = whisperPanelCandidate
+                        ChatTopPanel(
+                            visible = activeWhisper != null && !recapOpen && !shelfOpen && !modeOverlayOpen,
+                            onDismiss = { whisperPanelCandidate = null },
+                            transformOriginX = 0.92f,
+                            modifier = Modifier.padding(panelOverlayPadding),
+                        ) {
+                            if (activeWhisper != null) {
+                                WhisperFloatingPanelContent(
+                                    whisper = activeWhisper,
+                                    onAction = {
+                                        whisperPanelCandidate = null
+                                        dismissedTopRightKeys = dismissedTopRightKeys + activeWhisper.key
+                                        latestWhisper?.let { macGatewayRepository.dismissLatestWhisper(it.id) }
+                                        if (activeWhisper.isVoiceCallSummary) recentVoiceCallDurationSec = null
+                                        val existing = inputState.textContent.text.toString()
+                                        if (existing.isBlank()) {
+                                            inputState.setMessageText(activeWhisper.actionPrompt)
+                                        } else {
+                                            inputState.appendText("\n${activeWhisper.actionPrompt}")
+                                        }
+                                        suggestionFillPulseKey += 1
+                                    },
+                                    onDismiss = {
+                                        whisperPanelCandidate = null
+                                        dismissedTopRightKeys = dismissedTopRightKeys + activeWhisper.key
+                                        latestWhisper?.let { macGatewayRepository.dismissLatestWhisper(it.id) }
+                                        if (activeWhisper.isVoiceCallSummary) recentVoiceCallDurationSec = null
+                                    },
+                                )
+                            }
+                        }
+
+                        ChatExportSheet(
+                            visible = quickExportOpen,
+                            onDismissRequest = { quickExportOpen = false },
+                            conversation = conversation,
+                            selectedMessages = conversation.currentMessages,
                         )
 
                         if (!isWideStage) {
@@ -1836,6 +2351,11 @@ internal fun ChatPageScaffold(
                     },
                     onStop = ::stopGeneration,
                     onToggleShelf = ::toggleShelf,
+                    dynamicSlot = topRightDynamicSlot,
+                    onDynamicSlotClick = ::handleDynamicSlotClick,
+                    onDynamicSlotDismiss = ::handleDynamicSlotDismiss,
+                    onExportConversation = onExportFallback,
+                    onNewTopic = onNewTopicFallback,
                     compactHeader = shellLayout.compactHeader,
                     readingWidthDp = shellLayout.readingWidthDp,
                     conversationOffsetXPx = { animatedOffsetXPx },
@@ -2342,6 +2862,11 @@ private fun PersonalAgentTopChromeOverlay(
     onTopicClick: () -> Unit,
     onStop: () -> Unit,
     onToggleShelf: () -> Unit,
+    dynamicSlot: TopRightDynamicSlot = TopRightDynamicSlot.None,
+    onDynamicSlotClick: (TopRightDynamicSlot.Active) -> Unit = {},
+    onDynamicSlotDismiss: (TopRightDynamicSlot.Active) -> Unit = {},
+    onExportConversation: (() -> Unit)? = null,
+    onNewTopic: (() -> Unit)? = null,
     compactHeader: Boolean = false,
     readingWidthDp: Int = 0,
     conversationOffsetXPx: () -> Float = { 0f },
@@ -2365,6 +2890,11 @@ private fun PersonalAgentTopChromeOverlay(
                 onTopicClick = onTopicClick,
                 onStop = onStop,
                 onToggleShelf = onToggleShelf,
+                dynamicSlot = dynamicSlot,
+                onDynamicSlotClick = onDynamicSlotClick,
+                onDynamicSlotDismiss = onDynamicSlotDismiss,
+                onExportConversation = onExportConversation,
+                onNewTopic = onNewTopic,
                 compactHeader = compactHeader,
                 readingWidthDp = readingWidthDp,
                 conversationOffsetXPx = conversationOffsetXPx,

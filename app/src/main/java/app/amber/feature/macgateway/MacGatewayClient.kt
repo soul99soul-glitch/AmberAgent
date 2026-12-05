@@ -289,6 +289,9 @@ class MacGatewayClient(
             .readTimeout(35, TimeUnit.SECONDS)
             .build()
     }
+    private val singleAttemptLongPollHttp by lazy {
+        longPollHttp.newBuilder().retryOnConnectionFailure(false).build()
+    }
     private val eventStreamHttp by lazy {
         fixedPeerHttp.newBuilder()
             .readTimeout(CrossDeviceEventStreamContract.READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -1116,7 +1119,7 @@ class MacGatewayClient(
             requireFixedPeer = true,
         )
 
-    /** `POST /v2/handoff` — publish a conversation handoff to other paired devices (contract §2.3, max 256 KiB, TTL 900s). */
+    /** `POST /v2/handoff` — publish a conversation handoff to other paired devices (contract §2.3, max 128 KiB, TTL 900s). */
     suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem {
         val summary = request.summary.trim().take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS)
         require(summary.isNotEmpty()) { "Handoff summary must not be blank" }
@@ -1135,16 +1138,17 @@ class MacGatewayClient(
             }
             ?.takeIf { it.isNotEmpty() }
         val normalizedLegacySnippets = request.recentMessages
-            ?.takeLast(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGES)
+            ?.takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES)
             ?.mapNotNull { snippet ->
-                val text = snippet.text.trim().take(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGE_CHARS)
+                val text = snippet.text.trim().take(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPET_CHARS)
                 if (text.isEmpty()) null else snippet.copy(
                     role = snippet.role.trim().lowercase().let { if (it == "assistant") "assistant" else "user" },
                     text = text,
                 )
             }
             ?.takeIf { it.isNotEmpty() }
-            ?: normalizedMessages?.map { HandoffMessageSnippet(role = it.role, text = it.text) }
+            ?: normalizedMessages?.takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES)
+                ?.map { HandoffMessageSnippet(role = it.role, text = it.text.take(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPET_CHARS)) }
         val normalizedSourceConvId = (request.sourceConversationId ?: request.conversationId)
             ?.trim()?.takeIf { it.isNotEmpty() }
         val normalizedTargetConvId = request.targetConversationId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1164,28 +1168,74 @@ class MacGatewayClient(
             pendingTask = request.pendingTask?.trim()?.take(800)?.takeIf { it.isNotEmpty() },
             targetDeviceId = request.targetDeviceId?.trim()?.takeIf { it.isNotEmpty() },
             targetPlatform = normalizedPlatform,
+            continuity = request.continuity?.sanitized(),
         )
-        // Enforce 256 KiB single-item cap by trimming oldest messages if needed.
-        while (MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
-                .toByteArray(Charsets.UTF_8).size > CrossDeviceUnifiedContract.MAX_HANDOFF_BODY_BYTES &&
+        // Preserve the legacy transcript even when rich attachments make the request too large.
+        var encoded = MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
+        while (encoded.toByteArray(Charsets.UTF_8).size > CrossDeviceContinuityContract.MAX_HANDOFF_BODY_BYTES &&
             !sanitized.messages.isNullOrEmpty()
         ) {
-            val dropped = sanitized.messages.drop(1).takeIf { it.isNotEmpty() }
-            sanitized = sanitized.copy(
-                messages = dropped,
-                recentMessages = dropped?.map { HandoffMessageSnippet(role = it.role, text = it.text) },
-            )
+            sanitized = sanitized.copy(messages = sanitized.messages.drop(1).takeIf { it.isNotEmpty() })
+            encoded = MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
+        }
+        require(encoded.toByteArray(Charsets.UTF_8).size <= CrossDeviceContinuityContract.MAX_HANDOFF_BODY_BYTES) {
+            "Handoff payload is too large"
         }
         return sendAndDecode(
             method = "POST",
             segments = listOf("v2", "handoff"),
             requireFixedPeer = true,
             singleAttempt = true,
-            rawJsonBodyProvider = {
-                MacGatewayWireJson.encodeToString(ConversationHandoffCreateRequest.serializer(), sanitized)
-            },
+            rawJsonBody = encoded,
         )
     }
+
+    /**
+     * `GET /v2/devices/self/events?sinceSeq=<seq>&wait=<0..25>` — unified device-level long-poll event channel.
+     */
+    suspend fun pollDeviceEvents(
+        sinceSeq: Long = 0L,
+        waitSeconds: Int = CrossDeviceContinuityContract.DEFAULT_EVENTS_WAIT_SECONDS,
+    ): DeviceEventsResponse {
+        val clampedSeq = sinceSeq.coerceAtLeast(0L)
+        val clampedWait = waitSeconds.coerceIn(0, CrossDeviceContinuityContract.MAX_EVENTS_WAIT_SECONDS)
+        val body = send(
+            method = "GET",
+            segments = listOf("v2", "devices", "self", "events"),
+            queryParameters = mapOf(
+                "sinceSeq" to clampedSeq.toString(),
+                "wait" to clampedWait.toString(),
+            ),
+            requireFixedPeer = true,
+            longPoll = clampedWait > 0,
+        )
+        return decode(body)
+    }
+
+    /**
+     * `PUT /v2/devices/self/checkpoint` — silently publish the active session's passive continuity snapshot (TTL 30m).
+     */
+    suspend fun putSessionCheckpoint(checkpoint: DeviceSessionCheckpoint): DeviceSessionCheckpoint {
+        return sendAndDecode(
+            method = "PUT",
+            segments = listOf("v2", "devices", "self", "checkpoint"),
+            rawJsonBody = MacGatewayWireJson.encodeToString(
+                DeviceSessionCheckpointPutRequest.serializer(), DeviceSessionCheckpointPutRequest.from(checkpoint),
+            ),
+            requireFixedPeer = true,
+            singleAttempt = true,
+        )
+    }
+
+    /**
+     * `GET /v2/devices/checkpoints` — fetch active session checkpoints from paired devices.
+     */
+    suspend fun getSessionCheckpoints(): DeviceSessionCheckpointsResponse =
+        sendAndDecode(
+            method = "GET",
+            segments = listOf("v2", "devices", "checkpoints"),
+            requireFixedPeer = true,
+        )
 
     /** `POST /v2/devices/{targetDeviceId}/calls` — client-initiated remote device tool call (contract §2.1). */
     suspend fun createDeviceCall(
@@ -1521,6 +1571,7 @@ class MacGatewayClient(
             var sawPinMismatch = false
             // A lost response may follow a successful mutation. Do not replay it at another address.
             val transport = when {
+                singleAttempt && longPoll -> singleAttemptLongPollHttp
                 singleAttempt -> singleAttemptHttp
                 longPoll -> longPollHttp
                 requireFixedPeer -> fixedPeerHttp

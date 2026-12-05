@@ -56,6 +56,8 @@ data class CrossDeviceFeatureAvailability(
     val approvalsSupported: Boolean = true,
     val eventStreamSupported: Boolean = true,
     val lanTicketSupported: Boolean = true,
+    val deviceEventsSupported: Boolean = true,
+    val checkpointsSupported: Boolean = true,
 )
 
 // ---------------------------------------------------------------------------
