@@ -84,6 +84,7 @@ export struct ChatTimelineView {
   onOpenVoiceCall: (card: VoiceCallCardModel) => void = (_card: VoiceCallCardModel): void => {};
   @Prop busyCrossDeviceCardId: string = '';
   onCrossDeviceCardAction: (action: CrossDeviceCardAction) => void = (_action: CrossDeviceCardAction): void => {};
+  onVisibleRangeChanged: (start: number, end: number) => void = (_start: number, _end: number): void => {};
 
   private previewScrollChanged(scrolling: boolean): void {
     if (AppStorage.get<boolean>('threePreviewScrolling') !== scrolling) {
@@ -190,6 +191,7 @@ export struct ChatTimelineView {
         onVisibleRangeChange: (start: number, end: number): void => {
           this.timeline.firstVisibleListIndex = start;
           this.timeline.lastVisibleListIndex = end;
+          this.onVisibleRangeChanged(start, end);
         },
         onTimelineTouch: (event: TouchEvent): void => {
           if (event.type === TouchType.Down) {

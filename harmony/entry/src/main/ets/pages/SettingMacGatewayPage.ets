@@ -85,6 +85,7 @@ import {
   APP_STORAGE_XDEV_SSE_CONNECTED,
   getCrossDeviceSseRuntime,
 } from '../platform_impl/CrossDeviceSseRuntime.ets';
+import { getCrossDeviceContinuityRuntime } from '../platform_impl/CrossDeviceContinuityRuntime.ets';
 import {
   MacGatewayClient, MacGatewayError, parsePairingLink,
   loadDualSlotGateways, pairGatewayForSlot, forgetGatewaySlot, setActiveDialogueHost,
@@ -417,6 +418,7 @@ struct SettingMacGatewayPage {
     if (slot === 'cloud') {
       getDeviceToolMailboxRuntime().refreshAndSync().catch((): void => {});
       getCrossDeviceSseRuntime().onPairingChanged(getChatKvStore());
+      getCrossDeviceContinuityRuntime().onPairingChanged(getChatKvStore());
     }
     if (!this.hasAnyPaired()) this.stopPolling();
   }
@@ -513,6 +515,7 @@ struct SettingMacGatewayPage {
       if (slot === 'cloud') {
         getDeviceToolMailboxRuntime().refreshAndSync().catch((): void => {});
         getCrossDeviceSseRuntime().onPairingChanged(getChatKvStore());
+        getCrossDeviceContinuityRuntime().onPairingChanged(getChatKvStore());
         this.refreshOnlineDevices();
       }
       this.refreshRecentActivities();

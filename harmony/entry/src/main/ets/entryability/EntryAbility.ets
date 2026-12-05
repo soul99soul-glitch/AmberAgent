@@ -32,6 +32,7 @@ import {
   syncPersonalTodosWithCloud,
 } from '../platform_impl/CrossDeviceWave2Runtime.ets';
 import { getCrossDeviceSseRuntime } from '../platform_impl/CrossDeviceSseRuntime.ets';
+import { getCrossDeviceContinuityRuntime } from '../platform_impl/CrossDeviceContinuityRuntime.ets';
 import { parseCrossDeviceDeepLink, type CrossDeviceDeepLinkTarget } from '@amber/chat-domain';
 import { setGenerationKeepAliveBackground, disposeGenerationKeepAlive } from '../platform_impl/BackgroundGenerationKeepAlive.ets';
 import { disposeVoiceCallKeepAlive } from '../platform_impl/voice/VoiceCallKeepAlive.ets';
@@ -233,6 +234,7 @@ export default class EntryAbility extends UIAbility {
             hilog.warn(DOMAIN, TAG, 'device context report on network recovery failed: %{public}s', e.message);
           });
           getCrossDeviceSseRuntime().onNetworkRecovered(getChatKvStore());
+          getCrossDeviceContinuityRuntime().onNetworkRecovered(getChatKvStore());
         }
       });
       netCon.register((error: BusinessError): void => {
@@ -582,6 +584,7 @@ export default class EntryAbility extends UIAbility {
       reportHarmonyDeviceContext('active').catch((): void => {});
       refreshCachedOnlineDevices(getChatKvStore()).catch((): void => {});
       getCrossDeviceSseRuntime().onForeground(getChatKvStore());
+      getCrossDeviceContinuityRuntime().onForeground(getChatKvStore());
       getDeviceToolMailboxRuntime().onForeground();
     }
     // 后台生成保活对称释放(回到前台即不需要长时任务;desired 先行再串行停止)
@@ -595,6 +598,7 @@ export default class EntryAbility extends UIAbility {
       getMemoryTopicCoordinator().background();
       getDeviceToolMailboxRuntime().onBackground();
       getCrossDeviceSseRuntime().onBackground();
+      getCrossDeviceContinuityRuntime().onBackground();
       reportHarmonyDeviceContext('background').catch((): void => {});
       cancelNativePluginJsSessions();
       // E12:后台不保留 OAuth 等待 — 关闭 loopback 并使等待中的兑换失效
@@ -617,6 +621,7 @@ export default class EntryAbility extends UIAbility {
     stopDeviceContextReporting();
     this.motionPreferences.stop();
     getCrossDeviceSseRuntime().onDestroy();
+    getCrossDeviceContinuityRuntime().onDestroy();
     getDeviceToolMailboxRuntime().onDestroy();
     disposeVoiceCallKeepAlive(this.context).catch((e: Error): void => {
       hilog.warn(DOMAIN, TAG, 'voice keep-alive dispose failed: %{public}s', e.message);

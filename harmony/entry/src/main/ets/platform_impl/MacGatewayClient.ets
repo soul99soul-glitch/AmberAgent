@@ -95,6 +95,13 @@ import type {
   LanTicketRequest,
   LanTicketResponse,
   RawLanTicketResponse,
+  DeviceEventsResponse,
+  RawDeviceEventsResponse,
+  DeviceSessionCheckpoint,
+  RawDeviceSessionCheckpoint,
+  DeviceSessionCheckpointUpsertRequest,
+  DeviceCheckpointsResponse,
+  RawDeviceCheckpointsResponse,
 } from '@amber/chat-domain';
 import {
   normalizePendingApproval,
@@ -153,6 +160,12 @@ import {
   normalizeCrossDeviceInboxResponse,
   isCrossDeviceEndpointUnsupportedStatus,
   CrossDeviceSseParser,
+  DEVICE_EVENTS_DEFAULT_WAIT_SECONDS,
+  DEVICE_EVENTS_MAX_WAIT_SECONDS,
+  normalizeDeviceEventsResponse,
+  normalizeDeviceSessionCheckpoint,
+  normalizeDeviceCheckpointsResponse,
+  serializeDeviceSessionCheckpointRequest,
   normalizeLanTicketResponse,
   buildLanTicketHeaderValue,
   LAN_CONNECT_TIMEOUT_MS,
@@ -588,6 +601,8 @@ export class MacGatewayClient implements CloudDialogueClientLike {
   private preferred: string | null = null;
   private mailboxPollEpoch: number = 0;
   private mailboxPollSession: rcp.Session | null = null;
+  private eventsPollEpoch: number = 0;
+  private eventsPollSession: rcp.Session | null = null;
   private lastDialogueFeatures: CloudDialogueFeatureSupport = {
     negotiated: false,
     replyRef: false,
@@ -1143,6 +1158,64 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     return normalizeDeviceCapabilitiesSnapshots(parsed);
   }
 
+  // ── Plan A Phase 1: 设备级统一实时事件通道 & 被动活跃会话快照 ──
+
+  async pollSelfDeviceEvents(
+    sinceSeq: number = 0,
+    waitSeconds: number = DEVICE_EVENTS_DEFAULT_WAIT_SECONDS,
+  ): Promise<DeviceEventsResponse> {
+    const safeSince: number = Number.isFinite(sinceSeq) && sinceSeq > 0 ? Math.floor(sinceSeq) : 0;
+    const safeWait: number = Number.isFinite(waitSeconds)
+      ? Math.max(0, Math.min(DEVICE_EVENTS_MAX_WAIT_SECONDS, Math.floor(waitSeconds)))
+      : DEVICE_EVENTS_DEFAULT_WAIT_SECONDS;
+    const timeoutMs: number = Math.max(30000, (safeWait + 10) * 1000);
+    const resp: SendResponse = await this.sendWithResponse(
+      'GET',
+      `/v2/devices/self/events?sinceSeq=${safeSince}&wait=${safeWait}`,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      timeoutMs,
+      undefined,
+      undefined,
+      this.eventsPollEpoch,
+    );
+    const parsed: RawDeviceEventsResponse = this.parseJson<RawDeviceEventsResponse>(resp.text);
+    if (parsed === null || !Array.isArray(parsed.events) || parsed.latestSeq === undefined
+      || !Number.isSafeInteger(parsed.latestSeq) || parsed.latestSeq < 0) {
+      throw new MacGatewayError('invalid', 'invalid device events response');
+    }
+    return normalizeDeviceEventsResponse(parsed);
+  }
+
+  cancelSelfDeviceEventsPoll(): void {
+    this.eventsPollEpoch++;
+    try {
+      this.eventsPollSession?.cancel();
+    } catch (_e) {
+      // 请求可能恰好已返回；当前代次的响应仍会被丢弃。
+    }
+  }
+
+  async putSelfDeviceCheckpoint(
+    req: DeviceSessionCheckpointUpsertRequest,
+    slot?: RemoteGatewaySlot,
+  ): Promise<DeviceSessionCheckpoint | null> {
+    const wireBody: string = serializeDeviceSessionCheckpointRequest(req);
+    const text: string = await this.send('PUT', '/v2/devices/self/checkpoint', wireBody);
+    if (text.trim().length === 0) return null;
+    const parsed: RawDeviceSessionCheckpoint = this.parseJson<RawDeviceSessionCheckpoint>(text);
+    return normalizeDeviceSessionCheckpoint(parsed, slot);
+  }
+
+  async getDeviceCheckpoints(slot?: RemoteGatewaySlot): Promise<DeviceCheckpointsResponse> {
+    const text: string = await this.send('GET', '/v2/devices/checkpoints', undefined);
+    if (text.trim().length === 0) return { checkpoints: [], serverTimeMs: 0 };
+    const parsed: RawDeviceCheckpointsResponse = this.parseJson<RawDeviceCheckpointsResponse>(text);
+    return normalizeDeviceCheckpointsResponse(parsed, slot);
+  }
+
   // ── Amber Drop (/v2/relay/items) ──
 
   async createRelayItem(req: AmberRelayCreateRequest): Promise<AmberRelayItemMeta> {
@@ -1331,8 +1404,18 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     if (errMsg !== null) {
       throw new MacGatewayError('server', errMsg, 400, 'invalid_request');
     }
-    const wireBody: string = serializeHandoffWirePayload(req, deviceInfo.marketName || '鸿蒙设备');
-    const text: string = await this.send('POST', '/v2/handoff', wireBody);
+    const deviceName: string = deviceInfo.marketName || '鸿蒙设备';
+    const wireBody: string = serializeHandoffWirePayload(req, deviceName);
+    let text: string;
+    try {
+      text = await this.send('POST', '/v2/handoff', wireBody);
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(String(e));
+      if (!(err instanceof MacGatewayError) || err.statusCode !== 413) throw err;
+      const compactBody: string = serializeHandoffWirePayload(req, deviceName, 64 * 1024);
+      if (compactBody === wireBody) throw err;
+      text = await this.send('POST', '/v2/handoff', compactBody);
+    }
     const parsed: RawConversationHandoffItem = this.parseJson<RawConversationHandoffItem>(text);
     const item: ConversationHandoffItem | null = normalizeConversationHandoffItem(parsed, slot);
     if (item === null) {
@@ -1780,6 +1863,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     transferTimeoutMs: number = 25000,
     mailboxPollEpoch?: number,
     maxResponseBytes?: number,
+    eventsPollEpoch?: number,
   ): Promise<SendResponse> {
     const headers: rcp.RequestHeaders = { 'content-type': 'application/json' };
     if (this.token !== null) headers['authorization'] = `Bearer ${this.token}`;
@@ -1798,27 +1882,32 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     let sawPinMismatch: boolean = false;
     for (const address of this.ordered()) {
       if (mailboxPollEpoch !== undefined && mailboxPollEpoch !== this.mailboxPollEpoch) break;
+      if (eventsPollEpoch !== undefined && eventsPollEpoch !== this.eventsPollEpoch) break;
       if (canSend !== undefined && !await canSend()) {
         throw new MacGatewayError('invalid', '前台或配对状态已变更，已取消操作');
       }
       const host: string = address.indexOf(':') >= 0 ? `[${address}]` : address;
       const session: rcp.Session = rcp.createSession();
       if (mailboxPollEpoch !== undefined) this.mailboxPollSession = session;
+      if (eventsPollEpoch !== undefined) this.eventsPollSession = session;
       let response: rcp.Response;
       try {
         response = await session.fetch(new rcp.Request(`https://${host}:${this.port}${path}`, method, headers, body,
           undefined, undefined, config));
       } catch (e) {
         if (mailboxPollEpoch !== undefined && mailboxPollEpoch !== this.mailboxPollEpoch) break;
+        if (eventsPollEpoch !== undefined && eventsPollEpoch !== this.eventsPollEpoch) break;
         const err: BusinessError = e as BusinessError;
         hilog.warn(DOMAIN, TAG, 'request %{public}s failed: %{public}d %{public}s', address, err.code, err.message);
         if (err.code === PIN_MISMATCH_CODE) sawPinMismatch = true;
         continue;
       } finally {
         if (this.mailboxPollSession === session) this.mailboxPollSession = null;
+        if (this.eventsPollSession === session) this.eventsPollSession = null;
         session.close();
       }
       if (mailboxPollEpoch !== undefined && mailboxPollEpoch !== this.mailboxPollEpoch) break;
+      if (eventsPollEpoch !== undefined && eventsPollEpoch !== this.eventsPollEpoch) break;
       this.preferred = address;
       if (maxResponseBytes !== undefined && response.body !== undefined && response.body.byteLength > maxResponseBytes) {
         throw new MacGatewayError('invalid', '目标终端返回的内容超过大小上限');

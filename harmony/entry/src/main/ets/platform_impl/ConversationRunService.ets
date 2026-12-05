@@ -8,10 +8,10 @@ import type {
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
   ToolLoopExecutionStage, ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
   SearchSettings, MiniAppSetting, Assistant, JevCompletionNotice, JevCompletionFacts,
-  PendingVoiceInteraction,
+  PendingConversationContinuity, PendingVoiceInteraction,
 } from '@amber/chat-domain';
 import {
-  newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage,
+  newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage, toText,
   patchConversation, applyStopGeneration, streamContentLength, shouldCheckpoint,
   checkpointConversationTail, checkpointRegenerateConversation,
   extractRelayHopFromParts, preserveExistingReactionsOnConversation, preserveLocalProactiveResults, preserveCrossDeviceCardWrites,
@@ -38,6 +38,11 @@ import { GenerationProgressTracker } from './GenerationProgressTracker.ets';
 import { releaseConversationBrowserRun } from './ConversationBrowserGuard.ets';
 import { cancelNativePluginJsConversation } from './NativePluginJsTransport.ets';
 import type { ManualCompactionOutcome } from './ContextCompactionSupport.ets';
+import {
+  getCrossDeviceContinuityRuntime,
+  markPendingConversationContinuityConsumed,
+  readPendingConversationContinuity,
+} from './CrossDeviceContinuityRuntime.ets';
 
 export interface ConversationRunSnapshot {
   conversationId: string; runId: string; phase: KernelPhase; sending: boolean;
@@ -133,6 +138,8 @@ export class DetachedConversationContext {
   baseTools: AgentTool[] = [];
   subAgentTools: AgentTool[] = [];
   openingRelayHop: number | null = null;
+  pendingContinuity: PendingConversationContinuity | null = null;
+  continuityInjected: boolean = false;
   sealSubAgentBatch: (() => void) | null = null;
   readonly allowAsyncDispatch: boolean;
   readonly isWakeupSynthesis: boolean;
@@ -1013,6 +1020,9 @@ export class ConversationRunService {
       this.emit(session);
       if (record.controller.signal.aborted) throw new Error('会话运行已取消');
       if (finalized === null) {
+        if (!context.isWakeupSynthesis) {
+          context.pendingContinuity = await readPendingConversationContinuity(session.id, this.storage.kv);
+        }
         if ((command.kind === 'send' || command.kind === 'voice_delegation') && !record.resumeMode) {
           const triggerParts: UIMessagePart[] = command.kind === 'send'
             ? command.parts
@@ -1109,6 +1119,11 @@ export class ConversationRunService {
       if (record.unsubscribeActivity !== null) record.unsubscribeActivity();
       record.context?.sealSubAgentBatch?.();
       if (session.record === record) {
+        const continuity: PendingConversationContinuity | null = record.context?.pendingContinuity ?? null;
+        if (continuity !== null && record.context?.continuityInjected === true && failure === null
+          && !record.controller.signal.aborted && session.latest !== null && pendingToolNodeId(session.latest).length === 0) {
+          await markPendingConversationContinuityConsumed(continuity, this.storage.kv);
+        }
         session.state.sending = false; session.state.streamingTail = []; session.state.regenTail = null;
         session.state.visualConversation = session.latest;
         session.state.regenNodeId = ''; session.state.retryStatus = ''; session.state.compactActiveCount = 0;
@@ -1128,10 +1143,27 @@ export class ConversationRunService {
     if (!record.controller.signal.aborted && session.state.awaitingTools) {
       this.execution.scheduleApprovalTriage(session.id, record.controller.signal);
     }
+    if (command.kind === 'wakeup' && finalized !== null && !record.controller.signal.aborted && session.state.phase === 'completed') {
+      const msgs: UIMessage[] = currentMessages(finalized);
+      for (let i: number = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'assistant') {
+          const text: string = toText(msgs[i]).replace(/\s+/g, ' ').trim();
+          if (text.length > 0) {
+            getCrossDeviceContinuityRuntime().recordWakeupWhisper(
+              finalized.title || '后台进展已落回',
+              text.length > 140 ? `${text.substring(0, 139)}…` : text,
+              session.id,
+            );
+          }
+          break;
+        }
+      }
+    }
     if (command.kind !== 'wakeup' && finalized !== null && record.context !== null && !record.controller.signal.aborted && !session.state.awaitingTools) {
       this.execution.completeAuxiliary(record.context, finalized, manualToolCallId);
       if (manualToolCallId.length === 0 && session.state.phase === 'completed') {
         this.scheduleCompletion(session, record.id, finalized);
+        getCrossDeviceContinuityRuntime().schedulePassiveCheckpoint(finalized, this.storage.kv);
       }
     }
     if (manualToolCallId.length === 0) this.drain(session);

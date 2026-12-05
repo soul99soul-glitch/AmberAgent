@@ -216,6 +216,11 @@ const extraSystemBlocks = async (ctx: DetachedConversationContext, ports: Conver
   if (sharedVoiceCallPromptRegistry.isActiveFor(ctx.conversationId)) {
     blocks.push(VOICE_CALL_SPOKEN_STYLE_PROMPT);
   }
+  const pendingContinuity = ctx.pendingContinuity;
+  if (pendingContinuity !== null && !pendingContinuity.consumed && pendingContinuity.injectedText.trim().length > 0) {
+    blocks.push(pendingContinuity.injectedText);
+    ctx.continuityInjected = true;
+  }
   const episodeLedger: ChatEpisodeLedger = await episodes;
   const episodesIndex: string = formatRecentEpisodesIndex(episodeLedger);
   if (episodesIndex.length > 0) blocks.push(episodesIndex);

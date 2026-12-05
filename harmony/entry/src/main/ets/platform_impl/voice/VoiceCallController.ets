@@ -64,6 +64,7 @@ import {
   updateVoiceCallKeepAliveMuted,
 } from './VoiceCallKeepAlive.ets';
 import { claimVoiceCall, releaseVoiceCall, voiceCallOwnedByAnotherPage } from './VoiceCallTools.ets';
+import { getCrossDeviceContinuityRuntime } from '../CrossDeviceContinuityRuntime.ets';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.VoiceCall';
@@ -620,6 +621,7 @@ export class VoiceCallController {
       this.saveVoiceCallSummary(convId, callId, totalDuration, mode, startedAt, endedAt)
         .then(async (saved: Conversation | null): Promise<void> => {
           if (hadTranscripts && saved !== null) {
+            getCrossDeviceContinuityRuntime().recordVoiceCallRecapWhisper(totalDuration, convId);
             await this.runPostCallRecap(ports, saved, callId, totalDuration, mode, startedAt, endedAt);
           }
         }).catch((err: Error): void => {

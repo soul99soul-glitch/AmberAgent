@@ -14,12 +14,81 @@ import { formatCrossDeviceCardForModel, makeResultCrossDeviceCard } from './cros
 import type { DeviceCapabilitiesSnapshot } from './device_tool_mailbox.ts';
 
 export const HANDOFF_MAX_RECENT_MESSAGES: number = 30;
+export const HANDOFF_WIRE_RECENT_MESSAGES_LIMIT: number = 10;
 export const HANDOFF_MAX_SUMMARY_CHARS: number = 800;
 export const HANDOFF_MAX_MESSAGE_CHARS: number = 4000;
 export const HANDOFF_MAX_PAYLOAD_BYTES: number = 256 * 1024;
+export const HANDOFF_CONTINUITY_WHAT_MAX_CHARS: number = 600;
+export const HANDOFF_CONTINUITY_MAX_TOOLS: number = 6;
+export const HANDOFF_CONTINUITY_MAX_ARTIFACTS: number = 6;
+export const HANDOFF_CONTINUITY_MAX_MEMORIES: number = 6;
+export const HANDOFF_CONTINUITY_MAX_OPEN_LOOPS: number = 5;
+export const HANDOFF_CONTINUITY_PROMPT_MAX_CHARS: number = 2400;
 
 export type HandoffHost = 'cloud' | 'mac' | 'local';
 export type HandoffKind = 'continue' | 'return_result';
+export type HandoffContinuityMode = 'explicit_handoff' | 'passive_checkpoint';
+export type HandoffActiveTaskStatus = 'idle' | 'running' | 'waiting_approval';
+
+export interface HandoffToolSummary {
+  toolName: string;
+  status: string;
+  summary: string;
+  timestampMs: number;
+}
+
+export interface HandoffArtifactRef {
+  id: string;
+  kind: string;
+  title: string;
+  relayId?: string;
+  mimeType?: string;
+  previewText?: string;
+}
+
+export interface HandoffContinuityPacket {
+  mode: string;
+  topicTitle?: string;
+  whatJustHappened: string;
+  toolSummaries: HandoffToolSummary[];
+  artifactRefs: HandoffArtifactRef[];
+  workingMemories: string[];
+  openLoops: string[];
+  memoryRev?: number;
+  soulRev?: number;
+  activeTaskStatus?: string;
+  activeTaskLabel?: string;
+}
+
+export interface RawHandoffToolSummary {
+  toolName?: string;
+  status?: string;
+  summary?: string;
+  timestampMs?: number;
+}
+
+export interface RawHandoffArtifactRef {
+  id?: string;
+  kind?: string;
+  title?: string;
+  relayId?: string;
+  mimeType?: string;
+  previewText?: string;
+}
+
+export interface RawHandoffContinuityPacket {
+  mode?: string;
+  topicTitle?: string;
+  whatJustHappened?: string;
+  toolSummaries?: RawHandoffToolSummary[];
+  artifactRefs?: RawHandoffArtifactRef[];
+  workingMemories?: string[];
+  openLoops?: string[];
+  memoryRev?: number;
+  soulRev?: number;
+  activeTaskStatus?: string;
+  activeTaskLabel?: string;
+}
 
 export interface HandoffOriginPointer {
   sourceDeviceId: string;
@@ -32,6 +101,7 @@ export interface HandoffMessageAttachment {
   relayId: string;
   mimeType: string;
   name: string;
+  partIndex?: number;
 }
 
 export interface HandoffRecentMessage {
@@ -52,6 +122,8 @@ export interface ConversationHandoffCreateRequest {
   summary: string;
   messages?: HandoffRecentMessage[];
   pendingTask?: string;
+  // Plan A Phase 1 结构化连续上下文包（100% 向后兼容）
+  continuity?: HandoffContinuityPacket;
   // 向后兼容字段（供旧测试/旧服务端兼容）
   conversationId?: string;
   workItemId?: string;
@@ -73,6 +145,7 @@ export interface ConversationHandoffItem {
   messages: HandoffRecentMessage[];
   recentMessages: HandoffRecentMessage[];
   pendingTask?: string;
+  continuity?: HandoffContinuityPacket;
   sourceDeviceId: string;
   sourceDeviceName: string;
   sourcePlatform: string;
@@ -122,6 +195,7 @@ export interface RawConversationHandoffItem {
   messages?: RawHandoffRecentMessage[];
   recentMessages?: RawHandoffRecentMessage[];
   pendingTask?: string;
+  continuity?: RawHandoffContinuityPacket;
   sourceDeviceId?: string;
   sourceDeviceName?: string;
   sourcePlatform?: string;
@@ -152,7 +226,9 @@ const trimOptional = (raw: string | undefined): string | undefined => {
 const clipText = (raw: string, maxChars: number): string => {
   const clean: string = raw.trim();
   if (clean.length <= maxChars) return clean;
-  return `${clean.substring(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  const end: number = maxChars - 1;
+  const lastUnit: number = clean.charCodeAt(end - 1);
+  return `${clean.substring(0, lastUnit >= 0xd800 && lastUnit <= 0xdbff ? end - 1 : end).trimEnd()}…`;
 };
 
 const normalizeAttachments = (raw: RawHandoffMessageAttachment[] | undefined): HandoffMessageAttachment[] | undefined => {
@@ -172,6 +248,363 @@ const normalizeAttachments = (raw: RawHandoffMessageAttachment[] | undefined): H
     out.push({ relayId, mimeType, name });
   }
   return out.length > 0 ? out : undefined;
+};
+
+export const normalizeHandoffContinuityPacket = (
+  raw: RawHandoffContinuityPacket | null | undefined,
+): HandoffContinuityPacket | undefined => {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rawMode: string = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
+  const mode: string = rawMode === 'passive_checkpoint' ? 'passive_checkpoint' : 'explicit_handoff';
+  const whatJustHappened: string = typeof raw.whatJustHappened === 'string'
+    ? clipText(raw.whatJustHappened, HANDOFF_CONTINUITY_WHAT_MAX_CHARS) : '';
+
+  const toolSummaries: HandoffToolSummary[] = [];
+  if (Array.isArray(raw.toolSummaries)) {
+    const startIdx: number = Math.max(0, raw.toolSummaries.length - HANDOFF_CONTINUITY_MAX_TOOLS);
+    for (let i: number = startIdx; i < raw.toolSummaries.length; i++) {
+      const entry: RawHandoffToolSummary = raw.toolSummaries[i];
+      if (entry === null || entry === undefined || typeof entry !== 'object') continue;
+      const toolName: string = typeof entry.toolName === 'string' ? clipText(entry.toolName, 64) : '';
+      if (toolName.length === 0) continue;
+      const status: string = typeof entry.status === 'string' && entry.status.trim().length > 0
+        ? clipText(entry.status, 32).toLowerCase() : 'completed';
+      const summary: string = typeof entry.summary === 'string' ? clipText(entry.summary, 240) : '';
+      const ts: number = typeof entry.timestampMs === 'number' && Number.isFinite(entry.timestampMs) && entry.timestampMs >= 0
+        ? Math.floor(entry.timestampMs) : 0;
+      toolSummaries.push({ toolName, status, summary, timestampMs: ts });
+    }
+  }
+
+  const artifactRefs: HandoffArtifactRef[] = [];
+  if (Array.isArray(raw.artifactRefs)) {
+    const startIdx: number = Math.max(0, raw.artifactRefs.length - HANDOFF_CONTINUITY_MAX_ARTIFACTS);
+    for (let i: number = startIdx; i < raw.artifactRefs.length; i++) {
+      const entry: RawHandoffArtifactRef = raw.artifactRefs[i];
+      if (entry === null || entry === undefined || typeof entry !== 'object') continue;
+      const id: string = typeof entry.id === 'string' ? clipText(entry.id, 128) : '';
+      const title: string = typeof entry.title === 'string' ? clipText(entry.title, 160) : '';
+      if (id.length === 0 || title.length === 0) continue;
+      const kind: string = typeof entry.kind === 'string' && entry.kind.trim().length > 0
+        ? clipText(entry.kind, 32).toLowerCase() : 'file';
+      const ref: HandoffArtifactRef = { id, kind, title };
+      const relayId: string | undefined = trimOptional(entry.relayId);
+      if (relayId !== undefined && relayId.length <= 128) ref.relayId = relayId;
+      const mimeType: string | undefined = trimOptional(entry.mimeType);
+      if (mimeType !== undefined) ref.mimeType = clipText(mimeType, 128);
+      const previewText: string | undefined = trimOptional(entry.previewText);
+      if (previewText !== undefined) ref.previewText = clipText(previewText, 240);
+      artifactRefs.push(ref);
+    }
+  }
+
+  const workingMemories: string[] = [];
+  if (Array.isArray(raw.workingMemories)) {
+    for (let i: number = 0; i < raw.workingMemories.length && workingMemories.length < HANDOFF_CONTINUITY_MAX_MEMORIES; i++) {
+      const item: string = typeof raw.workingMemories[i] === 'string' ? clipText(raw.workingMemories[i], 220) : '';
+      if (item.length > 0) workingMemories.push(item);
+    }
+  }
+
+  const openLoops: string[] = [];
+  if (Array.isArray(raw.openLoops)) {
+    for (let i: number = 0; i < raw.openLoops.length && openLoops.length < HANDOFF_CONTINUITY_MAX_OPEN_LOOPS; i++) {
+      const item: string = typeof raw.openLoops[i] === 'string' ? clipText(raw.openLoops[i], 200) : '';
+      if (item.length > 0) openLoops.push(item);
+    }
+  }
+
+  const packet: HandoffContinuityPacket = {
+    mode,
+    whatJustHappened,
+    toolSummaries,
+    artifactRefs,
+    workingMemories,
+    openLoops,
+  };
+  const topicTitle: string | undefined = trimOptional(raw.topicTitle);
+  if (topicTitle !== undefined) packet.topicTitle = clipText(topicTitle, 160);
+  if (typeof raw.memoryRev === 'number' && Number.isFinite(raw.memoryRev) && raw.memoryRev >= 0) {
+    packet.memoryRev = Math.floor(raw.memoryRev);
+  }
+  if (typeof raw.soulRev === 'number' && Number.isFinite(raw.soulRev) && raw.soulRev >= 0) {
+    packet.soulRev = Math.floor(raw.soulRev);
+  }
+  const activeTaskStatusRaw: string = typeof raw.activeTaskStatus === 'string'
+    ? raw.activeTaskStatus.trim().toLowerCase() : '';
+  if (activeTaskStatusRaw === 'idle' || activeTaskStatusRaw === 'running' || activeTaskStatusRaw === 'waiting_approval') {
+    packet.activeTaskStatus = activeTaskStatusRaw;
+  }
+  const activeTaskLabel: string | undefined = trimOptional(raw.activeTaskLabel);
+  if (activeTaskLabel !== undefined) packet.activeTaskLabel = clipText(activeTaskLabel, 120);
+  return packet;
+};
+
+export const serializeHandoffContinuityPacket = (packet: HandoffContinuityPacket): JsonObject => {
+  const normalized: HandoffContinuityPacket = normalizeHandoffContinuityPacket(packet) ?? {
+    mode: 'explicit_handoff',
+    whatJustHappened: '',
+    toolSummaries: [],
+    artifactRefs: [],
+    workingMemories: [],
+    openLoops: [],
+  };
+  const toolRows: JsonValue[] = [];
+  for (let i: number = 0; i < normalized.toolSummaries.length; i++) {
+    const t: HandoffToolSummary = normalized.toolSummaries[i];
+    toolRows.push({
+      toolName: t.toolName,
+      status: t.status,
+      summary: t.summary,
+      timestampMs: t.timestampMs,
+    });
+  }
+  const artifactRows: JsonValue[] = [];
+  for (let i: number = 0; i < normalized.artifactRefs.length; i++) {
+    const a: HandoffArtifactRef = normalized.artifactRefs[i];
+    const row: JsonObject = { id: a.id, kind: a.kind, title: a.title };
+    if (a.relayId !== undefined) row['relayId'] = a.relayId;
+    if (a.mimeType !== undefined) row['mimeType'] = a.mimeType;
+    if (a.previewText !== undefined) row['previewText'] = a.previewText;
+    artifactRows.push(row);
+  }
+  const obj: JsonObject = {
+    mode: normalized.mode,
+    whatJustHappened: normalized.whatJustHappened,
+    toolSummaries: toolRows,
+    artifactRefs: artifactRows,
+    workingMemories: normalized.workingMemories.slice(),
+    openLoops: normalized.openLoops.slice(),
+  };
+  if (normalized.topicTitle !== undefined) obj['topicTitle'] = normalized.topicTitle;
+  if (normalized.memoryRev !== undefined) obj['memoryRev'] = normalized.memoryRev;
+  if (normalized.soulRev !== undefined) obj['soulRev'] = normalized.soulRev;
+  if (normalized.activeTaskStatus !== undefined) obj['activeTaskStatus'] = normalized.activeTaskStatus;
+  if (normalized.activeTaskLabel !== undefined) obj['activeTaskLabel'] = normalized.activeTaskLabel;
+  return obj;
+};
+
+export interface BuildContinuityPacketOptions {
+  mode?: HandoffContinuityMode;
+  topicTitle?: string;
+  pendingTask?: string;
+  workingMemories?: string[];
+  openLoops?: string[];
+  memoryRev?: number;
+  soulRev?: number;
+  activeTaskStatus?: HandoffActiveTaskStatus;
+  activeTaskLabel?: string;
+  attachmentsByMessageId?: Record<string, HandoffMessageAttachment[]>;
+}
+
+export const buildHandoffContinuityPacket = (
+  messages: UIMessage[],
+  opts?: BuildContinuityPacketOptions,
+): HandoffContinuityPacket => {
+  const mode: HandoffContinuityMode = opts?.mode ?? 'explicit_handoff';
+  const toolSummaries: HandoffToolSummary[] = [];
+  const artifactRefs: HandoffArtifactRef[] = [];
+  const seenArtifacts: Set<string> = new Set<string>();
+  const recentLines: string[] = [];
+
+  for (let i: number = 0; i < messages.length; i++) {
+    const m: UIMessage = messages[i];
+    if (m.role === 'user' || m.role === 'assistant') {
+      const plain: string = toText(m).replace(/\s+/g, ' ').trim();
+      if (plain.length > 0) {
+        const speaker: string = m.role === 'assistant' ? 'Amber' : '我';
+        recentLines.push(`${speaker}：${clipText(plain, 160)}`);
+      }
+    }
+    const atts: HandoffMessageAttachment[] = opts?.attachmentsByMessageId?.[m.id] ?? [];
+    for (let j: number = 0; j < m.parts.length; j++) {
+      const part: UIMessagePart = m.parts[j];
+      if (part.type === 'tool') {
+        const status: string = part.approvalState.type === 'denied'
+          ? 'denied'
+          : (part.approvalState.type === 'pending'
+            ? 'pending'
+            : (part.output.length > 0 ? 'completed' : 'running'));
+        let summaryText: string = '';
+        for (let k: number = 0; k < part.output.length; k++) {
+          const outPart: UIMessagePart = part.output[k];
+          if (outPart.type === 'text' && outPart.text.trim().length > 0) {
+            summaryText = outPart.text.replace(/\s+/g, ' ').trim();
+            break;
+          }
+        }
+        if (summaryText.length === 0 && part.input.trim().length > 0) {
+          summaryText = part.input.replace(/\s+/g, ' ').trim();
+        }
+        const parsedTs: number = Date.parse(m.createdAt);
+        toolSummaries.push({
+          toolName: clipText(part.toolName, 64),
+          status,
+          summary: clipText(summaryText || part.toolName, 160),
+          timestampMs: Number.isFinite(parsedTs) && parsedTs > 0 ? Math.floor(parsedTs) : 0,
+        });
+      } else if (part.type === 'document') {
+        const key: string = `doc:${part.url || part.fileName}`;
+        if (!seenArtifacts.has(key)) {
+          seenArtifacts.add(key);
+          const matchedAtt: HandoffMessageAttachment | undefined = atts.find(
+            (a: HandoffMessageAttachment): boolean => a.partIndex === j || (a.partIndex === undefined && a.name === part.fileName),
+          );
+          const ref: HandoffArtifactRef = {
+            id: `${m.id}:doc:${j}`,
+            kind: 'document',
+            title: clipText(part.fileName || '文档', 100),
+          };
+          if (matchedAtt !== undefined) ref.relayId = matchedAtt.relayId;
+          if (part.mime.trim().length > 0) ref.mimeType = part.mime.trim();
+          artifactRefs.push(ref);
+        }
+      } else if (part.type === 'image') {
+        const key: string = `img:${part.url}`;
+        if (!seenArtifacts.has(key)) {
+          seenArtifacts.add(key);
+          const name: string = part.url.substring(part.url.lastIndexOf('/') + 1);
+          const matchedAtt: HandoffMessageAttachment | undefined = atts.find(
+            (a: HandoffMessageAttachment): boolean => a.partIndex === j || (a.partIndex === undefined && a.name === name),
+          );
+          const ref: HandoffArtifactRef = {
+            id: `${m.id}:img:${j}`,
+            kind: 'image',
+            title: matchedAtt?.name ?? '图片',
+          };
+          if (matchedAtt !== undefined) ref.relayId = matchedAtt.relayId;
+          ref.mimeType = matchedAtt?.mimeType ?? 'image/jpeg';
+          artifactRefs.push(ref);
+        }
+      } else if (part.type === 'mini_app') {
+        const key: string = `app:${part.appId}`;
+        if (!seenArtifacts.has(key)) {
+          seenArtifacts.add(key);
+          artifactRefs.push({
+            id: part.appId || `${m.id}:app:${j}`,
+            kind: 'mini_app',
+            title: clipText(part.title || '小应用', 100),
+            previewText: part.description.trim().length > 0 ? clipText(part.description, 160) : undefined,
+          });
+        }
+      }
+    }
+  }
+
+  const tailStart: number = Math.max(0, recentLines.length - 4);
+  const whatBase: string = recentLines.slice(tailStart).join(' / ');
+  const whatJustHappened: string = clipText(
+    whatBase.length > 0 ? whatBase : ((opts?.topicTitle ?? '').trim() || '继续当前对话'),
+    HANDOFF_CONTINUITY_WHAT_MAX_CHARS,
+  );
+
+  const openLoops: string[] = [];
+  if (opts?.pendingTask !== undefined && opts.pendingTask.trim().length > 0) {
+    openLoops.push(clipText(opts.pendingTask, 180));
+  }
+  if (opts?.openLoops !== undefined) {
+    for (let i: number = 0; i < opts.openLoops.length && openLoops.length < HANDOFF_CONTINUITY_MAX_OPEN_LOOPS; i++) {
+      const loop: string = clipText(opts.openLoops[i], 180);
+      if (loop.length > 0 && openLoops.indexOf(loop) < 0) openLoops.push(loop);
+    }
+  }
+
+  const workingMemories: string[] = [];
+  if (opts?.workingMemories !== undefined) {
+    for (let i: number = 0; i < opts.workingMemories.length && workingMemories.length < HANDOFF_CONTINUITY_MAX_MEMORIES; i++) {
+      const mem: string = clipText(opts.workingMemories[i], 180);
+      if (mem.length > 0 && workingMemories.indexOf(mem) < 0) workingMemories.push(mem);
+    }
+  }
+
+  const packet: HandoffContinuityPacket = {
+    mode,
+    whatJustHappened,
+    toolSummaries: toolSummaries.length > HANDOFF_CONTINUITY_MAX_TOOLS
+      ? toolSummaries.slice(toolSummaries.length - HANDOFF_CONTINUITY_MAX_TOOLS)
+      : toolSummaries,
+    artifactRefs: artifactRefs.length > HANDOFF_CONTINUITY_MAX_ARTIFACTS
+      ? artifactRefs.slice(artifactRefs.length - HANDOFF_CONTINUITY_MAX_ARTIFACTS)
+      : artifactRefs,
+    workingMemories,
+    openLoops,
+  };
+  const cleanTopic: string | undefined = trimOptional(opts?.topicTitle);
+  if (cleanTopic !== undefined) packet.topicTitle = clipText(cleanTopic, 120);
+  if (opts?.memoryRev !== undefined && Number.isFinite(opts.memoryRev) && opts.memoryRev >= 0) {
+    packet.memoryRev = Math.floor(opts.memoryRev);
+  }
+  if (opts?.soulRev !== undefined && Number.isFinite(opts.soulRev) && opts.soulRev >= 0) {
+    packet.soulRev = Math.floor(opts.soulRev);
+  }
+  if (opts?.activeTaskStatus !== undefined) packet.activeTaskStatus = opts.activeTaskStatus;
+  const cleanLabel: string | undefined = trimOptional(opts?.activeTaskLabel);
+  if (cleanLabel !== undefined) packet.activeTaskLabel = clipText(cleanLabel, 120);
+  return packet;
+};
+
+/**
+ * 将跨端连续上下文包渲染为有界 `<cross-device-continuity>` 系统上下文块（供下一轮推理一次性注入）。
+ */
+export const formatCrossDeviceContinuityBlock = (
+  sourceDeviceName: string,
+  packet: HandoffContinuityPacket | undefined,
+  summary: string,
+  pendingTask?: string,
+): string => {
+  const deviceLabel: string = sourceDeviceName.trim() || '其他设备';
+  const lines: string[] = ['<cross-device-continuity>'];
+  lines.push('请参考以下跨端上下文，接续用户当前的请求。');
+  lines.push(`来源设备：${deviceLabel}`);
+  if (packet?.topicTitle !== undefined && packet.topicTitle.trim().length > 0) {
+    lines.push(`当前主题：${packet.topicTitle.trim()}`);
+  }
+  const what: string = (packet?.whatJustHappened ?? '').trim() || summary.trim();
+  if (what.length > 0) {
+    lines.push(`刚刚发生：${clipText(what, HANDOFF_CONTINUITY_WHAT_MAX_CHARS)}`);
+  }
+  if (packet?.activeTaskStatus !== undefined && packet.activeTaskStatus !== 'idle') {
+    const label: string = packet.activeTaskLabel ? `（${packet.activeTaskLabel}）` : '';
+    lines.push(`他端任务状态：${packet.activeTaskStatus}${label}`);
+  }
+  const loops: string[] = [];
+  if (pendingTask !== undefined && pendingTask.trim().length > 0) loops.push(clipText(pendingTask, 200));
+  if (packet !== undefined) {
+    for (let i: number = 0; i < packet.openLoops.length; i++) {
+      if (loops.indexOf(packet.openLoops[i]) < 0) loops.push(packet.openLoops[i]);
+    }
+  }
+  if (loops.length > 0) {
+    lines.push('未闭环事项：');
+    for (let i: number = 0; i < loops.length; i++) {
+      lines.push(`- ${loops[i]}`);
+    }
+  }
+  if (packet !== undefined && packet.toolSummaries.length > 0) {
+    lines.push('近期工具轨迹：');
+    for (let i: number = 0; i < packet.toolSummaries.length; i++) {
+      const t: HandoffToolSummary = packet.toolSummaries[i];
+      lines.push(`- [${t.status}] ${t.toolName}: ${clipText(t.summary, 140)}`);
+    }
+  }
+  if (packet !== undefined && packet.artifactRefs.length > 0) {
+    lines.push('关联产物：');
+    for (let i: number = 0; i < packet.artifactRefs.length; i++) {
+      const a: HandoffArtifactRef = packet.artifactRefs[i];
+      const extra: string = a.previewText ? ` — ${clipText(a.previewText, 100)}` : '';
+      lines.push(`- (${a.kind}) ${a.title}${extra}`);
+    }
+  }
+  if (packet !== undefined && packet.workingMemories.length > 0) {
+    lines.push('相关工作记忆：');
+    for (let i: number = 0; i < packet.workingMemories.length; i++) {
+      lines.push(`- ${packet.workingMemories[i]}`);
+    }
+  }
+  const closing: string = '\n</cross-device-continuity>';
+  const content: string = lines.slice(1).join('\n').replace(/<(?=\/?cross-device-continuity>)/gi, '＜');
+  return lines[0] + '\n' + clipText(content, HANDOFF_CONTINUITY_PROMPT_MAX_CHARS - lines[0].length - 1 - closing.length)
+    + closing;
 };
 
 export const normalizeHandoffRecentMessages = (
@@ -255,6 +688,8 @@ export const normalizeConversationHandoffItem = (
   if (title !== undefined) item.title = title;
   const pendingTask: string | undefined = trimOptional(raw.pendingTask);
   if (pendingTask !== undefined) item.pendingTask = pendingTask;
+  const continuity: HandoffContinuityPacket | undefined = normalizeHandoffContinuityPacket(raw.continuity);
+  if (continuity !== undefined) item.continuity = continuity;
   const targetDeviceId: string | undefined = trimOptional(raw.targetDeviceId);
   if (targetDeviceId !== undefined) item.targetDeviceId = targetDeviceId;
   const targetPlatform: string | undefined = trimOptional(raw.targetPlatform);
@@ -311,6 +746,7 @@ export interface HandoffBuildOptions {
   sourceDeviceName?: string;
   pendingTask?: string;
   attachmentsByMessageId?: Record<string, HandoffMessageAttachment[]>;
+  continuity?: HandoffContinuityPacket;
 }
 
 export const buildHandoffCreateRequestFromMessages = (
@@ -355,6 +791,9 @@ export const buildHandoffCreateRequestFromMessages = (
   }
   const cleanConvId: string = conversationId.trim();
   const cleanSourceName: string = (options?.sourceDeviceName ?? '').trim() || '鸿蒙设备';
+  const recentWire: HandoffRecentMessage[] = recent.length > HANDOFF_WIRE_RECENT_MESSAGES_LIMIT
+    ? recent.slice(recent.length - HANDOFF_WIRE_RECENT_MESSAGES_LIMIT)
+    : recent;
   const req: ConversationHandoffCreateRequest = {
     host,
     sourceDeviceName: cleanSourceName,
@@ -362,8 +801,11 @@ export const buildHandoffCreateRequestFromMessages = (
     title: cleanTitle,
     summary,
     messages: recent,
-    recentMessages: recent,
+    recentMessages: recentWire,
   };
+  if (options?.continuity !== undefined) {
+    req.continuity = normalizeHandoffContinuityPacket(options.continuity);
+  }
   if (options?.kind !== undefined) {
     req.kind = options.kind;
   }
@@ -393,12 +835,11 @@ const serializeHandoffMessage = (m: HandoffRecentMessage): JsonObject => {
   return row;
 };
 
-/**
- * 按 §2.3 冻结字段生成 POST /v2/handoff 请求体，并保证 UTF-8 字节数 ≤ 256 KiB（超限时从最旧消息起裁剪）。
- */
+/** POST /v2/handoff 同时携带当前字段和旧网关读取的兼容字段。 */
 export const serializeHandoffWirePayload = (
   req: ConversationHandoffCreateRequest,
   fallbackDeviceName: string = '鸿蒙设备',
+  maxBytes: number = HANDOFF_MAX_PAYLOAD_BYTES,
 ): string => {
   const rawMessages: HandoffRecentMessage[] = req.messages ?? req.recentMessages ?? [];
   // 严格保证 role 只能是 user 或 assistant，最多 30 条（保留最新）
@@ -408,7 +849,7 @@ export const serializeHandoffWirePayload = (
     const roleLower: string = typeof m.role === 'string' ? m.role.trim().toLowerCase() : '';
     if (roleLower !== 'user' && roleLower !== 'assistant') continue;
     const role: 'user' | 'assistant' = roleLower;
-    const entry: HandoffRecentMessage = { role, text: m.text };
+    const entry: HandoffRecentMessage = { role, text: clipText(m.text, HANDOFF_MAX_MESSAGE_CHARS) };
     if (m.attachments !== undefined && m.attachments.length > 0) {
       entry.attachments = m.attachments.slice();
     }
@@ -418,31 +859,47 @@ export const serializeHandoffWirePayload = (
     ? validMessages.slice(validMessages.length - HANDOFF_MAX_RECENT_MESSAGES)
     : validMessages;
 
+  const sourceConversationId: string = (req.sourceConversationId ?? req.conversationId ?? '').trim();
+  const continuity: JsonObject | undefined = req.continuity === undefined
+    ? undefined : serializeHandoffContinuityPacket(req.continuity);
   const buildObj = (msgs: HandoffRecentMessage[]): JsonObject => {
+    const recentTail: HandoffRecentMessage[] = msgs.length > HANDOFF_WIRE_RECENT_MESSAGES_LIMIT
+      ? msgs.slice(msgs.length - HANDOFF_WIRE_RECENT_MESSAGES_LIMIT)
+      : msgs;
     const obj: JsonObject = {
-      sourceDeviceName: (req.sourceDeviceName ?? '').trim() || fallbackDeviceName,
-      sourceConversationId: (req.sourceConversationId ?? req.conversationId ?? '').trim(),
-      title: (req.title ?? '').trim() || '当前对话',
+      sourceDeviceName: clipText(req.sourceDeviceName ?? '', 64) || fallbackDeviceName,
+      sourceConversationId,
+      host: req.host,
+      title: clipText(req.title ?? '', 160) || '当前对话',
       summary: clipText(req.summary, HANDOFF_MAX_SUMMARY_CHARS),
       messages: msgs.map(serializeHandoffMessage),
+      recentMessages: recentTail.map((msg: HandoffRecentMessage): JsonObject => serializeHandoffMessage({
+        role: msg.role, text: clipText(msg.text, 1000), attachments: msg.attachments,
+      })),
     };
+    if (sourceConversationId.length > 0) obj['conversationId'] = sourceConversationId;
+    const workItemId: string | undefined = trimOptional(req.workItemId);
+    if (workItemId !== undefined) obj['workItemId'] = workItemId;
     if (req.kind === 'return_result' || req.kind === 'continue') {
       obj['kind'] = req.kind;
     }
     if (req.targetDeviceId !== undefined && req.targetDeviceId.trim().length > 0) {
       obj['targetDeviceId'] = req.targetDeviceId.trim();
     }
+    const targetPlatform: string | undefined = trimOptional(req.targetPlatform);
+    if (targetPlatform !== undefined) obj['targetPlatform'] = targetPlatform;
     if (req.targetConversationId !== undefined && req.targetConversationId.trim().length > 0) {
       obj['targetConversationId'] = req.targetConversationId.trim();
     }
     if (req.pendingTask !== undefined && req.pendingTask.trim().length > 0) {
-      obj['pendingTask'] = req.pendingTask.trim();
+      obj['pendingTask'] = clipText(req.pendingTask, HANDOFF_MAX_MESSAGE_CHARS);
     }
+    if (continuity !== undefined) obj['continuity'] = continuity;
     return obj;
   };
 
   let serialized: string = JSON.stringify(buildObj(kept));
-  while (utf8ByteLength(serialized) > HANDOFF_MAX_PAYLOAD_BYTES && kept.length > 0) {
+  while (utf8ByteLength(serialized) > maxBytes && kept.length > 0) {
     kept.shift();
     serialized = JSON.stringify(buildObj(kept));
   }

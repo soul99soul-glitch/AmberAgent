@@ -98,7 +98,7 @@ import { mutateAssistant } from '../platform_impl/AssistantMutation.ets';
 import { DotText } from '../components/ui/DotMatrix.ets';
 import { markWantRoutingReady } from '../entryability/EntryAbility.ets';
 import { ChatProgressiveEdgeBlur } from '../components/chat/ChatProgressiveEdgeBlur.ets';
-import { ChatTopBarOverlay, type TopBarNoticeItem } from '../components/chat/ChatTopBarOverlay.ets';
+import { ChatTopBarOverlay } from '../components/chat/ChatTopBarOverlay.ets';
 import type { BottomDockTab } from '../components/chat/AmberBottomModeBar.ets';
 import {
   loadEpisodeLedger, subscribeEpisodeLedger, startNewEpisode, sealIfIdleTimeoutExceeded,
@@ -244,6 +244,7 @@ import {
   resolveVoiceRemotePendingApproval,
 } from '../platform_impl/voice/VoiceCallHostWiring.ets';
 import {
+  acceptDeviceCheckpointConversation,
   acceptIncomingHandoffConversation,
   applyIncomingReturnResultHandoff,
   refreshPendingCrossDeviceDelegations,
@@ -252,6 +253,13 @@ import {
   trySubmitCloudMacTask,
   type AcceptHandoffConversationResult,
 } from '../platform_impl/CrossDeviceToolsRuntime.ets';
+import {
+  APP_STORAGE_CONTINUITY_EVENT_TICK,
+  getCrossDeviceContinuityRuntime,
+  readPendingConversationContinuity,
+  type TopBarHandoffPreviewSignal,
+  type TopBarWhisperSignal,
+} from '../platform_impl/CrossDeviceContinuityRuntime.ets';
 import type {
   PendingApprovalItem, ApprovalResolveDecision, ApprovalResolveResponse, CloudDialogueAttachmentInput,
   ConversationHandoffItem, UIMessagePartCrossDeviceCard, HandoffRecentMessage,
@@ -259,6 +267,7 @@ import type {
   DeviceCapabilitiesSnapshot, CrossDeviceSseEnvelope, CrossDeviceSseState,
   HandoffOriginPointer, CrossDeviceDeepLinkTarget, CrossDeviceCallReceipt,
   RawPendingApprovalItem, RawConversationHandoffItem,
+  DeviceEvent, PendingConversationContinuity, RawHandoffContinuityPacket, TopBarDynamicSlotModel,
 } from '@amber/chat-domain';
 import {
   canApprovePendingWithBiometrics, needsBiometricForPendingApproval,
@@ -266,7 +275,8 @@ import {
   extractHandoffOriginFromConversation, selectDefaultHandoffTarget,
   humanPlatformLabel,
   normalizePendingApprovalItem, normalizeConversationHandoffItem,
-  normalizeRelayItemMeta,
+  normalizeHandoffContinuityPacket, serializeHandoffContinuityPacket,
+  normalizeRelayItemMeta, resolveTopBarDynamicSlot,
   canRefreshScreenCard, collectProcessScreenshots,
   parseSseDialogueProcess,
   makeApprovalCrossDeviceCard, makeFileCrossDeviceCard, makeHandoffCrossDeviceCard,
@@ -455,11 +465,22 @@ struct ChatPage {
   private crossDevicePollEpoch: number = 0;
   private crossDeviceRefreshOnResume: boolean = false;
   private handoffBusy: boolean = false;
+  private acceptingHandoffPreview: boolean = false;
   private unsubSseEvents: (() => void) | null = null;
   private unsubSseState: (() => void) | null = null;
+  private unsubDeviceEvents: (() => void) | null = null;
+  @StorageProp(APP_STORAGE_CONTINUITY_EVENT_TICK) private continuityEventTick: number = 0;
+  @State private pendingContinuity: PendingConversationContinuity | null = null;
+  @State private continuityStripExpanded: boolean = false;
+  @State private dismissedDynamicSlotKeys: string[] = [];
+  @State private foregroundDewText: string = '';
+  @State private foregroundDewKey: string = '';
+  @State private offscreenArtifactKey: string = '';
+  private offscreenArtifactNodeId: string = '';
+  private lastSeenPasteboardText: string = '';
+  private foregroundDewTimer: number = -1;
   @State private busyCloudCardKey: string = '';
   @State private busyCloudCardAction: string = '';
-  @State dismissedNoticeIds: string[] = [];
   @State episodeHeaderTitle: string = '';
   @State embodimentSheetOpen: boolean = false;
   @State botEditorOpen: boolean = false;
@@ -491,7 +512,13 @@ struct ChatPage {
   // Phase 2:停止生成收口 + 流式 checkpoint
   // 最后一次 raw 快照(onRawFlushSnapshot;checkpoint 投影基)
   // checkpoint 保存 promise 尾(串行化落库,不阻塞 provider chunk 回调)
-  @StorageProp('appBackgrounded') @Watch('syncStreamingFrameRate') private appBackgrounded: boolean = false;
+  @StorageProp('appBackgrounded') @Watch('onAppBackgroundChanged') private appBackgrounded: boolean = false;
+
+  private onAppBackgroundChanged(): void {
+    this.syncStreamingFrameRate();
+    if (this.appBackgrounded) this.clearForegroundDew();
+    else this.probeForegroundDew();
+  }
 
   private syncStreamingFrameRate(): void {
     this.presentation.setAppBackgrounded(this.appBackgrounded);
@@ -508,6 +535,38 @@ struct ChatPage {
       this.syncTopBarMood();
       this.tryAutoStartVoiceCall();
       this.startCrossDevicePolling();
+    }
+  }
+
+  private clearForegroundDew(): void {
+    if (this.foregroundDewTimer !== -1) {
+      clearTimeout(this.foregroundDewTimer);
+      this.foregroundDewTimer = -1;
+    }
+    this.foregroundDewText = '';
+    this.foregroundDewKey = '';
+  }
+
+  private probeForegroundDew(): void {
+    if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+    if (this.composer.inputText.trim().length > 0) return;
+    try {
+      const board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+      if (!board.hasDataSync()) return;
+      const data: pasteboard.PasteData = board.getDataSync();
+      const rawText: string = (data.getPrimaryText() ?? '').trim();
+      if (rawText.length === 0 || rawText.length > 4000) return;
+      if (rawText === this.lastSeenPasteboardText) return;
+      this.lastSeenPasteboardText = rawText;
+      this.clearForegroundDew();
+      this.foregroundDewText = rawText;
+      this.foregroundDewKey = `dew:${Date.now()}`;
+      this.foregroundDewTimer = setTimeout((): void => {
+        this.foregroundDewTimer = -1;
+        if (this.pageAlive) this.clearForegroundDew();
+      }, 18000);
+    } catch (_e) {
+      // 剪贴板不可读或权限受限时静默忽略
     }
   }
 
@@ -578,12 +637,18 @@ struct ChatPage {
       clearTimeout(this.foldRestoreTimer);
       this.foldRestoreTimer = -1;
     }
+    this.clearForegroundDew();
     this.stopCrossDevicePolling();
   }
 
   private startCrossDevicePolling(): void {
     if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
     const sse = getCrossDeviceSseRuntime();
+    if (this.unsubDeviceEvents === null) {
+      this.unsubDeviceEvents = getCrossDeviceContinuityRuntime().subscribe(
+        (ev: DeviceEvent, conn: MacGatewayConnection): void => { this.handleRealtimeDeviceEvent(ev, conn); },
+      );
+    }
     if (this.unsubSseEvents === null) {
       this.unsubSseEvents = sse.subscribe((env: CrossDeviceSseEnvelope): Promise<void> =>
         this.handleCrossDeviceSseEnvelope(env));
@@ -644,6 +709,261 @@ struct ChatPage {
       this.unsubSseState();
       this.unsubSseState = null;
     }
+    if (this.unsubDeviceEvents !== null) {
+      this.unsubDeviceEvents();
+      this.unsubDeviceEvents = null;
+    }
+  }
+
+  private handleRealtimeDeviceEvent(ev: DeviceEvent, conn: MacGatewayConnection): void {
+    if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+    if (ev.type === 'approval.resolved' && ev.payload !== undefined) {
+      const envelope: CrossDeviceSseEnvelope = {
+        eventSeq: ev.seq, eventId: `${ev.seq}`, type: ev.type, occurredAtMs: ev.createdAtMs, payload: ev.payload,
+      };
+      this.handleCrossDeviceSseEnvelope(envelope, conn).catch((): void => {});
+    }
+    if (ev.type === 'approval.pending' || ev.type === 'approval.resolved'
+      || ev.type === 'handoff.created' || ev.type === 'relay.created') {
+      if (this.crossDeviceRefreshInFlight) this.crossDeviceRefreshOnResume = true;
+      else this.refreshCrossDeviceInbox();
+    }
+  }
+
+  private isDeviceControlRunning(): boolean {
+    const live = this.runDetails.liveActivity;
+    return this.presentation.sending && live !== null && live.status === 'running'
+      && (live.toolName === 'device_call' || live.toolName === 'device_screen_snapshot' || live.toolName === 'device_screen_record');
+  }
+
+  private updateOffscreenArtifactState(startIdx: number, endIdx: number): void {
+    const conv: Conversation | null = this.presentation.conversation;
+    const rows: MsgRow[] = this.timeline.rows;
+    if (conv === null || rows.length === 0 || startIdx < 0 || endIdx < 0) {
+      if (this.offscreenArtifactKey.length > 0) {
+        this.offscreenArtifactKey = '';
+        this.offscreenArtifactNodeId = '';
+      }
+      return;
+    }
+    let foundKey: string = '';
+    let foundNodeId: string = '';
+    for (let i: number = rows.length - 1; i >= 0; i--) {
+      const row: MsgRow = rows[i];
+      if (row.message.role !== 'assistant') continue;
+      const listIdx: number = this.timeline.listIndexForRow(i);
+      if (listIdx < 0 || (listIdx >= startIdx && listIdx <= endIdx)) continue;
+      let hasHighValue: boolean = false;
+      for (const part of row.message.parts) {
+        if (part.type === 'document' || part.type === 'mini_app' || part.type === 'image') {
+          hasHighValue = true;
+          break;
+        }
+      }
+      if (!hasHighValue) continue;
+      foundKey = `art:${conv.id}:${row.nodeId}`;
+      foundNodeId = row.nodeId;
+      break;
+    }
+    if (foundKey !== this.offscreenArtifactKey) {
+      this.offscreenArtifactKey = foundKey;
+      this.offscreenArtifactNodeId = foundNodeId;
+    }
+  }
+
+  private pendingSlotApproval(): MsgRow | null {
+    const now: number = Date.now();
+    for (let i: number = this.timeline.rows.length - 1; i >= 0; i--) {
+      const row: MsgRow = this.timeline.rows[i];
+      for (const part of row.message.parts) {
+        if (part.type === 'tool' && part.approvalState.type === 'pending') return row;
+        if (part.type === 'crossDeviceCard' && part.kind === 'approval' && part.status === 'pending') {
+          const expiry: number = readApprovalCardPayload(part).expiresAt;
+          if (expiry <= 0 || now < expiry) return row;
+        }
+      }
+    }
+    return null;
+  }
+
+  private retryableGenerationNode(): string {
+    if (this.presentation.sending || this.presentation.errorMsg.trim().length === 0
+      || this.presentation.currentRunId.length === 0) return '';
+    for (let i: number = this.timeline.rows.length - 1; i >= 0; i--) {
+      const row: MsgRow = this.timeline.rows[i];
+      if ((row.message.role === 'assistant' || row.message.role === 'user')
+        && !row.message.parts.some((part: UIMessagePart): boolean => part.type === 'crossDeviceCard')) return row.nodeId;
+    }
+    return '';
+  }
+
+  private positionDynamicSlotTarget(nodeId: string): boolean {
+    const index: number = this.presentation.conversation?.messageNodes.findIndex(
+      (node: MessageNode): boolean => node.id === nodeId,
+    ) ?? -1;
+    if (index < 0) return false;
+    this.timeline.followMode = 'paused';
+    this.timeline.positionToTargetNode(nodeId, index);
+    return true;
+  }
+
+  private resolveCurrentTopBarDynamicSlot(): TopBarDynamicSlotModel | null {
+    // 读取 continuityEventTick 触发 V1 响应式重算
+    if (this.continuityEventTick < 0 || !this.pageVisible || this.appBackgrounded) return null;
+    const runtime = getCrossDeviceContinuityRuntime();
+    const handoffPreview: TopBarHandoffPreviewSignal | null = runtime.currentHandoffPreviewSignal();
+    const whisper: TopBarWhisperSignal | null = runtime.currentWhisperSignal();
+    const approval: MsgRow | null = this.pendingSlotApproval();
+    const retryTarget: string = this.retryableGenerationNode();
+    const hasForegroundDew: boolean = this.foregroundDewText.length > 0
+      && this.foregroundDewKey.length > 0
+      && this.composer.inputText.trim().length === 0;
+    const dismissedSet: Set<string> = new Set<string>(this.dismissedDynamicSlotKeys);
+    return resolveTopBarDynamicSlot({
+      hasPendingApproval: approval !== null,
+      approvalDismissKey: `approval:${approval?.message.id ?? ''}`,
+      hasDeviceControlRunning: this.isDeviceControlRunning(),
+      emergencyStopDismissKey: `stop:${this.presentation.currentRunId}:${this.runDetails.liveActivity?.toolCallId ?? ''}`,
+      hasRecoverableFailure: retryTarget.length > 0,
+      retryErrorDismissKey: `err:${this.presentation.currentRunId}:${retryTarget}`,
+      hasHandoffReady: handoffPreview !== null,
+      handoffDismissKey: handoffPreview?.id,
+      handoffRemoteRunning: handoffPreview?.remoteRunning === true,
+      hasForegroundDew,
+      foregroundDewDismissKey: this.foregroundDewKey,
+      hasWhisper: whisper !== null,
+      whisperDismissKey: whisper?.id,
+      hasOffscreenArtifact: this.offscreenArtifactKey.length > 0,
+      offscreenArtifactDismissKey: this.offscreenArtifactKey,
+      dismissedKeys: dismissedSet,
+    });
+  }
+
+  private handleDismissDynamicSlot(slot: TopBarDynamicSlotModel): void {
+    if (this.resolveCurrentTopBarDynamicSlot()?.dismissKey !== slot.dismissKey) return;
+    if (slot.dismissKey.length > 0 && this.dismissedDynamicSlotKeys.indexOf(slot.dismissKey) < 0) {
+      this.dismissedDynamicSlotKeys = this.dismissedDynamicSlotKeys.slice(-63).concat([slot.dismissKey]);
+    }
+    if (slot.kind === 'foreground_dew') {
+      this.clearForegroundDew();
+    } else if (slot.kind === 'handoff_ready') {
+      getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(slot.dismissKey);
+    } else if (slot.kind === 'whisper') {
+      getCrossDeviceContinuityRuntime().clearWhisperSignal(slot.dismissKey);
+    } else if (slot.kind === 'retry_error') {
+      this.presentation.errorMsg = '';
+    }
+  }
+
+  private handleTriggerDynamicSlot(slot: TopBarDynamicSlotModel): void {
+    if (this.resolveCurrentTopBarDynamicSlot()?.dismissKey !== slot.dismissKey) return;
+    if (slot.kind === 'approval') {
+      const approval: MsgRow | null = this.pendingSlotApproval();
+      if (approval !== null && !this.positionDynamicSlotTarget(approval.nodeId)) this.scrollToActiveTail();
+      return;
+    }
+    if (slot.kind === 'emergency_stop') {
+      this.presentation.requestStop();
+      promptAction.showToast({ message: '已请求停止本次运行', duration: 1600 });
+      return;
+    }
+    if (slot.kind === 'retry_error') {
+      const nodeId: string = this.retryableGenerationNode();
+      if (nodeId.length > 0) this.presentation.regenerate(nodeId);
+      return;
+    }
+    if (slot.kind === 'foreground_dew') {
+      const text: string = this.foregroundDewText;
+      this.clearForegroundDew();
+      if (text.length > 0) {
+        const cur: string = this.composer.inputText;
+        this.composer.setInputText(cur.trim().length > 0 ? `${cur}\n${text}` : text);
+        promptAction.showToast({ message: '已填入输入框', duration: 1400 });
+      }
+      return;
+    }
+    if (slot.kind === 'offscreen_artifact') {
+      if (!this.positionDynamicSlotTarget(this.offscreenArtifactNodeId)) {
+        this.openArtifactShelfSurface();
+      }
+    }
+  }
+
+  private async handleAcceptHandoffPreview(signal: TopBarHandoffPreviewSignal): Promise<void> {
+    const runtime = getCrossDeviceContinuityRuntime();
+    if (this.acceptingHandoffPreview || !this.pageVisible || this.appBackgrounded
+      || runtime.currentHandoffPreviewSignal()?.id !== signal.id) return;
+    const kv = getChatKvStore();
+    this.acceptingHandoffPreview = true;
+    try {
+      if (signal.kind === 'relay' && signal.relayItem !== undefined) {
+        const relay: AmberRelayItemMeta = signal.relayItem;
+        const card: UIMessagePartCrossDeviceCard = makeFileCrossDeviceCard({
+          cardId: `file-in-${relay.id}`, sourceDeviceId: signal.sourceDeviceId, sourceDeviceName: signal.sourceDeviceName,
+          title: signal.title, status: 'done', createdAt: signal.createdAtMs,
+          name: relay.filename ?? signal.title, mimeType: relay.mimeType, sizeBytes: relay.byteSize,
+          relayId: relay.id, direction: 'in',
+        });
+        await this.handleCrossDeviceCardAction({ type: 'open_file', card });
+        return;
+      }
+      const assistantId: string | undefined = this.presentation.conversation?.assistantId;
+      let res: AcceptHandoffConversationResult;
+      if (signal.kind === 'handoff' && signal.handoffItem !== undefined) {
+        res = await acceptIncomingHandoffConversation(signal.handoffItem, kv, assistantId);
+      } else if (signal.kind === 'checkpoint' && signal.checkpoint !== undefined) {
+        res = await acceptDeviceCheckpointConversation(signal.checkpoint, kv, assistantId);
+      } else {
+        return;
+      }
+      if (res.ok || res.expired === true) runtime.clearHandoffPreviewSignal(signal.id);
+      if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
+      if (!res.ok || res.conversationId === undefined) {
+        promptAction.showToast({ message: '这条接续已过期或不可用', duration: 1800 });
+        return;
+      }
+      this.composer.flushInputDraft();
+      await router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: res.conversationId } });
+    } catch (_e) {
+      if (this.pageAlive && this.pageVisible) promptAction.showToast({ message: '跨端操作失败，请重试', duration: 1800 });
+    } finally {
+      this.acceptingHandoffPreview = false;
+    }
+  }
+
+  private handlePeekHandoffSource(signal: TopBarHandoffPreviewSignal): void {
+    const conv: Conversation | null = this.presentation.conversation;
+    if (conv === null || signal.sourceDeviceId.trim().length === 0) return;
+    requestRemoteScreenPeek(signal.sourceDeviceId, getChatKvStore(), {
+      saveToFile: true,
+      conversationId: conv.id,
+      decodePixelMap: false,
+    }).then((res: RemoteScreenPeekResult): void => {
+      if (!this.pageAlive) return;
+      if (res.status !== 'ok' && res.status !== 'unsupported') {
+        promptAction.showToast({ message: res.message, duration: 2000 });
+      }
+    }).catch((): void => {});
+  }
+
+  private handleActOnWhisper(signal: TopBarWhisperSignal): void {
+    const runtime = getCrossDeviceContinuityRuntime();
+    if (runtime.currentWhisperSignal()?.id !== signal.id) return;
+    runtime.clearWhisperSignal(signal.id);
+    const prompt: string = signal.suggestedPrompt?.trim() ?? '';
+    if (signal.conversationId !== undefined && signal.conversationId.length > 0
+      && signal.conversationId !== (this.presentation.conversation?.id ?? '')) {
+      this.composer.flushInputDraft();
+      router.replaceUrl({
+        url: 'pages/ChatPage', params: { conversationId: signal.conversationId, initialDraftText: prompt },
+      }).catch((): void => {});
+      return;
+    }
+    if (prompt.length > 0) {
+      const draft: string = this.composer.inputText;
+      this.composer.setInputText(draft.trim().length > 0 ? `${draft}\n${prompt}` : prompt);
+      promptAction.showToast({ message: '已填入输入框，发送即可整理', duration: 1600 });
+    }
   }
 
   private onCrossDeviceDeepLinkChanged(): void {
@@ -666,7 +986,7 @@ struct ChatPage {
     }
   }
 
-  private async handleCrossDeviceSseEnvelope(env: CrossDeviceSseEnvelope): Promise<void> {
+  private async handleCrossDeviceSseEnvelope(env: CrossDeviceSseEnvelope, source?: MacGatewayConnection): Promise<void> {
     if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
     const conv: Conversation | null = this.presentation.conversation;
     const kv = getChatKvStore();
@@ -689,7 +1009,8 @@ struct ChatPage {
     if (conv === null) return;
     const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
     const cloud: MacGatewayConnection | null = cfg.cloud;
-    if (cloud === null) return;
+    if (cloud === null || (source !== undefined && !sameGatewaySlotPairing(cloud, source))
+      || !this.pageAlive || !this.pageVisible || this.appBackgrounded || this.presentation.conversation?.id !== conv.id) return;
 
     if (env.type === 'approval.created') {
       const item: PendingApprovalItem | null = normalizePendingApprovalItem(
@@ -753,6 +1074,7 @@ struct ChatPage {
         await applyIncomingReturnResultHandoff(item, kv);
         return;
       }
+      getCrossDeviceContinuityRuntime().recordIncomingHandoff(item);
       const msgList: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
       const card: UIMessagePartCrossDeviceCard = makeHandoffCrossDeviceCard({
         cardId: `handoff-in-${item.id}`,
@@ -772,6 +1094,7 @@ struct ChatPage {
         gatewayId: cloud.gatewayId,
         pairedDeviceId: cloud.deviceId,
         messagesJson: msgList.length > 0 ? JSON.stringify(msgList) : '',
+        continuity: item.continuity === undefined ? undefined : serializeHandoffContinuityPacket(item.continuity),
       });
       await this.upsertCrossDeviceCards(conv, [card], ['cloud-gateway']);
       return;
@@ -929,12 +1252,14 @@ struct ChatPage {
 
       let unappliedHandoff: boolean = false;
       for (let i: number = 0; i < res.handoffs.length; i++) {
+        if (!current()) return;
         const h: ConversationHandoffItem = res.handoffs[i];
         if (h.kind === 'return_result') {
           const handled = await applyIncomingReturnResultHandoff(h, kv).catch((): boolean => false);
           if (!handled) unappliedHandoff = true;
           continue;
         }
+        getCrossDeviceContinuityRuntime().recordIncomingHandoff(h);
         const msgList: HandoffRecentMessage[] = h.messages.length > 0 ? h.messages : h.recentMessages;
         cards.push(makeHandoffCrossDeviceCard({
           cardId: `handoff-in-${h.id}`,
@@ -954,6 +1279,7 @@ struct ChatPage {
           gatewayId: h.gatewayId ?? '',
           pairedDeviceId: h.pairedDeviceId ?? '',
           messagesJson: msgList.length > 0 ? JSON.stringify(msgList) : '',
+          continuity: h.continuity === undefined ? undefined : serializeHandoffContinuityPacket(h.continuity),
         }));
         modelIds.push('cloud-gateway');
       }
@@ -1325,6 +1651,7 @@ struct ChatPage {
           messages: parsedMsgs,
           recentMessages: parsedMsgs,
           pendingTask: hp.pendingTask || undefined,
+          continuity: normalizeHandoffContinuityPacket(hp.continuity as RawHandoffContinuityPacket | undefined),
           sourceDeviceId: card.sourceDeviceId,
           sourceDeviceName: card.sourceDeviceName || '其他设备',
           sourcePlatform: 'unknown',
@@ -1335,6 +1662,7 @@ struct ChatPage {
           pairedDeviceId: hp.pairedDeviceId || undefined,
         };
         if (action.type === 'dismiss_handoff') {
+          getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`ho:${handoffItem.id}`);
           await this.updatePersistedCardStatus(conversation, card, 'expired');
           dismissIncomingHandoff(handoffItem, kv).catch((): void => {});
           return;
@@ -1350,6 +1678,7 @@ struct ChatPage {
           promptAction.showToast({ message: '这条接力已结束，请从来源设备重新发起。', duration: 2200 });
           return;
         }
+        getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`ho:${handoffItem.id}`);
         if (!this.pageAlive || !this.pageVisible || this.appBackgrounded) return;
         await this.updatePersistedCardStatus(conversation, card, 'done');
         this.composer.flushInputDraft();
@@ -1456,6 +1785,7 @@ struct ChatPage {
     this.clearComposerSuggestions();
     AppStorage.setOrCreate<string>('activeArtifactInteraction', '');
     this.pageVisible = false;
+    this.clearForegroundDew();
     this.stopCrossDevicePolling();
     setVoiceCallPageVisible(this.voiceCall, false);
     this.syncMacTaskPolling();
@@ -2396,6 +2726,12 @@ struct ChatPage {
             }
           }
           this.presentation.conversation = full;
+          const loadedConvId: string = full.id;
+          readPendingConversationContinuity(loadedConvId, getChatKvStore()).then((rec: PendingConversationContinuity | null): void => {
+            if (this.pageAlive && this.presentation.conversation?.id === loadedConvId) {
+              this.pendingContinuity = rec;
+            }
+          }).catch((): void => {});
           this.tryAutoStartVoiceCall();
           this.smartUi.reconcileSmartUiSources(full);
           if (this.isShowingStageArtifactShelf() && !this.artifacts.artifactShelfOpen) {
@@ -2443,6 +2779,15 @@ struct ChatPage {
               && manual.output.length === 0 && manual.approvalState.type === 'auto') this.presentation.resumeToolLoop(full);
           }
           this.composer.drainPendingQueue();
+          const draftText: string = params?.['initialDraftText'] ?? '';
+          if (draftText.length > 0) {
+            const draftId: string = full.id;
+            const saved: string | null = await getChatKvStore().get(`chat_input_draft/${draftId}`).catch((): null => null);
+            if (this.pageAlive && this.presentation.conversation?.id === draftId) {
+              const current: string = this.composer.inputText || saved || '';
+              this.composer.setInputText(current.trim().length > 0 ? `${current}\n${draftText}` : draftText);
+            }
+          }
           const existingInitialText: string = params ? (params['initialText'] ?? '') : '';
           const existingSendMode: string = params ? (params['sendMode'] ?? 'send') : 'send';
           if (existingInitialText.length > 0 && this.pageAlive) {
@@ -2827,7 +3172,6 @@ struct ChatPage {
     const hasBlocked: boolean = this.presentation.errorMsg.trim().length > 0 || this.consecutiveErrorCount() >= 4 ||
       (this.cloudDialogue.isActiveMode() && owner.length > 0 && this.cloudDialogue.tasks.some((task): boolean =>
         (task.status === 'failed' || task.status === 'blocked') &&
-        this.dismissedNoticeIds.indexOf(`cloud:${task.workItemId}`) < 0 &&
         this.cloudDialogue.conversationIdForTask(task.workItemId, task.topicId) === owner));
     const awaiting: boolean = this.pendingApprovalCount() > 0;
     const running: boolean = this.hasCurrentTurnActivity();
@@ -2844,43 +3188,6 @@ struct ChatPage {
         this.syncTopBarMood();
       }, Math.max(50, res.recheckAfterMs));
     }
-  }
-
-  private buildTopBarNotices(): TopBarNoticeItem[] {
-    const notices: TopBarNoticeItem[] = [];
-    const currentId: string = this.presentation.conversation?.id ?? '';
-    for (const task of this.cloudDialogue.tasks) {
-      const nid: string = `cloud:${task.workItemId}`;
-      if (this.dismissedNoticeIds.indexOf(nid) >= 0) continue;
-      const ownerId: string = this.cloudDialogue.conversationIdForTask(task.workItemId, task.topicId);
-      if (task.status === 'failed') {
-        notices.push({
-          id: nid, kind: 'failed',
-          title: task.title.length > 0 ? task.title : '云端任务失败',
-          subtitle: task.progressText.length > 0 ? task.progressText : '点击查看详情',
-          conversationId: ownerId,
-        });
-      } else if (task.status === 'completed' && ownerId.length > 0 && ownerId !== currentId) {
-        notices.push({
-          id: nid, kind: 'completed',
-          title: task.title.length > 0 ? task.title : '云端任务已完成',
-          subtitle: '来自其他对话',
-          conversationId: ownerId,
-        });
-      }
-    }
-    for (const id of this.presentation.runningConversationIds) {
-      if (id === currentId) continue;
-      const nid: string = `run:${id}`;
-      if (this.dismissedNoticeIds.indexOf(nid) >= 0) continue;
-      notices.push({
-        id: nid, kind: 'running',
-        title: '后台对话正在生成',
-        subtitle: '轻点切过去查看',
-        conversationId: id,
-      });
-    }
-    return notices;
   }
 
   private shouldPollMacTasks(): boolean {
@@ -2950,23 +3257,6 @@ struct ChatPage {
     animateTo({ duration: reduced ? 140 : 240, curve: Curve.FastOutSlowIn }, (): void => {
       this.bottomDockTab = tab;
     });
-  }
-
-  private openTopBarNotice(notice: TopBarNoticeItem): void {
-    const currentId: string = this.presentation.conversation?.id ?? '';
-    if (notice.conversationId.length > 0 && notice.conversationId !== currentId) {
-      router.replaceUrl({ url: 'pages/ChatPage', params: { conversationId: notice.conversationId } });
-      return;
-    }
-    this.selectBottomDockTab('tasks');
-  }
-
-  private clearTopBarNotices(): void {
-    const next: string[] = this.dismissedNoticeIds.slice();
-    for (const n of this.buildTopBarNotices()) {
-      if (next.indexOf(n.id) < 0) next.push(n.id);
-    }
-    this.dismissedNoticeIds = next;
   }
 
   private bindEpisodeLedger(convId: string): void {
@@ -3695,6 +3985,9 @@ struct ChatPage {
                 onCrossDeviceCardAction: (action: CrossDeviceCardAction): void => {
                   this.handleCrossDeviceCardAction(action).catch((): void => {});
                 },
+                onVisibleRangeChanged: (start: number, end: number): void => {
+                  this.updateOffscreenArtifactState(start, end);
+                },
               })
             }
             .width('100%')
@@ -3743,25 +4036,59 @@ struct ChatPage {
 
             // 底部悬浮胶囊输入栏 + 原位双态底栏（宽屏跟随对话列宽且永不隐藏输入框）
             Column() {
-              // §1.3 接力续聊会话：展示「来自 {sourceDeviceName}」与「把结果带回 {sourceDeviceName}」
-              if (this.activeHandoffOrigin() !== null) {
-                Row({ space: 8 }) {
-                  Icon({ name: 'share', iconSize: 14, color: this.accentColorStore })
-                  Text(`来自 ${this.activeHandoffOrigin()?.sourceDeviceName ?? '原设备'}`)
-                    .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
-                    .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(this.handoffOriginReturnBusy ? '带回中…' : `把结果带回 ${this.activeHandoffOrigin()?.sourceDeviceName ?? '原设备'}`)
-                    .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
-                    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                    .borderRadius(999).backgroundColor(this.accentColorStore)
-                    .opacity(this.handoffOriginReturnBusy ? 0.65 : 1)
-                    .onClick((): void => { this.handleReturnHandoffResult(); })
+              // Plan A Phase 1 + §1.3：跨端接续紧凑可折叠来源条（已从 <设备> 接续 · <主题>）与「把结果带回」
+              if (this.activeHandoffOrigin() !== null || this.pendingContinuity !== null) {
+                Column({ space: 6 }) {
+                  Row({ space: 8 }) {
+                    Icon({ name: 'share', iconSize: 14, color: this.accentColorStore })
+                    Text(this.pendingContinuity !== null
+                      ? `已从 ${this.pendingContinuity.sourceDeviceName} 接续 · ${this.pendingContinuity.topicTitle}`
+                      : `已从 ${this.activeHandoffOrigin()?.sourceDeviceName ?? '原设备'} 接续`)
+                      .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
+                      .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (this.pendingContinuity !== null) {
+                      Icon({
+                        name: this.continuityStripExpanded ? 'chevron_down' : 'chevron_right',
+                        iconSize: 13,
+                        color: INK3,
+                      })
+                    }
+                    if (this.activeHandoffOrigin() !== null) {
+                      Text(this.handoffOriginReturnBusy ? '带回中…' : `把结果带回 ${this.activeHandoffOrigin()?.sourceDeviceName ?? '原设备'}`)
+                        .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
+                        .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                        .borderRadius(999).backgroundColor(this.accentColorStore)
+                        .opacity(this.handoffOriginReturnBusy ? 0.65 : 1)
+                        .onClick((): void => { this.handleReturnHandoffResult(); })
+                    }
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+                  .onClick((): void => {
+                    if (this.pendingContinuity !== null) {
+                      this.continuityStripExpanded = !this.continuityStripExpanded;
+                    }
+                  })
+
+                  if (this.continuityStripExpanded && this.pendingContinuity !== null) {
+                    Column({ space: 4 }) {
+                      Text(this.pendingContinuity.continuity?.whatJustHappened || this.pendingContinuity.summary)
+                        .fontSize(12).fontFamily(FONT_SANS).fontColor(INK2).lineHeight(17)
+                        .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+                      if ((this.pendingContinuity.continuity?.openLoops.length ?? 0) > 0) {
+                        Text(`未闭环：${this.pendingContinuity.continuity?.openLoops.join('；') ?? ''}`)
+                          .fontSize(11.5).fontFamily(FONT_SANS).fontColor(INK3)
+                          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+                      }
+                    }
+                    .width('100%')
+                    .padding({ top: 4 })
+                  }
                 }
                 .width('100%')
                 .padding({ left: 14, right: 12, top: 8, bottom: 8 })
                 .margin({ left: 14, right: 14, bottom: 6 })
                 .borderRadius(14).backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
-                .alignItems(VerticalAlign.Center)
               }
 
               // §3.4 D4：纯 Mac 存量用户对话页「升级到 Amber 云端」迁移提示
@@ -3858,9 +4185,11 @@ struct ChatPage {
             active: true,
           })
 
-          // 上层 overlay 居中悬垂岛 + 永远可见的左上 ☰ + 右上 ▤
+          // 上层 overlay 居中悬垂岛 + 左侧工作台圆钮 + 右上角 40vp 统一液态玻璃动态位（空闲 0vp 留空）
           ChatTopBarOverlay({
             compactHeader: this.shellLayout().compactHeader,
+            pageVisible: this.pageVisible,
+            viewportWidth: this.windowWidthVp,
             readingWidth: this.shellLayout().tier === 'compact' ? 0 : this.shellLayout().readingWidth,
             conversationOffsetX: conversationOffsetX(this.shellLayout(), this.isInlineStageOpen()),
             stageInlineOpen: this.isInlineStageOpen(),
@@ -3877,12 +4206,13 @@ struct ChatPage {
             activityLabel: this.cloudDialogue.isActiveMode() ? this.cloudDialogue.activeProgressText : '',
             agentSoulDisplayName: this.agentSoulDisplayName,
             agentSoulIsDefault: this.agentSoulIsDefault,
-            artifactCount: this.countTimelineArtifacts(),
-            notices: this.buildTopBarNotices(),
             hasUnreadOtherBots: this.hasUnreadOtherBots(),
             activeSpecialistBot: this.activeSpecialistBot(),
             botSlotCount: this.botSlotCount(),
             activeBotSlotIndex: this.activeBotSlotIndex(),
+            dynamicSlot: this.resolveCurrentTopBarDynamicSlot(),
+            handoffPreview: this.continuityEventTick >= 0 ? getCrossDeviceContinuityRuntime().currentHandoffPreviewSignal() : null,
+            whisperSignal: this.continuityEventTick >= 0 ? getCrossDeviceContinuityRuntime().currentWhisperSignal() : null,
             onOpenDrawer: (): void => { this.openConversationDrawer(); },
             onOpenPersona: (): void => { this.openPersonaSurface(); },
             onSwipeBot: (delta: number): void => { this.switchToBotSlot(delta); },
@@ -3899,8 +4229,13 @@ struct ChatPage {
             onNewChat: (): void => { this.newChat(); },
             onExportChat: (): void => { this.messageActions.exportSheetOpen = true; },
             onHandoffChat: (): void => { this.handleHandoffCurrentConversation(); },
-            onOpenNotice: (notice: TopBarNoticeItem): void => { this.openTopBarNotice(notice); },
-            onClearNotices: (): void => { this.clearTopBarNotices(); },
+            onTriggerDynamicSlot: (slot: TopBarDynamicSlotModel): void => { this.handleTriggerDynamicSlot(slot); },
+            onDismissDynamicSlot: (slot: TopBarDynamicSlotModel): void => { this.handleDismissDynamicSlot(slot); },
+            onAcceptHandoffPreview: (signal: TopBarHandoffPreviewSignal): void => {
+              this.handleAcceptHandoffPreview(signal).catch((): void => {});
+            },
+            onPeekHandoffSource: (signal: TopBarHandoffPreviewSignal): void => { this.handlePeekHandoffSource(signal); },
+            onActOnWhisper: (signal: TopBarWhisperSignal): void => { this.handleActOnWhisper(signal); },
           })
 
           // 右侧统一联动舞台宿主（inline 并排 / overlay 浮层）+ 琥珀缝指示器

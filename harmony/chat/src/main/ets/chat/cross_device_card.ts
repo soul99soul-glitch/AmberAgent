@@ -127,6 +127,7 @@ export interface HandoffCardPayload {
   gatewayId: string;
   pairedDeviceId: string;
   messagesJson: string;
+  continuity?: JsonObject;
   expiresAt: number;
 }
 
@@ -412,6 +413,7 @@ export interface HandoffCardInput {
   gatewayId?: string;
   pairedDeviceId?: string;
   messagesJson?: string;
+  continuity?: JsonObject;
   expiresAt?: number;
 }
 
@@ -440,6 +442,7 @@ export const makeHandoffCrossDeviceCard = (input: HandoffCardInput): UIMessagePa
     payload['pairedDeviceId'] = input.pairedDeviceId;
   }
   if (input.expiresAt !== undefined) payload['expiresAt'] = input.expiresAt;
+  if (input.continuity !== undefined) payload['continuity'] = input.continuity;
   if (input.messagesJson !== undefined && input.messagesJson.length > 0) {
     payload['messagesJson'] = input.messagesJson;
   }
@@ -775,6 +778,7 @@ export const readApprovalCardPayload = (card: UIMessagePartCrossDeviceCard): App
 
 export const readHandoffCardPayload = (card: UIMessagePartCrossDeviceCard): HandoffCardPayload => {
   const dirRaw: string = readStr(card.payload, 'direction', 'in');
+  const continuity: JsonValue | undefined = card.payload['continuity'];
   return {
     handoffId: readStr(card.payload, 'handoffId', card.cardId),
     direction: dirRaw === 'out' ? 'out' : 'in',
@@ -788,7 +792,8 @@ export const readHandoffCardPayload = (card: UIMessagePartCrossDeviceCard): Hand
     gatewayId: readStr(card.payload, 'gatewayId', ''),
     pairedDeviceId: readStr(card.payload, 'pairedDeviceId', ''),
     messagesJson: readStr(card.payload, 'messagesJson', ''),
-  expiresAt: readNum(card.payload, 'expiresAt', card.createdAt + 15 * 60 * 1000),
+    continuity: isObj(continuity) ? continuity : undefined,
+    expiresAt: readNum(card.payload, 'expiresAt', card.createdAt + 15 * 60 * 1000),
   };
 };
 

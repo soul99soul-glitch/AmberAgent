@@ -32,7 +32,10 @@ import type {
   OrchestrationFinalResult,
   OrchestrationStep,
   DeviceCapabilitiesSnapshot,
+  DeviceSessionCheckpoint,
   DualSlotGatewayConfig,
+  HandoffActiveTaskStatus,
+  HandoffContinuityPacket,
   HandoffKind,
   HandoffMessageAttachment,
   HandoffOriginPointer,
@@ -49,6 +52,7 @@ import {
   buildHandoffContinuationConversation,
   buildHandoffCreateRequestFromMessages,
   buildReturnResultCrossDeviceCard,
+  checkpointToConversationHandoffItem,
   latestHandoffResult, buildReturnResultHandoffRequest,
   createCrossDeviceTools,
   extractHandoffOriginFromConversation,
@@ -80,6 +84,10 @@ import {
   setActiveDialogueHost,
   type MacGatewayConnection,
 } from './MacGatewayClient.ets';
+import {
+  buildContinuityPacketForConversation,
+  savePendingConversationContinuity,
+} from './CrossDeviceContinuityRuntime.ets';
 import {
   canAcceptIncomingHandoff,
   dismissIncomingHandoff,
@@ -613,7 +621,7 @@ export const sendStoredConversationHandoff = async (
             targetDeviceId: resolvedTargetDeviceId,
             ttlSeconds: 900,
           });
-          uploaded.push({ relayId: meta.id, mimeType: meta.mimeType, name: meta.filename ?? name });
+          uploaded.push({ relayId: meta.id, mimeType: meta.mimeType, name: meta.filename ?? name, partIndex: j });
         } catch (_e) {
           // 单个附件上传失败不阻断文本接力
         }
@@ -621,6 +629,20 @@ export const sendStoredConversationHandoff = async (
       if (uploaded.length > 0) attachmentsByMessageId[m.id] = uploaded;
     }
   }
+  const run = resolveConversationRunService().snapshot(conv.id);
+  const taskStatus: HandoffActiveTaskStatus = run?.awaitingTools === true ? 'waiting_approval'
+    : (run?.sending === true ? 'running' : 'idle');
+  const continuity: HandoffContinuityPacket | undefined = kind === 'return_result'
+    ? undefined
+    : await buildContinuityPacketForConversation(
+      conv,
+      kv,
+      'explicit_handoff',
+      pendingTask,
+      attachmentsByMessageId,
+      taskStatus,
+      run?.liveActivity?.title,
+    ).catch((): undefined => undefined);
   const req: ConversationHandoffCreateRequest = kind === 'return_result' && origin !== null
     ? buildReturnResultHandoffRequest(
       origin,
@@ -645,6 +667,7 @@ export const sendStoredConversationHandoff = async (
         sourceDeviceName: localHarmonyDeviceName(),
         pendingTask,
         attachmentsByMessageId,
+        continuity,
       },
     );
   return sendConversationHandoff(req, kv, conn ?? undefined);
@@ -678,10 +701,39 @@ export const acceptIncomingHandoffConversation = async (
     assistantId,
     attachments,
   );
+  await savePendingConversationContinuity(newConv.id, item, kv);
   await resolveChatRepository().save(newConv);
   await setActiveDialogueHost('local', kv);
   // 本地会话写入成功后再删除云端接力项，防止中途退出丢单
   await dismissIncomingHandoff(item, kv);
+  return { ok: true, conversationId: newConv.id };
+};
+
+/**
+ * Plan A Phase 1：从其他设备的被动活跃快照（DeviceSessionCheckpoint）一键接续为本地会话，
+ * 并写入一次性 <cross-device-continuity> 待注入上下文。
+ */
+export const acceptDeviceCheckpointConversation = async (
+  cp: DeviceSessionCheckpoint,
+  kv: KeyValueStore,
+  assistantId?: string,
+): Promise<AcceptHandoffConversationResult> => {
+  const now: number = Date.now();
+  const expiry: number = cp.localExpiresAtMs ?? cp.expiresAtMs;
+  const conn: MacGatewayConnection | null = (await loadDualSlotGateways(kv)).cloud;
+  if (now >= expiry || conn === null || cp.gatewayId !== conn.gatewayId || cp.pairedDeviceId !== conn.deviceId) {
+    return { ok: false, expired: true };
+  }
+  const item: ConversationHandoffItem = checkpointToConversationHandoffItem(cp);
+  const newConvId: string = newId();
+  const newConv: Conversation = buildHandoffContinuationConversation(
+    item,
+    newConvId,
+    assistantId,
+  );
+  await savePendingConversationContinuity(newConv.id, item, kv);
+  await resolveChatRepository().save(newConv);
+  await setActiveDialogueHost('local', kv);
   return { ok: true, conversationId: newConv.id };
 };
 

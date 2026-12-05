@@ -1971,7 +1971,13 @@ export type {
 } from './chat/personal_todo_sync.ts';
 
 export {
-  HANDOFF_MAX_RECENT_MESSAGES, HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_MESSAGE_CHARS, HANDOFF_MAX_PAYLOAD_BYTES,
+  HANDOFF_MAX_RECENT_MESSAGES, HANDOFF_WIRE_RECENT_MESSAGES_LIMIT,
+  HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_MESSAGE_CHARS, HANDOFF_MAX_PAYLOAD_BYTES,
+  HANDOFF_CONTINUITY_WHAT_MAX_CHARS, HANDOFF_CONTINUITY_MAX_TOOLS,
+  HANDOFF_CONTINUITY_MAX_ARTIFACTS, HANDOFF_CONTINUITY_MAX_MEMORIES,
+  HANDOFF_CONTINUITY_MAX_OPEN_LOOPS, HANDOFF_CONTINUITY_PROMPT_MAX_CHARS,
+  normalizeHandoffContinuityPacket, serializeHandoffContinuityPacket,
+  buildHandoffContinuityPacket, formatCrossDeviceContinuityBlock,
   normalizeHandoffRecentMessages, normalizeConversationHandoffItem, normalizeConversationHandoffListResponse,
   validateHandoffCreateRequest, buildHandoffCreateRequestFromMessages, serializeHandoffWirePayload,
   pickLatestIncomingHandoff, buildHandoffContinuationDraft, buildHandoffContinuationConversation,
@@ -1980,12 +1986,36 @@ export {
 } from './chat/conversation_handoff.ts';
 export type {
   HandoffHost, HandoffKind, HandoffOriginPointer,
+  HandoffContinuityMode, HandoffActiveTaskStatus,
+  HandoffToolSummary, HandoffArtifactRef, HandoffContinuityPacket,
+  RawHandoffToolSummary, RawHandoffArtifactRef, RawHandoffContinuityPacket,
+  BuildContinuityPacketOptions,
   HandoffMessageAttachment, HandoffRecentMessage, HandoffBuildOptions,
   ConversationHandoffCreateRequest, ConversationHandoffItem,
   ConversationHandoffListResponse, ConversationHandoffDeleteResponse,
   RawHandoffMessageAttachment, RawHandoffRecentMessage, RawConversationHandoffItem,
   RawConversationHandoffListResponse, RawConversationHandoffDeleteResponse,
 } from './chat/conversation_handoff.ts';
+
+// ===== Plan A Phase 1: Device Real-time Continuity & Top Bar 7-State Dynamic Slot =====
+export {
+  DEVICE_EVENTS_DEFAULT_WAIT_SECONDS, DEVICE_EVENTS_MAX_WAIT_SECONDS,
+  DEVICE_CHECKPOINT_MAX_RECENT_MESSAGES, DEVICE_CHECKPOINT_TTL_MS, DEVICE_CHECKPOINT_FRESH_WINDOW_MS,
+  normalizeDeviceEvent, normalizeDeviceEventsResponse,
+  normalizeDeviceSessionCheckpoint, normalizeDeviceCheckpointsResponse,
+  buildDeviceSessionCheckpointRequest, serializeDeviceSessionCheckpointRequest,
+  deviceCheckpointFreshUntil, pickLatestFreshCheckpoint, checkpointToConversationHandoffItem,
+} from './chat/device_continuity.ts';
+export type {
+  DeviceEventType, DeviceEvent, RawDeviceEvent, DeviceEventsResponse, RawDeviceEventsResponse,
+  DeviceSessionCheckpoint, RawDeviceSessionCheckpoint, DeviceSessionCheckpointUpsertRequest,
+  DeviceCheckpointsResponse, RawDeviceCheckpointsResponse, PendingConversationContinuity,
+} from './chat/device_continuity.ts';
+
+export { resolveTopBarDynamicSlot } from './chat/top_bar_dynamic_slot.ts';
+export type {
+  TopBarDynamicSlotKind, TopBarDynamicTintRole, TopBarDynamicSlotInput, TopBarDynamicSlotModel,
+} from './chat/top_bar_dynamic_slot.ts';
 
 // ===== Cross-Device Unified Contract (2026-12-03 P0 + 2026-12-04 Phase 2) =====
 export {
