@@ -28,6 +28,8 @@ import type {
   CrossDeviceScreenRecordOutcome,
   CrossDeviceScreenSnapshotOutcome,
   CrossDeviceSendFileOutcome,
+  CrossDeviceSendToDeviceInput,
+  CrossDeviceSendToDeviceOutcome,
   CrossDeviceToolPort,
   DeviceCallScreenshot,
   OrchestrationFinalResult,
@@ -43,6 +45,7 @@ import type {
   HandoffRecentMessage,
   JsonObject,
   KeyValueStore,
+  PendingRoundtripReply,
   UIMessage,
   UIMessagePart,
   PosixWorkspaceManager,
@@ -51,13 +54,16 @@ import {
   AMBER_RELAY_MAX_BYTES,
   LAN_MAX_FILE_BYTES,
   buildHandoffCreateRequestFromMessages,
+  buildIncomingRoundtripUserMessage,
   buildRemoteResultAssistantMessage,
   checkpointToConversationHandoffItem,
   buildReturnResultHandoffRequest,
+  conversationHasPendingTools,
   createCrossDeviceTools,
   extractHandoffOriginFromConversation,
   extractMessagesAfterHandoffOrigin,
   findOnlineCloudMacDevice,
+  isProcessScreenshot,
   isScreenCaptureTool,
   makeCheckpointContinuityId,
   makeConversation,
@@ -73,13 +79,16 @@ import {
   readDeviceCallScreenshot,
   readOrchestrationCardPayload,
   serializeHandoffContinuityPacket,
+  splitRoundtripReplyMessages,
   toMessageNode,
+  toText,
   upsertOrchestrationStep,
   upsertCrossDeviceCardInConversation,
   currentMessages,
   isUpfrontCloudAcknowledgement,
   newId,
   normalizeCloudDialogueReceipt,
+  normalizeRoundtripId,
   normalizeWorkspacePath,
   sortCloudDialogueEventsAscending,
   sameGatewaySlotPairing,
@@ -97,9 +106,17 @@ import {
   buildContinuityPacketForConversation,
   getActiveChatConversationId,
   getCrossDeviceContinuityRuntime,
+  getPendingRoundtripReply,
+  markContinuityAutoGreeted,
+  readPendingRoundtripReplies,
+  registerCrossDeviceRoundtripTerminalHandler,
   registerIncomingHandoffHandlers,
+  registerPendingRoundtripRecoveryHandler,
   savePendingConversationContinuity,
   selectHandoffConversationIfEmpty,
+  updatePendingRoundtripReply,
+  upsertPendingRoundtripReply,
+  type CrossDeviceRoundtripTerminalPayload,
 } from './CrossDeviceContinuityRuntime.ets';
 import { hydrateMainConversationId } from './SpecialistBotRuntime.ets';
 import { KeyedAsyncMutex } from './AtomicJsonFile.ets';
@@ -1011,8 +1028,366 @@ export const continueHandoffInConversation = async (
   });
 };
 
+const ROUNDTRIP_RETURN_RETRY_DELAYS_MS: ReadonlyArray<number> = [2000, 6000, 15000];
+let roundtripRecoveryInFlight: boolean = false;
+
+const clipPlainText = (raw: string, maxChars: number): string => {
+  const clean: string = raw.trim();
+  if (clean.length <= maxChars) return clean;
+  const end: number = maxChars - 1;
+  const lastUnit: number = clean.charCodeAt(end - 1);
+  return `${clean.substring(0, lastUnit >= 0xd800 && lastUnit <= 0xdbff ? end - 1 : end).trimEnd()}…`;
+};
+
+const sanitizeShortHumanReason = (raw?: string): string => {
+  const clean: string = (raw ?? '').replace(/\s+/g, ' ').trim();
+  if (clean.length === 0) return '';
+  if (/^(?:[a-z0-9_.:-]+|HTTP\s+\d+)$/i.test(clean)) return '';
+  return clipPlainText(clean, 60);
+};
+
+const uploadRoundtripAttachmentsBestEffort = async (
+  paths: ReadonlyArray<string>,
+  conn: MacGatewayConnection,
+  targetDeviceId?: string,
+): Promise<HandoffMessageAttachment[]> => {
+  const out: HandoffMessageAttachment[] = [];
+  if (paths.length === 0) return out;
+  const client: MacGatewayClient = MacGatewayClient.of(conn);
+  for (let i: number = 0; i < paths.length && out.length < 4; i++) {
+    const rawPath: string = paths[i].trim();
+    if (rawPath.length === 0) continue;
+    try {
+      const uri: string = rawPath.startsWith('file://') ? rawPath : `file://${rawPath}`;
+      const bytes: Uint8Array = readUriBytes(uri);
+      if (bytes.byteLength === 0 || bytes.byteLength > AMBER_RELAY_MAX_BYTES) continue;
+      const name: string = basenameOf(rawPath) || 'file.bin';
+      const mimeType: string = mimeByName(name) || 'application/octet-stream';
+      const dataBase64: string = await new util.Base64Helper().encodeToString(bytes);
+      const meta: AmberRelayItemMeta = await client.createRelayItem({
+        kind: mimeType.startsWith('image/') ? 'image' : 'file',
+        mimeType,
+        filename: name,
+        dataBase64,
+        targetDeviceId,
+        ttlSeconds: 900,
+      });
+      out.push({
+        relayId: meta.id,
+        mimeType: meta.mimeType,
+        name: meta.filename ?? name,
+      });
+    } catch (_e) {
+      // 单附件上传失败不阻塞回传正文
+    }
+  }
+  return out;
+};
+
+export const sendPendingRoundtripReturnResult = async (
+  record: PendingRoundtripReply,
+  kv: KeyValueStore,
+  targetTerminalState: 'returned' | 'failed' = 'returned',
+  retryDelaysMs: ReadonlyArray<number> = ROUNDTRIP_RETURN_RETRY_DELAYS_MS,
+): Promise<boolean> => {
+  if (record.state === 'returned' || record.state === 'failed') return true;
+  if (record.sourceDeviceId.trim().length === 0 || record.sourceConversationId.trim().length === 0) {
+    await updatePendingRoundtripReply(record.roundtripId, (existing: PendingRoundtripReply): PendingRoundtripReply => {
+      existing.state = 'failed';
+      return existing;
+    }, kv);
+    return false;
+  }
+  const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(kv);
+  const conn: MacGatewayConnection | null = cfg.cloud;
+  if (conn === null) return false;
+  if (record.gatewayId !== undefined && record.gatewayId.length > 0 && conn.gatewayId !== record.gatewayId) return false;
+  if (record.pairingDeviceId.length > 0 && conn.deviceId !== record.pairingDeviceId) return false;
+
+  const selfName: string = localHarmonyDeviceName();
+  const bodyText: string = (record.replyText ?? '').trim();
+  const uploadedAttachments: HandoffMessageAttachment[] = targetTerminalState === 'returned'
+    ? await uploadRoundtripAttachmentsBestEffort(record.replyAttachmentPaths, conn, record.sourceDeviceId)
+    : [];
+  const wireMessages: HandoffRecentMessage[] = splitRoundtripReplyMessages(bodyText, uploadedAttachments);
+  const summaryText: string = clipPlainText(
+    bodyText.length > 0 ? bodyText : (uploadedAttachments.length > 0 ? `${selfName}发回了附件` : `${selfName}已完成处理`),
+    800,
+  );
+  const req: ConversationHandoffCreateRequest = {
+    kind: 'return_result',
+    roundtripId: record.roundtripId,
+    autoReturn: false,
+    host: 'local',
+    sourceConversationId: record.conversationId,
+    conversationId: record.conversationId,
+    sourceDeviceName: selfName,
+    targetDeviceId: record.sourceDeviceId,
+    targetConversationId: record.sourceConversationId,
+    title: '处理结果',
+    summary: summaryText,
+    messages: wireMessages,
+    recentMessages: wireMessages,
+  };
+
+  const maxAttempts: number = 1 + retryDelaysMs.length;
+  for (let attempt: number = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) {
+      await sleepMs(retryDelaysMs[attempt - 1]);
+    }
+    try {
+      await sendConversationHandoff(req, kv, conn);
+      await updatePendingRoundtripReply(record.roundtripId, (existing: PendingRoundtripReply): PendingRoundtripReply => {
+        existing.state = targetTerminalState;
+        existing.returnAttempts = existing.returnAttempts + 1;
+        return existing;
+      }, kv);
+      return true;
+    } catch (_e) {
+      await updatePendingRoundtripReply(record.roundtripId, (existing: PendingRoundtripReply): PendingRoundtripReply => {
+        existing.returnAttempts = existing.returnAttempts + 1;
+        return existing;
+      }, kv);
+      if (Date.now() >= record.expiresAtMs) break;
+    }
+  }
+  if (targetTerminalState === 'failed' || Date.now() >= record.expiresAtMs) {
+    await updatePendingRoundtripReply(record.roundtripId, (existing: PendingRoundtripReply): PendingRoundtripReply => {
+      if (existing.state !== 'returned') existing.state = 'failed';
+      return existing;
+    }, kv);
+  }
+  return false;
+};
+
+export const completeCrossDeviceRoundtripReply = async (
+  payload: CrossDeviceRoundtripTerminalPayload,
+  kv: KeyValueStore,
+  retryDelaysMs: ReadonlyArray<number> = ROUNDTRIP_RETURN_RETRY_DELAYS_MS,
+): Promise<boolean> => {
+  const existing: PendingRoundtripReply | null = await getPendingRoundtripReply(payload.roundtripId, kv);
+  if (existing === null || existing.state === 'returned' || existing.state === 'failed') return false;
+  const selfName: string = localHarmonyDeviceName();
+  let finalText: string = '';
+  let targetState: 'returned' | 'failed' = 'returned';
+  let attachmentPaths: string[] = [];
+  if (payload.outcome === 'cancelled') {
+    finalText = `已在 ${selfName} 取消这次回复。`;
+    targetState = 'failed';
+  } else if (payload.outcome === 'failed') {
+    const shortReason: string = sanitizeShortHumanReason(payload.errorMessage);
+    finalText = shortReason.length > 0
+      ? `${selfName}暂时没能完成回复（${shortReason}），你可以稍后再试。`
+      : `${selfName}暂时没能完成回复，你可以稍后再试。`;
+    targetState = 'failed';
+  } else {
+    finalText = payload.replyText.trim();
+    attachmentPaths = payload.replyAttachmentPaths.slice();
+    if (finalText.length === 0 && attachmentPaths.length === 0) {
+      finalText = `${selfName}已完成处理，但未返回文本内容。`;
+    }
+    targetState = 'returned';
+  }
+  const updated: PendingRoundtripReply | null = await updatePendingRoundtripReply(
+    payload.roundtripId,
+    (current: PendingRoundtripReply): PendingRoundtripReply | null => {
+      if (current.state === 'returned' || current.state === 'failed') return null;
+      current.state = 'pending_return';
+      current.replyText = finalText;
+      current.replyAttachmentPaths = attachmentPaths;
+      return current;
+    },
+    kv,
+  );
+  if (updated === null || updated.state === 'returned' || updated.state === 'failed') return false;
+  return await sendPendingRoundtripReturnResult(updated, kv, targetState, retryDelaysMs);
+};
+
+export const recoverPendingRoundtripReplies = async (kv: KeyValueStore): Promise<void> => {
+  if (roundtripRecoveryInFlight) return;
+  roundtripRecoveryInFlight = true;
+  try {
+    const list: PendingRoundtripReply[] = await readPendingRoundtripReplies(kv);
+    const nowMs: number = Date.now();
+    const runService = resolveConversationRunService();
+    const repo = resolveChatRepository();
+    for (let i: number = 0; i < list.length; i++) {
+      const rec: PendingRoundtripReply = list[i];
+      if (rec.state === 'returned' || rec.state === 'failed') continue;
+      if (nowMs >= rec.expiresAtMs) {
+        await updatePendingRoundtripReply(rec.roundtripId, (cur: PendingRoundtripReply): PendingRoundtripReply => {
+          if (cur.state !== 'returned') cur.state = 'failed';
+          return cur;
+        }, kv);
+        continue;
+      }
+      if (rec.state === 'pending_reply') {
+        await runService.enqueueCrossDeviceRoundtripReply(
+          rec.conversationId, rec.roundtripId, rec.sourceDeviceName, rec.anchorMessageId,
+        ).catch((): void => {});
+      } else if (rec.state === 'pending_return') {
+        await sendPendingRoundtripReturnResult(rec, kv, 'returned').catch((): void => {});
+      } else if (rec.state === 'replying' && !runService.isBusy(rec.conversationId)) {
+        // 进程在生成中被杀：不重跑 LLM（§4.2 防重启重跑），有已落盘回复则补发，否则回报中断
+        const conv: Conversation | null = await repo.getById(rec.conversationId).catch((): null => null);
+        if (conv !== null && conversationHasPendingTools(conv)) continue;
+        let recoveredText: string = '';
+        const recoveredAtts: string[] = [];
+        if (conv !== null) {
+          const msgs: UIMessage[] = currentMessages(conv);
+          let anchorIdx: number = -1;
+          for (let j: number = msgs.length - 1; j >= 0; j--) {
+            if (msgs[j].id === rec.anchorMessageId) {
+              anchorIdx = j;
+              break;
+            }
+          }
+          if (anchorIdx >= 0) {
+            const chunks: string[] = [];
+            for (let j: number = anchorIdx + 1; j < msgs.length; j++) {
+              if (msgs[j].role === 'user') break;
+              if (msgs[j].role !== 'assistant') continue;
+              const plain: string = toText(msgs[j]).trim();
+              if (plain.length > 0) chunks.push(plain);
+              for (let k: number = 0; k < msgs[j].parts.length; k++) {
+                const p: UIMessagePart = msgs[j].parts[k];
+                if ((p.type === 'image' && !isProcessScreenshot(p)) || p.type === 'document') {
+                  if (p.url.trim().length > 0 && recoveredAtts.indexOf(p.url.trim()) < 0) {
+                    recoveredAtts.push(p.url.trim());
+                  }
+                }
+              }
+            }
+            recoveredText = chunks.join('\n\n').trim();
+          }
+        }
+        if (recoveredText.length > 0 || recoveredAtts.length > 0) {
+          await completeCrossDeviceRoundtripReply({
+            conversationId: rec.conversationId,
+            roundtripId: rec.roundtripId,
+            outcome: 'completed',
+            replyText: recoveredText,
+            replyAttachmentPaths: recoveredAtts,
+          }, kv).catch((): void => {});
+        } else {
+          await completeCrossDeviceRoundtripReply({
+            conversationId: rec.conversationId,
+            roundtripId: rec.roundtripId,
+            outcome: 'failed',
+            replyText: '',
+            replyAttachmentPaths: [],
+            errorMessage: '回复过程被中断',
+          }, kv).catch((): void => {});
+        }
+      }
+    }
+  } finally {
+    roundtripRecoveryInFlight = false;
+  }
+};
+
 /**
- * 第一条验收：显式接力到达时自动进入当前对话并触发 Agent 主动接话一次，无需手动刷新或点卡片。
+ * 2026-12-06 §4.2 B 侧统一对话往返入流（autoReturn === true）：
+ * 幂等检查 → 最佳努力下载附件 → 原子落盘带「来自 {sourceName}」的 user 消息与 PendingRoundtripReply(pending_reply)
+ * → 仅落盘成功后 ACK 云端（Persist-Before-Ack） → 触发正常对话轮次（保留本机工具、硬剔除 send_to_device、终态自动回传）。
+ */
+export const ingestCrossDeviceRoundtripHandoff = async (
+  item: ConversationHandoffItem,
+  kv: KeyValueStore,
+  targetConversationId?: string,
+  assistantId?: string,
+): Promise<AcceptHandoffConversationResult> => {
+  const key: string = normalizeRoundtripId(item.roundtripId) ?? item.id.trim();
+  const lockKey: string = `roundtrip:${key}`;
+  return handoffAcceptMutex.withLock(lockKey, async (): Promise<AcceptHandoffConversationResult> => {
+    if (!await canAcceptIncomingHandoff(item, kv)) {
+      if (await canAcceptIncomingHandoff(item, kv, true)) await dismissIncomingHandoff(item, kv);
+      return { ok: false, expired: true };
+    }
+    const runService = resolveConversationRunService();
+    const existing: PendingRoundtripReply | null = await getPendingRoundtripReply(key, kv);
+    if (existing !== null) {
+      await dismissIncomingHandoff(item, kv);
+      getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`ho:${item.id}`);
+      if (existing.state === 'pending_reply') {
+        runService.enqueueCrossDeviceRoundtripReply(
+          existing.conversationId, existing.roundtripId, existing.sourceDeviceName, existing.anchorMessageId,
+        ).catch((): void => {});
+      } else if (existing.state === 'pending_return') {
+        sendPendingRoundtripReturnResult(existing, kv, 'returned').catch((): void => {});
+      }
+      return { ok: true, conversationId: existing.conversationId, continuityId: lockKey };
+    }
+
+    const targetConv: Conversation = await resolveExplicitHandoffDestination(item, kv, targetConversationId, assistantId);
+    const incomingMsgId: string = `xdev-in-${key}`;
+    if (conversationHasMessageId(targetConv, incomingMsgId)) {
+      await dismissIncomingHandoff(item, kv);
+      getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`ho:${item.id}`);
+      return { ok: true, conversationId: targetConv.id, continuityId: lockKey };
+    }
+
+    const downloaded: DownloadedHandoffAttachments = await downloadHandoffAttachmentsBestEffort(item, kv, targetConv.id);
+    if (!await canAcceptIncomingHandoff(item, kv)) {
+      return { ok: false, expired: true };
+    }
+
+    const sourceName: string = item.sourceDeviceName.trim() || '其他设备';
+    const incomingMsg: UIMessage = buildIncomingRoundtripUserMessage(item, downloaded.cardAttachments);
+    const hasBackgroundContext: boolean = item.continuity !== undefined || item.messages.length > 1;
+    await setActiveDialogueHost('local', kv);
+    let alreadySaved: boolean = false;
+    const saved: Conversation | null = await runService.mutateStoredConversation(
+      targetConv.id,
+      async (latest: Conversation): Promise<Conversation | null> => {
+        if (conversationHasMessageId(latest, incomingMsg.id)) {
+          alreadySaved = true;
+          return null;
+        }
+        if (hasBackgroundContext) {
+          await savePendingConversationContinuity(targetConv.id, item, kv, lockKey, downloaded.localAttachments);
+          await markContinuityAutoGreeted(targetConv.id, lockKey, kv);
+        }
+        return patchConversation(latest, {
+          messageNodes: latest.messageNodes.concat([toMessageNode(incomingMsg)]),
+        });
+      },
+    );
+    if (saved === null && !alreadySaved) {
+      throw new Error('跨端消息尚未保存到本地对话');
+    }
+    const pendingRecord: PendingRoundtripReply = {
+      roundtripId: key,
+      handoffId: item.id,
+      conversationId: targetConv.id,
+      anchorMessageId: incomingMsg.id,
+      sourceDeviceId: item.sourceDeviceId,
+      sourceDeviceName: sourceName,
+      sourceConversationId: item.sourceConversationId ?? item.conversationId ?? '',
+      endpointRole: item.slot === 'mac' ? 'mac' : 'cloud',
+      pairingDeviceId: item.pairedDeviceId ?? '',
+      gatewayId: item.gatewayId,
+      state: 'pending_reply',
+      replyText: null,
+      replyAttachmentPaths: [],
+      returnAttempts: 0,
+      createdAtMs: item.createdAtMs > 0 ? item.createdAtMs : Date.now(),
+      expiresAtMs: item.localExpiresAtMs ?? item.expiresAtMs,
+    };
+    await upsertPendingRoundtripReply(pendingRecord, kv);
+    // Persist-Before-Ack：仅在本地消息与 PendingRoundtripReply 均落盘成功后才删除云端项
+    await dismissIncomingHandoff(item, kv);
+    getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`ho:${item.id}`);
+    if (!alreadySaved) {
+      runService.enqueueCrossDeviceRoundtripReply(targetConv.id, key, sourceName, incomingMsg.id).catch((): void => {});
+    }
+    return { ok: true, conversationId: targetConv.id, continuityId: lockKey };
+  });
+};
+
+/**
+ * 第一条验收：显式接力/往返来信到达时自动进入当前对话；
+ * autoReturn === true 走 2026-12-06 统一对话往返闭环，旧式接力保持兼容。
  */
 export const autoAcceptIncomingHandoff = async (
   item: ConversationHandoffItem,
@@ -1023,6 +1398,9 @@ export const autoAcceptIncomingHandoff = async (
   if (item.kind === 'return_result') {
     await applyIncomingReturnResultHandoff(item, kv);
     return { ok: true };
+  }
+  if (item.autoReturn === true) {
+    return await ingestCrossDeviceRoundtripHandoff(item, kv, targetConversationId, assistantId);
   }
   return await continueHandoffInConversation(item, kv, targetConversationId, assistantId);
 };
@@ -1078,10 +1456,17 @@ export const applyIncomingReturnResultHandoff = async (
   const targetId = item.targetConversationId?.trim();
   if (item.kind !== 'return_result' || !targetId || !item.pairedDeviceId || item.targetDeviceId !== item.pairedDeviceId) return true;
   const destination = await resolveChatRepository().getById(targetId);
-  if (destination === null) return true;
+  if (destination === null) {
+    // §4.2 原对话已删除：安全丢弃并 ACK，不崩溃、不污染其他对话
+    await dismissIncomingHandoff(item, kv);
+    return true;
+  }
   const destId: string = destination.id;
-  const replyId: string = `xdev-return-${item.id}`;
+  const dedupKey: string = normalizeRoundtripId(item.roundtripId) ?? item.id;
+  const replyId: string = `xdev-return-${dedupKey}`;
+  const legacyReplyId: string = `xdev-return-${item.id}`;
   if (conversationHasMessageId(destination, replyId)
+    || conversationHasMessageId(destination, legacyReplyId)
     || findCrossDeviceCardInConversation(destination, `handoff-return-${item.id}`) !== null) {
     await dismissIncomingHandoff(item, kv);
     return true;
@@ -1103,16 +1488,20 @@ export const applyIncomingReturnResultHandoff = async (
     attachments: downloaded.cardAttachments,
     createdAtMs: item.createdAtMs,
   });
+  let alreadyExists: boolean = false;
   const saved: Conversation | null = await resolveConversationRunService().mutateStoredConversation(
     destId,
     (latest: Conversation): Conversation | null => {
-      if (conversationHasMessageId(latest, replyId)) return null;
+      if (conversationHasMessageId(latest, replyId) || conversationHasMessageId(latest, legacyReplyId)) {
+        alreadyExists = true;
+        return null;
+      }
       return patchConversation(latest, {
         messageNodes: latest.messageNodes.concat([toMessageNode(replyMsg)]),
       });
     },
   );
-  if (saved === null && !conversationHasMessageId(destination, replyId)) return false;
+  if (saved === null && !alreadyExists && !conversationHasMessageId(destination, replyId)) return false;
   await dismissIncomingHandoff(item, kv);
   return true;
 };
@@ -1413,6 +1802,148 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
       };
     },
 
+    sendToDevice: async (
+      req: CrossDeviceSendToDeviceInput,
+    ): Promise<CrossDeviceSendToDeviceOutcome> => {
+      if (!matchesCrossDeviceOutboundAuthorization(
+        req.authorization,
+        'cross_device_send',
+        'cross_device_send',
+        ctx.conversationId,
+        req.requestedDeviceId,
+      )) {
+        return {
+          ok: false,
+          roundtripId: '',
+          handoffId: '',
+          targetDeviceId: req.deviceId,
+          targetDeviceName: req.deviceName,
+          awaitingReply: false,
+          errorCode: 'outbound_authorization_required',
+          message: '需要你先确认目标设备与发送内容后，才能发出跨端消息。',
+        };
+      }
+      const conn: MacGatewayConnection | null = await resolveCloudConn();
+      if (conn === null) {
+        return {
+          ok: false,
+          roundtripId: '',
+          handoffId: '',
+          targetDeviceId: req.deviceId,
+          targetDeviceName: req.deviceName,
+          awaitingReply: false,
+          errorCode: 'cloud_not_paired',
+          message: '跨设备发消息需要先在「设置 › Amber 多终端 › 云端」完成连接。',
+        };
+      }
+      const conv: Conversation = ctx.getConversation();
+      const roundtripId: string = `rt_${newId().replace(/-/g, '').toLowerCase().substring(0, 32)}`;
+      const uploadedAttachments: HandoffMessageAttachment[] = [];
+      if (req.attachmentIds.length > 0) {
+        const client: MacGatewayClient = MacGatewayClient.of(conn);
+        for (let i: number = 0; i < req.attachmentIds.length && uploadedAttachments.length < 4; i++) {
+          const attRef: string = req.attachmentIds[i].trim();
+          if (attRef.length === 0) continue;
+          try {
+            let bytes: Uint8Array;
+            let name: string;
+            let mimeType: string;
+            const found: FoundConversationAttachment | null = findAttachmentInConversation(conv, attRef);
+            if (found !== null) {
+              bytes = readUriBytes(found.url);
+              name = found.name;
+              mimeType = found.mimeType;
+            } else {
+              const loaded: LoadedLocalFileBytes = await readLocalFileBytes(attRef, ctx.workspace);
+              bytes = loaded.bytes;
+              name = loaded.name;
+              mimeType = loaded.mimeType;
+            }
+            if (bytes.byteLength === 0 || bytes.byteLength > AMBER_RELAY_MAX_BYTES) continue;
+            const dataBase64: string = await new util.Base64Helper().encodeToString(bytes);
+            const meta: AmberRelayItemMeta = await client.createRelayItem({
+              kind: mimeType.startsWith('image/') ? 'image' : 'file',
+              mimeType,
+              filename: name,
+              dataBase64,
+              targetDeviceId: req.deviceId,
+              ttlSeconds: 900,
+            });
+            uploadedAttachments.push({
+              relayId: meta.id,
+              mimeType: meta.mimeType,
+              name: meta.filename ?? name,
+            });
+          } catch (_e) {
+            // 单个显式附件上传失败不阻断文本发送
+          }
+        }
+      }
+
+      const wireMessages: HandoffRecentMessage[] = [];
+      let continuity: HandoffContinuityPacket | undefined = undefined;
+      if (req.includeContext) {
+        const history: UIMessage[] = currentMessages(conv);
+        const recentEligible: HandoffRecentMessage[] = [];
+        for (let i: number = 0; i < history.length; i++) {
+          const m: UIMessage = history[i];
+          if (m.role !== 'user' && m.role !== 'assistant') continue;
+          const plain: string = clipPlainText(toText(m), 4000);
+          if (plain.length === 0) continue;
+          recentEligible.push({ role: m.role, text: plain });
+        }
+        const tail: HandoffRecentMessage[] = recentEligible.length > 6
+          ? recentEligible.slice(recentEligible.length - 6)
+          : recentEligible;
+        for (let i: number = 0; i < tail.length; i++) {
+          wireMessages.push(tail[i]);
+        }
+        continuity = await buildContinuityPacketForConversation(
+          conv,
+          kvStore(),
+          'explicit_handoff',
+          req.message,
+        ).catch((): undefined => undefined);
+      }
+
+      const outboundEntry: HandoffRecentMessage = {
+        role: 'user',
+        text: clipPlainText(req.message, 4000),
+      };
+      if (uploadedAttachments.length > 0) {
+        outboundEntry.attachments = uploadedAttachments;
+      }
+      wireMessages.push(outboundEntry);
+
+      const handoffReq: ConversationHandoffCreateRequest = {
+        kind: 'continue',
+        roundtripId,
+        autoReturn: true,
+        host: 'local',
+        sourceConversationId: conv.id,
+        conversationId: conv.id,
+        sourceDeviceName: localHarmonyDeviceName(),
+        targetDeviceId: req.deviceId,
+        title: conv.title || '当前对话',
+        summary: clipPlainText(req.message, 800),
+        pendingTask: clipPlainText(req.message, 1000),
+        messages: wireMessages,
+        recentMessages: wireMessages,
+      };
+      if (continuity !== undefined) {
+        handoffReq.continuity = continuity;
+      }
+      const sent: ConversationHandoffItem = await sendConversationHandoff(handoffReq, kvStore(), conn);
+      return {
+        ok: true,
+        roundtripId: sent.roundtripId ?? roundtripId,
+        handoffId: sent.id,
+        targetDeviceId: req.deviceId,
+        targetDeviceName: req.deviceName,
+        awaitingReply: true,
+      };
+    },
+
     handoffConversation: async (
       deviceId?: string,
       pendingTask?: string,
@@ -1628,5 +2159,15 @@ registerIncomingHandoffHandlers(
   },
   async (item: ConversationHandoffItem, kv: KeyValueStore): Promise<void> => {
     if (!await applyIncomingReturnResultHandoff(item, kv)) throw new Error('接力结果尚未保存');
+  },
+);
+registerCrossDeviceRoundtripTerminalHandler(
+  async (payload: CrossDeviceRoundtripTerminalPayload, kv: KeyValueStore): Promise<void> => {
+    await completeCrossDeviceRoundtripReply(payload, kv);
+  },
+);
+registerPendingRoundtripRecoveryHandler(
+  async (kv: KeyValueStore): Promise<void> => {
+    await recoverPendingRoundtripReplies(kv);
   },
 );

@@ -111,7 +111,14 @@ test('H-01 entry: sendStoredConversationHandoff blocks unauthorized calls with 0
       setActiveChatConversationId() {},
       getCrossDeviceContinuityRuntime: () => ({ clearHandoffPreviewSignal() {} }),
       registerIncomingHandoffHandlers() {},
+      registerCrossDeviceRoundtripTerminalHandler() {},
+      registerPendingRoundtripRecoveryHandler() {},
       savePendingConversationContinuity: async () => ({}),
+      markContinuityAutoGreeted: async () => {},
+      getPendingRoundtripReply: async () => null,
+      readPendingRoundtripReplies: async () => [],
+      upsertPendingRoundtripReply: async (r) => r,
+      updatePendingRoundtripReply: async () => null,
     };
     if (name === './SpecialistBotRuntime.ets') return { hydrateMainConversationId: async () => '' };
     if (name === './AtomicJsonFile.ets') return { KeyedAsyncMutex: class {} };
@@ -130,6 +137,7 @@ test('H-01 entry: sendStoredConversationHandoff blocks unauthorized calls with 0
     if (name === './CrossDeviceWave2Runtime.ets') {
       return {
         localHarmonyDeviceName: () => 'Mate',
+        dismissIncomingHandoff: async () => {},
         sendConversationHandoff: async (req) => {
           handoffUploads++;
           lastHandoffReq = req;

@@ -25,7 +25,7 @@ import {
   regexOutputTransformer, createThinkTagTransformer, toChatModel, toText,
   recallMemorySelections, memoryRecallScoreToDebugText, selectMemoryProfile, createMemoryCitationTransformer,
   annotateSmartUiWeatherBindings, activeEpisodeMessages, formatRecentEpisodesIndex, projectEpisodeLedger,
-  formatCrossDeviceContinuityBlock,
+  formatCrossDeviceContinuityBlock, buildCrossDeviceRoundtripSystemPrompt,
   VOICE_CALL_SPOKEN_STYLE_PROMPT, sharedVoiceCallPromptRegistry,
 } from '@amber/chat-domain';
 import { loadEpisodeLedger } from './chat/ChatEpisodeStore.ets';
@@ -216,6 +216,9 @@ const extraSystemBlocks = async (ctx: DetachedConversationContext, ports: Conver
     ? [resolveGenerativeWidgetInstruction('declared-content-v1')] : [];
   if (sharedVoiceCallPromptRegistry.isActiveFor(ctx.conversationId)) {
     blocks.push(VOICE_CALL_SPOKEN_STYLE_PROMPT);
+  }
+  if (ctx.roundtripId !== null && ctx.roundtripId.trim().length > 0) {
+    blocks.push(buildCrossDeviceRoundtripSystemPrompt(ctx.roundtripSourceDeviceName));
   }
   const pendingContinuity = ctx.pendingContinuity;
   if (pendingContinuity !== null) {

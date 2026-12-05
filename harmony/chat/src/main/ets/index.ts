@@ -1978,9 +1978,14 @@ export type {
 export {
   HANDOFF_MAX_RECENT_MESSAGES, HANDOFF_WIRE_RECENT_MESSAGES_LIMIT,
   HANDOFF_MAX_SUMMARY_CHARS, HANDOFF_MAX_MESSAGE_CHARS, HANDOFF_MAX_PAYLOAD_BYTES,
+  HANDOFF_MAX_ROUNDTRIP_ID_CHARS, PENDING_ROUNDTRIP_RETENTION_MS, INCOMING_DEVICE_MODEL_PREFIX,
   HANDOFF_CONTINUITY_WHAT_MAX_CHARS, HANDOFF_CONTINUITY_MAX_TOOLS,
   HANDOFF_CONTINUITY_MAX_ARTIFACTS, HANDOFF_CONTINUITY_MAX_MEMORIES,
   HANDOFF_CONTINUITY_MAX_OPEN_LOOPS, HANDOFF_CONTINUITY_PROMPT_MAX_CHARS,
+  normalizeRoundtripId, normalizePendingRoundtripReply,
+  parseIncomingDeviceSourceName, extractIncomingRoundtripText,
+  buildIncomingRoundtripUserMessage, buildCrossDeviceRoundtripSystemPrompt,
+  splitRoundtripReplyMessages,
   normalizeHandoffContinuityPacket, serializeHandoffContinuityPacket,
   buildHandoffContinuityPacket, formatCrossDeviceContinuityBlock,
   HANDOFF_CONTINUITY_COMPACT_MAX_CHARS,
@@ -1994,6 +1999,7 @@ export {
 export type {
   FormatContinuityBlockAttachment, FormatContinuityBlockOptions, RemoteResultMessageInput,
   HandoffHost, HandoffKind, HandoffOriginPointer,
+  PendingRoundtripReplyState, PendingRoundtripReply, RawPendingRoundtripReply,
   HandoffContinuityMode, HandoffActiveTaskStatus,
   HandoffToolSummary, HandoffArtifactRef, HandoffContinuityPacket,
   RawHandoffToolSummary, RawHandoffArtifactRef, RawHandoffContinuityPacket,
@@ -2068,6 +2074,7 @@ export type {
 
 export {
   createCrossDeviceTools,
+  makeSendToDeviceOutboundAuthorization,
   makeUserHandoffOutboundAuthorization,
   makeDelegateOutboundAuthorization,
   buildCrossDeviceOutboundAuthorizationFromTool,
@@ -2082,6 +2089,7 @@ export {
 export type { DeviceCallScreenshot } from './chat/screen_capture.ts';
 export type {
   CrossDeviceOutboundAction, CrossDeviceOutboundScope, CrossDeviceOutboundAuthorization,
+  CrossDeviceSendToDeviceInput, CrossDeviceSendToDeviceOutcome,
   CrossDeviceScreenSnapshotOutcome, CrossDeviceScreenRecordOutcome, CrossDeviceSendFileOutcome,
   CrossDeviceHandoffOutcome, CrossDeviceDelegateOutcome, CrossDeviceRelayReceiveOutcome,
   CrossDeviceToolPort,

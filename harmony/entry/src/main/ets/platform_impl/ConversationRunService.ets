@@ -8,16 +8,16 @@ import type {
   SandboxActivityUiState, ToolApprovalVerdict, ToolApprovalPartLocator, AgentTool,
   ToolLoopExecutionStage, ToolLoopOptions, ChatTurnDeps, ChatKernelHost, DeepReadOpenEvent,
   SearchSettings, MiniAppSetting, Assistant, JevCompletionNotice, JevCompletionFacts,
-  PendingConversationContinuity, PendingVoiceInteraction,
+  PendingConversationContinuity, PendingRoundtripReply, PendingVoiceInteraction,
 } from '@amber/chat-domain';
 import {
   newId, nowIso, currentMessages, nodeRole, makeUIMessage, makeUserMessage, toText,
   patchConversation, applyStopGeneration, streamContentLength, shouldCheckpoint,
   checkpointConversationTail, checkpointRegenerateConversation,
   extractRelayHopFromParts, preserveExistingReactionsOnConversation, preserveLocalProactiveResults, preserveCrossDeviceCardWrites,
-  runChatTurnWithTools, runVoiceDelegationWithTools, runRegenerateAtWithTools, runToolLoopContinuation,
+  runAgenticToolLoop, runChatTurnWithTools, runVoiceDelegationWithTools, runRegenerateAtWithTools, runToolLoopContinuation,
   runAppendUserMessage, runAssistantReply, editMessage, applyToolApprovalToConversation,
-  conversationHasPendingTools, isToolExecuted, isToolPending,
+  conversationHasPendingTools, isToolExecuted, isToolPending, isProcessScreenshot,
   resolveIdleToolBlocker, createChatKernelHost, ContextCompactionFailedError,
   makePendingUserMessage, enqueuePendingUserMessage, cancelPendingUserMessage,
   dequeueNextPendingUserMessage, preparePendingMessageForDispatch, convertSteerToFollowup,
@@ -40,9 +40,13 @@ import { cancelNativePluginJsConversation } from './NativePluginJsTransport.ets'
 import type { ManualCompactionOutcome } from './ContextCompactionSupport.ets';
 import {
   clearPendingConversationContinuity,
+  dispatchCrossDeviceRoundtripTerminal,
+  findReplyingRoundtripForConversation,
   getCrossDeviceContinuityRuntime,
+  getPendingRoundtripReply,
   markContinuityAutoGreeted,
   readPendingConversationContinuity,
+  updatePendingRoundtripReply,
 } from './CrossDeviceContinuityRuntime.ets';
 
 export interface ConversationRunSnapshot {
@@ -75,10 +79,17 @@ export interface ConversationVoiceDelegationCommand {
 }
 interface ConversationWakeupCommand { kind: 'wakeup'; internalRequest: string; }
 interface ConversationHandoffOpenCommand { kind: 'handoff_open'; continuityId: string; internalRequest: string; }
+interface ConversationCrossDeviceRoundtripCommand {
+  kind: 'cross_device_roundtrip';
+  roundtripId: string;
+  sourceDeviceName: string;
+  anchorMessageId: string;
+}
 export type ConversationRunCommand = ConversationSendCommand | ConversationRegenerateCommand
   | ConversationResumeCommand | ConversationEditCommand | ConversationVerdictCommand
   | ConversationVoiceDelegationCommand | DebugVisualReplayCommand;
-type ActiveConversationCommand = ConversationRunCommand | ConversationWakeupCommand | ConversationHandoffOpenCommand;
+type ActiveConversationCommand = ConversationRunCommand | ConversationWakeupCommand
+  | ConversationHandoffOpenCommand | ConversationCrossDeviceRoundtripCommand;
 export interface DebugVisualReplayCommand {
   kind: 'debug_visual'; frames: UIMessage[]; finalConversation: Conversation; stepMs: number;
 }
@@ -142,6 +153,8 @@ export class DetachedConversationContext {
   openingRelayHop: number | null = null;
   pendingContinuity: PendingConversationContinuity | null = null;
   continuityInjected: boolean = false;
+  roundtripId: string | null = null;
+  roundtripSourceDeviceName: string = '';
   sealSubAgentBatch: (() => void) | null = null;
   readonly allowAsyncDispatch: boolean;
   readonly isWakeupSynthesis: boolean;
@@ -242,6 +255,15 @@ interface PendingHandoffOpenRequest {
   continuityId: string;
   internalRequest: string;
 }
+interface PendingCrossDeviceRoundtripRequest {
+  roundtripId: string;
+  sourceDeviceName: string;
+  anchorMessageId: string;
+}
+interface ExtractedRoundtripReplyOutput {
+  replyText: string;
+  replyAttachmentPaths: string[];
+}
 interface ConversationSession {
   id: string;
   record: ActiveRun | null;
@@ -260,6 +282,7 @@ interface ConversationSession {
   wakeupReports: string[];
   wakeupDone: Promise<void> | null;
   pendingHandoffOpen: PendingHandoffOpenRequest | null;
+  pendingRoundtrips: PendingCrossDeviceRoundtripRequest[];
   drainActive: boolean;
   appendActive: boolean;
   listeners: Array<(snapshot: ConversationRunSnapshot) => void>;
@@ -274,6 +297,50 @@ const pendingToolNodeId = (conversation: Conversation): string => {
       part.type === 'tool' && (!isToolExecuted(part) || isToolPending(part)))) return node.id;
   }
   return '';
+};
+const extractRoundtripReplyOutput = (
+  conversation: Conversation | null,
+  anchorMessageId: string,
+  fallbackStartIndex: number,
+): ExtractedRoundtripReplyOutput => {
+  if (conversation === null) return { replyText: '', replyAttachmentPaths: [] };
+  const msgs: UIMessage[] = currentMessages(conversation);
+  let startIndex: number = -1;
+  if (anchorMessageId.trim().length > 0) {
+    for (let i: number = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].id === anchorMessageId) {
+        startIndex = i + 1;
+        break;
+      }
+    }
+  }
+  if (startIndex < 0 && fallbackStartIndex >= 0 && fallbackStartIndex <= msgs.length) {
+    startIndex = fallbackStartIndex;
+  }
+  if (startIndex < 0 || startIndex >= msgs.length) {
+    return { replyText: '', replyAttachmentPaths: [] };
+  }
+  const textChunks: string[] = [];
+  const attachmentPaths: string[] = [];
+  for (let i: number = startIndex; i < msgs.length; i++) {
+    const msg: UIMessage = msgs[i];
+    if (msg.role === 'user') break;
+    if (msg.role !== 'assistant') continue;
+    const plain: string = toText(msg).trim();
+    if (plain.length > 0) textChunks.push(plain);
+    for (let j: number = 0; j < msg.parts.length; j++) {
+      const part: UIMessagePart = msg.parts[j];
+      if (part.type === 'image' && !isProcessScreenshot(part) && part.url.trim().length > 0) {
+        if (attachmentPaths.indexOf(part.url.trim()) < 0) attachmentPaths.push(part.url.trim());
+      } else if (part.type === 'document' && part.url.trim().length > 0) {
+        if (attachmentPaths.indexOf(part.url.trim()) < 0) attachmentPaths.push(part.url.trim());
+      }
+    }
+  }
+  return {
+    replyText: textChunks.join('\n\n').trim(),
+    replyAttachmentPaths: attachmentPaths,
+  };
 };
 const emptySnapshot = (id: string): ConversationRunSnapshot => ({
   conversationId: id, runId: '', phase: 'idle', sending: false, conversation: null,
@@ -314,11 +381,13 @@ export class ConversationRunService {
     for (const session of this.sessions.values()) {
       this.drainWakeups(session);
       this.drainHandoffOpen(session);
+      this.drainRoundtrips(session);
     }
   }
 
   private readonly sessions: Map<string, ConversationSession> = new Map<string, ConversationSession>();
   private readonly inFlightAutoGreetIds: Set<string> = new Set<string>();
+  private readonly inFlightRoundtripIds: Set<string> = new Set<string>();
   private runningListeners: Array<(ids: string[]) => void> = [];
   private generating: boolean = false;
   private nextSuggestionEpoch: number = 0;
@@ -329,7 +398,8 @@ export class ConversationRunService {
     const created: ConversationSession = {
       id: id, record: null, completionController: null, completionSourceFingerprint: '', suggestionEpoch: 0, latest: null, newConversation: null, state: emptySnapshot(id), queue: [], queueLoaded: false,
       queueTail: Promise.resolve(), writeTail: Promise.resolve(), pendingWrites: 0, pendingQueueWrites: 0,
-      drainActive: false, appendActive: false, wakeupReports: [], wakeupDone: null, pendingHandoffOpen: null, listeners: [], navigation: [],
+      drainActive: false, appendActive: false, wakeupReports: [], wakeupDone: null, pendingHandoffOpen: null,
+      pendingRoundtrips: [], listeners: [], navigation: [],
     };
     this.sessions.set(id, created);
     return created;
@@ -348,9 +418,10 @@ export class ConversationRunService {
   private releaseIdle(session: ConversationSession): void {
     this.drainWakeups(session);
     this.drainHandoffOpen(session);
+    this.drainRoundtrips(session);
     if (session.record === null && session.newConversation === null && !session.drainActive && !session.appendActive && session.queue.length === 0
       && session.pendingWrites === 0 && session.pendingQueueWrites === 0 && session.wakeupReports.length === 0
-      && session.pendingHandoffOpen === null
+      && session.pendingHandoffOpen === null && session.pendingRoundtrips.length === 0
       && session.listeners.length === 0 && session.navigation.length === 0 && this.sessions.get(session.id) === session) {
       this.clearCompletion(session);
       this.sessions.delete(session.id);
@@ -535,6 +606,7 @@ export class ConversationRunService {
     const session: ConversationSession | undefined = this.sessions.get(conversationId);
     if (session !== undefined) {
       session.pendingHandoffOpen = null;
+      session.pendingRoundtrips = [];
       this.clearCompletion(session);
     }
     if (session === undefined) { cancelNativePluginJsConversation(conversationId); return; }
@@ -684,6 +756,65 @@ export class ConversationRunService {
     handle.done.catch((): void => { /* 失败不自动后台重试，错误由快照承载 */ });
   }
 
+  /**
+   * 2026-12-06 §4.2 跨端统一往返来信落盘后触发 B 侧正常对话回复：
+   * - 保留 B 本机工具，仅硬剔除 send_to_device 并注入防乒乓系统提示
+   * - 若当前对话正忙则排队等待，用户期间发新消息也不会丢弃待回复的跨端请求
+   */
+  async enqueueCrossDeviceRoundtripReply(
+    conversationId: string,
+    roundtripId: string,
+    sourceDeviceName: string,
+    anchorMessageId: string,
+  ): Promise<void> {
+    const cleanConvId: string = conversationId.trim();
+    const cleanRtId: string = roundtripId.trim();
+    if (cleanConvId.length === 0 || cleanRtId.length === 0) return;
+    if (this.inFlightRoundtripIds.has(cleanRtId)) return;
+    const record: PendingRoundtripReply | null = await getPendingRoundtripReply(cleanRtId, this.storage.kv);
+    if (record !== null && record.state !== 'pending_reply') return;
+    if (this.inFlightRoundtripIds.has(cleanRtId)) return;
+    const session: ConversationSession = this.session(cleanConvId);
+    if (session.pendingRoundtrips.some((req: PendingCrossDeviceRoundtripRequest): boolean => req.roundtripId === cleanRtId)) {
+      this.drainRoundtrips(session);
+      return;
+    }
+    session.pendingRoundtrips.push({
+      roundtripId: cleanRtId,
+      sourceDeviceName: sourceDeviceName.trim() || record?.sourceDeviceName || '其他设备',
+      anchorMessageId: anchorMessageId.trim() || record?.anchorMessageId || `xdev-in-${cleanRtId}`,
+    });
+    this.drainRoundtrips(session);
+  }
+
+  private drainRoundtrips(session: ConversationSession): void {
+    if (session.pendingRoundtrips.length === 0 || this.sessions.get(session.id) !== session
+      || session.pendingWrites > 0 || session.pendingQueueWrites > 0
+      || session.state.awaitingTools || this.isBusy(session.id) || isConversationCompacting(session.id)) return;
+    const next: PendingCrossDeviceRoundtripRequest | undefined = session.pendingRoundtrips.shift();
+    if (next === undefined) return;
+    if (this.inFlightRoundtripIds.has(next.roundtripId)) {
+      this.drainRoundtrips(session);
+      return;
+    }
+    this.inFlightRoundtripIds.add(next.roundtripId);
+    const command: ConversationCrossDeviceRoundtripCommand = {
+      kind: 'cross_device_roundtrip',
+      roundtripId: next.roundtripId,
+      sourceDeviceName: next.sourceDeviceName,
+      anchorMessageId: next.anchorMessageId,
+    };
+    let handle: ConversationRunHandle;
+    try {
+      handle = this.reserve(session, command, false);
+    } catch (_e) {
+      this.inFlightRoundtripIds.delete(next.roundtripId);
+      session.pendingRoundtrips.unshift(next);
+      return;
+    }
+    handle.done.catch((): void => { /* 终态失败回调负责带回人话提示，不静默崩溃 */ });
+  }
+
   start(conversationId: string, command: ConversationRunCommand): ConversationRunHandle {
     const session: ConversationSession = this.session(conversationId);
     if (command.kind === 'send') {
@@ -741,7 +872,7 @@ export class ConversationRunService {
       tracker: new GenerationProgressTracker(), personaStatus: null, raw: [],
       checkpointAt: 0, checkpointLen: 0, historyCount: 0, regenerateNodeId: '', visualNodeId: '', branchBase: null,
       resumeMode: command.kind !== 'send' && command.kind !== 'wakeup' && command.kind !== 'voice_delegation'
-        && command.kind !== 'handoff_open', writeError: null, inputCommitted: false, cancelQueue: null,
+        && command.kind !== 'handoff_open' && command.kind !== 'cross_device_roundtrip', writeError: null, inputCommitted: false, cancelQueue: null,
       startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [],
       release: release, unsubscribeActivity: null,
     };
@@ -980,6 +1111,10 @@ export class ConversationRunService {
     let failure: Error | null = null;
     let finalized: Conversation | null = null;
     let manualToolCallId: string = '';
+    let activeRoundtripId: string = command.kind === 'cross_device_roundtrip' ? command.roundtripId : '';
+    let activeRoundtripSourceName: string = command.kind === 'cross_device_roundtrip' ? command.sourceDeviceName : '';
+    let activeRoundtripAnchorId: string = command.kind === 'cross_device_roundtrip' ? command.anchorMessageId : '';
+    let roundtripSkipped: boolean = false;
     try {
       if (command.kind === 'debug_visual') {
         if (!BuildProfile.DEBUG) throw new Error('视觉回放仅在 Debug 构建可用');
@@ -999,7 +1134,20 @@ export class ConversationRunService {
       const hydrated: Conversation = session.latest ?? loaded;
       const context: DetachedConversationContext = new DetachedConversationContext(
         this, record.id, hydrated, seed, record.controller.signal, null,
-        command.kind === 'wakeup', command.kind === 'voice_delegation' || command.kind === 'handoff_open');
+        command.kind === 'wakeup',
+        command.kind === 'voice_delegation' || command.kind === 'handoff_open' || command.kind === 'cross_device_roundtrip');
+      if (command.kind === 'verdict' || command.kind === 'resume') {
+        const replying: PendingRoundtripReply | null = await findReplyingRoundtripForConversation(session.id, this.storage.kv);
+        if (replying !== null) {
+          activeRoundtripId = replying.roundtripId;
+          activeRoundtripSourceName = replying.sourceDeviceName;
+          activeRoundtripAnchorId = replying.anchorMessageId;
+        }
+      }
+      if (activeRoundtripId.length > 0) {
+        context.roundtripId = activeRoundtripId;
+        context.roundtripSourceDeviceName = activeRoundtripSourceName;
+      }
       record.context = context; record.historyCount = currentMessages(hydrated).length;
       // 启动历史基线:已有内容不计为本租期接收(含再生命运目标;新分支消息以新 ID 计入)
       record.tracker.seedBaseline(currentMessages(hydrated));
@@ -1123,14 +1271,32 @@ export class ConversationRunService {
           await markContinuityAutoGreeted(session.id, context.pendingContinuity.continuityId, this.storage.kv);
         }
       }
+      if (finalized === null && command.kind === 'cross_device_roundtrip') {
+        const currentRt: PendingRoundtripReply | null = await getPendingRoundtripReply(command.roundtripId, this.storage.kv);
+        if (currentRt !== null && currentRt.state !== 'pending_reply') {
+          roundtripSkipped = true;
+          finalized = context.conversation;
+        } else if (currentRt !== null) {
+          await updatePendingRoundtripReply(command.roundtripId, (existing: PendingRoundtripReply): PendingRoundtripReply => {
+            existing.state = 'replying';
+            return existing;
+          }, this.storage.kv);
+        }
+      }
       if (finalized === null) {
-        if ((command.kind === 'send' || command.kind === 'voice_delegation') && !record.resumeMode) {
-          const triggerParts: UIMessagePart[] = command.kind === 'send'
-            ? command.parts
-            : [{ type: 'text', text: command.prompt, metadata: null }];
+        if ((command.kind === 'send' || command.kind === 'voice_delegation' || command.kind === 'cross_device_roundtrip') && !record.resumeMode) {
+          let triggerParts: UIMessagePart[] = [];
           if (command.kind === 'send') {
+            triggerParts = command.parts;
             context.openingRelayHop = extractRelayHopFromParts(userParts);
+          } else if (command.kind === 'voice_delegation') {
+            triggerParts = [{ type: 'text', text: command.prompt, metadata: null }];
+            record.inputCommitted = true;
           } else {
+            const anchorMsg: UIMessage | undefined = currentMessages(context.conversation).find(
+              (m: UIMessage): boolean => m.id === command.anchorMessageId,
+            );
+            triggerParts = anchorMsg !== undefined ? anchorMsg.parts : [];
             record.inputCommitted = true;
           }
           record.personaStatus = this.execution.createPersonaStatus?.(seed, (): void => { this.emit(session); }) ?? null;
@@ -1145,7 +1311,8 @@ export class ConversationRunService {
         if (command.kind === 'send') deps.cascadedVoiceCallId = command.cascadedVoiceCallId;
         deps.onUpdate = (messages: UIMessage[]): void => this.updateVisual(session, record, messages);
         deps.onRawFlushSnapshot = (messages: UIMessage[]): void => this.captureRaw(session, record, messages);
-        // 拍板 #2：主动接话（handoff_open）不调用任何工具，直接走 runAssistantReply
+        // 拍板 #2：主动接话（handoff_open）不调用任何工具，直接走 runAssistantReply；
+        // 2026-12-06 统一对话往返（cross_device_roundtrip）保留 B 本机工具，仅硬剔除 send_to_device。
         const loop: ToolLoopOptions | null = command.kind === 'wakeup' || command.kind === 'handoff_open' ? null
           : await this.execution.buildToolLoop(context);
         if (loop !== null && manualToolCallId.length > 0) loop.manualToolCallId = manualToolCallId;
@@ -1161,6 +1328,8 @@ export class ConversationRunService {
             if (command.kind === 'wakeup' || command.kind === 'handoff_open') return await runAssistantReply(
               context.conversation, runtimeDeps, command.internalRequest);
             if (loop === null) throw new Error('会话命令没有工具循环');
+            if (command.kind === 'cross_device_roundtrip') return await runAgenticToolLoop(
+              context.conversation, runtimeDeps, loop);
             if (command.kind === 'voice_delegation') return await runVoiceDelegationWithTools(
               context.conversation, command.prompt, runtimeDeps, loop);
             if (record.regenerateNodeId.length > 0) return await runRegenerateAtWithTools(
@@ -1231,11 +1400,16 @@ export class ConversationRunService {
         }
         this.inFlightAutoGreetIds.delete(lockKey);
       }
+      if (command.kind === 'cross_device_roundtrip') {
+        this.inFlightRoundtripIds.delete(command.roundtripId);
+      }
+      let roundtripAwaitingTools: boolean = false;
       if (session.record === record) {
         session.state.sending = false; session.state.streamingTail = []; session.state.regenTail = null;
         session.state.visualConversation = session.latest;
         session.state.regenNodeId = ''; session.state.retryStatus = ''; session.state.compactActiveCount = 0;
         session.state.awaitingTools = session.latest !== null && pendingToolNodeId(session.latest).length > 0;
+        roundtripAwaitingTools = session.state.awaitingTools;
         session.state.phase = failure !== null ? (record.controller.signal.aborted && record.writeError === null ? 'cancelled' : 'failed')
           : (record.controller.signal.aborted ? 'cancelled' : (session.state.awaitingTools ? 'awaiting_approval' : 'completed'));
         session.state.errorMsg = failure === null ? '' : errorText(failure);
@@ -1244,6 +1418,23 @@ export class ConversationRunService {
         this.reportRunProgress(record, false);
         releaseConversationBrowserRun(session.id, failure === null && !record.controller.signal.aborted && session.state.awaitingTools);
         this.aggregate(); this.emit(session);
+      }
+      // 2026-12-06 §4.2：往返轮次走到终态（非等待审批）时自动带回原设备；等待审批时保持 replying 状态
+      if (activeRoundtripId.length > 0 && !roundtripSkipped && !roundtripAwaitingTools) {
+        const rtOutcome: 'completed' | 'failed' | 'cancelled' = record.controller.signal.aborted && record.writeError === null
+          ? 'cancelled'
+          : (failure !== null ? 'failed' : 'completed');
+        const extracted: ExtractedRoundtripReplyOutput = rtOutcome === 'completed'
+          ? extractRoundtripReplyOutput(session.latest ?? finalized, activeRoundtripAnchorId, record.historyCount)
+          : { replyText: '', replyAttachmentPaths: [] };
+        await dispatchCrossDeviceRoundtripTerminal({
+          conversationId: session.id,
+          roundtripId: activeRoundtripId,
+          outcome: rtOutcome,
+          replyText: extracted.replyText,
+          replyAttachmentPaths: extracted.replyAttachmentPaths,
+          errorMessage: failure !== null ? errorText(failure) : undefined,
+        }, this.storage.kv).catch((): void => {});
       }
       record.release();
     }

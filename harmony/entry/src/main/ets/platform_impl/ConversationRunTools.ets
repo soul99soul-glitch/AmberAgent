@@ -17,6 +17,17 @@ import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
 import { getCachedPairedDevices } from './CrossDeviceWave2Runtime.ets';
 import { loadDualSlotGateways } from './MacGatewayClient.ets';
 
+const ROUNDTRIP_EXCLUDED_TOOL_NAMES: ReadonlyArray<string> = [
+  'send_to_device',
+  'handoff_to_device',
+  'amber_drop_send',
+];
+
+const filterRoundtripTools = (tools: AgentTool[], roundtripId: string | null): AgentTool[] => {
+  if (roundtripId === null || roundtripId.trim().length === 0) return tools;
+  return tools.filter((tool: AgentTool): boolean => ROUNDTRIP_EXCLUDED_TOOL_NAMES.indexOf(tool.name) < 0);
+};
+
 export const buildConversationToolLoop = async (
   ctx: DetachedConversationContext, ports: ConversationRunToolPorts,
 ): Promise<ToolLoopOptions> => {
@@ -42,7 +53,10 @@ export const buildConversationToolLoop = async (
   };
   let snapshot: RunToolCatalogSnapshot = await catalog();
   ctx.baseTools = snapshot.baseTools;
-  const tools: AgentTool[] = scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore);
+  const tools: AgentTool[] = filterRoundtripTools(
+    scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore),
+    ctx.roundtripId,
+  );
   const pairing: DualSlotGatewayConfig | null = runtime.autoApproveHighRiskToolCalls
     ? await loadDualSlotGateways(resolveChatKvStore()).catch((): null => null) : null;
   const cloud = pairing?.cloud ?? null;
@@ -71,7 +85,10 @@ export const buildConversationToolLoop = async (
       ctx.baseTools = snapshot.baseTools;
       options.recipeAdapter = snapshot.recipeAdapter;
       options.pluginAdapter = snapshot.pluginAdapter;
-      return scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore);
+      return filterRoundtripTools(
+        scopeRunTools([...snapshot.tools, ...ctx.subAgentTools], ctx.conversationId, ctx.activityStore),
+        ctx.roundtripId,
+      );
     },
     makeProviderForStep: (definitions: ChatToolDefinition[]): ChatStreamProvider =>
       asChatStreamProvider(rt.api, (): TextGenerationParams => makeTextGenerationParams({

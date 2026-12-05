@@ -1,13 +1,12 @@
-// cross_device_tools.ts — 跨设备统一 Agent 工具集（严格对齐合同 §3 冻结工具名、参数与返回）
-// 工具：device_list / device_call / device_screen_snapshot / device_send_file / handoff_to_device / delegate_to
-// 别名：relay_send_file / relay_receive_item（严禁将原始 base64 塞进模型上下文）
+// cross_device_tools.ts — 跨设备统一 Agent 工具集（严格对齐 2026-12-06 统一对话往返规格 §2）
+// 工具：device_list / send_to_device / device_send_file / device_screen_snapshot / device_screen_record / device_call / delegate_to(cloud)
 // 严格遵循 ArkTS strict mode：无 any/unknown、无未声明类型对象字面量、无对象解构、零 SDK 依赖。
 
 import type { AbortSignalLike } from '@amber/deepread-domain';
 import type { JsonObject, JsonValue } from './json.ts';
 import type { AgentTool, InputSchemaObj } from './tool.ts';
 import { makeAgentTool, makeInputSchemaObj } from './tool.ts';
-import type { UIMessagePart, UIMessagePartCrossDeviceCard, UIMessagePartImage } from './message.ts';
+import type { UIMessagePart, UIMessagePartCrossDeviceCard } from './message.ts';
 import type { DeviceCapabilitiesSnapshot, DeviceToolSpec } from './device_tool_mailbox.ts';
 import { formatOnlineDeviceToolSpecsForPrompt } from './device_tool_mailbox.ts';
 import type { CrossDeviceCallResponse } from './cross_device_contract.ts';
@@ -23,7 +22,7 @@ import {
 import type { HandoffKind } from './conversation_handoff.ts';
 import { newId } from './ids.ts';
 import type { DeviceCallScreenshot } from './screen_capture.ts';
-import { isToolScreenRelayFile, makeProcessScreenshot, readDeviceCallScreenshot } from './screen_capture.ts';
+import { makeProcessScreenshot, readDeviceCallScreenshot } from './screen_capture.ts';
 
 export interface CrossDeviceScreenSnapshotOutcome {
   ok: boolean;
@@ -75,6 +74,27 @@ export interface CrossDeviceHandoffOutcome {
   message?: string;
 }
 
+export interface CrossDeviceSendToDeviceInput {
+  deviceId: string;
+  deviceName: string;
+  requestedDeviceId?: string;
+  message: string;
+  includeContext: boolean;
+  attachmentIds: string[];
+  authorization?: CrossDeviceOutboundAuthorization;
+}
+
+export interface CrossDeviceSendToDeviceOutcome {
+  ok: boolean;
+  roundtripId: string;
+  handoffId: string;
+  targetDeviceId: string;
+  targetDeviceName: string;
+  awaitingReply: boolean;
+  errorCode?: string;
+  message?: string;
+}
+
 export interface CrossDeviceDelegateOutcome {
   cardId?: string;
   persisted?: boolean;
@@ -110,8 +130,14 @@ export interface CrossDeviceRelayReceiveOutcome {
   message?: string;
 }
 
-export type CrossDeviceOutboundAction = 'handoff_continue' | 'handoff_return_result' | 'delegate' | 'device_task';
+export type CrossDeviceOutboundAction =
+  | 'cross_device_send'
+  | 'handoff_continue'
+  | 'handoff_return_result'
+  | 'delegate'
+  | 'device_task';
 export type CrossDeviceOutboundScope =
+  | 'cross_device_send'
   | 'conversation_history_and_attachments'
   | 'return_result_to_origin'
   | 'delegate_task_body';
@@ -123,6 +149,21 @@ export interface CrossDeviceOutboundAuthorization {
   scope: CrossDeviceOutboundScope;
   targetConversationId?: string;
 }
+
+export const makeSendToDeviceOutboundAuthorization = (
+  conversationId?: string,
+  targetDeviceId?: string,
+): CrossDeviceOutboundAuthorization => {
+  const auth: CrossDeviceOutboundAuthorization = {
+    action: 'cross_device_send',
+    scope: 'cross_device_send',
+  };
+  const convClean: string = (conversationId ?? '').trim();
+  if (convClean.length > 0) auth.conversationId = convClean;
+  const targetClean: string = (targetDeviceId ?? '').trim();
+  if (targetClean.length > 0) auth.target = targetClean;
+  return auth;
+};
 
 export const makeUserHandoffOutboundAuthorization = (
   conversationId?: string,
@@ -165,6 +206,12 @@ export const buildCrossDeviceOutboundAuthorizationFromTool = (
 ): CrossDeviceOutboundAuthorization | null => {
   if (!conversationId?.trim()) return null;
   const obj: JsonObject = asInputObject(input);
+  if (toolName === 'send_to_device') {
+    return makeSendToDeviceOutboundAuthorization(
+      conversationId,
+      readStringArg(obj, 'deviceId') ?? undefined,
+    );
+  }
   if (toolName === 'device_call' && readStringArg(obj, 'tool') === 'mac_run_task') {
     const deviceId = readStringArg(obj, 'deviceId');
     if (deviceId === null) return null;
@@ -182,7 +229,7 @@ export const buildCrossDeviceOutboundAuthorizationFromTool = (
   }
   if (toolName === 'delegate_to') {
     const targetRaw: string | null = readStringArg(obj, 'target');
-    if (targetRaw !== 'mac' && targetRaw !== 'cloud') return null;
+    if (targetRaw !== 'cloud') return null;
     return makeDelegateOutboundAuthorization(targetRaw, conversationId);
   }
   return null;
@@ -226,6 +273,12 @@ export const describeCrossDeviceOutboundConfirmation = (
     parsed = inputTextOrJson;
   }
   const obj: JsonObject = asInputObject(parsed);
+  if (toolName === 'send_to_device') {
+    const target: string = readStringArg(obj, 'deviceId') ?? '已配对设备';
+    const includeCtx: boolean = obj['includeContext'] === true || obj['includeContext'] === 'true';
+    const scopeText: string = includeCtx ? '本次消息与当前对话精简背景' : '仅发送本次指定消息（不带历史记录）';
+    return `目标：${target} · 范围：${scopeText}`;
+  }
   if (toolName === 'device_call' && readStringArg(obj, 'tool') === 'mac_run_task') {
     return `目标：${readStringArg(obj, 'deviceId') ?? ''} · 范围：本次 Mac 任务的参数`;
   }
@@ -267,7 +320,10 @@ export interface CrossDeviceToolPort {
     path?: string,
     attachmentId?: string,
   ) => Promise<CrossDeviceSendFileOutcome>;
-  handoffConversation: (
+  sendToDevice?: (
+    req: CrossDeviceSendToDeviceInput,
+  ) => Promise<CrossDeviceSendToDeviceOutcome>;
+  handoffConversation?: (
     deviceId?: string,
     pendingTask?: string,
     kind?: HandoffKind,
@@ -278,7 +334,7 @@ export interface CrossDeviceToolPort {
     task: string,
     authorization?: CrossDeviceOutboundAuthorization,
   ) => Promise<CrossDeviceDelegateOutcome>;
-  receiveRelayItem: (relayId: string) => Promise<CrossDeviceRelayReceiveOutcome>;
+  receiveRelayItem?: (relayId: string) => Promise<CrossDeviceRelayReceiveOutcome>;
   persistCardToConversation?: (
     card: UIMessagePartCrossDeviceCard,
     modelId?: string | null,
@@ -304,6 +360,19 @@ const readObjectArg = (obj: JsonObject, key: string): JsonObject => {
     return raw as JsonObject;
   }
   return {};
+};
+
+const readStringArrayArg = (obj: JsonObject, key: string, maxItems: number): string[] => {
+  const raw: JsonValue | undefined = obj[key];
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (let i: number = 0; i < raw.length && out.length < maxItems; i++) {
+    const entry: JsonValue = raw[i];
+    if (typeof entry !== 'string') continue;
+    const trimmed: string = entry.trim();
+    if (trimmed.length > 0 && out.indexOf(trimmed) < 0) out.push(trimmed);
+  }
+  return out;
 };
 
 const textPart = (payload: JsonValue): UIMessagePart => ({
@@ -432,11 +501,11 @@ export const createCrossDeviceTools = (
     },
   });
 
-  // 2. device_call — 按目标工具风险级别；D-lite 注入在线设备 toolSpecs；§4 顺序调用原地更新编排卡片
+  // 2. device_call — 仅用于调用目标设备声明的确定性底层能力
   const specsSuffix: string = formatOnlineDeviceToolSpecsForPrompt(latestDevices);
   const deviceCallTool: AgentTool = makeAgentTool({
     name: 'device_call',
-    description: `通过云端调用另一台在线设备已声明的能力工具（如 Android 虚拟屏工具、Mac 任务工具或剪贴板/媒体工具）。连续多步调用跨设备能力时会自动在当前对话原地更新跨设备编排卡片。${specsSuffix}`,
+    description: `仅用于调用目标设备已声明的确定性底层能力（如设备状态、读写剪贴板、Android 虚拟屏等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。连续多步调用跨设备能力时会自动在当前对话原地更新跨设备编排卡片。${specsSuffix}`,
     parameters: (): InputSchemaObj => makeInputSchemaObj({
       deviceId: { type: 'string', description: '目标设备的 deviceId（来自 device_list）' },
       tool: { type: 'string', description: '目标设备 capabilities 中已声明的工具名' },
@@ -762,7 +831,7 @@ export const createCrossDeviceTools = (
 
   const deviceSendFileTool: AgentTool = makeAgentTool({
     name: 'device_send_file',
-    description: '将工作区文件或当前对话附件发送给指定在线设备，并在对话中插入文件卡片。',
+    description: '仅用于跨端发送工作区文件或当前对话图片/文件本身（不带对话回复预期）；给对方发文字消息、提问或交代事情必须使用 send_to_device。',
     parameters: (): InputSchemaObj => makeInputSchemaObj({
       deviceId: { type: 'string', description: '目标设备的 deviceId' },
       path: { type: 'string', description: '工作区内的相对路径或本机文件路径（与 attachmentId 二选一）' },
@@ -773,163 +842,138 @@ export const createCrossDeviceTools = (
     execute: executeSendFile,
   });
 
-  // 别名：relay_send_file -> device_send_file
-  const relaySendFileAlias: AgentTool = makeAgentTool({
-    name: 'relay_send_file',
-    description: 'device_send_file 的兼容别名：发送文件给指定在线设备。',
+  // 5. send_to_device — 2026-12-06 唯一跨端发消息/对话往返主工具（需宿主出端授权 H-01，完全托管发往已配对设备自动放行）
+  const sendToDeviceTool: AgentTool = makeAgentTool({
+    name: 'send_to_device',
+    description: '向另一台已配对设备（iPhone / 小米 / Mac / 鸿蒙等）发送消息、提问、交代事情或带背景接着聊的唯一入口。消息直接进入对方当前对话流，对方 Amber 会自动处理并回复，结果自动带回当前对话。',
     parameters: (): InputSchemaObj => makeInputSchemaObj({
-      deviceId: { type: 'string', description: '目标设备的 deviceId' },
-      path: { type: 'string', description: '文件路径' },
-      attachmentId: { type: 'string', description: '附件 ID' },
-    }, ['deviceId']),
-    needsApproval: true,
-    allowsAutoApproval: false,
-    execute: executeSendFile,
-  });
-
-  // 别名：relay_receive_item — 不再把原始 base64 塞进模型上下文（F-06）
-  const relayReceiveItemTool: AgentTool = makeAgentTool({
-    name: 'relay_receive_item',
-    description: '接收跨设备快传的条目：图片直接以图像块交给模型，文件落盘为文件卡片并仅向模型返回文件名与摘要。',
-    parameters: (): InputSchemaObj => makeInputSchemaObj({
-      relayId: { type: 'string', description: '中转条目 relayId' },
-      id: { type: 'string', description: 'relayId 的兼容别名' },
-    }, []),
-    execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
-      if (!(await port.isCloudPaired())) {
-        return [errorTextPart('cloud_not_paired', '尚未连接云端，无法接收跨设备文件。')];
-      }
-      const obj: JsonObject = asInputObject(input);
-      const relayId: string | null = readStringArg(obj, 'relayId') ?? readStringArg(obj, 'id');
-      if (relayId === null) {
-        return [errorTextPart('invalid_request', '请提供要接收的 relayId。')];
-      }
-      try {
-        const outcome: CrossDeviceRelayReceiveOutcome = await port.receiveRelayItem(relayId);
-        if (!outcome.ok) {
-          return [errorTextPart(outcome.errorCode ?? 'relay_receive_failed', outcome.message ?? '接收文件失败')];
-        }
-        if (outcome.kind === 'image' && outcome.imageUrl !== undefined && outcome.imageUrl.length > 0) {
-          const img: UIMessagePartImage = outcome.toolScreenshot === true || isToolScreenRelayFile(outcome.mimeType, outcome.name)
-            ? makeProcessScreenshot(outcome.imageUrl, outcome.relayId)
-            : { type: 'image', url: outcome.imageUrl, metadata: null };
-          return [img, textPart({
-            relayId: outcome.relayId,
-            kind: 'image',
-            name: outcome.name,
-            mimeType: outcome.mimeType,
-            sizeBytes: outcome.sizeBytes,
-            summary: outcome.summary,
-          })];
-        }
-        if (outcome.kind === 'file') {
-          const card: UIMessagePartCrossDeviceCard = makeFileCrossDeviceCard({
-            cardId: `file-${outcome.relayId}`,
-            sourceDeviceId: outcome.sourceDeviceId,
-            sourceDeviceName: outcome.sourceDeviceName,
-            title: outcome.name,
-            status: 'done',
-            name: outcome.name,
-            mimeType: outcome.mimeType,
-            sizeBytes: outcome.sizeBytes,
-            relayId: outcome.relayId,
-            localPath: outcome.localPath,
-            direction: 'in',
-          });
-          const summaryPayload: JsonObject = {
-            relayId: outcome.relayId,
-            kind: 'file',
-            name: outcome.name,
-            mimeType: outcome.mimeType,
-            sizeBytes: outcome.sizeBytes,
-            summary: outcome.summary,
-          };
-          if (outcome.localPath !== undefined && outcome.localPath.length > 0) {
-            summaryPayload['localPath'] = outcome.localPath;
-          }
-          return [card, textPart(summaryPayload)];
-        }
-        return [textPart({
-          relayId: outcome.relayId,
-          kind: 'clipboard',
-          text: outcome.text ?? '',
-          summary: outcome.summary,
-        })];
-      } catch (e) {
-        const err: Error = e instanceof Error ? e : new Error(String(e));
-        return [errorTextPart('relay_receive_failed', err.message || '接收跨设备内容失败')];
-      }
-    },
-  });
-
-  // 5. handoff_to_device — 需宿主出端授权与单次确认（H-01）
-  const handoffToDeviceTool: AgentTool = makeAgentTool({
-    name: 'handoff_to_device',
-    description: '将当前对话的完整上下文（摘要、最近最多 30 条消息、附件和未完成事项）接力到另一台设备（kind="continue"），或在接力会话中把结果带回原设备原对话（kind="return_result"）。',
-    parameters: (): InputSchemaObj => makeInputSchemaObj({
-      deviceId: { type: 'string', description: '可选：目标设备 deviceId；留空时允许任意已配对设备接续（或 return_result 时默认回传原设备）' },
-      pendingTask: { type: 'string', description: '可选：当前尚未完成、希望对方继续的事，或 return_result 时的结果摘要' },
-      kind: { type: 'string', enum: ['continue', 'return_result'], description: '可选：continue（默认，接力到其他设备）或 return_result（把结果带回原设备原对话）' },
-    }, []),
+      deviceId: {
+        type: 'string',
+        description: '目标设备 ID（来自 device_list）。若当前仅配对 1 台其他设备可省略自动选择；多台设备时请先查 device_list 填入精确 deviceId。',
+      },
+      message: {
+        type: 'string',
+        description: '要发给目标设备 Amber 的明确消息、问题或任务指令（必填，直接进入对方对话流并触发对方自动回复，结果自动带回当前对话）。',
+      },
+      includeContext: {
+        type: 'boolean',
+        description: '默认 false（只发 message，不带历史记录）。仅当用户明确要求把当前对话背景一起带过去接着聊时传 true。',
+      },
+      attachmentIds: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '可选：仅当用户明确要求顺带发送当前对话中的图片或文件时，传入对应附件 ID 或本地路径（最多 4 个）。',
+      },
+    }, ['message']),
     needsApproval: true,
     allowsAutoApproval: false,
     execute: async (input: JsonValue, _signal?: AbortSignalLike, hostAuth?: CrossDeviceOutboundAuthorization): Promise<UIMessagePart[]> => {
       const obj: JsonObject = asInputObject(input);
-      const deviceId: string | undefined = readStringArg(obj, 'deviceId') ?? undefined;
-      const pendingTask: string | undefined = readStringArg(obj, 'pendingTask') ?? undefined;
-      const kindRaw: string | null = readStringArg(obj, 'kind');
-      const kind: HandoffKind = kindRaw === 'return_result' ? 'return_result' : 'continue';
-      const expectedAction: CrossDeviceOutboundAction = kind === 'return_result'
-        ? 'handoff_return_result'
-        : 'handoff_continue';
-      const expectedScope: CrossDeviceOutboundScope = kind === 'return_result'
-        ? 'return_result_to_origin'
-        : 'conversation_history_and_attachments';
-      if (!matchesCrossDeviceOutboundAuthorization(hostAuth, expectedAction, expectedScope, conversationId, deviceId, readStringArg(obj, 'targetConversationId') ?? undefined)) {
+      const message: string | null = readStringArg(obj, 'message');
+      if (message === null) {
+        return [errorTextPart('invalid_request', '请提供要发给目标设备的具体消息内容 message。')];
+      }
+      const requestedDeviceId: string | null = readStringArg(obj, 'deviceId');
+      const includeContext: boolean = obj['includeContext'] === true || obj['includeContext'] === 'true';
+      const attachmentIds: string[] = readStringArrayArg(obj, 'attachmentIds', 4);
+      if (!matchesCrossDeviceOutboundAuthorization(
+        hostAuth,
+        'cross_device_send',
+        'cross_device_send',
+        conversationId,
+        requestedDeviceId ?? undefined,
+      )) {
         return [textPart({
           status: 'pending_confirmation',
           error: 'outbound_authorization_required',
-          message: '需要你先确认接力目标与发送范围后，才能发送本机对话。',
+          message: '需要你先确认目标设备与发送内容后，才能发出跨端消息。',
         })];
       }
       if (!(await port.isCloudPaired())) {
-        return [errorTextPart('cloud_not_paired', '对话接力需要先在「设置 › Amber 多终端 › 云端」完成连接。')];
+        return [errorTextPart('cloud_not_paired', '跨设备发消息需要先在「设置 › Amber 多终端 › 云端」完成连接。')];
+      }
+      if (port.sendToDevice === undefined) {
+        return [errorTextPart('unsupported', '当前环境暂不支持跨设备对话往返。')];
       }
       try {
-        const outcome: CrossDeviceHandoffOutcome = await port.handoffConversation(
-          deviceId,
-          pendingTask,
-          kind,
-          hostAuth ?? undefined,
+        const selfId: string = (await port.selfDeviceId()).trim();
+        let devices: DeviceCapabilitiesSnapshot[] = [];
+        try {
+          devices = await port.listDevices();
+          latestDevices = devices.slice();
+        } catch (_e) {
+          devices = latestDevices.slice();
+        }
+        const others: DeviceCapabilitiesSnapshot[] = devices.filter(
+          (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId.trim().length > 0 && d.deviceId !== selfId,
         );
+        const deviceRows: JsonValue[] = others.map((d: DeviceCapabilitiesSnapshot): JsonObject => ({
+          deviceId: d.deviceId,
+          deviceName: d.deviceName,
+          platform: d.platform,
+          live: d.online === true,
+        }));
+        let resolved: DeviceCapabilitiesSnapshot | null = null;
+        if (requestedDeviceId === null) {
+          if (others.length === 1) {
+            resolved = others[0];
+          } else if (others.length === 0) {
+            return [textPart({
+              ok: false,
+              error: { code: 'no_paired_device', message: '当前没有其他已配对的设备，请先在「设置 › Amber 多终端」配对后再发送。' },
+              devices: [],
+            })];
+          } else {
+            return [textPart({
+              ok: false,
+              error: { code: 'ambiguous_target_device', message: '当前配对了多台设备，请指定具体的 deviceId 后再发送。' },
+              devices: deviceRows,
+            })];
+          }
+        } else {
+          resolved = others.find((d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === requestedDeviceId) ?? null;
+          if (resolved === null) {
+            return [textPart({
+              ok: false,
+              error: { code: 'unknown_target_device', message: '未找到指定的已配对设备，请从当前已配对设备列表中选择精确的 deviceId。' },
+              devices: deviceRows,
+            })];
+          }
+        }
+        const outcome: CrossDeviceSendToDeviceOutcome = await port.sendToDevice({
+          deviceId: resolved.deviceId,
+          deviceName: resolved.deviceName,
+          requestedDeviceId: requestedDeviceId ?? undefined,
+          message,
+          includeContext,
+          attachmentIds,
+          authorization: hostAuth ?? undefined,
+        });
         if (!outcome.ok || outcome.handoffId.length === 0) {
-          return [errorTextPart(outcome.errorCode ?? 'handoff_failed', outcome.message ?? '发起对话接力失败')];
+          return [errorTextPart(outcome.errorCode ?? 'send_to_device_failed', outcome.message ?? '发送跨端消息失败')];
         }
-        const outJson: JsonObject = {
+        return [textPart({
           ok: true,
+          roundtripId: outcome.roundtripId,
           handoffId: outcome.handoffId,
-          title: outcome.title || '当前对话',
-          summary: outcome.summary,
-          messageCount: outcome.messageCount,
-        };
-        if (outcome.targetDeviceName !== undefined && outcome.targetDeviceName.trim().length > 0) {
-          outJson['targetDeviceName'] = outcome.targetDeviceName.trim();
-        }
-        return [textPart(outJson)];
+          targetDeviceId: outcome.targetDeviceId || resolved.deviceId,
+          targetDeviceName: outcome.targetDeviceName || resolved.deviceName,
+          awaitingReply: true,
+        })];
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));
-        return [errorTextPart('handoff_failed', err.message || '发起对话接力失败')];
+        return [errorTextPart('send_to_device_failed', err.message || '发送跨端消息失败')];
       }
     },
   });
 
-  // 6. delegate_to — 需宿主出端授权与单次确认（H-01）
+  // 6. delegate_to — 仅限云端后台任务（给 Mac 等配对设备发消息/派事统一走 send_to_device）
   const delegateToTool: AgentTool = makeAgentTool({
     name: 'delegate_to',
-    description: '将一项任务交给 Mac 或云端执行，等待或跟踪结果并插入执行结果卡片，同时写回本机会话记录。',
+    description: '将一项后台任务交给 Amber 云端执行（仅限 target="cloud"；给 Mac 或其他已配对设备发消息/交代事情必须使用 send_to_device）。',
     parameters: (): InputSchemaObj => makeInputSchemaObj({
-      target: { type: 'string', enum: ['mac', 'cloud'], description: '执行目标：mac 或 cloud' },
-      task: { type: 'string', description: '要交给目标端执行的具体任务说明' },
+      target: { type: 'string', enum: ['cloud'], description: '执行目标：仅限 cloud（Amber 云端）' },
+      task: { type: 'string', description: '要交给云端执行的具体任务说明' },
     }, ['target', 'task']),
     needsApproval: true,
     allowsAutoApproval: false,
@@ -937,10 +981,13 @@ export const createCrossDeviceTools = (
       const obj: JsonObject = asInputObject(input);
       const targetRaw: string | null = readStringArg(obj, 'target');
       const task: string | null = readStringArg(obj, 'task');
-      if ((targetRaw !== 'mac' && targetRaw !== 'cloud') || task === null) {
-        return [errorTextPart('invalid_request', '请指定 target（"mac" 或 "cloud"）以及具体任务内容 task。')];
+      if (targetRaw !== 'cloud' || task === null) {
+        return [errorTextPart(
+          'invalid_request',
+          'delegate_to 仅支持 target="cloud" 且需提供 task；给 Mac 或其他已配对设备发消息/交代事情请使用 send_to_device。',
+        )];
       }
-      const target: 'mac' | 'cloud' = targetRaw;
+      const target: 'cloud' = 'cloud';
       if (!matchesCrossDeviceOutboundAuthorization(hostAuth, 'delegate', 'delegate_task_body', conversationId, target)) {
         return [textPart({
           status: 'pending_confirmation',
@@ -949,12 +996,11 @@ export const createCrossDeviceTools = (
         })];
       }
       if (!(await port.isSlotPaired(target))) {
-        const label: string = target === 'mac' ? 'Mac' : '云端';
-        return [errorTextPart('not_paired', `尚未连接 ${label}，请先在「设置 › Amber 多终端」完成配对。`)];
+        return [errorTextPart('not_paired', '尚未连接云端，请先在「设置 › Amber 多终端」完成配对。')];
       }
       try {
         const outcome: CrossDeviceDelegateOutcome = await port.delegateTask(target, task, hostAuth ?? undefined);
-        const targetLabel: string = outcome.targetLabel || (target === 'mac' ? 'Mac' : '云端');
+        const targetLabel: string = outcome.targetLabel || '云端';
         if (outcome.persisted === true && outcome.status !== 'running') {
           return [textPart({
             ok: outcome.ok,
@@ -996,13 +1042,11 @@ export const createCrossDeviceTools = (
 
   return [
     deviceListTool,
-    deviceCallTool,
+    sendToDeviceTool,
+    deviceSendFileTool,
     deviceScreenSnapshotTool,
     deviceScreenRecordTool,
-    deviceSendFileTool,
-    handoffToDeviceTool,
+    deviceCallTool,
     delegateToTool,
-    relaySendFileAlias,
-    relayReceiveItemTool,
   ];
 };

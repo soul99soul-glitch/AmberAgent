@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 
 import {
   createCrossDeviceTools,
+  makeSendToDeviceOutboundAuthorization,
   makeUserHandoffOutboundAuthorization,
   makeDelegateOutboundAuthorization,
+  makeProcessScreenshot,
   ScreenRelayTracker,
   normalizeRelayItemMeta,
   canRefreshScreenCard,
@@ -120,6 +122,14 @@ const makeMockPort = (overrides?: Partial<CrossDeviceToolPort>): CrossDeviceTool
     sizeBytes: 20480,
     localPath: path ?? 'report.pdf',
   }),
+  sendToDevice: async (req) => ({
+    ok: true,
+    roundtripId: 'rt_88888888888888888888888888888888',
+    handoffId: 'ho-888',
+    targetDeviceId: req.deviceId,
+    targetDeviceName: req.deviceName,
+    awaitingReply: true,
+  }),
   handoffConversation: async (_deviceId?: string, pendingTask?: string) => ({
     ok: true,
     handoffId: 'ho-888',
@@ -230,7 +240,7 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   assert.equal(emptyPeekOut[0].type, 'text');
   assert.ok((emptyPeekOut[0] as { text: string }).text.includes('local_virtual_screen_unsupported'));
 
-  // 4. device_send_file + relay_send_file alias
+  // 4. device_send_file（旧别名 relay_send_file 与 relay_receive_item 已收敛不再注册给 LLM）
   const sendFileTool: AgentTool = findTool(tools, 'device_send_file');
   assert.equal(toolInvocationPolicy(sendFileTool, { deviceId: 'dev-mac-1', path: 'report.pdf' }).needsApproval, true);
   const sendOut: UIMessagePart[] = await sendFileTool.execute({ deviceId: 'dev-mac-1', path: 'report.pdf' });
@@ -238,45 +248,34 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   assert.equal((sendOut[0] as UIMessagePartCrossDeviceCard).kind, 'file');
   assert.equal(readFileCardPayload(sendOut[0] as UIMessagePartCrossDeviceCard).relayId, 'rel-file-9');
   assert.equal(JSON.parse((sendOut[1] as { text: string }).text).relayId, 'rel-file-9');
-  const relayAlias: AgentTool = findTool(tools, 'relay_send_file');
-  const aliasOut: UIMessagePart[] = await relayAlias.execute({ deviceId: 'dev-mac-1', path: 'notes.md' });
-  assert.equal(aliasOut[0].type, 'crossDeviceCard');
+  assert.equal(tools.some((t) => t.name === 'relay_send_file'), false);
+  assert.equal(tools.some((t) => t.name === 'relay_receive_item'), false);
+  assert.equal(tools.some((t) => t.name === 'handoff_to_device'), false);
 
-  // 5. relay_receive_item never dumps raw base64: image -> image part; file -> file card + summary
-  const recvTool: AgentTool = findTool(tools, 'relay_receive_item');
-  const imgRecv: UIMessagePart[] = await recvTool.execute({ relayId: 'rel-img-1' });
-  assert.equal(imgRecv[0].type, 'image');
-  assert.equal((imgRecv[0] as { url: string }).url, 'file:///data/chat_images/shot.png');
-  assert.ok(!(imgRecv[1] as { text: string }).text.includes('dataBase64'));
-
-  const fileRecv: UIMessagePart[] = await recvTool.execute({ relayId: 'rel-file-2' });
-  assert.equal(fileRecv[0].type, 'crossDeviceCard');
-  const recvFileCard = fileRecv[0] as UIMessagePartCrossDeviceCard;
-  assert.equal(recvFileCard.kind, 'file');
-  assert.equal(readFileCardPayload(recvFileCard).name, 'spec.pdf');
-  assert.equal(readFileCardPayload(recvFileCard).localPath, '/data/relay_files/spec.pdf');
-
-  // 6. handoff_to_device (requires approval + host outbound authorization; §5.2 returns JSON without inserting out card)
-  const handoffTool: AgentTool = findTool(tools, 'handoff_to_device');
-  assert.equal(toolInvocationPolicy(handoffTool, {}).needsApproval, true);
-  const handoffOut: UIMessagePart[] = await handoffTool.execute(
-    { deviceId: 'dev-mac-1', pendingTask: '继续看测试' }, undefined,
-    makeUserHandoffOutboundAuthorization('c1', 'dev-mac-1', 'continue'),
+  // 5. send_to_device（统一对话往返主工具，需宿主出端授权，不插入大卡片）
+  const sendToDeviceTool: AgentTool = findTool(tools, 'send_to_device');
+  assert.equal(toolInvocationPolicy(sendToDeviceTool, { deviceId: 'dev-mac-1', message: '继续看测试' }).needsApproval, true);
+  const sendToOut: UIMessagePart[] = await sendToDeviceTool.execute(
+    { deviceId: 'dev-mac-1', message: '继续看测试' }, undefined,
+    makeSendToDeviceOutboundAuthorization('c1', 'dev-mac-1'),
   );
-  assert.equal(handoffOut.length, 1);
-  assert.equal(handoffOut[0].type, 'text');
-  assert.equal(JSON.parse((handoffOut[0] as { text: string }).text).handoffId, 'ho-888');
+  assert.equal(sendToOut.length, 1);
+  assert.equal(sendToOut[0].type, 'text');
+  const sendToJson = JSON.parse((sendToOut[0] as { text: string }).text) as { ok: boolean; handoffId: string; awaitingReply: boolean };
+  assert.equal(sendToJson.ok, true);
+  assert.equal(sendToJson.handoffId, 'ho-888');
+  assert.equal(sendToJson.awaitingReply, true);
 
-  // 7. delegate_to (requires approval + host outbound authorization; §5.2 returns structured result without result card)
+  // 6. delegate_to（收窄为仅限 cloud，需宿主出端授权）
   const delegateTool: AgentTool = findTool(tools, 'delegate_to');
-  assert.equal(toolInvocationPolicy(delegateTool, { target: 'mac', task: '截桌面图' }).needsApproval, true);
+  assert.equal(toolInvocationPolicy(delegateTool, { target: 'cloud', task: '后台整理周报' }).needsApproval, true);
   const delOut: UIMessagePart[] = await delegateTool.execute(
-    { target: 'mac', task: '截桌面图' }, undefined, makeDelegateOutboundAuthorization('mac', 'c1'),
+    { target: 'cloud', task: '后台整理周报' }, undefined, makeDelegateOutboundAuthorization('cloud', 'c1'),
   );
   assert.equal(delOut.length, 1);
   assert.equal(delOut[0].type, 'text');
   const delPayload = JSON.parse((delOut[0] as { text: string }).text) as { targetLabel: string; attachments: unknown[] };
-  assert.equal(delPayload.targetLabel, 'Mac');
+  assert.equal(delPayload.targetLabel, '云端');
   assert.equal(delPayload.attachments.length, 1);
   assert.equal(persistedCards.length, 0);
 });
@@ -316,7 +315,10 @@ test('device call and relay receive project a single screenshot group and hide t
   const call = await findTool(tools, 'device_call').execute({
     deviceId: 'dev-android-1', tool: 'android_virtual_screen_run',
   });
-  const received = await findTool(tools, 'relay_receive_item').execute({ relayId: 'rel-screen' });
+  const received: UIMessagePart[] = [
+    makeProcessScreenshot('file:///screen-again.jpg', 'rel-screen'),
+    { type: 'text', text: JSON.stringify({ relayId: 'rel-screen', kind: 'image' }), metadata: null },
+  ];
   assert.deepEqual(call.map(part => part.type), ['text', 'image']);
   assert.ok(call[0].type === 'text' && !call[0].text.includes('inline-thumbnail'));
   assert.deepEqual(received.map(part => part.type), ['image', 'text']);
@@ -723,10 +725,10 @@ test('cross-device screen and file permissions ask in cautious/standard/subagent
   }) });
   const tools = createCrossDeviceTools(makeMockPort());
   for (const [name, input] of [
+    ['send_to_device', { deviceId: 'phone', message: '你好' }],
     ['device_screen_snapshot', { deviceId: 'phone' }],
     ['device_call', { deviceId: 'phone', tool: 'screen.snapshot', arguments: {} }],
     ['device_send_file', { deviceId: 'phone', path: 'report.pdf' }],
-    ['relay_send_file', { deviceId: 'phone', path: 'report.pdf' }],
   ] as const) {
     const tool = findTool(tools, name);
     const part = { type: 'tool' as const, toolName: name, toolCallId: 'call', input: JSON.stringify(input),

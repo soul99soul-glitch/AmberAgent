@@ -487,7 +487,7 @@ test('Handoff dismissal survives an offline delete and does not use a replacemen
 });
 
 test('delegate_to writes quick and recovered results once as attributed replies in the original conversation', async () => {
-  const kv = createMemoryKv({ [domain.MAC_GATEWAY_SLOT_KEY]: JSON.stringify(MAC_CONN) });
+  const kv = createMemoryKv({ [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN) });
   let acceptedRequestId = '';
   let finished = false;
   const { gatewayExports, wave2Exports, rcpCalls } = loadGatewayAndWave2(async (req) => {
@@ -500,7 +500,7 @@ test('delegate_to writes quick and recovered results once as attributed replies 
     if (pathname === '/v2/dialogue/events') {
       return createJsonResponse(200, { nextCursor: finished ? 1 : 0, items: finished ? [{
         id: 'remote-result', seq: 1, role: 'assistant', kind: 'task_result', outcome: 'completed',
-        conversationId: 'original-conversation', causedByRequestId: acceptedRequestId, text: 'Mac 执行完毕',
+        conversationId: 'original-conversation', causedByRequestId: acceptedRequestId, text: '云端执行完毕',
       }] : [] });
     }
     throw new Error(`Unhandled: ${req.method} ${req.url}`);
@@ -527,7 +527,11 @@ test('delegate_to writes quick and recovered results once as attributed replies 
       };
       if (name === './MacGatewayClient.ets') return gatewayExports;
       if (name === './CrossDeviceWave2Runtime.ets') return wave2Exports;
-      if (name === './CrossDeviceContinuityRuntime.ets') return { registerIncomingHandoffHandlers() {} };
+      if (name === './CrossDeviceContinuityRuntime.ets') return {
+        registerIncomingHandoffHandlers() {},
+        registerCrossDeviceRoundtripTerminalHandler() {},
+        registerPendingRoundtripRecoveryHandler() {},
+      };
       if (name === './SpecialistBotRuntime.ets') return {};
       if (name === './AtomicJsonFile.ets') return { KeyedAsyncMutex: class {} };
       throw new Error(`Unexpected runtime import: ${name}`);
@@ -538,7 +542,7 @@ test('delegate_to writes quick and recovered results once as attributed replies 
     conversationId: 'original-conversation', kv, getConversation: () => savedConversation,
   });
   const [status] = await tools.find(tool => tool.name === 'delegate_to').execute(
-    { target: 'mac', task: '执行单测' }, undefined, domain.makeDelegateOutboundAuthorization('mac', 'original-conversation'),
+    { target: 'cloud', task: '执行单测' }, undefined, domain.makeDelegateOutboundAuthorization('cloud', 'original-conversation'),
   );
   assert.equal(JSON.parse(status.text).status, 'running');
   finished = true;
@@ -548,8 +552,8 @@ test('delegate_to writes quick and recovered results once as attributed replies 
   await restarted.refreshPendingCrossDeviceDelegations(kv, () => true);
   const [result] = domain.currentMessages(savedConversation);
   assert.equal(result.role, 'assistant');
-  assert.equal(result.modelId, 'mac-gateway');
-  assert.equal(domain.toText(result), 'Mac 执行完毕');
+  assert.equal(result.modelId, 'cloud-gateway');
+  assert.equal(domain.toText(result), '云端执行完毕');
   await restarted.refreshPendingCrossDeviceDelegations(kv, () => true);
   assert.equal(rcpCalls.filter(req => new URL(req.url).pathname === '/v2/dialogue/events').length, 1);
   assert.equal(rcpCalls.filter(req => new URL(req.url).pathname === '/v2/dialogue/messages').length, 1);
@@ -559,10 +563,10 @@ test('delegate_to writes quick and recovered results once as attributed replies 
     conversationId: 'original-conversation', kv, getConversation: () => savedConversation,
   });
   const [quick] = await quickTools.find(tool => tool.name === 'delegate_to').execute(
-    { target: 'mac', task: '再跑一遍' }, undefined, domain.makeDelegateOutboundAuthorization('mac', 'original-conversation'),
+    { target: 'cloud', task: '再跑一遍' }, undefined, domain.makeDelegateOutboundAuthorization('cloud', 'original-conversation'),
   );
   assert.equal(JSON.parse(quick.text).status, 'done');
-  assert.doesNotMatch(quick.text, /Mac 执行完毕/);
+  assert.doesNotMatch(quick.text, /云端执行完毕/);
   assert.equal(domain.currentMessages(savedConversation).length, 2);
   await immediate.refreshPendingCrossDeviceDelegations(kv, () => true);
   assert.equal(domain.currentMessages(savedConversation).length, 2);

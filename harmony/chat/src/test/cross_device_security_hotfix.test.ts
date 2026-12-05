@@ -17,27 +17,27 @@ import {
 
 function makeCountingPort(): {
   port: CrossDeviceToolPort;
-  counts: { handoff: number; delegate: number; isCloudPaired: number; isSlotPaired: number };
+  counts: { sendToDevice: number; delegate: number; isCloudPaired: number; isSlotPaired: number };
 } {
-  const counts = { handoff: 0, delegate: 0, isCloudPaired: 0, isSlotPaired: 0 };
+  const counts = { sendToDevice: 0, delegate: 0, isCloudPaired: 0, isSlotPaired: 0 };
   const port: CrossDeviceToolPort = {
     isCloudPaired: async () => { counts.isCloudPaired++; return true; },
     isSlotPaired: async () => { counts.isSlotPaired++; return true; },
     selfDeviceId: async () => 'harmony-self',
     selfDeviceName: async () => 'Mate',
-    listDevices: async () => [],
-    callDevice: async () => ({ callId: 'c1', status: 'completed', error: null }),
-    captureDeviceScreen: async () => ({ ok: true, imageUrl: 'file:///a.jpg', width: 1, height: 1, deviceName: 'Mac' }),
+    listDevices: async () => [{ deviceId: 'mac-1', deviceName: 'Mac', platform: 'macos', online: true, tools: [] }],
+    callDevice: async () => ({ callId: 'c1', status: 'completed', result: null, error: null }),
+    captureDeviceScreen: async () => ({ ok: true, deviceId: 'mac-1', imageUrl: 'file:///a.jpg', deviceName: 'Mac' }),
     sendFileToDevice: async () => ({ ok: true, relayId: 'r1', name: 'a.txt', mimeType: 'text/plain', sizeBytes: 1 }),
-    handoffConversation: async (deviceId?: string) => {
-      counts.handoff++;
+    sendToDevice: async (req) => {
+      counts.sendToDevice++;
       return {
         ok: true,
-        handoffId: `ho-${counts.handoff}`,
-        title: '测试对话',
-        summary: '摘要',
-        messageCount: 2,
-        targetDeviceName: deviceId ?? 'Mac',
+        roundtripId: `rt_${counts.sendToDevice}`,
+        handoffId: `ho-${counts.sendToDevice}`,
+        targetDeviceId: req.deviceId,
+        targetDeviceName: req.deviceName,
+        awaitingReply: true,
       };
     },
     delegateTask: async (target: 'mac' | 'cloud', task: string) => {
@@ -52,32 +52,28 @@ function makeCountingPort(): {
         status: 'done',
       };
     },
-    receiveRelayItem: async () => ({
-      ok: true, relayId: 'r1', kind: 'clipboard', name: '', mimeType: 'text/plain',
-      sizeBytes: 0, sourceDeviceId: 'd', sourceDeviceName: 'Mac', summary: '',
-    }),
   };
   return { port, counts };
 }
 
-test('H-01: handoff_to_device and delegate_to always ask with target+scope and upload zero times when unauthorized', async () => {
+test('H-01: send_to_device and delegate_to always ask with target+scope and upload zero times when unauthorized', async () => {
   const { port, counts } = makeCountingPort();
   const tools: AgentTool[] = createToolRegistry(createCrossDeviceTools(port, [], 'conversation-a')).tools();
-  const handoffTool: AgentTool = tools.find((t: AgentTool): boolean => t.name === 'handoff_to_device')!;
+  const sendTool: AgentTool = tools.find((t: AgentTool): boolean => t.name === 'send_to_device')!;
   const delegateTool: AgentTool = tools.find((t: AgentTool): boolean => t.name === 'delegate_to')!;
 
-  assert.equal(toolInvocationPolicy(handoffTool, {}).mandatoryApproval, true);
+  assert.equal(toolInvocationPolicy(sendTool, { deviceId: 'mac-1', message: 'hi' }).mandatoryApproval, true);
   assert.equal(toolInvocationPolicy(delegateTool, { target: 'cloud', task: '秘密' }).mandatoryApproval, true);
 
   const resolver = new PermissionDecisionResolver({ pairedTargets: () => ({
     devices: [{ deviceId: 'mac-1', deviceName: 'Mac', platform: 'macos', tools: [] }],
     hasCloud: true, hasMac: true,
   }) });
-  const handoffPart: UIMessagePartTool = {
+  const sendPart: UIMessagePartTool = {
     type: 'tool',
-    toolCallId: 'tc-ho-1',
-    toolName: 'handoff_to_device',
-    input: JSON.stringify({ deviceId: 'mac-1', kind: 'continue' }),
+    toolCallId: 'tc-send-1',
+    toolName: 'send_to_device',
+    input: JSON.stringify({ deviceId: 'mac-1', message: '帮我查一下状态' }),
     output: [],
     approvalState: { type: 'auto' },
     metadata: null,
@@ -93,15 +89,15 @@ test('H-01: handoff_to_device and delegate_to always ask with target+scope and u
   };
 
   // Standard/Cautious and subagent contexts must still ASK with target + scope
-  const hoStdDecision = resolver.resolve(handoffTool, handoffPart, true, false, [], 'normal');
-  assert.equal(hoStdDecision.action, 'ask');
-  assert.ok(hoStdDecision.reason.includes('mac-1'));
-  assert.ok(hoStdDecision.reason.includes('范围'));
+  const sendStdDecision = resolver.resolve(sendTool, sendPart, true, false, [], 'normal');
+  assert.equal(sendStdDecision.action, 'ask');
+  assert.ok(sendStdDecision.reason.includes('mac-1'));
+  assert.ok(sendStdDecision.reason.includes('范围'));
 
   // Under full_auto (normal), paired cross-device target auto-allows; subagent still asks
-  const hoFullAutoDecision = resolver.resolve(handoffTool, handoffPart, true, true, [], 'normal');
-  assert.equal(hoFullAutoDecision.action, 'allow');
-  assert.equal(hoFullAutoDecision.source, 'settings_unattended');
+  const sendFullAutoDecision = resolver.resolve(sendTool, sendPart, true, true, [], 'normal');
+  assert.equal(sendFullAutoDecision.action, 'allow');
+  assert.equal(sendFullAutoDecision.source, 'settings_unattended');
 
   const delDecision = resolver.resolve(delegateTool, delegatePart, true, true, [], 'subagent');
   assert.equal(delDecision.action, 'ask');
@@ -109,10 +105,11 @@ test('H-01: handoff_to_device and delegate_to always ask with target+scope and u
   assert.ok(delDecision.reason.includes('范围'));
 
   // Approval summary discloses target and scope cleanly without raw engineering IDs
-  const hoSummary = buildToolApprovalSummary('handoff_to_device', { deviceId: 'mac-1', kind: 'continue' });
-  assert.ok(hoSummary !== null);
-  assert.ok(hoSummary.lines.some(l => l.label === '目标' && l.value.length > 0));
-  assert.ok(hoSummary.lines.some(l => l.label === '范围' && l.value.includes('30')));
+  const sendSummary = buildToolApprovalSummary('send_to_device', { deviceId: 'mac-1', message: '帮我查一下状态' });
+  assert.ok(sendSummary !== null);
+  assert.ok(sendSummary.lines.some(l => l.label === '目标设备' && l.value.length > 0));
+  assert.ok(sendSummary.lines.some(l => l.label === '消息内容' && l.value.includes('查一下状态')));
+  assert.ok(sendSummary.lines.some(l => l.label === '发送范围' && l.value.includes('不带历史')));
 
   const delSummary = buildToolApprovalSummary('delegate_to', { target: 'cloud', task: '摘要' });
   assert.ok(delSummary !== null);
@@ -120,11 +117,11 @@ test('H-01: handoff_to_device and delegate_to always ask with target+scope and u
   assert.ok(delSummary.lines.some(l => l.label === '范围'));
 
   // Direct tool execution without host authorization performs 0 uploads
-  const blockedHo = await handoffTool.execute({ deviceId: 'mac-1' });
-  assert.equal(JSON.parse((blockedHo[0] as { text: string }).text).status, 'pending_confirmation');
+  const blockedSend = await sendTool.execute({ deviceId: 'mac-1', message: '未授权消息' });
+  assert.equal(JSON.parse((blockedSend[0] as { text: string }).text).status, 'pending_confirmation');
   const blockedDel = await delegateTool.execute({ target: 'cloud', task: '总结' });
   assert.equal(JSON.parse((blockedDel[0] as { text: string }).text).status, 'pending_confirmation');
-  assert.equal(counts.handoff, 0);
+  assert.equal(counts.sendToDevice, 0);
   assert.equal(counts.delegate, 0);
   assert.equal(counts.isCloudPaired, 0);
   assert.equal(counts.isSlotPaired, 0);

@@ -22,6 +22,9 @@ export const HANDOFF_WIRE_RECENT_MESSAGES_LIMIT: number = 10;
 export const HANDOFF_MAX_SUMMARY_CHARS: number = 800;
 export const HANDOFF_MAX_MESSAGE_CHARS: number = 4000;
 export const HANDOFF_MAX_PAYLOAD_BYTES: number = 256 * 1024;
+export const HANDOFF_MAX_ROUNDTRIP_ID_CHARS: number = 128;
+export const PENDING_ROUNDTRIP_RETENTION_MS: number = 24 * 60 * 60 * 1000;
+export const INCOMING_DEVICE_MODEL_PREFIX: string = 'device-in:';
 export const HANDOFF_CONTINUITY_WHAT_MAX_CHARS: number = 600;
 export const HANDOFF_CONTINUITY_MAX_TOOLS: number = 6;
 export const HANDOFF_CONTINUITY_MAX_ARTIFACTS: number = 6;
@@ -119,6 +122,9 @@ export interface ConversationHandoffCreateRequest {
   // §1.2 二期冻结扩展字段
   kind?: HandoffKind;
   targetConversationId?: string;
+  // 2026-12-06 统一对话往返闭环字段（§3.1）
+  roundtripId?: string;
+  autoReturn?: boolean;
   // §2.3 冻结字段
   targetDeviceId?: string;
   sourceDeviceName?: string;
@@ -140,6 +146,8 @@ export interface ConversationHandoffCreateRequest {
 export interface ConversationHandoffItem {
   id: string;
   kind?: HandoffKind;
+  roundtripId?: string;
+  autoReturn?: boolean;
   targetConversationId?: string;
   sourceConversationId?: string;
   conversationId?: string;
@@ -190,6 +198,8 @@ export interface RawConversationHandoffItem {
   id?: string;
   handoffId?: string;
   kind?: string;
+  roundtripId?: string;
+  autoReturn?: boolean;
   targetConversationId?: string;
   sourceConversationId?: string;
   conversationId?: string;
@@ -226,6 +236,13 @@ const trimOptional = (raw: string | undefined): string | undefined => {
   if (typeof raw !== 'string') return undefined;
   const trimmed: string = raw.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+};
+
+export const normalizeRoundtripId = (raw: string | undefined): string | undefined => {
+  const trimmed: string | undefined = trimOptional(raw);
+  if (trimmed === undefined || trimmed.length > HANDOFF_MAX_ROUNDTRIP_ID_CHARS) return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  return trimmed;
 };
 
 const clipText = (raw: string, maxChars: number): string => {
@@ -750,9 +767,11 @@ export const normalizeConversationHandoffItem = (
 
   const kindRaw: string = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : '';
   const kind: HandoffKind = kindRaw === 'return_result' ? 'return_result' : 'continue';
+  const autoReturn: boolean = kind === 'return_result' ? false : raw.autoReturn === true;
   const item: ConversationHandoffItem = {
     id,
     kind,
+    autoReturn,
     host,
     summary,
     messages: normalizedMsgs,
@@ -767,6 +786,8 @@ export const normalizeConversationHandoffItem = (
     createdAtMs,
     expiresAtMs,
   };
+  const roundtripId: string | undefined = normalizeRoundtripId(raw.roundtripId);
+  if (roundtripId !== undefined) item.roundtripId = roundtripId;
   const targetConvId: string | undefined = trimOptional(raw.targetConversationId);
   if (targetConvId !== undefined) item.targetConversationId = targetConvId;
   const srcConvId: string | undefined = trimOptional(raw.sourceConversationId) ?? trimOptional(raw.conversationId);
@@ -834,6 +855,8 @@ const messageTextForHandoff = (m: UIMessage): string => {
 
 export interface HandoffBuildOptions {
   kind?: HandoffKind;
+  roundtripId?: string;
+  autoReturn?: boolean;
   targetConversationId?: string;
   sourceDeviceName?: string;
   pendingTask?: string;
@@ -900,6 +923,15 @@ export const buildHandoffCreateRequestFromMessages = (
   }
   if (options?.kind !== undefined) {
     req.kind = options.kind;
+  }
+  const cleanRoundtripId: string | undefined = normalizeRoundtripId(options?.roundtripId);
+  if (cleanRoundtripId !== undefined) {
+    req.roundtripId = cleanRoundtripId;
+  }
+  if (options?.kind === 'return_result') {
+    req.autoReturn = false;
+  } else if (options?.autoReturn !== undefined) {
+    req.autoReturn = options.autoReturn === true;
   }
   if (options?.targetConversationId !== undefined && options.targetConversationId.trim().length > 0) {
     req.targetConversationId = options.targetConversationId.trim();
@@ -974,6 +1006,15 @@ export const serializeHandoffWirePayload = (
     if (workItemId !== undefined) obj['workItemId'] = workItemId;
     if (req.kind === 'return_result' || req.kind === 'continue') {
       obj['kind'] = req.kind;
+    }
+    const roundtripId: string | undefined = normalizeRoundtripId(req.roundtripId);
+    if (roundtripId !== undefined) {
+      obj['roundtripId'] = roundtripId;
+    }
+    if (req.kind === 'return_result') {
+      obj['autoReturn'] = false;
+    } else if (req.autoReturn !== undefined) {
+      obj['autoReturn'] = req.autoReturn === true;
     }
     if (req.targetDeviceId !== undefined && req.targetDeviceId.trim().length > 0) {
       obj['targetDeviceId'] = req.targetDeviceId.trim();
@@ -1253,6 +1294,7 @@ export const buildReturnResultHandoffRequest = (
   sourceDeviceName: string,
   summaryOverride?: string,
   attachmentsByMessageId?: Record<string, HandoffMessageAttachment[]>,
+  roundtripId?: string,
 ): ConversationHandoffCreateRequest => {
   const req: ConversationHandoffCreateRequest = buildHandoffCreateRequestFromMessages(
     currentConversationId,
@@ -1264,6 +1306,8 @@ export const buildReturnResultHandoffRequest = (
     origin.sourceDeviceId || undefined,
     {
       kind: 'return_result',
+      roundtripId,
+      autoReturn: false,
       targetConversationId: origin.sourceConversationId || undefined,
       sourceDeviceName,
       attachmentsByMessageId,
@@ -1390,4 +1434,244 @@ export const buildReturnResultCrossDeviceCard = (
     detailText,
     attachments,
   });
+};
+
+// ===== 2026-12-06 跨端统一对话往返闭环纯逻辑（§3.2 / §4.1 / §4.2 / §5.5） =====
+
+export type PendingRoundtripReplyState =
+  | 'pending_reply'
+  | 'replying'
+  | 'pending_return'
+  | 'returned'
+  | 'failed';
+
+export interface PendingRoundtripReply {
+  roundtripId: string;
+  handoffId: string;
+  conversationId: string;
+  anchorMessageId: string;
+  sourceDeviceId: string;
+  sourceDeviceName: string;
+  sourceConversationId: string;
+  endpointRole: 'cloud' | 'mac';
+  pairingDeviceId: string;
+  gatewayId?: string;
+  state: PendingRoundtripReplyState;
+  replyText: string | null;
+  replyAttachmentPaths: string[];
+  returnAttempts: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+  updatedAtMs?: number;
+}
+
+export interface RawPendingRoundtripReply {
+  roundtripId?: string;
+  handoffId?: string;
+  conversationId?: string;
+  anchorMessageId?: string;
+  sourceDeviceId?: string;
+  sourceDeviceName?: string;
+  sourceConversationId?: string;
+  endpointRole?: string;
+  pairingDeviceId?: string;
+  gatewayId?: string;
+  state?: string;
+  replyText?: string | null;
+  replyAttachmentPaths?: string[];
+  returnAttempts?: number;
+  createdAtMs?: number;
+  expiresAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export const normalizePendingRoundtripReply = (
+  raw: RawPendingRoundtripReply | null | undefined,
+): PendingRoundtripReply | null => {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+  const roundtripId: string = normalizeRoundtripId(raw.roundtripId) ?? '';
+  const handoffId: string = trimOptional(raw.handoffId) ?? '';
+  const conversationId: string = trimOptional(raw.conversationId) ?? '';
+  const anchorMessageId: string = trimOptional(raw.anchorMessageId) ?? '';
+  if (roundtripId.length === 0 || conversationId.length === 0 || anchorMessageId.length === 0) return null;
+  const rawState: string = typeof raw.state === 'string' ? raw.state.trim().toLowerCase() : '';
+  const state: PendingRoundtripReplyState = rawState === 'replying'
+    || rawState === 'pending_return'
+    || rawState === 'returned'
+    || rawState === 'failed'
+    ? rawState
+    : 'pending_reply';
+  const paths: string[] = [];
+  if (Array.isArray(raw.replyAttachmentPaths)) {
+    for (let i: number = 0; i < raw.replyAttachmentPaths.length; i++) {
+      const p: string = typeof raw.replyAttachmentPaths[i] === 'string' ? raw.replyAttachmentPaths[i].trim() : '';
+      if (p.length > 0) paths.push(p);
+    }
+  }
+  const createdAtMs: number = typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs) && raw.createdAtMs >= 0
+    ? Math.floor(raw.createdAtMs) : 0;
+  const expiresAtMs: number = typeof raw.expiresAtMs === 'number' && Number.isFinite(raw.expiresAtMs) && raw.expiresAtMs > 0
+    ? Math.floor(raw.expiresAtMs) : createdAtMs + 15 * 60 * 1000;
+  const record: PendingRoundtripReply = {
+    roundtripId,
+    handoffId: handoffId || roundtripId,
+    conversationId,
+    anchorMessageId,
+    sourceDeviceId: trimOptional(raw.sourceDeviceId) ?? '',
+    sourceDeviceName: trimOptional(raw.sourceDeviceName) ?? '其他设备',
+    sourceConversationId: trimOptional(raw.sourceConversationId) ?? '',
+    endpointRole: raw.endpointRole === 'mac' ? 'mac' : 'cloud',
+    pairingDeviceId: trimOptional(raw.pairingDeviceId) ?? '',
+    state,
+    replyText: typeof raw.replyText === 'string' ? raw.replyText : null,
+    replyAttachmentPaths: paths,
+    returnAttempts: typeof raw.returnAttempts === 'number' && Number.isFinite(raw.returnAttempts) && raw.returnAttempts >= 0
+      ? Math.floor(raw.returnAttempts) : 0,
+    createdAtMs,
+    expiresAtMs,
+  };
+  const gatewayId: string | undefined = trimOptional(raw.gatewayId);
+  if (gatewayId !== undefined) record.gatewayId = gatewayId;
+  if (typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs) && raw.updatedAtMs >= 0) {
+    record.updatedAtMs = Math.floor(raw.updatedAtMs);
+  }
+  return record;
+};
+
+export const parseIncomingDeviceSourceName = (modelId: string | null | undefined): string | null => {
+  if (typeof modelId !== 'string') return null;
+  const trimmed: string = modelId.trim();
+  if (!trimmed.startsWith(INCOMING_DEVICE_MODEL_PREFIX)) return null;
+  const name: string = trimmed.substring(INCOMING_DEVICE_MODEL_PREFIX.length).trim();
+  return name.length > 0 ? name : null;
+};
+
+/**
+ * §3.2 B 侧提取本次来信正文的唯一优先级：
+ * messages.lastOrNull { role == 'user' && text 非空 }.text → pendingTask → summary。
+ */
+export const extractIncomingRoundtripText = (item: ConversationHandoffItem): string => {
+  const list: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
+  for (let i: number = list.length - 1; i >= 0; i--) {
+    const entry: HandoffRecentMessage = list[i];
+    if (entry.role === 'user' && entry.text.trim().length > 0) {
+      return entry.text.trim();
+    }
+  }
+  const pending: string = (item.pendingTask ?? '').trim();
+  if (pending.length > 0) return pending;
+  return item.summary.trim();
+};
+
+/**
+ * §5.5 构造 B 侧落盘的统一往返来信用户消息：
+ * id = "xdev-in-${key}"，modelId = "device-in:${sourceName}"，附带已下载图片/文件附件。
+ */
+export const buildIncomingRoundtripUserMessage = (
+  item: ConversationHandoffItem,
+  attachments: ReadonlyArray<CrossDeviceCardAttachment> = [],
+): UIMessage => {
+  const key: string = normalizeRoundtripId(item.roundtripId) ?? item.id.trim();
+  const sourceName: string = item.sourceDeviceName.trim() || '其他设备';
+  const bodyText: string = extractIncomingRoundtripText(item);
+  const parts: UIMessagePart[] = [];
+  const downloadedIds: Set<string> = new Set<string>();
+  for (let i: number = 0; i < attachments.length; i++) {
+    const att: CrossDeviceCardAttachment = attachments[i];
+    if (att.relayId !== undefined && att.relayId.trim().length > 0) downloadedIds.add(att.relayId.trim());
+  }
+  const missingNames: string[] = [];
+  const list: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
+  let lastUserMsg: HandoffRecentMessage | null = null;
+  for (let i: number = list.length - 1; i >= 0; i--) {
+    if (list[i].role === 'user') {
+      lastUserMsg = list[i];
+      break;
+    }
+  }
+  if (lastUserMsg !== null && lastUserMsg.attachments !== undefined) {
+    for (let i: number = 0; i < lastUserMsg.attachments.length; i++) {
+      const ref: HandoffMessageAttachment = lastUserMsg.attachments[i];
+      if (!downloadedIds.has(ref.relayId)) missingNames.push(ref.name);
+    }
+  }
+  let finalText: string = bodyText;
+  if (missingNames.length > 0) {
+    const note: string = `[附带文件未下载：${missingNames.join('、')}]`;
+    finalText = finalText.length > 0 ? `${finalText}\n${note}` : note;
+  }
+  if (finalText.length > 0) {
+    parts.push({ type: 'text', text: finalText, metadata: null });
+  }
+  for (let i: number = 0; i < attachments.length; i++) {
+    const att: CrossDeviceCardAttachment = attachments[i];
+    const resolvedUrl: string = (att.url ?? (att.localPath
+      ? (att.localPath.startsWith('file://') ? att.localPath : `file://${att.localPath}`)
+      : '')).trim();
+    if (resolvedUrl.length === 0) continue;
+    if (att.mimeType.startsWith('image/')) {
+      parts.push({ type: 'image', url: resolvedUrl, metadata: null });
+    } else {
+      parts.push({
+        type: 'document',
+        url: resolvedUrl,
+        fileName: att.name || '附件',
+        mime: att.mimeType || 'application/octet-stream',
+        metadata: null,
+      });
+    }
+  }
+  if (parts.length === 0) {
+    parts.push({ type: 'text', text: item.summary.trim() || `来自 ${sourceName} 的消息`, metadata: null });
+  }
+  const createdIso: string = item.createdAtMs > 0
+    ? new Date(Math.floor(item.createdAtMs)).toISOString()
+    : new Date().toISOString();
+  return makeUIMessage('user', parts, {
+    id: `xdev-in-${key}`,
+    createdAt: createdIso,
+    finishedAt: createdIso,
+    modelId: `${INCOMING_DEVICE_MODEL_PREFIX}${sourceName}`,
+  });
+};
+
+/**
+ * §4.1 #2 B 侧往返回复轮次注入的轻量系统提示（防乒乓，保留本机正常工具）。
+ */
+export const buildCrossDeviceRoundtripSystemPrompt = (sourceDeviceName: string): string => {
+  const cleanName: string = sourceDeviceName.trim() || '其他设备';
+  return `[internal:cross_device_roundtrip] 本条用户消息由用户从「${cleanName}」跨端发来。请正常思考、按需使用本机工具并给出最终答复；你的最终回复会由系统自动带回「${cleanName}」的原对话，本轮无需也不应手动发回。`;
+};
+
+/**
+ * §3.2 方向 2：B 侧最终回复正文超过 4000 字时按 4000 字顺次拆成多条 assistant 消息，
+ * 并在首条附带输出附件，确保 A 侧无损拼接还原。
+ */
+export const splitRoundtripReplyMessages = (
+  text: string,
+  attachments?: HandoffMessageAttachment[],
+): HandoffRecentMessage[] => {
+  const clean: string = text.trim();
+  const hasAtts: boolean = attachments !== undefined && attachments.length > 0;
+  if (clean.length === 0) {
+    if (!hasAtts) return [];
+    return [{ role: 'assistant', text: '', attachments: attachments!.slice() }];
+  }
+  const out: HandoffRecentMessage[] = [];
+  let offset: number = 0;
+  while (offset < clean.length) {
+    let end: number = Math.min(clean.length, offset + HANDOFF_MAX_MESSAGE_CHARS);
+    if (end < clean.length) {
+      const codeUnit: number = clean.charCodeAt(end - 1);
+      if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) end -= 1;
+    }
+    const chunk: string = clean.substring(offset, end);
+    const entry: HandoffRecentMessage = { role: 'assistant', text: chunk };
+    if (out.length === 0 && hasAtts) {
+      entry.attachments = attachments!.slice();
+    }
+    out.push(entry);
+    offset = end;
+  }
+  return out;
 };

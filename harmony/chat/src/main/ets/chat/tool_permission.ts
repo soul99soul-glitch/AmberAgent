@@ -175,6 +175,7 @@ export const toolHasSessionGrant = (tool: UIMessagePartTool): boolean => {
 };
 
 const CROSS_DEVICE_MANDATORY_APPROVAL_TOOLS: ReadonlyArray<string> = [
+  'send_to_device',
   'device_screen_snapshot',
   'device_screen_record',
   'device_send_file',
@@ -215,6 +216,14 @@ export const isPairedCrossDeviceTarget = (
 ): boolean => {
   if (targets === undefined || !CROSS_DEVICE_MANDATORY_APPROVAL_TOOLS.includes(toolName)) return false;
   const obj: JsonObject = parseToolInputObject(rawInput);
+  if (toolName === 'send_to_device') {
+    if (!targets.hasCloud) return false;
+    const deviceId: string | null = optInputString(obj, ['deviceId']);
+    if (deviceId === null) {
+      return targets.devices.length === 1;
+    }
+    return targets.devices.some((device: DeviceCapabilitiesSnapshot): boolean => device.deviceId === deviceId);
+  }
   if (toolName === 'amber_drop_send') {
     const platform: string | undefined = optInputString(obj, ['target_platform', 'targetPlatform'])?.toLowerCase();
     return targets.hasCloud && targets.devices.some(
@@ -222,7 +231,7 @@ export const isPairedCrossDeviceTarget = (
   }
   if (toolName === 'delegate_to') {
     const target: string | undefined = optInputString(obj, ['target'])?.toLowerCase();
-    return (target === 'mac' && targets.hasMac) || (target === 'cloud' && targets.hasCloud);
+    return target === 'cloud' && targets.hasCloud;
   }
   const isReturn: boolean = toolName === 'handoff_to_device'
     && optInputString(obj, ['kind'])?.toLowerCase() === 'return_result';

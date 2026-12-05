@@ -8,7 +8,7 @@ import type {
 } from '@amber/chat-domain';
 import {
   ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
-  miniAppStatusProjection, parseAskUserQuestions, streamToolIndex, stripInternalCloudMessageSuffix,
+  miniAppStatusProjection, parseAskUserQuestions, parseIncomingDeviceSourceName, streamToolIndex, stripInternalCloudMessageSuffix,
   isProcessScreenshot, isProcessScreenCard, isToolScreenFileCard, readHandoffCardPayload,
 } from '@amber/chat-domain';
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
@@ -1308,8 +1308,22 @@ export struct AgentMessageRow {
     return readHandoffCardPayload(only).direction === 'in';
   }
 
+  private incomingDeviceSourceLabel(): string {
+    if (this.message.role !== 'user') return '';
+    const sourceName: string | null = parseIncomingDeviceSourceName(this.message.modelId);
+    return sourceName !== null ? `来自 ${sourceName}` : '';
+  }
+
   build(): void {
     Column() {
+      if (this.incomingDeviceSourceLabel().length > 0) {
+        Text(this.incomingDeviceSourceLabel())
+          .fontSize(11)
+          .fontColor(INK3)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ bottom: 4, right: 4 })
+      }
       if (!this.isCompactHandoffSourceRow()) {
         ChatMessageAvatar({
           message: this.message,

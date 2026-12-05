@@ -123,12 +123,44 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     atomicModule.exports, () => ({}), atomicModule,
   );
   let activeChatConvId = '';
+  const pendingRoundtripMap = new Map();
+  let registeredTerminalHandler = null;
+  let registeredRecoveryHandler = null;
   const continuityMock = {
-    buildContinuityPacketForConversation: async () => undefined,
+    buildContinuityPacketForConversation: async () => ({
+      mode: 'explicit_handoff',
+      topicTitle: '联调讨论',
+      whatJustHappened: '刚才聊了跨端架构',
+      toolSummaries: [],
+      artifactRefs: [],
+      workingMemories: [],
+      openLoops: [],
+    }),
     getActiveChatConversationId: () => activeChatConvId,
     selectHandoffConversationIfEmpty: (id) => { activeChatConvId ||= id; },
     getCrossDeviceContinuityRuntime: () => ({ clearHandoffPreviewSignal() {} }),
     registerIncomingHandoffHandlers() {},
+    registerCrossDeviceRoundtripTerminalHandler(fn) { registeredTerminalHandler = fn; },
+    registerPendingRoundtripRecoveryHandler(fn) { registeredRecoveryHandler = fn; },
+    markContinuityAutoGreeted: async (convId) => {
+      const rec = savedContinuities.get(convId);
+      if (rec) rec.autoGreeted = true;
+    },
+    getPendingRoundtripReply: async (rtId) => pendingRoundtripMap.get(rtId) ?? null,
+    readPendingRoundtripReplies: async () => Array.from(pendingRoundtripMap.values()),
+    upsertPendingRoundtripReply: async (rec) => {
+      const copy = { ...rec, replyAttachmentPaths: [...(rec.replyAttachmentPaths || [])] };
+      pendingRoundtripMap.set(copy.roundtripId, copy);
+      return copy;
+    },
+    updatePendingRoundtripReply: async (rtId, mutator) => {
+      const existing = pendingRoundtripMap.get(rtId);
+      if (!existing) return null;
+      const next = mutator({ ...existing, replyAttachmentPaths: [...(existing.replyAttachmentPaths || [])] });
+      if (!next) return existing;
+      pendingRoundtripMap.set(rtId, next);
+      return next;
+    },
     savePendingConversationContinuity: async (convId, item, _kv, continuityId, localAttachments) => {
       const rec = {
         continuityId: continuityId || `handoff:${item.id}`,
@@ -180,6 +212,9 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     toolsExports: toolsModule.exports,
     sessionExports: sessionModule.exports,
     savedContinuities,
+    pendingRoundtripMap,
+    getRegisteredTerminalHandler: () => registeredTerminalHandler,
+    getRegisteredRecoveryHandler: () => registeredRecoveryHandler,
     rcpCalls,
     appStorageMap,
   };
@@ -767,4 +802,493 @@ test('HMS registration sends provider and the installed application ID', async (
   assert.deepEqual(JSON.parse(rcpCalls[0].body), {
     token: 'hms-tok-1', platform: 'harmony', provider: 'hms', appId: 'app.amber.deepread',
   });
+});
+
+test('2026-12-06 unified roundtrip entry: send_to_device default vs includeContext, Persist-Before-Ack, auto-return & roundtripId dedup', async () => {
+  const kv = createMemoryKv({ [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN) });
+  let convA = domain.makeConversation('conv-origin-a', [
+    domain.toMessageNode(domain.makeUserMessage('之前的私密闲聊 1')),
+    domain.toMessageNode(domain.makeUIMessage('assistant', [{ type: 'text', text: '之前的回复 1', metadata: null }])),
+  ]);
+  let convB = domain.makeConversation('conv-target-b', [
+    domain.toMessageNode(domain.makeUserMessage('B 端本地消息')),
+  ]);
+  const enqueuedRoundtrips = [];
+  let failWriteB = true;
+  let returnFailOnce = true;
+  const postedHandoffs = [];
+
+  const { toolsExports, pendingRoundtripMap, rcpCalls } = loadPhase2EntryHarness(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    if (request.method === 'GET' && pathname === '/v2/devices/capabilities') {
+      return createJsonResponse(200, {
+        devices: [
+          { deviceId: CLOUD_CONN.deviceId, deviceName: 'Pura X', platform: 'harmony', online: true, tools: [] },
+          { deviceId: 'dev-xiaomi-15', deviceName: '小米 15', platform: 'android', online: true, tools: [] },
+        ],
+      });
+    }
+    if (request.method === 'POST' && pathname === '/v2/handoff') {
+      const body = JSON.parse(request.body);
+      if (body.kind === 'return_result' && returnFailOnce) {
+        returnFailOnce = false;
+        return createJsonResponse(503, { error: 'temporary_unavailable' });
+      }
+      postedHandoffs.push(body);
+      return createJsonResponse(200, {
+        id: `hnd-${postedHandoffs.length}`,
+        kind: body.kind,
+        roundtripId: body.roundtripId,
+        autoReturn: body.kind === 'return_result' ? false : body.autoReturn === true,
+        host: body.host,
+        summary: body.summary,
+        messages: body.messages,
+        sourceDeviceId: CLOUD_CONN.deviceId,
+        sourceDeviceName: body.sourceDeviceName,
+        sourcePlatform: 'harmony',
+        targetDeviceId: body.targetDeviceId,
+        createdAtMs: Date.now(),
+        expiresAtMs: Date.now() + 900_000,
+      });
+    }
+    if (request.method === 'DELETE' && pathname.startsWith('/v2/handoff/')) {
+      return createJsonResponse(200, { deleted: true, id: pathname.split('/').pop() });
+    }
+    return createJsonResponse(404, { error: 'not_found' });
+  }, undefined, {
+    getChatKvStore: () => kv,
+    getChatRepository: () => ({
+      getById: async (id) => (id === convA.id ? convA : (id === convB.id ? convB : null)),
+      save: async (next) => {
+        if (next.id === convA.id) convA = next;
+        if (next.id === convB.id) convB = next;
+      },
+      listRecent: async () => [],
+    }),
+    getConversationRunService: () => ({
+      isBusy: () => false,
+      mutateStoredConversation: async (id, update) => {
+        if (id === convB.id) {
+          if (failWriteB) return null;
+          const updated = await update(convB);
+          if (updated) convB = updated;
+          return updated;
+        }
+        if (id === convA.id) {
+          const updated = await update(convA);
+          if (updated) convA = updated;
+          return updated;
+        }
+        return null;
+      },
+      enqueueCrossDeviceRoundtripReply: async (conversationId, roundtripId, sourceDeviceName, anchorMessageId) => {
+        enqueuedRoundtrips.push({ conversationId, roundtripId, sourceDeviceName, anchorMessageId });
+      },
+    }),
+  });
+
+  // 1. A 侧调用 send_to_device：默认 includeContext=false 只发指定正文，不带历史与 continuity
+  const tools = toolsExports.createEntryCrossDeviceTools({
+    conversationId: convA.id,
+    kv,
+    getConversation: () => convA,
+  });
+  const sendTool = tools.find((t) => t.name === 'send_to_device');
+  assert.ok(sendTool !== undefined);
+  const [outDefault] = await sendTool.execute(
+    { message: '帮我查一下明天北京天气' },
+    undefined,
+    domain.makeSendToDeviceOutboundAuthorization(convA.id),
+  );
+  const resDefault = JSON.parse(outDefault.text);
+  assert.equal(resDefault.ok, true);
+  assert.match(resDefault.roundtripId, /^rt_[a-f0-9]+$/);
+  assert.equal(resDefault.targetDeviceId, 'dev-xiaomi-15');
+  assert.equal(resDefault.targetDeviceName, '小米 15');
+  assert.equal(resDefault.awaitingReply, true);
+  assert.equal(postedHandoffs[0].kind, 'continue');
+  assert.equal(postedHandoffs[0].autoReturn, true);
+  assert.equal(postedHandoffs[0].messages.length, 1);
+  assert.equal(postedHandoffs[0].messages[0].text, '帮我查一下明天北京天气');
+  assert.equal(postedHandoffs[0].continuity, undefined);
+
+  // includeContext=true 才附带近期历史与 continuity，最后一条 user 固定为本次 message
+  await sendTool.execute(
+    { deviceId: 'dev-xiaomi-15', message: '把这段接着弄完', includeContext: true },
+    undefined,
+    domain.makeSendToDeviceOutboundAuthorization(convA.id, 'dev-xiaomi-15'),
+  );
+  assert.equal(postedHandoffs[1].messages.length, 3);
+  assert.equal(postedHandoffs[1].messages[2].text, '把这段接着弄完');
+  assert.ok(postedHandoffs[1].continuity !== undefined);
+
+  // 2. B 侧收到 autoReturn=true：Persist-Before-Ack（落盘失败不 ACK），成功后写 xdev-in & PendingRoundtripReply 再 ACK
+  const incomingRt = domain.normalizeConversationHandoffItem({
+    id: 'hnd-in-rt-1',
+    kind: 'continue',
+    roundtripId: 'rt_e2e_0001',
+    autoReturn: true,
+    sourceDeviceId: 'dev-xiaomi-15',
+    sourceDeviceName: '小米 15',
+    sourceConversationId: convA.id,
+    targetDeviceId: CLOUD_CONN.deviceId,
+    summary: '问明天北京天气',
+    messages: [{ role: 'user', text: '明天北京天气如何？' }],
+    createdAtMs: Date.now(),
+    expiresAtMs: Date.now() + 900_000,
+  }, 'cloud');
+  incomingRt.gatewayId = CLOUD_CONN.gatewayId;
+  incomingRt.pairedDeviceId = CLOUD_CONN.deviceId;
+
+  await assert.rejects(toolsExports.autoAcceptIncomingHandoff(incomingRt, kv, convB.id), /尚未保存/);
+  assert.equal(rcpCalls.some((r) => r.method === 'DELETE' && r.url.includes('hnd-in-rt-1')), false);
+  assert.equal(pendingRoundtripMap.size, 0);
+  assert.equal(enqueuedRoundtrips.length, 0);
+
+  failWriteB = false;
+  const accepted = await toolsExports.autoAcceptIncomingHandoff(incomingRt, kv, convB.id);
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.conversationId, convB.id);
+  const inMsg = domain.currentMessages(convB).find((m) => m.id === 'xdev-in-rt_e2e_0001');
+  assert.ok(inMsg !== undefined);
+  assert.equal(inMsg.role, 'user');
+  assert.equal(inMsg.modelId, 'device-in:小米 15');
+  assert.equal(domain.toText(inMsg), '明天北京天气如何？');
+  assert.equal(pendingRoundtripMap.get('rt_e2e_0001')?.state, 'pending_reply');
+  assert.equal(rcpCalls.some((r) => r.method === 'DELETE' && r.url.includes('hnd-in-rt-1')), true);
+  assert.equal(enqueuedRoundtrips.length, 1);
+
+  // 重复投递同 roundtripId（换了新的 handoffId）：不重复写用户气泡，但仍 ACK 云端
+  const dupRt = { ...incomingRt, id: 'hnd-in-rt-dup' };
+  await toolsExports.autoAcceptIncomingHandoff(dupRt, kv, convB.id);
+  assert.equal(domain.currentMessages(convB).filter((m) => m.id === 'xdev-in-rt_e2e_0001').length, 1);
+  assert.equal(rcpCalls.some((r) => r.method === 'DELETE' && r.url.includes('hnd-in-rt-dup')), true);
+
+  // 3. B 侧终态自动回传：首次 503 失败后退避重试成功，强制 autoReturn=false，终态锁防重复回传
+  const sentOk = await toolsExports.completeCrossDeviceRoundtripReply({
+    conversationId: convB.id,
+    roundtripId: 'rt_e2e_0001',
+    outcome: 'completed',
+    replyText: '明天北京晴转多云，气温 8~18℃。',
+    replyAttachmentPaths: [],
+  }, kv, [1, 1]);
+  assert.equal(sentOk, true);
+  assert.equal(pendingRoundtripMap.get('rt_e2e_0001')?.state, 'returned');
+  const retWire = postedHandoffs.at(-1);
+  assert.equal(retWire.kind, 'return_result');
+  assert.equal(retWire.roundtripId, 'rt_e2e_0001');
+  assert.equal(retWire.autoReturn, false);
+  assert.equal(retWire.targetDeviceId, 'dev-xiaomi-15');
+  assert.equal(retWire.targetConversationId, convA.id);
+  // 单次终态锁：重复调用不再上传
+  const postedBeforeDup = postedHandoffs.length;
+  assert.equal(await toolsExports.completeCrossDeviceRoundtripReply({
+    conversationId: convB.id,
+    roundtripId: 'rt_e2e_0001',
+    outcome: 'completed',
+    replyText: '重复回传',
+    replyAttachmentPaths: [],
+  }, kv, [1]), false);
+  assert.equal(postedHandoffs.length, postedBeforeDup);
+
+  // 4. A 侧收到 return_result：按 roundtripId 去重（即使 B 重试生成了不同 handoffId 也只写 1 条），绝不触发生成
+  const ret1 = domain.normalizeConversationHandoffItem({
+    id: 'hnd-ret-attempt-1',
+    kind: 'return_result',
+    roundtripId: 'rt_e2e_0001',
+    autoReturn: true,
+    sourceDeviceId: 'dev-xiaomi-15',
+    sourceDeviceName: '小米 15',
+    targetDeviceId: CLOUD_CONN.deviceId,
+    targetConversationId: convA.id,
+    summary: '明天北京晴转多云',
+    messages: [{ role: 'assistant', text: '明天北京晴转多云，气温 8~18℃。' }],
+    createdAtMs: Date.now(),
+    expiresAtMs: Date.now() + 900_000,
+  }, 'cloud');
+  ret1.gatewayId = CLOUD_CONN.gatewayId;
+  ret1.pairedDeviceId = CLOUD_CONN.deviceId;
+  const ret2 = { ...ret1, id: 'hnd-ret-attempt-2' };
+
+  assert.equal(await toolsExports.applyIncomingReturnResultHandoff(ret1, kv), true);
+  assert.equal(await toolsExports.applyIncomingReturnResultHandoff(ret2, kv), true);
+  const retMsgs = domain.currentMessages(convA).filter((m) => m.id === 'xdev-return-rt_e2e_0001');
+  assert.equal(retMsgs.length, 1);
+  assert.equal(retMsgs[0].role, 'assistant');
+  assert.equal(retMsgs[0].modelId, 'device:小米 15');
+  assert.equal(domain.toText(retMsgs[0]), '明天北京晴转多云，气温 8~18℃。');
+
+  // 原对话已删除：安全丢弃并 ACK，不崩溃
+  const deletedConvRet = { ...ret1, id: 'hnd-ret-deleted', roundtripId: 'rt_deleted', targetConversationId: 'conv-deleted' };
+  assert.equal(await toolsExports.applyIncomingReturnResultHandoff(deletedConvRet, kv), true);
+  assert.equal(rcpCalls.some((r) => r.method === 'DELETE' && r.url.includes('hnd-ret-deleted')), true);
+});
+
+test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: tool isolation, prompt injection, auto-return & crash recovery', async () => {
+  const kv = createMemoryKv();
+  const roundtripRecords = new Map();
+  roundtripRecords.set('rt_b_run_1', {
+    roundtripId: 'rt_b_run_1',
+    handoffId: 'hnd-b-1',
+    conversationId: 'conv-b-1',
+    anchorMessageId: 'xdev-in-rt_b_run_1',
+    sourceDeviceId: 'dev-ios-1',
+    sourceDeviceName: 'iPhone 18 Pro',
+    sourceConversationId: 'conv-a-1',
+    endpointRole: 'cloud',
+    pairingDeviceId: 'dev-hm-1',
+    state: 'pending_reply',
+    replyText: null,
+    replyAttachmentPaths: [],
+    returnAttempts: 0,
+    createdAtMs: Date.now(),
+    expiresAtMs: Date.now() + 900_000,
+  });
+
+  // 1. 验证 ConversationRunTools 硬过滤 send_to_device，保留本机工具（含 refreshTools）
+  const runToolsCode = transpileEts('../main/ets/platform_impl/ConversationRunTools.ets');
+  const runToolsMod = { exports: {} };
+  new Function('exports', 'require', 'module', runToolsCode)(runToolsMod.exports, (id) => {
+    if (id === '@kit.PerformanceAnalysisKit') return { hilog: { info() {}, warn() {}, error() {} } };
+    if (id === '@amber/chat-domain') return domain;
+    if (id === './ConversationRunToolScope.ets') return { scopeRunTools: (t) => t };
+    if (id === './ChatKvStoreProvider.ets') return { resolveChatKvStore: () => kv };
+    if (id === './CrossDeviceWave2Runtime.ets') return { getCachedPairedDevices: () => [] };
+    if (id === './MacGatewayClient.ets') return { loadDualSlotGateways: async () => ({ cloud: null, mac: null }) };
+    throw new Error(`Unexpected import in ConversationRunTools: ${id}`);
+  }, runToolsMod);
+
+  const weatherTool = domain.makeAgentTool({ name: 'weather_read', description: '查天气', execute: async () => [] });
+  const sendToDeviceTool = domain.makeAgentTool({ name: 'send_to_device', description: '发消息', execute: async () => [] });
+  const fakeCtx = {
+    conversationId: 'conv-b-1',
+    roundtripId: 'rt_b_run_1',
+    roundtripSourceDeviceName: 'iPhone 18 Pro',
+    isWakeupSynthesis: false,
+    seed: {
+      subAgentEnabled: false,
+      runtime: { api: {}, params: { model: { modelId: 'm1' } } },
+      agentRuntime: {
+        autoApproveAllToolCalls: false,
+        autoApproveHighRiskToolCalls: false,
+        speculativeToolExecution: { enabled: false, maxConcurrentTools: 1 },
+        maxToolLoopSteps: 8,
+      },
+    },
+    activeConversation: () => domain.makeConversation('conv-b-1', []),
+    activityStore: {},
+    consumeSteer: async () => [],
+    hasPendingSteer: () => false,
+    subscribeSteerSignal: () => () => {},
+    onExecutionStageChange() {},
+    onStepPreempted() {},
+  };
+  const loopOpts = await runToolsMod.exports.buildConversationToolLoop(fakeCtx, {
+    prepareTools: async () => ({ profiledTools: [weatherTool, sendToDeviceTool], terminalGuard: null, goalAdapter: undefined }),
+    compressProvider: () => ({}),
+    loadSubAgentTools: async () => [],
+    warnIfToolAbilityMissing() {},
+    createSkillTools: async () => [],
+    createCatalog: (_c, list) => ({ baseTools: list, tools: list, recipeAdapter: undefined, pluginAdapter: undefined }),
+    createAutoApprovalReview: () => undefined,
+  });
+  assert.deepEqual(loopOpts.tools.map((t) => t.name), ['weather_read']);
+  const refreshedTools = await loopOpts.refreshTools();
+  assert.deepEqual(refreshedTools.map((t) => t.name), ['weather_read']);
+
+  // 2. 验证 ConversationRunService 的 cross_device_roundtrip：置 replying、跑工具循环、终态触发回传
+  const terminalPayloads = [];
+  let savedConv = domain.makeConversation('conv-b-1', [
+    domain.toMessageNode(domain.makeUIMessage('user', [{ type: 'text', text: '明天北京天气如何', metadata: null }], {
+      id: 'xdev-in-rt_b_run_1', modelId: 'device-in:iPhone 18 Pro',
+    })),
+  ]);
+  const runServiceCode = transpileEts('../main/ets/platform_impl/ConversationRunService.ets');
+  const runServiceMod = { exports: {} };
+  const appStorage = new Map();
+  global.AppStorage = {
+    get: (k) => appStorage.get(k),
+    setOrCreate: (k, v) => appStorage.set(k, v),
+  };
+  new Function('exports', 'require', 'module', runServiceCode)(runServiceMod.exports, (id) => {
+    if (id === '@amber/chat-domain') {
+      return {
+        ...domain,
+        runAgenticToolLoop: async (conv, deps) => {
+          const reply = domain.makeUIMessage('assistant', [{ type: 'text', text: '明天北京晴，10~20℃。', metadata: null }], {
+            id: 'asst-rt-1',
+          });
+          const next = domain.patchConversation(conv, {
+            messageNodes: conv.messageNodes.concat([domain.toMessageNode(reply)]),
+          });
+          await deps.store.save(next);
+          return next;
+        },
+      };
+    }
+    if (id === 'BuildProfile') return { default: { DEBUG: false } };
+    if (id === './SSHForegroundApproval.ets') return { assertSSHForegroundApproval: async () => {} };
+    if (id === './ConversationRunAuxiliary.ets') return { refreshPersonaStatus() {} };
+    if (id === './EntryAbortController.ets') return {
+      EntryAbortController: class {
+        constructor() { this.signal = { aborted: false, addEventListener() {}, removeEventListener() {} }; }
+        abort() { this.signal.aborted = true; }
+      },
+    };
+    if (id === './ConversationRunGuard.ets') return {
+      beginConversationRun: () => () => {},
+      beginConversationCompaction: () => () => {},
+      isConversationCompacting: () => false,
+    };
+    if (id === './BackgroundGenerationKeepAlive.ets') return { reportGenerationProgress() {} };
+    if (id === './GenerationProgressTracker.ets') return {
+      GenerationProgressTracker: class {
+        seedBaseline() {}
+        observe() { return { chars: 0, bytes: 0 }; }
+        totals() { return { chars: 0, bytes: 0 }; }
+      },
+    };
+    if (id === './ConversationBrowserGuard.ets') return { releaseConversationBrowserRun() {} };
+    if (id === './NativePluginJsTransport.ets') return { cancelNativePluginJsConversation() {} };
+    if (id === './CrossDeviceContinuityRuntime.ets') return {
+      clearPendingConversationContinuity: async () => {},
+      getCrossDeviceContinuityRuntime: () => ({ recordWakeupWhisper() {} }),
+      markContinuityAutoGreeted: async () => {},
+      readPendingConversationContinuity: async () => null,
+      getPendingRoundtripReply: async (rtId) => roundtripRecords.get(rtId) ?? null,
+      findReplyingRoundtripForConversation: async () => null,
+      updatePendingRoundtripReply: async (rtId, mutator) => {
+        const cur = roundtripRecords.get(rtId);
+        if (!cur) return null;
+        const next = mutator(cur);
+        if (next) roundtripRecords.set(rtId, next);
+        return next;
+      },
+      dispatchCrossDeviceRoundtripTerminal: async (payload) => { terminalPayloads.push(payload); },
+    };
+    throw new Error(`Unexpected import in ConversationRunService: ${id}`);
+  }, runServiceMod);
+
+  let seenRoundtripCtx = null;
+  const service = new runServiceMod.exports.ConversationRunService(
+    {
+      kv,
+      repository: {
+        getById: async (id) => (id === savedConv.id ? savedConv : null),
+        save: async (c) => { savedConv = c; },
+      },
+      compactStore: { getCompacts: async () => [] },
+      loadAssistants: async () => [{ id: 'a1', regexes: [] }],
+    },
+    {
+      prepareSeed: async () => ({
+        runtime: {
+          modelContextWindowTokens: 8000,
+          params: { model: { modelId: 'm1' } },
+          assistant: { localTools: [], regexes: [] },
+        },
+        agentRuntime: {},
+      }),
+      materializeConversationDocuments: async (c) => c,
+      materializeDocumentParts: async (p) => p,
+      buildTurnDeps: (ctx) => {
+        seenRoundtripCtx = { roundtripId: ctx.roundtripId, source: ctx.roundtripSourceDeviceName };
+        return {
+          assistant: { streamOutput: true, localTools: [], regexes: [] },
+          store: { save: (c) => ctx.save(c) },
+          provider: { streamText: async () => {} },
+        };
+      },
+      buildToolLoop: async () => ({ tools: [weatherTool] }),
+      cancelApprovalTriage() {},
+      scheduleApprovalTriage() {},
+      completeAuxiliary() {},
+      evaluateCompletion: async () => null,
+    },
+  );
+
+  await service.enqueueCrossDeviceRoundtripReply('conv-b-1', 'rt_b_run_1', 'iPhone 18 Pro', 'xdev-in-rt_b_run_1');
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.deepEqual(seenRoundtripCtx, { roundtripId: 'rt_b_run_1', source: 'iPhone 18 Pro' });
+  assert.equal(roundtripRecords.get('rt_b_run_1')?.state, 'replying');
+  assert.equal(terminalPayloads.length, 1);
+  assert.equal(terminalPayloads[0].outcome, 'completed', `unexpected error: ${terminalPayloads[0].errorMessage}`);
+  assert.equal(terminalPayloads[0].roundtripId, 'rt_b_run_1');
+  assert.equal(terminalPayloads[0].replyText, '明天北京晴，10~20℃。');
+
+  // 3. 验证前后台恢复：pending_reply 自动补跑、pending_return 自动补发、崩溃后残留 replying 不重跑 LLM 而是汇报中断
+  const recKv = createMemoryKv({ [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN) });
+  const recoveredEnqueued = [];
+  const recoveredPosted = [];
+  const recHarness = loadPhase2EntryHarness(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    if (request.method === 'POST' && pathname === '/v2/handoff') {
+      const body = JSON.parse(request.body);
+      recoveredPosted.push(body);
+      return createJsonResponse(200, {
+        id: `hnd-rec-${recoveredPosted.length}`,
+        kind: body.kind,
+        roundtripId: body.roundtripId,
+        autoReturn: false,
+        host: 'local',
+        summary: body.summary,
+        messages: body.messages,
+        sourceDeviceId: CLOUD_CONN.deviceId,
+        sourceDeviceName: body.sourceDeviceName,
+        sourcePlatform: 'harmony',
+        targetDeviceId: body.targetDeviceId,
+        createdAtMs: Date.now(),
+        expiresAtMs: Date.now() + 900_000,
+      });
+    }
+    return createJsonResponse(404, { error: 'not_found' });
+  }, undefined, {
+    getChatKvStore: () => recKv,
+    getChatRepository: () => ({
+      getById: async () => domain.makeConversation('conv-crashed', [
+        domain.toMessageNode(domain.makeUIMessage('user', [{ type: 'text', text: '被杀掉前的来信', metadata: null }], {
+          id: 'xdev-in-rt_crashed', modelId: 'device-in:iPhone 18 Pro',
+        })),
+      ]),
+      save: async () => {},
+      listRecent: async () => [],
+    }),
+    getConversationRunService: () => ({
+      isBusy: () => false,
+      mutateStoredConversation: async () => null,
+      enqueueCrossDeviceRoundtripReply: async (conversationId, roundtripId) => {
+        recoveredEnqueued.push({ conversationId, roundtripId });
+      },
+    }),
+  });
+  const now = Date.now();
+  recHarness.pendingRoundtripMap.set('rt_pending_reply', {
+    roundtripId: 'rt_pending_reply', handoffId: 'h1', conversationId: 'conv-1', anchorMessageId: 'xdev-in-rt_pending_reply',
+    sourceDeviceId: 'dev-ios-1', sourceDeviceName: 'iPhone 18 Pro', sourceConversationId: 'conv-a',
+    endpointRole: 'cloud', pairingDeviceId: CLOUD_CONN.deviceId, gatewayId: CLOUD_CONN.gatewayId,
+    state: 'pending_reply', replyText: null, replyAttachmentPaths: [], returnAttempts: 0,
+    createdAtMs: now, expiresAtMs: now + 600_000,
+  });
+  recHarness.pendingRoundtripMap.set('rt_pending_return', {
+    roundtripId: 'rt_pending_return', handoffId: 'h2', conversationId: 'conv-2', anchorMessageId: 'xdev-in-rt_pending_return',
+    sourceDeviceId: 'dev-ios-1', sourceDeviceName: 'iPhone 18 Pro', sourceConversationId: 'conv-a',
+    endpointRole: 'cloud', pairingDeviceId: CLOUD_CONN.deviceId, gatewayId: CLOUD_CONN.gatewayId,
+    state: 'pending_return', replyText: '补发成功的结果', replyAttachmentPaths: [], returnAttempts: 1,
+    createdAtMs: now, expiresAtMs: now + 600_000,
+  });
+  recHarness.pendingRoundtripMap.set('rt_crashed', {
+    roundtripId: 'rt_crashed', handoffId: 'h3', conversationId: 'conv-crashed', anchorMessageId: 'xdev-in-rt_crashed',
+    sourceDeviceId: 'dev-ios-1', sourceDeviceName: 'iPhone 18 Pro', sourceConversationId: 'conv-a',
+    endpointRole: 'cloud', pairingDeviceId: CLOUD_CONN.deviceId, gatewayId: CLOUD_CONN.gatewayId,
+    state: 'replying', replyText: null, replyAttachmentPaths: [], returnAttempts: 0,
+    createdAtMs: now, expiresAtMs: now + 600_000,
+  });
+
+  await recHarness.toolsExports.recoverPendingRoundtripReplies(recKv);
+  assert.deepEqual(recoveredEnqueued, [{ conversationId: 'conv-1', roundtripId: 'rt_pending_reply' }]);
+  assert.equal(recHarness.pendingRoundtripMap.get('rt_pending_return')?.state, 'returned');
+  assert.equal(recHarness.pendingRoundtripMap.get('rt_crashed')?.state, 'failed');
+  assert.equal(recoveredPosted.some((b) => b.roundtripId === 'rt_pending_return' && b.kind === 'return_result' && b.autoReturn === false), true);
+  assert.equal(recoveredPosted.some((b) => b.roundtripId === 'rt_crashed' && b.kind === 'return_result' && b.summary.includes('暂时没能完成回复')), true);
 });

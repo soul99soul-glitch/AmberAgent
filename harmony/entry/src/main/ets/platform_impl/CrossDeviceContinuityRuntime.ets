@@ -26,12 +26,15 @@ import type {
   JsonObject,
   KeyValueStore,
   PendingConversationContinuity,
+  PendingRoundtripReply,
   RawConversationHandoffItem,
   RawPendingConversationContinuity,
+  RawPendingRoundtripReply,
   UIMessage,
 } from '@amber/chat-domain';
 import {
   DEVICE_EVENTS_DEFAULT_WAIT_SECONDS,
+  PENDING_ROUNDTRIP_RETENTION_MS,
   buildHandoffContinuityPacket,
   computeSseReconnectDelayMs,
   currentMessages,
@@ -41,6 +44,7 @@ import {
   makeHandoffContinuityId,
   normalizeConversationHandoffItem,
   normalizePendingConversationContinuity,
+  normalizePendingRoundtripReply,
   normalizeRelayItemMeta,
   pickLatestFreshCheckpoint,
 } from '@amber/chat-domain';
@@ -60,6 +64,7 @@ const DOMAIN: number = 0x0001;
 const TAG: string = 'Amber.CrossDeviceContinuity';
 const EVENTS_CURSOR_PREFIX: string = 'xdev_device_events_seq_v1:';
 const PENDING_CONTINUITY_PREFIX: string = 'xdev_pending_continuity_v1/';
+const PENDING_ROUNDTRIP_REPLIES_KEY: string = 'xdev_pending_roundtrip_replies_v1';
 const WHISPER_TTL_MS: number = 15 * 60 * 1000;
 const HANDOFF_SIGNAL_TTL_MS: number = 15 * 60 * 1000;
 const FALLBACK_HANDOFF_POLL_INTERVAL_MS: number = 8000;
@@ -127,6 +132,52 @@ export const dispatchIncomingHandoffItem = async (
   }
   if (incomingHandoffAutoAcceptHandler !== null) {
     await incomingHandoffAutoAcceptHandler(item, kv);
+  }
+};
+
+export interface CrossDeviceRoundtripTerminalPayload {
+  conversationId: string;
+  roundtripId: string;
+  outcome: 'completed' | 'failed' | 'cancelled';
+  replyText: string;
+  replyAttachmentPaths: string[];
+  errorMessage?: string;
+}
+
+export type CrossDeviceRoundtripTerminalHandler = (
+  payload: CrossDeviceRoundtripTerminalPayload,
+  kv: KeyValueStore,
+) => Promise<void>;
+
+export type PendingRoundtripRecoveryHandler = (kv: KeyValueStore) => Promise<void>;
+
+let roundtripTerminalHandler: CrossDeviceRoundtripTerminalHandler | null = null;
+let pendingRoundtripRecoveryHandler: PendingRoundtripRecoveryHandler | null = null;
+
+export const registerCrossDeviceRoundtripTerminalHandler = (
+  handler: CrossDeviceRoundtripTerminalHandler,
+): void => {
+  roundtripTerminalHandler = handler;
+};
+
+export const dispatchCrossDeviceRoundtripTerminal = async (
+  payload: CrossDeviceRoundtripTerminalPayload,
+  kv: KeyValueStore,
+): Promise<void> => {
+  if (roundtripTerminalHandler !== null) {
+    await roundtripTerminalHandler(payload, kv);
+  }
+};
+
+export const registerPendingRoundtripRecoveryHandler = (
+  handler: PendingRoundtripRecoveryHandler,
+): void => {
+  pendingRoundtripRecoveryHandler = handler;
+};
+
+export const dispatchPendingRoundtripRecovery = async (kv: KeyValueStore): Promise<void> => {
+  if (pendingRoundtripRecoveryHandler !== null) {
+    await pendingRoundtripRecoveryHandler(kv);
   }
 };
 
@@ -346,6 +397,139 @@ export const clearPendingConversationContinuity = async (
   });
 };
 
+// ── 2026-12-06 统一对话往返 PendingRoundtripReply KV 持久存储（§4.2，零 DB 迁移，24h 自动清理） ──
+
+const roundtripStoreMutex: KeyedAsyncMutex = new KeyedAsyncMutex();
+
+const isRetainedRoundtripRecord = (record: PendingRoundtripReply, nowMs: number): boolean => {
+  if (record.state === 'returned' || record.state === 'failed') {
+    const anchorMs: number = record.updatedAtMs ?? record.createdAtMs;
+    return anchorMs === 0 || nowMs - anchorMs < PENDING_ROUNDTRIP_RETENTION_MS;
+  }
+  // 活跃态记录保留到过期后 24 小时用于幂等去重
+  const expireAnchor: number = record.expiresAtMs > 0 ? record.expiresAtMs : record.createdAtMs;
+  return expireAnchor === 0 || nowMs - expireAnchor < PENDING_ROUNDTRIP_RETENTION_MS;
+};
+
+const readRoundtripMapUnlocked = async (
+  store: KeyValueStore,
+  nowMs: number,
+): Promise<Record<string, PendingRoundtripReply>> => {
+  const result: Record<string, PendingRoundtripReply> = {};
+  try {
+    const raw: string | null = await store.get(PENDING_ROUNDTRIP_REPLIES_KEY);
+    if (raw === null || raw.trim().length === 0) return result;
+    const parsed: Record<string, RawPendingRoundtripReply> = JSON.parse(raw) as Record<string, RawPendingRoundtripReply>;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return result;
+    const keys: string[] = Object.keys(parsed);
+    for (let i: number = 0; i < keys.length; i++) {
+      const normalized: PendingRoundtripReply | null = normalizePendingRoundtripReply(parsed[keys[i]]);
+      if (normalized !== null && isRetainedRoundtripRecord(normalized, nowMs)) {
+        result[normalized.roundtripId] = normalized;
+      }
+    }
+  } catch (_e) {
+    // 损坏数据安全回退为空表
+  }
+  return result;
+};
+
+export const readPendingRoundtripReplies = async (
+  kv?: KeyValueStore,
+): Promise<PendingRoundtripReply[]> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const map: Record<string, PendingRoundtripReply> = await readRoundtripMapUnlocked(store, Date.now());
+  const out: PendingRoundtripReply[] = [];
+  const keys: string[] = Object.keys(map);
+  for (let i: number = 0; i < keys.length; i++) {
+    out.push(map[keys[i]]);
+  }
+  out.sort((a: PendingRoundtripReply, b: PendingRoundtripReply): number => a.createdAtMs - b.createdAtMs);
+  return out;
+};
+
+export const getPendingRoundtripReply = async (
+  roundtripId: string,
+  kv?: KeyValueStore,
+): Promise<PendingRoundtripReply | null> => {
+  const key: string = roundtripId.trim();
+  if (key.length === 0) return null;
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  const map: Record<string, PendingRoundtripReply> = await readRoundtripMapUnlocked(store, Date.now());
+  return map[key] ?? null;
+};
+
+export const findReplyingRoundtripForConversation = async (
+  conversationId: string,
+  kv?: KeyValueStore,
+): Promise<PendingRoundtripReply | null> => {
+  const cleanConvId: string = conversationId.trim();
+  if (cleanConvId.length === 0) return null;
+  const list: PendingRoundtripReply[] = await readPendingRoundtripReplies(kv);
+  for (let i: number = list.length - 1; i >= 0; i--) {
+    const rec: PendingRoundtripReply = list[i];
+    if (rec.conversationId === cleanConvId && rec.state === 'replying') {
+      return rec;
+    }
+  }
+  return null;
+};
+
+export const upsertPendingRoundtripReply = async (
+  record: PendingRoundtripReply,
+  kv?: KeyValueStore,
+): Promise<PendingRoundtripReply> => {
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  return roundtripStoreMutex.withLock(PENDING_ROUNDTRIP_REPLIES_KEY, async (): Promise<PendingRoundtripReply> => {
+    const nowMs: number = Date.now();
+    const map: Record<string, PendingRoundtripReply> = await readRoundtripMapUnlocked(store, nowMs);
+    const saved: PendingRoundtripReply = {
+      roundtripId: record.roundtripId,
+      handoffId: record.handoffId,
+      conversationId: record.conversationId,
+      anchorMessageId: record.anchorMessageId,
+      sourceDeviceId: record.sourceDeviceId,
+      sourceDeviceName: record.sourceDeviceName,
+      sourceConversationId: record.sourceConversationId,
+      endpointRole: record.endpointRole,
+      pairingDeviceId: record.pairingDeviceId,
+      gatewayId: record.gatewayId,
+      state: record.state,
+      replyText: record.replyText,
+      replyAttachmentPaths: record.replyAttachmentPaths.slice(),
+      returnAttempts: record.returnAttempts,
+      createdAtMs: record.createdAtMs,
+      expiresAtMs: record.expiresAtMs,
+      updatedAtMs: nowMs,
+    };
+    map[saved.roundtripId] = saved;
+    await store.put(PENDING_ROUNDTRIP_REPLIES_KEY, JSON.stringify(map));
+    return saved;
+  });
+};
+
+export const updatePendingRoundtripReply = async (
+  roundtripId: string,
+  mutator: (existing: PendingRoundtripReply) => PendingRoundtripReply | null,
+  kv?: KeyValueStore,
+): Promise<PendingRoundtripReply | null> => {
+  const key: string = roundtripId.trim();
+  if (key.length === 0) return null;
+  const store: KeyValueStore = kv ?? getChatKvStore();
+  return roundtripStoreMutex.withLock(PENDING_ROUNDTRIP_REPLIES_KEY, async (): Promise<PendingRoundtripReply | null> => {
+    const nowMs: number = Date.now();
+    const map: Record<string, PendingRoundtripReply> = await readRoundtripMapUnlocked(store, nowMs);
+    const existing: PendingRoundtripReply | undefined = map[key];
+    if (existing === undefined) return null;
+    const next: PendingRoundtripReply | null = mutator(existing);
+    if (next === null) return existing;
+    next.updatedAtMs = nowMs;
+    map[key] = next;
+    await store.put(PENDING_ROUNDTRIP_REPLIES_KEY, JSON.stringify(map));
+    return next;
+  });
+};
+
 // ── 长轮询与接力收件箱 ──
 
 class CrossDeviceContinuityRuntimeController {
@@ -393,8 +577,9 @@ class CrossDeviceContinuityRuntimeController {
     const store: KeyValueStore = kv ?? getChatKvStore();
     this.activeKvStore = store;
     if (this.foreground) {
-      // 已在前台再次回调时仍主动补拉一次接力，防止遗漏
+      // 已在前台再次回调时仍主动补拉一次接力并补跑/补发未完成往返
       this.pullPendingHandoffsNow(store).catch((): void => {});
+      dispatchPendingRoundtripRecovery(store).catch((): void => {});
       return;
     }
     this.destroyed = false;
@@ -402,6 +587,7 @@ class CrossDeviceContinuityRuntimeController {
     this.backoffAttempt = 0;
     this.startLoop(store, true);
     this.pullPendingHandoffsNow(store).catch((): void => {});
+    dispatchPendingRoundtripRecovery(store).catch((): void => {});
     if (!this.sseConnected || this.eventsUnsupportedKey.length > 0) {
       this.ensureFallbackHandoffPoll(store);
     }
@@ -420,6 +606,7 @@ class CrossDeviceContinuityRuntimeController {
     const store: KeyValueStore = kv ?? getChatKvStore();
     this.activeKvStore = store;
     this.pullPendingHandoffsNow(store).catch((): void => {});
+    dispatchPendingRoundtripRecovery(store).catch((): void => {});
     if (this.polling) return;
     this.backoffAttempt = 0;
     this.startLoop(store, true);

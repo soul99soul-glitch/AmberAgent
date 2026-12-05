@@ -143,6 +143,7 @@ const TOOL_STATIC_LABELS: Record<string, string> = {
   'episode_recall': '回忆归档话题',
   'device_list': '查看在线设备',
   'cross_device_list': '查看在线设备',
+  'send_to_device': '发消息给另一台设备',
   'device_call': '在另一台设备上执行操作',
   'device_screen_snapshot': '查看设备屏幕',
   'device_screen_record': '录制设备屏幕',
@@ -172,6 +173,10 @@ export const toolStaticLabel = (toolName: string, input?: JsonObject): string | 
   }
   if (toolName === 'settings_set_model_slot') {
     return modelSlotActionTitle(input !== undefined ? stringField(input, 'slot') : null);
+  }
+  if (toolName === 'send_to_device' && input !== undefined) {
+    const devId: string | null = stringField(input, 'deviceId');
+    return `发消息给 ${resolveCrossDeviceDisplayName(devId)}`;
   }
   if (toolName === 'device_call' && input !== undefined) {
     const devName: string = resolveCrossDeviceDisplayName(stringField(input, 'deviceId'));
@@ -643,6 +648,21 @@ export const buildToolApprovalSummary = (
     }
     return summaryOf(title, toolName, out);
   }
+  if (toolName === 'send_to_device') {
+    const devId: string | null = scalarText(input, 'deviceId');
+    const target: string = devId !== null ? resolveCrossDeviceDisplayName(devId, '所选设备') : '已配对设备';
+    out.add('目标设备', target);
+    out.add('消息内容', scalarText(input, 'message'));
+    const includeCtx: boolean = input['includeContext'] === true || input['includeContext'] === 'true';
+    out.add('发送范围', includeCtx ? '本次消息与当前对话精简背景' : '仅发送这条消息（不带历史记录）');
+    return summaryOf(
+      `发消息给 ${target}`,
+      toolName,
+      out,
+      '批准后将发给目标设备，对方会自动回复并带回结果。',
+      'caution',
+    );
+  }
   if (toolName === 'device_call') {
     const devName: string = resolveCrossDeviceDisplayName(scalarText(input, 'deviceId'), '所选设备');
     const subTool: string | null = scalarText(input, 'tool');
@@ -930,6 +950,12 @@ export const buildToolHumanDetail = (
     }
   }
 
+  if (toolName === 'send_to_device') {
+    const targetName: string | null = scalarText(maskedOut, 'targetDeviceName');
+    if (targetName !== null && maskedOut['ok'] === true) {
+      outputSummary = `已发给 ${targetName}，回复完成后会自动带回当前对话。`;
+    }
+  }
   if (toolName === 'device_call') {
     const subTool: string | null = stringField(input, 'tool');
     if (subTool !== null && subTool.length > 0) {
