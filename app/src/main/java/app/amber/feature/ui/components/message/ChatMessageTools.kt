@@ -206,6 +206,15 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 tool = tool,
                 arguments = arguments,
             )
+            val approvalSummary = remember(tool.toolName, arguments) {
+                formatApprovalCardSummary(tool.toolName, arguments)
+            }
+            val approvalNotice = jevApprovalNotice(tool)
+                ?: if (approvalSummary == null) {
+                    app.amber.feature.tools.describeCrossDeviceOutboundConfirmation(tool.toolName, arguments)
+                } else {
+                    null
+                }
             ChatToolApprovalCard(
                 title = title,
                 toolName = tool.toolName,
@@ -220,15 +229,20 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 onApprove = { onToolApproval?.invoke(tool.toolCallId, true, "") },
                 actionsEnabled = onToolApproval != null,
                 approveEnabled = sshCanApprove,
-                notice = app.amber.feature.tools.describeCrossDeviceOutboundConfirmation(tool.toolName, arguments)
-                    ?: jevApprovalNotice(tool),
+                summary = approvalSummary,
+                notice = approvalNotice,
                 riskBanner = a11yNotice,
                 highRisk = a11yNotice != null,
                 extraContent = sshExtraContent ?: a11yExtraContent,
             )
         } else {
+            val capsuleTitle = if (status == AgentToolStatus.RUNNING) {
+                app.amber.core.service.describeToolActivityNaturally(tool.toolName, arguments)
+            } else {
+                title
+            }
             AgentToolCallCapsule(
-                title = title,
+                title = capsuleTitle,
                 toolName = tool.toolName,
                 icon = getToolIcon(tool.toolName, memoryAction),
                 kind = toolKind,
@@ -479,6 +493,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             arguments = previewArguments,
             content = content,
             output = tool.output,
+            displayTitle = title,
+            status = status,
             onDismissRequest = { showResult = false }
         )
     }

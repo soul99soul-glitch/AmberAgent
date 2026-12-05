@@ -526,7 +526,11 @@ class AgentToolDispatcher(
                 SshApprovalTargetGuard.executionArgs(tool, args)
             }
             logInfo("execute: ${resolved.name} argKeys=${(args as? JsonObject)?.keys.orEmpty()}")
-            val outboundAuth = if (tool.approvalState is ToolApprovalState.Approved) {
+            val outboundAuthorized = tool.approvalState is ToolApprovalState.Approved ||
+                (decision.action == PermissionDecisionAction.ALLOW &&
+                    decision.source == "settings_unattended" &&
+                    invocationContext == ToolInvocationContext.Normal)
+            val outboundAuth = if (outboundAuthorized) {
                 app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(
                     toolName = resolved.name,
                     conversationId = permissionContext?.conversationId,

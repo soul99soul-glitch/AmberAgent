@@ -808,7 +808,8 @@ class CrossDevicePhase2Test {
         val estimatedMaxBytes = (profile30.bitrateBps.toLong() * profile30.durationSeconds) / 8L
         assertTrue("30s recording budget must stay safely under 8 MiB", estimatedMaxBytes < VirtualDisplayScreenRecorder.MAX_VIDEO_BYTES)
 
-        // 3) PermissionDecisionResolver enforces per-call approval on device_screen_record even in unattended mode
+        // 3) PermissionDecisionResolver enforces per-call approval on device_screen_record in Standard-Auto
+        // and allows unattended execution in FULL_AUTONOMOUS normal user turns
         val resolver = PermissionDecisionResolver()
         val recTool = app.amber.ai.core.Tool(
             name = TOOL_DEVICE_SCREEN_RECORD,
@@ -824,15 +825,25 @@ class CrossDevicePhase2Test {
             toolName = TOOL_DEVICE_SCREEN_RECORD,
             input = """{"seconds":5}""",
         )
-        val decision = resolver.resolve(
+        val standardDecision = resolver.resolve(
+            tool = callRecTool,
+            toolDef = recTool,
+            autoApproveTools = true,
+            autoApproveHighRiskTools = false,
+            autoApprovedToolNames = setOf(TOOL_DEVICE_SCREEN_RECORD),
+            invocationContext = ToolInvocationContext.Normal,
+        )
+        assertEquals(PermissionDecisionAction.ASK, standardDecision.action)
+
+        val fullAutoDecision = resolver.resolve(
             tool = callRecTool,
             toolDef = recTool,
             autoApproveTools = true,
             autoApproveHighRiskTools = true,
-            autoApprovedToolNames = setOf(TOOL_DEVICE_SCREEN_RECORD),
+            autoApprovedToolNames = emptySet(),
             invocationContext = ToolInvocationContext.Normal,
         )
-        assertEquals(PermissionDecisionAction.ASK, decision.action)
+        assertEquals(PermissionDecisionAction.ALLOW, fullAutoDecision.action)
     }
 
     @Test

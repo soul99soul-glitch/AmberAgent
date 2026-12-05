@@ -42,7 +42,7 @@ internal fun SandboxSheetHeader(
     val supporting = when {
         isWebPreview -> activity.operationPreviewUrl()?.webHostPreview().orEmpty()
         activity.runtime.isNotBlank() -> activity.runtime
-        else -> activity.toolName
+        else -> activity.operationPreviewKindLabel()
     }
     Surface(
         modifier = Modifier.fillMaxWidth(),

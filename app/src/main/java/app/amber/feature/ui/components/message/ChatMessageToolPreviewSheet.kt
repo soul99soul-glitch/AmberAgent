@@ -1,11 +1,13 @@
 package app.amber.feature.ui.components.message
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -13,29 +15,53 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
+import app.amber.agent.R
+import app.amber.ai.ui.UIMessagePart
+import app.amber.core.memory.store.MemoryRepository
+import app.amber.core.utils.JsonInstant
+import app.amber.core.utils.JsonInstantPretty
+import app.amber.core.utils.jsonPrimitiveOrNull
+import app.amber.core.utils.maskSensitiveJson
+import app.amber.core.utils.openUrl
+import app.amber.feature.ui.components.richtext.MarkdownBlock
+import app.amber.feature.ui.components.richtext.ZoomableAsyncImage
+import app.amber.feature.ui.components.ui.Favicon
+import app.amber.feature.ui.components.ui.workspaceColors
+import app.amber.feature.ui.context.LocalSettings
+import app.amber.feature.ui.theme.LocalAmberTokens
+import app.amber.highlight.HighlightText
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Trash2
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -44,22 +70,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import app.amber.ai.ui.UIMessagePart
-import app.amber.highlight.HighlightText
-import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.Trash2
-import app.amber.agent.R
-import app.amber.core.memory.store.MemoryRepository
-import app.amber.feature.ui.components.richtext.HighlightCodeBlock
-import app.amber.feature.ui.components.richtext.MarkdownBlock
-import app.amber.feature.ui.components.richtext.ZoomableAsyncImage
-import app.amber.feature.ui.components.ui.Favicon
-import app.amber.feature.ui.components.ui.FormItem
-import app.amber.core.utils.JsonInstant
-import app.amber.core.utils.JsonInstantPretty
-import app.amber.core.utils.jsonPrimitiveOrNull
-import app.amber.core.utils.maskSensitiveJson
-import app.amber.core.utils.openUrl
 import org.koin.compose.koinInject
 
 @Composable
@@ -68,6 +78,9 @@ internal fun ToolCallPreviewSheet(
     arguments: JsonElement,
     content: JsonElement?,
     output: List<UIMessagePart>,
+    displayTitle: String? = null,
+    status: AgentToolStatus? = null,
+    developerMode: Boolean = LocalSettings.current.developerMode,
     onDismissRequest: () -> Unit = {}
 ) {
     val memoryRepo: MemoryRepository = koinInject()
@@ -92,15 +105,15 @@ internal fun ToolCallPreviewSheet(
         onDismissRequest = onDismissRequest,
         content = {
             when {
-                content == null -> GenericToolPreview(
+                content == null -> HumanToolDetailContent(
                     toolName = toolName,
+                    displayTitle = displayTitle,
+                    status = status,
                     arguments = arguments,
+                    content = null,
                     output = emptyList(),
-                    isMemoryOperation = false,
-                    memoryId = null,
-                    memoryRepo = memoryRepo,
-                    scope = scope,
-                    onDismissRequest = onDismissRequest
+                    developerMode = developerMode,
+                    onDeleteMemory = null,
                 )
 
                 screenReceipt != null -> ScreenToolReceiptDetailSheetContent(
@@ -117,15 +130,24 @@ internal fun ToolCallPreviewSheet(
                 )
 
                 toolName == ToolNames.SCRAPE_WEB -> ScrapeWebPreview(content = content)
-                else -> GenericToolPreview(
+                else -> HumanToolDetailContent(
                     toolName = toolName,
+                    displayTitle = displayTitle,
+                    status = status,
                     arguments = arguments,
+                    content = content,
                     output = output,
-                    isMemoryOperation = isMemoryOperation,
-                    memoryId = memoryId,
-                    memoryRepo = memoryRepo,
-                    scope = scope,
-                    onDismissRequest = onDismissRequest
+                    developerMode = developerMode,
+                    onDeleteMemory = if (isMemoryOperation && memoryId != null) {
+                        {
+                            scope.launch {
+                                memoryRepo.deleteMemory(memoryId)
+                                onDismissRequest()
+                            }
+                        }
+                    } else {
+                        null
+                    },
                 )
             }
         },
@@ -291,91 +313,268 @@ private fun ScrapeWebPreview(content: JsonElement) {
     }
 }
 
+/**
+ * Plain-language detail sheet for tool calls. By default shows only human-readable
+ * destination, summary fields, readable content body, and outcome — never raw tool names
+ * or JSON payloads. Raw debug details appear only behind the existing `developerMode` setting.
+ */
 @Composable
-private fun GenericToolPreview(
+internal fun HumanToolDetailContent(
     toolName: String,
+    displayTitle: String?,
+    status: AgentToolStatus?,
     arguments: JsonElement,
+    content: JsonElement?,
     output: List<UIMessagePart>,
-    isMemoryOperation: Boolean,
-    memoryId: Int?,
-    memoryRepo: MemoryRepository,
-    scope: kotlinx.coroutines.CoroutineScope,
-    onDismissRequest: () -> Unit
+    developerMode: Boolean,
+    onDeleteMemory: (() -> Unit)? = null,
 ) {
+    val tokens = LocalAmberTokens.current
+    val workspace = workspaceColors()
+    val summary = remember(toolName, displayTitle, arguments, content, output, status) {
+        formatToolDetailSummary(
+            toolName = toolName,
+            displayTitle = displayTitle,
+            arguments = arguments,
+            content = content,
+            output = output,
+            status = status,
+        )
+    }
+    var showDebugJson by remember(toolName) { mutableStateOf(false) }
+
+    val badgeFg = when {
+        summary.isError -> workspace.red
+        status == AgentToolStatus.SUCCEEDED -> workspace.green
+        else -> tokens.accent
+    }
+    val badgeBg = badgeFg.copy(alpha = if (tokens.isDark) 0.20f else 0.12f)
+
     Column(
         modifier = Modifier
+            .fillMaxWidth()
             .fillMaxHeight(0.8f)
-            .padding(16.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = stringResource(R.string.chat_message_tool_call_title),
-                style = MaterialTheme.typography.headlineSmall,
-                textAlign = TextAlign.Center
+                text = summary.title,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = tokens.ink,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
 
-            if (isMemoryOperation && memoryId != null) {
-                IconButton(
-                    onClick = {
-                        scope.launch {
-                            memoryRepo.deleteMemory(memoryId)
-                            onDismissRequest()
-                        }
-                    }
+            if (!summary.statusText.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = badgeBg,
                 ) {
+                    Text(
+                        text = summary.statusText,
+                        color = badgeFg,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            if (onDeleteMemory != null) {
+                IconButton(onClick = onDeleteMemory) {
                     Icon(
                         imageVector = Lucide.Trash2,
-                        contentDescription = "Delete memory"
+                        contentDescription = "删除记忆",
+                        tint = tokens.ink2,
                     )
                 }
             }
         }
-        FormItem(
-            label = {
-                Text(stringResource(R.string.chat_message_tool_call_label, toolName))
-            }
-        ) {
-            HighlightCodeBlock(
-                // 通用渲染层脱敏：api_key/token 等敏感参数值以掩码展示，绝不原样输出
-                code = JsonInstantPretty.encodeToString(maskSensitiveJson(arguments)),
-                language = "json",
-                style = TextStyle(fontSize = 10.sp, lineHeight = 12.sp),
-                forceAutoWrap = true,
-            )
-        }
-        if (output.isNotEmpty()) {
-            FormItem(
-                label = {
-                    Text(stringResource(R.string.chat_message_tool_call_result))
-                }
+
+        if (summary.fields.isNotEmpty()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = tokens.surface,
+                border = BorderStroke(0.75.dp, tokens.line2),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    output.fastForEach { part ->
-                        when (part) {
-                            is UIMessagePart.Text -> HighlightCodeBlock(
-                                code = runCatching {
-                                    JsonInstantPretty.encodeToString(
-                                        JsonInstant.parseToJsonElement(part.text)
-                                    )
-                                }.getOrElse { part.text },
-                                language = "json",
-                                style = TextStyle(fontSize = 10.sp, lineHeight = 12.sp),
-                                forceAutoWrap = true,
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    summary.fields.forEachIndexed { index, field ->
+                        if (index > 0) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                thickness = 0.5.dp,
+                                color = tokens.line2,
                             )
-
-                            is UIMessagePart.Image -> ZoomableAsyncImage(
-                                model = part.url,
-                                contentDescription = null,
-                                modifier = Modifier.fillMaxWidth(),
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Text(
+                                text = field.label,
+                                fontSize = 13.sp,
+                                color = tokens.ink3,
+                                modifier = Modifier.widthIn(min = 64.dp),
                             )
+                            Text(
+                                text = field.value,
+                                fontSize = 13.5.sp,
+                                lineHeight = 19.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = tokens.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
-                            else -> {}
+        if (!summary.contentBody.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = tokens.surface,
+                border = BorderStroke(0.75.dp, tokens.line2),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = summary.contentLabel ?: "内容",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = tokens.ink3,
+                    )
+                    Text(
+                        text = summary.contentBody,
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp,
+                        color = tokens.ink,
+                    )
+                }
+            }
+        }
+
+        if (!summary.resultSummary.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = if (summary.isError) workspace.redContainer else tokens.surface,
+                border = BorderStroke(
+                    width = 0.75.dp,
+                    color = if (summary.isError) workspace.red.copy(alpha = 0.30f) else tokens.line2,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "结果",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (summary.isError) workspace.red else tokens.ink3,
+                    )
+                    Text(
+                        text = summary.resultSummary,
+                        fontSize = 13.5.sp,
+                        lineHeight = 20.sp,
+                        color = if (summary.isError) workspace.red else tokens.ink,
+                    )
+                }
+            }
+        }
+
+        val images = output.filterIsInstance<UIMessagePart.Image>()
+        if (images.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                images.fastForEach { part ->
+                    ZoomableAsyncImage(
+                        model = part.url,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp)),
+                    )
+                }
+            }
+        }
+
+        if (developerMode) {
+            TextButton(
+                onClick = { showDebugJson = !showDebugJson },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = if (showDebugJson) "收起调试信息" else "查看调试信息（开发者模式）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.ink3,
+                )
+            }
+            if (showDebugJson) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = tokens.surface2,
+                    border = BorderStroke(0.5.dp, tokens.line2),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "工具标识：$toolName",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.ink3,
+                        )
+                        SelectionContainer {
+                            Text(
+                                text = JsonInstantPretty.encodeToString(maskSensitiveJson(arguments)),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = tokens.ink2,
+                            )
+                        }
+                        output.filterIsInstance<UIMessagePart.Text>().fastForEach { part ->
+                            SelectionContainer {
+                                Text(
+                                    text = runCatching {
+                                        JsonInstantPretty.encodeToString(
+                                            maskSensitiveJson(JsonInstant.parseToJsonElement(part.text)),
+                                        )
+                                    }.getOrElse { part.text },
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                    color = tokens.ink2,
+                                )
+                            }
                         }
                     }
                 }

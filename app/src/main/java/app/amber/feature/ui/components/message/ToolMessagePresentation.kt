@@ -11,7 +11,9 @@ import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessagePart
 import app.amber.common.http.jsonObjectOrNull
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.ArrowRightLeft
 import com.composables.icons.lucide.MessageCircleQuestion
+import com.composables.icons.lucide.MonitorSmartphone
 import com.composables.icons.lucide.Clipboard
 import com.composables.icons.lucide.CodeXml
 import com.composables.icons.lucide.DatabaseZap
@@ -19,6 +21,7 @@ import com.composables.icons.lucide.Eraser
 import com.composables.icons.lucide.FileText
 import com.composables.icons.lucide.Maximize
 import com.composables.icons.lucide.ScanSearch
+import com.composables.icons.lucide.Send
 import com.composables.icons.lucide.WandSparkles
 import com.composables.icons.lucide.Package
 import com.composables.icons.lucide.Feather
@@ -26,8 +29,19 @@ import com.composables.icons.lucide.Clock
 import com.composables.icons.lucide.Wrench
 import app.amber.agent.R
 import app.amber.core.ai.mcp.McpToolNamespace
+import app.amber.core.service.describeToolActivityNaturally
 import app.amber.core.utils.jsonPrimitiveOrNull
 import app.amber.feature.runtime.voiceCallTitleResource
+import app.amber.feature.tools.TOOL_DELEGATE_TO
+import app.amber.feature.tools.TOOL_DEVICE_CALL
+import app.amber.feature.tools.TOOL_DEVICE_LIST
+import app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD
+import app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT
+import app.amber.feature.tools.TOOL_DEVICE_SEND_FILE
+import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
+import app.amber.feature.tools.TOOL_RELAY_LIST_INBOX
+import app.amber.feature.tools.TOOL_RELAY_RECEIVE_ITEM
+import app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE
 import app.amber.feature.tools.VOICE_CALL_TOOL_NAME
 
 internal object ToolNames {
@@ -88,6 +102,20 @@ internal fun getToolIcon(toolName: String, action: String?) = when (toolName) {
     in setOf("icloud_status", "icloud_list", "icloud_read", "icloud_write", "icloud_search") -> Lucide.DatabaseZap
     ToolNames.GET_TIME_INFO -> Lucide.Clock
     ToolNames.CLIPBOARD -> Lucide.Clipboard
+    TOOL_RELAY_SEND_TO_DEVICE,
+    TOOL_DEVICE_SEND_FILE,
+    -> Lucide.Send
+    TOOL_RELAY_LIST_INBOX,
+    TOOL_RELAY_RECEIVE_ITEM,
+    TOOL_HANDOFF_TO_DEVICE,
+    TOOL_DELEGATE_TO,
+    -> Lucide.ArrowRightLeft
+    TOOL_DEVICE_LIST,
+    TOOL_DEVICE_CALL,
+    TOOL_DEVICE_SCREEN_SNAPSHOT,
+    TOOL_DEVICE_SCREEN_RECORD,
+    -> Lucide.MonitorSmartphone
+
     ToolNames.ASK_USER -> Lucide.MessageCircleQuestion
     ToolNames.USE_SKILL -> Lucide.WandSparkles
     in setOf(
@@ -410,7 +438,7 @@ internal fun toolDisplayTitle(
                 stringResource(R.string.chat_message_tool_delete_memory)
             }
         }
-        else -> stringResource(R.string.chat_message_tool_call_generic, toolName)
+        else -> describeToolActivityNaturally(toolName, arguments)
     }
 
     ToolNames.SEARCH_WEB -> stringResource(
@@ -450,7 +478,7 @@ internal fun toolDisplayTitle(
     ToolNames.CLIPBOARD -> when (memoryAction) {
         ClipboardActions.READ -> stringResource(R.string.chat_message_tool_clipboard_read)
         ClipboardActions.WRITE -> stringResource(R.string.chat_message_tool_clipboard_write)
-        else -> stringResource(R.string.chat_message_tool_call_generic, toolName)
+        else -> describeToolActivityNaturally(toolName, arguments)
     }
 
     ToolNames.USE_SKILL -> {
@@ -581,29 +609,24 @@ internal fun toolDisplayTitle(
     )
     "screen_screenshot" -> stringResource(R.string.chat_message_tool_screen_screenshot)
     "vlm_task" -> stringResource(R.string.chat_message_tool_vlm_task)
-    app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE -> {
-        val kind = arguments.getStringContent("kind")?.trim()?.lowercase()
-        if (kind == app.amber.feature.macgateway.CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT) {
-            "将结果带回原设备"
-        } else {
-            "接力对话到其他设备"
-        }
-    }
-    app.amber.feature.tools.TOOL_DELEGATE_TO -> {
-        val target = when (arguments.getStringContent("target")?.trim()?.lowercase()) {
-            "mac" -> "Mac"
-            "cloud" -> "云端"
-            else -> "远端"
-        }
-        "委派给 $target 执行"
-    }
+    TOOL_RELAY_SEND_TO_DEVICE,
+    TOOL_RELAY_LIST_INBOX,
+    TOOL_RELAY_RECEIVE_ITEM,
+    TOOL_DEVICE_LIST,
+    TOOL_DEVICE_SEND_FILE,
+    TOOL_DEVICE_SCREEN_SNAPSHOT,
+    TOOL_DEVICE_SCREEN_RECORD,
+    TOOL_DEVICE_CALL,
+    TOOL_HANDOFF_TO_DEVICE,
+    TOOL_DELEGATE_TO,
+    -> formatCrossDeviceToolTitle(toolName, arguments) ?: describeToolActivityNaturally(toolName, arguments)
     else -> if (toolName.startsWith("mcp__")) {
         stringResource(
             R.string.chat_message_tool_mcp,
             McpToolNamespace.displayName(toolName).compactToolPreview(26),
         )
     } else {
-        stringResource(R.string.chat_message_tool_call_generic, toolName)
+        describeToolActivityNaturally(toolName, arguments)
     }
     }
 }

@@ -18,6 +18,16 @@ private val ENGINEERING_PHRASES = listOf(
     "等待工具审批",
 )
 
+private fun formatCrossDeviceNaturalTarget(platform: String?): String? = when (platform?.trim()?.lowercase()) {
+    "ios", "iphone" -> "iPhone"
+    "ipad" -> "iPad"
+    "mac", "macos", "osx", "darwin" -> "Mac"
+    "harmony", "harmonyos", "ohos" -> "鸿蒙设备"
+    "android" -> "Android 设备"
+    "cloud" -> "云端"
+    else -> null
+}
+
 private fun JsonElement?.stringField(key: String): String? =
     this?.jsonObjectOrNull?.get(key)?.jsonPrimitiveOrNull?.contentOrNull
 
@@ -151,9 +161,36 @@ internal fun describeToolActivityNaturally(
         "send_to_chat" -> "正在把内容发给你"
         "save_to_gallery" -> "正在保存到相册"
         "save_to_downloads" -> "正在保存到下载目录"
-        "relay_send_to_device" -> "正在发给其他设备"
+        "relay_send_to_device" -> {
+            val target = formatCrossDeviceNaturalTarget(
+                platform = arguments.stringField("target_platform") ?: arguments.stringField("targetPlatform"),
+            )
+            if (target != null) "正在发给 $target" else "正在发给其他设备"
+        }
         "relay_list_inbox" -> "正在查看跨端收件箱"
         "relay_receive_item" -> "正在接收跨端内容"
+        "device_list" -> "正在查看在线设备"
+        "device_send_file" -> "正在发文件给其他设备"
+        "device_screen_snapshot" -> "正在查看设备屏幕"
+        "device_screen_record" -> "正在录制设备屏幕"
+        "handoff_to_device" -> {
+            if (arguments.stringField("kind")?.equals("return_result", ignoreCase = true) == true) {
+                "正在把结果带回原设备"
+            } else {
+                "正在接力到其他设备"
+            }
+        }
+        "delegate_to" -> when (arguments.stringField("target")?.lowercase()) {
+            "mac" -> "正在交给 Mac 处理"
+            "cloud" -> "正在交给云端处理"
+            else -> "正在交给其他设备处理"
+        }
+        "device_call" -> when (arguments.stringField("tool")?.lowercase()) {
+            "mac_run_task" -> "正在让 Mac 处理"
+            "screen.snapshot", "virtual_screen.screenshot", "screen_screenshot" -> "正在查看对方屏幕"
+            "screen.record" -> "正在录制对方屏幕"
+            else -> "正在联系其他设备"
+        }
         "view_image" -> "正在看看这张图"
         "ocr_image" -> "正在识别图片里的文字"
         "image_info",

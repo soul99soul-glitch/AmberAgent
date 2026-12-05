@@ -123,7 +123,7 @@ class CrossDeviceSecurityHotfixTest {
     }
 
     @Test
-    fun `H-01 permission resolver requires confirmation for handoff and delegate across all modes`() {
+    fun `H-01 permission resolver enforces confirmation in cautious and standard modes while full autonomous allows paired targets`() {
         val gateway = CountingGateway()
         val tools = CrossDeviceTools(
             context = ContextWrapper(null),
@@ -150,35 +150,51 @@ class CrossDeviceSecurityHotfixTest {
             input = """{"target":"cloud","task":"总结这段隐私对话"}""",
             approvalState = ToolApprovalState.Auto,
         )
-
-        // Normal local chat with full-auto enabled must still ASK and disclose target + scope
-        val handoffDecision = resolver.resolve(
-            toolDef = byName[TOOL_HANDOFF_TO_DEVICE],
-            tool = handoffTool,
-            autoApproveTools = true,
-            autoApproveHighRiskTools = true,
-            invocationContext = ToolInvocationContext.Normal,
-        )
-        assertEquals(PermissionDecisionAction.ASK, handoffDecision.action)
-        assertTrue(handoffDecision.reason.contains("mac-1"))
-        assertTrue(handoffDecision.reason.contains("范围"))
-
-        val delegateDecision = resolver.resolve(
-            toolDef = byName[TOOL_DELEGATE_TO],
-            tool = delegateTool,
-            autoApproveTools = true,
-            autoApproveHighRiskTools = true,
-            invocationContext = ToolInvocationContext.Normal,
-        )
-        assertEquals(PermissionDecisionAction.ASK, delegateDecision.action)
-        assertTrue(delegateDecision.reason.contains("云端"))
-        assertTrue(delegateDecision.reason.contains("范围"))
-
         val macTask = delegateTool.copy(toolName = "device_call", input = """{"deviceId":"mac-1","tool":"mac_run_task"}""")
-        assertEquals(PermissionDecisionAction.ASK, resolver.resolve(byName["device_call"], macTask, true, true).action)
+
+        // Cautious (false, false) and Standard-Auto (true, false) must still ASK and disclose target + scope
+        for (autoApproveTools in listOf(false, true)) {
+            val handoffDecision = resolver.resolve(
+                toolDef = byName[TOOL_HANDOFF_TO_DEVICE],
+                tool = handoffTool,
+                autoApproveTools = autoApproveTools,
+                autoApproveHighRiskTools = false,
+                invocationContext = ToolInvocationContext.Normal,
+            )
+            assertEquals(PermissionDecisionAction.ASK, handoffDecision.action)
+            assertTrue(handoffDecision.reason.contains("mac-1"))
+            assertTrue(handoffDecision.reason.contains("范围"))
+
+            val delegateDecision = resolver.resolve(
+                toolDef = byName[TOOL_DELEGATE_TO],
+                tool = delegateTool,
+                autoApproveTools = autoApproveTools,
+                autoApproveHighRiskTools = false,
+                invocationContext = ToolInvocationContext.Normal,
+            )
+            assertEquals(PermissionDecisionAction.ASK, delegateDecision.action)
+            assertTrue(delegateDecision.reason.contains("云端"))
+            assertTrue(delegateDecision.reason.contains("范围"))
+
+            assertEquals(PermissionDecisionAction.ASK, resolver.resolve(byName["device_call"], macTask, autoApproveTools, false).action)
+        }
         assertTrue(app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(macTask))
 
-        // SubAgent / background without approval also parks at ASK (pending confirmation)
+        // FULL_AUTONOMOUS (autoApproveHighRiskTools = true) in Normal user turn auto-approves paired cross-device calls
+        assertEquals(
+            PermissionDecisionAction.ALLOW,
+            resolver.resolve(byName[TOOL_HANDOFF_TO_DEVICE], handoffTool, true, true, invocationContext = ToolInvocationContext.Normal).action,
+        )
+        assertEquals(
+            PermissionDecisionAction.ALLOW,
+            resolver.resolve(byName[TOOL_DELEGATE_TO], delegateTool, true, true, invocationContext = ToolInvocationContext.Normal).action,
+        )
+        assertEquals(
+            PermissionDecisionAction.ALLOW,
+            resolver.resolve(byName["device_call"], macTask, true, true, invocationContext = ToolInvocationContext.Normal).action,
+        )
+
+        // SubAgent / background without approval still parks at ASK (pending confirmation) even in full-autonomous
         val bgDecision = resolver.resolve(
             toolDef = byName[TOOL_DELEGATE_TO],
             tool = delegateTool,

@@ -84,6 +84,8 @@ class AmberDropTools(
                 },
             )
         },
+        // L2 outbound relay policy: Cautious and Standard-Auto still require approval,
+        // while FULL_AUTONOMOUS auto-approves sends to the user's own paired devices in PermissionDecisionResolver.
         needsApproval = true,
         allowsAutoApproval = false,
         mandatoryApproval = true,

@@ -2,32 +2,33 @@ package app.amber.feature.ui.components.message
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.ShieldAlert
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -35,19 +36,22 @@ import androidx.compose.ui.unit.sp
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
 import app.amber.feature.ui.theme.LocalThemeDesign
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.ShieldAlert
 
 /**
- * The distinct inline surface used while a tool call is waiting for a decision.
+ * Compact Personal Agent / Duet style inline approval card shown while a tool call waits
+ * for explicit confirmation.
  *
- * Details are intentionally delegated to the existing tool preview sheet by the
- * caller. That sheet owns the sensitive-argument masking, so this card never
- * needs to render raw arguments itself.
+ * Visually aligned with [CrossDeviceCardView]'s `CardShell` & `CardPillButton`: never renders
+ * raw engineering identifiers (`toolName`) or `工具 ·` prefixes.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatToolApprovalCard(
     title: String,
-    toolName: String,
-    kindLabel: String,
+    @Suppress("UNUSED_PARAMETER") toolName: String,
+    @Suppress("UNUSED_PARAMETER") kindLabel: String,
     icon: ImageVector,
     statusLabel: String,
     detailsLabel: String,
@@ -58,7 +62,9 @@ internal fun ChatToolApprovalCard(
     onApprove: () -> Unit,
     actionsEnabled: Boolean = true,
     approveEnabled: Boolean = actionsEnabled,
-    /** 状态行下方的补充说明（如 Jev 复核暂停了自动批准的原因）。 */
+    /** 给普通人看的一句话摘要（如发给谁、发什么、多久有效）。 */
+    summary: String? = null,
+    /** 补充提示（如 Jev 复核暂停自动批准原因）。 */
     notice: String? = null,
     /** 置顶高风险警示横幅（如无障碍 L3 跨应用代操作），始终位于卡片顶部不被长详情挤出。 */
     riskBanner: String? = null,
@@ -71,28 +77,28 @@ internal fun ChatToolApprovalCard(
     val type = LocalAmberType.current
     val scheme = MaterialTheme.colorScheme
     val components = LocalThemeDesign.current?.components
-    val cardShape = RoundedCornerShape(components?.cardRadius?.toFloat()?.dp ?: 20.dp)
-    val borderWidth = components?.borderWidth?.toFloat()?.dp ?: 1.dp
-    val cardBorderColor = if (highRisk) scheme.error.copy(alpha = 0.45f) else tokens.line
+    val cardShape = RoundedCornerShape((components?.cardRadius?.toFloat()?.coerceAtMost(18f) ?: 16f).dp)
+    val borderWidth = if (highRisk) 1.dp else (components?.borderWidth?.toFloat()?.coerceAtMost(1f) ?: 0.75f).dp
+    val cardBorderColor = if (highRisk) scheme.error.copy(alpha = 0.45f) else tokens.line2
+    val inlineStatusBadge = statusLabel.isNotBlank() && statusLabel.length <= 8
+    val badgeBg = tokens.accent.copy(alpha = if (tokens.isDark) 0.20f else 0.11f)
 
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = cardShape,
-        color = tokens.surface2,
+        color = tokens.surface,
         contentColor = tokens.ink,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         border = borderWidth.takeIf { it > 0.dp }?.let { BorderStroke(it, cardBorderColor) },
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(0.dp),
+            modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (!riskBanner.isNullOrBlank()) {
                 Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
                     color = scheme.errorContainer,
                     contentColor = scheme.onErrorContainer,
@@ -111,7 +117,7 @@ internal fun ChatToolApprovalCard(
                             tint = scheme.onErrorContainer,
                             modifier = Modifier
                                 .padding(top = 1.dp)
-                                .size(16.dp),
+                                .size(15.dp),
                         )
                         Text(
                             text = riskBanner,
@@ -122,168 +128,223 @@ internal fun ChatToolApprovalCard(
                     }
                 }
             }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top,
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = tokens.accent,
-                    modifier = Modifier
-                        .padding(top = 2.dp)
-                        .size(18.dp),
-                )
-                Column(
+                Surface(
+                    modifier = Modifier.size(30.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = badgeBg,
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = tokens.accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+
+                Text(
+                    text = title,
+                    style = type.body.copy(
+                        fontSize = 14.5.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = tokens.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Text(
-                        text = title,
-                        style = type.body.copy(
-                            fontSize = 16.sp,
-                            lineHeight = 22.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        color = tokens.ink,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "$kindLabel · $toolName",
-                        style = type.meta.copy(fontSize = 10.sp, lineHeight = 15.sp),
-                        color = tokens.ink2,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(tokens.accent),
                 )
-                Text(
-                    text = statusLabel,
-                    style = type.secondary.copy(fontWeight = FontWeight.Medium),
-                    color = tokens.accent,
-                )
-            }
 
-            if (notice != null) {
-                Text(
-                    text = notice,
-                    modifier = Modifier.padding(top = 6.dp),
-                    style = type.secondary,
-                    color = tokens.ink2,
-                )
-            }
-
-            if (extraContent != null) {
-                Box(modifier = Modifier.padding(top = 8.dp)) {
-                    extraContent()
-                }
-            }
-
-            TextButton(
-                onClick = onDetails,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                contentPadding = PaddingValues(horizontal = 0.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = tokens.ink2),
-            ) {
-                Text(
-                    text = detailsLabel,
-                    modifier = Modifier.fillMaxWidth(),
-                    style = type.secondary.copy(fontWeight = FontWeight.Medium),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(if (highRisk) 12.dp else 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(
-                    onClick = onDeny,
-                    enabled = actionsEnabled,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
-                    shape = CircleShape,
-                    border = BorderStroke(
-                        width = if (highRisk) 1.5.dp else 1.dp,
-                        color = if (highRisk) tokens.line2 else tokens.line,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = tokens.surface,
-                        contentColor = tokens.ink,
-                    ),
-                ) {
-                    Text(
-                        text = denyLabel,
-                        fontWeight = if (highRisk) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (approveEnabled) {
-                    if (highRisk) {
-                        OutlinedButton(
-                            onClick = onApprove,
-                            enabled = actionsEnabled && approveEnabled,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                            shape = CircleShape,
-                            border = BorderStroke(1.dp, scheme.error.copy(alpha = 0.55f)),
-                            contentPadding = PaddingValues(horizontal = 12.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = scheme.errorContainer,
-                                contentColor = scheme.onErrorContainer,
-                            ),
+                if (inlineStatusBadge) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = badgeBg,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(tokens.accent),
+                            )
                             Text(
-                                text = approveLabel,
+                                text = statusLabel,
+                                color = tokens.accent,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    } else {
-                        Button(
-                            onClick = onApprove,
-                            enabled = actionsEnabled && approveEnabled,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.accent,
-                                contentColor = tokens.accentInk,
-                            ),
-                        ) {
-                            Text(
-                                text = approveLabel,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
+            }
+
+            if (!inlineStatusBadge && statusLabel.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(tokens.accent),
+                    )
+                    Text(
+                        text = statusLabel,
+                        style = type.secondary.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                        color = tokens.accent,
+                    )
+                }
+            }
+
+            if (!summary.isNullOrBlank()) {
+                Text(
+                    text = summary,
+                    style = type.body.copy(fontSize = 13.sp, lineHeight = 19.sp),
+                    color = tokens.ink2,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (!notice.isNullOrBlank() && notice != summary) {
+                Text(
+                    text = notice,
+                    style = type.secondary.copy(fontSize = 12.sp, lineHeight = 17.sp),
+                    color = tokens.ink3,
+                )
+            }
+
+            if (extraContent != null) {
+                extraContent()
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button, onClick = onDetails)
+                        .padding(end = 12.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = detailsLabel,
+                        style = type.secondary.copy(
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = tokens.ink3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ApprovalCompactPillButton(
+                        label = denyLabel,
+                        primary = false,
+                        highRisk = highRisk,
+                        enabled = actionsEnabled,
+                        onClick = onDeny,
+                    )
+                    if (approveEnabled) {
+                        ApprovalCompactPillButton(
+                            label = approveLabel,
+                            primary = true,
+                            highRisk = highRisk,
+                            enabled = actionsEnabled && approveEnabled,
+                            onClick = onApprove,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact Duet pill button (34dp visual height) wrapped in a 48dp accessible hit target so
+ * approval cards stay airy and light without sacrificing tap reliability.
+ */
+@Composable
+private fun ApprovalCompactPillButton(
+    label: String,
+    primary: Boolean,
+    highRisk: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    val scheme = MaterialTheme.colorScheme
+    val primaryInk = if (tokens.accent.luminance() < 0.45f) Color.White else tokens.accentInk
+
+    val containerColor = when {
+        primary && highRisk -> scheme.errorContainer
+        primary -> tokens.accent
+        else -> tokens.surface2
+    }
+    val contentColor = when {
+        primary && highRisk -> scheme.onErrorContainer
+        primary -> primaryInk
+        else -> tokens.ink
+    }
+    val border = when {
+        primary && highRisk -> BorderStroke(1.dp, scheme.error.copy(alpha = 0.55f))
+        primary -> null
+        highRisk -> BorderStroke(1.dp, tokens.line2)
+        else -> BorderStroke(0.75.dp, tokens.line2)
+    }
+
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = containerColor,
+            contentColor = contentColor,
+            border = border,
+            modifier = Modifier.heightIn(min = 34.dp),
+        ) {
+            Box(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    color = contentColor,
+                    fontSize = 13.sp,
+                    fontWeight = if (primary || highRisk) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

@@ -351,7 +351,14 @@ class PermissionDecisionResolver(
             )
             else -> false
         }
-        if (crossDeviceApproval) {
+        // In FULL_AUTONOMOUS mode (autoApproveHighRiskTools) inside a normal user turn,
+        // cross-device actions targeting the user's own paired devices proceed without prompting.
+        // Cautious, Standard-Auto, and SubAgent contexts retain the explicit H-01 outbound gate.
+        val allowCrossDeviceUnattended = crossDeviceApproval &&
+            autoApproveHighRiskTools &&
+            invocationContext == ToolInvocationContext.Normal &&
+            isPairedCrossDeviceTarget(tool.toolName, tool.inputAsJson())
+        if (crossDeviceApproval && !allowCrossDeviceUnattended) {
             val reason = app.amber.feature.tools.describeCrossDeviceOutboundConfirmation(
                 toolName = tool.toolName,
                 args = tool.inputAsJson(),
@@ -527,6 +534,33 @@ class PermissionDecisionResolver(
                 ?.contentOrNull
                 ?.isNotBlank() == true
         }.getOrDefault(false)
+
+    private fun isPairedCrossDeviceTarget(toolName: String, args: kotlinx.serialization.json.JsonElement?): Boolean {
+        val obj = args as? JsonObject ?: JsonObject(emptyMap())
+        fun optStr(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
+            (obj[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        return when (toolName) {
+            app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE -> {
+                val rawPlatform = optStr("target_platform", "targetPlatform")
+                rawPlatform == null || app.amber.feature.macgateway.RelayContract.normalizePlatformOrNull(rawPlatform) != null
+            }
+            app.amber.feature.tools.TOOL_DELEGATE_TO -> {
+                val target = optStr("target")?.lowercase()
+                target == "mac" || target == "cloud"
+            }
+            app.amber.feature.tools.TOOL_DEVICE_CALL,
+            app.amber.feature.tools.TOOL_DEVICE_SEND_FILE -> optStr("deviceId") != null
+            app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE -> {
+                val kind = app.amber.feature.macgateway.CrossDeviceWave2Contract.normalizeHandoffKind(optStr("kind"))
+                kind == app.amber.feature.macgateway.CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT ||
+                    optStr("deviceId") != null
+            }
+            app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT,
+            app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD -> true
+            else -> false
+        }
+    }
 }
 
 /**
