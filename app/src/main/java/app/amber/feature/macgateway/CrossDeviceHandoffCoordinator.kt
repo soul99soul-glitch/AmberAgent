@@ -3,6 +3,7 @@ package app.amber.feature.macgateway
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import app.amber.agent.LAST_CONVERSATION_ID_PREF
 import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
@@ -15,6 +16,7 @@ import app.amber.core.service.DialogueNodeAppendResult
 import app.amber.core.utils.ChatSendTransitionTracker
 import app.amber.core.files.FilesManager
 import app.amber.feature.tools.SafeMediaSourceResolver
+import app.amber.feature.ui.hooks.readStringPreference
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,8 +60,27 @@ class CrossDeviceHandoffCoordinator(
 
     private suspend fun resolveTargetConversationId(): Uuid {
         val current = activeConversationId.value
-        return current?.takeIf { conversationStore.canContinueHandoffIn(it) }
+        if (current != null && conversationStore.canContinueHandoffIn(current)) return current
+        val last = context.readStringPreference(LAST_CONVERSATION_ID_PREF)?.let(Uuid::parseOrNull)
+        return last?.takeIf { conversationStore.existsConversation(it) }
             ?: Uuid.parse(mainSessionStore.localMainConversationId())
+    }
+
+    internal suspend fun ingestPushedHandoff(handoffId: String, generation: Long): Boolean {
+        val handoff = macGatewayRepository.crossDeviceHandoffs.value.firstOrNull {
+            it.item.id == handoffId && it.connectionGeneration == generation
+        }
+        if (handoff != null) {
+            return continueHandoffInConversation(resolveTargetConversationId(), handoff)
+        }
+        val result = macGatewayRepository.incomingReturnResultHandoffs.value.firstOrNull {
+            it.item.id == handoffId && it.connectionGeneration == generation
+        }
+        return result == null || applyReturnResultHandoff(result)
+    }
+
+    internal suspend fun conversationForHandoff(handoffId: String): Uuid? = ingestMutex.withLock {
+        conversationStore.findCrossDeviceCard("handoff:continued:$handoffId")?.first
     }
 
     fun start() {
@@ -148,7 +169,7 @@ class CrossDeviceHandoffCoordinator(
         if (persistedCard != null && existingRecord?.resolvedContinuityId() == continuityId &&
             originMatches(conversationId, persistedCard.second.cardId, item.sourceDeviceId)
         ) {
-            chatServiceProvider().triggerHandoffAutoGreet(conversationId, continuityId, item.sourceLabel())
+            triggerOpeningInForeground(conversationId, continuityId, item.sourceLabel())
             return@withLock macGatewayRepository.dismissHandoff(entry)
         }
 
@@ -175,12 +196,15 @@ class CrossDeviceHandoffCoordinator(
             )
         ) return@withLock false
 
-        chatServiceProvider().triggerHandoffAutoGreet(
-            conversationId = conversationId,
-            continuityId = continuityId,
-            sourceDeviceName = item.sourceLabel(),
-        )
+        triggerOpeningInForeground(conversationId, continuityId, item.sourceLabel())
         macGatewayRepository.dismissHandoff(entry)
+    }
+
+    private fun triggerOpeningInForeground(conversationId: Uuid, continuityId: String, sourceLabel: String) {
+        // A background delivery has already saved the record. The foreground collector opens it once.
+        if (macGatewayRepository.foregroundState.value) {
+            chatServiceProvider().triggerHandoffAutoGreet(conversationId, continuityId, sourceLabel)
+        }
     }
 
     /**

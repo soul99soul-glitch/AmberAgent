@@ -103,7 +103,7 @@ class ProactiveNotificationPresenter internal constructor(
     },
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val isEventStreamActive: () -> Boolean = { false },
-    private val onCrossDevicePushWake: suspend () -> Unit = {},
+    private val onCrossDevicePushWake: suspend (ProactivePushMessage) -> Unit = {},
 ) {
     constructor(
         context: Context,
@@ -121,7 +121,14 @@ class ProactiveNotificationPresenter internal constructor(
         alreadyHandled = receipts::handled,
         markCardNotified = receipts::notified,
         isEventStreamActive = { gatewayRepository.isEventStreamConnected() },
-        onCrossDevicePushWake = { kotlin.runCatching { gatewayRepository.pollAllCrossDeviceInboxes() } },
+        onCrossDevicePushWake = { message ->
+            val handoffId = message.handoffId
+            if (message.type == ProactivePushType.HANDOFF && handoffId != null) {
+                HandoffPushWorker.enqueue(context.applicationContext, message.gatewayId, message.deviceId, handoffId)
+            } else {
+                kotlin.runCatching { gatewayRepository.pollAllCrossDeviceInboxes() }
+            }
+        },
     )
 
     private val incomingMutex = Mutex()
@@ -147,7 +154,7 @@ class ProactiveNotificationPresenter internal constructor(
         if (isCloudMainStageVisible() || isEventStreamActive()) {
             requestImmediatePoll(POLL_REASON_PUSH)
             if (message.type in setOf(ProactivePushType.APPROVAL, ProactivePushType.HANDOFF, ProactivePushType.RELAY)) {
-                onCrossDevicePushWake()
+                onCrossDevicePushWake(message)
             }
             return ProactivePushPresentationOutcome.SuppressedForegroundPolled
         }
@@ -157,7 +164,7 @@ class ProactiveNotificationPresenter internal constructor(
                 requestImmediatePoll(POLL_REASON_PUSH)
             }
             if (message.type in setOf(ProactivePushType.APPROVAL, ProactivePushType.HANDOFF, ProactivePushType.RELAY)) {
-                onCrossDevicePushWake()
+                onCrossDevicePushWake(message)
             }
             return ProactivePushPresentationOutcome.SuppressedNoPermission
         }
@@ -176,7 +183,7 @@ class ProactiveNotificationPresenter internal constructor(
             ProactivePushType.RELAY,
             -> {
                 requestImmediatePoll(POLL_REASON_PUSH)
-                onCrossDevicePushWake()
+                onCrossDevicePushWake(message)
             }
             ProactivePushType.CLOUD_REPLY -> {
                 requestImmediatePoll(POLL_REASON_PUSH)

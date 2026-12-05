@@ -41,7 +41,7 @@ class MacGatewayMessagingService : FirebaseMessagingService() {
                     }
                 }
             }.onFailure { error ->
-                Log.w(TAG, "failed to process amber_v=1 data push", error)
+                Log.w(TAG, "failed to process amber_v=1 data push (${error.javaClass.simpleName})")
             }
             return
         }

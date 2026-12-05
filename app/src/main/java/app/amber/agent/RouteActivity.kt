@@ -153,6 +153,7 @@ class RouteActivity : FragmentActivity() {
     private val conversationRepository by inject<app.amber.core.repository.ConversationRepository>()
     private val proactiveDeepLinkInbox by inject<ProactiveDeepLinkInbox>()
     private val handoffGateway by inject<app.amber.feature.macgateway.MacGatewayRepository>()
+    private val handoffCoordinator by inject<app.amber.feature.macgateway.CrossDeviceHandoffCoordinator>()
     private var navStack: MutableList<NavKey>? = null
     private var newIntentHandler: ((Intent) -> Unit)? = null
     private var shareIntentConsumed = false
@@ -705,7 +706,12 @@ class RouteActivity : FragmentActivity() {
         LaunchedEffect(currentIntent) {
             if (isHandoffDeepLink(currentIntent)) {
                 lifecycle.withResumed { Unit }
-                handoffGateway.refreshLatestHandoffs()
+                val owner = currentIntent.data?.lastPathSegment?.let { handoffCoordinator.conversationForHandoff(it) }
+                if (owner != null) {
+                    openExternalChat(Screen.Chat(owner.toString()))
+                } else {
+                    handoffGateway.refreshLatestHandoffs()
+                }
             }
         }
         RouteShareDelivery(

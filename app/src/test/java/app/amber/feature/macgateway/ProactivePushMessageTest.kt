@@ -19,6 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -317,6 +318,53 @@ class ProactivePushMessageTest {
         assertTrue(posted.isEmpty())
         assertTrue(marked.isEmpty())
         assertEquals(listOf("push"), pollReasons)
+    }
+
+    @Test
+    fun `background handoff queues only the paired handoff and posts a direct activity link`() = runBlocking {
+        val posted = mutableListOf<Notification>()
+        val queued = mutableListOf<ProactivePushMessage>()
+        var permission = true
+        val presenter = ProactiveNotificationPresenter(
+            context = context,
+            awaitGatewayReady = {},
+            currentConnection = { pairedConnection },
+            isCloudMainStageVisible = { false },
+            requestImmediatePoll = {},
+            alreadyHandled = { _, _, _ -> false },
+            markCardNotified = { _, _, _, _ -> },
+            hasNotificationPermission = { permission },
+            notifyPlatform = { _, _, notification -> posted += notification },
+            onCrossDevicePushWake = { queued += it },
+        )
+        val handoff = validProactiveData() - "signal_id" - "deep_link" + mapOf(
+            "type" to "handoff",
+            "handoff_id" to "ho-ios-01",
+            "conversation_id" to "foreign-conversation-id",
+            "tag" to "handoff:ho-ios-01",
+        )
+
+        assertEquals(
+            ProactivePushPresentationOutcome.DroppedInvalidOrMismatched,
+            presenter.handleIncomingDataPush(handoff + ("device_id" to "different-device")),
+        )
+        assertTrue(queued.isEmpty())
+        assertTrue(posted.isEmpty())
+
+        assertTrue(presenter.handleIncomingDataPush(handoff) is ProactivePushPresentationOutcome.Notified)
+        val launch = shadowOf(posted.single().contentIntent).savedIntent
+        assertEquals("amber://handoff/ho-ios-01", launch.dataString)
+        assertEquals(RouteActivity::class.java.name, launch.component?.className)
+        assertEquals(pairedConnection.gatewayId, queued.single().gatewayId)
+        assertEquals("ho-ios-01", queued.single().handoffId)
+
+        permission = false
+        assertEquals(
+            ProactivePushPresentationOutcome.SuppressedNoPermission,
+            presenter.handleIncomingDataPush(handoff),
+        )
+        assertEquals(2, queued.size)
+        assertEquals(1, posted.size)
     }
 
     @Test
