@@ -58,21 +58,22 @@ object HandoffOriginStore {
         context: Context?,
         conversationId: String,
         pointer: HandoffOriginPointer,
-    ) = synchronized(lock) {
+    ): Boolean = synchronized(lock) {
         if (context != null) load(context)
         val key = conversationId.trim()
-        if (key.isEmpty() || pointer.sourceDeviceId.isBlank()) return
+        if (key.isEmpty() || pointer.sourceDeviceId.isBlank()) return false
         val next = LinkedHashMap(_origins.value)
         next[key] = pointer
         while (next.size > MAX_ENTRIES) {
             val oldestKey = next.entries.minByOrNull { it.value.createdAtMs }?.key ?: break
             next.remove(oldestKey)
         }
+        if (!persistLocked(context, next, durable = true)) return false
         _origins.value = next.toMap()
-        persistLocked(context, _origins.value)
+        true
     }
 
-    fun clear(context: Context?, conversationId: String) = synchronized(lock) {
+    fun clear(context: Context?, conversationId: String): Unit = synchronized(lock) {
         if (context != null) load(context)
         val key = conversationId.trim()
         if (key !in _origins.value) return
@@ -86,14 +87,21 @@ object HandoffOriginStore {
         loadedFromPrefs = true
     }
 
-    private fun persistLocked(context: Context?, map: Map<String, HandoffOriginPointer>) {
-        if (context == null) return
-        runCatching {
+    private fun persistLocked(
+        context: Context?,
+        map: Map<String, HandoffOriginPointer>,
+        durable: Boolean = false,
+    ): Boolean {
+        if (context == null) return true
+        return runCatching {
             val encoded = MacGatewayWireJson.encodeToString(mapSerializer, map)
-            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val editor = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_ENTRIES, encoded)
-                .apply()
-        }
+            if (durable) editor.commit() else {
+                editor.apply()
+                true
+            }
+        }.getOrDefault(false)
     }
 }

@@ -48,6 +48,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.uuid.Uuid
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -256,7 +257,7 @@ class ChatRunCoordinator(
         val cid = continuityId.trim()
         if (cid.isEmpty()) return false
         val record = CrossDeviceContinuityStore.activeRecord(context, conversationId.toString())
-        if (record == null || record.resolvedContinuityId() != cid || record.autoGreeted) {
+        if (record == null || record.resolvedContinuityId() != cid || record.autoGreeted || record.autoGreetAttempted) {
             return false
         }
         val session = getOrCreateSession(conversationId)
@@ -646,17 +647,22 @@ class ChatRunCoordinator(
         runner: app.amber.core.agent.runtime.AgentRunner,
         greet: HandoffAutoGreetRequest,
     ) {
-        conversationStore.ensureInitialized(conversationId)
-        val beforeConversation = conversationStore.getConversationFlow(conversationId).value
-        val preExistingAssistantIds = beforeConversation.messageNodes
-            .asSequence()
-            .map { it.currentMessage }
-            .filter { it.role == MessageRole.ASSISTANT }
-            .mapTo(HashSet()) { it.id }
-        val anchorId = beforeConversation.messageNodes.lastOrNull()?.id ?: Uuid.random()
-        synchronized(autoGreetLock) { activeAutoGreets[conversationId] = greet.continuityId }
-        var cancelled = false
+        val key = conversationId.toString()
+        var dispatched = false
+        var interrupted = false
+        var previousMessageIds = emptySet<Uuid>()
         try {
+            conversationStore.ensureInitialized(conversationId)
+            val nodes = conversationStore.getConversationFlow(conversationId).value.messageNodes
+            val anchorId = nodes.lastOrNull()?.id ?: return
+            previousMessageIds = nodes.mapTo(HashSet()) { it.currentMessage.id }
+            // Claim durably just before dispatch, so a restart cannot produce a second opening.
+            val started = withContext(Dispatchers.IO) {
+                CrossDeviceContinuityStore.beginAutoGreet(context, key, greet.continuityId)
+            }
+            if (!started) return
+            dispatched = true
+            synchronized(autoGreetLock) { activeAutoGreets[conversationId] = greet.continuityId }
             dispatchKernelTurn(
                 conversationId = conversationId,
                 session = session,
@@ -666,31 +672,23 @@ class ChatRunCoordinator(
                 transientInternalUserPrompt = buildHandoffAutoGreetPrompt(greet.sourceDeviceName),
                 disableTools = true,
             )
-        } catch (ce: CancellationException) {
-            cancelled = true
-            throw ce
+        } catch (cancelled: CancellationException) {
+            interrupted = true
+            throw cancelled
         } finally {
-            withContext(NonCancellable) {
-                synchronized(autoGreetLock) {
-                    if (activeAutoGreets[conversationId] == greet.continuityId) {
-                        activeAutoGreets.remove(conversationId)
-                    }
-                }
-                val afterNodes = conversationStore.getConversationFlowOrNull(conversationId)?.value?.messageNodes.orEmpty()
-                val producedAssistantText = afterNodes.any { node ->
+            synchronized(autoGreetLock) {
+                if (activeAutoGreets[conversationId] == greet.continuityId) activeAutoGreets.remove(conversationId)
+            }
+            val producedReply = dispatched && conversationStore.getConversationFlowOrNull(conversationId)
+                ?.value?.messageNodes.orEmpty().any { node ->
                     val msg = node.currentMessage
-                    msg.role == MessageRole.ASSISTANT &&
-                        msg.id !in preExistingAssistantIds &&
+                    msg.role == MessageRole.ASSISTANT && msg.id !in previousMessageIds &&
                         msg.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() }
                 }
-                val userInterrupted = cancelled || session.pendingUserMessages.value.isNotEmpty()
-                CrossDeviceContinuityStore.releaseAutoGreet(
-                    context = context,
-                    conversationId = conversationId.toString(),
-                    continuityId = greet.continuityId,
-                    markGreeted = producedAssistantText || userInterrupted,
-                )
-            }
+            CrossDeviceContinuityStore.releaseAutoGreet(
+                context, key, greet.continuityId,
+                markGreeted = producedReply || (dispatched && interrupted),
+            )
         }
     }
 

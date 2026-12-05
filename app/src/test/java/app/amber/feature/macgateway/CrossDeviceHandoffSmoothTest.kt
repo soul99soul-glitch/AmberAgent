@@ -152,9 +152,15 @@ class CrossDeviceHandoffSmoothTest {
         CrossDeviceContinuityStore.releaseAutoGreet(null, convId, "handoff:ho-1", markGreeted = false)
         assertFalse(CrossDeviceContinuityStore.activeRecord(null, convId)!!.autoGreeted)
 
-        // User sends a message -> marks autoGreeted = true so no duplicate greet fires later
-        CrossDeviceContinuityStore.markAutoGreeted(null, convId)
-        assertTrue(CrossDeviceContinuityStore.activeRecord(null, convId)!!.autoGreeted)
+        // Once dispatch starts, replay cannot acquire the same continuity again.
+        assertTrue(CrossDeviceContinuityStore.tryAcquireAutoGreet(null, convId, "handoff:ho-1"))
+        assertFalse(CrossDeviceContinuityStore.beginAutoGreet(null, convId, "handoff:stale"))
+        assertTrue(CrossDeviceContinuityStore.beginAutoGreet(null, convId, "handoff:ho-1"))
+        assertFalse(CrossDeviceContinuityStore.beginAutoGreet(null, convId, "handoff:ho-1"))
+        CrossDeviceContinuityStore.releaseAutoGreet(null, convId, "handoff:ho-1", markGreeted = false)
+        val attempted = CrossDeviceContinuityStore.activeRecord(null, convId)!!
+        assertTrue(attempted.autoGreetAttempted)
+        assertFalse(attempted.autoGreeted) // A failed provider attempt is not a delivered opening.
         assertFalse(CrossDeviceContinuityStore.tryAcquireAutoGreet(null, convId, "handoff:ho-1"))
     }
 
@@ -261,7 +267,7 @@ class CrossDeviceHandoffSmoothTest {
                 out.flush()
                 sseConnected.complete(Unit)
                 runBlocking {
-                    withTimeout(5_000L) { emitPartialSse.await() }
+                    withTimeout(15_000L) { emitPartialSse.await() }
                 }
                 // Partial SSE payload missing required ConversationHandoffItem fields (createdAtMs/expiresAtMs)
                 val partialFrame = buildString {
@@ -273,7 +279,7 @@ class CrossDeviceHandoffSmoothTest {
                 out.write(partialFrame.toByteArray())
                 out.flush()
                 runBlocking {
-                    withTimeout(5_000L) { releaseSse.await() }
+                    withTimeout(15_000L) { releaseSse.await() }
                 }
             }
         }
@@ -363,27 +369,34 @@ class CrossDeviceHandoffSmoothTest {
             withTimeout(3_000L) { sseConnected.await() }
             // Wait for /v2/devices/self/events 404 -> UNSUPPORTED while SSE stays CONNECTED
             withTimeout(3_000L) {
-                while (repo.deviceEventsStatus.value.state != DeviceEventsPollState.UNSUPPORTED) {
+                while (repo.deviceEventsStatus.value.state != DeviceEventsPollState.UNSUPPORTED ||
+                    !repo.eventStreamStatus.value.isConnected
+                ) {
                     delay(25L)
                 }
             }
             assertTrue(repo.eventStreamStatus.value.isConnected)
             assertEquals(DeviceEventsPollState.UNSUPPORTED, repo.deviceEventsStatus.value.state)
 
-            // 1. Partial SSE handoff.created payload falls back to refreshLatestHandoffs() and delivers handoff
+            // The 404 fallback delivers a handoff without an SSE event or a manual refresh.
             publishHandoff.set(true)
+            withTimeout(6_500L) {
+                while (repo.crossDeviceHandoffs.value.none { it.item.id == "ho-iphone-live" }) delay(25L)
+            }
+
+            val callsBeforePartialEvent = handoffCalls.get()
             emitPartialSse.complete(Unit)
             withTimeout(3_000L) {
-                while (repo.crossDeviceHandoffs.value.none { it.item.id == "ho-iphone-live" }) {
-                    delay(25L)
-                }
+                while (handoffCalls.get() <= callsBeforePartialEvent) delay(25L)
             }
             assertEquals("ho-iphone-live", repo.crossDeviceHandoffs.value.single().item.id)
 
             // 2. Background -> foreground resume immediately catches up handoffs
-            val callsBeforeResume = handoffCalls.get()
             foreground.value = false
-            delay(80L)
+            delay(100L)
+            val callsBeforeResume = handoffCalls.get()
+            delay(5_100L)
+            assertEquals(callsBeforeResume, handoffCalls.get())
             foreground.value = true
             withTimeout(3_000L) {
                 while (handoffCalls.get() <= callsBeforeResume) {

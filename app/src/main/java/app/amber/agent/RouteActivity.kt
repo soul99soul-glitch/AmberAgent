@@ -152,6 +152,7 @@ class RouteActivity : FragmentActivity() {
     private val voiceCallManager by inject<VoiceCallSessionManager>()
     private val conversationRepository by inject<app.amber.core.repository.ConversationRepository>()
     private val proactiveDeepLinkInbox by inject<ProactiveDeepLinkInbox>()
+    private val handoffGateway by inject<app.amber.feature.macgateway.MacGatewayRepository>()
     private var navStack: MutableList<NavKey>? = null
     private var newIntentHandler: ((Intent) -> Unit)? = null
     private var shareIntentConsumed = false
@@ -449,6 +450,13 @@ class RouteActivity : FragmentActivity() {
                 openExternalChat(target)
                 notification?.let { validateNotificationRunOwnership(intent, it) }
             }
+            isHandoffDeepLink(intent) && target == Screen.PersonalAgent -> {
+                navStack?.let { stack ->
+                    val index = stack.indexOfLast { it == Screen.PersonalAgent }
+                    if (index < 0) stack.add(Screen.PersonalAgent)
+                    else while (stack.size > index + 1) stack.removeAt(stack.lastIndex)
+                }
+            }
             target == Screen.PersonalAgent -> navStack?.let(::applyProactiveDeepLinkToBackStack)
             target != null -> {
                 if (target == Screen.LiveCompanion) LiveCompanionDeepLink.request()
@@ -538,6 +546,11 @@ class RouteActivity : FragmentActivity() {
         }
         phoneUseScreenFromIntent(intent)?.let { screen ->
             return screen
+        }
+        if (isHandoffDeepLink(intent)) {
+            return navStack?.lastOrNull { it is Screen.Chat || it == Screen.PersonalAgent } as? Screen
+                ?: readStringPreference(LAST_CONVERSATION_ID_PREF)?.takeIf { Uuid.parseOrNull(it) != null }?.let { Screen.Chat(it) }
+                ?: Screen.PersonalAgent
         }
         if (openPersonalAgentFromIntent(intent)) {
             return Screen.PersonalAgent
@@ -689,6 +702,12 @@ class RouteActivity : FragmentActivity() {
             this@RouteActivity.newIntentHandler = { currentIntent = it }
         }
         DeliverVoiceCallInvitation(currentIntent)
+        LaunchedEffect(currentIntent) {
+            if (isHandoffDeepLink(currentIntent)) {
+                lifecycle.withResumed { Unit }
+                handoffGateway.refreshLatestHandoffs()
+            }
+        }
         RouteShareDelivery(
             currentIntent = currentIntent,
             isConsumed = { shareIntentConsumed },

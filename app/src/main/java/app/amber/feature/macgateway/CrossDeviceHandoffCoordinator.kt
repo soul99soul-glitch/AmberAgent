@@ -11,6 +11,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.core.model.toMessageNode
 import app.amber.core.service.ChatService
 import app.amber.core.service.ConversationStore
+import app.amber.core.service.DialogueNodeAppendResult
 import app.amber.core.utils.ChatSendTransitionTracker
 import app.amber.core.files.FilesManager
 import app.amber.feature.tools.SafeMediaSourceResolver
@@ -55,8 +56,11 @@ class CrossDeviceHandoffCoordinator(
         activeConversationId.value = conversationId
     }
 
-    fun resolveTargetConversationId(): Uuid =
-        activeConversationId.value ?: Uuid.parse(mainSessionStore.localMainConversationId())
+    private suspend fun resolveTargetConversationId(): Uuid {
+        val current = activeConversationId.value
+        return current?.takeIf { conversationStore.canContinueHandoffIn(it) }
+            ?: Uuid.parse(mainSessionStore.localMainConversationId())
+    }
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -70,16 +74,33 @@ class CrossDeviceHandoffCoordinator(
             ) { foreground, handoffs -> foreground to handoffs }
                 .collect { (foreground, handoffs) ->
                     if (!foreground || handoffs.isEmpty()) return@collect
-                    handoffs.forEach { entry ->
-                        if (entry.item.isExpiredAt(nowMs())) return@forEach
+                    handoffs.asReversed().forEach { entry ->
+                        if (!macGatewayRepository.foregroundState.value) return@collect
                         runCatching {
                             continueHandoffInConversation(resolveTargetConversationId(), entry)
                         }.onFailure { error ->
                             if (error is CancellationException) throw error
-                            Log.w(TAG, "Auto-ingest handoff failed for id=${entry.item.id}", error)
+                            Log.w(TAG, "Auto-ingest handoff failed (${error.javaClass.simpleName})")
                         }
                     }
                 }
+        }
+
+        // A previous process may have persisted the handoff and exited before the opening turn.
+        appScope.launch {
+            macGatewayRepository.foregroundState.collect { foreground ->
+                if (!foreground) return@collect
+                val records = withContext(Dispatchers.IO) { CrossDeviceContinuityStore.load(context) }
+                for ((id, record) in records) {
+                    if (record.autoGreeted || record.autoGreetAttempted || record.continuityId.isBlank()) continue
+                    val conversationId = Uuid.parseOrNull(id) ?: continue
+                    if (conversationStore.existsConversation(conversationId)) {
+                        chatServiceProvider().triggerHandoffAutoGreet(
+                            conversationId, record.resolvedContinuityId(), record.sourceLabel(),
+                        )
+                    }
+                }
+            }
         }
 
         // Auto-materialize incoming `kind="return_result"` handoffs as normal attributed assistant
@@ -92,7 +113,7 @@ class CrossDeviceHandoffCoordinator(
                         applyReturnResultHandoff(entry)
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
-                        Log.w(TAG, "Failed to apply return_result handoff id=${entry.item.id}", error)
+                        Log.w(TAG, "Failed to apply handoff result (${error.javaClass.simpleName})")
                     }
                 }
             }
@@ -107,22 +128,28 @@ class CrossDeviceHandoffCoordinator(
      * 1. Validate handoff & switch back to local dialogue if needed.
      * 2. Download referenced attachments (single attachment failure degrades cleanly without blocking).
      * 3. Persist the single-line source marker card, active continuity record, and origin pointer.
-     * 4. Dismiss the cloud handoff item.
-     * 5. Trigger one tool-free Agent opening reply (idempotent per continuityId).
+     * 4. Schedule one tool-free opening, then acknowledge the cloud item.
      */
     suspend fun continueHandoffInConversation(
-        conversationId: Uuid,
+        requestedConversationId: Uuid,
         entry: CrossDeviceHandoffEntry,
     ): Boolean = ingestMutex.withLock {
         val item = entry.item
+        val persistedCard = conversationStore.findCrossDeviceCard("handoff:continued:${item.id}")
+        val conversationId = persistedCard?.first ?: requestedConversationId
         val continuityId = CrossDeviceContinuityRecord.handoffContinuityId(item.id)
+        if (!macGatewayRepository.prepareHandoffContinuation(entry)) return@withLock false
         val existingRecord = CrossDeviceContinuityStore.activeRecord(context, conversationId.toString())
-        if (existingRecord?.resolvedContinuityId() == continuityId) {
-            macGatewayRepository.dismissHandoff(entry)
-            return@withLock true
+        if (persistedCard != null && existingRecord != null &&
+            existingRecord.acceptedAtMs > persistedCard.second.createdAt
+        ) {
+            return@withLock macGatewayRepository.dismissHandoff(entry)
         }
-        if (!macGatewayRepository.prepareHandoffContinuation(entry)) {
-            return@withLock false
+        if (persistedCard != null && existingRecord?.resolvedContinuityId() == continuityId &&
+            originMatches(conversationId, persistedCard.second.cardId, item.sourceDeviceId)
+        ) {
+            chatServiceProvider().triggerHandoffAutoGreet(conversationId, continuityId, item.sourceLabel())
+            return@withLock macGatewayRepository.dismissHandoff(entry)
         }
 
         val sourceSlot = macGatewayRepository.slot(entry.slotRole)
@@ -139,42 +166,21 @@ class CrossDeviceHandoffCoordinator(
             localAttachments = localAttachments,
             nowMs = acceptedAt,
         )
-        conversationStore.ensureInitialized(conversationId)
-        conversationStore.upsertCrossDeviceCard(conversationId, sourceCard)
-
-        val record = CrossDeviceContinuityRecord.fromHandoff(
-            item = item,
-            localAttachments = localAttachments,
-            nowMs = acceptedAt,
-        )
-        CrossDeviceContinuityStore.recordForConversation(
-            context = context,
-            conversationId = conversationId.toString(),
-            record = record,
-        )
-
-        val sourceLabel = item.sourceLabel()
-        if (item.sourceDeviceId.isNotBlank()) {
-            HandoffOriginStore.record(
-                context = context,
-                conversationId = conversationId.toString(),
-                pointer = HandoffOriginPointer(
-                    sourceDeviceId = item.sourceDeviceId,
-                    sourceDeviceName = sourceLabel,
-                    sourceConversationId = item.sourceConversationId ?: item.conversationId,
-                    createdAtMs = acceptedAt,
-                    importedThroughMessageId = deterministicCardNodeId(sourceCard.cardId).toString(),
-                ),
+        if (!persistContinuation(
+                conversationId = conversationId,
+                card = sourceCard,
+                record = CrossDeviceContinuityRecord.fromHandoff(item, localAttachments, acceptedAt),
+                sourceDeviceId = item.sourceDeviceId,
+                sourceConversationId = item.sourceConversationId ?: item.conversationId,
             )
-        }
+        ) return@withLock false
 
-        macGatewayRepository.dismissHandoff(entry)
         chatServiceProvider().triggerHandoffAutoGreet(
             conversationId = conversationId,
             continuityId = continuityId,
-            sourceDeviceName = sourceLabel,
+            sourceDeviceName = item.sourceLabel(),
         )
-        true
+        macGatewayRepository.dismissHandoff(entry)
     }
 
     /**
@@ -188,6 +194,7 @@ class CrossDeviceHandoffCoordinator(
         val continuityId = CrossDeviceContinuityRecord.checkpointContinuityId(checkpoint)
         val existingRecord = CrossDeviceContinuityStore.activeRecord(context, conversationId.toString())
         if (existingRecord?.resolvedContinuityId() == continuityId) {
+            chatServiceProvider().triggerHandoffAutoGreet(conversationId, continuityId, checkpoint.sourceLabel())
             return@withLock true
         }
         if (!macGatewayRepository.prepareCheckpointContinuation(checkpoint)) {
@@ -199,36 +206,55 @@ class CrossDeviceHandoffCoordinator(
             checkpoint = checkpoint,
             nowMs = acceptedAt,
         )
-        conversationStore.ensureInitialized(conversationId)
-        conversationStore.upsertCrossDeviceCard(conversationId, sourceCard)
-
-        CrossDeviceContinuityStore.recordForConversation(
-            context = context,
-            conversationId = conversationId.toString(),
-            record = CrossDeviceContinuityRecord.fromCheckpoint(checkpoint, nowMs = acceptedAt),
-        )
-
-        val sourceLabel = checkpoint.sourceLabel()
-        if (checkpoint.deviceId.isNotBlank()) {
-            HandoffOriginStore.record(
-                context = context,
-                conversationId = conversationId.toString(),
-                pointer = HandoffOriginPointer(
-                    sourceDeviceId = checkpoint.deviceId,
-                    sourceDeviceName = sourceLabel,
-                    sourceConversationId = checkpoint.conversationId,
-                    createdAtMs = acceptedAt,
-                    importedThroughMessageId = deterministicCardNodeId(sourceCard.cardId).toString(),
-                ),
+        if (!persistContinuation(
+                conversationId = conversationId,
+                card = sourceCard,
+                record = CrossDeviceContinuityRecord.fromCheckpoint(checkpoint, nowMs = acceptedAt),
+                sourceDeviceId = checkpoint.deviceId,
+                sourceConversationId = checkpoint.conversationId,
             )
+        ) return@withLock false
+        chatServiceProvider().triggerHandoffAutoGreet(conversationId, continuityId, checkpoint.sourceLabel())
+        true
+    }
+
+    private fun originMatches(conversationId: Uuid, cardId: String, sourceDeviceId: String): Boolean =
+        sourceDeviceId.isBlank() ||
+            HandoffOriginStore.get(context, conversationId.toString())?.importedThroughMessageId ==
+            conversationStore.crossDeviceCardNodeId(cardId).toString()
+
+    private suspend fun persistContinuation(
+        conversationId: Uuid,
+        card: UIMessagePart.CrossDeviceCard,
+        record: CrossDeviceContinuityRecord,
+        sourceDeviceId: String,
+        sourceConversationId: String?,
+    ): Boolean {
+        if (!conversationStore.upsertCrossDeviceCard(conversationId, card)) {
+            val stored = conversationStore.findCrossDeviceCard(card.cardId) ?: return false
+            if (stored.first != conversationId || stored.second.status != card.status ||
+                !conversationStore.canContinueHandoffIn(conversationId)
+            ) return false
         }
 
-        chatServiceProvider().triggerHandoffAutoGreet(
-            conversationId = conversationId,
-            continuityId = continuityId,
-            sourceDeviceName = sourceLabel,
-        )
-        true
+        return withContext(Dispatchers.IO) {
+            val key = conversationId.toString()
+            val hasOrigin = sourceDeviceId.isBlank() || HandoffOriginStore.record(
+                context = context,
+                conversationId = key,
+                pointer = HandoffOriginPointer(
+                    sourceDeviceId = sourceDeviceId,
+                    sourceDeviceName = record.sourceLabel(),
+                    sourceConversationId = sourceConversationId,
+                    createdAtMs = record.acceptedAtMs,
+                    importedThroughMessageId = conversationStore.crossDeviceCardNodeId(card.cardId).toString(),
+                ),
+            )
+            hasOrigin && (
+                CrossDeviceContinuityStore.activeRecord(context, key)?.resolvedContinuityId() == record.resolvedContinuityId() ||
+                    CrossDeviceContinuityStore.recordForConversation(context, key, record)
+                )
+        }
     }
 
     /**
@@ -266,15 +292,16 @@ class CrossDeviceHandoffCoordinator(
             parts = parts,
             annotations = listOf(UIMessageAnnotation.DialogueHostSource(sourceLabel)),
         ).toMessageNode()
-        val inserted = conversationStore.appendCloudDialogueNode(
+        val outcome = conversationStore.appendDialogueNode(
             conversationId = destinationId,
             node = node,
         )
-        if (inserted) {
-            ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
+        when (outcome) {
+            DialogueNodeAppendResult.Rejected -> return@withLock false
+            DialogueNodeAppendResult.Inserted -> ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
+            DialogueNodeAppendResult.AlreadyPresent -> Unit
         }
         macGatewayRepository.dismissHandoff(entry)
-        true
     }
 
     private suspend fun downloadHandoffAttachmentsBestEffort(
@@ -318,7 +345,7 @@ class CrossDeviceHandoffCoordinator(
                 throw cancelled
             } catch (error: Exception) {
                 // Spec §1.1 #2: single attachment failure must not block text handoff.
-                Log.w(TAG, "Skipping handoff attachment relayId=${ref.relayId}", error)
+                Log.w(TAG, "Skipping handoff attachment (${error.javaClass.simpleName})")
             }
         }
         return downloaded
@@ -326,9 +353,6 @@ class CrossDeviceHandoffCoordinator(
 
     companion object {
         private const val TAG = "CrossDeviceHandoff"
-
-        internal fun deterministicCardNodeId(cardId: String): Uuid =
-            Uuid.parse(UUID.nameUUIDFromBytes("crossDeviceCard:$cardId".toByteArray(Charsets.UTF_8)).toString())
 
         internal fun buildReturnResultBody(item: ConversationHandoffItem, sourceLabel: String): String {
             val msgs = item.resolvedMessages()

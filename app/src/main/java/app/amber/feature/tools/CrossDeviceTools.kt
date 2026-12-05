@@ -2122,7 +2122,8 @@ class CrossDeviceTools(
                         node.id.toString() == boundaryId || node.currentMessage.id.toString() == boundaryId
                     }
                 } ?: -1
-                val eligibleNodes = if (boundaryIndex >= 0) nodes.drop(boundaryIndex + 1) else nodes
+                if (boundaryIndex < 0 && !importedThroughMessageId.isNullOrBlank()) return emptyList()
+                val eligibleNodes = nodes.drop(boundaryIndex + 1)
                 // Imported history has no local completion stamp. Only return a finished answer and its files
                 // produced after the handoff source marker boundary.
                 val result = eligibleNodes.asReversed().asSequence().map { it.currentMessage }.firstOrNull { message ->

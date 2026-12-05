@@ -55,6 +55,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -368,8 +371,6 @@ class MacGatewayRepository(
         root?._latestWhisper ?: MutableStateFlow(null)
     val latestWhisper: StateFlow<ProactiveWhisperEvent?> = _latestWhisper.asStateFlow()
 
-    private val checkpointDebounceLock = Any()
-    private var checkpointDebounceJob: Job? = null
 
     private val deviceEventsCoordinator: DeviceEventsLongPollCoordinator? =
         if (endpointRole == GatewayEndpointRole.CLOUD) {
@@ -397,7 +398,6 @@ class MacGatewayRepository(
                             _crossDeviceFeatures.update { it.copy(deviceEventsSupported = false) }
                         }
                     }
-                    reconcileForegroundHandoffFallbackPoller(immediateFirstTick = true)
                 },
                 onUnauthorized = { source ->
                     val sourceClient = (source as? MacGatewayClientDeviceEventsTransport)?.client
@@ -522,8 +522,6 @@ class MacGatewayRepository(
 
     private val wave2ForegroundLock = Any()
     private var wave2ForegroundLoopJob: Job? = null
-    private val handoffFallbackLock = Any()
-    private var handoffFallbackJob: Job? = null
     private val deviceCallTargetsLock = Any()
     private val deviceCallTargets = LinkedHashMap<String, Pair<String, String>>()
 
@@ -579,6 +577,10 @@ class MacGatewayRepository(
             }
         }
 
+        if (endpointRole == GatewayEndpointRole.CLOUD) {
+            backgroundScope.launch { pollForegroundHandoffsWhenEventStreamUnavailable() }
+        }
+
         backgroundScope.launch {
             var previousForeground = isForeground.value
             isForeground.collect { foreground ->
@@ -586,7 +588,6 @@ class MacGatewayRepository(
                 previousForeground = foreground
                 eventStreamCoordinator?.setForeground(foreground)
                 deviceEventsCoordinator?.setForeground(foreground)
-                if (!foreground) synchronized(checkpointDebounceLock) { checkpointDebounceJob?.cancel() }
                 if (foreground) {
                     requestImmediatePoll(REASON_FOREGROUND)
                     deviceToolLoop?.onForeground()
@@ -616,12 +617,10 @@ class MacGatewayRepository(
                         refreshDeviceCheckpoints()
                     }
                     reconcileWave2ForegroundWatcher()
-                    reconcileForegroundHandoffFallbackPoller(immediateFirstTick = false)
                 } else {
                     deviceToolLoop?.setEventStreamLive(false)
                     reconcileCloudPolling()
                     reconcileWave2ForegroundWatcher()
-                    reconcileForegroundHandoffFallbackPoller()
                     backgroundScope.launch {
                         ready.await()
                         deviceContextReporter?.reportIfNeeded(stateTransition = true)
@@ -633,7 +632,6 @@ class MacGatewayRepository(
         if (deviceEventsCoordinator != null) {
             backgroundScope.launch {
                 deviceEventsCoordinator.status.collect {
-                    reconcileForegroundHandoffFallbackPoller()
                 }
             }
         }
@@ -722,7 +720,6 @@ class MacGatewayRepository(
             ready.complete(Unit)
             reconcileCloudPolling()
             reconcileWave2ForegroundWatcher()
-            reconcileForegroundHandoffFallbackPoller()
             if (activeConnection != null) {
                 if (isForeground.value) {
                     backgroundScope.launch {
@@ -823,10 +820,6 @@ class MacGatewayRepository(
                 deviceToolLoop?.detach()
                 eventStreamCoordinator?.detach()
                 deviceEventsCoordinator?.detach()
-                synchronized(handoffFallbackLock) {
-                    handoffFallbackJob?.cancel()
-                    handoffFallbackJob = null
-                }
                 val enabled = _selectedDialogueRole.value == endpointRole
                 val memorySyncEnabled = memorySyncStateStore.isEnabledFor(connection.gatewayId)
                 cloudCoordinator.restore(enabled = enabled, connection = connection, persisted = null) {
@@ -867,7 +860,6 @@ class MacGatewayRepository(
                 deviceToolLoop?.attach(MacGatewayClientDeviceToolTransport(pairedClient))
                 eventStreamCoordinator?.attach(MacGatewayClientEventStreamTransport(pairedClient), isForeground.value)
                 deviceEventsCoordinator?.attach(MacGatewayClientDeviceEventsTransport(pairedClient), isForeground.value)
-                reconcileForegroundHandoffFallbackPoller()
                 previousCredential?.let { runCatching { tokenVault.delete(it) } }
             }
         }
@@ -1463,7 +1455,7 @@ class MacGatewayRepository(
         crossDeviceHandoffs.value
     }
 
-    /** A received handoff starts a new local conversation, independent of the source host. */
+    /** A received handoff continues in a local conversation, independent of the source host. */
     suspend fun prepareHandoffContinuation(entry: CrossDeviceHandoffEntry): Boolean {
         val source = slot(entry.slotRole)
         source.ready.await()
@@ -1815,14 +1807,18 @@ class MacGatewayRepository(
     private fun resolveDeviceCallTarget(callId: String): Pair<String, String>? =
         synchronized(deviceCallTargetsLock) { deviceCallTargets[callId] }
 
-    private suspend fun projectComposerMacReceipt(source: MacGatewayClient, receipt: CrossDeviceCallReceipt): Unit =
+    private suspend fun projectComposerMacReceipt(
+        source: MacGatewayClient,
+        receipt: CrossDeviceCallReceipt,
+        originConversationId: String? = null,
+    ): Unit =
         composerMacReceiptMutex.withLock {
             if (receipt.callId.isBlank() || client !== source) return
             val pairingId = state.value.connection?.gatewayId ?: return
             val sink = timelineSink.scopedToHost(GatewayEndpointRole.MAC)
             val legacyCard = sink.findCrossDeviceCard("mac-task:$pairingId:${receipt.callId}")
             val tracked = resolveDeviceCallTarget(receipt.callId)
-            val conversationId = tracked?.first ?: legacyCard?.first ?: return
+            val conversationId = originConversationId ?: tracked?.first ?: legacyCard?.first ?: return
             val result = receipt.result as? JsonObject
             val acceptanceOnly = receipt.status == "accepted" ||
                 ((result?.get("accepted") as? JsonPrimitive)?.booleanOrNull == true &&
@@ -1855,7 +1851,7 @@ class MacGatewayRepository(
             } else emptyList()
             if (client !== source) return
             val fallbackBody = if (proseText.isNullOrBlank() && localParts.isEmpty()) {
-                if (terminalFailed) "${sourceLabel}未能完成操作" else return
+                if (terminalFailed) "${sourceLabel}未能完成操作" else "${sourceLabel}已完成操作"
             } else {
                 proseText.orEmpty()
             }
@@ -1993,7 +1989,7 @@ class MacGatewayRepository(
                     }
                     rebuildAggregatedWave2Inboxes()
                 }
-                projectComposerMacReceipt(sourceClient, receipt)
+                projectComposerMacReceipt(sourceClient, receipt, envelope.conversationId)
             }
 
             CrossDeviceEventType.DIALOGUE_EVENT -> {
@@ -2296,52 +2292,6 @@ class MacGatewayRepository(
     private suspend fun disableCheckpointsIfUnsupported(source: MacGatewayClient, error: Exception) {
         if (isEndpointNotFound(error)) pairingMutex.withLock {
             if (client === source) _crossDeviceFeatures.update { it.copy(checkpointsSupported = false) }
-        }
-    }
-
-    /**
-     * Debounced, non-blocking passive checkpoint reporter called after normal conversation turns.
-     */
-    fun scheduleSessionCheckpoint(
-        conversation: Conversation,
-        activeTaskStatus: String? = null,
-        activeTaskLabel: String? = null,
-        debounceMs: Long = 2_500L,
-    ) {
-        val cloud = slot(GatewayEndpointRole.CLOUD)
-        if (cloud !== this) {
-            cloud.scheduleSessionCheckpoint(conversation, activeTaskStatus, activeTaskLabel, debounceMs)
-            return
-        }
-        val conn = _state.value.connection ?: return
-        if (!_crossDeviceFeatures.value.checkpointsSupported || !isForeground.value) return
-        if (conversation.messageNodes.isEmpty()) return
-        val expectedGen = _connectionGeneration.value
-        synchronized(checkpointDebounceLock) {
-            checkpointDebounceJob?.cancel()
-            checkpointDebounceJob = backgroundScope.launch {
-                if (debounceMs > 0L) delay(debounceMs)
-                if (!isForeground.value || expectedGen != _connectionGeneration.value) return@launch
-                val enrichment = try {
-                    collectContinuityEnrichment(
-                        activeTaskStatus = activeTaskStatus,
-                        activeTaskLabel = activeTaskLabel,
-                        conversationId = conversation.id.toString(),
-                    )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    ContinuityEnrichment(activeTaskStatus = activeTaskStatus, activeTaskLabel = activeTaskLabel)
-                }
-                val checkpoint = CrossDeviceContinuityBuilder.buildCheckpoint(
-                    conversation = conversation,
-                    deviceId = conn.deviceId,
-                    deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android",
-                    enrichment = enrichment,
-                    nowMs = nowMs(),
-                )
-                publishSessionCheckpoint(checkpoint, expectedGeneration = expectedGen)
-            }
         }
     }
 
@@ -3085,10 +3035,6 @@ class MacGatewayRepository(
                 deviceToolLoop?.detach()
                 eventStreamCoordinator?.detach()
                 deviceEventsCoordinator?.detach()
-                synchronized(handoffFallbackLock) {
-                    handoffFallbackJob?.cancel()
-                    handoffFallbackJob = null
-                }
             }
         }
         val acknowledged = try {
@@ -3350,10 +3296,6 @@ class MacGatewayRepository(
                 deviceToolLoop?.detach()
                 eventStreamCoordinator?.detach()
                 deviceEventsCoordinator?.detach()
-                synchronized(handoffFallbackLock) {
-                    handoffFallbackJob?.cancel()
-                    handoffFallbackJob = null
-                }
                 val credential = storedCredential(dataStore.data.first())
                 dataStore.edit { clearPairing(it) }
                 cloudCoordinator.restore(enabled = false, connection = null, persisted = null) {
@@ -3589,38 +3531,14 @@ class MacGatewayRepository(
      * screen is currently open (chat page, settings, tasks, etc.) and immediately stops on
      * background or once `/v2/devices/self/events` becomes live.
      */
-    private fun reconcileForegroundHandoffFallbackPoller(immediateFirstTick: Boolean = false) {
-        if (endpointRole != GatewayEndpointRole.CLOUD) return
-        synchronized(handoffFallbackLock) {
-            val shouldRun = isForeground.value &&
-                _state.value.connection != null &&
-                _crossDeviceFeatures.value.handoffsSupported &&
-                !deviceEventsStatus.value.isLive
-            if (!shouldRun) {
-                handoffFallbackJob?.cancel()
-                handoffFallbackJob = null
-                return
-            }
-            if (handoffFallbackJob?.isActive == true) {
-                if (immediateFirstTick) {
-                    backgroundScope.launch { refreshLatestHandoffs() }
-                }
-                return
-            }
-            handoffFallbackJob = backgroundScope.launch {
-                if (immediateFirstTick) {
-                    refreshLatestHandoffs()
-                }
-                while (isActive &&
-                    isForeground.value &&
-                    _state.value.connection != null &&
-                    _crossDeviceFeatures.value.handoffsSupported &&
-                    !deviceEventsStatus.value.isLive
-                ) {
-                    delay(FOREGROUND_HANDOFF_FALLBACK_POLL_INTERVAL_MS)
-                    if (!isForeground.value || _state.value.connection == null || deviceEventsStatus.value.isLive) break
-                    refreshLatestHandoffs()
-                }
+    private suspend fun pollForegroundHandoffsWhenEventStreamUnavailable() {
+        combine(isForeground, _state, _crossDeviceFeatures, deviceEventsStatus) { foreground, state, features, events ->
+            foreground && state.connection != null && features.handoffsSupported && !events.isLive
+        }.distinctUntilChanged().collectLatest { shouldPoll ->
+            if (!shouldPoll) return@collectLatest
+            while (true) {
+                delay(FOREGROUND_HANDOFF_FALLBACK_POLL_INTERVAL_MS)
+                refreshLatestHandoffs()
             }
         }
     }

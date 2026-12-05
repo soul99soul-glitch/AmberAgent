@@ -508,7 +508,7 @@ class ConversationStore(
 
     private val crossDeviceCardWriteMutex = Mutex()
 
-    private fun crossDeviceCardNodeId(cardId: String): Uuid =
+    internal fun crossDeviceCardNodeId(cardId: String): Uuid =
         Uuid.parse(java.util.UUID.nameUUIDFromBytes("crossDeviceCard:$cardId".toByteArray(Charsets.UTF_8)).toString())
 
     internal suspend fun findCrossDeviceCard(cardId: String): Pair<Uuid, app.amber.ai.ui.UIMessagePart.CrossDeviceCard>? {
@@ -1518,6 +1518,10 @@ class ConversationStore(
     internal suspend fun rollbackDeletionIfPresent(conversationId: Uuid) {
         if (conversationRepo.existsConversationById(conversationId)) markConversationRestored(conversationId)
     }
+
+    internal suspend fun canContinueHandoffIn(conversationId: Uuid): Boolean =
+        conversationId !in deletedConversationIds &&
+            (sessions[conversationId]?.timelineLoadState?.value?.initialized == true || existsConversation(conversationId))
 
     internal suspend fun existsConversation(conversationId: Uuid): Boolean =
         conversationRepo.existsConversationById(conversationId)

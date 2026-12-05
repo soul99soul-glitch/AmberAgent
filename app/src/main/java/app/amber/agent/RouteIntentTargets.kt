@@ -80,6 +80,9 @@ private val CROSS_DEVICE_DEEP_LINK_HOSTS = setOf("approval", "handoff", "relay",
 internal fun isCrossDeviceDeepLink(uri: Uri?): Boolean =
     uri != null && uri.scheme == "amber" && uri.host in CROSS_DEVICE_DEEP_LINK_HOSTS
 
+internal fun isHandoffDeepLink(intent: Intent?): Boolean =
+    intent?.data?.let { it.scheme == "amber" && it.host == "handoff" } == true
+
 internal fun openPersonalAgentFromIntent(intent: Intent?): Boolean =
     intent?.getBooleanExtra(EXTRA_OPEN_PERSONAL_AGENT, false) == true ||
         isCrossDeviceDeepLink(intent?.data)

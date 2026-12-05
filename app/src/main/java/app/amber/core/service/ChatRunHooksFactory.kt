@@ -83,7 +83,6 @@ class ChatRunHooksFactory(
     private val recapStore: ConversationRecapStore? = null,
     private var localAsyncTaskCoordinator: LocalAsyncTaskCoordinator? = null,
     private val specialistBotStore: app.amber.feature.bot.SpecialistBotStore? = null,
-    private val publishSessionCheckpoint: (Conversation) -> Unit = {},
 ) {
     internal fun bindLocalAsyncTaskCoordinator(coordinator: LocalAsyncTaskCoordinator) {
         localAsyncTaskCoordinator = coordinator
@@ -444,9 +443,6 @@ class ChatRunHooksFactory(
                             }
                         }
                         if (completed && runReply?.getTools().orEmpty().none { !it.isExecuted }) {
-                            if (runReply != null && managedTask?.backgroundScreen != true) {
-                                publishSessionCheckpoint(finalConversation)
-                            }
                             val budgetOwner = managedTask?.taskId ?: runId
                             val receipt = TokenBudgetFitter.receipts.value.firstOrNull { it.runId == budgetOwner }
                             contextEngine.scheduleArchive(

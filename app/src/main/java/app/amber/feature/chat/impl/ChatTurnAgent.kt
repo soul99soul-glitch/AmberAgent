@@ -57,12 +57,14 @@ class ChatTurnAgent(
             val session = sessionResolver.resolve(input, runId, events = scope.events)
             hooks = session.hooks
 
-            scope.events.commit(
-                ChatEventPayload.UserMessageAccepted(
-                    messageNodeId = input.messageNodeId,
-                    messageId = input.userMessageText.hashCode().toString(),
+            if (input.transientInternalUserPrompt == null) {
+                scope.events.commit(
+                    ChatEventPayload.UserMessageAccepted(
+                        messageNodeId = input.messageNodeId,
+                        messageId = input.userMessageText.hashCode().toString(),
+                    )
                 )
-            )
+            }
 
             // Durable path: arm the run (terminal store row + resume
             // bookkeeping) before the loop's first write-ahead ledger

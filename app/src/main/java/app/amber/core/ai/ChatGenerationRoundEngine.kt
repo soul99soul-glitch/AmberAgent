@@ -220,7 +220,8 @@ class ChatGenerationRoundEngine(
             runId = request.runId,
             stepIndex = request.stepIndex,
             events = request.events,
-            durablePath = request.durablePath,
+            // The internal trigger is request-only and must stay out of durable prompt previews.
+            durablePath = request.durablePath && transientPrompt == null,
             perfEnabled = perfEnabled,
             currentUserId = providerCurrentUserId,
             budgetOwnerId = request.budgetOwnerId,

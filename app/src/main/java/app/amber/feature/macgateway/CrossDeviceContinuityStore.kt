@@ -461,6 +461,7 @@ data class CrossDeviceContinuityRecord(
     val acceptedAtMs: Long = 0L,
     val receivedAtMs: Long = 0L,
     val autoGreeted: Boolean = false,
+    val autoGreetAttempted: Boolean = false,
     val consumed: Boolean = false,
     val bannerCollapsed: Boolean = false,
     val bannerDismissed: Boolean = false,
@@ -593,7 +594,7 @@ object CrossDeviceContinuityStore {
      * Records [record] as the active continuity context for [conversationId].
      * - Same `continuityId`: idempotent no-op (never resets `autoGreeted`).
      * - Different `continuityId`: replaces the previous record cleanly (never stacks).
-     * Returns `true` when the record was newly written or replaced an older continuityId.
+     * Returns `true` when a new record is durably written.
      */
     fun recordForConversation(
         context: Context?,
@@ -612,12 +613,12 @@ object CrossDeviceContinuityStore {
             val oldestKey = next.entries.minByOrNull { maxOf(it.value.acceptedAtMs, it.value.receivedAtMs) }?.key ?: break
             next.remove(oldestKey)
         }
+        if (!persistLocked(context, next, durable = true)) return false
         _records.value = next.toMap()
-        persistLocked(context, _records.value)
         true
     }
 
-    fun clearForConversation(context: Context?, conversationId: String) = synchronized(lock) {
+    fun clearForConversation(context: Context?, conversationId: String): Unit = synchronized(lock) {
         if (context != null) load(context)
         val key = conversationId.trim()
         inFlightAutoGreetIds.removeAll { it.startsWith("$key:") }
@@ -637,10 +638,24 @@ object CrossDeviceContinuityStore {
         val cid = continuityId.trim()
         if (key.isEmpty() || cid.isEmpty()) return false
         val existing = _records.value[key] ?: return false
-        if (existing.resolvedContinuityId() != cid || existing.autoGreeted) return false
+        if (existing.resolvedContinuityId() != cid || existing.autoGreeted || existing.autoGreetAttempted) return false
         val lockKey = "$key:$cid"
         if (lockKey in inFlightAutoGreetIds) return false
         inFlightAutoGreetIds.add(lockKey)
+        true
+    }
+
+    internal fun beginAutoGreet(
+        context: Context?,
+        conversationId: String,
+        continuityId: String,
+    ): Boolean = synchronized(lock) {
+        if (context != null) load(context)
+        val existing = _records.value[conversationId] ?: return false
+        if (existing.resolvedContinuityId() != continuityId || existing.autoGreeted || existing.autoGreetAttempted) return false
+        val next = _records.value + (conversationId to existing.copy(autoGreetAttempted = true))
+        if (!persistLocked(context, next, durable = true)) return false
+        _records.value = next
         true
     }
 
@@ -649,7 +664,7 @@ object CrossDeviceContinuityStore {
         conversationId: String,
         continuityId: String,
         markGreeted: Boolean,
-    ) = synchronized(lock) {
+    ): Unit = synchronized(lock) {
         if (context != null) load(context)
         val key = conversationId.trim()
         val cid = continuityId.trim()
@@ -666,7 +681,7 @@ object CrossDeviceContinuityStore {
         context: Context?,
         conversationId: String,
         continuityId: String? = null,
-    ) = synchronized(lock) {
+    ): Unit = synchronized(lock) {
         if (context != null) load(context)
         val key = conversationId.trim()
         val existing = _records.value[key] ?: return
@@ -683,7 +698,7 @@ object CrossDeviceContinuityStore {
         context: Context?,
         conversationId: String,
         collapsed: Boolean,
-    ) = synchronized(lock) {
+    ): Unit = synchronized(lock) {
         if (context != null) load(context)
         val key = conversationId.trim()
         val existing = _records.value[key] ?: return
@@ -696,7 +711,7 @@ object CrossDeviceContinuityStore {
     fun dismissBanner(
         context: Context?,
         conversationId: String,
-    ) = synchronized(lock) {
+    ): Unit = synchronized(lock) {
         if (context != null) load(context)
         val key = conversationId.trim()
         val existing = _records.value[key] ?: return
@@ -711,14 +726,21 @@ object CrossDeviceContinuityStore {
         loadedFromPrefs = true
     }
 
-    private fun persistLocked(context: Context?, map: Map<String, CrossDeviceContinuityRecord>) {
-        if (context == null) return
-        runCatching {
+    private fun persistLocked(
+        context: Context?,
+        map: Map<String, CrossDeviceContinuityRecord>,
+        durable: Boolean = false,
+    ): Boolean {
+        if (context == null) return true
+        return runCatching {
             val encoded = MacGatewayWireJson.encodeToString(mapSerializer, map)
-            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val editor = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_ENTRIES, encoded)
-                .apply()
-        }
+            if (durable) editor.commit() else {
+                editor.apply()
+                true
+            }
+        }.getOrDefault(false)
     }
 }
