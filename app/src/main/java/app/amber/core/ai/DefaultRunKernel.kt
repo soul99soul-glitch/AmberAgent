@@ -424,6 +424,7 @@ class DefaultRunKernel(
                     durablePath = durablePath,
                     firstTurnUserId = firstTurnUserId,
                     budgetOwnerId = session.screenRunId ?: runId,
+                    transientInternalUserPrompt = session.transientInternalUserPrompt?.takeIf { stepIndex == 0 },
                 )
                 val transformRoundUpdate: suspend (GenerationUpdate) -> GenerationChunk.Messages = { update ->
                     messages = update.messages.transforms(

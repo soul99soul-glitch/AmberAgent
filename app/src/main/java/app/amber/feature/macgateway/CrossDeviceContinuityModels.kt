@@ -36,6 +36,7 @@ object CrossDeviceContinuityContract {
     const val MAX_EVENTS_WAIT_SECONDS = 25
 
     const val MAX_PROMPT_BLOCK_CHARS = 2_400
+    const val MAX_COMPACT_PROMPT_BLOCK_CHARS = 800
 
     val ALLOWED_MODES: Set<String> = setOf(MODE_EXPLICIT_HANDOFF, MODE_PASSIVE_CHECKPOINT)
     val ALLOWED_TASK_STATUSES: Set<String> = setOf(

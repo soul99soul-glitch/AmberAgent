@@ -1407,20 +1407,6 @@ class CrossDeviceTools(
         if (lanBytes != null && lanBytes.isNotEmpty()) {
             val savedFile = saveBytesToChatMedia(lanBytes, "remote-screen.jpg", "image/jpeg", conversationId)
             val imageRef = Uri.fromFile(savedFile).toString()
-            val deviceLabel = targetDevice?.deviceName?.takeIf { it.isNotBlank() } ?: deviceId
-            val card = UIMessagePart.CrossDeviceCard(
-                kind = CrossDeviceUnifiedContract.CARD_KIND_SCREEN,
-                cardId = "screen:$deviceId:${nowMs()}",
-                sourceDeviceId = deviceId,
-                sourceDeviceName = deviceLabel,
-                title = "${deviceLabel}的屏幕画面",
-                status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
-                createdAt = nowMs(),
-                payload = buildJsonObject {
-                    put("imageRef", imageRef)
-                    put("deviceId", deviceId)
-                },
-            )
             val summaryJson = buildJsonObject {
                 put("status", "ok")
                 put("deviceId", deviceId)
@@ -1429,7 +1415,6 @@ class CrossDeviceTools(
             }
             return listOf(
                 UIMessagePart.Image(url = imageRef),
-                card,
                 UIMessagePart.Text(summaryJson.toString()),
             )
         }
@@ -1496,21 +1481,6 @@ class CrossDeviceTools(
         }
         val savedFile = saveBytesToChatMedia(bytes, filename, mimeType, conversationId)
         val imageRef = Uri.fromFile(savedFile).toString()
-        val deviceLabel = peek.deviceName?.takeIf { it.isNotBlank() } ?: deviceId
-        val card = UIMessagePart.CrossDeviceCard(
-            kind = CrossDeviceUnifiedContract.CARD_KIND_SCREEN,
-            cardId = "screen:$deviceId:${nowMs()}",
-            sourceDeviceId = deviceId,
-            sourceDeviceName = deviceLabel,
-            title = "${deviceLabel}的屏幕画面",
-            status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
-            createdAt = nowMs(),
-            payload = buildJsonObject {
-                put("imageRef", imageRef)
-                put("deviceId", deviceId)
-                peek.relayId?.takeIf { it.isNotBlank() }?.let { put("relayId", it) }
-            },
-        )
         val summaryJson = buildJsonObject {
             put("status", "ok")
             put("deviceId", deviceId)
@@ -1526,7 +1496,6 @@ class CrossDeviceTools(
                     buildJsonObject { put("relay_id", id) }
                 },
             ),
-            card,
             UIMessagePart.Text(summaryJson.toString()),
         )
     }
@@ -1727,8 +1696,8 @@ class CrossDeviceTools(
         val requestedTargetConversationId = targetConversationId?.trim()?.takeIf { it.isNotEmpty() }
         var effectiveDeviceId = requestedDeviceId
         var effectiveTargetConversationId = requestedTargetConversationId
+        val origin = if (isReturnResult) HandoffOriginStore.get(context, conversation.id.toString()) else null
         if (isReturnResult) {
-            val origin = HandoffOriginStore.get(context, conversation.id.toString())
             if (origin != null) {
                 val originDeviceId = origin.sourceDeviceId.trim()
                 val originConvId = origin.sourceConversationId?.trim().orEmpty()
@@ -1769,7 +1738,11 @@ class CrossDeviceTools(
         }
         val mediaResolver = resolver
         val uploaded = mutableMapOf<String, app.amber.feature.macgateway.HandoffAttachmentRef>()
-        val sourceMessages = handoffSourceMessages(conversation, isReturnResult)
+        val sourceMessages = handoffSourceMessages(
+            conversation = conversation,
+            returnResult = isReturnResult,
+            importedThroughMessageId = origin?.importedThroughMessageId,
+        )
         if (isReturnResult && sourceMessages.isEmpty() && pendingTask.isNullOrBlank()) {
             return listOf(UIMessagePart.Text("当前还没有可带回的助手结果。"))
         }
@@ -1826,32 +1799,17 @@ class CrossDeviceTools(
         val created = gateway.createHandoff(request)
         val targetName = targetDeviceName?.takeIf { it.isNotBlank() } ?: "其他设备"
         val messageCount = request.messages?.size ?: 0
-        val card = UIMessagePart.CrossDeviceCard(
-            kind = CrossDeviceUnifiedContract.CARD_KIND_HANDOFF,
-            cardId = "handoff:out:${created.id}",
-            sourceDeviceId = gateway.localDeviceId(),
-            sourceDeviceName = gateway.localDeviceName(),
-            title = if (isReturnResult) "已将结果带回 $targetName" else "已交给 $targetName",
-            status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
-            createdAt = nowMs(),
-            payload = buildJsonObject {
-                put("handoffId", created.id)
-                put("direction", "out")
-                put("kind", normalizedKind)
-                put("summary", request.summary)
-                put("messageCount", messageCount)
-                put("targetDeviceName", targetName)
-                effectiveTargetConversationId?.let { put("targetConversationId", it) }
-                pendingTask?.let { put("pendingTask", it) }
-            },
-        )
+        // Spec §5.2: outbound handoff no longer inserts a heavy timeline card; the Agent replies
+        // naturally with a concise confirmation.
         return listOf(
-            card,
             UIMessagePart.Text(
                 buildJsonObject {
+                    put("status", "ok")
                     put("handoffId", created.id)
                     put("kind", normalizedKind)
+                    put("targetDeviceName", targetName)
                     put("messageCount", messageCount)
+                    effectiveTargetConversationId?.let { put("targetConversationId", it) }
                 }.toString(),
             ),
         )
@@ -1859,7 +1817,7 @@ class CrossDeviceTools(
 
     private fun createDelegateToTool(conversationId: Uuid?): Tool = Tool(
         name = TOOL_DELEGATE_TO,
-        description = "Delegate a task to Mac or Amber Cloud and write the execution result card back into this local conversation.",
+        description = "Delegate a task to Mac or Amber Cloud and return the structured execution result to this local conversation.",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -1893,33 +1851,21 @@ class CrossDeviceTools(
                 }
                 val convIdStr = requireNotNull(conversationId).toString()
                 val outcome = gateway.delegateTask(role, convIdStr, task)
-                val card = UIMessagePart.CrossDeviceCard(
-                    kind = CrossDeviceUnifiedContract.CARD_KIND_RESULT,
-                    cardId = "result:$targetRaw:${nowMs()}",
-                    sourceDeviceId = targetRaw,
-                    sourceDeviceName = outcome.targetLabel,
-                    title = "${outcome.targetLabel}执行结果",
-                    status = outcome.status,
-                    createdAt = nowMs(),
-                    payload = buildJsonObject {
-                        put("targetLabel", outcome.targetLabel)
-                        put("summary", outcome.summary)
-                        put("detailText", outcome.detailText)
-                        put("attachments", outcome.attachments)
-                    },
+                // Spec §5.2: no standalone `result` card; return structured outcome so the Agent
+                // responds directly (and async completions land as normal attributed assistant replies).
+                listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("target", targetRaw)
+                            put("targetLabel", outcome.targetLabel)
+                            put("status", outcome.status)
+                            put("summary", outcome.summary)
+                            put("detailText", outcome.detailText)
+                            put("attachments", outcome.attachments)
+                            put("hasTimelineResult", outcome.hasTimelineResult)
+                        }.toString(),
+                    ),
                 )
-                buildList {
-                    if (!outcome.hasTimelineResult && outcome.status != CrossDeviceUnifiedContract.CARD_STATUS_RUNNING) {
-                        add(card)
-                    }
-                    add(UIMessagePart.Text(buildJsonObject {
-                        put("target", targetRaw)
-                        put("status", outcome.status)
-                        put("summary", outcome.summary)
-                        put("detailText", outcome.detailText)
-                        put("attachments", outcome.attachments)
-                    }.toString()))
-                }
             }
         },
     )
@@ -2164,11 +2110,22 @@ class CrossDeviceTools(
             )
         }
 
-        private fun handoffSourceMessages(conversation: Conversation?, returnResult: Boolean): List<UIMessage> {
+        private fun handoffSourceMessages(
+            conversation: Conversation?,
+            returnResult: Boolean,
+            importedThroughMessageId: String? = null,
+        ): List<UIMessage> {
             val nodes = conversation?.messageNodes.orEmpty()
             if (returnResult) {
-                // Imported history has no local completion stamp. Only return a finished answer and its files.
-                val result = nodes.asReversed().asSequence().map { it.currentMessage }.firstOrNull { message ->
+                val boundaryIndex = importedThroughMessageId?.trim()?.takeIf { it.isNotEmpty() }?.let { boundaryId ->
+                    nodes.indexOfLast { node ->
+                        node.id.toString() == boundaryId || node.currentMessage.id.toString() == boundaryId
+                    }
+                } ?: -1
+                val eligibleNodes = if (boundaryIndex >= 0) nodes.drop(boundaryIndex + 1) else nodes
+                // Imported history has no local completion stamp. Only return a finished answer and its files
+                // produced after the handoff source marker boundary.
+                val result = eligibleNodes.asReversed().asSequence().map { it.currentMessage }.firstOrNull { message ->
                     message.role == MessageRole.ASSISTANT && message.finishedAt != null &&
                         message.parts.none { it is UIMessagePart.Tool } && message.parts.any { part ->
                             (part is UIMessagePart.Text && part.text.isNotBlank()) || part is UIMessagePart.Image ||

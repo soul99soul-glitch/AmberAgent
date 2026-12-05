@@ -248,12 +248,23 @@ class ChatService(
         messageId: Uuid = Uuid.random(),
         replyTo: app.amber.ai.ui.MessageReplyTo? = null,
     ): Boolean {
+        runCoordinator.onUserMessageSubmitted(conversationId)
         val localAsync = localAsyncTaskCoordinator
         if (localAsync != null) {
             return localAsync.submitMessage(conversationId, content, answer, messageId, replyTo)
         }
         return runCoordinator.sendMessage(conversationId, content, answer, queueMode, messageId, replyTo)
     }
+
+    fun triggerHandoffAutoGreet(
+        conversationId: Uuid,
+        continuityId: String,
+        sourceDeviceName: String,
+    ): Boolean = runCoordinator.triggerHandoffAutoGreet(
+        conversationId = conversationId,
+        continuityId = continuityId,
+        sourceDeviceName = sourceDeviceName,
+    )
 
     fun submitVoiceDelegation(
         conversationId: Uuid,
@@ -576,6 +587,8 @@ class ChatService(
             clearPendingForDeletion(conversationId)
             runPresenter.stopGenerationKeepAlive(conversationId)
             runPresenter.cancelLiveStatus(conversationId)
+            app.amber.feature.macgateway.CrossDeviceContinuityStore.clearForConversation(context, conversationId.toString())
+            app.amber.feature.macgateway.HandoffOriginStore.clear(context, conversationId.toString())
             conversationStore.deletePersisted(conversation, deferCleanup, expectedRestoreEpoch)
         } catch (t: Throwable) {
             // A repository cleanup can fail after its durable delete. Keep the
@@ -615,6 +628,8 @@ class ChatService(
                 clearPendingForDeletion(conversation.id)
                 runPresenter.stopGenerationKeepAlive(conversation.id)
                 runPresenter.cancelLiveStatus(conversation.id)
+                app.amber.feature.macgateway.CrossDeviceContinuityStore.clearForConversation(context, conversation.id.toString())
+                app.amber.feature.macgateway.HandoffOriginStore.clear(context, conversation.id.toString())
             }
             conversationStore.deleteAllPersisted(conversations, expectedRestoreEpoch)
         } catch (t: Throwable) {

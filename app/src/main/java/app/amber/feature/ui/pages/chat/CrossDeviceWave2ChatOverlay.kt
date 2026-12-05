@@ -42,26 +42,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.amber.ai.core.MessageRole
-import app.amber.ai.ui.UIMessagePart
-import app.amber.agent.Screen
 import app.amber.core.model.Conversation
-import app.amber.core.utils.base64Encode
 import app.amber.feature.macgateway.ConversationHandoffCreateRequest
 import app.amber.feature.macgateway.CrossDeviceApprovalEntry
-import app.amber.feature.macgateway.CrossDeviceHandoffEntry
 import app.amber.feature.macgateway.CrossDeviceWave2Contract
 import app.amber.feature.macgateway.GatewayEndpointRole
-import app.amber.feature.macgateway.HandoffMessageSnippet
 import app.amber.feature.ui.components.ui.workspaceColors
 import app.amber.feature.ui.theme.LocalAmberTokens
-import com.composables.icons.lucide.ArrowRightLeft
-import com.composables.icons.lucide.Laptop
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.ShieldAlert
 import com.composables.icons.lucide.ShieldCheck
-import com.composables.icons.lucide.X
-import kotlin.uuid.Uuid
 
 /**
  * Pure helper that builds a bounded [ConversationHandoffCreateRequest] from the active Android
@@ -85,62 +75,22 @@ internal fun buildConversationHandoffRequest(
     )
 
 /**
- * Formats a clean continuation prompt when continuing a handoff received from another device.
- */
-internal fun formatHandoffContinuationPrompt(entry: CrossDeviceHandoffEntry): String {
-    val item = entry.item
-    return buildString {
-        append("继续我在 ${item.sourceLabel()} 上的对话")
-        item.title?.takeIf { it.isNotBlank() }?.let { append("「").append(it).append("」") }
-        append("。")
-        if (item.summary.isNotBlank()) {
-            append("\n摘要：").append(item.summary.take(300))
-        }
-        val tail = item.recentMessages.takeLast(2)
-        if (tail.isNotEmpty()) {
-            append("\n最近上下文：")
-            tail.forEach { snippet ->
-                val speaker = when (snippet.role.lowercase()) {
-                    "user" -> "我"
-                    "assistant" -> "Amber"
-                    else -> "上下文"
-                }
-                append("\n- ").append(speaker).append("：").append(snippet.text.take(160))
-            }
-        }
-    }
-}
-
-internal fun handoffChatRoute(entry: CrossDeviceHandoffEntry): Screen.Chat =
-    Screen.Chat(
-        id = entry.item.conversationId
-            ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-            ?.toString() ?: Uuid.random().toString(),
-        text = formatHandoffContinuationPrompt(entry).base64Encode(),
-    )
-
-/**
- * Compact floating banners below the chat top chrome for:
- * - #3 Cross-device pending approval / ask_user card (one-tap approve / deny / answer)
- * - #7 Incoming conversation handoff banner ("继续来自 XX 的对话")
+ * Compact floating banner below the chat top chrome for unmaterialized cross-device pending
+ * approval / ask_user prompts (one-tap approve / deny / answer).
+ *
+ * Handoff continuation and return-result actions now live inside the in-timeline single-line
+ * source marker (Spec 2026-12-05 §1 & §4).
  */
 @Composable
 internal fun CrossDeviceWave2ChatOverlay(
     visible: Boolean,
     approval: CrossDeviceApprovalEntry?,
-    handoff: CrossDeviceHandoffEntry?,
     busy: Boolean,
     onResolveApproval: (entry: CrossDeviceApprovalEntry, decision: String, answer: String?) -> Unit,
-    onContinueHandoff: (entry: CrossDeviceHandoffEntry) -> Unit,
-    onDismissHandoff: (entry: CrossDeviceHandoffEntry) -> Unit,
-    handoffOrigin: app.amber.feature.macgateway.HandoffOriginPointer? = null,
-    onReturnHandoffResult: ((app.amber.feature.macgateway.HandoffOriginPointer) -> Unit)? = null,
-    onDismissHandoffOrigin: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val showReturnBar = handoffOrigin != null && onReturnHandoffResult != null
     AnimatedVisibility(
-        visible = visible && (approval != null || handoff != null || showReturnBar),
+        visible = visible && approval != null,
         enter = fadeIn() + slideInVertically { -it / 3 },
         exit = fadeOut() + slideOutVertically { -it / 3 },
         modifier = modifier,
@@ -156,82 +106,6 @@ internal fun CrossDeviceWave2ChatOverlay(
                     entry = approval,
                     busy = busy,
                     onResolve = { decision, answer -> onResolveApproval(approval, decision, answer) },
-                )
-            }
-            if (handoff != null) {
-                CrossDeviceHandoffBannerCard(
-                    entry = handoff,
-                    busy = busy,
-                    onContinue = { onContinueHandoff(handoff) },
-                    onDismiss = { onDismissHandoff(handoff) },
-                )
-            }
-            if (handoffOrigin != null && onReturnHandoffResult != null) {
-                HandoffReturnResultBannerCard(
-                    origin = handoffOrigin,
-                    busy = busy,
-                    onReturnResult = { onReturnHandoffResult(handoffOrigin) },
-                    onDismiss = onDismissHandoffOrigin,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun HandoffReturnResultBannerCard(
-    origin: app.amber.feature.macgateway.HandoffOriginPointer,
-    busy: Boolean,
-    onReturnResult: () -> Unit,
-    onDismiss: (() -> Unit)?,
-) {
-    val tokens = LocalAmberTokens.current
-    val sourceName = origin.sourceDeviceName.ifBlank { "原设备" }
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = tokens.surface.copy(alpha = 0.97f),
-        border = BorderStroke(0.75.dp, tokens.line2),
-        shadowElevation = 3.dp,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                imageVector = Lucide.ArrowRightLeft,
-                contentDescription = null,
-                tint = tokens.accent,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                text = "来自 $sourceName 的接力会话",
-                color = tokens.ink2,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            BannerPillButton(
-                label = "带回结果",
-                primary = true,
-                enabled = !busy,
-                onClick = onReturnResult,
-            )
-            if (onDismiss != null) {
-                Icon(
-                    imageVector = Lucide.X,
-                    contentDescription = "关闭",
-                    tint = tokens.ink3,
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .clickable(enabled = !busy, onClick = onDismiss)
-                        .padding(6.dp),
                 )
             }
         }
@@ -410,79 +284,6 @@ private fun CrossDeviceApprovalBannerCard(
                     )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun CrossDeviceHandoffBannerCard(
-    entry: CrossDeviceHandoffEntry,
-    busy: Boolean,
-    onContinue: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val tokens = LocalAmberTokens.current
-    val item = entry.item
-    val subtitle = item.title?.takeIf { it.isNotBlank() } ?: item.summary.take(64)
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = tokens.surface.copy(alpha = 0.97f),
-        border = BorderStroke(0.75.dp, tokens.line2),
-        shadowElevation = 4.dp,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                imageVector = Lucide.ArrowRightLeft,
-                contentDescription = null,
-                tint = tokens.accent,
-                modifier = Modifier.size(16.dp),
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = "继续来自 ${item.sourceLabel()} 的对话",
-                    color = tokens.ink,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        text = subtitle,
-                        color = tokens.ink3,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            BannerPillButton(
-                label = "继续",
-                primary = true,
-                enabled = !busy,
-                onClick = onContinue,
-            )
-            Icon(
-                imageVector = Lucide.X,
-                contentDescription = "关闭",
-                tint = tokens.ink3,
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .clickable(enabled = !busy, onClick = onDismiss)
-                    .padding(6.dp),
-            )
         }
     }
 }

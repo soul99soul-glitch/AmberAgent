@@ -38,6 +38,13 @@ interface CloudDialogueTimelineSink {
 
     suspend fun upsertCrossDeviceCard(conversationId: String, card: UIMessagePart.CrossDeviceCard) = Unit
     suspend fun findCrossDeviceCard(cardId: String): Pair<String, UIMessagePart.CrossDeviceCard>? = null
+    suspend fun appendRemoteAssistantReply(
+        conversationId: String,
+        deterministicKey: String,
+        sourceLabel: String,
+        text: String,
+        attachmentParts: List<UIMessagePart> = emptyList(),
+    ): Boolean = false
 
     suspend fun appendUserMessage(
         conversationId: String,
@@ -264,6 +271,37 @@ class ConversationStoreCloudDialogueSink(
 
     override suspend fun findCrossDeviceCard(cardId: String): Pair<String, UIMessagePart.CrossDeviceCard>? =
         conversationStore.findCrossDeviceCard(cardId)?.let { (id, card) -> id.toString() to card }
+
+    override suspend fun appendRemoteAssistantReply(
+        conversationId: String,
+        deterministicKey: String,
+        sourceLabel: String,
+        text: String,
+        attachmentParts: List<UIMessagePart>,
+    ): Boolean {
+        val uuid = runCatching { Uuid.parse(conversationId) }.getOrNull() ?: return false
+        if (!conversationStore.existsConversation(uuid)) return false
+        val body = text.trim()
+        val parts = buildList {
+            if (body.isNotEmpty()) add(UIMessagePart.Text(body))
+            addAll(attachmentParts)
+        }
+        if (parts.isEmpty()) return false
+        val messageId = deterministicEventMessageId("remote-assistant", deterministicKey)
+        val normalizedSource = sourceLabel.trim().ifEmpty { hostRole.dialogueSourceKey }
+        val node = UIMessage(
+            id = messageId,
+            role = MessageRole.ASSISTANT,
+            parts = parts,
+            annotations = listOf(UIMessageAnnotation.DialogueHostSource(normalizedSource)),
+            originGatewayId = gatewayId,
+        ).toMessageNode()
+        val inserted = conversationStore.appendCloudDialogueNode(conversationId = uuid, node = node)
+        if (inserted) {
+            ChatSendTransitionTracker.markLiveAssistantArrival(messageId.toString())
+        }
+        return inserted
+    }
 
     private val hostSourceAnnotations: List<UIMessageAnnotation>
         get() = listOf(UIMessageAnnotation.DialogueHostSource(hostRole.dialogueSourceKey))
@@ -540,32 +578,17 @@ class ConversationStoreCloudDialogueSink(
             key = eventId.ifBlank { "$workItemId:$topicId" },
             originLedgerId = originRef?.originLedgerId,
         )
-        val targetLabel = if (hostRole == GatewayEndpointRole.MAC) "Mac" else "云端"
-        val cardStatus = when {
-            outcomeUnknown || outcome.equals("failed", ignoreCase = true) -> CrossDeviceUnifiedContract.CARD_STATUS_FAILED
-            outcome.equals("cancelled", ignoreCase = true) -> CrossDeviceUnifiedContract.CARD_STATUS_FAILED
-            else -> CrossDeviceUnifiedContract.CARD_STATUS_DONE
+        // Spec §5.2 & user decision #3: remote results written in human prose land directly as
+        // a normal attributed assistant message (e.g. "Amber·Mac" / "Amber·云端") with attachments,
+        // without wrapping in a heavy result card.
+        val parts = buildList {
+            add(UIMessagePart.Text(detail))
+            addAll(attachmentParts)
         }
-        val attachmentJsonArray = crossDeviceAttachmentPayload(attachmentParts)
-        val resultCard = UIMessagePart.CrossDeviceCard(
-            kind = CrossDeviceUnifiedContract.CARD_KIND_RESULT,
-            cardId = "result:${eventId.ifBlank { workItemId }}",
-            sourceDeviceId = gatewayId.orEmpty(),
-            sourceDeviceName = targetLabel,
-            title = taskTitle?.takeIf { it.isNotBlank() && it != workItemId } ?: "${targetLabel}执行结果",
-            status = cardStatus,
-            createdAt = System.currentTimeMillis(),
-            payload = kotlinx.serialization.json.buildJsonObject {
-                put("targetLabel", kotlinx.serialization.json.JsonPrimitive(targetLabel))
-                put("summary", kotlinx.serialization.json.JsonPrimitive(text.trim().lineSequence().firstOrNull().orEmpty().take(240)))
-                put("detailText", kotlinx.serialization.json.JsonPrimitive(detail))
-                put("attachments", attachmentJsonArray)
-            },
-        )
         val node = UIMessage(
             id = messageId,
             role = MessageRole.ASSISTANT,
-            parts = listOf(resultCard),
+            parts = parts,
             annotations = hostSourceAnnotations,
             originGatewayId = gatewayId,
             originRef = originRef,

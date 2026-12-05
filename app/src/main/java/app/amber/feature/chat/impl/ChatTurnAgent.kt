@@ -108,6 +108,7 @@ class ChatTurnAgent(
                     // keeps the non-durable loop exactly as before.
                     toolLifecycleEvents = scope.events,
                     responsesResume = hooks?.takeIf { it.durable }?.responsesResumeFor?.invoke(runId),
+                    transientInternalUserPrompt = session.transientInternalUserPrompt,
                 ),
             ).collect { chunk ->
                 when (chunk) {
@@ -512,4 +513,5 @@ data class ChatSession(
         app.amber.feature.runtime.ExecutionPolicy.permissive(),
     val hooks: ChatRunHooks? = null,
     val specialistBotPrompt: String? = null,
+    val transientInternalUserPrompt: String? = null,
 )

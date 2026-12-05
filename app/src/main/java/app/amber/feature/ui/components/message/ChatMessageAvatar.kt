@@ -21,7 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.ai.core.MessageRole
 import app.amber.ai.provider.Model
 import app.amber.ai.ui.UIMessage
-import app.amber.ai.ui.dialogueHostSource
+import app.amber.ai.ui.dialogueSourceLabel
 import app.amber.ai.ui.isEmptyUIMessage
 import app.amber.agent.R
 import app.amber.core.model.Avatar
@@ -72,10 +72,11 @@ internal fun resolveAgentPersonaDisplayName(
     } else {
         displayName.trim().ifBlank { "amber" }
     }
-    return when (hostSource?.trim()?.lowercase()) {
+    val trimmedSource = hostSource?.trim()?.takeIf { it.isNotEmpty() } ?: return base
+    return when (trimmedSource.lowercase()) {
         "cloud" -> "$base·云端"
         "mac" -> "$base·Mac"
-        else -> base
+        else -> "$base·$trimmedSource"
     }
 }
 
@@ -90,7 +91,7 @@ fun ChatMessageAssistantAvatar(
     val agentSoulStore: AgentSoulStore = koinInject()
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     var showSoulSheet by remember { mutableStateOf(false) }
-    val hostSource = message.dialogueHostSource
+    val hostSource = message.dialogueSourceLabel
     val activeBotName = app.amber.feature.ui.pages.chat.LocalPersonalAgentStage.current?.activeBotDisplayName
     if (message.role == MessageRole.ASSISTANT && (model != null || hostSource != null) && showName) {
         val displayLabel = activeBotName?.takeIf { it.isNotBlank() }

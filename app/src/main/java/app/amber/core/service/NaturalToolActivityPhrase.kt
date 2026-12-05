@@ -28,6 +28,53 @@ private fun formatCrossDeviceNaturalTarget(platform: String?): String? = when (p
     else -> null
 }
 
+private val DEVICE_ID_RAW_UUID_REGEX = Regex("^[0-9a-fA-F-]{16,}$")
+
+private fun resolveCrossDeviceName(arguments: JsonElement?): String {
+    val explicitName = (
+        arguments.stringField("deviceName")
+            ?: arguments.stringField("device_name")
+            ?: arguments.stringField("targetDeviceName")
+            ?: arguments.stringField("target_device_name")
+        )?.trim()?.takeIf { it.isNotEmpty() && !DEVICE_ID_RAW_UUID_REGEX.matches(it) && !RAW_TOOL_IDENTIFIER_REGEX.matches(it) }
+    if (explicitName != null) return explicitName.compactNaturalPreview(20)
+
+    val fromPlatform = formatCrossDeviceNaturalTarget(
+        arguments.stringField("target_platform")
+            ?: arguments.stringField("targetPlatform")
+            ?: arguments.stringField("platform")
+            ?: arguments.stringField("target"),
+    )
+    if (fromPlatform != null) return fromPlatform
+
+    val rawId = (arguments.stringField("deviceId") ?: arguments.stringField("device_id"))?.trim()?.lowercase()
+    if (!rawId.isNullOrEmpty()) {
+        when {
+            rawId.contains("mac") -> return "Mac"
+            rawId.contains("iphone") || rawId.contains("ios") -> return "iPhone"
+            rawId.contains("ipad") -> return "iPad"
+            rawId.contains("harmony") || rawId.contains("ohos") -> return "鸿蒙设备"
+            rawId.contains("android") -> return "Android 设备"
+        }
+    }
+    return "另一台设备"
+}
+
+private fun formatDeviceCallSubToolAction(subTool: String?): String? = when (subTool?.trim()?.lowercase()) {
+    "mac_open_url", "open_url" -> "打开链接"
+    "mac_open_file", "open_file", "file_open" -> "打开文件"
+    "mac_run_task" -> "处理任务"
+    "android_virtual_screen_run", "virtual_screen.run" -> "操作虚拟屏"
+    "screen.snapshot", "virtual_screen.screenshot", "screen_screenshot", "android_virtual_screen_screenshot" -> "查看屏幕"
+    "screen.record" -> "录制屏幕"
+    "file_read", "file_list", "file_search", "mac_read_file" -> "查看文件"
+    "file_write", "file_edit", "mac_write_file" -> "整理文件"
+    "clipboard", "clipboard_read", "clipboard_get" -> "读取剪贴板"
+    "clipboard_write", "clipboard_set" -> "写入剪贴板"
+    "open_app", "mac_open_app" -> "打开应用"
+    else -> null
+}
+
 private fun JsonElement?.stringField(key: String): String? =
     this?.jsonObjectOrNull?.get(key)?.jsonPrimitiveOrNull?.contentOrNull
 
@@ -169,27 +216,43 @@ internal fun describeToolActivityNaturally(
         }
         "relay_list_inbox" -> "正在查看跨端收件箱"
         "relay_receive_item" -> "正在接收跨端内容"
-        "device_list" -> "正在查看在线设备"
-        "device_send_file" -> "正在发文件给其他设备"
-        "device_screen_snapshot" -> "正在查看设备屏幕"
-        "device_screen_record" -> "正在录制设备屏幕"
-        "handoff_to_device" -> {
-            if (arguments.stringField("kind")?.equals("return_result", ignoreCase = true) == true) {
-                "正在把结果带回原设备"
+        "device_list" -> "正在查看在线设备…"
+        "device_send_file" -> "正在把文件发给 ${resolveCrossDeviceName(arguments)}…"
+        "device_screen_snapshot" -> {
+            val hasExplicitTarget = !arguments.stringField("deviceId").isNullOrBlank() ||
+                !arguments.stringField("device_id").isNullOrBlank() ||
+                !arguments.stringField("deviceName").isNullOrBlank() ||
+                !arguments.stringField("device_name").isNullOrBlank() ||
+                !arguments.stringField("target_platform").isNullOrBlank() ||
+                !arguments.stringField("targetPlatform").isNullOrBlank()
+            if (hasExplicitTarget) {
+                "正在看 ${resolveCrossDeviceName(arguments)} 的屏幕…"
             } else {
-                "正在接力到其他设备"
+                "正在查看虚拟屏…"
             }
         }
-        "delegate_to" -> when (arguments.stringField("target")?.lowercase()) {
-            "mac" -> "正在交给 Mac 处理"
-            "cloud" -> "正在交给云端处理"
-            else -> "正在交给其他设备处理"
+        "device_screen_record" -> "正在录制 ${resolveCrossDeviceName(arguments)} 的屏幕…"
+        "handoff_to_device" -> {
+            val deviceName = resolveCrossDeviceName(arguments)
+            if (arguments.stringField("kind")?.equals("return_result", ignoreCase = true) == true) {
+                "正在把结果带回 $deviceName…"
+            } else {
+                "正在接力到 $deviceName…"
+            }
         }
-        "device_call" -> when (arguments.stringField("tool")?.lowercase()) {
-            "mac_run_task" -> "正在让 Mac 处理"
-            "screen.snapshot", "virtual_screen.screenshot", "screen_screenshot" -> "正在查看对方屏幕"
-            "screen.record" -> "正在录制对方屏幕"
-            else -> "正在联系其他设备"
+        "delegate_to" -> when (arguments.stringField("target")?.trim()?.lowercase()) {
+            "mac" -> "交给 Mac 处理中…"
+            "cloud" -> "交给云端处理中…"
+            else -> "交给 ${resolveCrossDeviceName(arguments)} 处理中…"
+        }
+        "device_call" -> {
+            val deviceName = resolveCrossDeviceName(arguments)
+            val action = formatDeviceCallSubToolAction(arguments.stringField("tool"))
+            if (action != null) {
+                "在 $deviceName 上${action}…"
+            } else {
+                "正在 $deviceName 上执行操作…"
+            }
         }
         "view_image" -> "正在看看这张图"
         "ocr_image" -> "正在识别图片里的文字"

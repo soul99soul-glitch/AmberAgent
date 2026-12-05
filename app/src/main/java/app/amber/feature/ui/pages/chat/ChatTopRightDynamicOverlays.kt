@@ -1,10 +1,5 @@
 package app.amber.feature.ui.pages.chat
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,160 +30,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.amber.feature.macgateway.CrossDeviceContinuityRecord
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
 import com.composables.icons.lucide.ArrowRightLeft
-import com.composables.icons.lucide.ChevronDown
-import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.Eye
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Sparkles
 import com.composables.icons.lucide.X
-
-/**
- * Compact collapsible continuity source bar displayed at the top of the chat flow after accepting
- * a handoff or passive checkpoint from another device (e.g. "已从 MacBook 接续 · <主题>").
- */
-@Composable
-internal fun CompactContinuitySourceBar(
-    record: CrossDeviceContinuityRecord,
-    onToggleCollapsed: () -> Unit,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = LocalAmberTokens.current
-    val source = record.sourceLabel()
-    val topic = record.displayTopic()
-    val headerText = if (topic.isNotBlank()) {
-        "已从 $source 接续 · $topic"
-    } else {
-        "已从 $source 接续对话"
-    }
-    val packet = record.continuity
-    val detailSummary = packet?.whatJustHappened?.takeIf { it.isNotBlank() } ?: record.summary
-    val hasDetails = detailSummary.isNotBlank() ||
-        packet?.openLoops.orEmpty().isNotEmpty() ||
-        packet?.toolSummaries.orEmpty().isNotEmpty()
-
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("chat-continuity-source-bar"),
-        shape = RoundedCornerShape(14.dp),
-        color = tokens.surface.copy(alpha = 0.96f),
-        border = BorderStroke(0.75.dp, tokens.line2),
-        shadowElevation = 2.dp,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = hasDetails, onClick = onToggleCollapsed),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Lucide.ArrowRightLeft,
-                    contentDescription = null,
-                    tint = tokens.accent,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = headerText,
-                    color = tokens.ink,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (!record.consumed) {
-                    Text(
-                        text = "下轮自动注入",
-                        color = tokens.accent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-                if (hasDetails) {
-                    Icon(
-                        imageVector = if (record.bannerCollapsed) Lucide.ChevronDown else Lucide.ChevronUp,
-                        contentDescription = if (record.bannerCollapsed) "展开来源上下文" else "收起来源上下文",
-                        tint = tokens.ink3,
-                        modifier = Modifier.size(15.dp),
-                    )
-                }
-                Icon(
-                    imageVector = Lucide.X,
-                    contentDescription = "关闭来源条",
-                    tint = tokens.ink3,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onDismiss)
-                        .padding(3.dp),
-                )
-            }
-
-            AnimatedVisibility(
-                visible = !record.bannerCollapsed && hasDetails,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (detailSummary.isNotBlank()) {
-                        Text(
-                            text = detailSummary,
-                            color = tokens.ink2,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    val openLoops = packet?.openLoops.orEmpty()
-                    if (openLoops.isNotEmpty()) {
-                        Text(
-                            text = "待闭环：${openLoops.take(2).joinToString(" · ")}",
-                            color = tokens.ink3,
-                            fontSize = 11.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    val metaBits = buildList {
-                        val tools = packet?.toolSummaries.orEmpty().size
-                        val artifacts = packet?.artifactRefs.orEmpty().size
-                        if (tools > 0) add("${tools} 条工具轨迹")
-                        if (artifacts > 0) add("${artifacts} 份产物引用")
-                        if (record.consumed) add("已同步上下文")
-                    }
-                    if (metaBits.isNotEmpty()) {
-                        Text(
-                            text = metaBits.joinToString(" · "),
-                            color = tokens.ink3,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
 
 /**
  * Lightweight preview panel opened when tapping the L2 Cross-device Continuity 40dp button.

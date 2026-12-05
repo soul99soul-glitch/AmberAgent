@@ -18,6 +18,7 @@ import app.amber.core.memory.store.MemoryRepository
 import app.amber.core.settings.secret.SecretStore
 import app.amber.feature.macgateway.CloudProactiveRepository
 import app.amber.feature.macgateway.ConversationStoreCloudDialogueSink
+import app.amber.feature.macgateway.CrossDeviceHandoffCoordinator
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.macgateway.ProactiveDeliveryReceipts
 import app.amber.feature.macgateway.ProactiveDeepLinkInbox
@@ -113,6 +114,18 @@ val appModule = module {
             deviceToolDelegate = delegate,
             filesManager = get(),
             personalTodoStore = get(),
+        )
+    }
+
+    single {
+        CrossDeviceHandoffCoordinator(
+            context = get<Context>(),
+            appScope = get<AppScope>(),
+            macGatewayRepository = get<MacGatewayRepository>(),
+            conversationStore = get(),
+            filesManager = get(),
+            mainSessionStore = get(),
+            chatServiceProvider = { get() },
         )
     }
 

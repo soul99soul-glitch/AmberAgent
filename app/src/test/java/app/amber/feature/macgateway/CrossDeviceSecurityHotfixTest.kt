@@ -317,7 +317,8 @@ class CrossDeviceSecurityHotfixTest {
                         targetDeviceId = "mac-1",
                     ),
                 )
-                assertEquals(1, userHandoff.filterIsInstance<UIMessagePart.CrossDeviceCard>().size)
+                assertTrue(userHandoff.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
+                assertTrue(userHandoff.filterIsInstance<UIMessagePart.Text>().single().text.contains("\"handoffId\""))
                 assertEquals(1, gateway.handoffUploadCalls.get())
 
                 assertEquals(1, gateway.relayUploadCalls.get())
@@ -366,7 +367,8 @@ class CrossDeviceSecurityHotfixTest {
                         buildJsonObject { put("kind", "return_result") },
                     )
                 }
-                assertEquals(1, boundReturn.filterIsInstance<UIMessagePart.CrossDeviceCard>().size)
+                assertTrue(boundReturn.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
+                assertTrue(boundReturn.filterIsInstance<UIMessagePart.Text>().single().text.contains("\"handoffId\""))
                 assertEquals(2, gateway.handoffUploadCalls.get())
                 assertEquals(1, gateway.relayUploadCalls.get())
                 assertEquals(listOf("已完成的结论"), gateway.lastHandoffRequest?.messages?.map { it.text })

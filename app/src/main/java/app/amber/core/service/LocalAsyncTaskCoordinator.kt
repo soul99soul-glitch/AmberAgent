@@ -2016,9 +2016,12 @@ class LocalAsyncTaskCoordinator(
         }
     }
 
+    internal var onConversationIdle: ((Uuid) -> Unit)? = null
+
     private fun finishConversationKeepAliveIfIdle(conversationId: Uuid) {
         if (!hasActiveOrQueuedTasks(conversationId)) {
             runPresenter.stopGenerationKeepAlive(conversationId)
+            onConversationIdle?.invoke(conversationId)
         }
     }
 

@@ -215,11 +215,112 @@ object CrossDeviceInboxCardProjector {
         )
     }
 
+    /**
+     * Builds the compact single-line expandable source marker persisted in the current conversation
+     * when continuing an explicit handoff (Spec §4.1, zero Room schema changes).
+     */
+    fun continuedHandoffSourceCard(
+        entry: CrossDeviceHandoffEntry,
+        localAttachments: List<LocalContinuityAttachment> = emptyList(),
+        nowMs: Long = System.currentTimeMillis(),
+    ): UIMessagePart.CrossDeviceCard {
+        val item = entry.item
+        val sourceLabel = item.sourceLabel()
+        val topic = item.continuity?.topicTitle?.takeIf { it.isNotBlank() }
+            ?: item.title?.takeIf { it.isNotBlank() }
+            .orEmpty()
+        val summary = item.continuity?.whatJustHappened?.takeIf { it.isNotBlank() }
+            ?: item.summary
+        val openLoops = buildList {
+            item.continuity?.openLoops.orEmpty().forEach { if (it.isNotBlank()) add(it) }
+            item.pendingTask?.trim()?.takeIf { it.isNotEmpty() && it !in this }?.let(::add)
+        }
+        return UIMessagePart.CrossDeviceCard(
+            kind = CrossDeviceUnifiedContract.CARD_KIND_HANDOFF,
+            cardId = "handoff:continued:${item.id}",
+            sourceDeviceId = item.sourceDeviceId,
+            sourceDeviceName = sourceLabel,
+            title = topic,
+            status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+            createdAt = nowMs,
+            payload = buildJsonObject {
+                put("handoffId", item.id)
+                put("continuityId", CrossDeviceContinuityRecord.handoffContinuityId(item.id))
+                put("direction", "in")
+                put("sourceDeviceName", sourceLabel)
+                if (item.sourceDeviceId.isNotBlank()) put("sourceDeviceId", item.sourceDeviceId)
+                (item.sourceConversationId ?: item.conversationId)?.takeIf { it.isNotBlank() }?.let {
+                    put("sourceConversationId", it)
+                }
+                if (topic.isNotBlank()) put("topic", topic)
+                if (summary.isNotBlank()) put("summary", summary)
+                item.pendingTask?.takeIf { it.isNotBlank() }?.let { put("pendingTask", it) }
+                if (openLoops.isNotEmpty()) {
+                    put("openLoops", JsonArray(openLoops.map(::JsonPrimitive)))
+                }
+                if (localAttachments.isNotEmpty()) {
+                    put(
+                        "attachments",
+                        buildJsonArray {
+                            localAttachments.forEach { att ->
+                                add(
+                                    buildJsonObject {
+                                        put("localPath", att.localPath)
+                                        put("name", att.name)
+                                        put("mimeType", att.mimeType)
+                                    },
+                                )
+                            }
+                        },
+                    )
+                }
+            },
+        )
+    }
+
+    /**
+     * Builds the compact single-line expandable source marker persisted in the current conversation
+     * when continuing a passive device checkpoint (Spec §4.1).
+     */
+    fun continuedCheckpointSourceCard(
+        checkpoint: DeviceSessionCheckpoint,
+        nowMs: Long = System.currentTimeMillis(),
+    ): UIMessagePart.CrossDeviceCard {
+        val sourceLabel = checkpoint.sourceLabel()
+        val topic = checkpoint.continuity?.topicTitle?.takeIf { it.isNotBlank() }
+            ?: checkpoint.title?.takeIf { it.isNotBlank() }
+            .orEmpty()
+        val summary = checkpoint.continuity?.whatJustHappened?.takeIf { it.isNotBlank() }
+            ?: checkpoint.summary
+        val openLoops = checkpoint.continuity?.openLoops.orEmpty().filter { it.isNotBlank() }
+        return UIMessagePart.CrossDeviceCard(
+            kind = CrossDeviceUnifiedContract.CARD_KIND_HANDOFF,
+            cardId = "checkpoint:continued:${checkpoint.deviceId}:${checkpoint.updatedAtMs}",
+            sourceDeviceId = checkpoint.deviceId,
+            sourceDeviceName = sourceLabel,
+            title = topic,
+            status = CrossDeviceUnifiedContract.CARD_STATUS_DONE,
+            createdAt = nowMs,
+            payload = buildJsonObject {
+                put("continuityId", CrossDeviceContinuityRecord.checkpointContinuityId(checkpoint))
+                put("direction", "in")
+                put("sourceDeviceName", sourceLabel)
+                if (checkpoint.deviceId.isNotBlank()) put("sourceDeviceId", checkpoint.deviceId)
+                checkpoint.conversationId?.takeIf { it.isNotBlank() }?.let { put("sourceConversationId", it) }
+                if (topic.isNotBlank()) put("topic", topic)
+                if (summary.isNotBlank()) put("summary", summary)
+                if (openLoops.isNotEmpty()) {
+                    put("openLoops", JsonArray(openLoops.map(::JsonPrimitive)))
+                }
+            },
+        )
+    }
+
     suspend fun materializeIntoConversation(
         conversationStore: ConversationStore,
         conversationId: Uuid,
         approvals: List<CrossDeviceApprovalEntry>,
-        handoffs: List<CrossDeviceHandoffEntry>,
+        handoffs: List<CrossDeviceHandoffEntry> = emptyList(),
         relayItems: List<RelayItemMeta>,
     ) {
         approvals.forEach { entry ->
@@ -230,12 +331,10 @@ object CrossDeviceInboxCardProjector {
                 hostSource = host,
             )
         }
-        handoffs.forEach { entry ->
-            conversationStore.upsertCrossDeviceCard(
-                conversationId = conversationId,
-                card = incomingHandoffCard(entry),
-            )
-        }
+        // Spec §5.2: pending incoming handoffs are no longer projected as big timeline cards;
+        // they auto-continue into the active conversation as a single-line source marker.
+        @Suppress("UNUSED_EXPRESSION")
+        handoffs
         relayItems
             .filterNot {
                 it.kind == RelayContract.KIND_CLIPBOARD ||

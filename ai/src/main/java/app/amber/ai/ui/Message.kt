@@ -946,6 +946,25 @@ val UIMessage.dialogueHostSource: String?
         ?.lowercase()
         ?.takeIf { it == "cloud" || it == "mac" }
 
+/**
+ * Displayable remote attribution label for messages produced on Cloud, Mac, or another paired
+ * device (e.g. "云端", "Mac", "iPhone", "MacBook Pro"). Null for local assistant messages.
+ */
+val UIMessage.dialogueSourceLabel: String?
+    get() = annotations
+        .filterIsInstance<UIMessageAnnotation.DialogueHostSource>()
+        .lastOrNull()
+        ?.host
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { raw ->
+            when (raw.lowercase()) {
+                "cloud" -> "云端"
+                "mac" -> "Mac"
+                else -> raw
+            }
+        }
+
 @Serializable
 data class MessageChunk(
     val id: String,

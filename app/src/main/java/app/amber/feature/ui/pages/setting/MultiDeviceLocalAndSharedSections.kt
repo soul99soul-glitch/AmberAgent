@@ -500,7 +500,7 @@ internal fun OnlineDevicesListCard(
         scope.launch {
             try {
                 val conversation = requireNotNull(conversationRepository.getConversationTailById(conversationId, 30)?.conversation)
-                val card = crossDeviceTools.sendHandoff(
+                crossDeviceTools.sendHandoff(
                     conversation = conversation,
                     deviceId = target.deviceId,
                     targetDeviceName = target.deviceName,
@@ -508,8 +508,7 @@ internal fun OnlineDevicesListCard(
                         conversationId = conversation.id.toString(),
                         targetDeviceId = target.deviceId,
                     ),
-                ).filterIsInstance<app.amber.ai.ui.UIMessagePart.CrossDeviceCard>().single()
-                conversationStore.upsertCrossDeviceCard(conversationId, card)
+                )
                 onNotice("已发起对话接力", false, null)
             } catch (cancelled: CancellationException) {
                 throw cancelled

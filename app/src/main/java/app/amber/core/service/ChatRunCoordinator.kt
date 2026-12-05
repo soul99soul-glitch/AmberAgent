@@ -29,6 +29,7 @@ import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.utils.ChatSendTransitionTracker
+import app.amber.feature.macgateway.CrossDeviceContinuityStore
 import app.amber.feature.runtime.NotificationApprovalCheck
 import app.amber.feature.runtime.NotificationApprovalTokenRegistry
 import app.amber.feature.runtime.PauseReason
@@ -69,6 +70,21 @@ import kotlinx.datetime.toLocalDateTime
 
 private const val TAG = "ChatRunCoordinator"
 
+internal data class HandoffAutoGreetRequest(
+    val continuityId: String,
+    val sourceDeviceName: String,
+)
+
+/**
+ * Frozen transient internal user trigger sent ONLY on the provider wire (never persisted to the
+ * conversation) so the agent naturally opens a continued cross-device handoff in 2–4 sentences
+ * without calling any tools or emitting robotic system boilerplate.
+ */
+internal fun buildHandoffAutoGreetPrompt(sourceDeviceName: String): String {
+    val device = sourceDeviceName.trim().ifEmpty { "另一台设备" }
+    return "[internal:handoff_open] 用户刚把这段对话从 $device 接力到这里。请结合 <cross-device-continuity> 中的背景，用你平时的人设和语气简短自然地接一句话（2–4 句）：说明你已经知道刚才聊到哪里，并给出清晰的下一步建议或待确认项，等用户确认后再动手。不要调用任何工具，也不要出现「已接收接力」「已载入上下文」等系统提示语。"
+}
+
 /** Owns admitted chat dispatches and their stop/resume commands, independently of UI entry points. */
 class ChatRunCoordinator(
     private val context: Context,
@@ -101,6 +117,9 @@ class ChatRunCoordinator(
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
 ) {
     internal var localScreenTasks: LocalAsyncTaskCoordinator? = null
+    private val autoGreetLock = Any()
+    private val pendingAutoGreets = mutableMapOf<Uuid, HandoffAutoGreetRequest>()
+    private val activeAutoGreets = mutableMapOf<Uuid, String>()
     private val _generationDoneFlow = MutableSharedFlow<Uuid>(extraBufferCapacity = 16)
     val generationDoneFlow: SharedFlow<Uuid> = _generationDoneFlow.asSharedFlow()
     private val restoreWriteGateRegistration: AutoCloseable?
@@ -209,6 +228,79 @@ class ChatRunCoordinator(
     private suspend fun ensureFullConversationLoaded(conversationId: Uuid): Conversation =
         conversationStore.ensureFullConversationLoaded(conversationId)
 
+    /**
+     * Cancels any queued handoff auto-greet and marks the conversation's active continuity record
+     * as already greeted when the user sends a message of their own.
+     */
+    fun onUserMessageSubmitted(conversationId: Uuid) {
+        synchronized(autoGreetLock) {
+            pendingAutoGreets.remove(conversationId)
+        }
+        CrossDeviceContinuityStore.markAutoGreeted(context, conversationId.toString())
+    }
+
+    /**
+     * Triggers one natural, tool-free Agent opening reply after accepting a cross-device handoff
+     * into [conversationId], without inserting any user message into durable storage or UI.
+     *
+     * Idempotent per `(conversationId, continuityId)` across process restarts via
+     * [CrossDeviceContinuityStore.tryAcquireAutoGreet]. If the conversation is currently running
+     * another turn, queues the auto-greet to run once that turn settles unless the user sends a
+     * new message first.
+     */
+    fun triggerHandoffAutoGreet(
+        conversationId: Uuid,
+        continuityId: String,
+        sourceDeviceName: String,
+    ): Boolean {
+        val cid = continuityId.trim()
+        if (cid.isEmpty()) return false
+        val record = CrossDeviceContinuityStore.activeRecord(context, conversationId.toString())
+        if (record == null || record.resolvedContinuityId() != cid || record.autoGreeted) {
+            return false
+        }
+        val session = getOrCreateSession(conversationId)
+        val hasBusyWork = session.isGenerating ||
+            session.pendingUserMessages.value.isNotEmpty() ||
+            localScreenTasks?.hasActiveOrQueuedTasks(conversationId) == true
+        if (hasBusyWork) {
+            synchronized(autoGreetLock) {
+                pendingAutoGreets[conversationId] = HandoffAutoGreetRequest(cid, sourceDeviceName)
+            }
+            return true
+        }
+        if (!CrossDeviceContinuityStore.tryAcquireAutoGreet(context, conversationId.toString(), cid)) {
+            return false
+        }
+        val request = HandoffAutoGreetRequest(cid, sourceDeviceName)
+        val launched = launchViaKernel(
+            conversationId = conversationId,
+            handoffAutoGreet = request,
+        )
+        if (launched == null) {
+            // Lost race with a newly started turn: release lock and queue for turn end.
+            CrossDeviceContinuityStore.releaseAutoGreet(context, conversationId.toString(), cid, markGreeted = false)
+            if (session.isGenerating || localScreenTasks?.hasActiveOrQueuedTasks(conversationId) == true) {
+                synchronized(autoGreetLock) {
+                    pendingAutoGreets[conversationId] = request
+                }
+                return true
+            }
+            return false
+        }
+        return true
+    }
+
+    internal fun drainPendingAutoGreetIfIdle(conversationId: Uuid) {
+        val queued = synchronized(autoGreetLock) { pendingAutoGreets.remove(conversationId) } ?: return
+        val session = getOrCreateSession(conversationId)
+        if (session.pendingUserMessages.value.isNotEmpty()) {
+            CrossDeviceContinuityStore.markAutoGreeted(context, conversationId.toString(), queued.continuityId)
+            return
+        }
+        triggerHandoffAutoGreet(conversationId, queued.continuityId, queued.sourceDeviceName)
+    }
+
     fun sendMessage(
         conversationId: Uuid,
         content: List<UIMessagePart>,
@@ -218,6 +310,7 @@ class ChatRunCoordinator(
         replyTo: app.amber.ai.ui.MessageReplyTo? = null,
     ): Boolean {
         if (content.isEmptyInputMessage()) return false
+        onUserMessageSubmitted(conversationId)
 
         val session = getOrCreateSession(conversationId)
         val previousDispatch = session.getJob()
@@ -361,6 +454,7 @@ class ChatRunCoordinator(
         conversationId: Uuid,
         firstMessage: PendingUserMessage? = null,
         resumeWithoutNewMessage: Boolean = false,
+        handoffAutoGreet: HandoffAutoGreetRequest? = null,
         messageRange: ClosedRange<Int>? = null,
         expectedPausedRunId: app.amber.core.agent.runtime.AgentRunId? = null,
         expectedRestoreEpoch: Long? = restoreWriteGate?.currentEpoch(),
@@ -395,6 +489,7 @@ class ChatRunCoordinator(
                 runner = runner,
                 firstMessage = firstMessage,
                 resumeFirst = resumeWithoutNewMessage,
+                handoffAutoGreet = handoffAutoGreet,
                 messageRange = messageRange,
                 expectedPausedRunId = expectedPausedRunId,
                 firstRunLaunch = firstRunLaunch,
@@ -422,23 +517,35 @@ class ChatRunCoordinator(
         runner: app.amber.core.agent.runtime.AgentRunner,
         firstMessage: PendingUserMessage? = null,
         resumeFirst: Boolean = false,
+        handoffAutoGreet: HandoffAutoGreetRequest? = null,
         messageRange: ClosedRange<Int>? = null,
         expectedPausedRunId: app.amber.core.agent.runtime.AgentRunId? = null,
         firstRunLaunch: CompletableDeferred<AgentRunHandle>? = null,
     ) {
         var pendingResume = resumeFirst
+        var pendingGreet = handoffAutoGreet
         var pendingRange = messageRange
-        var nextMessage = if (resumeFirst) {
+        var nextMessage = if (resumeFirst || pendingGreet != null) {
             null
         } else {
             firstMessage ?: pendingMessageQueue.dequeueNextPendingUserMessageDurably(conversationId)
         }
         var pendingTaskLaunch = firstRunLaunch
-        while (pendingResume || nextMessage != null) {
+        while (pendingResume || pendingGreet != null || nextMessage != null) {
             val taskLaunch = pendingTaskLaunch
             pendingTaskLaunch = null
             try {
-                if (pendingResume) {
+                if (pendingGreet != null) {
+                    val greet = pendingGreet
+                    pendingGreet = null
+                    runHandoffAutoGreetTurn(
+                        conversationId = conversationId,
+                        session = session,
+                        runner = runner,
+                        greet = greet,
+                    )
+                    _generationDoneFlow.emit(conversationId)
+                } else if (pendingResume) {
                     pendingResume = false
                     val range = pendingRange
                     pendingRange = null
@@ -518,6 +625,72 @@ class ChatRunCoordinator(
                 break
             }
             nextMessage = pendingMessageQueue.dequeueNextPendingUserMessageDurably(conversationId)
+            if (nextMessage == null) {
+                val queuedGreet = synchronized(autoGreetLock) { pendingAutoGreets.remove(conversationId) }
+                if (queuedGreet != null &&
+                    CrossDeviceContinuityStore.tryAcquireAutoGreet(
+                        context = context,
+                        conversationId = conversationId.toString(),
+                        continuityId = queuedGreet.continuityId,
+                    )
+                ) {
+                    pendingGreet = queuedGreet
+                }
+            }
+        }
+    }
+
+    private suspend fun runHandoffAutoGreetTurn(
+        conversationId: Uuid,
+        session: ConversationSession,
+        runner: app.amber.core.agent.runtime.AgentRunner,
+        greet: HandoffAutoGreetRequest,
+    ) {
+        conversationStore.ensureInitialized(conversationId)
+        val beforeConversation = conversationStore.getConversationFlow(conversationId).value
+        val preExistingAssistantIds = beforeConversation.messageNodes
+            .asSequence()
+            .map { it.currentMessage }
+            .filter { it.role == MessageRole.ASSISTANT }
+            .mapTo(HashSet()) { it.id }
+        val anchorId = beforeConversation.messageNodes.lastOrNull()?.id ?: Uuid.random()
+        synchronized(autoGreetLock) { activeAutoGreets[conversationId] = greet.continuityId }
+        var cancelled = false
+        try {
+            dispatchKernelTurn(
+                conversationId = conversationId,
+                session = session,
+                runner = runner,
+                messageNodeId = anchorId,
+                userMessageText = "",
+                transientInternalUserPrompt = buildHandoffAutoGreetPrompt(greet.sourceDeviceName),
+                disableTools = true,
+            )
+        } catch (ce: CancellationException) {
+            cancelled = true
+            throw ce
+        } finally {
+            withContext(NonCancellable) {
+                synchronized(autoGreetLock) {
+                    if (activeAutoGreets[conversationId] == greet.continuityId) {
+                        activeAutoGreets.remove(conversationId)
+                    }
+                }
+                val afterNodes = conversationStore.getConversationFlowOrNull(conversationId)?.value?.messageNodes.orEmpty()
+                val producedAssistantText = afterNodes.any { node ->
+                    val msg = node.currentMessage
+                    msg.role == MessageRole.ASSISTANT &&
+                        msg.id !in preExistingAssistantIds &&
+                        msg.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() }
+                }
+                val userInterrupted = cancelled || session.pendingUserMessages.value.isNotEmpty()
+                CrossDeviceContinuityStore.releaseAutoGreet(
+                    context = context,
+                    conversationId = conversationId.toString(),
+                    continuityId = greet.continuityId,
+                    markGreeted = producedAssistantText || userInterrupted,
+                )
+            }
         }
     }
 
@@ -536,6 +709,8 @@ class ChatRunCoordinator(
         messageRange: ClosedRange<Int>? = null,
         expectedPausedRunId: app.amber.core.agent.runtime.AgentRunId? = null,
         taskLaunch: CompletableDeferred<AgentRunHandle>? = null,
+        transientInternalUserPrompt: String? = null,
+        disableTools: Boolean = false,
     ) {
         try {
             coldStartRecoveryGate?.awaitReady()
@@ -556,6 +731,10 @@ class ChatRunCoordinator(
             userMessageText = userMessageText,
             messageRangeStart = messageRange?.start,
             messageRangeEndExclusive = messageRange?.let { it.endInclusive + 1 },
+            toolChoice = if (disableTools) app.amber.feature.chat.api.ToolChoicePolicy.NONE else app.amber.feature.chat.api.ToolChoicePolicy.AUTO,
+            maxToolIterations = if (disableTools) 1 else 256,
+            transientInternalUserPrompt = transientInternalUserPrompt,
+            disableTools = disableTools,
         )
         // P1-03 parity with the legacy loop: a paused run (approval /
         // resumable) is resumed under the SAME runId so the ledger,
@@ -1242,6 +1421,12 @@ class ChatRunCoordinator(
     }
 
     suspend fun stopGeneration(conversationId: Uuid, runId: String? = null) {
+        val stoppedGreetId = synchronized(autoGreetLock) {
+            pendingAutoGreets.remove(conversationId)?.continuityId ?: activeAutoGreets[conversationId]
+        }
+        if (stoppedGreetId != null) {
+            CrossDeviceContinuityStore.markAutoGreeted(context, conversationId.toString(), stoppedGreetId)
+        }
         val activeRun = activeKernelRuns.value[conversationId]
         if (runId != null && activeRun != null && activeRun.value != runId) return
         val sessionJob = conversationStore.sessionOrNull(conversationId)?.getJob()

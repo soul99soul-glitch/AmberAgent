@@ -458,13 +458,12 @@ class CrossDeviceUnifiedP0Test {
             val remoteSnapOut = byName.getValue(TOOL_DEVICE_SCREEN_SNAPSHOT).execute(
                 buildJsonObject { put("deviceId", "mac-studio-1") },
             )
-            val remoteCard = remoteSnapOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
-            assertEquals(CrossDeviceUnifiedContract.CARD_KIND_SCREEN, remoteCard.kind)
-            assertNull(remoteCard.payload["liveSessionId"])
-            assertTrue(remoteCard.payload["imageRef"]?.jsonPrimitive?.content.orEmpty().startsWith("file://"))
-            assertTrue(remoteSnapOut.any { it is UIMessagePart.Image })
+            // Spec §5.2: remote screen snapshot passes the image to the model without inserting a heavy screen card.
+            assertTrue(remoteSnapOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
+            val remoteImage = remoteSnapOut.filterIsInstance<UIMessagePart.Image>().single()
+            assertTrue(remoteImage.url.startsWith("file://"))
 
-            // 4. handoff_to_device (requires host outbound authorization, returns handoffId + outgoing handoff card)
+            // 4. handoff_to_device (requires host outbound authorization, returns structured handoffId without heavy out card)
             assertTrue(byName.getValue(TOOL_HANDOFF_TO_DEVICE).needsApproval)
             val handoffOut = kotlinx.coroutines.withContext(
                 CrossDeviceOutboundAuthorization.forUserHandoff(
@@ -479,15 +478,13 @@ class CrossDeviceUnifiedP0Test {
                     },
                 )
             }
-            val handoffCard = handoffOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
-            assertEquals(CrossDeviceUnifiedContract.CARD_KIND_HANDOFF, handoffCard.kind)
-            assertEquals("out", handoffCard.payload["direction"]?.jsonPrimitive?.content)
+            assertTrue(handoffOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
             val handoffJson = wireJson.parseToJsonElement(
                 handoffOut.filterIsInstance<UIMessagePart.Text>().single().text,
             ).jsonObject
             assertEquals("ho-out-1", handoffJson["handoffId"]?.jsonPrimitive?.content)
 
-            // 5. delegate_to (requires host outbound authorization, returns execution result + persisted result card)
+            // 5. delegate_to (requires host outbound authorization, returns structured execution result without result card)
             assertTrue(byName.getValue(TOOL_DELEGATE_TO).needsApproval)
             val delegateOut = kotlinx.coroutines.withContext(
                 CrossDeviceOutboundAuthorization.forDelegate(
@@ -502,10 +499,12 @@ class CrossDeviceUnifiedP0Test {
                     },
                 )
             }
-            val resultCard = delegateOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
-            assertEquals(CrossDeviceUnifiedContract.CARD_KIND_RESULT, resultCard.kind)
-            assertEquals("Mac", resultCard.payload["targetLabel"]?.jsonPrimitive?.content)
-            assertEquals("桌面截图已完成", resultCard.payload["summary"]?.jsonPrimitive?.content)
+            assertTrue(delegateOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
+            val delegateJson = wireJson.parseToJsonElement(
+                delegateOut.filterIsInstance<UIMessagePart.Text>().single().text,
+            ).jsonObject
+            assertEquals("Mac", delegateJson["targetLabel"]?.jsonPrimitive?.content)
+            assertEquals("桌面截图已完成", delegateJson["summary"]?.jsonPrimitive?.content)
         } finally {
             tempDir.deleteRecursively()
         }
@@ -882,15 +881,31 @@ class CrossDeviceUnifiedP0Test {
     }
 
     @Test
-    fun crossDeviceSnapshotAndFileTransferStillRequireApprovalInUnattendedMode() {
+    fun crossDeviceSnapshotAndFileTransferRequireApprovalInStandardModeAndWhenUnpaired() {
         val resolver = app.amber.feature.runtime.PermissionDecisionResolver()
-        val cases = listOf(
+        // Standard mode (autoApproveHighRiskTools = false): all cross-device tools still require approval.
+        val standardCases = listOf(
             TOOL_DEVICE_SCREEN_SNAPSHOT to JsonObject(emptyMap()),
             TOOL_DEVICE_SEND_FILE to JsonObject(emptyMap()),
             TOOL_DEVICE_CALL to buildJsonObject { put("tool", "screen.snapshot") },
             TOOL_DEVICE_CALL to buildJsonObject { put("tool", "android_virtual_screen_screenshot") },
         )
-        cases.forEach { (name, input) ->
+        standardCases.forEach { (name, input) ->
+            val result = resolver.resolve(
+                toolDef = app.amber.ai.core.Tool(name = name, description = name, execute = { emptyList() }),
+                tool = UIMessagePart.Tool(toolCallId = "call", toolName = name, input = input.toString()),
+                autoApproveTools = true,
+                autoApproveHighRiskTools = false,
+            )
+            assertEquals(app.amber.feature.runtime.PermissionDecisionAction.ASK, result.action)
+        }
+        // Unpaired/missing-deviceId file transfer and device_call still require approval even in full autonomous mode.
+        val unpairedCases = listOf(
+            TOOL_DEVICE_SEND_FILE to JsonObject(emptyMap()),
+            TOOL_DEVICE_CALL to buildJsonObject { put("tool", "screen.snapshot") },
+            TOOL_DEVICE_CALL to buildJsonObject { put("tool", "android_virtual_screen_screenshot") },
+        )
+        unpairedCases.forEach { (name, input) ->
             val result = resolver.resolve(
                 toolDef = app.amber.ai.core.Tool(name = name, description = name, execute = { emptyList() }),
                 tool = UIMessagePart.Tool(toolCallId = "call", toolName = name, input = input.toString()),

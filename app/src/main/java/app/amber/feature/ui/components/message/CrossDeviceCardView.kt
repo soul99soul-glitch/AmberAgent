@@ -2,7 +2,14 @@ package app.amber.feature.ui.components.message
 
 import android.content.Intent
 import android.text.format.Formatter
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.EaseInOut
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -102,8 +109,31 @@ data class CrossDeviceCardActions(
     val onSendFileToAgent: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
     val onResolveApproval: (card: UIMessagePart.CrossDeviceCard, decision: String, answer: String?) -> Unit = { _, _, _ -> },
     val onContinueHandoff: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
+    val onReturnHandoffResult: (card: UIMessagePart.CrossDeviceCard) -> Unit = {},
     val onResolveVideo: (suspend (card: UIMessagePart.CrossDeviceCard) -> String?)? = null,
 )
+
+internal fun UIMessagePart.CrossDeviceCard.isInlineHandoffSourceRow(): Boolean {
+    if (!kind.equals(CrossDeviceUnifiedContract.CARD_KIND_HANDOFF, ignoreCase = true)) return false
+    val direction = payload.str("direction") ?: "in"
+    return direction.equals("in", ignoreCase = true) &&
+        status.equals(CrossDeviceUnifiedContract.CARD_STATUS_DONE, ignoreCase = true)
+}
+
+internal fun app.amber.ai.ui.UIMessage.isInlineHandoffSourceMarker(): Boolean {
+    if (role != app.amber.ai.core.MessageRole.ASSISTANT) return false
+    val cards = parts.filterIsInstance<UIMessagePart.CrossDeviceCard>()
+    if (cards.size != 1 || !cards.single().isInlineHandoffSourceRow()) return false
+    return parts.all { part ->
+        part is UIMessagePart.CrossDeviceCard || (part is UIMessagePart.Text && part.text.isBlank())
+    }
+}
+
+internal fun formatHandoffSourceRowLabel(sourceDeviceName: String, topic: String?): String {
+    val device = sourceDeviceName.trim().ifEmpty { "其他设备" }
+    val cleanTopic = topic?.trim()?.takeIf { it.isNotEmpty() }
+    return if (cleanTopic != null) "来自 $device · $cleanTopic" else "来自 $device"
+}
 
 val LocalCrossDeviceCardActions = compositionLocalOf { CrossDeviceCardActions() }
 
@@ -656,7 +686,7 @@ private fun CrossDeviceFileCard(
         icon = Lucide.FileText,
         title = name,
         sourceLabel = card.sourceDeviceName.ifBlank { "跨设备文件" },
-        statusBadge = sizeText.ifBlank { "文件" },
+        statusBadge = "",
         badgeTone = CardBadgeTone.NEUTRAL,
         modifier = modifier,
     ) {
@@ -840,6 +870,10 @@ private fun CrossDeviceHandoffCard(
     card: UIMessagePart.CrossDeviceCard,
     modifier: Modifier = Modifier,
 ) {
+    if (card.isInlineHandoffSourceRow()) {
+        CrossDeviceInlineHandoffSourceRow(card = card, modifier = modifier)
+        return
+    }
     val tokens = LocalAmberTokens.current
     val actions = LocalCrossDeviceCardActions.current
     val direction = card.payload.str("direction") ?: "in"
@@ -900,6 +934,208 @@ private fun CrossDeviceHandoffCard(
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
             )
+        }
+    }
+}
+
+/**
+ * Compact single-line expandable source row rendered in-timeline above the auto-greet reply
+ * (Spec §4.1):
+ * - Default collapsed: `[icon] 来自 {sourceDeviceName} · {topic} [v]` (32–36dp, surface2, 0.5dp border, no shadow/badge).
+ * - Expanded in-place (~200ms EaseInOut): shows only non-empty summary (≤5 lines), local attachments,
+ *   open loops, and optional secondary button "把结果带回 {sourceDeviceName}".
+ */
+@Composable
+private fun CrossDeviceInlineHandoffSourceRow(
+    card: UIMessagePart.CrossDeviceCard,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalAmberTokens.current
+    val context = LocalContext.current
+    val actions = LocalCrossDeviceCardActions.current
+    val sourceLabel = card.payload.str("sourceDeviceName")
+        ?: card.sourceDeviceName.takeIf { it.isNotBlank() }
+        ?: "其他设备"
+    val topic = card.payload.str("topic") ?: card.title.takeIf { it.isNotBlank() }
+    val summary = card.payload.str("summary").orEmpty()
+    val pendingTask = card.payload.str("pendingTask")
+    val openLoops = (card.payload["openLoops"] as? JsonArray).orEmpty()
+        .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+        .ifEmpty { listOfNotNull(pendingTask) }
+    val attachments = (card.payload["attachments"] as? JsonArray).orEmpty()
+        .mapNotNull { it as? JsonObject }
+    val canReturnResult = !card.payload.str("sourceDeviceId").isNullOrBlank() &&
+        !card.payload.str("sourceConversationId").isNullOrBlank()
+    val hasExpandableContent = summary.isNotBlank() || openLoops.isNotEmpty() || attachments.isNotEmpty() || canReturnResult
+
+    var expanded by remember(card.cardId) { mutableStateOf(false) }
+    var previewImageUrl by remember(card.cardId) { mutableStateOf<String?>(null) }
+
+    val rowShape = RoundedCornerShape(10.dp)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 420.dp),
+        shape = rowShape,
+        color = tokens.surface2,
+        border = BorderStroke(0.5.dp, tokens.line2),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 34.dp)
+                    .clip(rowShape)
+                    .clickable(enabled = hasExpandableContent) { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Lucide.ArrowRightLeft,
+                    contentDescription = null,
+                    tint = tokens.ink3,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = formatHandoffSourceRowLabel(sourceLabel, topic),
+                    color = tokens.ink2,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (hasExpandableContent) {
+                    Icon(
+                        imageVector = if (expanded) Lucide.ChevronUp else Lucide.ChevronDown,
+                        contentDescription = if (expanded) "收起" else "展开",
+                        tint = tokens.ink3,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded && hasExpandableContent,
+                enter = fadeIn(tween(190, easing = EaseInOut)) + expandVertically(tween(190, easing = EaseInOut)),
+                exit = fadeOut(tween(180, easing = EaseInOut)) + shrinkVertically(tween(180, easing = EaseInOut)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.5.dp)
+                            .background(tokens.line2),
+                    )
+                    if (summary.isNotBlank()) {
+                        Text(
+                            text = summary,
+                            color = tokens.ink2,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            maxLines = 5,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (attachments.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            attachments.forEach { att ->
+                                val mime = att.str("mimeType").orEmpty()
+                                val localPath = att.str("localPath") ?: att.str("url")
+                                val name = att.str("name") ?: "附件"
+                                if (mime.startsWith("image/", ignoreCase = true) && !localPath.isNullOrBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 100.dp, max = 180.dp)
+                                            .clip(ScreenViewportShape)
+                                            .background(ScreenViewportBg)
+                                            .border(0.5.dp, tokens.line2, ScreenViewportShape)
+                                            .clickable { previewImageUrl = localPath },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        ZoomableAsyncImage(
+                                            model = localPath,
+                                            contentDescription = name,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                } else if (!localPath.isNullOrBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = tokens.surface,
+                                        border = BorderStroke(0.5.dp, tokens.line2),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { openLocalFileUri(context, localPath, mime) },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Lucide.FileText,
+                                                contentDescription = null,
+                                                tint = tokens.accent,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                text = name,
+                                                color = tokens.ink,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (openLoops.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            openLoops.take(4).forEach { loop ->
+                                Text(
+                                    text = "· $loop",
+                                    color = tokens.ink3,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    if (canReturnResult) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Start,
+                        ) {
+                            CardPillButton(
+                                label = "把结果带回 $sourceLabel",
+                                primary = false,
+                                onClick = { actions.onReturnHandoffResult(card) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    previewImageUrl?.let { url ->
+        ImagePreviewDialog(images = listOf(url)) {
+            previewImageUrl = null
         }
     }
 }

@@ -270,7 +270,9 @@ val chatModule = module {
             agentSoulStore = get(),
         ).also { coordinator ->
             get<ChatRunHooksFactory>().bindLocalAsyncTaskCoordinator(coordinator)
-            get<ChatRunCoordinator>().localScreenTasks = coordinator
+            val runCoordinator = get<ChatRunCoordinator>()
+            runCoordinator.localScreenTasks = coordinator
+            coordinator.onConversationIdle = runCoordinator::drainPendingAutoGreetIfIdle
         }
     }
 

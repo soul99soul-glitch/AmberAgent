@@ -395,9 +395,10 @@ class CrossDevicePhase2Test {
     }
 
     @Test
-    fun composerMacTaskUsesTheConsentingCloudMacAndSettlesTheSameCardAfterAcceptance() = runBlocking {
+    fun composerMacTaskUsesTheConsentingCloudMacAndSettlesAsNormalAttributedReply() = runBlocking {
         val cloudPost = AtomicReference<JsonObject>()
         val cards = linkedMapOf<String, Pair<String, UIMessagePart.CrossDeviceCard>>()
+        val remoteReplies = mutableListOf<Triple<String, String, String>>() // (conversationId, sourceLabel, text)
         val echoed = mutableListOf<String>()
         val sink = object : CloudDialogueTimelineSink by CloudDialogueTimelineSink.NoOp {
             override fun scopedToHost(hostRole: GatewayEndpointRole) = this
@@ -411,6 +412,17 @@ class CrossDevicePhase2Test {
             }
 
             override suspend fun findCrossDeviceCard(cardId: String) = cards[cardId]
+
+            override suspend fun appendRemoteAssistantReply(
+                conversationId: String,
+                deterministicKey: String,
+                sourceLabel: String,
+                text: String,
+                attachmentParts: List<UIMessagePart>,
+            ): Boolean {
+                remoteReplies += Triple(conversationId, sourceLabel, text)
+                return true
+            }
         }
         fun server(id: String) = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
             fun route(path: String, json: String, read: (String) -> Unit = {}) {
@@ -486,9 +498,9 @@ class CrossDevicePhase2Test {
             assertEquals(conversationId, request["conversationId"]?.jsonPrimitive?.content)
             assertEquals("整理报告", request["arguments"]?.jsonObject?.get("task")?.jsonPrimitive?.content)
             assertEquals(listOf("整理报告"), echoed)
-            val accepted = cards.values.single().second
-            assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_RUNNING, accepted.status)
-            assertEquals("Mac 已接手", accepted.payload["summary"]?.jsonPrimitive?.content)
+            // Spec §5.2: no heavy pending result card is inserted; completion lands as a normal attributed reply.
+            assertTrue(cards.isEmpty())
+            assertTrue(remoteReplies.isEmpty())
 
             repo.handleStreamEvent(checkNotNull(source.get()), CrossDeviceEventEnvelope(
                 type = CrossDeviceEventType.DEVICE_CALL_COMPLETED,
@@ -499,11 +511,11 @@ class CrossDevicePhase2Test {
                     put("result", buildJsonObject { put("summary", "报告已整理") })
                 },
             ))
-            val (owner, completed) = cards.values.single()
+            val (owner, sourceLabel, body) = remoteReplies.single()
             assertEquals(conversationId, owner)
-            assertEquals(accepted.cardId, completed.cardId)
-            assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_DONE, completed.status)
-            assertEquals("报告已整理", completed.payload["summary"]?.jsonPrimitive?.content)
+            assertEquals("Mac", sourceLabel)
+            assertEquals("报告已整理", body)
+            assertTrue(cards.isEmpty())
         } finally {
             scope.cancel()
             legacy.stop(0)
@@ -1024,8 +1036,10 @@ class CrossDevicePhase2Test {
                 put("pendingTask", "已完成本次整理")
             })
         }
-        val retCard = retParts.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
-        assertEquals("已将结果带回 MacBook Pro", retCard.title)
+        assertTrue(retParts.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
+        val retText = retParts.filterIsInstance<UIMessagePart.Text>().single().text
+        assertTrue(retText.contains("\"handoffId\""))
+        assertTrue(retText.contains("MacBook Pro"))
         assertEquals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, capturedHandoff.get()?.kind)
         assertEquals("dev-mac", capturedHandoff.get()?.targetDeviceId)
         assertEquals("orig-conv-1", capturedHandoff.get()?.targetConversationId)

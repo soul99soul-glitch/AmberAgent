@@ -467,7 +467,7 @@ internal fun ChatMessageVirtualItemContent(
                         .amberTraceMeasure("Amber ChatMessage ${message.role.name.lowercase()} header measure"),
                     horizontalAlignment = Alignment.Start,
                 ) {
-                    if (message.parts.hasRenderableChatMessageContent()) {
+                    if (message.parts.hasRenderableChatMessageContent() && !message.isInlineHandoffSourceMarker()) {
                         ChatMessageAssistantAvatar(
                             message = message,
                             model = model,

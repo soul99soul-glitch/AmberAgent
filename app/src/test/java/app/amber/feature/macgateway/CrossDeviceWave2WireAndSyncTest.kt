@@ -13,8 +13,6 @@ import app.amber.core.settings.secret.SecretStore
 import app.amber.core.utils.base64Decode
 import app.amber.feature.todo.PersonalTodoStore
 import app.amber.feature.ui.pages.chat.buildConversationHandoffRequest
-import app.amber.feature.ui.pages.chat.formatHandoffContinuationPrompt
-import app.amber.feature.ui.pages.chat.handoffChatRoute
 import app.amber.feature.voice.VoiceDecisionMatch
 import app.amber.feature.voice.VoiceInteractiveDecisionMatcher
 import com.sun.net.httpserver.HttpServer
@@ -731,8 +729,7 @@ class CrossDeviceWave2WireAndSyncTest {
             val handoffs = repo.refreshAllLatestHandoffs()
             assertEquals(1, handoffs.size)
             assertEquals("ho-mac", handoffs[0].item.id)
-            assertTrue(formatHandoffContinuationPrompt(handoffs[0]).contains("Mac Studio"))
-            assertEquals(formatHandoffContinuationPrompt(handoffs[0]), handoffChatRoute(handoffs[0]).text!!.base64Decode())
+            assertEquals("Mac Studio", handoffs[0].item.sourceLabel())
             assertTrue(repo.dismissHandoff(handoffs[0]))
             assertEquals(listOf("cloud:ho-mac"), deletedHandoffIds)
             assertTrue(repo.crossDeviceHandoffs.value.isEmpty())

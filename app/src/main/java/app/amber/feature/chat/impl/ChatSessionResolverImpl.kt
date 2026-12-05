@@ -226,30 +226,35 @@ class ChatSessionResolverImpl(
         // so both enforce exactly the same boundary.
         // v1: default codifies no new restriction; narrowing arrives via
         // sub-agent payloads.
+        val disableTools = input.disableTools || input.toolChoice == app.amber.feature.chat.api.ToolChoicePolicy.NONE
         val executionPolicy = app.amber.feature.runtime.ExecutionPolicy.permissive()
         val toolsStartedAt = if (perfEnabled) System.nanoTime() else 0L
-        val tools = toolCatalogFactory.createKernelRunTools(
-            settings = settings,
-            conversationId = conversationId,
-            runId = runId,
-            conversation = conversation,
-            screenRunId = managedTask?.taskId ?: runId,
-            durablePath = hooks.durable,
-            conversationProvider = { conversationStore.getConversationFlow(conversationId).value },
-            conversationQueueTools = pendingMessageQueue.createTools(
-                conversationId,
-                PendingUserMessageDisplayCopy.from(context),
-            ) + app.amber.core.ai.tools.createMessageReactionTool { targetMessageId, emoji ->
-                conversationStore.applyLocalAgentReaction(
-                    conversationId = conversationId,
-                    targetMessageId = targetMessageId,
-                    emoji = emoji,
-                )
-            } + botTools + todoTools + noteTools,
-            autoApprovedToolNames = hooks.autoApprovedToolNames,
-            events = events,
-            executionPolicy = executionPolicy,
-        )
+        val tools = if (disableTools) {
+            emptyList()
+        } else {
+            toolCatalogFactory.createKernelRunTools(
+                settings = settings,
+                conversationId = conversationId,
+                runId = runId,
+                conversation = conversation,
+                screenRunId = managedTask?.taskId ?: runId,
+                durablePath = hooks.durable,
+                conversationProvider = { conversationStore.getConversationFlow(conversationId).value },
+                conversationQueueTools = pendingMessageQueue.createTools(
+                    conversationId,
+                    PendingUserMessageDisplayCopy.from(context),
+                ) + app.amber.core.ai.tools.createMessageReactionTool { targetMessageId, emoji ->
+                    conversationStore.applyLocalAgentReaction(
+                        conversationId = conversationId,
+                        targetMessageId = targetMessageId,
+                        emoji = emoji,
+                    )
+                } + botTools + todoTools + noteTools,
+                autoApprovedToolNames = hooks.autoApprovedToolNames,
+                events = events,
+                executionPolicy = executionPolicy,
+            )
+        }
         if (perfEnabled) {
             Log.d("AmberChatPerf", "resolve.tools count=${tools.size} elapsedMs=${(System.nanoTime() - toolsStartedAt) / 1_000_000.0}")
         }
@@ -265,10 +270,14 @@ class ChatSessionResolverImpl(
             outputTransformers = outputTransformers,
             memories = memories,
             tools = tools,
-            maxSteps = settings.agentRuntime.maxToolLoopSteps.coerceIn(
-                app.amber.core.settings.MIN_AGENT_TOOL_LOOP_STEPS,
-                app.amber.core.settings.MAX_AGENT_TOOL_LOOP_STEPS,
-            ),
+            maxSteps = if (disableTools) {
+                1
+            } else {
+                settings.agentRuntime.maxToolLoopSteps.coerceIn(
+                    app.amber.core.settings.MIN_AGENT_TOOL_LOOP_STEPS,
+                    app.amber.core.settings.MAX_AGENT_TOOL_LOOP_STEPS,
+                )
+            },
             autoApproveTools = settings.agentRuntime.autoApproveAllToolCalls ||
                 conversation.autoApproveToolCalls,
             autoApproveHighRiskTools = settings.agentRuntime.autoApproveHighRiskToolCalls,
@@ -283,6 +292,7 @@ class ChatSessionResolverImpl(
             // parts self-gate on the runtime flags.
             hooks = hooks,
             specialistBotPrompt = specialistPrompt,
+            transientInternalUserPrompt = input.transientInternalUserPrompt,
         )
     }
 

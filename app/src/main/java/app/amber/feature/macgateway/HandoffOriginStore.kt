@@ -18,6 +18,7 @@ data class HandoffOriginPointer(
     val sourceDeviceName: String,
     val sourceConversationId: String? = null,
     val createdAtMs: Long = 0L,
+    val importedThroughMessageId: String? = null,
 )
 
 object HandoffOriginStore {

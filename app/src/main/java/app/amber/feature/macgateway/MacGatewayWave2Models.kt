@@ -351,7 +351,7 @@ data class ConversationHandoffItem(
     val isReturnResult: Boolean
         get() = kind.equals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, ignoreCase = true)
 
-    fun isExpiredAt(nowMs: Long): Boolean = nowMs >= expiresAtMs
+    fun isExpiredAt(nowMs: Long): Boolean = expiresAtMs > 0L && nowMs >= expiresAtMs
 
     fun sourceLabel(): String =
         sourceDeviceName.trim().takeIf { it.isNotEmpty() }

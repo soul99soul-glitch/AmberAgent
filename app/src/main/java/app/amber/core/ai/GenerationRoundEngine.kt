@@ -74,4 +74,6 @@ class GenerationRoundRequest(
     /** First user input belonging to this run, followed by any live steer inputs. */
     val firstTurnUserId: Uuid? = messages.lastOrNull { it.role == MessageRole.USER }?.id,
     val budgetOwnerId: String? = runId,
+    /** Ephemeral provider-only user prompt (never written into conversation storage). */
+    val transientInternalUserPrompt: String? = null,
 )

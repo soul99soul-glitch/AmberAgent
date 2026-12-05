@@ -25,6 +25,10 @@ data class ChatTurnInput(
     @SerialName("tool_choice") val toolChoice: ToolChoicePolicy = ToolChoicePolicy.AUTO,
     @SerialName("model_override") val modelOverride: ModelSelectionPolicy? = null,
     @SerialName("max_tool_iterations") val maxToolIterations: Int = 256,
+    /** Ephemeral provider-only user prompt (e.g. handoff auto-greet) never persisted to the timeline. */
+    @SerialName("transient_internal_user_prompt") val transientInternalUserPrompt: String? = null,
+    /** Disables all tools for this single turn (used by handoff auto-greet). */
+    @SerialName("disable_tools") val disableTools: Boolean = false,
 ) : AgentInput
 
 @Serializable

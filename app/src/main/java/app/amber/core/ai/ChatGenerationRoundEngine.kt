@@ -32,6 +32,7 @@ import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withDocumentProseOr
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withGenerativeUiVisibleFallbackPrompt
 import app.amber.core.ai.generative.GenerativeUiRepairPolicy.withLocalGenerativeUiFallbackWidget
 import app.amber.core.context.ConversationContextEngine
+import app.amber.feature.macgateway.CrossDeviceContinuityBuilder
 import app.amber.feature.macgateway.CrossDeviceContinuityStore
 import app.amber.core.context.PreparedContextEditor
 import app.amber.core.context.quotePreview
@@ -98,24 +99,6 @@ class ChatGenerationRoundEngine(
         request: GenerationRoundRequest,
         onUpdateMessages: suspend (GenerationUpdate) -> Unit,
     ): GenerationRoundOutcome {
-        val claim = request.conversation?.id?.let {
-            CrossDeviceContinuityStore.claimPendingPrompt(context, it.toString())
-        }
-        var succeeded = false
-        try {
-            val outcome = generateRound(request, claim?.promptBlock.orEmpty(), onUpdateMessages)
-            succeeded = true
-            return outcome
-        } finally {
-            if (claim != null) CrossDeviceContinuityStore.finishPromptClaim(context, claim, consumed = succeeded)
-        }
-    }
-
-    private suspend fun generateRound(
-        request: GenerationRoundRequest,
-        continuityContextPrompt: String,
-        onUpdateMessages: suspend (GenerationUpdate) -> Unit,
-    ): GenerationRoundOutcome {
         val settings = request.settings
         val transformers = request.transformers
         val model = request.model
@@ -157,6 +140,17 @@ class ChatGenerationRoundEngine(
             Log.d(PERF_TAG, "round.prepareContext step=${request.stepIndex} messages=${preparedContext.messages.size} elapsedMs=${(System.nanoTime() - contextStartedAt) / 1_000_000.0}")
         }
 
+        // Persistent continuity background: injected on every turn while active (compact 800-char
+        // budget once context compaction has produced a summary, full 2,400-char budget otherwise).
+        val continuityContextPrompt = conversation?.id?.let { convId ->
+            CrossDeviceContinuityStore.activeRecord(context, convId.toString())?.let { record ->
+                CrossDeviceContinuityBuilder.formatSystemContextBlock(
+                    record = record,
+                    compact = preparedContext.compressionApplied,
+                )
+            }
+        }.orEmpty()
+
         val quotedInputs = mutableMapOf<Uuid, MutableList<UIMessage>>()
         var providerCurrentUserId: Uuid? = null
         val promptMessages = sanitizeMessagesForModelRound(preparedContext.messages) { user, providerUserId ->
@@ -177,7 +171,20 @@ class ChatGenerationRoundEngine(
         if (perfEnabled) {
             Log.d(PERF_TAG, "round.memory step=${request.stepIndex} elapsedMs=${(System.nanoTime() - memoryStartedAt) / 1_000_000.0}")
         }
-        val observedPrompt = observation?.let { sanitizeMessagesForModelRound(promptMessages + it) } ?: promptMessages
+        val baseObservedPrompt = observation?.let { sanitizeMessagesForModelRound(promptMessages + it) } ?: promptMessages
+        val transientPrompt = request.transientInternalUserPrompt?.trim()?.takeIf { it.isNotEmpty() }
+        val observedPrompt = if (transientPrompt != null) {
+            val prefix = if (baseObservedPrompt.none { it.role == MessageRole.USER }) {
+                emptyList()
+            } else {
+                baseObservedPrompt
+            }
+            sanitizeMessagesForModelRound(
+                prefix + UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(transientPrompt))),
+            )
+        } else {
+            baseObservedPrompt
+        }
         val systemParts = buildSystemPromptParts(
             settings = settings,
             model = model,
@@ -259,9 +266,16 @@ class ChatGenerationRoundEngine(
             attemptParams: TextGenerationParams,
             kind: String,
         ) {
+            // When driven by an ephemeral internal user prompt (no persisted user node at the tail),
+            // seed a fresh assistant message so chunks never merge into a preceding assistant/card node.
+            val attemptBaseMessages = if (transientPrompt != null) {
+                baseMessages + UIMessage(modelId = model.id, role = MessageRole.ASSISTANT, parts = emptyList())
+            } else {
+                baseMessages
+            }
             if (!stream) {
                 val chunk = attempts.complete(providerMessages, attemptParams, kind)
-                messages = baseMessages.handleMessageChunk(chunk = chunk, model = model)
+                messages = attemptBaseMessages.handleMessageChunk(chunk = chunk, model = model)
                 chunk.usage?.let { usage ->
                     messages = messages.mapIndexed { index, message ->
                         if (index == messages.lastIndex) {
@@ -276,7 +290,7 @@ class ChatGenerationRoundEngine(
                 return
             }
             val chunks = attempts.stream(providerMessages, attemptParams, kind)
-            val accumulator = MessageStreamAccumulator(baseMessages, model)
+            val accumulator = MessageStreamAccumulator(attemptBaseMessages, model)
             var lastFlushAt = 0L
             chunks.collect { chunk ->
                 accumulator.append(chunk)
@@ -545,7 +559,7 @@ internal fun withScreenCaptureForModel(
                 part.approvalState !is app.amber.ai.ui.ToolApprovalState.Denied
             if (active && imgs.isNotEmpty()) {
                 when (part.toolName) {
-                    "screen_screenshot", "device_call" -> latestScreen = imgs.last()
+                    "screen_screenshot", "device_call", "device_screen_snapshot" -> latestScreen = imgs.last()
                     "view_image" -> viewedImages.addAll(imgs)
                 }
             }
@@ -574,7 +588,7 @@ internal fun withScreenCaptureForModel(
     )
 }
 
-private val MODEL_TOOL_IMAGE_HANDLING_TOOLS = setOf("screen_screenshot", "view_image", "send_to_chat", "device_call")
+private val MODEL_TOOL_IMAGE_HANDLING_TOOLS = setOf("screen_screenshot", "view_image", "send_to_chat", "device_call", "device_screen_snapshot")
 
 private fun UIMessage.replyContextPart(visible: List<UIMessage>): UIMessagePart.Text? {
     val reply = replyTo ?: return null

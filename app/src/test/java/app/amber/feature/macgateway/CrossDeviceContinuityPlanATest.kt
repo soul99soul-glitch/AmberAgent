@@ -211,7 +211,7 @@ class CrossDeviceContinuityPlanATest {
     }
 
     @Test
-    fun continuityStoreInjectsBoundedBlockOnceAndPersistsCollapseState() {
+    fun continuityStorePersistsAcrossTurnsDeduplicatesAutoGreetAndReplacesOnNewHandoff() {
         val convId = "conv-continuity-1"
         val item = ConversationHandoffItem(
             id = "hof-1",
@@ -240,16 +240,20 @@ class CrossDeviceContinuityPlanATest {
             expiresAtMs = 910_000L,
         )
 
-        CrossDeviceContinuityStore.recordForConversation(
-            context = null,
-            conversationId = convId,
-            record = CrossDeviceContinuityRecord.fromHandoff(item, nowMs = 12_000L),
+        assertTrue(
+            CrossDeviceContinuityStore.recordForConversation(
+                context = null,
+                conversationId = convId,
+                record = CrossDeviceContinuityRecord.fromHandoff(item, nowMs = 12_000L),
+            ),
         )
 
-        val pending = requireNotNull(CrossDeviceContinuityStore.claimPendingPrompt(null, convId))
-        assertNull(CrossDeviceContinuityStore.claimPendingPrompt(null, convId))
-        val block = pending.promptBlock
-        assertEquals(12_000L, pending.record.receivedAtMs)
+        val active1 = requireNotNull(CrossDeviceContinuityStore.activeRecord(null, convId))
+        val active2 = requireNotNull(CrossDeviceContinuityStore.activeRecord(null, convId))
+        assertEquals("handoff:hof-1", active1.resolvedContinuityId())
+        assertEquals(active1, active2)
+        val block = CrossDeviceContinuityBuilder.formatSystemContextBlock(active1, compact = false)
+        assertEquals(12_000L, active1.receivedAtMs)
         assertTrue(block.startsWith("<cross-device-continuity"))
         assertTrue(block.endsWith("</cross-device-continuity>"))
         assertTrue(block.length <= CrossDeviceContinuityContract.MAX_PROMPT_BLOCK_CHARS)
@@ -257,25 +261,34 @@ class CrossDeviceContinuityPlanATest {
         assertTrue(block.contains("刚在 MacBook 完成 Cloud 事件路由"))
         assertTrue(block.contains("run_tests"))
         assertTrue(block.contains("memoryRev=88, soulRev=9"))
-
         assertTrue(block.contains("&lt;/cross-device-continuity&gt;"))
-        CrossDeviceContinuityStore.finishPromptClaim(null, pending, consumed = false)
-        val retry = requireNotNull(CrossDeviceContinuityStore.claimPendingPrompt(null, convId))
 
-        val replacement = CrossDeviceContinuityRecord.fromHandoff(item.copy(id = "new-packet"), nowMs = 12_000L)
-        CrossDeviceContinuityStore.recordForConversation(null, convId, replacement)
-        CrossDeviceContinuityStore.finishPromptClaim(null, retry, consumed = true)
-        val next = requireNotNull(CrossDeviceContinuityStore.claimPendingPrompt(null, convId))
-        assertEquals(replacement, next.record)
-        CrossDeviceContinuityStore.finishPromptClaim(null, next, consumed = true)
-        CrossDeviceContinuityStore.recordForConversation(null, convId, replacement.copy(receivedAtMs = 14_000L))
-        assertNull(CrossDeviceContinuityStore.claimPendingPrompt(null, convId))
+        // Auto-greet lock is single-entry and idempotent once marked greeted
+        assertTrue(CrossDeviceContinuityStore.tryAcquireAutoGreet(null, convId, "handoff:hof-1"))
+        assertFalse(CrossDeviceContinuityStore.tryAcquireAutoGreet(null, convId, "handoff:hof-1"))
+        CrossDeviceContinuityStore.releaseAutoGreet(null, convId, "handoff:hof-1", markGreeted = true)
+        assertTrue(CrossDeviceContinuityStore.activeRecord(null, convId)!!.autoGreeted)
+        assertFalse(CrossDeviceContinuityStore.tryAcquireAutoGreet(null, convId, "handoff:hof-1"))
+        // Re-recording the same continuityId is idempotent and preserves autoGreeted = true
+        assertFalse(
+            CrossDeviceContinuityStore.recordForConversation(
+                context = null,
+                conversationId = convId,
+                record = CrossDeviceContinuityRecord.fromHandoff(item, nowMs = 14_000L),
+            ),
+        )
+        assertTrue(CrossDeviceContinuityStore.activeRecord(null, convId)!!.autoGreeted)
 
-        // Banner collapse & dismiss state transitions work independently in memory (zero Room)
-        CrossDeviceContinuityStore.setBannerCollapsed(null, convId, collapsed = true)
-        assertTrue(CrossDeviceContinuityStore.get(null, convId)!!.bannerCollapsed)
-        CrossDeviceContinuityStore.dismissBanner(null, convId)
-        assertTrue(CrossDeviceContinuityStore.get(null, convId)!!.bannerDismissed)
+        // Newer handoff replaces cleanly without stacking
+        val replacement = CrossDeviceContinuityRecord.fromHandoff(item.copy(id = "new-packet"), nowMs = 15_000L)
+        assertTrue(CrossDeviceContinuityStore.recordForConversation(null, convId, replacement))
+        val next = requireNotNull(CrossDeviceContinuityStore.activeRecord(null, convId))
+        assertEquals("handoff:new-packet", next.resolvedContinuityId())
+        assertFalse(next.autoGreeted)
+
+        // Clear on conversation delete removes the active record
+        CrossDeviceContinuityStore.clearForConversation(null, convId)
+        assertNull(CrossDeviceContinuityStore.activeRecord(null, convId))
     }
 
     @Test

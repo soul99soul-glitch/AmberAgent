@@ -198,11 +198,13 @@ fun ChatMessage(
         if (hasVisibleContent) {
             when (message.role) {
                 MessageRole.ASSISTANT -> {
-                    ChatMessageAssistantAvatar(
-                        message = message,
-                        model = model,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (!message.isInlineHandoffSourceMarker()) {
+                        ChatMessageAssistantAvatar(
+                            message = message,
+                            model = model,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
 
                 MessageRole.USER -> {

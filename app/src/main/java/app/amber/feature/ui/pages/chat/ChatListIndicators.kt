@@ -1,5 +1,7 @@
 package app.amber.feature.ui.pages.chat
 
+import app.amber.feature.ui.components.message.isInlineHandoffSourceMarker
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -358,6 +360,7 @@ internal fun hasRenderedAssistantMessageHeader(
     regexes: List<AssistantRegex> = emptyList(),
 ): Boolean {
     if (!showModelName || !hasResolvedModel || lastMessage == null) return false
+    if (lastMessage.isInlineHandoffSourceMarker()) return false
     return lastMessage.role == MessageRole.ASSISTANT &&
         lastMessage.parts.hasVisibleChatMessageContent(
             role = lastMessage.role,

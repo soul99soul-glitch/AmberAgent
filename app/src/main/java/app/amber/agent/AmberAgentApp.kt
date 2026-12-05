@@ -224,7 +224,10 @@ class AmberAgentApp : Application() {
     private fun warmupMacGatewayRepositoryAsync() {
         warmupMacGatewayRepository(
             scope = get<AppScope>(),
-            resolve = { get<MacGatewayRepository>() },
+            resolve = {
+                get<MacGatewayRepository>()
+                get<app.amber.feature.macgateway.CrossDeviceHandoffCoordinator>().start()
+            },
             onFailure = { Log.w(TAG, "MacGatewayRepository warmup failed", it) },
         )
     }
