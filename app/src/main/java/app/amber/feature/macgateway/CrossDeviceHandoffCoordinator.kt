@@ -2,7 +2,9 @@ package app.amber.feature.macgateway
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.util.Log
+import android.webkit.MimeTypeMap
 import app.amber.agent.LAST_CONVERSATION_ID_PREF
 import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.ai.core.MessageRole
@@ -18,12 +20,15 @@ import app.amber.core.files.FilesManager
 import app.amber.feature.tools.SafeMediaSourceResolver
 import app.amber.feature.ui.hooks.readStringPreference
 import java.io.File
+import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -49,10 +54,14 @@ class CrossDeviceHandoffCoordinator(
     private val mainSessionStore: PersonalAgentMainSessionStore,
     private val chatServiceProvider: () -> ChatService,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val returnRetryDelaysMs: List<Long> = DEFAULT_RETURN_RETRY_DELAYS_MS,
+    private val localDeviceNameProvider: () -> String = { Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android" },
+    private val triggerRoundtripReplyOverride: ((Uuid, String) -> Boolean)? = null,
 ) {
     private val started = AtomicBoolean(false)
     private val ingestMutex = Mutex()
     private val activeConversationId = MutableStateFlow<Uuid?>(null)
+    private val inFlightReturns = ConcurrentHashMap.newKeySet<String>()
 
     fun setActiveConversation(conversationId: Uuid) {
         activeConversationId.value = conversationId
@@ -80,11 +89,40 @@ class CrossDeviceHandoffCoordinator(
     }
 
     internal suspend fun conversationForHandoff(handoffId: String): Uuid? = ingestMutex.withLock {
-        conversationStore.findCrossDeviceCard("handoff:continued:$handoffId")?.first
+        val roundtripOwner = withContext(Dispatchers.IO) {
+            CrossDeviceRoundtripReplyStore.findByHandoffId(context, handoffId, nowMs())
+        }?.conversationId?.let(Uuid::parseOrNull)
+        roundtripOwner ?: conversationStore.findCrossDeviceCard("handoff:continued:$handoffId")?.first
+    }
+
+    private fun bindAndTriggerRoundtripReply(conversationId: Uuid, roundtripId: String) {
+        triggerRoundtripReplyOverride?.let {
+            it(conversationId, roundtripId)
+            return
+        }
+        val service = chatServiceProvider()
+        service.bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
+        service.triggerCrossDeviceRoundtripReply(conversationId, roundtripId)
+    }
+
+    private fun launchDeliverReturnResult(record: PendingRoundtripReply) {
+        appScope.launch(Dispatchers.IO) {
+            runCatching {
+                deliverReturnResult(record)
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Log.w(TAG, "Auto-return delivery failed (${error.javaClass.simpleName})")
+            }
+        }
     }
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
+        if (triggerRoundtripReplyOverride == null) {
+            runCatching {
+                chatServiceProvider().bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
+            }
+        }
 
         // Auto-ingest incoming explicit handoffs whenever the app is foregrounded, regardless of
         // whether the user is currently on the chat screen, settings, search, or returning from background.
@@ -107,10 +145,31 @@ class CrossDeviceHandoffCoordinator(
                 }
         }
 
-        // A previous process may have persisted the handoff and exited before the opening turn.
+        // Foreground recovery: resume persisted roundtrip replies (e.g. saved by FCM HandoffPushWorker
+        // while backgrounded), retry any pending returns, and recover legacy auto-greet openings.
         appScope.launch {
             macGatewayRepository.foregroundState.collect { foreground ->
                 if (!foreground) return@collect
+                val now = nowMs()
+                val pendingReplies = withContext(Dispatchers.IO) {
+                    CrossDeviceRoundtripReplyStore.pendingReplies(context, now)
+                }
+                for (record in pendingReplies) {
+                    val conversationId = Uuid.parseOrNull(record.conversationId)
+                    if (conversationId != null && conversationStore.existsConversation(conversationId)) {
+                        bindAndTriggerRoundtripReply(conversationId, record.roundtripId)
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            CrossDeviceRoundtripReplyStore.markFailed(context, record.roundtripId, nowMs = nowMs())
+                        }
+                    }
+                }
+                val pendingReturns = withContext(Dispatchers.IO) {
+                    CrossDeviceRoundtripReplyStore.pendingReturns(context, now)
+                }
+                for (record in pendingReturns) {
+                    launchDeliverReturnResult(record)
+                }
                 val records = withContext(Dispatchers.IO) { CrossDeviceContinuityStore.load(context) }
                 for ((id, record) in records) {
                     if (record.autoGreeted || record.autoGreetAttempted || record.continuityId.isBlank()) continue
@@ -120,6 +179,19 @@ class CrossDeviceHandoffCoordinator(
                             conversationId, record.resolvedContinuityId(), record.sourceLabel(),
                         )
                     }
+                }
+            }
+        }
+
+        // Also retry any unexpired pending returns when the cloud event stream reconnects.
+        appScope.launch {
+            macGatewayRepository.slot(GatewayEndpointRole.CLOUD).eventStreamStatus.collect { status ->
+                if (!status.isConnected) return@collect
+                val pendingReturns = withContext(Dispatchers.IO) {
+                    CrossDeviceRoundtripReplyStore.pendingReturns(context, nowMs())
+                }
+                for (record in pendingReturns) {
+                    launchDeliverReturnResult(record)
                 }
             }
         }
@@ -156,6 +228,9 @@ class CrossDeviceHandoffCoordinator(
         entry: CrossDeviceHandoffEntry,
     ): Boolean = ingestMutex.withLock {
         val item = entry.item
+        if (item.isUnifiedRoundtrip) {
+            return@withLock ingestRoundtripHandoffLocked(requestedConversationId, entry)
+        }
         val persistedCard = conversationStore.findCrossDeviceCard("handoff:continued:${item.id}")
         val conversationId = persistedCard?.first ?: requestedConversationId
         val continuityId = CrossDeviceContinuityRecord.handoffContinuityId(item.id)
@@ -198,6 +273,272 @@ class CrossDeviceHandoffCoordinator(
 
         triggerOpeningInForeground(conversationId, continuityId, item.sourceLabel())
         macGatewayRepository.dismissHandoff(entry)
+    }
+
+    /**
+     * Unified bidirectional roundtrip ingest (Spec 2026-12-06 §4.2, §5.4):
+     * 1. Deduplicate by `roundtripId` (fallback `item.id`).
+     * 2. Download referenced attachments best-effort.
+     * 3. Atomically persist the incoming user message (`roundtrip-in:<key>`) with lightweight
+     *    `DialogueHostSource("来自 <sourceLabel>")` annotation and `PendingRoundtripReply(pending_reply)`.
+     * 4. Persist-Before-Ack: call `dismissHandoff` ONLY after durable persistence succeeds.
+     * 5. Trigger normal B-side reply in foreground (background FCM delivery stays persisted and
+     *    auto-replies the moment the app resumes).
+     */
+    private suspend fun ingestRoundtripHandoffLocked(
+        requestedConversationId: Uuid,
+        entry: CrossDeviceHandoffEntry,
+    ): Boolean {
+        val item = entry.item
+        val key = item.roundtripKey()
+        val now = nowMs()
+        val existing = withContext(Dispatchers.IO) {
+            CrossDeviceRoundtripReplyStore.get(context, key, now)
+        }
+        if (existing != null) {
+            val dismissed = macGatewayRepository.dismissHandoff(entry)
+            when (existing.state) {
+                RoundtripReplyState.PENDING_REPLY -> {
+                    if (macGatewayRepository.foregroundState.value) {
+                        Uuid.parseOrNull(existing.conversationId)?.let { convId ->
+                            bindAndTriggerRoundtripReply(convId, existing.roundtripId)
+                        }
+                    }
+                }
+                RoundtripReplyState.PENDING_RETURN -> {
+                    if (!existing.isExpiredAt(now)) {
+                        launchDeliverReturnResult(existing)
+                    }
+                }
+            }
+            return dismissed
+        }
+
+        if (!macGatewayRepository.prepareHandoffContinuation(entry)) return false
+
+        val sourceSlot = macGatewayRepository.slot(entry.slotRole)
+        val localAttachments = downloadHandoffAttachmentsBestEffort(
+            attachments = item.resolvedMessages().flatMap { it.attachments }.distinctBy { it.relayId },
+            destination = requestedConversationId,
+            slot = sourceSlot,
+            generation = entry.connectionGeneration,
+        )
+
+        val acceptedAt = nowMs()
+        val sourceLabel = item.sourceLabel()
+        val incomingText = extractIncomingRoundtripMessageText(item)
+
+        // Spec §4.4: only attach collapsible background context row & continuity record when
+        // the sender explicitly passed includeContext=true (continuity != null).
+        if (item.continuity != null) {
+            val sourceCard = CrossDeviceInboxCardProjector.continuedHandoffSourceCard(
+                entry = entry,
+                localAttachments = localAttachments,
+                nowMs = acceptedAt,
+            )
+            conversationStore.upsertCrossDeviceCard(requestedConversationId, sourceCard)
+            withContext(Dispatchers.IO) {
+                CrossDeviceContinuityStore.recordForConversation(
+                    context = context,
+                    conversationId = requestedConversationId.toString(),
+                    record = CrossDeviceContinuityRecord.fromHandoff(item, localAttachments, acceptedAt).copy(
+                        autoGreeted = true,
+                        autoGreetAttempted = true,
+                    ),
+                )
+            }
+        }
+
+        val messageId = roundtripIncomingMessageId(key)
+        val attachmentParts = localAttachments.mapNotNull(::toMessageAttachmentPart)
+        val parts = buildList {
+            if (incomingText.isNotBlank()) add(UIMessagePart.Text(incomingText))
+            addAll(attachmentParts)
+        }.ifEmpty { listOf(UIMessagePart.Text("收到来自${sourceLabel}的消息")) }
+
+        val userNode = UIMessage(
+            id = messageId,
+            role = MessageRole.USER,
+            parts = parts,
+            annotations = listOf(UIMessageAnnotation.DialogueHostSource("来自 $sourceLabel")),
+        ).toMessageNode()
+
+        val appendOutcome = conversationStore.appendDialogueNode(
+            conversationId = requestedConversationId,
+            node = userNode,
+            titleHint = incomingText.take(48),
+        )
+        if (appendOutcome == DialogueNodeAppendResult.Rejected) {
+            return false
+        }
+
+        val pendingRecord = PendingRoundtripReply(
+            roundtripId = key,
+            handoffId = item.id,
+            conversationId = requestedConversationId.toString(),
+            anchorMessageId = userNode.id.toString(),
+            sourceDeviceId = item.sourceDeviceId,
+            sourceDeviceName = sourceLabel,
+            sourceConversationId = item.sourceConversationId ?: item.conversationId.orEmpty(),
+            endpointRole = entry.slotRole.name.lowercase(),
+            pairingDeviceId = sourceSlot.state.value.connection?.deviceId.orEmpty(),
+            state = RoundtripReplyState.PENDING_REPLY,
+            createdAtMs = acceptedAt,
+            expiresAtMs = item.expiresAtMs.takeIf { it > 0L }
+                ?: (acceptedAt + CrossDeviceWave2Contract.HANDOFF_TTL_SECONDS * 1_000L),
+            updatedAtMs = acceptedAt,
+        )
+        val stored = withContext(Dispatchers.IO) {
+            CrossDeviceRoundtripReplyStore.putIfAbsent(context, pendingRecord, acceptedAt) ||
+                CrossDeviceRoundtripReplyStore.get(context, key, acceptedAt) != null
+        }
+        if (!stored) return false
+
+        // Persist-Before-Ack (§4.2 step 4): acknowledge cloud only after both timeline message and
+        // durable PendingRoundtripReply record are committed.
+        val dismissed = macGatewayRepository.dismissHandoff(entry)
+        if (macGatewayRepository.foregroundState.value) {
+            bindAndTriggerRoundtripReply(requestedConversationId, key)
+        }
+        return dismissed
+    }
+
+    /**
+     * Uploads a persisted `PENDING_RETURN` reply back to the originating device via
+     * `POST /v2/handoff(kind="return_result", autoReturn=false)` with exponential backoff retries.
+     */
+    internal suspend fun deliverReturnResult(record: PendingRoundtripReply): Boolean {
+        val key = record.roundtripId
+        if (!inFlightReturns.add(key)) return false
+        try {
+            val latest = withContext(Dispatchers.IO) {
+                CrossDeviceRoundtripReplyStore.get(context, key, nowMs())
+            } ?: return false
+            if (latest.state != RoundtripReplyState.PENDING_RETURN) return false
+            if (latest.sourceDeviceId.isBlank() || latest.sourceConversationId.isBlank()) {
+                withContext(Dispatchers.IO) {
+                    CrossDeviceRoundtripReplyStore.markFailed(context, key, nowMs = nowMs())
+                }
+                return false
+            }
+
+            val slotRole = GatewayEndpointRole.entries.firstOrNull {
+                it.name.equals(latest.endpointRole, ignoreCase = true)
+            } ?: GatewayEndpointRole.CLOUD
+            val slot = macGatewayRepository.slot(slotRole)
+            val generation = slot.connectionGeneration.value
+            val uploadedAttachments = uploadReturnAttachmentsBestEffort(
+                paths = latest.replyAttachmentPaths,
+                targetDeviceId = latest.sourceDeviceId,
+                slot = slot,
+                generation = generation,
+            )
+            val request = buildReturnResultRequest(
+                record = latest,
+                sourceDeviceName = localDeviceNameProvider(),
+                attachments = uploadedAttachments,
+            )
+
+            val maxAttempts = returnRetryDelaysMs.size + 1
+            for (attempt in 0 until maxAttempts) {
+                try {
+                    withContext(Dispatchers.IO) {
+                        CrossDeviceRoundtripReplyStore.recordReturnAttempt(context, key, nowMs())
+                    }
+                    slot.createHandoff(request, expectedGeneration = generation)
+                    withContext(Dispatchers.IO) {
+                        if (latest.isFailureNotice) {
+                            CrossDeviceRoundtripReplyStore.markFailed(context, key, nowMs = nowMs())
+                        } else {
+                            CrossDeviceRoundtripReplyStore.markReturned(context, key, nowMs = nowMs())
+                        }
+                    }
+                    return true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    val permanent = error is MacGatewayException.Unauthorized ||
+                        error is MacGatewayException.NotFound ||
+                        (error is MacGatewayException.Server && error.statusCode in 400..499 && error.statusCode != 429)
+                    if (permanent) {
+                        withContext(Dispatchers.IO) {
+                            CrossDeviceRoundtripReplyStore.markFailed(context, key, nowMs = nowMs())
+                        }
+                        return false
+                    }
+                    if (attempt < returnRetryDelaysMs.size) {
+                        delay(returnRetryDelaysMs[attempt])
+                    }
+                }
+            }
+            if (latest.isExpiredAt(nowMs())) {
+                withContext(Dispatchers.IO) {
+                    CrossDeviceRoundtripReplyStore.markFailed(context, key, nowMs = nowMs())
+                }
+            }
+            return false
+        } finally {
+            inFlightReturns.remove(key)
+        }
+    }
+
+    private suspend fun uploadReturnAttachmentsBestEffort(
+        paths: List<String>,
+        targetDeviceId: String,
+        slot: MacGatewayRepository,
+        generation: Long,
+    ): List<HandoffAttachmentRef> {
+        if (paths.isEmpty()) return emptyList()
+        val uploaded = mutableListOf<HandoffAttachmentRef>()
+        for (raw in paths.distinct().take(4)) {
+            try {
+                val file = resolveReadableLocalFile(raw) ?: continue
+                if (!file.isFile || file.length() <= 0L || file.length() > RelayContract.MAX_DECODED_BYTES) continue
+                val bytes = withContext(Dispatchers.IO) { file.readBytes() }
+                if (bytes.size > RelayContract.MAX_DECODED_BYTES) continue
+                val ext = file.extension.lowercase()
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                    ?: guessMimeFromExtension(ext)
+                val kind = if (mime.startsWith("image/", ignoreCase = true)) {
+                    RelayContract.KIND_IMAGE
+                } else {
+                    RelayContract.KIND_FILE
+                }
+                val relay = slot.createRelayItem(
+                    RelayItemCreateRequest(
+                        kind = kind,
+                        targetDeviceId = targetDeviceId,
+                        mimeType = mime,
+                        filename = file.name,
+                        dataBase64 = Base64.getEncoder().encodeToString(bytes),
+                        ttlSeconds = CrossDeviceWave2Contract.HANDOFF_TTL_SECONDS,
+                    ),
+                    expectedGeneration = generation,
+                )
+                uploaded += HandoffAttachmentRef(
+                    relayId = relay.id,
+                    mimeType = relay.mimeType.ifBlank { mime },
+                    name = file.name,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Skipping return attachment upload (${error.javaClass.simpleName})")
+            }
+        }
+        return uploaded
+    }
+
+    private fun resolveReadableLocalFile(raw: String): File? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        return when {
+            trimmed.startsWith("file://", ignoreCase = true) -> runCatching {
+                Uri.parse(trimmed).path?.let(::File)
+            }.getOrNull()
+            trimmed.startsWith("/") -> File(trimmed)
+            else -> null
+        }
     }
 
     private fun triggerOpeningInForeground(conversationId: Uuid, continuityId: String, sourceLabel: String) {
@@ -290,7 +631,10 @@ class CrossDeviceHandoffCoordinator(
         val item = entry.item
         val sourceSlot = macGatewayRepository.slot(entry.slotRole)
         val destinationId = item.returnDestination(sourceSlot.state.value.connection?.deviceId) ?: return@withLock false
-        if (!conversationStore.existsConversation(destinationId)) return@withLock false
+        if (!conversationStore.existsConversation(destinationId)) {
+            // Spec §4.2: if the origin conversation was deleted, discard safely and ACK.
+            return@withLock macGatewayRepository.dismissHandoff(entry)
+        }
 
         val localAttachments = downloadHandoffAttachmentsBestEffort(
             attachments = item.resolvedMessages().flatMap { it.attachments }.distinctBy { it.relayId },
@@ -302,9 +646,10 @@ class CrossDeviceHandoffCoordinator(
         val sourceLabel = item.sourceLabel()
         val body = buildReturnResultBody(item, sourceLabel)
 
-        val messageId = Uuid.parse(
-            UUID.nameUUIDFromBytes("handoff-return:${item.id}".toByteArray(Charsets.UTF_8)).toString(),
-        )
+        // Spec §4.2: deduplicate by roundtripId (fallback item.id) so B-side network retries never
+        // produce duplicate assistant replies on A.
+        val returnKey = item.roundtripKey()
+        val messageId = returnResultMessageId(returnKey)
         val parts = buildList {
             if (body.isNotBlank()) add(UIMessagePart.Text(body))
             addAll(attachmentParts)
@@ -377,6 +722,75 @@ class CrossDeviceHandoffCoordinator(
 
     companion object {
         private const val TAG = "CrossDeviceHandoff"
+        internal val DEFAULT_RETURN_RETRY_DELAYS_MS: List<Long> = listOf(2_000L, 6_000L, 15_000L)
+
+        internal fun roundtripIncomingMessageId(roundtripKey: String): Uuid =
+            Uuid.parse(UUID.nameUUIDFromBytes("roundtrip-in:$roundtripKey".toByteArray(Charsets.UTF_8)).toString())
+
+        internal fun returnResultMessageId(returnKey: String): Uuid =
+            Uuid.parse(UUID.nameUUIDFromBytes("handoff-return:$returnKey".toByteArray(Charsets.UTF_8)).toString())
+
+        internal fun extractIncomingRoundtripMessageText(item: ConversationHandoffItem): String =
+            item.resolvedMessages()
+                .lastOrNull { it.role.equals("user", ignoreCase = true) && it.text.isNotBlank() }
+                ?.text
+                ?.trim()
+                ?: item.pendingTask?.trim()?.takeIf { it.isNotEmpty() }
+                ?: item.summary.trim()
+
+        internal fun buildReturnResultRequest(
+            record: PendingRoundtripReply,
+            sourceDeviceName: String,
+            attachments: List<HandoffAttachmentRef> = emptyList(),
+        ): ConversationHandoffCreateRequest {
+            val deviceName = sourceDeviceName.trim().ifEmpty { "Android" }
+            val text = record.replyText?.trim().orEmpty()
+            val chunkSize = CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGE_CHARS
+            val chunks = if (text.isEmpty()) {
+                if (attachments.isNotEmpty()) {
+                    listOf(HandoffMessageItem(role = "assistant", text = "", attachments = attachments))
+                } else {
+                    listOf(HandoffMessageItem(role = "assistant", text = "${deviceName}已回复"))
+                }
+            } else {
+                text.chunked(chunkSize).mapIndexed { index, chunk ->
+                    HandoffMessageItem(
+                        role = "assistant",
+                        text = chunk,
+                        attachments = if (index == 0) attachments else emptyList(),
+                    )
+                }
+            }
+            val summary = text.ifBlank { "${deviceName}已回复" }
+                .take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS)
+            return ConversationHandoffCreateRequest(
+                kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+                roundtripId = record.roundtripId,
+                autoReturn = false,
+                conversationId = record.conversationId,
+                sourceConversationId = record.conversationId,
+                targetConversationId = record.sourceConversationId,
+                sourceDeviceName = deviceName,
+                host = CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL,
+                title = "回复",
+                summary = summary,
+                messages = chunks,
+                targetDeviceId = record.sourceDeviceId,
+            )
+        }
+
+        private fun guessMimeFromExtension(ext: String): String = when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "pdf" -> "application/pdf"
+            "mp4" -> "video/mp4"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "txt", "md" -> "text/plain"
+            else -> "application/octet-stream"
+        }
 
         internal fun buildReturnResultBody(item: ConversationHandoffItem, sourceLabel: String): String {
             val msgs = item.resolvedMessages()

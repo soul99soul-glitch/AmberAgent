@@ -76,4 +76,6 @@ class GenerationRoundRequest(
     val budgetOwnerId: String? = runId,
     /** Ephemeral provider-only user prompt (never written into conversation storage). */
     val transientInternalUserPrompt: String? = null,
+    /** Optional per-turn dynamic system instruction (never persisted). */
+    val extraSystemPrompt: String? = null,
 )

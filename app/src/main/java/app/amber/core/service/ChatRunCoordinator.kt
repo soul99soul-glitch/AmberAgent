@@ -1,6 +1,7 @@
 package app.amber.core.service
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import app.amber.agent.AppScope
 import app.amber.agent.BuildConfig
@@ -12,7 +13,10 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.finishPendingTools
 import app.amber.ai.ui.finishReasoning
 import app.amber.ai.ui.isEmptyInputMessage
+import app.amber.ai.ui.isEphemeralInterjectionMessage
+import app.amber.ai.ui.isVoiceCallSummary
 import app.amber.ai.ui.ToolApprovalState
+import app.amber.core.ai.stripAssistantBubbleSplitMarkers
 import app.amber.core.agent.runtime.AgentRunHandle
 import app.amber.core.automation.ScreenCaptureManager
 import app.amber.core.ai.mcp.McpManager
@@ -30,6 +34,12 @@ import app.amber.core.sync.core.SyncRestoreWriteEpoch
 import app.amber.core.sync.core.SyncRestoreWriteGate
 import app.amber.core.utils.ChatSendTransitionTracker
 import app.amber.feature.macgateway.CrossDeviceContinuityStore
+import app.amber.feature.macgateway.CrossDeviceRoundtripReplyStore
+import app.amber.feature.macgateway.PendingRoundtripReply
+import app.amber.feature.macgateway.RoundtripReplyState
+import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
+import app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE
+import app.amber.feature.tools.TOOL_SEND_TO_DEVICE
 import app.amber.feature.runtime.NotificationApprovalCheck
 import app.amber.feature.runtime.NotificationApprovalTokenRegistry
 import app.amber.feature.runtime.PauseReason
@@ -86,6 +96,87 @@ internal fun buildHandoffAutoGreetPrompt(sourceDeviceName: String): String {
     return "[internal:handoff_open] 用户刚把这段对话从 $device 接力到这里。请结合 <cross-device-continuity> 中的背景，用你平时的人设和语气简短自然地接一句话（2–4 句）：说明你已经知道刚才聊到哪里，并给出清晰的下一步建议或待确认项，等用户确认后再动手。不要调用任何工具，也不要出现「已接收接力」「已载入上下文」等系统提示语。"
 }
 
+/**
+ * Frozen single-turn dynamic system instruction for B-side cross-device roundtrip replies
+ * (Spec 2026-12-06 §4.1). Retains all local tools while physically excluding `send_to_device`.
+ */
+internal fun buildCrossDeviceRoundtripSystemPrompt(sourceDeviceName: String): String {
+    val device = sourceDeviceName.trim().ifEmpty { "另一台设备" }
+    return "[internal:cross_device_roundtrip] 本条用户消息由用户从「$device」跨端发来。请正常思考、按需使用本机工具并给出最终答复；你的最终回复会由系统自动带回「$device」的原对话，本轮无需也不应手动发回。"
+}
+
+internal val ROUNDTRIP_EXCLUDED_TOOL_NAMES: Set<String> = setOf(
+    TOOL_SEND_TO_DEVICE,
+    TOOL_HANDOFF_TO_DEVICE,
+    TOOL_RELAY_SEND_TO_DEVICE,
+)
+
+internal data class ExtractedRoundtripReply(
+    val text: String,
+    val attachmentPaths: List<String>,
+)
+
+/**
+ * Extracts the final visible assistant prose and non-process attachment paths produced after
+ * [anchorMessageId] (up to the next user message, if any) for automatic cross-device `return_result`.
+ */
+internal fun extractRoundtripReplyOutput(
+    nodes: List<MessageNode>,
+    anchorMessageId: String,
+): ExtractedRoundtripReply {
+    val anchorIdx = nodes.indexOfLast { node ->
+        node.id.toString() == anchorMessageId || node.currentMessage.id.toString() == anchorMessageId
+    }
+    val slice = if (anchorIdx >= 0) {
+        nodes.drop(anchorIdx + 1).takeWhile { it.currentMessage.role != MessageRole.USER }
+    } else {
+        nodes.takeLastWhile { it.currentMessage.role != MessageRole.USER }
+    }
+    val assistantMessages = slice
+        .map { it.currentMessage }
+        .filter { msg ->
+            msg.role == MessageRole.ASSISTANT &&
+                !msg.isEphemeralInterjectionMessage &&
+                !msg.isVoiceCallSummary
+        }
+    val textBlocks = mutableListOf<String>()
+    val attachments = LinkedHashSet<String>()
+    for (msg in assistantMessages) {
+        val visibleText = msg.parts
+            .filterIsInstance<UIMessagePart.Text>()
+            .map { stripAssistantBubbleSplitMarkers(it.text).trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n\n")
+        if (visibleText.isNotEmpty()) {
+            textBlocks += visibleText
+        }
+        // Only collect direct non-process assistant attachments (never tool-internal screenshots).
+        for (part in msg.parts) {
+            val url = when (part) {
+                is UIMessagePart.Image -> part.url
+                is UIMessagePart.Document -> part.url
+                is UIMessagePart.Video -> part.url
+                is UIMessagePart.Audio -> part.url
+                else -> null
+            }?.trim()?.takeIf { it.isNotEmpty() }
+            if (url != null && attachments.size < 4) {
+                attachments += url
+            }
+        }
+    }
+    return ExtractedRoundtripReply(
+        text = textBlocks.joinToString("\n\n").trim(),
+        attachmentPaths = attachments.toList(),
+    )
+}
+
+internal data class KernelTurnOutcome(
+    val status: app.amber.core.agent.runtime.RunStatus? = null,
+    val paused: Boolean = false,
+    val noModelConfigured: Boolean = false,
+    val errorMessage: String? = null,
+)
+
 /** Owns admitted chat dispatches and their stop/resume commands, independently of UI entry points. */
 class ChatRunCoordinator(
     private val context: Context,
@@ -118,9 +209,11 @@ class ChatRunCoordinator(
     private val agentSoulStore: app.amber.feature.prompts.AgentSoulStore? = null,
 ) {
     internal var localScreenTasks: LocalAsyncTaskCoordinator? = null
+    internal var onRoundtripReplyReadyToReturn: ((PendingRoundtripReply) -> Unit)? = null
     private val autoGreetLock = Any()
     private val pendingAutoGreets = mutableMapOf<Uuid, HandoffAutoGreetRequest>()
     private val activeAutoGreets = mutableMapOf<Uuid, String>()
+    private val pendingRoundtrips = mutableMapOf<Uuid, ArrayDeque<String>>()
     private val _generationDoneFlow = MutableSharedFlow<Uuid>(extraBufferCapacity = 16)
     val generationDoneFlow: SharedFlow<Uuid> = _generationDoneFlow.asSharedFlow()
     private val restoreWriteGateRegistration: AutoCloseable?
@@ -292,7 +385,62 @@ class ChatRunCoordinator(
         return true
     }
 
+    /**
+     * Triggers a normal B-side reply turn for an ingested cross-device roundtrip message
+     * (Spec 2026-12-06 §4.2, §5.4). Retains local tools (only hard-excluding `send_to_device`),
+     * queues behind busy turns without dropping when the user sends a message, and auto-returns
+     * the terminal reply to the originating device.
+     */
+    fun triggerCrossDeviceRoundtripReply(
+        conversationId: Uuid,
+        roundtripId: String,
+    ): Boolean {
+        val key = roundtripId.trim()
+        if (key.isEmpty()) return false
+        val record = CrossDeviceRoundtripReplyStore.get(context, key) ?: return false
+        if (record.state != RoundtripReplyState.PENDING_REPLY || record.conversationId != conversationId.toString()) {
+            return false
+        }
+        val session = getOrCreateSession(conversationId)
+        val hasBusyWork = session.isGenerating ||
+            session.pendingUserMessages.value.isNotEmpty() ||
+            localScreenTasks?.hasActiveOrQueuedTasks(conversationId) == true
+        if (hasBusyWork) {
+            enqueuePendingRoundtrip(conversationId, key)
+            return true
+        }
+        val launched = launchViaKernel(
+            conversationId = conversationId,
+            crossDeviceRoundtripId = key,
+        )
+        if (launched == null) {
+            enqueuePendingRoundtrip(conversationId, key)
+        }
+        return true
+    }
+
+    private fun enqueuePendingRoundtrip(conversationId: Uuid, roundtripId: String) {
+        synchronized(autoGreetLock) {
+            val queue = pendingRoundtrips.getOrPut(conversationId) { ArrayDeque() }
+            if (roundtripId !in queue) {
+                queue.addLast(roundtripId)
+            }
+        }
+    }
+
+    private fun dequeuePendingRoundtrip(conversationId: Uuid): String? =
+        synchronized(autoGreetLock) {
+            val queue = pendingRoundtrips[conversationId] ?: return null
+            val next = queue.removeFirstOrNull()
+            if (queue.isEmpty()) pendingRoundtrips.remove(conversationId)
+            next
+        }
+
     internal fun drainPendingAutoGreetIfIdle(conversationId: Uuid) {
+        val queuedRoundtrip = dequeuePendingRoundtrip(conversationId)
+        if (queuedRoundtrip != null && triggerCrossDeviceRoundtripReply(conversationId, queuedRoundtrip)) {
+            return
+        }
         val queued = synchronized(autoGreetLock) { pendingAutoGreets.remove(conversationId) } ?: return
         val session = getOrCreateSession(conversationId)
         if (session.pendingUserMessages.value.isNotEmpty()) {
@@ -456,6 +604,7 @@ class ChatRunCoordinator(
         firstMessage: PendingUserMessage? = null,
         resumeWithoutNewMessage: Boolean = false,
         handoffAutoGreet: HandoffAutoGreetRequest? = null,
+        crossDeviceRoundtripId: String? = null,
         messageRange: ClosedRange<Int>? = null,
         expectedPausedRunId: app.amber.core.agent.runtime.AgentRunId? = null,
         expectedRestoreEpoch: Long? = restoreWriteGate?.currentEpoch(),
@@ -491,6 +640,7 @@ class ChatRunCoordinator(
                 firstMessage = firstMessage,
                 resumeFirst = resumeWithoutNewMessage,
                 handoffAutoGreet = handoffAutoGreet,
+                crossDeviceRoundtripId = crossDeviceRoundtripId,
                 messageRange = messageRange,
                 expectedPausedRunId = expectedPausedRunId,
                 firstRunLaunch = firstRunLaunch,
@@ -519,24 +669,36 @@ class ChatRunCoordinator(
         firstMessage: PendingUserMessage? = null,
         resumeFirst: Boolean = false,
         handoffAutoGreet: HandoffAutoGreetRequest? = null,
+        crossDeviceRoundtripId: String? = null,
         messageRange: ClosedRange<Int>? = null,
         expectedPausedRunId: app.amber.core.agent.runtime.AgentRunId? = null,
         firstRunLaunch: CompletableDeferred<AgentRunHandle>? = null,
     ) {
         var pendingResume = resumeFirst
+        var pendingRoundtripId = crossDeviceRoundtripId
         var pendingGreet = handoffAutoGreet
         var pendingRange = messageRange
-        var nextMessage = if (resumeFirst || pendingGreet != null) {
+        var nextMessage = if (resumeFirst || pendingRoundtripId != null || pendingGreet != null) {
             null
         } else {
             firstMessage ?: pendingMessageQueue.dequeueNextPendingUserMessageDurably(conversationId)
         }
         var pendingTaskLaunch = firstRunLaunch
-        while (pendingResume || pendingGreet != null || nextMessage != null) {
+        while (pendingResume || pendingRoundtripId != null || pendingGreet != null || nextMessage != null) {
             val taskLaunch = pendingTaskLaunch
             pendingTaskLaunch = null
             try {
-                if (pendingGreet != null) {
+                if (pendingRoundtripId != null) {
+                    val roundtripId = pendingRoundtripId
+                    pendingRoundtripId = null
+                    runCrossDeviceRoundtripTurn(
+                        conversationId = conversationId,
+                        session = session,
+                        runner = runner,
+                        roundtripId = roundtripId,
+                    )
+                    _generationDoneFlow.emit(conversationId)
+                } else if (pendingGreet != null) {
                     val greet = pendingGreet
                     pendingGreet = null
                     runHandoffAutoGreetTurn(
@@ -553,7 +715,13 @@ class ChatRunCoordinator(
                     val lastNode = conversationStore.getConversationFlow(conversationId).value
                         .messageNodes.lastOrNull()
                     if (lastNode != null) {
-                        dispatchKernelTurn(
+                        val activeRoundtrip = withContext(Dispatchers.IO) {
+                            CrossDeviceRoundtripReplyStore.findActiveReplyingForConversation(
+                                context,
+                                conversationId.toString(),
+                            )
+                        }
+                        val outcome = dispatchKernelTurn(
                             conversationId = conversationId,
                             session = session,
                             runner = runner,
@@ -562,7 +730,14 @@ class ChatRunCoordinator(
                             messageRange = range,
                             expectedPausedRunId = expectedPausedRunId,
                             taskLaunch = taskLaunch,
+                            excludedToolNames = if (activeRoundtrip != null) ROUNDTRIP_EXCLUDED_TOOL_NAMES else emptySet(),
+                            extraSystemPrompt = activeRoundtrip?.let { buildCrossDeviceRoundtripSystemPrompt(it.sourceDeviceName) },
                         )
+                        if (activeRoundtrip != null && !outcome.paused &&
+                            !conversationStore.getConversationFlow(conversationId).value.hasPendingOrUnexecutedTools()
+                        ) {
+                            settleRoundtripReplyAfterTurn(conversationId, activeRoundtrip, outcome)
+                        }
                     }
                     _generationDoneFlow.emit(conversationId)
                     // Settings-driven recovery owns only the paused run. It
@@ -627,17 +802,163 @@ class ChatRunCoordinator(
             }
             nextMessage = pendingMessageQueue.dequeueNextPendingUserMessageDurably(conversationId)
             if (nextMessage == null) {
-                val queuedGreet = synchronized(autoGreetLock) { pendingAutoGreets.remove(conversationId) }
-                if (queuedGreet != null &&
-                    CrossDeviceContinuityStore.tryAcquireAutoGreet(
-                        context = context,
-                        conversationId = conversationId.toString(),
-                        continuityId = queuedGreet.continuityId,
-                    )
-                ) {
-                    pendingGreet = queuedGreet
+                val queuedRoundtrip = dequeuePendingRoundtrip(conversationId)
+                if (queuedRoundtrip != null) {
+                    pendingRoundtripId = queuedRoundtrip
+                } else {
+                    val queuedGreet = synchronized(autoGreetLock) { pendingAutoGreets.remove(conversationId) }
+                    if (queuedGreet != null &&
+                        CrossDeviceContinuityStore.tryAcquireAutoGreet(
+                            context = context,
+                            conversationId = conversationId.toString(),
+                            continuityId = queuedGreet.continuityId,
+                        )
+                    ) {
+                        pendingGreet = queuedGreet
+                    }
                 }
             }
+        }
+    }
+
+    private suspend fun runCrossDeviceRoundtripTurn(
+        conversationId: Uuid,
+        session: ConversationSession,
+        runner: app.amber.core.agent.runtime.AgentRunner,
+        roundtripId: String,
+    ) {
+        val claimed = withContext(Dispatchers.IO) {
+            CrossDeviceRoundtripReplyStore.tryBeginReplying(context, roundtripId)
+        } ?: return
+        try {
+            conversationStore.ensureInitialized(conversationId)
+            val nodes = conversationStore.getConversationFlow(conversationId).value.messageNodes
+            val anchorNode = nodes.lastOrNull { node ->
+                node.id.toString() == claimed.anchorMessageId ||
+                    node.currentMessage.id.toString() == claimed.anchorMessageId
+            } ?: nodes.lastOrNull()
+            if (anchorNode == null) {
+                settleRoundtripReplyAfterTurn(
+                    conversationId = conversationId,
+                    record = claimed,
+                    outcome = KernelTurnOutcome(
+                        status = app.amber.core.agent.runtime.RunStatus.FAILED,
+                        errorMessage = "当前对话为空",
+                    ),
+                )
+                return
+            }
+            val incomingText = anchorNode.currentMessage.parts
+                .filterIsInstance<UIMessagePart.Text>()
+                .joinToString("\n") { it.text }
+                .trim()
+                .take(4000)
+            val outcome = dispatchKernelTurn(
+                conversationId = conversationId,
+                session = session,
+                runner = runner,
+                messageNodeId = anchorNode.id,
+                userMessageText = incomingText,
+                excludedToolNames = ROUNDTRIP_EXCLUDED_TOOL_NAMES,
+                extraSystemPrompt = buildCrossDeviceRoundtripSystemPrompt(claimed.sourceDeviceName),
+            )
+            // If paused waiting for tool approval in Cautious/Standard mode, stay in REPLYING;
+            // pendingResume settles and returns once the user resolves the approval.
+            val awaitingApproval = outcome.paused ||
+                conversationStore.getConversationFlow(conversationId).value.hasPendingOrUnexecutedTools()
+            if (!awaitingApproval) {
+                settleRoundtripReplyAfterTurn(conversationId, claimed, outcome)
+            }
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                settleRoundtripReplyAfterTurn(
+                    conversationId = conversationId,
+                    record = claimed,
+                    outcome = KernelTurnOutcome(
+                        status = app.amber.core.agent.runtime.RunStatus.CANCELLED,
+                    ),
+                )
+            }
+            throw cancelled
+        } catch (error: Exception) {
+            settleRoundtripReplyAfterTurn(
+                conversationId = conversationId,
+                record = claimed,
+                outcome = KernelTurnOutcome(
+                    status = app.amber.core.agent.runtime.RunStatus.FAILED,
+                    errorMessage = error.message,
+                ),
+            )
+        }
+    }
+
+    private suspend fun settleRoundtripReplyAfterTurn(
+        conversationId: Uuid,
+        record: PendingRoundtripReply,
+        outcome: KernelTurnOutcome,
+    ) {
+        val currentRecord = withContext(Dispatchers.IO) {
+            CrossDeviceRoundtripReplyStore.get(context, record.roundtripId)
+        } ?: return
+        if (currentRecord.state != RoundtripReplyState.REPLYING &&
+            currentRecord.state != RoundtripReplyState.PENDING_REPLY
+        ) {
+            return
+        }
+        val localDeviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
+        if (outcome.status == app.amber.core.agent.runtime.RunStatus.CANCELLED) {
+            val cancelNotice = "已在 $localDeviceName 取消这次回复。"
+            val pending = withContext(Dispatchers.IO) {
+                CrossDeviceRoundtripReplyStore.markPendingReturn(
+                    context = context,
+                    roundtripId = record.roundtripId,
+                    replyText = cancelNotice,
+                    isFailureNotice = true,
+                )
+            }
+            if (pending != null) {
+                onRoundtripReplyReadyToReturn?.invoke(pending)
+            }
+            return
+        }
+        val nodes = conversationStore.getConversationFlowOrNull(conversationId)?.value?.messageNodes.orEmpty()
+        val extracted = extractRoundtripReplyOutput(nodes, record.anchorMessageId)
+        val hasVisibleOutput = extracted.text.isNotBlank() || extracted.attachmentPaths.isNotEmpty()
+        val failed = outcome.noModelConfigured ||
+            outcome.status == app.amber.core.agent.runtime.RunStatus.FAILED ||
+            outcome.status == app.amber.core.agent.runtime.RunStatus.INTERRUPTED ||
+            !hasVisibleOutput
+        val pending = withContext(Dispatchers.IO) {
+            if (!failed) {
+                CrossDeviceRoundtripReplyStore.markPendingReturn(
+                    context = context,
+                    roundtripId = record.roundtripId,
+                    replyText = extracted.text,
+                    replyAttachmentPaths = extracted.attachmentPaths,
+                    isFailureNotice = false,
+                )
+            } else {
+                val reason = when {
+                    outcome.noModelConfigured -> "尚未配置对话模型"
+                    !outcome.errorMessage.isNullOrBlank() -> outcome.errorMessage
+                        .lineSequence()
+                        .firstOrNull { it.isNotBlank() }
+                        ?.trim()
+                        ?.take(60)
+                        ?.takeUnless { it.startsWith("{") || it.startsWith("[") }
+                        ?: "模型响应异常"
+                    else -> "未能生成有效回复"
+                }
+                CrossDeviceRoundtripReplyStore.markPendingReturn(
+                    context = context,
+                    roundtripId = record.roundtripId,
+                    replyText = "${localDeviceName}暂时没能完成回复（$reason），你可以稍后再试。",
+                    isFailureNotice = true,
+                )
+            }
+        }
+        if (pending != null) {
+            onRoundtripReplyReadyToReturn?.invoke(pending)
         }
     }
 
@@ -709,18 +1030,24 @@ class ChatRunCoordinator(
         taskLaunch: CompletableDeferred<AgentRunHandle>? = null,
         transientInternalUserPrompt: String? = null,
         disableTools: Boolean = false,
-    ) {
+        excludedToolNames: Set<String> = emptySet(),
+        extraSystemPrompt: String? = null,
+    ): KernelTurnOutcome {
         try {
             coldStartRecoveryGate?.awaitReady()
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             errorStore.addError(error, conversationId, title = "Runtime recovery failed")
-            return
+            return KernelTurnOutcome(
+                status = app.amber.core.agent.runtime.RunStatus.FAILED,
+                errorMessage = error.message,
+            )
         }
         val settings = settingsStore.settingsFlow.first()
         // Legacy parity: a turn with no chat model configured ends silently.
-        val model = settings.getCurrentChatModel() ?: return
+        val model = settings.getCurrentChatModel()
+            ?: return KernelTurnOutcome(noModelConfigured = true)
 
         val input = app.amber.feature.chat.api.ChatTurnInput(
             conversationId = app.amber.core.agent.runtime.ConversationId(conversationId.toString()),
@@ -733,6 +1060,8 @@ class ChatRunCoordinator(
             maxToolIterations = if (disableTools) 1 else 256,
             transientInternalUserPrompt = transientInternalUserPrompt,
             disableTools = disableTools,
+            excludedToolNames = excludedToolNames,
+            extraSystemPrompt = extraSystemPrompt,
         )
         // P1-03 parity with the legacy loop: a paused run (approval /
         // resumable) is resumed under the SAME runId so the ledger,
@@ -749,7 +1078,7 @@ class ChatRunCoordinator(
             expectedPausedRunId != null &&
             !isExpectedWaitingUserRun(activeTerminal, conversationId, expectedPausedRunId)
         ) {
-            return
+            return KernelTurnOutcome()
         }
         val resumeRunId = activeTerminal
             ?.let { app.amber.core.agent.runtime.AgentRunId(it.runId) }
@@ -760,7 +1089,10 @@ class ChatRunCoordinator(
                 conversationId,
                 title = context.getString(R.string.error_title_regenerate_message),
             )
-            return
+            return KernelTurnOutcome(
+                status = app.amber.core.agent.runtime.RunStatus.FAILED,
+                errorMessage = context.getString(R.string.chat_error_switch_provider_to_resume),
+            )
         }
         var activeRunId: app.amber.core.agent.runtime.AgentRunId? = null
         var launchedRunId: app.amber.core.agent.runtime.AgentRunId? = null
@@ -775,10 +1107,11 @@ class ChatRunCoordinator(
                     current
                 }
             }
-            if (activeKernelRuns.value[conversationId] != expectedPausedRunId) return
+            if (activeKernelRuns.value[conversationId] != expectedPausedRunId) return KernelTurnOutcome()
             activeRunId = expectedPausedRunId
         }
         var pauseRecorded = false
+        var turnOutcome = KernelTurnOutcome()
         try {
             // Stop can win while policy/model preflight is running. Recheck
             // the durable owner immediately before launch; fixed requested
@@ -791,7 +1124,7 @@ class ChatRunCoordinator(
                     expectedPausedRunId,
                 )
             ) {
-                return
+                return KernelTurnOutcome()
             }
             val perfEnabled = BuildConfig.DEBUG && runCatching { Log.isLoggable("AmberChatPerf", Log.DEBUG) }.getOrDefault(false)
             val prepareStartedAt = if (perfEnabled) System.nanoTime() else 0L
@@ -807,7 +1140,7 @@ class ChatRunCoordinator(
                     expectedPausedRunId,
                 )
             ) {
-                return
+                return KernelTurnOutcome()
             }
             // Validate the caller's epoch and capture the runner's launch epoch
             // in one short gate section; a restore cannot slip between them.
@@ -829,12 +1162,15 @@ class ChatRunCoordinator(
             }.getOrElse { e ->
                 taskLaunch?.completeExceptionally(e)
                 errorStore.addError(e, conversationId, title = "Kernel dispatch failed")
-                return
+                return KernelTurnOutcome(
+                    status = app.amber.core.agent.runtime.RunStatus.FAILED,
+                    errorMessage = e.message,
+                )
             }
             launchedRunId = handle.runId
             if (expectedPausedRunId != null && handle.runId != expectedPausedRunId) {
                 runner.cancel(handle.runId)
-                return
+                return KernelTurnOutcome()
             }
             if (activeRunId == null) {
                 activeKernelRuns.update { it + (conversationId to handle.runId) }
@@ -851,8 +1187,14 @@ class ChatRunCoordinator(
             if (endedSnapshot.status.isPause) {
                 pauseRecorded = true
                 pausedForUserConversations.update { it + conversationId }
+                turnOutcome = KernelTurnOutcome(status = endedSnapshot.status, paused = true)
             } else {
                 _lastRunOutcomes.update { it + (conversationId to endedSnapshot.status) }
+                turnOutcome = KernelTurnOutcome(
+                    status = endedSnapshot.status,
+                    paused = false,
+                    errorMessage = endedSnapshot.error?.message,
+                )
             }
         } catch (cancelled: CancellationException) {
             activeRunId?.let(runner::cancel)
@@ -876,6 +1218,7 @@ class ChatRunCoordinator(
                 )
             }
         }
+        return turnOutcome
     }
 
     /** Reset suggestions and warn about unavailable tools before runner launch. */
@@ -1424,6 +1767,16 @@ class ChatRunCoordinator(
         }
         if (stoppedGreetId != null) {
             CrossDeviceContinuityStore.markAutoGreeted(context, conversationId.toString(), stoppedGreetId)
+        }
+        val activeRoundtrip = withContext(Dispatchers.IO) {
+            CrossDeviceRoundtripReplyStore.findActiveReplyingForConversation(context, conversationId.toString())
+        }
+        if (activeRoundtrip != null) {
+            settleRoundtripReplyAfterTurn(
+                conversationId = conversationId,
+                record = activeRoundtrip,
+                outcome = KernelTurnOutcome(status = app.amber.core.agent.runtime.RunStatus.CANCELLED),
+            )
         }
         val activeRun = activeKernelRuns.value[conversationId]
         if (runId != null && activeRun != null && activeRun.value != runId) return

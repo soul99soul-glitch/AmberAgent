@@ -1022,20 +1022,22 @@ class CrossDevicePhase2Test {
         assertEquals("8000", videoCard.payload["durationMs"]?.jsonPrimitive?.content)
         assertEquals(listOf("file:///tmp/vd-poster.jpg"), CrossDeviceCardContextTransformer.extractImageRefs(videoCard))
 
-        // §1: handoff_to_device(kind="return_result") auto-resolves origin device & conversation
-        val retParts = kotlinx.coroutines.withContext(
-            CrossDeviceOutboundAuthorization.forUserHandoff(
+        // §1: handoff_to_device is removed from LLM tools (replaced by send_to_device); direct sendHandoff(kind="return_result") still auto-resolves origin device & conversation
+        assertFalse(TOOL_HANDOFF_TO_DEVICE in toolMap)
+        assertTrue(app.amber.feature.tools.TOOL_SEND_TO_DEVICE in toolMap)
+        val retParts = tools.sendHandoff(
+            conversation = app.amber.core.model.Conversation.ofId(convId),
+            deviceId = null,
+            targetDeviceName = "MacBook Pro",
+            pendingTask = "已完成本次整理",
+            kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+            authorization = CrossDeviceOutboundAuthorization.forUserHandoff(
                 conversationId = convId.toString(),
                 targetDeviceId = "dev-mac",
                 kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
                 targetConversationId = "orig-conv-1",
             ),
-        ) {
-            toolMap[TOOL_HANDOFF_TO_DEVICE]!!.execute(buildJsonObject {
-                put("kind", "return_result")
-                put("pendingTask", "已完成本次整理")
-            })
-        }
+        )
         assertTrue(retParts.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
         val retText = retParts.filterIsInstance<UIMessagePart.Text>().single().text
         assertTrue(retText.contains("\"handoffId\""))

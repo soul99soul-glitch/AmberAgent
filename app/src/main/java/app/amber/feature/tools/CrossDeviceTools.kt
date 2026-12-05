@@ -81,14 +81,17 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 const val TOOL_DEVICE_LIST = "device_list"
+const val TOOL_SEND_TO_DEVICE = "send_to_device"
 const val TOOL_DEVICE_CALL = "device_call"
 const val TOOL_DEVICE_SCREEN_SNAPSHOT = "device_screen_snapshot"
 const val TOOL_DEVICE_SCREEN_RECORD = "device_screen_record"
 const val TOOL_DEVICE_SEND_FILE = "device_send_file"
+/** Legacy tool name kept only for historical message rendering compatibility (removed from LLM tools in Spec 2026-12-06 §2). */
 const val TOOL_HANDOFF_TO_DEVICE = "handoff_to_device"
 const val TOOL_DELEGATE_TO = "delegate_to"
 
 enum class CrossDeviceOutboundAction {
+    SEND_TO_DEVICE,
     HANDOFF_CONTINUE,
     HANDOFF_RETURN_RESULT,
     DELEGATE,
@@ -96,6 +99,7 @@ enum class CrossDeviceOutboundAction {
 }
 
 enum class CrossDeviceOutboundScope {
+    CROSS_DEVICE_SEND,
     CONVERSATION_HISTORY_AND_ATTACHMENTS,
     RETURN_RESULT_TO_ORIGIN,
     DELEGATE_TASK_BODY,
@@ -122,6 +126,11 @@ data class CrossDeviceOutboundAuthorization(
         if (action != expectedAction || scope != expectedScope) return false
         val source = expectedConversationId?.trim()
         if (source.isNullOrEmpty() || conversationId != source) return false
+        if (action == CrossDeviceOutboundAction.SEND_TO_DEVICE) {
+            // When deviceId was omitted by the caller (single paired peer), target is null and binds
+            // to the single resolved paired device for this conversation.
+            return !expectedTarget.isNullOrBlank() && (target == null || target == expectedTarget)
+        }
         if (action == CrossDeviceOutboundAction.HANDOFF_RETURN_RESULT) {
             // Omitted return arguments mean the persisted origin of this specific conversation.
             return !expectedTarget.isNullOrBlank() && !expectedTargetConversationId.isNullOrBlank() &&
@@ -132,6 +141,16 @@ data class CrossDeviceOutboundAuthorization(
     }
 
     companion object Key : CoroutineContext.Key<CrossDeviceOutboundAuthorization> {
+        fun forSendToDevice(
+            conversationId: String?,
+            targetDeviceId: String? = null,
+        ): CrossDeviceOutboundAuthorization = CrossDeviceOutboundAuthorization(
+            action = CrossDeviceOutboundAction.SEND_TO_DEVICE,
+            conversationId = conversationId?.trim()?.takeIf { it.isNotEmpty() },
+            target = targetDeviceId?.trim()?.takeIf { it.isNotEmpty() },
+            scope = CrossDeviceOutboundScope.CROSS_DEVICE_SEND,
+        )
+
         fun forUserHandoff(
             conversationId: String?,
             targetDeviceId: String?,
@@ -176,6 +195,13 @@ internal fun buildCrossDeviceOutboundAuthorization(
     if (conversationId.isNullOrBlank()) return null
     val obj = args as? JsonObject ?: return null
     return when (toolName) {
+        TOOL_SEND_TO_DEVICE -> {
+            if (obj.optPrimitive("message") == null) return null
+            CrossDeviceOutboundAuthorization.forSendToDevice(
+                conversationId = conversationId,
+                targetDeviceId = obj.optPrimitive("deviceId"),
+            )
+        }
         TOOL_DEVICE_CALL -> {
             if (obj.optPrimitive("tool") != "mac_run_task") return null
             val deviceId = obj.optPrimitive("deviceId") ?: return null
@@ -196,7 +222,7 @@ internal fun buildCrossDeviceOutboundAuthorization(
         }
         TOOL_DELEGATE_TO -> {
             val target = (obj["target"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
-                ?.takeIf { it == "mac" || it == "cloud" }
+                ?.takeIf { it == "cloud" }
                 ?: return null
             CrossDeviceOutboundAuthorization.forDelegate(
                 conversationId = conversationId,
@@ -213,6 +239,12 @@ internal fun describeCrossDeviceOutboundConfirmation(
 ): String? {
     val obj = args as? JsonObject ?: JsonObject(emptyMap())
     return when (toolName) {
+        TOOL_SEND_TO_DEVICE -> {
+            val target = obj.optPrimitive("deviceId") ?: "已配对设备"
+            val withContext = (obj["includeContext"] as? JsonPrimitive)?.contentOrNull?.equals("true", ignoreCase = true) == true
+            val scopeText = if (withContext) "本次消息及近期对话背景" else "仅发送本次消息正文"
+            "目标：$target · 范围：$scopeText"
+        }
         TOOL_DEVICE_CALL -> if (obj.optPrimitive("tool") == "mac_run_task") {
             "目标：${obj.optPrimitive("deviceId").orEmpty()} · 范围：本次 Mac 任务的参数"
         } else null
@@ -596,11 +628,11 @@ class CrossDeviceTools(
 
     fun getTools(conversationId: Uuid?): List<Tool> = listOf(
         createDeviceListTool(),
-        createDeviceCallTool(conversationId),
+        createSendToDeviceTool(conversationId),
+        createDeviceSendFileTool(conversationId),
         createDeviceScreenSnapshotTool(conversationId),
         createDeviceScreenRecordTool(conversationId),
-        createDeviceSendFileTool(conversationId),
-        createHandoffToDeviceTool(conversationId),
+        createDeviceCallTool(conversationId),
         createDelegateToTool(conversationId),
     )
 
@@ -1502,7 +1534,7 @@ class CrossDeviceTools(
 
     private fun createDeviceSendFileTool(conversationId: Uuid?): Tool = Tool(
         name = TOOL_DEVICE_SEND_FILE,
-        description = "Send a local file or conversation attachment to another paired device via Amber Drop, and insert a file card into the conversation.",
+        description = "仅用于跨端发送本地文件或图片本身（不带对话回复预期）；给对方发文字消息、提问或交代事情必须使用 send_to_device。Send a local file or conversation attachment to another paired device via Amber Drop.",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -1625,56 +1657,210 @@ class CrossDeviceTools(
         },
     )
 
-    private fun createHandoffToDeviceTool(conversationId: Uuid?): Tool = Tool(
-        name = TOOL_HANDOFF_TO_DEVICE,
-        description = "Hand off the current conversation with full context to another paired device (kind='continue'), or send processed results and output attachments back to the original device's conversation (kind='return_result').",
+    private fun createSendToDeviceTool(conversationId: Uuid?): Tool = Tool(
+        name = TOOL_SEND_TO_DEVICE,
+        description = "给另一台已配对设备（iPhone、Android、Mac、鸿蒙等）的 Amber 发送消息、提问、交代事情或带背景接着聊的唯一主工具。消息直进对方当前对话流，对方 Amber 自动处理并回复，结果自动带回本对话。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
-                    put("deviceId", strProp("Target deviceId from device_list. Required for continuing on another device. Omit to return to the origin."))
-                    put("kind", enumProp("Handoff direction: 'continue' (default) or 'return_result'.", listOf(CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE, CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT)))
-                    put("targetConversationId", strProp("Optional original conversationId when kind='return_result'."))
-                    put("pendingTask", strProp("Optional description of unfinished work or concise result note."))
+                    put("deviceId", strProp("目标设备 ID（来自 device_list）。若当前仅配对 1 台其他设备可省略自动选择；多台设备时请先查 device_list 填入精确 deviceId。"))
+                    put("message", strProp("要发给目标设备 Amber 的明确消息、问题或任务指令（必填，直接进入对方对话流并触发对方自动回复，结果自动带回当前对话）。"))
+                    put("includeContext", buildJsonObject {
+                        put("type", "boolean")
+                        put("description", "默认 false（只发 message，不带历史记录）。仅当用户明确要求把当前对话背景一起带过去接着聊时传 true。")
+                    })
+                    put("attachmentIds", buildJsonObject {
+                        put("type", "array")
+                        put("items", buildJsonObject { put("type", "string") })
+                        put("description", "可选：仅当用户明确要求顺带发送当前对话中的图片或文件时，传入对应附件 ID 或本地路径（最多 4 个）。")
+                    })
                 },
+                required = listOf("message"),
             )
         },
         needsApproval = true,
         allowsAutoApproval = false,
         mandatoryApproval = true,
         execute = { input ->
-            trackTool(TOOL_HANDOFF_TO_DEVICE, "接力对话到其他设备") {
-                val kind = CrossDeviceWave2Contract.normalizeHandoffKind(input.optString("kind"))
-                val isReturn = kind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT
+            trackTool(TOOL_SEND_TO_DEVICE, "发消息给其他设备") {
+                val message = input.reqString("message")
                 val requestedDeviceId = input.optString("deviceId")
-                val requestedTargetConversationId = input.optString("targetConversationId")
-                val origin = if (isReturn && conversationId != null) {
-                    HandoffOriginStore.get(context, conversationId.toString())
-                } else null
-                val deviceId = if (isReturn) origin?.sourceDeviceId else requestedDeviceId
-                val targetConversationId = if (isReturn) origin?.sourceConversationId else requestedTargetConversationId
-                if (isReturn && ((requestedDeviceId != null && requestedDeviceId != deviceId) ||
-                        (requestedTargetConversationId != null && requestedTargetConversationId != targetConversationId))
-                ) return@trackTool outboundAuthorizationRequiredPart("结果回传必须发回原设备和原会话。")
-                val hostAuth = currentCoroutineContext()[CrossDeviceOutboundAuthorization]
-                val action = if (isReturn) CrossDeviceOutboundAction.HANDOFF_RETURN_RESULT else CrossDeviceOutboundAction.HANDOFF_CONTINUE
-                val scope = if (isReturn) CrossDeviceOutboundScope.RETURN_RESULT_TO_ORIGIN else CrossDeviceOutboundScope.CONVERSATION_HISTORY_AND_ATTACHMENTS
-                if (hostAuth?.matches(action, conversationId?.toString(), deviceId, scope, targetConversationId) != true) {
-                    return@trackTool outboundAuthorizationRequiredPart("需要你先确认接力目标与发送范围后，才能发送本机对话。")
+                val includeContext = input.optBoolean("includeContext") ?: false
+                val attachmentIds = input.optStringList("attachmentIds").take(4)
+
+                val localId = gateway.localDeviceId()
+                val peers = try {
+                    gateway.listDevices()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    gateway.cachedOnlineDevices()
+                }.filter { it.deviceId.isNotBlank() && it.deviceId != localId }
+
+                fun deviceListError(reason: String): List<UIMessagePart> = listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("ok", false)
+                            put("error", "target_device_unresolved")
+                            put("message", reason)
+                            put(
+                                "devices",
+                                buildJsonArray {
+                                    peers.forEach { d ->
+                                        add(
+                                            buildJsonObject {
+                                                put("deviceId", d.deviceId)
+                                                put("deviceName", d.deviceName.ifBlank { CrossDeviceWave2Contract.formatPlatformLabel(d.platform) })
+                                                put("platform", d.platform.ifBlank { "unknown" })
+                                                put("live", d.live)
+                                            },
+                                        )
+                                    }
+                                },
+                            )
+                        }.toString(),
+                    ),
+                )
+
+                val targetDevice = if (requestedDeviceId != null) {
+                    peers.firstOrNull { it.deviceId == requestedDeviceId }
+                        ?: return@trackTool deviceListError("未找到指定设备（$requestedDeviceId），请从当前已配对设备列表中选择精确的 deviceId。")
+                } else {
+                    when (peers.size) {
+                        0 -> return@trackTool deviceListError("当前没有其他已配对设备，请先在「设置 → Amber 多终端」中配对设备。")
+                        1 -> peers.single()
+                        else -> return@trackTool deviceListError("当前配对了多台设备，请从列表中明确指定目标 deviceId 后再发送。")
+                    }
                 }
-                if (deviceId == null) return@trackTool listOf(UIMessagePart.Text("请先选择接力目标设备"))
-                val pendingTask = input.optString("pendingTask")
-                val conversation = conversationId?.let(handoffConversation)
-                    ?: return@trackTool listOf(UIMessagePart.Text("当前会话不可用，无法发起接力"))
-                val targetName = origin?.sourceDeviceName?.takeIf { deviceId == origin.sourceDeviceId && it.isNotBlank() }
-                    ?: gateway.listDevices().firstOrNull { it.deviceId == deviceId }?.deviceName
-                sendHandoff(
-                    conversation = conversation,
-                    deviceId = deviceId,
-                    targetDeviceName = targetName,
-                    pendingTask = pendingTask,
-                    kind = kind,
-                    targetConversationId = targetConversationId,
-                    authorization = hostAuth,
+
+                val convIdStr = conversationId?.toString()
+                val hostAuth = currentCoroutineContext()[CrossDeviceOutboundAuthorization]
+                if (hostAuth?.matches(
+                        expectedAction = CrossDeviceOutboundAction.SEND_TO_DEVICE,
+                        expectedConversationId = convIdStr,
+                        expectedTarget = targetDevice.deviceId,
+                        expectedScope = CrossDeviceOutboundScope.CROSS_DEVICE_SEND,
+                    ) != true
+                ) {
+                    return@trackTool outboundAuthorizationRequiredPart("需要你先确认目标设备和发送内容后，才能发送跨端消息。")
+                }
+
+                val uploadedAttachments = mutableListOf<app.amber.feature.macgateway.HandoffAttachmentRef>()
+                if (attachmentIds.isNotEmpty()) {
+                    val mediaResolver = resolver ?: error("文件解析服务暂不可用。")
+                    for (rawId in attachmentIds) {
+                        val resolvedPath = resolveAttachmentPath(conversationId, rawId) ?: rawId
+                        val media = mediaResolver.resolve(resolvedPath, convIdStr)
+                        val bytes = media.readBytesCapped(RelayContract.MAX_DECODED_BYTES)
+                        val relay = gateway.createRelayItem(
+                            RelayItemCreateRequest(
+                                kind = if (media.isImage) RelayContract.KIND_IMAGE else RelayContract.KIND_FILE,
+                                targetDeviceId = targetDevice.deviceId,
+                                mimeType = media.mimeType,
+                                filename = media.displayName,
+                                dataBase64 = Base64.getEncoder().encodeToString(bytes),
+                                ttlSeconds = CrossDeviceWave2Contract.HANDOFF_TTL_SECONDS,
+                            ),
+                        )
+                        uploadedAttachments += app.amber.feature.macgateway.HandoffAttachmentRef(
+                            relayId = relay.id,
+                            mimeType = relay.mimeType,
+                            name = media.displayName,
+                        )
+                    }
+                }
+
+                val trimmedMessage = message.take(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGE_CHARS)
+                val finalUserMessage = HandoffMessageItem(
+                    role = "user",
+                    text = trimmedMessage,
+                    attachments = uploadedAttachments,
+                )
+
+                val conversation = if (includeContext) conversationId?.let(handoffConversation) else null
+                val contextHistoryMessages = if (includeContext && conversation != null) {
+                    conversation.messageNodes
+                        .map { it.currentMessage }
+                        .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+                        .takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES)
+                } else {
+                    emptyList()
+                }
+                val historyItems = contextHistoryMessages.mapNotNull { msg ->
+                    val text = msg.parts
+                        .filterIsInstance<UIMessagePart.Text>()
+                        .mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
+                        .joinToString("\n")
+                        .trim()
+                        .take(CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGE_CHARS)
+                    if (text.isEmpty()) null else HandoffMessageItem(
+                        role = if (msg.role == MessageRole.USER) "user" else "assistant",
+                        text = text,
+                    )
+                }
+                val wireMessages = historyItems + finalUserMessage
+
+                val continuityPacket = if (includeContext) {
+                    val enrichment = try {
+                        gateway.continuityEnrichment(trimmedMessage, convIdStr)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        ContinuityEnrichment()
+                    }
+                    CrossDeviceContinuityBuilder.buildPacket(
+                        conversation = conversation,
+                        mode = CrossDeviceContinuityContract.MODE_EXPLICIT_HANDOFF,
+                        pendingTask = trimmedMessage.take(1000),
+                        sourceMessages = contextHistoryMessages,
+                        enrichment = enrichment,
+                    )
+                } else {
+                    null
+                }
+
+                val roundtripId = "rt_${UUID.randomUUID().toString().replace("-", "").lowercase()}"
+                val created = gateway.createHandoff(
+                    ConversationHandoffCreateRequest(
+                        kind = CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
+                        roundtripId = roundtripId,
+                        autoReturn = true,
+                        conversationId = convIdStr,
+                        sourceConversationId = convIdStr,
+                        sourceDeviceName = gateway.localDeviceName().ifBlank { "Android" },
+                        host = CrossDeviceWave2Contract.HANDOFF_HOST_LOCAL,
+                        title = if (includeContext) conversation?.title?.trim()?.takeIf { it.isNotEmpty() }?.take(CrossDeviceWave2Contract.MAX_HANDOFF_TITLE_CHARS) else null,
+                        summary = trimmedMessage.take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS),
+                        messages = wireMessages,
+                        recentMessages = if (includeContext) {
+                            wireMessages.takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES).map {
+                                HandoffMessageSnippet(
+                                    role = it.role,
+                                    text = it.text.take(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPET_CHARS),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        pendingTask = trimmedMessage.take(1000),
+                        targetDeviceId = targetDevice.deviceId,
+                        continuity = continuityPacket,
+                    ),
+                )
+                val targetName = targetDevice.deviceName.ifBlank {
+                    CrossDeviceWave2Contract.formatPlatformLabel(targetDevice.platform)
+                }
+                listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("ok", true)
+                            put("roundtripId", created.roundtripId ?: roundtripId)
+                            put("handoffId", created.id)
+                            put("targetDeviceId", targetDevice.deviceId)
+                            put("targetDeviceName", targetName)
+                            put("awaitingReply", true)
+                        }.toString(),
+                    ),
                 )
             }
         },
@@ -1817,12 +2003,12 @@ class CrossDeviceTools(
 
     private fun createDelegateToTool(conversationId: Uuid?): Tool = Tool(
         name = TOOL_DELEGATE_TO,
-        description = "Delegate a task to Mac or Amber Cloud and return the structured execution result to this local conversation.",
+        description = "Delegate a background task to Amber Cloud and return the structured execution result to this local conversation. For paired devices (including Mac, iPhone, Android, Harmony), use send_to_device instead.",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
-                    put("target", enumProp("Execution target: 'mac' or 'cloud'.", listOf("mac", "cloud")))
-                    put("task", strProp("Clear task instruction to execute on Mac or Cloud."))
+                    put("target", enumProp("Execution target: 'cloud' only (for paired devices including Mac, use send_to_device).", listOf("cloud")))
+                    put("task", strProp("Clear task instruction to execute on Amber Cloud."))
                 },
                 required = listOf("target", "task"),
             )
@@ -1831,12 +2017,11 @@ class CrossDeviceTools(
         allowsAutoApproval = false,
         mandatoryApproval = true,
         execute = { input ->
-            trackTool(TOOL_DELEGATE_TO, "委派跨端执行") {
+            trackTool(TOOL_DELEGATE_TO, "委派云端执行") {
                 val targetRaw = input.reqString("target").lowercase()
                 val role = when (targetRaw) {
-                    "mac" -> GatewayEndpointRole.MAC
                     "cloud" -> GatewayEndpointRole.CLOUD
-                    else -> error("target 仅支持 'mac' 或 'cloud'")
+                    else -> error("delegate_to 仅支持 'cloud'；给 Mac 或其他已配对设备发消息或交代任务请使用 send_to_device。")
                 }
                 val task = input.reqString("task")
                 val hostAuth = currentCoroutineContext()[CrossDeviceOutboundAuthorization]
@@ -1976,7 +2161,8 @@ class CrossDeviceTools(
             onlineDevices: List<DeviceCapabilitiesSnapshot>,
             localDeviceId: String,
         ): String {
-            val base = "Invoke a declared tool on another online paired device via Amber Cloud. " +
+            val base = "仅用于调用目标在线设备声明的确定性底层能力（如 device_status、读写剪贴板等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。" +
+                "Invoke a declared low-level tool on another online paired device via Amber Cloud. " +
                 "Pass orchestrationId/stepId/stepTitle/plannedSteps when chaining multiple cross-device steps so a single progress card updates in-place."
             val peersWithSpecs = onlineDevices.filter { it.live && it.deviceId != localDeviceId && it.toolSpecs.isNotEmpty() }
             if (peersWithSpecs.isEmpty()) return base
@@ -2255,6 +2441,26 @@ class CrossDeviceTools(
             val v = jsonObject[key]?.takeUnless { it == JsonNull } ?: return null
             require(v is JsonPrimitive && v.isString) { "'$key' must be a string." }
             return v.content.trim().takeIf { it.isNotEmpty() }
+        }
+
+        private fun JsonElement.optBoolean(key: String): Boolean? {
+            val v = jsonObject[key]?.takeUnless { it == JsonNull } ?: return null
+            val primitive = v as? JsonPrimitive ?: error("'$key' must be a boolean.")
+            return primitive.content.trim().lowercase().let {
+                when (it) {
+                    "true" -> true
+                    "false" -> false
+                    else -> error("'$key' must be a boolean.")
+                }
+            }
+        }
+
+        private fun JsonElement.optStringList(key: String): List<String> {
+            val v = jsonObject[key]?.takeUnless { it == JsonNull } ?: return emptyList()
+            val arr = v as? JsonArray ?: error("'$key' must be an array of strings.")
+            return arr.mapNotNull { elem ->
+                (elem as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }
         }
 
         private fun JsonElement.reqString(key: String): String =

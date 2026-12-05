@@ -341,9 +341,7 @@ class ProactiveNotificationPresenter internal constructor(
 
         val (title, body) = when (message.type) {
             ProactivePushType.APPROVAL -> "Amber 需要确认" to "请在 App 内查看待确认操作"
-            ProactivePushType.HANDOFF -> "Amber 有新接力" to (
-                if (message.handoffKind == "return_result") "点按查看处理结果" else "点按继续对话"
-            )
+            ProactivePushType.HANDOFF -> formatZeroBodyHandoffNotificationCopy(message)
             ProactivePushType.RELAY -> "Amber 收到文件" to "点按查看文件"
             ProactivePushType.CLOUD_REPLY -> "Amber 任务有新进展" to "点按查看最新结果"
             else -> message.title to message.body
@@ -429,6 +427,25 @@ class ProactiveNotificationPresenter internal constructor(
     }
 
     companion object {
+        private val SAFE_HANDOFF_ZERO_BODY_TITLE_REGEX = Regex("^来自\\s+(.{1,48})\\s+的(回复|消息|对话接力)$")
+
+        internal fun formatZeroBodyHandoffNotificationCopy(message: ProactivePushMessage): Pair<String, String> {
+            val matchedSource = SAFE_HANDOFF_ZERO_BODY_TITLE_REGEX.matchEntire(message.title.trim())
+                ?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+            val source = message.sourceDeviceName?.trim()?.takeIf { it.isNotEmpty() } ?: matchedSource
+            val isReturn = message.handoffKind.equals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, ignoreCase = true)
+            val isRoundtrip = !isReturn && (
+                message.autoReturn ||
+                    !message.roundtripId.isNullOrBlank() ||
+                    message.title.trim().endsWith("的消息")
+                )
+            return when {
+                isReturn -> (if (source != null) "来自 $source 的回复" else "收到跨端回复") to "已带回原对话，点击查看"
+                isRoundtrip -> (if (source != null) "来自 $source 的消息" else "收到跨端消息") to "点击查看并自动回复"
+                else -> (if (source != null) "来自 $source 的对话接力" else "Amber 有新接力") to "点击继续对话"
+            }
+        }
+
         const val POLL_REASON_PUSH = "push"
         const val PROACTIVE_NOTIFICATION_ID = 0
         const val PROACTIVE_FEEDBACK_INCOMPLETE_NOTIFICATION_ID = 1

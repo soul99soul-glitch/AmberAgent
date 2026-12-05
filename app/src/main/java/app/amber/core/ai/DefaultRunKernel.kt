@@ -425,6 +425,7 @@ class DefaultRunKernel(
                     firstTurnUserId = firstTurnUserId,
                     budgetOwnerId = session.screenRunId ?: runId,
                     transientInternalUserPrompt = session.transientInternalUserPrompt?.takeIf { stepIndex == 0 },
+                    extraSystemPrompt = session.extraSystemPrompt,
                 )
                 val transformRoundUpdate: suspend (GenerationUpdate) -> GenerationChunk.Messages = { update ->
                     messages = update.messages.transforms(

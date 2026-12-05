@@ -304,6 +304,8 @@ data class HandoffMessageSnippet(
 @Serializable
 data class ConversationHandoffCreateRequest(
     val kind: String? = null,
+    val roundtripId: String? = null,
+    val autoReturn: Boolean = false,
     val conversationId: String? = null,
     val sourceConversationId: String? = null,
     val targetConversationId: String? = null,
@@ -324,6 +326,8 @@ data class ConversationHandoffCreateRequest(
 data class ConversationHandoffItem(
     val id: String,
     val kind: String = CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
+    val roundtripId: String? = null,
+    val autoReturn: Boolean = false,
     val conversationId: String? = null,
     val sourceConversationId: String? = null,
     val targetConversationId: String? = null,
@@ -350,6 +354,12 @@ data class ConversationHandoffItem(
 
     val isReturnResult: Boolean
         get() = kind.equals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, ignoreCase = true)
+
+    val isUnifiedRoundtrip: Boolean
+        get() = autoReturn && !isReturnResult
+
+    fun roundtripKey(): String =
+        roundtripId?.trim()?.takeIf { it.isNotEmpty() } ?: id
 
     fun isExpiredAt(nowMs: Long): Boolean = expiresAtMs > 0L && nowMs >= expiresAtMs
 

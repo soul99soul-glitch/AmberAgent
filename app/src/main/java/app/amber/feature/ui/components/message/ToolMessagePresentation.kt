@@ -39,6 +39,7 @@ import app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD
 import app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT
 import app.amber.feature.tools.TOOL_DEVICE_SEND_FILE
 import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
+import app.amber.feature.tools.TOOL_SEND_TO_DEVICE
 import app.amber.feature.tools.TOOL_RELAY_LIST_INBOX
 import app.amber.feature.tools.TOOL_RELAY_RECEIVE_ITEM
 import app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE
@@ -102,6 +103,7 @@ internal fun getToolIcon(toolName: String, action: String?) = when (toolName) {
     in setOf("icloud_status", "icloud_list", "icloud_read", "icloud_write", "icloud_search") -> Lucide.DatabaseZap
     ToolNames.GET_TIME_INFO -> Lucide.Clock
     ToolNames.CLIPBOARD -> Lucide.Clipboard
+    TOOL_SEND_TO_DEVICE,
     TOOL_RELAY_SEND_TO_DEVICE,
     TOOL_DEVICE_SEND_FILE,
     -> Lucide.Send
@@ -609,6 +611,7 @@ internal fun toolDisplayTitle(
     )
     "screen_screenshot" -> stringResource(R.string.chat_message_tool_screen_screenshot)
     "vlm_task" -> stringResource(R.string.chat_message_tool_vlm_task)
+    TOOL_SEND_TO_DEVICE,
     TOOL_RELAY_SEND_TO_DEVICE,
     TOOL_RELAY_LIST_INBOX,
     TOOL_RELAY_RECEIVE_ITEM,

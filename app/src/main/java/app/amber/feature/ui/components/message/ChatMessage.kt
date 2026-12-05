@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
@@ -27,6 +28,7 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.provider.Model
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.dialogueSourceLabel
 import app.amber.ai.ui.isEmptyUIMessage
 import app.amber.ai.ui.voiceCallSummary
 import app.amber.feature.voice.LocalOpenVoiceCallDetail
@@ -214,6 +216,15 @@ fun ChatMessage(
                             avatar = settings.userAvatar,
                             nickname = settings.userNickname,
                             modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    formatIncomingUserSourceLabel(message.dialogueSourceLabel)?.let { sourceLabel ->
+                        Text(
+                            text = sourceLabel,
+                            style = app.amber.feature.ui.theme.LocalAmberType.current.meta,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            modifier = Modifier.padding(end = 4.dp),
                         )
                     }
                 }

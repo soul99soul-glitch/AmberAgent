@@ -164,7 +164,9 @@ class LocalTools(
         tools.add(agentPromptConfigTool)
 
         tools.addAll(mediaBridgeTools.getTools(conversationId))
-        amberDropTools?.let { tools.addAll(it.getTools(conversationId)) }
+        // Spec 2026-12-06 §2: AmberDropTools (relay_*) are no longer registered to the LLM so
+        // cross-device messaging routes exclusively through send_to_device. Manual settings relay UI
+        // calls MacGatewayRepository.createRelayItem directly.
         crossDeviceTools?.let { tools.addAll(it.getTools(conversationId)) }
 
         imageGenerationTools.getTool(conversationId)?.let(tools::add)

@@ -266,6 +266,20 @@ class ChatService(
         sourceDeviceName = sourceDeviceName,
     )
 
+    fun triggerCrossDeviceRoundtripReply(
+        conversationId: Uuid,
+        roundtripId: String,
+    ): Boolean = runCoordinator.triggerCrossDeviceRoundtripReply(
+        conversationId = conversationId,
+        roundtripId = roundtripId,
+    )
+
+    fun bindCrossDeviceRoundtripReturnHandler(
+        handler: (app.amber.feature.macgateway.PendingRoundtripReply) -> Unit,
+    ) {
+        runCoordinator.onRoundtripReplyReadyToReturn = handler
+    }
+
     fun submitVoiceDelegation(
         conversationId: Uuid,
         prompt: String,

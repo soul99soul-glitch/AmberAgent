@@ -65,6 +65,9 @@ data class ProactivePushMessage(
     val approvalId: String? = null,
     val handoffId: String? = null,
     val handoffKind: String? = null,
+    val roundtripId: String? = null,
+    val autoReturn: Boolean = false,
+    val sourceDeviceName: String? = null,
     val relayId: String? = null,
     val conversationId: String? = null,
 ) {
@@ -108,6 +111,9 @@ data class ProactivePushMessage(
         const val KEY_APPROVAL_ID = "approval_id"
         const val KEY_HANDOFF_ID = "handoff_id"
         const val KEY_HANDOFF_KIND = "handoff_kind"
+        const val KEY_ROUNDTRIP_ID = "roundtrip_id"
+        const val KEY_AUTO_RETURN = "auto_return"
+        const val KEY_SOURCE_DEVICE_NAME = "source_device_name"
         const val KEY_RELAY_ID = "relay_id"
         const val KEY_CONVERSATION_ID = "conversation_id"
 
@@ -164,6 +170,9 @@ data class ProactivePushMessage(
             val approvalId = data[KEY_APPROVAL_ID]?.trim()?.takeIf { it.isNotEmpty() }
             val handoffId = data[KEY_HANDOFF_ID]?.trim()?.takeIf { it.isNotEmpty() }
             val handoffKind = data[KEY_HANDOFF_KIND]?.trim()?.takeIf { it.isNotEmpty() }
+            val roundtripId = (data[KEY_ROUNDTRIP_ID] ?: data["roundtripId"])?.trim()?.takeIf { it.isNotEmpty() }
+            val autoReturn = (data[KEY_AUTO_RETURN] ?: data["autoReturn"])?.trim()?.equals("true", ignoreCase = true) == true
+            val sourceDeviceName = sanitizeText(data[KEY_SOURCE_DEVICE_NAME] ?: data["sourceDeviceName"], 48)
             val relayId = data[KEY_RELAY_ID]?.trim()?.takeIf { it.isNotEmpty() }
             val conversationId = data[KEY_CONVERSATION_ID]?.trim()?.takeIf { it.isNotEmpty() }
 
@@ -206,6 +215,9 @@ data class ProactivePushMessage(
                 approvalId = approvalId,
                 handoffId = handoffId,
                 handoffKind = handoffKind,
+                roundtripId = roundtripId,
+                autoReturn = autoReturn,
+                sourceDeviceName = sourceDeviceName,
                 relayId = relayId,
                 conversationId = conversationId,
             )

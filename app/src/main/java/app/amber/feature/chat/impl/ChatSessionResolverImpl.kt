@@ -232,6 +232,7 @@ class ChatSessionResolverImpl(
         val tools = if (disableTools) {
             emptyList()
         } else {
+            val excluded = input.excludedToolNames
             toolCatalogFactory.createKernelRunTools(
                 settings = settings,
                 conversationId = conversationId,
@@ -253,7 +254,9 @@ class ChatSessionResolverImpl(
                 autoApprovedToolNames = hooks.autoApprovedToolNames,
                 events = events,
                 executionPolicy = executionPolicy,
-            )
+            ).let { resolved ->
+                if (excluded.isEmpty()) resolved else resolved.filterNot { it.name in excluded }
+            }
         }
         if (perfEnabled) {
             Log.d("AmberChatPerf", "resolve.tools count=${tools.size} elapsedMs=${(System.nanoTime() - toolsStartedAt) / 1_000_000.0}")
@@ -293,6 +296,7 @@ class ChatSessionResolverImpl(
             hooks = hooks,
             specialistBotPrompt = specialistPrompt,
             transientInternalUserPrompt = input.transientInternalUserPrompt,
+            extraSystemPrompt = input.extraSystemPrompt,
         )
     }
 

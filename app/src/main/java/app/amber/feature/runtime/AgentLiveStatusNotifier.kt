@@ -863,6 +863,7 @@ class AgentLiveStatusNotifier(
             "wm_site_remove",
             "wm_eval",
             "wm_upload_file",
+            "send_to_device",
             "handoff_to_device",
             "delegate_to",
         )

@@ -111,6 +111,7 @@ class ChatTurnAgent(
                     toolLifecycleEvents = scope.events,
                     responsesResume = hooks?.takeIf { it.durable }?.responsesResumeFor?.invoke(runId),
                     transientInternalUserPrompt = session.transientInternalUserPrompt,
+                    extraSystemPrompt = session.extraSystemPrompt,
                 ),
             ).collect { chunk ->
                 when (chunk) {
@@ -516,4 +517,5 @@ data class ChatSession(
     val hooks: ChatRunHooks? = null,
     val specialistBotPrompt: String? = null,
     val transientInternalUserPrompt: String? = null,
+    val extraSystemPrompt: String? = null,
 )

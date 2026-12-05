@@ -29,6 +29,10 @@ data class ChatTurnInput(
     @SerialName("transient_internal_user_prompt") val transientInternalUserPrompt: String? = null,
     /** Disables all tools for this single turn (used by handoff auto-greet). */
     @SerialName("disable_tools") val disableTools: Boolean = false,
+    /** Tools hard-excluded for this single turn (e.g. send_to_device during cross-device roundtrip reply). */
+    @SerialName("excluded_tool_names") val excludedToolNames: Set<String> = emptySet(),
+    /** Optional per-turn dynamic system instruction (e.g. cross-device roundtrip return notice). */
+    @SerialName("extra_system_prompt") val extraSystemPrompt: String? = null,
 ) : AgentInput
 
 @Serializable

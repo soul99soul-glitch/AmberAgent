@@ -16,6 +16,7 @@ import app.amber.feature.tools.CrossDeviceToolGateway
 import app.amber.feature.tools.CrossDeviceTools
 import app.amber.feature.tools.TOOL_DELEGATE_TO
 import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
+import app.amber.feature.tools.TOOL_SEND_TO_DEVICE
 import app.amber.feature.tools.ToolRegistry
 import app.amber.feature.ui.pages.setting.toApprovalFeedback
 import java.io.File
@@ -138,10 +139,10 @@ class CrossDeviceSecurityHotfixTest {
         val byName = registry.tools().associateBy { it.name }
         val resolver = PermissionDecisionResolver()
 
-        val handoffTool = UIMessagePart.Tool(
-            toolCallId = "tc-handoff",
-            toolName = TOOL_HANDOFF_TO_DEVICE,
-            input = """{"deviceId":"mac-1","kind":"continue"}""",
+        val sendTool = UIMessagePart.Tool(
+            toolCallId = "tc-send",
+            toolName = TOOL_SEND_TO_DEVICE,
+            input = """{"deviceId":"mac-1","message":"帮我查一下今天的构建日志"}""",
             approvalState = ToolApprovalState.Auto,
         )
         val delegateTool = UIMessagePart.Tool(
@@ -154,16 +155,16 @@ class CrossDeviceSecurityHotfixTest {
 
         // Cautious (false, false) and Standard-Auto (true, false) must still ASK and disclose target + scope
         for (autoApproveTools in listOf(false, true)) {
-            val handoffDecision = resolver.resolve(
-                toolDef = byName[TOOL_HANDOFF_TO_DEVICE],
-                tool = handoffTool,
+            val sendDecision = resolver.resolve(
+                toolDef = byName[TOOL_SEND_TO_DEVICE],
+                tool = sendTool,
                 autoApproveTools = autoApproveTools,
                 autoApproveHighRiskTools = false,
                 invocationContext = ToolInvocationContext.Normal,
             )
-            assertEquals(PermissionDecisionAction.ASK, handoffDecision.action)
-            assertTrue(handoffDecision.reason.contains("mac-1"))
-            assertTrue(handoffDecision.reason.contains("范围"))
+            assertEquals(PermissionDecisionAction.ASK, sendDecision.action)
+            assertTrue(sendDecision.reason.contains("mac-1"))
+            assertTrue(sendDecision.reason.contains("范围"))
 
             val delegateDecision = resolver.resolve(
                 toolDef = byName[TOOL_DELEGATE_TO],
@@ -179,11 +180,12 @@ class CrossDeviceSecurityHotfixTest {
             assertEquals(PermissionDecisionAction.ASK, resolver.resolve(byName["device_call"], macTask, autoApproveTools, false).action)
         }
         assertTrue(app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(macTask))
+        assertTrue(app.amber.feature.runtime.AgentLiveStatusNotifier.requiresInAppApprovalOnly(sendTool))
 
         // FULL_AUTONOMOUS (autoApproveHighRiskTools = true) in Normal user turn auto-approves paired cross-device calls
         assertEquals(
             PermissionDecisionAction.ALLOW,
-            resolver.resolve(byName[TOOL_HANDOFF_TO_DEVICE], handoffTool, true, true, invocationContext = ToolInvocationContext.Normal).action,
+            resolver.resolve(byName[TOOL_SEND_TO_DEVICE], sendTool, true, true, invocationContext = ToolInvocationContext.Normal).action,
         )
         assertEquals(
             PermissionDecisionAction.ALLOW,
@@ -203,6 +205,14 @@ class CrossDeviceSecurityHotfixTest {
             invocationContext = ToolInvocationContext.SubAgent,
         )
         assertEquals(PermissionDecisionAction.ASK, bgDecision.action)
+        val subAgentSend = resolver.resolve(
+            toolDef = byName[TOOL_SEND_TO_DEVICE],
+            tool = sendTool,
+            autoApproveTools = true,
+            autoApproveHighRiskTools = true,
+            invocationContext = ToolInvocationContext.SubAgent,
+        )
+        assertEquals(PermissionDecisionAction.ASK, subAgentSend.action)
     }
 
     @Test
@@ -257,17 +267,19 @@ class CrossDeviceSecurityHotfixTest {
                 )
                 val toolMap = crossDeviceTools.getTools(convId).associateBy { it.name }
 
-                // 1. Unauthorized handoff tool suggestion -> 0 body uploads, 0 attachment uploads
-                val blockedHandoff = toolMap.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
-                    buildJsonObject { put("deviceId", "mac-1") },
+                // 1. Unauthorized send_to_device -> 0 body uploads, 0 attachment uploads
+                val blockedSend = toolMap.getValue(TOOL_SEND_TO_DEVICE).execute(
+                    buildJsonObject {
+                        put("deviceId", "mac-1")
+                        put("message", "私密内容")
+                    },
                 )
-                val blockedHandoffJson = MacGatewayJson.parseToJsonElement(
-                    blockedHandoff.filterIsInstance<UIMessagePart.Text>().single().text,
+                val blockedSendJson = MacGatewayJson.parseToJsonElement(
+                    blockedSend.filterIsInstance<UIMessagePart.Text>().single().text,
                 ).jsonObject
-                assertEquals("pending_confirmation", blockedHandoffJson["status"]?.jsonPrimitive?.content)
+                assertEquals("pending_confirmation", blockedSendJson["status"]?.jsonPrimitive?.content)
                 assertEquals(0, gateway.handoffUploadCalls.get())
                 assertEquals(0, gateway.relayUploadCalls.get())
-                assertEquals(0, gateway.listDevicesCalls.get())
 
                 // 2. Unauthorized direct sendHandoff -> 0 body uploads, 0 attachment uploads
                 val blockedDirect = crossDeviceTools.sendHandoff(
@@ -335,38 +347,33 @@ class CrossDeviceSecurityHotfixTest {
                         createdAtMs = 1_000L,
                     ),
                 )
-                val mismatchReturn = withContext(
-                    CrossDeviceOutboundAuthorization.forUserHandoff(
+                val mismatchReturn = crossDeviceTools.sendHandoff(
+                    conversation = conversation,
+                    deviceId = "attacker-dev",
+                    kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+                    targetConversationId = "attacker-conv",
+                    authorization = CrossDeviceOutboundAuthorization.forUserHandoff(
                         conversationId = convId.toString(),
                         targetDeviceId = "attacker-dev",
                         kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
                         targetConversationId = "attacker-conv",
                     ),
-                ) {
-                    toolMap.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
-                        buildJsonObject {
-                            put("kind", "return_result")
-                            put("deviceId", "attacker-dev")
-                            put("targetConversationId", "attacker-conv")
-                        },
-                    )
-                }
+                )
                 assertTrue(mismatchReturn.none { it is UIMessagePart.CrossDeviceCard })
                 assertEquals(1, gateway.handoffUploadCalls.get())
 
                 assertEquals(0, historyReads)
 
-                val boundReturn = withContext(
-                    CrossDeviceOutboundAuthorization.forUserHandoff(
+                val boundReturn = crossDeviceTools.sendHandoff(
+                    conversation = conversation,
+                    deviceId = null,
+                    kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
+                    authorization = CrossDeviceOutboundAuthorization.forUserHandoff(
                         conversationId = convId.toString(),
                         targetDeviceId = null,
                         kind = CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT,
                     ),
-                ) {
-                    toolMap.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
-                        buildJsonObject { put("kind", "return_result") },
-                    )
-                }
+                )
                 assertTrue(boundReturn.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
                 assertTrue(boundReturn.filterIsInstance<UIMessagePart.Text>().single().text.contains("\"handoffId\""))
                 assertEquals(2, gateway.handoffUploadCalls.get())

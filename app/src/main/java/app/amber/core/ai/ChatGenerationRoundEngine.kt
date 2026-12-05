@@ -193,6 +193,7 @@ class ChatGenerationRoundEngine(
             memoryContextPrompt = memoryContextPrompt,
             loopBudgetPrompt = loopBudgetPrompt,
             continuityContextPrompt = continuityContextPrompt,
+            extraSystemPrompt = request.extraSystemPrompt.orEmpty(),
         )
         suspend fun prepareInternalMessages(forceImageToText: Boolean = false): List<UIMessage> =
             buildList {
@@ -390,6 +391,7 @@ class ChatGenerationRoundEngine(
         memoryContextPrompt: String,
         loopBudgetPrompt: String,
         continuityContextPrompt: String = "",
+        extraSystemPrompt: String = "",
     ): List<UIMessagePart> {
         val staticPrompt = listOf(
             buildAgentSoulPrompt(settings.agentSoulMarkdown),
@@ -409,6 +411,7 @@ class ChatGenerationRoundEngine(
             }
             if (memoryContextPrompt.isNotBlank()) add(memoryContextPrompt)
             if (continuityContextPrompt.isNotBlank()) add(continuityContextPrompt)
+            if (extraSystemPrompt.isNotBlank()) add(extraSystemPrompt)
             if (loopBudgetPrompt.isNotBlank()) add(loopBudgetPrompt)
             buildGenerativeUiPrompt(settings.generativeUi, model).takeIf { it.isNotBlank() }?.let(::add)
             val hasImageGenTool = tools.any { it.name == "generate_image" }

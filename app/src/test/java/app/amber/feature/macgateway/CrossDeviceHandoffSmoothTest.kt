@@ -9,11 +9,21 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.dialogueSourceLabel
+import app.amber.core.model.MessageNode
+import app.amber.core.service.ROUNDTRIP_EXCLUDED_TOOL_NAMES
+import app.amber.core.service.buildCrossDeviceRoundtripSystemPrompt
 import app.amber.core.service.buildHandoffAutoGreetPrompt
 import app.amber.core.service.describeToolActivityNaturally
+import app.amber.core.service.extractRoundtripReplyOutput
 import app.amber.core.settings.secret.SecretStore
 import app.amber.core.utils.JsonInstant
+import app.amber.feature.tools.TOOL_DEVICE_LIST
+import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
+import app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE
+import app.amber.feature.tools.TOOL_SEND_TO_DEVICE
+import app.amber.feature.ui.components.message.formatApprovalCardSummary
 import app.amber.feature.ui.components.message.formatHandoffSourceRowLabel
+import app.amber.feature.ui.components.message.formatIncomingUserSourceLabel
 import app.amber.feature.ui.components.message.isInlineHandoffSourceMarker
 import app.amber.feature.ui.components.message.isInlineHandoffSourceRow
 import app.amber.feature.ui.components.message.resolveAgentPersonaDisplayName
@@ -61,6 +71,7 @@ class CrossDeviceHandoffSmoothTest {
     fun setUp() {
         CrossDeviceContinuityStore.resetForTest()
         HandoffOriginStore.resetForTest()
+        CrossDeviceRoundtripReplyStore.resetForTest()
     }
 
     @Test
@@ -236,6 +247,140 @@ class CrossDeviceHandoffSmoothTest {
 
         assertEquals("正在接力到 Mac…", phrase("handoff_to_device", """{"deviceName":"Mac","kind":"continue"}"""))
         assertEquals("正在把结果带回 iPhone…", phrase("handoff_to_device", """{"deviceName":"iPhone","kind":"return_result"}"""))
+        assertEquals("正在发给 小米 15…", phrase("send_to_device", """{"deviceName":"小米 15","message":"你好"}"""))
+
+        val sendSummary = formatApprovalCardSummary(
+            TOOL_SEND_TO_DEVICE,
+            JsonInstant.parseToJsonElement("""{"deviceId":"iphone-1","message":"帮我查明天上海天气"}"""),
+        )!!
+        assertTrue(sendSummary.contains("发消息给"))
+        assertTrue(sendSummary.contains("帮我查明天上海天气"))
+        assertFalse(sendSummary.contains(TOOL_SEND_TO_DEVICE))
+        assertFalse(sendSummary.contains("deviceId"))
+    }
+
+    @Test
+    fun roundtripReplyStoreToolIsolationReplyExtractionAndChunkedReturnMatchSpec() {
+        // 1. User bubble incoming source tag renders only cross-device "来自 ..." annotations
+        assertEquals("来自 iPhone 18 Pro", formatIncomingUserSourceLabel("来自 iPhone 18 Pro"))
+        assertEquals(null, formatIncomingUserSourceLabel("cloud"))
+        assertEquals(null, formatIncomingUserSourceLabel("mac"))
+        assertEquals(null, formatIncomingUserSourceLabel("   "))
+
+        // 2. B-side tool isolation excludes send_to_device while preserving local tools
+        assertTrue(TOOL_SEND_TO_DEVICE in ROUNDTRIP_EXCLUDED_TOOL_NAMES)
+        assertTrue(TOOL_HANDOFF_TO_DEVICE in ROUNDTRIP_EXCLUDED_TOOL_NAMES)
+        assertTrue(TOOL_RELAY_SEND_TO_DEVICE in ROUNDTRIP_EXCLUDED_TOOL_NAMES)
+        assertFalse(TOOL_DEVICE_LIST in ROUNDTRIP_EXCLUDED_TOOL_NAMES)
+        assertFalse("search_web" in ROUNDTRIP_EXCLUDED_TOOL_NAMES)
+        assertFalse("get_time_info" in ROUNDTRIP_EXCLUDED_TOOL_NAMES)
+
+        val sysPrompt = buildCrossDeviceRoundtripSystemPrompt("iPhone 18 Pro")
+        assertTrue(sysPrompt.startsWith("[internal:cross_device_roundtrip]"))
+        assertTrue(sysPrompt.contains("iPhone 18 Pro"))
+        assertTrue(sysPrompt.contains("自动带回"))
+
+        // 3. Reply extraction collects visible text + direct non-process attachments after anchor only
+        val anchorUser = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("查明天上海天气")))
+        val anchorNode = MessageNode.of(anchorUser)
+        val assistantWithToolAndMedia = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Tool(
+                    toolCallId = "tc-1",
+                    toolName = "screen_screenshot",
+                    input = "{}",
+                    output = listOf(UIMessagePart.Image("file:///process-only.jpg")),
+                ),
+                UIMessagePart.Text("明天上海晴转多云，12–21°C。"),
+                UIMessagePart.Image("file:///final-chart.png"),
+            ),
+        )
+        val laterUser = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("另一句本机提问")))
+        val laterAssistant = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("这是后面别的回复")))
+        val extracted = extractRoundtripReplyOutput(
+            nodes = listOf(
+                anchorNode,
+                MessageNode.of(assistantWithToolAndMedia),
+                MessageNode.of(laterUser),
+                MessageNode.of(laterAssistant),
+            ),
+            anchorMessageId = anchorNode.id.toString(),
+        )
+        assertEquals("明天上海晴转多云，12–21°C。", extracted.text)
+        assertEquals(listOf("file:///final-chart.png"), extracted.attachmentPaths)
+
+        // 4. Persistent roundtrip store state machine & 24h terminal retention
+        val t0 = 1_000_000L
+        val record = PendingRoundtripReply(
+            roundtripId = "rt_test_01",
+            handoffId = "hnd_test_01",
+            conversationId = "00000000-0000-0000-0000-000000000010",
+            anchorMessageId = anchorNode.id.toString(),
+            sourceDeviceId = "iphone-18-pro",
+            sourceDeviceName = "iPhone 18 Pro",
+            sourceConversationId = "00000000-0000-0000-0000-000000000020",
+            createdAtMs = t0,
+            expiresAtMs = t0 + 900_000L,
+            updatedAtMs = t0,
+        )
+        assertTrue(CrossDeviceRoundtripReplyStore.putIfAbsent(null, record, t0))
+        assertFalse(CrossDeviceRoundtripReplyStore.putIfAbsent(null, record, t0 + 1))
+        assertEquals("rt_test_01", CrossDeviceRoundtripReplyStore.findByHandoffId(null, "hnd_test_01", t0)?.roundtripId)
+        assertEquals(1, CrossDeviceRoundtripReplyStore.pendingReplies(null, t0).size)
+
+        val claimed = CrossDeviceRoundtripReplyStore.tryBeginReplying(null, "rt_test_01", t0 + 10)
+        assertNotNull(claimed)
+        assertEquals(RoundtripReplyState.REPLYING, claimed?.state)
+        assertEquals(null, CrossDeviceRoundtripReplyStore.tryBeginReplying(null, "rt_test_01", t0 + 20))
+        assertEquals(
+            "rt_test_01",
+            CrossDeviceRoundtripReplyStore.findActiveReplyingForConversation(
+                null,
+                "00000000-0000-0000-0000-000000000010",
+                t0 + 20,
+            )?.roundtripId,
+        )
+
+        val chunkLimit = CrossDeviceUnifiedContract.MAX_HANDOFF_MESSAGE_CHARS
+        val longReply = "甲".repeat(chunkLimit * 2 + 500)
+        val pendingRet = CrossDeviceRoundtripReplyStore.markPendingReturn(
+            context = null,
+            roundtripId = "rt_test_01",
+            replyText = longReply,
+            nowMs = t0 + 30,
+        )!!
+        assertEquals(RoundtripReplyState.PENDING_RETURN, pendingRet.state)
+        val req = CrossDeviceHandoffCoordinator.buildReturnResultRequest(pendingRet, "小米 15")
+        assertEquals(CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT, req.kind)
+        assertEquals("rt_test_01", req.roundtripId)
+        assertFalse(req.autoReturn)
+        assertEquals(3, req.messages?.size)
+        assertEquals(chunkLimit, req.messages?.first()?.text?.length)
+        assertEquals(500, req.messages?.last()?.text?.length)
+        val roundTrippedItem = ConversationHandoffItem(
+            id = "hnd_ret_long",
+            kind = req.kind!!,
+            roundtripId = req.roundtripId,
+            autoReturn = req.autoReturn,
+            summary = req.summary,
+            messages = req.messages.orEmpty(),
+            sourceDeviceId = "xiaomi-15",
+            sourceDeviceName = "小米 15",
+            targetDeviceId = "iphone-18-pro",
+            targetConversationId = "00000000-0000-0000-0000-000000000020",
+            createdAtMs = t0 + 40,
+            expiresAtMs = t0 + 940_000L,
+        )
+        assertEquals(
+            "${"甲".repeat(chunkLimit)}\n\n${"甲".repeat(chunkLimit)}\n\n${"甲".repeat(500)}",
+            CrossDeviceHandoffCoordinator.buildReturnResultBody(roundTrippedItem, "小米 15"),
+        )
+
+        assertTrue(CrossDeviceRoundtripReplyStore.markReturned(null, "rt_test_01", t0 + 50))
+        assertEquals(RoundtripReplyState.RETURNED, CrossDeviceRoundtripReplyStore.get(null, "rt_test_01", t0 + 50)?.state)
+        // Terminal entries cannot be re-entered into pending_return
+        assertEquals(null, CrossDeviceRoundtripReplyStore.markPendingReturn(null, "rt_test_01", "dup", nowMs = t0 + 60))
     }
 
     @Test

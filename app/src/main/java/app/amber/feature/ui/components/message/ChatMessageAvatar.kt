@@ -62,6 +62,15 @@ fun ChatMessageUserAvatar(
     }
 }
 
+internal fun formatIncomingUserSourceLabel(hostSource: String?): String? {
+    val trimmed = hostSource?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    // Only cross-device incoming user messages (e.g. "来自 iPhone 18 Pro") display this badge;
+    // ordinary local-sent cloud/mac user messages carry "cloud"/"mac" and must stay clean.
+    if (!trimmed.startsWith("来自 ")) return null
+    val device = trimmed.removePrefix("来自 ").trim()
+    return if (device.isNotEmpty()) "来自 $device" else null
+}
+
 internal fun resolveAgentPersonaDisplayName(
     isDefault: Boolean,
     displayName: String,

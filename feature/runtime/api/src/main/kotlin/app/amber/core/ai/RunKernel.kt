@@ -115,4 +115,6 @@ class GenerationRunSession(
         app.amber.feature.runtime.ExecutionPolicy.permissive(),
     /** Optional ephemeral user trigger sent only to the provider on step 0, never persisted. */
     val transientInternalUserPrompt: String? = null,
+    /** Optional per-turn dynamic system instruction appended on every step of this run. */
+    val extraSystemPrompt: String? = null,
 )

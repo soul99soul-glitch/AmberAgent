@@ -1153,8 +1153,20 @@ class MacGatewayClient(
             ?.trim()?.takeIf { it.isNotEmpty() }
         val normalizedTargetConvId = request.targetConversationId?.trim()?.takeIf { it.isNotEmpty() }
         val normalizedKind = request.kind?.let(CrossDeviceWave2Contract::normalizeHandoffKind)
+        val normalizedRoundtripId = request.roundtripId
+            ?.trim()
+            ?.filterNot { it.isISOControl() }
+            ?.take(128)
+            ?.takeIf { it.isNotEmpty() }
+        val normalizedAutoReturn = if (normalizedKind == CrossDeviceWave2Contract.HANDOFF_KIND_RETURN_RESULT) {
+            false
+        } else {
+            request.autoReturn
+        }
         var sanitized = request.copy(
             kind = normalizedKind,
+            roundtripId = normalizedRoundtripId,
+            autoReturn = normalizedAutoReturn,
             conversationId = request.conversationId ?: normalizedSourceConvId,
             sourceConversationId = normalizedSourceConvId,
             targetConversationId = normalizedTargetConvId,

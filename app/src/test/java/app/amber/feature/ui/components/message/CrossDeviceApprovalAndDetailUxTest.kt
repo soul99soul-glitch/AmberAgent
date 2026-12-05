@@ -49,6 +49,7 @@ import app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT
 import app.amber.feature.tools.TOOL_DEVICE_SEND_FILE
 import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
 import app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE
+import app.amber.feature.tools.TOOL_SEND_TO_DEVICE
 import app.amber.feature.ui.theme.AmberLight
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
@@ -89,11 +90,13 @@ class CrossDeviceApprovalAndDetailUxTest {
     fun fullAutonomousAutoApprovesPairedCrossDeviceToolsWhileStandardAndCautiousStillAsk() {
         val resolver = PermissionDecisionResolver()
         val cases = listOf(
+            TOOL_SEND_TO_DEVICE to """{"deviceId":"iphone-1","message":"帮我查一下明天北京天气"}""",
+            TOOL_SEND_TO_DEVICE to """{"message":"顺便帮我看看日程"}""",
             TOOL_RELAY_SEND_TO_DEVICE to """{"kind":"clipboard","target_platform":"ios","ttl_seconds":3600,"text":"查询结果"}""",
             TOOL_DEVICE_SEND_FILE to """{"deviceId":"iphone-1","path":"/workspace/report.pdf"}""",
             TOOL_HANDOFF_TO_DEVICE to """{"deviceId":"mac-1","kind":"continue"}""",
             TOOL_HANDOFF_TO_DEVICE to """{"kind":"return_result"}""",
-            TOOL_DELEGATE_TO to """{"target":"mac","task":"整理纪要"}""",
+            TOOL_DELEGATE_TO to """{"target":"cloud","task":"整理纪要"}""",
             TOOL_DEVICE_CALL to """{"deviceId":"mac-1","tool":"mac_run_task","arguments":{"task":"跑单测"}}""",
             TOOL_DEVICE_CALL to """{"deviceId":"mac-1","tool":"screen.snapshot"}""",
             TOOL_DEVICE_SCREEN_SNAPSHOT to """{"deviceId":"mac-1"}""",
@@ -184,7 +187,9 @@ class CrossDeviceApprovalAndDetailUxTest {
     fun dispatcherIssuesOutboundAuthorizationInFullAutonomousAndParksInStandardMode() = runBlocking {
         val delegateCalls = AtomicInteger(0)
         val gateway = object : CrossDeviceToolGateway {
-            override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> = emptyList()
+            override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> = listOf(
+                DeviceCapabilitiesSnapshot(deviceId = "iphone-1", deviceName = "iPhone 18 Pro", platform = "ios", live = true),
+            )
             override suspend fun createDeviceCall(targetDeviceId: String, request: DeviceCallCreateRequest) =
                 DeviceCallStatusResponse(callId = "c-1", status = CrossDeviceUnifiedContract.CALL_STATUS_COMPLETED)
             override suspend fun getDeviceCall(callId: String) =
@@ -235,7 +240,7 @@ class CrossDeviceApprovalAndDetailUxTest {
         val delegatePart = UIMessagePart.Tool(
             toolCallId = "tc-delegate-1",
             toolName = TOOL_DELEGATE_TO,
-            input = """{"target":"mac","task":"帮我查一下今天日程"}""",
+            input = """{"target":"cloud","task":"帮我查一下今天日程"}""",
             approvalState = ToolApprovalState.Auto,
         )
 
@@ -264,6 +269,35 @@ class CrossDeviceApprovalAndDetailUxTest {
         val outputText = executed?.output?.filterIsInstance<UIMessagePart.Text>()?.single()?.text.orEmpty()
         assertFalse("must not be blocked by pending_confirmation", outputText.contains("pending_confirmation"))
         assertTrue(outputText.contains("done"))
+
+        // send_to_device also parks in Standard-Auto and executes with H-01 outbound auth in Full-Autonomous
+        val sendPart = UIMessagePart.Tool(
+            toolCallId = "tc-send-1",
+            toolName = TOOL_SEND_TO_DEVICE,
+            input = """{"deviceId":"iphone-1","message":"帮我查一下明天北京天气"}""",
+            approvalState = ToolApprovalState.Auto,
+        )
+        val parkedSend = dispatcher.execute(
+            tool = sendPart,
+            toolDef = tools[TOOL_SEND_TO_DEVICE],
+            autoApproveTools = true,
+            autoApproveHighRiskTools = false,
+            invocationContext = ToolInvocationContext.Normal,
+            permissionContext = CapabilityPermissionContext(conversationId = convId.toString()),
+        )
+        assertEquals(ToolApprovalState.Pending, parkedSend?.approvalState)
+
+        val executedSend = dispatcher.execute(
+            tool = sendPart,
+            toolDef = tools[TOOL_SEND_TO_DEVICE],
+            autoApproveTools = true,
+            autoApproveHighRiskTools = true,
+            invocationContext = ToolInvocationContext.Normal,
+            permissionContext = CapabilityPermissionContext(conversationId = convId.toString()),
+        )
+        val sendOutText = executedSend?.output?.filterIsInstance<UIMessagePart.Text>()?.single()?.text.orEmpty()
+        assertFalse("send_to_device must not be blocked by pending_confirmation", sendOutText.contains("pending_confirmation"))
+        assertTrue(sendOutText.contains("\"awaitingReply\":true"))
     }
 
     @Test

@@ -217,6 +217,7 @@ internal fun describeToolActivityNaturally(
         "relay_list_inbox" -> "正在查看跨端收件箱"
         "relay_receive_item" -> "正在接收跨端内容"
         "device_list" -> "正在查看在线设备…"
+        "send_to_device" -> "正在发给 ${resolveCrossDeviceName(arguments)}…"
         "device_send_file" -> "正在把文件发给 ${resolveCrossDeviceName(arguments)}…"
         "device_screen_snapshot" -> {
             val hasExplicitTarget = !arguments.stringField("deviceId").isNullOrBlank() ||

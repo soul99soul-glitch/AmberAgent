@@ -336,6 +336,7 @@ class PermissionDecisionResolver(
             policy = adjustment.adjusted
         }
         val crossDeviceApproval = when (tool.toolName) {
+            app.amber.feature.tools.TOOL_SEND_TO_DEVICE,
             app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT,
             app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD,
             app.amber.feature.tools.TOOL_DEVICE_SEND_FILE,
@@ -541,13 +542,14 @@ class PermissionDecisionResolver(
             (obj[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         }
         return when (toolName) {
+            app.amber.feature.tools.TOOL_SEND_TO_DEVICE -> optStr("message") != null
             app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE -> {
                 val rawPlatform = optStr("target_platform", "targetPlatform")
                 rawPlatform == null || app.amber.feature.macgateway.RelayContract.normalizePlatformOrNull(rawPlatform) != null
             }
             app.amber.feature.tools.TOOL_DELEGATE_TO -> {
                 val target = optStr("target")?.lowercase()
-                target == "mac" || target == "cloud"
+                target == "cloud"
             }
             app.amber.feature.tools.TOOL_DEVICE_CALL,
             app.amber.feature.tools.TOOL_DEVICE_SEND_FILE -> optStr("deviceId") != null

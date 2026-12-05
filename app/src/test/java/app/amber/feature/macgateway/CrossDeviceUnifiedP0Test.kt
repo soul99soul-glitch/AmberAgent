@@ -37,6 +37,7 @@ import app.amber.feature.tools.TOOL_DEVICE_LIST
 import app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT
 import app.amber.feature.tools.TOOL_DEVICE_SEND_FILE
 import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
+import app.amber.feature.tools.TOOL_SEND_TO_DEVICE
 import com.sun.net.httpserver.HttpServer
 import java.io.File
 import java.net.InetSocketAddress
@@ -390,16 +391,19 @@ class CrossDeviceUnifiedP0Test {
             assertEquals(
                 setOf(
                     TOOL_DEVICE_LIST,
+                    TOOL_SEND_TO_DEVICE,
                     TOOL_DEVICE_CALL,
                     TOOL_DEVICE_SCREEN_SNAPSHOT,
                     app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD,
                     TOOL_DEVICE_SEND_FILE,
-                    TOOL_HANDOFF_TO_DEVICE,
                     TOOL_DELEGATE_TO,
                 ),
                 tools.map { it.name }.toSet(),
             )
+            assertFalse(tools.any { it.name == TOOL_HANDOFF_TO_DEVICE })
             val byName = tools.associateBy { it.name }
+            assertTrue(byName.getValue(TOOL_DEVICE_SEND_FILE).description.contains(TOOL_SEND_TO_DEVICE))
+            assertTrue(byName.getValue(TOOL_DEVICE_CALL).description.contains(TOOL_SEND_TO_DEVICE))
 
             // 1. device_list (no approval)
             assertFalse(byName.getValue(TOOL_DEVICE_LIST).needsApproval)
@@ -463,39 +467,50 @@ class CrossDeviceUnifiedP0Test {
             val remoteImage = remoteSnapOut.filterIsInstance<UIMessagePart.Image>().single()
             assertTrue(remoteImage.url.startsWith("file://"))
 
-            // 4. handoff_to_device (requires host outbound authorization, returns structured handoffId without heavy out card)
-            assertTrue(byName.getValue(TOOL_HANDOFF_TO_DEVICE).needsApproval)
-            val handoffOut = kotlinx.coroutines.withContext(
-                CrossDeviceOutboundAuthorization.forUserHandoff(
+            // 4. send_to_device (requires host outbound authorization, defaults to message-only without history, returns roundtripId)
+            assertTrue(byName.getValue(TOOL_SEND_TO_DEVICE).needsApproval)
+            val sendOut = kotlinx.coroutines.withContext(
+                CrossDeviceOutboundAuthorization.forSendToDevice(
                     conversationId = convId.toString(),
                     targetDeviceId = "mac-studio-1",
                 ),
             ) {
-                byName.getValue(TOOL_HANDOFF_TO_DEVICE).execute(
+                byName.getValue(TOOL_SEND_TO_DEVICE).execute(
                     buildJsonObject {
                         put("deviceId", "mac-studio-1")
-                        put("pendingTask", "继续看编译报错")
+                        put("message", "帮我查一下明天北京天气")
                     },
                 )
             }
-            assertTrue(handoffOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
-            val handoffJson = wireJson.parseToJsonElement(
-                handoffOut.filterIsInstance<UIMessagePart.Text>().single().text,
+            assertTrue(sendOut.filterIsInstance<UIMessagePart.CrossDeviceCard>().isEmpty())
+            val sendJson = wireJson.parseToJsonElement(
+                sendOut.filterIsInstance<UIMessagePart.Text>().single().text,
             ).jsonObject
-            assertEquals("ho-out-1", handoffJson["handoffId"]?.jsonPrimitive?.content)
+            assertEquals("true", sendJson["ok"]?.jsonPrimitive?.content)
+            assertEquals("ho-out-1", sendJson["handoffId"]?.jsonPrimitive?.content)
+            assertTrue(sendJson["roundtripId"]?.jsonPrimitive?.content.orEmpty().startsWith("rt_"))
+            assertEquals("mac-studio-1", sendJson["targetDeviceId"]?.jsonPrimitive?.content)
+            assertEquals("Mac Studio", sendJson["targetDeviceName"]?.jsonPrimitive?.content)
+            assertEquals("true", sendJson["awaitingReply"]?.jsonPrimitive?.content)
+            val wireReq = requireNotNull(fakeGateway.lastHandoffRequest)
+            assertTrue(wireReq.autoReturn)
+            assertEquals(CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE, wireReq.kind)
+            assertEquals(null, wireReq.continuity)
+            assertEquals(null, wireReq.recentMessages)
+            assertEquals(listOf("帮我查一下明天北京天气"), wireReq.messages?.map { it.text })
 
-            // 5. delegate_to (requires host outbound authorization, returns structured execution result without result card)
+            // 5. delegate_to (narrowed to cloud only, requires host outbound authorization, returns structured result without card)
             assertTrue(byName.getValue(TOOL_DELEGATE_TO).needsApproval)
             val delegateOut = kotlinx.coroutines.withContext(
                 CrossDeviceOutboundAuthorization.forDelegate(
                     conversationId = convId.toString(),
-                    target = "mac",
+                    target = "cloud",
                 ),
             ) {
                 byName.getValue(TOOL_DELEGATE_TO).execute(
                     buildJsonObject {
-                        put("target", "mac")
-                        put("task", "把桌面截个图")
+                        put("target", "cloud")
+                        put("task", "巡检今晚邮件")
                     },
                 )
             }
@@ -503,11 +518,112 @@ class CrossDeviceUnifiedP0Test {
             val delegateJson = wireJson.parseToJsonElement(
                 delegateOut.filterIsInstance<UIMessagePart.Text>().single().text,
             ).jsonObject
-            assertEquals("Mac", delegateJson["targetLabel"]?.jsonPrimitive?.content)
+            assertEquals("云端", delegateJson["targetLabel"]?.jsonPrimitive?.content)
             assertEquals("桌面截图已完成", delegateJson["summary"]?.jsonPrimitive?.content)
+            val macDelegateError = runCatching {
+                kotlinx.coroutines.withContext(
+                    CrossDeviceOutboundAuthorization.forDelegate(convId.toString(), "mac"),
+                ) {
+                    byName.getValue(TOOL_DELEGATE_TO).execute(
+                        buildJsonObject {
+                            put("target", "mac")
+                            put("task", "整理桌面")
+                        },
+                    )
+                }
+            }.exceptionOrNull()
+            assertTrue("delegate_to must reject target=mac", macDelegateError != null)
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun sendToDeviceHandlesSingleDeviceAutoResolveMultiDeviceErrorAndOptionalContext() = runBlocking {
+        val convId = Uuid.random()
+        val historyConv = app.amber.core.model.Conversation.ofId(convId).copy(
+            title = "周末计划",
+            messageNodes = listOf(
+                app.amber.core.model.MessageNode.of(UIMessage.user("我们周末去哪玩？")),
+                app.amber.core.model.MessageNode.of(UIMessage.assistant("可以考虑去香山或者怀柔。")),
+            ),
+        )
+        val singlePeerGateway = FakeCrossDeviceToolGateway(
+            remoteDevices = listOf(
+                DeviceCapabilitiesSnapshot(
+                    deviceId = "iphone-18-pro",
+                    deviceName = "iPhone 18 Pro",
+                    platform = "ios",
+                    live = true,
+                ),
+            ),
+        )
+        val singleTools = CrossDeviceTools(
+            context = ContextWrapper(null),
+            gateway = singlePeerGateway,
+            conversationStore = null,
+            handoffConversation = { id -> historyConv.takeIf { it.id == id } },
+            workspaceManager = null,
+            filesManager = null,
+            screenAutomationTools = null,
+            activityStore = AgentToolActivityStore(),
+        ).getTools(convId).associateBy { it.name }
+
+        // Omitting deviceId auto-selects the sole paired device & includeContext=true attaches recent history + continuity
+        val withCtxOut = kotlinx.coroutines.withContext(
+            CrossDeviceOutboundAuthorization.forSendToDevice(conversationId = convId.toString(), targetDeviceId = null),
+        ) {
+            singleTools.getValue(TOOL_SEND_TO_DEVICE).execute(
+                buildJsonObject {
+                    put("message", "把刚才讨论的周末计划接着整理成清单")
+                    put("includeContext", true)
+                },
+            )
+        }
+        val withCtxJson = wireJson.parseToJsonElement(
+            withCtxOut.filterIsInstance<UIMessagePart.Text>().single().text,
+        ).jsonObject
+        assertEquals("true", withCtxJson["ok"]?.jsonPrimitive?.content)
+        assertEquals("iphone-18-pro", withCtxJson["targetDeviceId"]?.jsonPrimitive?.content)
+        val ctxReq = requireNotNull(singlePeerGateway.lastHandoffRequest)
+        assertTrue(ctxReq.autoReturn)
+        assertTrue(ctxReq.continuity != null)
+        assertEquals(3, ctxReq.messages?.size)
+        assertEquals("把刚才讨论的周末计划接着整理成清单", ctxReq.messages?.last()?.text)
+        assertEquals("user", ctxReq.messages?.last()?.role)
+
+        // Multiple paired devices + omitted deviceId -> friendly device list error without uploading
+        val multiPeerGateway = FakeCrossDeviceToolGateway(
+            remoteDevices = listOf(
+                DeviceCapabilitiesSnapshot(deviceId = "iphone-1", deviceName = "iPhone", platform = "ios", live = true),
+                DeviceCapabilitiesSnapshot(deviceId = "mac-1", deviceName = "MacBook Pro", platform = "macos", live = true),
+            ),
+        )
+        val multiTools = CrossDeviceTools(
+            context = ContextWrapper(null),
+            gateway = multiPeerGateway,
+            conversationStore = null,
+            handoffConversation = { null },
+            workspaceManager = null,
+            filesManager = null,
+            screenAutomationTools = null,
+            activityStore = AgentToolActivityStore(),
+        ).getTools(convId).associateBy { it.name }
+
+        val ambiguousOut = kotlinx.coroutines.withContext(
+            CrossDeviceOutboundAuthorization.forSendToDevice(conversationId = convId.toString(), targetDeviceId = null),
+        ) {
+            multiTools.getValue(TOOL_SEND_TO_DEVICE).execute(
+                buildJsonObject { put("message", "你好") },
+            )
+        }
+        val ambiguousJson = wireJson.parseToJsonElement(
+            ambiguousOut.filterIsInstance<UIMessagePart.Text>().single().text,
+        ).jsonObject
+        assertEquals("false", ambiguousJson["ok"]?.jsonPrimitive?.content)
+        assertEquals("target_device_unresolved", ambiguousJson["error"]?.jsonPrimitive?.content)
+        assertEquals(2, ambiguousJson["devices"]?.jsonArray?.size)
+        assertEquals(null, multiPeerGateway.lastHandoffRequest)
     }
 
     // -----------------------------------------------------------------------
@@ -1122,6 +1238,7 @@ class CrossDeviceUnifiedP0Test {
         private val relayDownloadById: Map<String, RelayItemDetail> = emptyMap(),
     ) : CrossDeviceToolGateway {
         var failDeviceCallWith404 = false
+        var lastHandoffRequest: ConversationHandoffCreateRequest? = null
 
         override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> = remoteDevices
 
@@ -1162,9 +1279,13 @@ class CrossDeviceUnifiedP0Test {
         override suspend fun getRelayItem(relayId: String): RelayItemDetail =
             relayDownloadById[relayId] ?: throw MacGatewayException.NotFound("relay_missing")
 
-        override suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem =
-            ConversationHandoffItem(
+        override suspend fun createHandoff(request: ConversationHandoffCreateRequest): ConversationHandoffItem {
+            lastHandoffRequest = request
+            return ConversationHandoffItem(
                 id = "ho-out-1",
+                kind = request.kind ?: CrossDeviceWave2Contract.HANDOFF_KIND_CONTINUE,
+                roundtripId = request.roundtripId,
+                autoReturn = request.autoReturn,
                 title = request.title,
                 summary = request.summary,
                 messages = request.messages.orEmpty(),
@@ -1172,9 +1293,11 @@ class CrossDeviceUnifiedP0Test {
                 sourceDeviceId = "android-self",
                 sourceDeviceName = "Xiaomi 17",
                 sourcePlatform = "android",
+                targetDeviceId = request.targetDeviceId,
                 createdAtMs = 100_000L,
                 expiresAtMs = 1_000_000L,
             )
+        }
 
         override suspend fun delegateTask(
             target: GatewayEndpointRole,

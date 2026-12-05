@@ -3,13 +3,54 @@ package app.amber.feature.macgateway
 import android.app.Application
 import android.app.Notification
 import android.content.Context
+import android.content.ContextWrapper
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import app.amber.agent.data.db.AppDatabase
 import app.amber.agent.PROACTIVE_ACTIVE_CHANNEL_ID
 import app.amber.agent.PROACTIVE_PASSIVE_CHANNEL_ID
 import app.amber.agent.PROACTIVE_URGENT_CHANNEL_ID
+import app.amber.agent.PersonalAgentMainSessionStore
 import app.amber.agent.RouteActivity
+import app.amber.agent.data.db.fts.MessageFtsManager
+import app.amber.ai.core.MessageRole
+import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.dialogueSourceLabel
+import app.amber.core.files.FilesManager
+import app.amber.core.infra.AppScope
+import app.amber.core.model.Conversation
+import app.amber.core.repository.ConversationRepository
+import app.amber.core.repository.FilesRepository
+import app.amber.core.service.ChatErrorStore
+import app.amber.core.service.ConversationStore
+import app.amber.core.service.PendingMessageQueue
+import app.amber.core.service.PendingMessageStore
+import app.amber.core.settings.Settings
+import app.amber.core.settings.prefs.SettingsAggregator
+import app.amber.core.settings.secret.SecretStore
+import app.amber.core.sync.core.SyncRestoreWriteGate
+import app.amber.review.ReflectionFixture
+import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.net.InetSocketAddress
+import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -429,5 +470,436 @@ class ProactivePushMessageTest {
         )
         assertEquals(1, posted.size)
         assertEquals(listOf("sig_fresh"), marked)
+    }
+
+    @Test
+    fun `handoff zero-body notification copy matches spec section 3_3 and never leaks chat body`() {
+        val roundtripMsg = ProactivePushMessage.parseForPairing(
+            data = mapOf(
+                "amber_v" to "1",
+                "type" to "handoff",
+                "title" to "来自 iPhone 18 Pro 的消息",
+                "body" to "点击查看并自动回复",
+                "gateway_id" to pairedConnection.gatewayId,
+                "device_id" to pairedConnection.deviceId,
+                "handoff_id" to "hnd_rt_1",
+                "handoff_kind" to "continue",
+                "roundtrip_id" to "rt_1234",
+                "auto_return" to "true",
+            ),
+            connection = pairedConnection,
+        )!!
+        assertEquals("rt_1234", roundtripMsg.roundtripId)
+        assertTrue(roundtripMsg.autoReturn)
+        assertEquals(
+            "来自 iPhone 18 Pro 的消息" to "点击查看并自动回复",
+            ProactiveNotificationPresenter.formatZeroBodyHandoffNotificationCopy(roundtripMsg),
+        )
+
+        val returnMsg = ProactivePushMessage.parseForPairing(
+            data = mapOf(
+                "amber_v" to "1",
+                "type" to "handoff",
+                "title" to "来自 小米 15 的回复",
+                "body" to "已带回原对话，点击查看",
+                "gateway_id" to pairedConnection.gatewayId,
+                "device_id" to pairedConnection.deviceId,
+                "handoff_id" to "hnd_ret_1",
+                "handoff_kind" to "return_result",
+                "roundtrip_id" to "rt_1234",
+            ),
+            connection = pairedConnection,
+        )!!
+        assertEquals(
+            "来自 小米 15 的回复" to "已带回原对话，点击查看",
+            ProactiveNotificationPresenter.formatZeroBodyHandoffNotificationCopy(returnMsg),
+        )
+
+        val legacyMsg = ProactivePushMessage.parseForPairing(
+            data = mapOf(
+                "amber_v" to "1",
+                "type" to "handoff",
+                "title" to "来自 MacBook Pro 的对话接力",
+                "body" to "点击继续对话",
+                "gateway_id" to pairedConnection.gatewayId,
+                "device_id" to pairedConnection.deviceId,
+                "handoff_id" to "hnd_leg_1",
+                "handoff_kind" to "continue",
+            ),
+            connection = pairedConnection,
+        )!!
+        assertEquals(
+            "来自 MacBook Pro 的对话接力" to "点击继续对话",
+            ProactiveNotificationPresenter.formatZeroBodyHandoffNotificationCopy(legacyMsg),
+        )
+
+        // Rogue chat content in title/body must never leak into the system notification
+        val rogueMsg = roundtripMsg.copy(title = "私密密码是 123456", body = "详细聊天正文")
+        val (safeTitle, safeBody) = ProactiveNotificationPresenter.formatZeroBodyHandoffNotificationCopy(rogueMsg)
+        assertFalse(safeTitle.contains("123456"))
+        assertFalse(safeBody.contains("详细聊天正文"))
+        assertEquals("点击查看并自动回复", safeBody)
+    }
+
+    @Test
+    fun `roundtrip background fcm persists before ack resumes on foreground retries return and deduplicates return_result`() = runBlocking {
+        CrossDeviceRoundtripReplyStore.resetForTest()
+        CrossDeviceContinuityStore.resetForTest()
+        HandoffOriginStore.resetForTest()
+
+        val tempDir = Files.createTempDirectory("amber-roundtrip-e2e").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val foreground = MutableStateFlow(false)
+        val deletedIds = CopyOnWriteArrayList<String>()
+        val postedReturns = CopyOnWriteArrayList<String>()
+        val postAttempts = AtomicInteger(0)
+        val triggeredReplies = CopyOnWriteArrayList<Pair<Uuid, String>>()
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val convId = Uuid.random()
+        val originConvId = Uuid.random()
+        val deletedConvId = Uuid.random()
+
+        val currentHandoffsJson = java.util.concurrent.atomic.AtomicReference(
+            """
+                [
+                  {
+                    "id": "hnd_bg_01",
+                    "kind": "continue",
+                    "roundtripId": "rt_bg_01",
+                    "autoReturn": true,
+                    "sourceConversationId": "$originConvId",
+                    "sourceDeviceId": "iphone-18-pro",
+                    "sourceDeviceName": "iPhone 18 Pro",
+                    "sourcePlatform": "ios",
+                    "targetDeviceId": "xiaomi-15",
+                    "summary": "帮我查一下明天北京天气",
+                    "pendingTask": "帮我查一下明天北京天气",
+                    "messages": [
+                      { "role": "user", "text": "帮我查一下明天北京天气" }
+                    ],
+                    "createdAtMs": 1000,
+                    "expiresAtMs": 9999999999999
+                  }
+                ]
+            """.trimIndent(),
+        )
+
+        server.createContext("/v2/handoff") { ex ->
+            when (ex.requestMethod.uppercase()) {
+                "POST" -> {
+                    val reqBody = ex.requestBody.bufferedReader().use { it.readText() }
+                    val attempt = postAttempts.incrementAndGet()
+                    if (attempt == 1) {
+                        // First attempt fails with transient 503 -> triggers backoff retry
+                        val err = """{"error":"service_unavailable"}""".toByteArray()
+                        ex.sendResponseHeaders(503, err.size.toLong())
+                        ex.responseBody.use { it.write(err) }
+                    } else {
+                        postedReturns += reqBody
+                        val resp = """
+                            {
+                              "id": "hnd_ret_created",
+                              "kind": "return_result",
+                              "roundtripId": "rt_bg_01",
+                              "autoReturn": false,
+                              "summary": "明天北京晴，10-20°C。",
+                              "sourceDeviceId": "xiaomi-15",
+                              "sourceDeviceName": "小米 15",
+                              "sourcePlatform": "android",
+                              "targetDeviceId": "iphone-18-pro",
+                              "targetConversationId": "$originConvId",
+                              "createdAtMs": 2000,
+                              "expiresAtMs": 9999999999999
+                            }
+                        """.trimIndent().toByteArray()
+                        ex.sendResponseHeaders(200, resp.size.toLong())
+                        ex.responseBody.use { it.write(resp) }
+                    }
+                }
+                "DELETE" -> {
+                    val id = ex.requestURI.path.substringAfterLast('/')
+                    deletedIds += id
+                    val resp = """{"deleted":true,"id":"$id"}""".toByteArray()
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                else -> {
+                    val resp = """{"items":${currentHandoffsJson.get()},"serverTimeMs":2000}""".toByteArray()
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+            }
+        }
+        server.createContext("/v2/cross-device/inbox") { ex ->
+            val resp = """{"approvals":[],"handoffs":${currentHandoffsJson.get()},"relays":[],"serverTimeMs":2000}""".toByteArray()
+            ex.sendResponseHeaders(200, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+        server.createContext("/v1/status") { ex ->
+            val resp = """{"gateway":{"id":"gw-1","name":"Cloud"},"device":{"id":"xiaomi-15","name":"小米 15"}}""".toByteArray()
+            ex.sendResponseHeaders(200, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+        server.start()
+
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        db.openHelper.writableDatabase.execSQL(
+            "CREATE TABLE IF NOT EXISTS message_fts(text TEXT, node_id TEXT, message_id TEXT, conversation_id TEXT, title TEXT, update_at TEXT)",
+        )
+        db.openHelper.writableDatabase.execSQL(
+            "CREATE TABLE IF NOT EXISTS conversation_title_fts(title TEXT, conversation_id TEXT, update_at TEXT)",
+        )
+        val gate = SyncRestoreWriteGate()
+        val files = FilesManager(context, FilesRepository(db.managedFileDao()), AppScope(), gate)
+        val convRepo = ConversationRepository(
+            conversationDAO = db.conversationDao(),
+            messageNodeDAO = db.messageNodeDao(),
+            messageStatsDAO = db.messageStatsDao(),
+            favoriteDAO = db.favoriteDao(),
+            database = db,
+            filesManager = files,
+            messageFtsManager = MessageFtsManager(db),
+            restoreWriteGate = gate,
+        )
+        convRepo.insertConversation(Conversation.ofId(convId).copy(title = "主对话"))
+        convRepo.insertConversation(Conversation.ofId(originConvId).copy(title = "原对话"))
+        val aggregator = ReflectionFixture.allocate<SettingsAggregator>()
+        ReflectionFixture.set(aggregator, "_settingsFlow", MutableStateFlow(Settings()))
+        val pendingStore = PendingMessageStore(
+            object : ContextWrapper(context) { override fun getFilesDir() = tempDir },
+            Json,
+        )
+        val pendingQueue = PendingMessageQueue(scope, pendingStore, gate)
+        val convStore = ConversationStore(convRepo, aggregator, scope, files, pendingQueue, ChatErrorStore(), gate)
+
+        try {
+            val prefsFile = File(tempDir, "mac_gw_rt.preferences_pb")
+            val dataStore = PreferenceDataStoreFactory.create(scope = scope) { prefsFile }
+            val secretStore = SecretStore(
+                object : app.amber.core.settings.secret.SecretStoreBackend {
+                    private val m = LinkedHashMap<String, String>()
+                    override fun get(key: String) = m[key]
+                    override fun put(key: String, value: String) { m[key] = value }
+                    override fun remove(key: String) { m.remove(key) }
+                    override fun keys() = m.keys.toSet()
+                },
+                object : app.amber.core.settings.secret.SecretCipher {
+                    override fun encrypt(plaintext: String) = plaintext
+                    override fun decrypt(stored: String) = stored
+                },
+            )
+            GatewayTokenVault(secretStore).write("gw-1", "tok-1")
+            val conn = MacGatewayConnection(
+                gatewayId = "gw-1",
+                deviceId = "xiaomi-15",
+                name = "Amber Cloud",
+                addrs = listOf("127.0.0.1"),
+                port = server.address.port,
+                fingerprint = "unused",
+                role = GatewayEndpointRole.CLOUD,
+            )
+            dataStore.edit { prefs ->
+                prefs[stringPreferencesKey("connection")] =
+                    MacGatewayJson.encodeToString(MacGatewayConnection.serializer(), conn)
+            }
+            val macRepo = MacGatewayRepository(
+                context = context,
+                appScope = scope,
+                secretStore = secretStore,
+                dataStore = dataStore,
+                foregroundFlow = foreground,
+                clientFactory = { c, token ->
+                    MacGatewayClient(
+                        addrs = c.addrs,
+                        port = c.port,
+                        fingerprint = c.fingerprint,
+                        token = token,
+                        scheme = "http",
+                        endpointRole = c.role ?: GatewayEndpointRole.CLOUD,
+                    )
+                },
+                backgroundDispatcher = Dispatchers.IO,
+                todoSyncStateStore = InMemoryTodoSyncStateStore(),
+                deviceContextPrefStore = InMemoryDeviceContextPreferenceStore(),
+            )
+            macRepo.awaitReady()
+            val generation = macRepo.connectionGeneration.value
+
+            val mainStore = ReflectionFixture.allocate<PersonalAgentMainSessionStore>()
+            val coordinator = CrossDeviceHandoffCoordinator(
+                context = context,
+                appScope = scope,
+                macGatewayRepository = macRepo,
+                conversationStore = convStore,
+                filesManager = files,
+                mainSessionStore = mainStore,
+                chatServiceProvider = { error("not used in override test") },
+                returnRetryDelaysMs = listOf(10L, 10L),
+                localDeviceNameProvider = { "小米 15" },
+                triggerRoundtripReplyOverride = { cid, rtId ->
+                    triggeredReplies += (cid to rtId)
+                    true
+                },
+            )
+            coordinator.setActiveConversation(convId)
+            coordinator.start()
+
+            // 1. Background FCM poll + ingest: persists user bubble + PendingRoundtripReply BEFORE ACK, does NOT run LLM in background
+            val inbox = macRepo.pollCrossDeviceInbox(expectedGeneration = generation, fullSnapshot = true)
+            assertNotNull(inbox)
+            assertTrue(coordinator.ingestPushedHandoff("hnd_bg_01", generation))
+            assertEquals(listOf("hnd_bg_01"), deletedIds)
+            assertTrue("Must not trigger LLM while backgrounded", triggeredReplies.isEmpty())
+            assertEquals(convId, coordinator.conversationForHandoff("hnd_bg_01"))
+
+            val bMessages = convRepo.getConversationById(convId)!!.currentMessages
+            assertEquals(1, bMessages.size)
+            assertEquals(MessageRole.USER, bMessages.single().role)
+            assertEquals("来自 iPhone 18 Pro", bMessages.single().dialogueSourceLabel)
+            assertEquals("帮我查一下明天北京天气", (bMessages.single().parts.single() as UIMessagePart.Text).text)
+
+            val persistedPending = CrossDeviceRoundtripReplyStore.get(context, "rt_bg_01")
+            assertNotNull(persistedPending)
+            assertEquals(RoundtripReplyState.PENDING_REPLY, persistedPending!!.state)
+
+            // 2. Duplicate delivery with different handoffId but same roundtripId -> idempotently ACKed, zero duplicate user messages
+            currentHandoffsJson.set(
+                """
+                    [
+                      {
+                        "id": "hnd_bg_01_dup",
+                        "kind": "continue",
+                        "roundtripId": "rt_bg_01",
+                        "autoReturn": true,
+                        "sourceConversationId": "$originConvId",
+                        "sourceDeviceId": "iphone-18-pro",
+                        "sourceDeviceName": "iPhone 18 Pro",
+                        "sourcePlatform": "ios",
+                        "targetDeviceId": "xiaomi-15",
+                        "summary": "帮我查一下明天北京天气",
+                        "pendingTask": "帮我查一下明天北京天气",
+                        "messages": [
+                          { "role": "user", "text": "帮我查一下明天北京天气" }
+                        ],
+                        "createdAtMs": 1005,
+                        "expiresAtMs": 9999999999999
+                      }
+                    ]
+                """.trimIndent(),
+            )
+            assertNotNull(macRepo.pollCrossDeviceInbox(expectedGeneration = generation, fullSnapshot = true))
+            assertTrue(coordinator.ingestPushedHandoff("hnd_bg_01_dup", generation))
+            assertEquals(1, convRepo.getConversationById(convId)!!.currentMessages.size)
+            assertTrue("hnd_bg_01_dup" in deletedIds)
+
+            // 3. Returning to foreground immediately auto-triggers the persisted roundtrip reply
+            foreground.value = true
+            withTimeout(3_000L) {
+                while (triggeredReplies.isEmpty()) delay(20L)
+            }
+            assertEquals(listOf(convId to "rt_bg_01"), triggeredReplies.toList())
+
+            // 4. Auto-return delivery retries transient 503 and sends return_result(autoReturn=false)
+            assertNotNull(CrossDeviceRoundtripReplyStore.tryBeginReplying(context, "rt_bg_01"))
+            val pendingReturn = CrossDeviceRoundtripReplyStore.markPendingReturn(
+                context = context,
+                roundtripId = "rt_bg_01",
+                replyText = "明天北京晴，10-20°C。",
+            )!!
+            assertTrue(coordinator.deliverReturnResult(pendingReturn))
+            assertEquals(2, postAttempts.get())
+            assertEquals(1, postedReturns.size)
+            val postedJson = MacGatewayJson.parseToJsonElement(postedReturns.single()).jsonObject
+            assertEquals("return_result", postedJson["kind"]?.jsonPrimitive?.content)
+            assertEquals("rt_bg_01", postedJson["roundtripId"]?.jsonPrimitive?.content)
+            assertEquals("false", postedJson["autoReturn"]?.jsonPrimitive?.content)
+            assertEquals("iphone-18-pro", postedJson["targetDeviceId"]?.jsonPrimitive?.content)
+            assertEquals(originConvId.toString(), postedJson["targetConversationId"]?.jsonPrimitive?.content)
+            assertEquals(RoundtripReplyState.RETURNED, CrossDeviceRoundtripReplyStore.get(context, "rt_bg_01")?.state)
+
+            // 5. A-side applyReturnResultHandoff deduplicates by roundtripId across distinct handoffIds & triggers 0 LLM turns
+            // 6. return_result targeting a deleted conversation discards safely & ACKs without error
+            currentHandoffsJson.set(
+                """
+                    [
+                      {
+                        "id": "hnd_ret_a1",
+                        "kind": "return_result",
+                        "roundtripId": "rt_ret_dedup",
+                        "autoReturn": false,
+                        "summary": "明天北京晴，10-20°C。",
+                        "messages": [
+                          { "role": "assistant", "text": "明天北京晴，10-20°C。" }
+                        ],
+                        "sourceDeviceId": "iphone-18-pro",
+                        "sourceDeviceName": "iPhone 18 Pro",
+                        "sourcePlatform": "ios",
+                        "targetDeviceId": "xiaomi-15",
+                        "targetConversationId": "$originConvId",
+                        "createdAtMs": 3000,
+                        "expiresAtMs": 9999999999999
+                      },
+                      {
+                        "id": "hnd_ret_a2",
+                        "kind": "return_result",
+                        "roundtripId": "rt_ret_dedup",
+                        "autoReturn": false,
+                        "summary": "明天北京晴，10-20°C。",
+                        "messages": [
+                          { "role": "assistant", "text": "明天北京晴，10-20°C。" }
+                        ],
+                        "sourceDeviceId": "iphone-18-pro",
+                        "sourceDeviceName": "iPhone 18 Pro",
+                        "sourcePlatform": "ios",
+                        "targetDeviceId": "xiaomi-15",
+                        "targetConversationId": "$originConvId",
+                        "createdAtMs": 3001,
+                        "expiresAtMs": 9999999999999
+                      },
+                      {
+                        "id": "hnd_ret_deleted",
+                        "kind": "return_result",
+                        "roundtripId": "rt_deleted",
+                        "autoReturn": false,
+                        "summary": "忽略已删除会话",
+                        "messages": [
+                          { "role": "assistant", "text": "忽略已删除会话" }
+                        ],
+                        "sourceDeviceId": "iphone-18-pro",
+                        "sourceDeviceName": "iPhone 18 Pro",
+                        "sourcePlatform": "ios",
+                        "targetDeviceId": "xiaomi-15",
+                        "targetConversationId": "$deletedConvId",
+                        "createdAtMs": 3002,
+                        "expiresAtMs": 9999999999999
+                      }
+                    ]
+                """.trimIndent(),
+            )
+            assertNotNull(macRepo.pollCrossDeviceInbox(expectedGeneration = generation, fullSnapshot = true))
+            withTimeout(3_000L) {
+                while ("hnd_ret_a1" !in deletedIds || "hnd_ret_a2" !in deletedIds || "hnd_ret_deleted" !in deletedIds) {
+                    delay(20L)
+                }
+            }
+            val originMessages = convRepo.getConversationById(originConvId)!!.currentMessages
+            assertEquals(1, originMessages.size)
+            assertEquals(MessageRole.ASSISTANT, originMessages.single().role)
+            assertEquals("iPhone 18 Pro", originMessages.single().dialogueSourceLabel)
+            assertEquals("明天北京晴，10-20°C。", (originMessages.single().parts.single() as UIMessagePart.Text).text)
+            // Zero new reply turns triggered by return_result (anti-ping-pong)
+            assertEquals(1, triggeredReplies.size)
+        } finally {
+            convStore.cleanup()
+            pendingQueue.cleanup()
+            scope.cancel()
+            db.close()
+            server.stop(0)
+            tempDir.deleteRecursively()
+            CrossDeviceRoundtripReplyStore.resetForTest()
+        }
     }
 }

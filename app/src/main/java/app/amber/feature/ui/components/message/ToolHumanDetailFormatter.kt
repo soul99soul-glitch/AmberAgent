@@ -16,6 +16,7 @@ import app.amber.feature.tools.TOOL_DEVICE_SCREEN_RECORD
 import app.amber.feature.tools.TOOL_DEVICE_SCREEN_SNAPSHOT
 import app.amber.feature.tools.TOOL_DEVICE_SEND_FILE
 import app.amber.feature.tools.TOOL_HANDOFF_TO_DEVICE
+import app.amber.feature.tools.TOOL_SEND_TO_DEVICE
 import app.amber.feature.tools.TOOL_RELAY_LIST_INBOX
 import app.amber.feature.tools.TOOL_RELAY_RECEIVE_ITEM
 import app.amber.feature.tools.TOOL_RELAY_SEND_TO_DEVICE
@@ -183,6 +184,14 @@ internal fun formatCrossDeviceToolTitle(toolName: String, arguments: JsonElement
     TOOL_RELAY_LIST_INBOX -> "查看跨端收件箱"
     TOOL_RELAY_RECEIVE_ITEM -> "接收其他设备发来的内容"
     TOOL_DEVICE_LIST -> "查看在线设备"
+    TOOL_SEND_TO_DEVICE -> {
+        val target = formatCrossDeviceTargetLabel(
+            platform = null,
+            deviceId = arguments.strArg("deviceId"),
+            fallback = "已配对设备",
+        )
+        "发消息给 $target"
+    }
     TOOL_DEVICE_SEND_FILE -> {
         val target = formatCrossDeviceTargetLabel(platform = null, deviceId = arguments.strArg("deviceId"))
         "发文件给 $target"
@@ -233,6 +242,18 @@ internal fun formatApprovalCardSummary(
     toolName: String,
     arguments: JsonElement?,
 ): String? = when (toolName) {
+    TOOL_SEND_TO_DEVICE -> {
+        val target = formatCrossDeviceTargetLabel(
+            platform = null,
+            deviceId = arguments.strArg("deviceId"),
+            fallback = "已配对设备",
+        )
+        val message = arguments.rawStrArg("message")?.compactPreview(48)
+        val withContext = arguments?.jsonObjectOrNull?.get("includeContext")
+            ?.let { (it as? JsonPrimitive)?.contentOrNull?.equals("true", ignoreCase = true) } == true
+        val suffix = if (withContext) "（附带当前对话背景）" else ""
+        if (message != null) "发消息给 $target：$message$suffix" else "发消息给 $target$suffix"
+    }
     TOOL_RELAY_SEND_TO_DEVICE -> {
         val target = formatCrossDeviceTargetLabel(
             platform = arguments.strArg("target_platform", "targetPlatform"),
@@ -332,7 +353,7 @@ internal fun formatToolDetailSummary(
     val statusText = when (status) {
         AgentToolStatus.WAITING_FOR_PERMISSION -> "等待确认"
         AgentToolStatus.RUNNING -> "正在处理"
-        AgentToolStatus.SUCCEEDED -> if (toolName == TOOL_RELAY_SEND_TO_DEVICE || toolName == TOOL_DEVICE_SEND_FILE) "已发送" else "已完成"
+        AgentToolStatus.SUCCEEDED -> if (toolName == TOOL_SEND_TO_DEVICE || toolName == TOOL_RELAY_SEND_TO_DEVICE || toolName == TOOL_DEVICE_SEND_FILE) "已发送" else "已完成"
         AgentToolStatus.FAILED -> "执行失败"
         AgentToolStatus.TIMED_OUT -> "已超时"
         AgentToolStatus.INTERRUPTED -> "已暂停"
@@ -356,6 +377,30 @@ internal fun formatToolDetailSummary(
     )
 
     return when (toolName) {
+        TOOL_SEND_TO_DEVICE -> {
+            val target = formatCrossDeviceTargetLabel(
+                platform = null,
+                deviceId = arguments.strArg("deviceId"),
+                fallback = "已配对设备",
+            )
+            val message = arguments.rawStrArg("message")
+            val withContext = arguments?.jsonObjectOrNull?.get("includeContext")
+                ?.let { (it as? JsonPrimitive)?.contentOrNull?.equals("true", ignoreCase = true) } == true
+            val fields = listOf(
+                ToolHumanDetailField("目标设备", target),
+                ToolHumanDetailField("发送范围", if (withContext) "本次消息与当前对话背景" else "仅发送本次消息"),
+            )
+            ToolHumanDetailSummary(
+                title = cleanTitle,
+                statusText = statusText,
+                fields = fields,
+                contentLabel = if (message != null) "消息内容" else null,
+                contentBody = message,
+                resultSummary = resultSummary,
+                isError = isError,
+            )
+        }
+
         TOOL_RELAY_SEND_TO_DEVICE -> {
             val target = formatCrossDeviceTargetLabel(
                 platform = arguments.strArg("target_platform", "targetPlatform"),
@@ -627,6 +672,13 @@ private fun extractHumanResultSummary(
 
     if (obj != null) {
         when (toolName) {
+            TOOL_SEND_TO_DEVICE -> {
+                if (obj.strArg("roundtripId") != null || obj.strArg("handoffId") != null) {
+                    val target = obj.strArg("targetDeviceName")
+                        ?: formatCrossDeviceTargetLabel(null, arguments.strArg("deviceId"), fallback = "对方设备")
+                    return "已发给 $target，等待对方回复后自动带回"
+                }
+            }
             TOOL_RELAY_SEND_TO_DEVICE -> {
                 if (obj.strArg("status") == "sent") {
                     val target = formatCrossDeviceTargetLabel(
