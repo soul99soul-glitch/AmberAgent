@@ -40,6 +40,7 @@ class ChatTurnAgent(
 
         var lastMessages: List<UIMessage> = emptyList()
         var failure: Throwable? = null
+        var reportedRunStatus: app.amber.core.agent.runtime.RunStatus? = null
         var hooks: ChatRunHooks? = null
         val checkpointCoalescer = StreamCheckpointCoalescer()
         val conversationUuid = Uuid.parse(input.conversationId.value)
@@ -94,16 +95,20 @@ class ChatTurnAgent(
                     // approval. v1 chat turns stay permissive; narrowing
                     // arrives via sub-agent payloads.
                     executionPolicy = session.executionPolicy,
-                    consumeSteerMessages = hooks?.consumeSteerMessages ?: { emptyList() },
-                    interjectionController = hooks?.interjectionController,
-                    // runId / onTerminal / responsesResume enter the generation
-                    // loop only on the durable path — with the flags off the
-                    // loop keeps the exact legacy non-durable behavior (the
-                    // kernel's durablePath gate also requires them).
+                    consumeSteerMessages = hooks?.takeUnless { session.crossDeviceRoundtrip }?.consumeSteerMessages
+                        ?: { emptyList() },
+                    interjectionController = hooks?.takeUnless { session.crossDeviceRoundtrip }?.interjectionController,
+                    // The durable path owns ledger and stored-response state.
+                    // With it disabled, roundtrips carry the kernel outcome in their artifact.
                     runId = runId.takeIf { hooks?.durable == true },
                     screenRunId = hooks?.screenOwnerId ?: runId,
-                    onTerminal = hooks?.takeIf { it.durable }?.let { h ->
-                        { terminal -> h.onTerminal(runId, terminal) }
+                    onTerminal = when {
+                        hooks?.durable == true -> hooks.let { h -> { terminal -> h.onTerminal(runId, terminal) } }
+                        session.crossDeviceRoundtrip -> { terminal ->
+                            val state = app.amber.feature.runtime.terminalForFlowEnd(null, terminal).first
+                            reportedRunStatus = app.amber.core.agent.runtime.RunStatus.valueOf(state.name)
+                        }
+                        else -> null
                     },
                     // Tool lifecycle events stay gated by the kernel's
                     // durable-path check; passing the writer unconditionally
@@ -112,6 +117,7 @@ class ChatTurnAgent(
                     responsesResume = hooks?.takeIf { it.durable }?.responsesResumeFor?.invoke(runId),
                     transientInternalUserPrompt = session.transientInternalUserPrompt,
                     extraSystemPrompt = session.extraSystemPrompt,
+                    useConversationContinuity = !session.crossDeviceRoundtrip,
                 ),
             ).collect { chunk ->
                 when (chunk) {
@@ -232,6 +238,7 @@ class ChatTurnAgent(
             inputTokens = assistantMsg?.usage?.promptTokens ?: 0,
             outputTokens = assistantMsg?.usage?.completionTokens ?: 0,
             toolCallsCount = lastMessages.sumOf { msg -> msg.parts.count { it is app.amber.ai.ui.UIMessagePart.Tool } },
+            reportedRunStatus = reportedRunStatus,
         )
     }
 }
@@ -518,4 +525,5 @@ data class ChatSession(
     val specialistBotPrompt: String? = null,
     val transientInternalUserPrompt: String? = null,
     val extraSystemPrompt: String? = null,
+    val crossDeviceRoundtrip: Boolean = false,
 )

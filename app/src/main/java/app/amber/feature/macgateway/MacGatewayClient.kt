@@ -1147,7 +1147,8 @@ class MacGatewayClient(
                 )
             }
             ?.takeIf { it.isNotEmpty() }
-            ?: normalizedMessages?.takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES)
+            ?: normalizedMessages?.takeUnless { request.autoReturn || request.roundtripId != null }
+                ?.takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES)
                 ?.map { HandoffMessageSnippet(role = it.role, text = it.text.take(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPET_CHARS)) }
         val normalizedSourceConvId = (request.sourceConversationId ?: request.conversationId)
             ?.trim()?.takeIf { it.isNotEmpty() }
@@ -1177,7 +1178,8 @@ class MacGatewayClient(
             summary = summary,
             messages = normalizedMessages,
             recentMessages = normalizedLegacySnippets,
-            pendingTask = request.pendingTask?.trim()?.take(800)?.takeIf { it.isNotEmpty() },
+            pendingTask = request.pendingTask?.trim()?.take(if (normalizedAutoReturn) 1_000 else 800)
+                ?.takeIf { it.isNotEmpty() },
             targetDeviceId = request.targetDeviceId?.trim()?.takeIf { it.isNotEmpty() },
             targetPlatform = normalizedPlatform,
             continuity = request.continuity?.sanitized(),

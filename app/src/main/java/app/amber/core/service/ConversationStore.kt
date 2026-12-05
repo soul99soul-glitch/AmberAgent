@@ -511,6 +511,9 @@ class ConversationStore(
     internal fun crossDeviceCardNodeId(cardId: String): Uuid =
         Uuid.parse(java.util.UUID.nameUUIDFromBytes("crossDeviceCard:$cardId".toByteArray(Charsets.UTF_8)).toString())
 
+    internal suspend fun findDialogueNodeOwner(nodeId: Uuid): Uuid? =
+        conversationRepo.getConversationIdOfNode(nodeId)?.let(Uuid::parseOrNull)
+
     internal suspend fun findCrossDeviceCard(cardId: String): Pair<Uuid, app.amber.ai.ui.UIMessagePart.CrossDeviceCard>? {
         val owner = conversationRepo.getConversationIdOfNode(crossDeviceCardNodeId(cardId)) ?: return null
         val conversationId = Uuid.parse(owner)

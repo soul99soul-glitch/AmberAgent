@@ -33,6 +33,7 @@ data class ChatTurnInput(
     @SerialName("excluded_tool_names") val excludedToolNames: Set<String> = emptySet(),
     /** Optional per-turn dynamic system instruction (e.g. cross-device roundtrip return notice). */
     @SerialName("extra_system_prompt") val extraSystemPrompt: String? = null,
+    @SerialName("cross_device_roundtrip_id") val crossDeviceRoundtripId: String? = null,
 ) : AgentInput
 
 @Serializable

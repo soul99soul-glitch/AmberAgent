@@ -417,36 +417,17 @@ class CrossDeviceUnifiedP0Test {
             assertTrue(macEntry["capabilities"]!!.jsonArray.any { it.jsonPrimitive.content == "screen.snapshot" })
 
             // 2. device_call (success + 404 degradation)
-            val callOut = kotlinx.coroutines.withContext(
-                requireNotNull(app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(
-                    "device_call", convId.toString(), buildJsonObject { put("tool", "mac_run_task"); put("deviceId", "mac-studio-1") },
-                )),
-            ) {
-                byName.getValue(TOOL_DEVICE_CALL).execute(
-                    buildJsonObject {
-                        put("deviceId", "mac-studio-1")
-                        put("tool", "mac_run_task")
-                        put("arguments", buildJsonObject { put("task", "check disk") })
-                    },
-                )
+            val deviceStatus = buildJsonObject {
+                put("deviceId", "mac-studio-1")
+                put("tool", "device_status")
             }
+            val callOut = byName.getValue(TOOL_DEVICE_CALL).execute(deviceStatus)
             val callJson = wireJson.parseToJsonElement((callOut.first() as UIMessagePart.Text).text).jsonObject
             assertEquals("call-1", callJson["callId"]?.jsonPrimitive?.content)
             assertEquals("completed", callJson["status"]?.jsonPrimitive?.content)
 
             fakeGateway.failDeviceCallWith404 = true
-            val call404Out = kotlinx.coroutines.withContext(
-                requireNotNull(app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(
-                    "device_call", convId.toString(), buildJsonObject { put("tool", "mac_run_task"); put("deviceId", "mac-studio-1") },
-                )),
-            ) {
-                byName.getValue(TOOL_DEVICE_CALL).execute(
-                    buildJsonObject {
-                        put("deviceId", "mac-studio-1")
-                        put("tool", "mac_run_task")
-                    },
-                )
-            }
+            val call404Out = byName.getValue(TOOL_DEVICE_CALL).execute(deviceStatus)
             val call404Json = wireJson.parseToJsonElement((call404Out.first() as UIMessagePart.Text).text).jsonObject
             assertEquals("failed", call404Json["status"]?.jsonPrimitive?.content)
             assertEquals("unsupported", call404Json["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content)
@@ -543,10 +524,9 @@ class CrossDeviceUnifiedP0Test {
         val convId = Uuid.random()
         val historyConv = app.amber.core.model.Conversation.ofId(convId).copy(
             title = "周末计划",
-            messageNodes = listOf(
-                app.amber.core.model.MessageNode.of(UIMessage.user("我们周末去哪玩？")),
-                app.amber.core.model.MessageNode.of(UIMessage.assistant("可以考虑去香山或者怀柔。")),
-            ),
+            messageNodes = List(8) { index ->
+                app.amber.core.model.MessageNode.of(UIMessage.user("历史问题 $index"))
+            },
         )
         val singlePeerGateway = FakeCrossDeviceToolGateway(
             remoteDevices = listOf(
@@ -588,7 +568,8 @@ class CrossDeviceUnifiedP0Test {
         val ctxReq = requireNotNull(singlePeerGateway.lastHandoffRequest)
         assertTrue(ctxReq.autoReturn)
         assertTrue(ctxReq.continuity != null)
-        assertEquals(3, ctxReq.messages?.size)
+        assertEquals(7, ctxReq.messages?.size)
+        assertEquals("历史问题 2", ctxReq.messages?.first()?.text)
         assertEquals("把刚才讨论的周末计划接着整理成清单", ctxReq.messages?.last()?.text)
         assertEquals("user", ctxReq.messages?.last()?.role)
 
@@ -596,7 +577,7 @@ class CrossDeviceUnifiedP0Test {
         val multiPeerGateway = FakeCrossDeviceToolGateway(
             remoteDevices = listOf(
                 DeviceCapabilitiesSnapshot(deviceId = "iphone-1", deviceName = "iPhone", platform = "ios", live = true),
-                DeviceCapabilitiesSnapshot(deviceId = "mac-1", deviceName = "MacBook Pro", platform = "macos", live = true),
+                DeviceCapabilitiesSnapshot(deviceId = "mac-1", deviceName = "MacBook Pro", platform = "macos", live = false),
             ),
         )
         val multiTools = CrossDeviceTools(
@@ -623,6 +604,20 @@ class CrossDeviceUnifiedP0Test {
         assertEquals("false", ambiguousJson["ok"]?.jsonPrimitive?.content)
         assertEquals("target_device_unresolved", ambiguousJson["error"]?.jsonPrimitive?.content)
         assertEquals(2, ambiguousJson["devices"]?.jsonArray?.size)
+        assertEquals(null, multiPeerGateway.lastHandoffRequest)
+
+        multiPeerGateway.failDeviceLookup = true
+        val unavailable = kotlinx.coroutines.withContext(
+            CrossDeviceOutboundAuthorization.forSendToDevice(conversationId = convId.toString()),
+        ) {
+            multiTools.getValue(TOOL_SEND_TO_DEVICE).execute(
+                buildJsonObject { put("message", "网络故障时不要猜设备") },
+            )
+        }
+        val unavailableJson = wireJson.parseToJsonElement(
+            unavailable.filterIsInstance<UIMessagePart.Text>().single().text,
+        ).jsonObject
+        assertEquals("false", unavailableJson["ok"]?.jsonPrimitive?.content)
         assertEquals(null, multiPeerGateway.lastHandoffRequest)
     }
 
@@ -1240,7 +1235,12 @@ class CrossDeviceUnifiedP0Test {
         var failDeviceCallWith404 = false
         var lastHandoffRequest: ConversationHandoffCreateRequest? = null
 
-        override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> = remoteDevices
+        var failDeviceLookup = false
+        override fun cachedOnlineDevices(): List<DeviceCapabilitiesSnapshot> = remoteDevices.filter { it.live }
+        override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> {
+            if (failDeviceLookup) error("Device list unavailable")
+            return remoteDevices
+        }
 
         override suspend fun createDeviceCall(
             targetDeviceId: String,

@@ -18,6 +18,7 @@ import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.core.agent.runtime.AgentDescriptorId
 import app.amber.core.agent.runtime.AgentInput
 import app.amber.core.agent.runtime.AgentRunHandle
@@ -44,6 +45,10 @@ import app.amber.core.settings.prefs.SettingsAggregator
 import app.amber.core.utils.JsonInstant
 import app.amber.feature.chat.api.ChatTurnArtifact
 import app.amber.feature.chat.api.ChatTurnInput
+import app.amber.feature.chat.impl.resolveMessagesAroundIncomingHandoffs
+import app.amber.feature.macgateway.CrossDeviceRoundtripReplyStore
+import app.amber.feature.macgateway.PendingRoundtripReply
+import app.amber.feature.macgateway.RoundtripReplyState
 import app.amber.feature.bubble.AgentBubbleReducer
 import app.amber.feature.bubble.AgentBubbleUiState
 import app.amber.feature.bubble.AgentBubblePhase
@@ -73,6 +78,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -104,6 +110,7 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
     @After
     fun closeOwners() {
         fixtures.forEach { it.close() }
+        CrossDeviceRoundtripReplyStore.resetForTest()
         Dispatchers.resetMain()
     }
 
@@ -463,6 +470,107 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
         }
     }
 
+    @Test
+    fun `busy chat drains two anchored roundtrips and does not return truncated output`() = runBlocking {
+        withTimeout(15_000) {
+            CrossDeviceRoundtripReplyStore.resetForTest()
+            val fixture = fixture(durable = false)
+            val conversationId = Uuid.random()
+            fixture.store.ensureInitialized(conversationId)
+            assertTrue(fixture.coordinator.sendMessage(conversationId, listOf(UIMessagePart.Text("本机提问"))))
+            fixture.runner.firstLaunched.await()
+            val first = incomingNode("第一封来信")
+            val second = incomingNode("第二封来信")
+            for ((key, node) in listOf("rt-one" to first, "rt-two" to second)) {
+                assertEquals(DialogueNodeAppendResult.Inserted, fixture.store.appendDialogueNode(conversationId, node))
+                assertTrue(CrossDeviceRoundtripReplyStore.putIfAbsent(context, roundtripRecord(conversationId, key, node)))
+                assertTrue(fixture.coordinator.triggerCrossDeviceRoundtripReply(conversationId, key))
+            }
+            fixture.runner.publish(0, RunStatus.COMPLETED)
+            fixture.runner.firstSettled.complete(Unit)
+            fixture.runner.secondLaunched.await()
+            assertEquals(first.id.toString(), fixture.runner.turns[1].messageNodeId.value)
+            assertEquals("rt-one", fixture.runner.turns[1].crossDeviceRoundtripId)
+            assertEquals(ROUNDTRIP_EXCLUDED_TOOL_NAMES, fixture.runner.turns[1].excludedToolNames)
+            assertFalse(fixture.runner.turns[1].disableTools)
+
+            fixture.store.updateConversationState(conversationId) { conversation ->
+                val nodes = conversation.messageNodes.toMutableList()
+                val index = nodes.indexOfFirst { it.id == first.id }
+                nodes.add(index + 1, MessageNode.of(UIMessage(role = MessageRole.ASSISTANT,
+                    parts = listOf(UIMessagePart.Text("不应回传的半截回答")))))
+                conversation.copy(messageNodes = nodes)
+            }
+            fixture.runner.publish(1, RunStatus.COMPLETED, ChatTurnArtifact(
+                assistantMessageId = "partial", producedInNode = fixture.runner.turns[1].messageNodeId,
+                reportedRunStatus = RunStatus.OUTPUT_LIMIT,
+            ))
+            val failed = CrossDeviceRoundtripReplyStore.records.first {
+                it["rt-one"]?.state == RoundtripReplyState.PENDING_RETURN
+            }.getValue("rt-one")
+            assertTrue(failed.isFailureNotice)
+            assertFalse(failed.replyText.orEmpty().contains("半截"))
+            fixture.runner.thirdLaunched.await()
+            assertEquals(second.id.toString(), fixture.runner.turns[2].messageNodeId.value)
+            fixture.runner.publish(2, RunStatus.CANCELLED)
+            val cancelled = CrossDeviceRoundtripReplyStore.records.first {
+                it["rt-two"]?.state == RoundtripReplyState.PENDING_RETURN
+            }.getValue("rt-two")
+            assertTrue(cancelled.isFailureNotice)
+            assertTrue(cancelled.replyText.orEmpty().contains("取消"))
+        }
+    }
+
+    @Test
+    fun `same conversation reply keeps its anchor when another message and a passive result arrive`() {
+        val first = incomingNode("第一封")
+        val reply = MessageNode.of(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("第一封的答复"))))
+        val result = MessageNode.of(UIMessage(role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("其他设备回传")),
+            annotations = listOf(UIMessageAnnotation.DialogueHostSource("Mac"))))
+        val second = incomingNode("第二封")
+        val conversation = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(first, reply, result, second))
+        assertEquals(listOf(first.currentMessage, reply.currentMessage),
+            resolveMessagesAroundIncomingHandoffs(conversation, first.id, isRoundtrip = true))
+        assertEquals("第一封的答复", extractRoundtripReplyOutput(conversation.messageNodes, first.id.toString()).text)
+        assertEquals("", extractRoundtripReplyOutput(conversation.messageNodes, Uuid.random().toString()).text)
+    }
+
+    @Test
+    fun `interrupted roundtrip recovery settles once without re-running the model`() = runBlocking {
+        CrossDeviceRoundtripReplyStore.resetForTest()
+        val fixture = fixture()
+        val conversationId = Uuid.random()
+        val node = incomingNode("已接收")
+        val record = roundtripRecord(conversationId, "rt-crash", node)
+        assertTrue(CrossDeviceRoundtripReplyStore.putIfAbsent(context, record))
+        assertNotNull(CrossDeviceRoundtripReplyStore.tryBeginReplying(context, record.roundtripId, runId = "interrupted-run"))
+        runTerminalStore.begin("interrupted-run", conversationId.toString(), null)
+        runTerminalStore.finish("interrupted-run", RunTerminalState.INTERRUPTED)
+        fixture.coordinator.recoverCrossDeviceRoundtripReplies()
+        val recovered = CrossDeviceRoundtripReplyStore.get(context, record.roundtripId)
+        assertEquals(RoundtripReplyState.PENDING_RETURN, recovered?.state)
+        assertTrue(recovered?.isFailureNotice == true)
+        assertEquals(null, CrossDeviceRoundtripReplyStore.markPendingReturn(context, record.roundtripId, "迟到的回调"))
+        assertTrue(fixture.runner.turns.isEmpty())
+    }
+
+    private fun incomingNode(text: String) = MessageNode.of(UIMessage(
+        role = MessageRole.USER,
+        parts = listOf(UIMessagePart.Text(text)),
+        annotations = listOf(UIMessageAnnotation.DialogueHostSource("来自 iPhone")),
+    ))
+
+    private fun roundtripRecord(conversationId: Uuid, key: String, node: MessageNode) = PendingRoundtripReply(
+        roundtripId = key,
+        handoffId = key,
+        conversationId = conversationId.toString(),
+        anchorMessageId = node.id.toString(),
+        sourceDeviceId = "iphone",
+        sourceDeviceName = "iPhone",
+        sourceConversationId = Uuid.random().toString(),
+    )
+
     private fun pendingTool() = MessageNode.of(UIMessage(
         role = MessageRole.ASSISTANT,
         parts = listOf(UIMessagePart.Tool("call", "file_write", "{}", approvalState = ToolApprovalState.Pending)),
@@ -575,6 +683,7 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
         private val snapshots = mutableMapOf<AgentRunId, MutableStateFlow<AgentRunSnapshot>>()
         val firstLaunched = CompletableDeferred<Unit>()
         val secondLaunched = CompletableDeferred<Unit>()
+        val thirdLaunched = CompletableDeferred<Unit>()
         val firstSettlementEntered = CompletableDeferred<Unit>()
         val firstSettled = CompletableDeferred<Unit>()
         val cancelled = mutableListOf<AgentRunId>()
@@ -584,11 +693,13 @@ class ChatRunCoordinatorTest : DurableRuntimeTestBase() {
             handles += handle
             turns += input as ChatTurnInput
             snapshots[handle.runId] = MutableStateFlow(AgentRunSnapshot(handle.runId, null, descriptor, RunStatus.RUNNING, 1, null))
-            if (handles.size == 1) {
-                firstLaunched.complete(Unit)
-            } else {
-                secondWireBeforeFirstSettled = !firstSettled.isCompleted
-                secondLaunched.complete(Unit)
+            when (handles.size) {
+                1 -> firstLaunched.complete(Unit)
+                2 -> {
+                    secondWireBeforeFirstSettled = !firstSettled.isCompleted
+                    secondLaunched.complete(Unit)
+                }
+                3 -> thirdLaunched.complete(Unit)
             }
             return Result.success(handle)
         }

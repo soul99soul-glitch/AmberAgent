@@ -142,7 +142,7 @@ class ChatGenerationRoundEngine(
 
         // Persistent continuity background: injected on every turn while active (compact 800-char
         // budget once context compaction has produced a summary, full 2,400-char budget otherwise).
-        val continuityContextPrompt = conversation?.id?.let { convId ->
+        val continuityContextPrompt = conversation?.id?.takeIf { request.useConversationContinuity }?.let { convId ->
             CrossDeviceContinuityStore.activeRecord(context, convId.toString())?.let { record ->
                 CrossDeviceContinuityBuilder.formatSystemContextBlock(
                     record = record,

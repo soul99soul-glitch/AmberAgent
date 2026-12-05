@@ -95,14 +95,17 @@ class CrossDeviceHandoffCoordinator(
         roundtripOwner ?: conversationStore.findCrossDeviceCard("handoff:continued:$handoffId")?.first
     }
 
-    private fun bindAndTriggerRoundtripReply(conversationId: Uuid, roundtripId: String) {
+    private suspend fun bindAndTriggerRoundtripReply(conversationId: Uuid, roundtripId: String) {
         triggerRoundtripReplyOverride?.let {
             it(conversationId, roundtripId)
             return
         }
-        val service = chatServiceProvider()
-        service.bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
-        service.triggerCrossDeviceRoundtripReply(conversationId, roundtripId)
+        withContext(Dispatchers.Main.immediate) {
+            if (!macGatewayRepository.foregroundState.value) return@withContext
+            val service = chatServiceProvider()
+            service.bindCrossDeviceRoundtripReturnHandler(::launchDeliverReturnResult)
+            service.triggerCrossDeviceRoundtripReply(conversationId, roundtripId)
+        }
     }
 
     private fun launchDeliverReturnResult(record: PendingRoundtripReply) {
@@ -150,6 +153,7 @@ class CrossDeviceHandoffCoordinator(
         appScope.launch {
             macGatewayRepository.foregroundState.collect { foreground ->
                 if (!foreground) return@collect
+                if (triggerRoundtripReplyOverride == null) chatServiceProvider().recoverCrossDeviceRoundtripReplies()
                 val now = nowMs()
                 val pendingReplies = withContext(Dispatchers.IO) {
                     CrossDeviceRoundtripReplyStore.pendingReplies(context, now)
@@ -314,12 +318,14 @@ class CrossDeviceHandoffCoordinator(
             return dismissed
         }
 
-        if (!macGatewayRepository.prepareHandoffContinuation(entry)) return false
+        if (!macGatewayRepository.isCurrentHandoff(entry)) return false
 
+        val messageId = roundtripIncomingMessageId(key)
+        val destination = conversationStore.findDialogueNodeOwner(messageId) ?: requestedConversationId
         val sourceSlot = macGatewayRepository.slot(entry.slotRole)
         val localAttachments = downloadHandoffAttachmentsBestEffort(
             attachments = item.resolvedMessages().flatMap { it.attachments }.distinctBy { it.relayId },
-            destination = requestedConversationId,
+            destination = destination,
             slot = sourceSlot,
             generation = entry.connectionGeneration,
         )
@@ -330,26 +336,28 @@ class CrossDeviceHandoffCoordinator(
 
         // Spec §4.4: only attach collapsible background context row & continuity record when
         // the sender explicitly passed includeContext=true (continuity != null).
-        if (item.continuity != null) {
+        val continuityRecord = item.continuity?.let {
+            CrossDeviceContinuityRecord.fromHandoff(item, localAttachments, acceptedAt).copy(
+                autoGreeted = true,
+                autoGreetAttempted = true,
+            )
+        }
+        if (continuityRecord != null) {
             val sourceCard = CrossDeviceInboxCardProjector.continuedHandoffSourceCard(
                 entry = entry,
                 localAttachments = localAttachments,
                 nowMs = acceptedAt,
             )
-            conversationStore.upsertCrossDeviceCard(requestedConversationId, sourceCard)
+            conversationStore.upsertCrossDeviceCard(destination, sourceCard)
             withContext(Dispatchers.IO) {
                 CrossDeviceContinuityStore.recordForConversation(
                     context = context,
-                    conversationId = requestedConversationId.toString(),
-                    record = CrossDeviceContinuityRecord.fromHandoff(item, localAttachments, acceptedAt).copy(
-                        autoGreeted = true,
-                        autoGreetAttempted = true,
-                    ),
+                    conversationId = destination.toString(),
+                    record = continuityRecord,
                 )
             }
         }
 
-        val messageId = roundtripIncomingMessageId(key)
         val attachmentParts = localAttachments.mapNotNull(::toMessageAttachmentPart)
         val parts = buildList {
             if (incomingText.isNotBlank()) add(UIMessagePart.Text(incomingText))
@@ -361,10 +369,10 @@ class CrossDeviceHandoffCoordinator(
             role = MessageRole.USER,
             parts = parts,
             annotations = listOf(UIMessageAnnotation.DialogueHostSource("来自 $sourceLabel")),
-        ).toMessageNode()
+        ).toMessageNode().copy(id = messageId)
 
         val appendOutcome = conversationStore.appendDialogueNode(
-            conversationId = requestedConversationId,
+            conversationId = destination,
             node = userNode,
             titleHint = incomingText.take(48),
         )
@@ -375,8 +383,11 @@ class CrossDeviceHandoffCoordinator(
         val pendingRecord = PendingRoundtripReply(
             roundtripId = key,
             handoffId = item.id,
-            conversationId = requestedConversationId.toString(),
+            conversationId = destination.toString(),
             anchorMessageId = userNode.id.toString(),
+            continuityPrompt = continuityRecord?.let {
+                CrossDeviceContinuityBuilder.formatSystemContextBlock(it, compact = false)
+            },
             sourceDeviceId = item.sourceDeviceId,
             sourceDeviceName = sourceLabel,
             sourceConversationId = item.sourceConversationId ?: item.conversationId.orEmpty(),
@@ -398,7 +409,7 @@ class CrossDeviceHandoffCoordinator(
         // durable PendingRoundtripReply record are committed.
         val dismissed = macGatewayRepository.dismissHandoff(entry)
         if (macGatewayRepository.foregroundState.value) {
-            bindAndTriggerRoundtripReply(requestedConversationId, key)
+            bindAndTriggerRoundtripReply(destination, key)
         }
         return dismissed
     }
@@ -427,6 +438,9 @@ class CrossDeviceHandoffCoordinator(
             } ?: GatewayEndpointRole.CLOUD
             val slot = macGatewayRepository.slot(slotRole)
             val generation = slot.connectionGeneration.value
+            if (latest.pairingDeviceId.isNotBlank() && slot.state.value.connection?.deviceId != latest.pairingDeviceId) {
+                return false
+            }
             val uploadedAttachments = uploadReturnAttachmentsBestEffort(
                 paths = latest.replyAttachmentPaths,
                 targetDeviceId = latest.sourceDeviceId,
@@ -440,7 +454,8 @@ class CrossDeviceHandoffCoordinator(
             )
 
             val maxAttempts = returnRetryDelaysMs.size + 1
-            for (attempt in 0 until maxAttempts) {
+            val firstAttempt = latest.returnAttempts.coerceAtMost(maxAttempts - 1)
+            for (attempt in firstAttempt until maxAttempts) {
                 try {
                     withContext(Dispatchers.IO) {
                         CrossDeviceRoundtripReplyStore.recordReturnAttempt(context, key, nowMs())

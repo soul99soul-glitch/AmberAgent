@@ -290,6 +290,7 @@ private fun outboundAuthorizationRequiredPart(message: String): List<UIMessagePa
  */
 interface CrossDeviceToolGateway {
     suspend fun listDevices(): List<DeviceCapabilitiesSnapshot>
+    suspend fun listDevicesForSend(): List<DeviceCapabilitiesSnapshot> = listDevices()
     suspend fun createDeviceCall(targetDeviceId: String, request: DeviceCallCreateRequest): DeviceCallStatusResponse
     suspend fun getDeviceCall(callId: String): DeviceCallStatusResponse
     suspend fun screenPeek(request: DeviceScreenPeekRequest): DeviceScreenPeekResponse
@@ -350,6 +351,11 @@ internal class MacGatewayCrossDeviceToolGateway(
 
     override suspend fun lanFetchScreenFrame(ticket: LanTicketResponse, maxEdgePx: Int): ByteArray? =
         lanClient.fetchScreenFrame(ticket, maxEdgePx)
+
+    override suspend fun listDevicesForSend(): List<DeviceCapabilitiesSnapshot> {
+        val slot = cloudSlot().takeIf { it.state.value.connection != null } ?: return emptyList()
+        return slot.listPairedDeviceCapabilities(slot.connectionGeneration.value)
+    }
 
     override suspend fun listDevices(): List<DeviceCapabilitiesSnapshot> {
         val slot = cloudSlot().takeIf { it.state.value.connection != null } ?: return emptyList()
@@ -663,12 +669,12 @@ class CrossDeviceTools(
                                 put("platform", d.platform.ifBlank { "unknown" })
                                 put("online", d.live)
                                 put("lastActiveAt", d.updatedAtMs)
-                                put("capabilities", buildJsonArray { d.tools.forEach(::add) })
+                                put("capabilities", buildJsonArray { d.tools.filterNot { it == "mac_run_task" }.forEach(::add) })
                                 if (d.toolSpecs.isNotEmpty()) {
                                     put(
                                         "toolSpecs",
                                         buildJsonArray {
-                                            d.toolSpecs.forEach { spec ->
+                                            d.toolSpecs.filterNot { it.name == "mac_run_task" }.forEach { spec ->
                                                 add(
                                                     buildJsonObject {
                                                         put("name", spec.name)
@@ -747,11 +753,9 @@ class CrossDeviceTools(
             trackTool(TOOL_DEVICE_CALL, "调用其他设备") {
                 val deviceId = input.reqString("deviceId")
                 val tool = input.reqString("tool")
-                if (tool == "mac_run_task" && currentCoroutineContext()[CrossDeviceOutboundAuthorization]?.matches(
-                        CrossDeviceOutboundAction.DEVICE_TASK, conversationId?.toString(), deviceId,
-                        CrossDeviceOutboundScope.DELEGATE_TASK_BODY,
-                    ) != true
-                ) return@trackTool outboundAuthorizationRequiredPart("需要你先确认目标设备与本次 Mac 任务。")
+                if (tool == "mac_run_task") {
+                    return@trackTool listOf(UIMessagePart.Text("给 Mac 的 Amber 交代事情请使用跨端发消息工具。"))
+                }
                 val arguments = (input.jsonObject["arguments"] as? JsonObject) ?: JsonObject(emptyMap())
                 val orchestrationId = input.optString("orchestrationId")
                 val orchestrationTitle = input.optString("orchestrationTitle")
@@ -1659,7 +1663,7 @@ class CrossDeviceTools(
 
     private fun createSendToDeviceTool(conversationId: Uuid?): Tool = Tool(
         name = TOOL_SEND_TO_DEVICE,
-        description = "给另一台已配对设备（iPhone、Android、Mac、鸿蒙等）的 Amber 发送消息、提问、交代事情或带背景接着聊的唯一主工具。消息直进对方当前对话流，对方 Amber 自动处理并回复，结果自动带回本对话。",
+        description = "给另一台已配对设备（iPhone、Android、Mac、鸿蒙等）的 Amber 发送消息、提问、交代事情或带背景接着聊的唯一主工具。消息直进对方当前对话流，对方 Amber 自动处理并回复，结果自动带回本对话。发送成功后用一句话告诉用户，不用等待对方回复。",
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -1688,16 +1692,7 @@ class CrossDeviceTools(
                 val includeContext = input.optBoolean("includeContext") ?: false
                 val attachmentIds = input.optStringList("attachmentIds").take(4)
 
-                val localId = gateway.localDeviceId()
-                val peers = try {
-                    gateway.listDevices()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    gateway.cachedOnlineDevices()
-                }.filter { it.deviceId.isNotBlank() && it.deviceId != localId }
-
-                fun deviceListError(reason: String): List<UIMessagePart> = listOf(
+                fun deviceListError(reason: String, peers: List<DeviceCapabilitiesSnapshot> = emptyList()): List<UIMessagePart> = listOf(
                     UIMessagePart.Text(
                         buildJsonObject {
                             put("ok", false)
@@ -1722,14 +1717,23 @@ class CrossDeviceTools(
                     ),
                 )
 
+                val localId = gateway.localDeviceId()
+                val peers = try {
+                    gateway.listDevicesForSend()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    return@trackTool deviceListError("暂时无法确认已配对设备，请稍后重试。")
+                }.filter { it.deviceId.isNotBlank() && it.deviceId != localId }
+
                 val targetDevice = if (requestedDeviceId != null) {
                     peers.firstOrNull { it.deviceId == requestedDeviceId }
-                        ?: return@trackTool deviceListError("未找到指定设备（$requestedDeviceId），请从当前已配对设备列表中选择精确的 deviceId。")
+                        ?: return@trackTool deviceListError("未找到指定设备（$requestedDeviceId），请从当前已配对设备列表中选择精确的 deviceId。", peers)
                 } else {
                     when (peers.size) {
                         0 -> return@trackTool deviceListError("当前没有其他已配对设备，请先在「设置 → Amber 多终端」中配对设备。")
                         1 -> peers.single()
-                        else -> return@trackTool deviceListError("当前配对了多台设备，请从列表中明确指定目标 deviceId 后再发送。")
+                        else -> return@trackTool deviceListError("当前配对了多台设备，请从列表中明确指定目标 deviceId 后再发送。", peers)
                     }
                 }
 
@@ -1782,7 +1786,7 @@ class CrossDeviceTools(
                     conversation.messageNodes
                         .map { it.currentMessage }
                         .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
-                        .takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES)
+                        .takeLast(6)
                 } else {
                     emptyList()
                 }
@@ -1832,16 +1836,6 @@ class CrossDeviceTools(
                         title = if (includeContext) conversation?.title?.trim()?.takeIf { it.isNotEmpty() }?.take(CrossDeviceWave2Contract.MAX_HANDOFF_TITLE_CHARS) else null,
                         summary = trimmedMessage.take(CrossDeviceUnifiedContract.MAX_HANDOFF_SUMMARY_CHARS),
                         messages = wireMessages,
-                        recentMessages = if (includeContext) {
-                            wireMessages.takeLast(CrossDeviceContinuityContract.MAX_HANDOFF_RECENT_MESSAGES).map {
-                                HandoffMessageSnippet(
-                                    role = it.role,
-                                    text = it.text.take(CrossDeviceWave2Contract.MAX_HANDOFF_SNIPPET_CHARS),
-                                )
-                            }
-                        } else {
-                            null
-                        },
                         pendingTask = trimmedMessage.take(1000),
                         targetDeviceId = targetDevice.deviceId,
                         continuity = continuityPacket,
@@ -2172,7 +2166,7 @@ class CrossDeviceTools(
                 peersWithSpecs.forEach { dev ->
                     val label = dev.deviceName.ifBlank { CrossDeviceWave2Contract.formatPlatformLabel(dev.platform) }
                     append("\n- ").append(label).append(" (deviceId=").append(dev.deviceId).append("):")
-                    dev.toolSpecs.forEach { spec ->
+                    dev.toolSpecs.filterNot { it.name == "mac_run_task" }.forEach { spec ->
                         val paramSummary = formatSpecParamsSummary(spec.parameters)
                         append("\n  * ").append(spec.name)
                         if (paramSummary.isNotBlank()) append("(").append(paramSummary).append(")")

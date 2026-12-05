@@ -97,7 +97,7 @@ class ChatSessionResolverImpl(
         val conversation = try {
             conversationStore.conversationForGeneration(
                 conversationId = conversationId,
-                preserveActiveTurns = hasConcurrentTasks,
+                preserveActiveTurns = hasConcurrentTasks || input.crossDeviceRoundtripId != null,
             )
         } catch (error: CancellationException) {
             throw error
@@ -169,6 +169,8 @@ class ChatSessionResolverImpl(
                     .filterNot { it.isEphemeralInterjectionMessage || it.isVoiceCallSummary }
             } else if (managedTask != null && anchorNodeId != null) {
                 resolveMessagesForAnchoredTask(conversation, anchorNodeId)
+            } else if (anchorNodeId != null) {
+                resolveMessagesAroundIncomingHandoffs(conversation, anchorNodeId, input.crossDeviceRoundtripId != null)
             } else {
                 all.filterNot { it.isEphemeralInterjectionMessage || it.isVoiceCallSummary }
             }
@@ -297,6 +299,7 @@ class ChatSessionResolverImpl(
             specialistBotPrompt = specialistPrompt,
             transientInternalUserPrompt = input.transientInternalUserPrompt,
             extraSystemPrompt = input.extraSystemPrompt,
+            crossDeviceRoundtrip = input.crossDeviceRoundtripId != null,
         )
     }
 
@@ -313,6 +316,27 @@ internal fun SpecialistBotStore.resolveTurnBot(
     }
     return findById(assignedId)
 }
+
+internal fun resolveMessagesAroundIncomingHandoffs(
+    conversation: Conversation,
+    anchorNodeId: Uuid,
+    isRoundtrip: Boolean,
+): List<UIMessage> {
+    val nodes = conversation.messageNodes
+    val anchorIndex = nodes.indexOfFirst { it.id == anchorNodeId }
+    val messages = conversation.currentMessages
+    val tail = if (anchorIndex >= 0) messages.subList(anchorIndex + 1, messages.size) else emptyList()
+    val selected = if (anchorIndex >= 0 && (isRoundtrip || tail.any { it.hasRemoteDialogueSource() })) {
+        messages.take(anchorIndex + 1) + tail.takeWhile { it.role != MessageRole.USER }
+            .filterNot { it.hasRemoteDialogueSource() }
+    } else {
+        messages
+    }
+    return selected.filterNot { it.isEphemeralInterjectionMessage || it.isVoiceCallSummary }
+}
+
+private fun UIMessage.hasRemoteDialogueSource(): Boolean =
+    annotations.any { it is app.amber.ai.ui.UIMessageAnnotation.DialogueHostSource }
 
 internal fun resolveMessagesForAnchoredTask(
     conversation: Conversation,

@@ -117,4 +117,5 @@ class GenerationRunSession(
     val transientInternalUserPrompt: String? = null,
     /** Optional per-turn dynamic system instruction appended on every step of this run. */
     val extraSystemPrompt: String? = null,
+    val useConversationContinuity: Boolean = true,
 )

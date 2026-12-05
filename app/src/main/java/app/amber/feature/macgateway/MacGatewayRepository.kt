@@ -1456,10 +1456,14 @@ class MacGatewayRepository(
     }
 
     /** A received handoff continues in a local conversation, independent of the source host. */
-    suspend fun prepareHandoffContinuation(entry: CrossDeviceHandoffEntry): Boolean {
+    internal suspend fun isCurrentHandoff(entry: CrossDeviceHandoffEntry): Boolean {
         val source = slot(entry.slotRole)
         source.ready.await()
-        if (pairingMutex.withLock { source.currentHandoffClientLocked(entry) } == null) return false
+        return pairingMutex.withLock { source.currentHandoffClientLocked(entry) != null }
+    }
+
+    suspend fun prepareHandoffContinuation(entry: CrossDeviceHandoffEntry): Boolean {
+        if (!isCurrentHandoff(entry)) return false
         val target = _selectedDialogueRole.value?.let(::slot) ?: return true
         return target.setCloudDialogueEnabled(false, target.state.value.generation)
     }

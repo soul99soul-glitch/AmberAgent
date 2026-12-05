@@ -317,7 +317,7 @@ class CrossDeviceSecurityHotfixTest {
                     put("tool", "mac_run_task")
                     put("deviceId", "mac-1")
                 })
-                assertTrue(macTask.filterIsInstance<UIMessagePart.Text>().single().text.contains("pending_confirmation"))
+                assertTrue(macTask.filterIsInstance<UIMessagePart.Text>().single().text.contains("请使用跨端发消息工具"))
 
                 // 4. User-initiated handoff with explicit host authorization succeeds in one step
                 val userHandoff = crossDeviceTools.sendHandoff(

@@ -960,14 +960,13 @@ class CrossDevicePhase2Test {
         // D-lite: device_call description lists online Mac's toolSpecs
         val deviceCallTool = toolMap[TOOL_DEVICE_CALL]!!
         assertTrue(deviceCallTool.description.contains("MacBook Pro"))
-        assertTrue(deviceCallTool.description.contains("mac_run_task"))
-        assertTrue(deviceCallTool.description.contains("Run a task on MacBook Pro"))
+        assertFalse(deviceCallTool.description.contains("mac_run_task"))
 
         // D-lite: device_list returns toolSpecs
         val listOut = toolMap[TOOL_DEVICE_LIST]!!.execute(buildJsonObject {})
         val listJson = Json.parseToJsonElement((listOut.first() as UIMessagePart.Text).text).jsonArray
         val macEntry = listJson.first { it.jsonObject["deviceId"]?.jsonPrimitive?.content == "dev-mac" }.jsonObject
-        assertEquals("mac_run_task", macEntry["toolSpecs"]!!.jsonArray.first().jsonObject["name"]?.jsonPrimitive?.content)
+        assertTrue(macEntry["toolSpecs"]!!.jsonArray.none { it.jsonObject["name"]?.jsonPrimitive?.content == "mac_run_task" })
 
         // §4: Sequential orchestration updates one orchestration card
         val step1Parts = deviceCallTool.execute(
@@ -982,7 +981,7 @@ class CrossDevicePhase2Test {
                     "plannedSteps",
                     buildJsonArray {
                         add(buildJsonObject { put("stepId", "s1"); put("title", "截屏"); put("targetDeviceId", "dev-mac"); put("targetDeviceName", "MacBook Pro"); put("tool", "screen.snapshot") })
-                        add(buildJsonObject { put("stepId", "s2"); put("title", "整理重点"); put("targetDeviceId", "dev-mac"); put("targetDeviceName", "MacBook Pro"); put("tool", "mac_run_task") })
+                        add(buildJsonObject { put("stepId", "s2"); put("title", "整理重点"); put("targetDeviceId", "dev-mac"); put("targetDeviceName", "MacBook Pro"); put("tool", "device_status") })
                     },
                 )
             },
@@ -992,22 +991,16 @@ class CrossDevicePhase2Test {
         assertEquals("orch:orch_1", cardAfter1.cardId)
         assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_RUNNING, cardAfter1.status)
 
-        val step2Parts = kotlinx.coroutines.withContext(
-            requireNotNull(app.amber.feature.tools.buildCrossDeviceOutboundAuthorization(
-                "device_call", convId.toString(), buildJsonObject { put("tool", "mac_run_task"); put("deviceId", "dev-mac") },
-            )),
-        ) {
-            deviceCallTool.execute(
-                buildJsonObject {
-                    put("deviceId", "dev-mac")
-                    put("tool", "mac_run_task")
-                    put("orchestrationId", "orch_1")
-                    put("stepId", "s2")
-                    put("stepTitle", "整理重点")
-                    put("finalSummary", "已整理完成 3 条要点")
-                },
-            )
-        }
+        val step2Parts = deviceCallTool.execute(
+            buildJsonObject {
+                put("deviceId", "dev-mac")
+                put("tool", "device_status")
+                put("orchestrationId", "orch_1")
+                put("stepId", "s2")
+                put("stepTitle", "整理重点")
+                put("finalSummary", "已整理完成 3 条要点")
+            },
+        )
         val cardAfter2 = step2Parts.filterIsInstance<UIMessagePart.CrossDeviceCard>().single()
         assertEquals("orch:orch_1", cardAfter2.cardId)
         assertEquals(CrossDeviceUnifiedContract.CARD_STATUS_DONE, cardAfter2.status)

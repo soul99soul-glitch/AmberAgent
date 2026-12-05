@@ -45,6 +45,8 @@ data class PendingRoundtripReply(
     val createdAtMs: Long = 0L,
     val expiresAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
+    val runId: String? = null,
+    val continuityPrompt: String? = null,
 ) {
     fun isExpiredAt(nowMs: Long): Boolean = expiresAtMs > 0L && nowMs >= expiresAtMs
 
@@ -60,7 +62,6 @@ data class PendingRoundtripReply(
 object CrossDeviceRoundtripReplyStore {
     private const val PREFS_NAME = "amber_cross_device_roundtrips"
     private const val KEY_ENTRIES = "entries"
-    private const val MAX_ENTRIES = 128
     const val TERMINAL_RETENTION_MS = 24L * 60L * 60L * 1000L
 
     private val lock = Any()
@@ -159,6 +160,7 @@ object CrossDeviceRoundtripReplyStore {
         context: Context?,
         roundtripId: String,
         nowMs: Long = System.currentTimeMillis(),
+        runId: String? = null,
     ): PendingRoundtripReply? = synchronized(lock) {
         ensureLoadedLocked(context, nowMs)
         val key = roundtripId.trim()
@@ -166,6 +168,7 @@ object CrossDeviceRoundtripReplyStore {
         if (current.state != RoundtripReplyState.PENDING_REPLY) return@synchronized null
         val updated = current.copy(
             state = RoundtripReplyState.REPLYING,
+            runId = runId,
             updatedAtMs = nowMs,
         )
         val next = LinkedHashMap(_records.value)
@@ -190,7 +193,9 @@ object CrossDeviceRoundtripReplyStore {
         ensureLoadedLocked(context, nowMs)
         val key = roundtripId.trim()
         val current = _records.value[key] ?: return@synchronized null
-        if (current.isTerminal()) return@synchronized null
+        if (current.state != RoundtripReplyState.REPLYING && current.state != RoundtripReplyState.PENDING_REPLY) {
+            return@synchronized null
+        }
         val updated = current.copy(
             state = RoundtripReplyState.PENDING_RETURN,
             replyText = replyText,
@@ -233,7 +238,7 @@ object CrossDeviceRoundtripReplyStore {
         ensureLoadedLocked(context, nowMs)
         val key = roundtripId.trim()
         val current = _records.value[key] ?: return@synchronized false
-        if (current.state == RoundtripReplyState.RETURNED) return@synchronized true
+        if (current.state != RoundtripReplyState.PENDING_RETURN) return@synchronized false
         val next = LinkedHashMap(_records.value)
         next[key] = current.copy(
             state = RoundtripReplyState.RETURNED,
@@ -254,7 +259,7 @@ object CrossDeviceRoundtripReplyStore {
         ensureLoadedLocked(context, nowMs)
         val key = roundtripId.trim()
         val current = _records.value[key] ?: return@synchronized false
-        if (current.state == RoundtripReplyState.FAILED) return@synchronized true
+        if (current.isTerminal()) return@synchronized current.state == RoundtripReplyState.FAILED
         val next = LinkedHashMap(_records.value)
         next[key] = current.copy(
             state = RoundtripReplyState.FAILED,
@@ -301,15 +306,6 @@ object CrossDeviceRoundtripReplyStore {
                 iterator.remove()
                 changed = true
             }
-        }
-        while (map.size > MAX_ENTRIES) {
-            val oldestTerminal = map.entries
-                .filter { it.value.isTerminal() }
-                .minByOrNull { it.value.updatedAtMs.takeIf { ts -> ts > 0L } ?: it.value.createdAtMs }
-                ?: map.entries.minByOrNull { it.value.createdAtMs }
-                ?: break
-            map.remove(oldestTerminal.key)
-            changed = true
         }
         return changed
     }

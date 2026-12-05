@@ -196,8 +196,9 @@ class ChatApprovalActions(
         val expectedRunId = app.amber.core.agent.runtime.AgentRunId(waitingRun.runId)
         if (!isExpectedWaitingUserRun(waitingRun, conversationId, expectedRunId)) return null
         val conversation = conversationStore.ensureFullConversationLoaded(conversationId)
-        val pendingTools = conversation.currentMessages.lastOrNull { owner == null || it.id in owner.streamedMessageIds }
-            ?.getTools()?.filter { it.isPending }
+        val pendingOwner = if (owner == null) conversation.lastLocalDialogueNode()?.currentMessage
+            else conversation.currentMessages.lastOrNull { it.id in owner.streamedMessageIds }
+        val pendingTools = pendingOwner?.getTools()?.filter { it.isPending }
             .orEmpty()
         // L3 true human-in-the-loop prompts (ask_user, theme_pack_import apply) remain manual.
         // Nested recipe screen steps follow unified L2 unattended policy when full-autonomous is enabled.
@@ -434,7 +435,7 @@ class ChatApprovalActions(
         message: PendingUserMessage,
     ): IdleToolBlockerDecision {
         val currentConversation = conversationStore.getConversationFlow(conversationId).value
-        val lastNode = currentConversation.messageNodes.lastOrNull() ?: return IdleToolBlockerDecision.Unchanged
+        val lastNode = currentConversation.lastLocalDialogueNode() ?: return IdleToolBlockerDecision.Unchanged
         val lastMessage = lastNode.currentMessage
         val blockingTools = lastMessage.getTools().filter { !it.isExecuted }
         if (blockingTools.isEmpty()) return IdleToolBlockerDecision.Unchanged
@@ -499,11 +500,13 @@ class ChatApprovalActions(
         if (!changed || updatedMessage == lastMessage) return IdleToolBlockerDecision.Unchanged
 
         val updatedConversation = currentConversation.copy(
-            messageNodes = currentConversation.messageNodes.dropLast(1) + lastNode.copy(
-                messages = lastNode.messages.map { nodeMessage ->
-                    if (nodeMessage.id == lastMessage.id) updatedMessage else nodeMessage
-                }
-            ),
+            messageNodes = currentConversation.messageNodes.map { node ->
+                if (node.id != lastNode.id) node else node.copy(
+                    messages = node.messages.map { message ->
+                        if (message.id == lastMessage.id) updatedMessage else message
+                    },
+                )
+            },
             updateAt = Instant.now(),
         )
         conversationStore.saveConversation(conversationId, updatedConversation)

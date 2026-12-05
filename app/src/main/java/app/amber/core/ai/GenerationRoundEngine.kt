@@ -78,4 +78,5 @@ class GenerationRoundRequest(
     val transientInternalUserPrompt: String? = null,
     /** Optional per-turn dynamic system instruction (never persisted). */
     val extraSystemPrompt: String? = null,
+    val useConversationContinuity: Boolean = true,
 )
