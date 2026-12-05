@@ -46,16 +46,17 @@ import {
   loadProviders, newId, normalizedCloudModelBaseUrl,
   mapLocalProviderTypeToCloudKind,
   defaultDeviceToolConsent, validateRelayCreateRequest, sameGatewaySlotPairing, AMBER_RELAY_MAX_BYTES,
-  makeHandoffCrossDeviceCard, makeUserHandoffOutboundAuthorization, upsertCrossDeviceCardInConversation, isCrossDeviceEndpointUnsupportedStatus,
+  makeUserHandoffOutboundAuthorization, isCrossDeviceEndpointUnsupportedStatus,
   buildRecentCrossDeviceActivities, deviceSupportsScreenPeek, deviceSupportsSendFile, deviceSupportsHandoff,
   humanCapabilityLabel, humanPlatformLabel, findOnlineCloudMacDevice, evaluateMacMigrationStatus,
   type MacMigrationStatus,
 } from '@amber/chat-domain';
 import {
-  acceptIncomingHandoffConversation,
+  continueHandoffInConversation,
   sendStoredConversationHandoff,
   type AcceptHandoffConversationResult,
 } from '../platform_impl/CrossDeviceToolsRuntime.ets';
+import { getActiveChatConversationId } from '../platform_impl/CrossDeviceContinuityRuntime.ets';
 import {
   APP_STORAGE_UNIFIED_SYNC_SUMMARY,
   APP_STORAGE_XDEV_API_INBOX_SUPPORTED,
@@ -798,7 +799,12 @@ struct SettingMacGatewayPage {
     if (this.busy) return;
     this.busy = true;
     try {
-      const res: AcceptHandoffConversationResult = await acceptIncomingHandoffConversation(item, getChatKvStore());
+      const targetConvId: string = getActiveChatConversationId() || getMainConversationIdSync();
+      const res: AcceptHandoffConversationResult = await continueHandoffInConversation(
+        item,
+        getChatKvStore(),
+        targetConvId.length > 0 ? targetConvId : undefined,
+      );
       if (this.disposed) return;
       if (!res.ok || res.conversationId === undefined || res.conversationId.length === 0) {
         this.showNotice('这条接力已结束，请从来源设备重新发起。', true);
@@ -826,7 +832,7 @@ struct SettingMacGatewayPage {
         this.showNotice('当前没有可接力的主对话。其他对话可从聊天页发起接力。', true);
         return;
       }
-      const item: ConversationHandoffItem = await sendStoredConversationHandoff(
+      await sendStoredConversationHandoff(
         conv,
         getChatKvStore(),
         dev.deviceId,
@@ -834,20 +840,6 @@ struct SettingMacGatewayPage {
         'continue',
         authorization,
       );
-      const card = makeHandoffCrossDeviceCard({
-        cardId: `handoff-out-${item.id}`,
-        sourceDeviceId: item.sourceDeviceId,
-        sourceDeviceName: localHarmonyDeviceName(),
-        title: item.title ?? (conv.title || '当前对话'),
-        direction: 'out',
-        handoffId: item.id,
-        summary: item.summary,
-        messageCount: item.messages.length,
-        targetDeviceName: dev.deviceName,
-        sourceConversationId: conv.id,
-      });
-      await getConversationRunService().mutateStoredConversation(conv.id, (latest: Conversation): Conversation =>
-        upsertCrossDeviceCardInConversation(latest, card));
       this.closeDeviceSheet();
       this.showNotice(`已将对话接力给 ${dev.deviceName}`, false);
       this.refreshRecentActivities();

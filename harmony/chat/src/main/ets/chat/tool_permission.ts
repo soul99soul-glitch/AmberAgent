@@ -173,7 +173,64 @@ export const toolHasSessionGrant = (tool: UIMessagePartTool): boolean => {
   }
 };
 
-// requiresSubAgentApproval(:212-213)
+const CROSS_DEVICE_MANDATORY_APPROVAL_TOOLS: ReadonlyArray<string> = [
+  'device_screen_snapshot',
+  'device_screen_record',
+  'device_send_file',
+  'relay_send_file',
+  'device_call',
+  'amber_drop_send',
+  'handoff_to_device',
+  'delegate_to',
+];
+
+const parseToolInputObject = (rawInput: string): JsonObject => {
+  try {
+    const parsed: JsonValue = JSON.parse(rawInput.trim().length === 0 ? '{}' : rawInput) as JsonValue;
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as JsonObject;
+    }
+  } catch (_e) {}
+  return {};
+};
+
+const optInputString = (obj: JsonObject, keys: ReadonlyArray<string>): string | null => {
+  for (let i: number = 0; i < keys.length; i++) {
+    const val: JsonValue | undefined = obj[keys[i]];
+    if (typeof val === 'string' && val.trim().length > 0) return val.trim();
+  }
+  return null;
+};
+
+// 对齐 Android 5222eb301：完全托管下仅当 7 个跨端工具发往用户自己的已配对设备目标时才自动放行
+export const isPairedCrossDeviceTarget = (toolName: string, rawInput: string): boolean => {
+  const obj: JsonObject = parseToolInputObject(rawInput);
+  if (toolName === 'amber_drop_send') {
+    const rawPlatform: string | null = optInputString(obj, ['target_platform', 'targetPlatform']);
+    if (rawPlatform === null) return true;
+    const norm: string = rawPlatform.toLowerCase();
+    return norm === 'ios' || norm === 'macos' || norm === 'android' || norm === 'harmony';
+  }
+  if (toolName === 'delegate_to') {
+    const target: string | null = optInputString(obj, ['target']);
+    const lower: string = target !== null ? target.toLowerCase() : '';
+    return lower === 'mac' || lower === 'cloud';
+  }
+  if (toolName === 'device_call') {
+    return optInputString(obj, ['deviceId']) !== null;
+  }
+  if (toolName === 'device_send_file' || toolName === 'relay_send_file') {
+    return optInputString(obj, ['deviceId', 'target_device_id']) !== null;
+  }
+  if (toolName === 'handoff_to_device') {
+    const kind: string = (optInputString(obj, ['kind']) ?? 'continue').toLowerCase();
+    return kind === 'return_result' || optInputString(obj, ['deviceId']) !== null;
+  }
+  if (toolName === 'device_screen_snapshot' || toolName === 'device_screen_record') {
+    return true;
+  }
+  return false;
+};
 const SUBAGENT_APPROVAL_CATEGORIES: string[] = [
   'screen', 'terminal', 'system', 'external_file', 'office', 'cloud',
 ];
@@ -255,8 +312,15 @@ export class PermissionDecisionResolver {
       return decision('ask', 'Initial SSH host trust requires an unlocked foreground confirmation.',
         'ssh_host_trust_confirmation', policy);
     }
-    if (policy.mandatoryApproval && ['device_screen_snapshot', 'device_screen_record', 'device_send_file',
-      'relay_send_file', 'device_call', 'amber_drop_send', 'handoff_to_device', 'delegate_to'].includes(tool.toolName)) {
+    const crossDeviceApproval: boolean = policy.mandatoryApproval
+      && CROSS_DEVICE_MANDATORY_APPROVAL_TOOLS.includes(tool.toolName);
+    // 对齐 Android 5222eb301：完全托管（full_auto）在普通用户轮次中，7 个跨端工具发往已配对设备自动放行；
+    // 谨慎模式、标准模式、SubAgent/Cron/Council 以及非已配对目标均保留显式 H-01 出端确认。
+    const allowCrossDeviceUnattended: boolean = crossDeviceApproval
+      && fullAuto
+      && invocationContext === 'normal'
+      && isPairedCrossDeviceTarget(tool.toolName, tool.input);
+    if (crossDeviceApproval && !allowCrossDeviceUnattended) {
       const detail: string | null = describeCrossDeviceOutboundConfirmation(tool.toolName, tool.input);
       return decision(
         'ask',

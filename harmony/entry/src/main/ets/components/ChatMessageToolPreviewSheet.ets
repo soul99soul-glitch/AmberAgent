@@ -6,9 +6,10 @@
 // 降级(跳过): HighlightCodeBlock(用 JsonTree 替代) / ZoomableAsyncImage / FaviconRow /
 //   memory delete(需 MemoryRepository) / MarkdownBlock answer(用 MarkdownText)
 
-import type { UIMessagePartTool, UIMessagePartImage, JsonValue } from '@amber/chat-domain';
+import type { UIMessagePartTool, UIMessagePartImage, JsonValue, ToolApprovalLine, ToolHumanDetail } from '@amber/chat-domain';
 import {
   toolInputAsJson, toolOutputJson, maskSensitiveJsonObject, maskSensitiveJsonText, toolDisplayTitle,
+  buildToolHumanDetail, humanToolTitle,
 } from '@amber/chat-domain';
 import type { JsonObject } from '@amber/chat-domain';
 import {
@@ -52,6 +53,7 @@ export struct ChatMessageToolPreviewSheet {
   onDismiss: () => void = (): void => {};
   @State sshColors: SSHUIColors = new SSHUIColors();
   @State rawOutputExpanded: boolean = false;
+  @State showRawDetails: boolean = false;
   @StorageProp('darkMode') @Watch('refreshSSHColors') darkMode: boolean = false;
   @StorageProp('themePackId') @Watch('refreshSSHColors') themePackId: string = '';
 
@@ -203,20 +205,34 @@ export struct ChatMessageToolPreviewSheet {
     return this.part.toolName === 'scrape_web';
   }
 
+  private humanDetail(): ToolHumanDetail {
+    return buildToolHumanDetail(
+      this.part.toolName,
+      toolInputAsJson(this.part),
+      this.getOutputJson(),
+      this.getOutputText(),
+      toolDisplayTitle(this.part),
+    );
+  }
+
+  private sheetTitle(): string {
+    return humanToolTitle(this.part.toolName, toolInputAsJson(this.part), toolDisplayTitle(this.part));
+  }
+
   build(): void {
     Column() {
-      // 标题行
+      // 标题行（只显示人话标题，不出现工具英文名）
       Row() {
-        Text(toolDisplayTitle(this.part))
+        Text(this.sheetTitle())
           .fontSize(BODY)
           .fontWeight(FontWeight.Medium)
           .fontColor(INK)
           .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          .accessibilityText(`工具详情：${toolDisplayTitle(this.part)}`)
+          .accessibilityText(`操作详情：${this.sheetTitle()}`)
         Row() {
           Icon({ name: 'close', iconSize: 18, color: INK2 })
         }.width(44).height(44).justifyContent(FlexAlign.Center)
-          .onClick((): void => { this.onDismiss(); }).accessibilityText('关闭工具详情')
+          .onClick((): void => { this.onDismiss(); }).accessibilityText('关闭操作详情')
       }
       .width('100%').constraintSize({ minHeight: 56 })
       .padding({ left: GUTTER, right: 4, top: 10, bottom: 6 })
@@ -224,14 +240,6 @@ export struct ChatMessageToolPreviewSheet {
 
       Scroll() {
         Column() {
-          // 显示标题之外保留原始工具名(排障/对照日志)
-          if (toolDisplayTitle(this.part) !== this.part.toolName) {
-            Text(this.part.toolName)
-              .fontSize(LABEL).fontColor(INK3).fontFamily(FONT_MONO)
-              .width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .padding({ left: GUTTER, right: GUTTER, bottom: 4 })
-              .copyOption(CopyOptions.LocalDevice)
-          }
           JevApprovalFacts({ part: this.part, subjectHash: this.jevSubjectHash })
             .padding({ left: GUTTER, right: GUTTER })
           if (this.part.toolName === 'photos_pick' && this.getImageUrls().length > 0) {
@@ -404,50 +412,123 @@ export struct ChatMessageToolPreviewSheet {
     .width('100%')
   }
 
-  // 通用预览:input JSON + output JSON
+  // 拍板 #5：默认只展示人话要点与结果摘要，不出现工具英文名，默认不显示 JSON
   @Builder
   RenderGenericPreview(): void {
     Column() {
-      // Input JSON
+      if (this.humanDetail().inputLines.length > 0) {
+        Text(this.packageApprovalView()?.pendingStep ? '当前步骤内容' : '操作内容')
+          .fontSize(META).fontColor(INK3)
+          .width('100%')
+          .padding({ left: GUTTER, right: GUTTER, top: 8, bottom: 6 })
+
+        Column({ space: 6 }) {
+          ForEach(this.humanDetail().inputLines, (line: ToolApprovalLine, idx: number): void => {
+            Row({ space: 8 }) {
+              Text(line.label)
+                .fontSize(LABEL).fontColor(INK3)
+                .constraintSize({ minWidth: 56 })
+                .flexShrink(0)
+              Text(line.value)
+                .fontSize(META).fontColor(INK)
+                .wordBreak(WordBreak.BREAK_ALL)
+                .layoutWeight(1)
+            }
+            .width('100%').alignItems(VerticalAlign.Top)
+          }, (line: ToolApprovalLine, idx: number): string => `detail-in-${idx}-${line.label}`)
+        }
+        .width('100%').padding(12)
+        .backgroundColor(SURFACE2).borderRadius(RADIUS)
+        .margin({ left: GUTTER, right: GUTTER, bottom: 10 })
+      }
+
       Row() {
-        Text(this.packageApprovalView()?.pendingStep ? '当前步骤实际参数' : '输入参数')
-          .fontSize(META).fontColor(INK3).layoutWeight(1)
-        Text('复制').fontSize(LABEL).fontColor(ACCENT)
-          .constraintSize({ minHeight: 36 })
-          .padding({ left: 8, right: 4, top: 6, bottom: 6 })
-          .onClick((): void => { this.copyToClipboard(this.getInputJson()); })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .padding({ left: GUTTER, right: GUTTER, top: 8, bottom: 4 })
-
-      Column() {
-        JsonTree({ json: this.getInputJson() })
-          .width('100%').padding(12).backgroundColor(SURFACE2).borderRadius(8)
-      }
-      .width('100%').padding({ left: GUTTER, right: GUTTER }).margin({ bottom: 8 })
-
-      // Output
-      Row() {
-        Text('输出结果').fontSize(META).fontColor(INK3).layoutWeight(1)
-        Text('复制').fontSize(LABEL).fontColor(ACCENT)
-          .constraintSize({ minHeight: 36 })
-          .padding({ left: 8, right: 4, top: 6, bottom: 6 })
-          .onClick((): void => { this.copyToClipboard(this.getOutputText()); })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .padding({ left: GUTTER, right: GUTTER, top: 8, bottom: 4 })
-
-      Column() {
-        if (Object.keys(this.getOutputJson()).length > 0) {
-          JsonTree({ json: JSON.stringify(this.getOutputJson(), null, 2) })
-            .width('100%').padding(12).backgroundColor(SURFACE2).borderRadius(8)
-        } else {
-          this.RenderRawOutputText()
+        Text('处理结果').fontSize(META).fontColor(INK3).layoutWeight(1)
+        if (this.humanDetail().outputSummary.length > 0) {
+          Text('复制').fontSize(LABEL).fontColor(ACCENT)
+            .constraintSize({ minHeight: 36 })
+            .padding({ left: 8, right: 4, top: 6, bottom: 6 })
+            .onClick((): void => { this.copyToClipboard(this.humanDetail().outputSummary); })
         }
       }
-      .width('100%').padding({ left: GUTTER, right: GUTTER }).margin({ bottom: 16 })
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: GUTTER, right: GUTTER, top: 4, bottom: 4 })
+
+      Column({ space: 6 }) {
+        ForEach(this.humanDetail().outputLines, (line: ToolApprovalLine, idx: number): void => {
+          Row({ space: 8 }) {
+            Text(line.label)
+              .fontSize(LABEL).fontColor(INK3)
+              .constraintSize({ minWidth: 56 })
+              .flexShrink(0)
+            Text(line.value)
+              .fontSize(META).fontColor(INK2)
+              .wordBreak(WordBreak.BREAK_ALL)
+              .layoutWeight(1)
+          }
+          .width('100%').alignItems(VerticalAlign.Top)
+        }, (line: ToolApprovalLine, idx: number): string => `detail-out-${idx}-${line.label}`)
+
+        Text(this.humanDetail().outputSummary)
+          .fontSize(BODY2).fontColor(INK).lineHeight(20)
+          .width('100%')
+          .copyOption(CopyOptions.LocalDevice)
+      }
+      .width('100%').alignItems(HorizontalAlign.Start)
+      .padding(12).backgroundColor(SURFACE2).borderRadius(RADIUS)
+      .margin({ left: GUTTER, right: GUTTER, bottom: 12 })
+
+      // 次级折叠入口：默认收起，不展示原始 JSON
+      Row({ space: 4 }) {
+        Text(this.showRawDetails ? '收起原始数据' : '查看原始数据')
+          .fontSize(LABEL).fontColor(INK3)
+        Icon({ name: 'chevron_down', iconSize: 12, color: INK3 })
+          .rotate({ angle: this.showRawDetails ? 180 : 0 })
+      }
+      .padding({ left: GUTTER, right: GUTTER, top: 6, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+      .onClick((): void => { this.showRawDetails = !this.showRawDetails; })
+
+      if (this.showRawDetails) {
+        Row() {
+          Text('原始输入').fontSize(LABEL).fontColor(INK3).layoutWeight(1)
+          Text('复制').fontSize(LABEL).fontColor(ACCENT)
+            .constraintSize({ minHeight: 36 })
+            .padding({ left: 8, right: 4, top: 6, bottom: 6 })
+            .onClick((): void => { this.copyToClipboard(this.getInputJson()); })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .padding({ left: GUTTER, right: GUTTER, top: 4, bottom: 4 })
+
+        Column() {
+          JsonTree({ json: this.getInputJson() })
+            .width('100%').padding(12).backgroundColor(SURFACE2).borderRadius(8)
+        }
+        .width('100%').padding({ left: GUTTER, right: GUTTER }).margin({ bottom: 8 })
+
+        Row() {
+          Text('原始输出').fontSize(LABEL).fontColor(INK3).layoutWeight(1)
+          Text('复制').fontSize(LABEL).fontColor(ACCENT)
+            .constraintSize({ minHeight: 36 })
+            .padding({ left: 8, right: 4, top: 6, bottom: 6 })
+            .onClick((): void => { this.copyToClipboard(this.getOutputText()); })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .padding({ left: GUTTER, right: GUTTER, top: 4, bottom: 4 })
+
+        Column() {
+          if (Object.keys(this.getOutputJson()).length > 0) {
+            JsonTree({ json: JSON.stringify(this.getOutputJson(), null, 2) })
+              .width('100%').padding(12).backgroundColor(SURFACE2).borderRadius(8)
+          } else {
+            this.RenderRawOutputText()
+          }
+        }
+        .width('100%').padding({ left: GUTTER, right: GUTTER }).margin({ bottom: 16 })
+      }
     }
     .width('100%')
   }

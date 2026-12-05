@@ -9,7 +9,7 @@ import type {
 import {
   ASK_USER_TOOL_NAME, buildAskUserAnswerPayload, groupMessageParts, mightContainMiniApp,
   miniAppStatusProjection, parseAskUserQuestions, streamToolIndex, stripInternalCloudMessageSuffix,
-  isProcessScreenshot, isProcessScreenCard, isToolScreenFileCard,
+  isProcessScreenshot, isProcessScreenCard, isToolScreenFileCard, readHandoffCardPayload,
 } from '@amber/chat-domain';
 import type { UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { CrossDeviceCardView, type CrossDeviceCardAction } from './CrossDeviceCardView.ets';
@@ -1301,16 +1301,25 @@ export struct AgentMessageRow {
     }
   }
 
+  private isCompactHandoffSourceRow(): boolean {
+    if (this.message.role !== 'assistant' || this.message.parts.length !== 1) return false;
+    const only: UIMessagePart = this.message.parts[0];
+    if (only.type !== 'crossDeviceCard' || only.kind !== 'handoff' || only.status !== 'done') return false;
+    return readHandoffCardPayload(only).direction === 'in';
+  }
+
   build(): void {
     Column() {
-      ChatMessageAvatar({
-        message: this.message,
-        streaming: this.streaming,
-        showModelName: this.showModelName,
-        showModelIcon: this.showModelIcon,
-        isAssistantContinuation: this.isAssistantContinuation,
-        senderDisplayNameOverride: this.specialistBotEmoji.trim().length > 0 ? this.agentDisplayName : '',
-      })
+      if (!this.isCompactHandoffSourceRow()) {
+        ChatMessageAvatar({
+          message: this.message,
+          streaming: this.streaming,
+          showModelName: this.showModelName,
+          showModelIcon: this.showModelIcon,
+          isAssistantContinuation: this.isAssistantContinuation,
+          senderDisplayNameOverride: this.specialistBotEmoji.trim().length > 0 ? this.agentDisplayName : '',
+        })
+      }
       if (!this.paragraphBubbleMode && this.turnRole === 'head' && this.turnHeadline.length > 0) {
         ChatTurnProgressRow({
           statusKind: this.turnStatusKind,
@@ -1358,29 +1367,31 @@ export struct AgentMessageRow {
           onOpenDetails: (): void => { this.onOpenTailTurnDetails(); },
         })
       }
-      ChatMessageActionFooter({
-        annotations: this.message.annotations,
-        mode: resolveActionFooterMode(
-          this.message.role, this.isLastAssistant, this.streaming, this.message.parts.length > 0,
-        ),
-        isUser: this.message.role === 'user',
-        isLastAssistant: this.isLastAssistant,
-        branchCount: this.branchCount,
-        selectIndex: this.selectIndex,
-        canCopy: this.capabilities.copy,
-        canFork: this.capabilities.fork,
-        canBranchSwitch: this.capabilities.branchSwitch,
-        canEdit: this.capabilities.edit,
-        canRegenerate: this.capabilities.regenerate,
-        canFavorite: this.capabilities.favorite,
-        isFavorite: this.isFavorite,
-        onCopy: (): void => { this.onCopy(); },
-        onFork: (): void => { this.onFork(); },
-        onEdit: (): void => { this.onEdit(); },
-        onRegenerate: (): void => { this.onRegenerate(); },
-        onFavorite: (): void => { this.onFavorite(this.plainText()); },
-        onSwitch: (idx: number): void => { this.onSwitch(idx); },
-      })
+      if (!this.isCompactHandoffSourceRow()) {
+        ChatMessageActionFooter({
+          annotations: this.message.annotations,
+          mode: resolveActionFooterMode(
+            this.message.role, this.isLastAssistant, this.streaming, this.message.parts.length > 0,
+          ),
+          isUser: this.message.role === 'user',
+          isLastAssistant: this.isLastAssistant,
+          branchCount: this.branchCount,
+          selectIndex: this.selectIndex,
+          canCopy: this.capabilities.copy,
+          canFork: this.capabilities.fork,
+          canBranchSwitch: this.capabilities.branchSwitch,
+          canEdit: this.capabilities.edit,
+          canRegenerate: this.capabilities.regenerate,
+          canFavorite: this.capabilities.favorite,
+          isFavorite: this.isFavorite,
+          onCopy: (): void => { this.onCopy(); },
+          onFork: (): void => { this.onFork(); },
+          onEdit: (): void => { this.onEdit(); },
+          onRegenerate: (): void => { this.onRegenerate(); },
+          onFavorite: (): void => { this.onFavorite(this.plainText()); },
+          onSwitch: (idx: number): void => { this.onSwitch(idx); },
+        })
+      }
       this.hostFooter()
     }
       .enabled(this.themeEpoch >= 0)

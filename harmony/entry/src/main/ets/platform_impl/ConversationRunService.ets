@@ -23,7 +23,7 @@ import {
   dequeueNextPendingUserMessage, preparePendingMessageForDispatch, convertSteerToFollowup,
   loadPendingQueue, persistPendingQueue, persistPendingQueueWithEvent, recordPendingQueueEvent,
   invalidateCompacts, AgentToolActivityStore, applyUserInputRegexes, jevUnverifiedChanges, jevCompletionBindingMatches,
-  collectPendingVoiceInteractions,
+  collectPendingVoiceInteractions, buildHandoffAutoGreetPrompt, humanToolTitle,
 } from '@amber/chat-domain';
 import type { ChatRuntime, ChatProviderChoice, TaskPrompts } from '../di/ChatRuntimeContracts.ets';
 import type { ConversationRunStorage, ConversationRunExecution } from './ConversationRunPorts.ets';
@@ -39,8 +39,9 @@ import { releaseConversationBrowserRun } from './ConversationBrowserGuard.ets';
 import { cancelNativePluginJsConversation } from './NativePluginJsTransport.ets';
 import type { ManualCompactionOutcome } from './ContextCompactionSupport.ets';
 import {
+  clearPendingConversationContinuity,
   getCrossDeviceContinuityRuntime,
-  markPendingConversationContinuityConsumed,
+  markContinuityAutoGreeted,
   readPendingConversationContinuity,
 } from './CrossDeviceContinuityRuntime.ets';
 
@@ -73,10 +74,11 @@ export interface ConversationVoiceDelegationCommand {
   kind: 'voice_delegation'; prompt: string; delegationItemId: string;
 }
 interface ConversationWakeupCommand { kind: 'wakeup'; internalRequest: string; }
+interface ConversationHandoffOpenCommand { kind: 'handoff_open'; continuityId: string; internalRequest: string; }
 export type ConversationRunCommand = ConversationSendCommand | ConversationRegenerateCommand
   | ConversationResumeCommand | ConversationEditCommand | ConversationVerdictCommand
   | ConversationVoiceDelegationCommand | DebugVisualReplayCommand;
-type ActiveConversationCommand = ConversationRunCommand | ConversationWakeupCommand;
+type ActiveConversationCommand = ConversationRunCommand | ConversationWakeupCommand | ConversationHandoffOpenCommand;
 export interface DebugVisualReplayCommand {
   kind: 'debug_visual'; frames: UIMessage[]; finalConversation: Conversation; stepMs: number;
 }
@@ -236,6 +238,10 @@ interface ActiveRun {
   release: () => void;
   unsubscribeActivity: (() => void) | null;
 }
+interface PendingHandoffOpenRequest {
+  continuityId: string;
+  internalRequest: string;
+}
 interface ConversationSession {
   id: string;
   record: ActiveRun | null;
@@ -253,6 +259,7 @@ interface ConversationSession {
   pendingQueueWrites: number;
   wakeupReports: string[];
   wakeupDone: Promise<void> | null;
+  pendingHandoffOpen: PendingHandoffOpenRequest | null;
   drainActive: boolean;
   appendActive: boolean;
   listeners: Array<(snapshot: ConversationRunSnapshot) => void>;
@@ -304,10 +311,14 @@ export class ConversationRunService {
   }
   notifyExternalStateChange(): void {
     this.aggregate();
-    for (const session of this.sessions.values()) this.drainWakeups(session);
+    for (const session of this.sessions.values()) {
+      this.drainWakeups(session);
+      this.drainHandoffOpen(session);
+    }
   }
 
   private readonly sessions: Map<string, ConversationSession> = new Map<string, ConversationSession>();
+  private readonly inFlightAutoGreetIds: Set<string> = new Set<string>();
   private runningListeners: Array<(ids: string[]) => void> = [];
   private generating: boolean = false;
   private nextSuggestionEpoch: number = 0;
@@ -318,7 +329,7 @@ export class ConversationRunService {
     const created: ConversationSession = {
       id: id, record: null, completionController: null, completionSourceFingerprint: '', suggestionEpoch: 0, latest: null, newConversation: null, state: emptySnapshot(id), queue: [], queueLoaded: false,
       queueTail: Promise.resolve(), writeTail: Promise.resolve(), pendingWrites: 0, pendingQueueWrites: 0,
-      drainActive: false, appendActive: false, wakeupReports: [], wakeupDone: null, listeners: [], navigation: [],
+      drainActive: false, appendActive: false, wakeupReports: [], wakeupDone: null, pendingHandoffOpen: null, listeners: [], navigation: [],
     };
     this.sessions.set(id, created);
     return created;
@@ -336,8 +347,10 @@ export class ConversationRunService {
   }
   private releaseIdle(session: ConversationSession): void {
     this.drainWakeups(session);
+    this.drainHandoffOpen(session);
     if (session.record === null && session.newConversation === null && !session.drainActive && !session.appendActive && session.queue.length === 0
       && session.pendingWrites === 0 && session.pendingQueueWrites === 0 && session.wakeupReports.length === 0
+      && session.pendingHandoffOpen === null
       && session.listeners.length === 0 && session.navigation.length === 0 && this.sessions.get(session.id) === session) {
       this.clearCompletion(session);
       this.sessions.delete(session.id);
@@ -518,8 +531,12 @@ export class ConversationRunService {
   }
   forgetDeletedConversation(conversationId: string): void {
     this.execution.cancelApprovalTriage(conversationId);
+    clearPendingConversationContinuity(conversationId, this.storage.kv).catch((): void => {});
     const session: ConversationSession | undefined = this.sessions.get(conversationId);
-    if (session !== undefined) this.clearCompletion(session);
+    if (session !== undefined) {
+      session.pendingHandoffOpen = null;
+      this.clearCompletion(session);
+    }
     if (session === undefined) { cancelNativePluginJsConversation(conversationId); return; }
     if (this.isBusy(conversationId) || session.pendingWrites > 0 || session.pendingQueueWrites > 0) {
       throw new Error('该会话仍在运行或保存，请稍后删除');
@@ -597,8 +614,82 @@ export class ConversationRunService {
     });
   }
 
+  private handoffAutoGreetLockKey(conversationId: string, continuityId: string): string {
+    return `${conversationId.trim()}:${continuityId.trim()}`;
+  }
+
+  private cancelPendingHandoffOpen(session: ConversationSession): void {
+    const queued: PendingHandoffOpenRequest | null = session.pendingHandoffOpen;
+    if (queued === null) return;
+    session.pendingHandoffOpen = null;
+    markContinuityAutoGreeted(session.id, queued.continuityId, this.storage.kv).catch((): void => {});
+  }
+
+  /**
+   * §2.2 & §2.3 跨端接力落盘后触发 Agent 主动接话一次：
+   * - 不写入持久化 user 消息，不调用工具
+   * - 同一 continuityId 进程内锁 + 持久化 autoGreeted 双重防重
+   * - 若当前对话正忙则排队等待本轮结束；若用户期间发了新消息则取消排队
+   */
+  async enqueueHandoffAutoGreet(
+    conversationId: string,
+    continuityId: string,
+    sourceDeviceName: string,
+  ): Promise<void> {
+    const cleanConvId: string = conversationId.trim();
+    const cleanContId: string = continuityId.trim();
+    if (cleanConvId.length === 0 || cleanContId.length === 0) return;
+    const lockKey: string = this.handoffAutoGreetLockKey(cleanConvId, cleanContId);
+    if (this.inFlightAutoGreetIds.has(lockKey)) return;
+    const active: PendingConversationContinuity | null = await readPendingConversationContinuity(
+      cleanConvId, this.storage.kv,
+    );
+    if (active === null || active.continuityId !== cleanContId || active.autoGreeted) return;
+    if (this.inFlightAutoGreetIds.has(lockKey)) return;
+    const session: ConversationSession = this.session(cleanConvId);
+    const internalRequest: string = buildHandoffAutoGreetPrompt(sourceDeviceName || active.sourceDeviceName);
+    session.pendingHandoffOpen = { continuityId: cleanContId, internalRequest };
+    this.drainHandoffOpen(session);
+  }
+
+  private drainHandoffOpen(session: ConversationSession): void {
+    const pending: PendingHandoffOpenRequest | null = session.pendingHandoffOpen;
+    if (pending === null || this.sessions.get(session.id) !== session
+      || session.pendingWrites > 0 || session.pendingQueueWrites > 0
+      || session.state.awaitingTools || this.isBusy(session.id) || isConversationCompacting(session.id)) return;
+    if (session.queue.length > 0) {
+      // 用户已发新消息，取消排队中的主动接话并标记 autoGreeted
+      this.cancelPendingHandoffOpen(session);
+      return;
+    }
+    const lockKey: string = this.handoffAutoGreetLockKey(session.id, pending.continuityId);
+    if (this.inFlightAutoGreetIds.has(lockKey)) {
+      session.pendingHandoffOpen = null;
+      return;
+    }
+    session.pendingHandoffOpen = null;
+    this.inFlightAutoGreetIds.add(lockKey);
+    const command: ConversationHandoffOpenCommand = {
+      kind: 'handoff_open',
+      continuityId: pending.continuityId,
+      internalRequest: pending.internalRequest,
+    };
+    let handle: ConversationRunHandle;
+    try {
+      handle = this.reserve(session, command, false);
+    } catch (_e) {
+      this.inFlightAutoGreetIds.delete(lockKey);
+      return;
+    }
+    handle.done.catch((): void => { /* 失败不自动后台重试，错误由快照承载 */ });
+  }
+
   start(conversationId: string, command: ConversationRunCommand): ConversationRunHandle {
-    return this.reserve(this.session(conversationId), command, false);
+    const session: ConversationSession = this.session(conversationId);
+    if (command.kind === 'send') {
+      this.cancelPendingHandoffOpen(session);
+    }
+    return this.reserve(session, command, false);
   }
   replayDebugVisual(initial: Conversation, frames: UIMessage[], finalConversation: Conversation,
     stepMs: number = 600): ConversationRunHandle {
@@ -649,7 +740,8 @@ export class ConversationRunService {
       id: id, done: Promise.resolve(), controller: new EntryAbortController(), kernel: null, context: null,
       tracker: new GenerationProgressTracker(), personaStatus: null, raw: [],
       checkpointAt: 0, checkpointLen: 0, historyCount: 0, regenerateNodeId: '', visualNodeId: '', branchBase: null,
-      resumeMode: command.kind !== 'send' && command.kind !== 'wakeup' && command.kind !== 'voice_delegation', writeError: null, inputCommitted: false, cancelQueue: null,
+      resumeMode: command.kind !== 'send' && command.kind !== 'wakeup' && command.kind !== 'voice_delegation'
+        && command.kind !== 'handoff_open', writeError: null, inputCommitted: false, cancelQueue: null,
       startedAt: Date.now(), stageKind: 'thinking', activeToolName: '', steerListeners: [],
       release: release, unsubscribeActivity: null,
     };
@@ -907,7 +999,7 @@ export class ConversationRunService {
       const hydrated: Conversation = session.latest ?? loaded;
       const context: DetachedConversationContext = new DetachedConversationContext(
         this, record.id, hydrated, seed, record.controller.signal, null,
-        command.kind === 'wakeup', command.kind === 'voice_delegation');
+        command.kind === 'wakeup', command.kind === 'voice_delegation' || command.kind === 'handoff_open');
       record.context = context; record.historyCount = currentMessages(hydrated).length;
       // 启动历史基线:已有内容不计为本租期接收(含再生命运目标;新分支消息以新 ID 计入)
       record.tracker.seedBaseline(currentMessages(hydrated));
@@ -1022,6 +1114,10 @@ export class ConversationRunService {
       if (finalized === null) {
         if (!context.isWakeupSynthesis) {
           context.pendingContinuity = await readPendingConversationContinuity(session.id, this.storage.kv);
+          // §2.3 #4：若上次主动接话失败未产出正文，用户发出新消息时一并标记 autoGreeted=true
+          if (command.kind === 'send' && context.pendingContinuity !== null && !context.pendingContinuity.autoGreeted) {
+            await markContinuityAutoGreeted(session.id, context.pendingContinuity.continuityId, this.storage.kv);
+          }
         }
         if ((command.kind === 'send' || command.kind === 'voice_delegation') && !record.resumeMode) {
           const triggerParts: UIMessagePart[] = command.kind === 'send'
@@ -1044,7 +1140,8 @@ export class ConversationRunService {
         if (command.kind === 'send') deps.cascadedVoiceCallId = command.cascadedVoiceCallId;
         deps.onUpdate = (messages: UIMessage[]): void => this.updateVisual(session, record, messages);
         deps.onRawFlushSnapshot = (messages: UIMessage[]): void => this.captureRaw(session, record, messages);
-        const loop: ToolLoopOptions | null = command.kind === 'wakeup' ? null
+        // 拍板 #2：主动接话（handoff_open）不调用任何工具，直接走 runAssistantReply
+        const loop: ToolLoopOptions | null = command.kind === 'wakeup' || command.kind === 'handoff_open' ? null
           : await this.execution.buildToolLoop(context);
         if (loop !== null && manualToolCallId.length > 0) loop.manualToolCallId = manualToolCallId;
         if (record.controller.signal.aborted) throw new Error('会话运行已取消');
@@ -1056,7 +1153,7 @@ export class ConversationRunService {
         record.kernel = host;
         const outcome = await host.run(context.conversation, deps,
           async (runtimeDeps: ChatTurnDeps): Promise<Conversation> => {
-            if (command.kind === 'wakeup') return await runAssistantReply(
+            if (command.kind === 'wakeup' || command.kind === 'handoff_open') return await runAssistantReply(
               context.conversation, runtimeDeps, command.internalRequest);
             if (loop === null) throw new Error('会话命令没有工具循环');
             if (command.kind === 'voice_delegation') return await runVoiceDelegationWithTools(
@@ -1118,12 +1215,18 @@ export class ConversationRunService {
       }
       if (record.unsubscribeActivity !== null) record.unsubscribeActivity();
       record.context?.sealSubAgentBatch?.();
-      if (session.record === record) {
-        const continuity: PendingConversationContinuity | null = record.context?.pendingContinuity ?? null;
-        if (continuity !== null && record.context?.continuityInjected === true && failure === null
-          && !record.controller.signal.aborted && session.latest !== null && pendingToolNodeId(session.latest).length === 0) {
-          await markPendingConversationContinuityConsumed(continuity, this.storage.kv);
+      if (command.kind === 'handoff_open') {
+        const lockKey: string = this.handoffAutoGreetLockKey(session.id, command.continuityId);
+        this.inFlightAutoGreetIds.delete(lockKey);
+        const latestMsgs: UIMessage[] = session.latest !== null ? currentMessages(session.latest) : [];
+        const producedReply: boolean = latestMsgs.length > record.historyCount && latestMsgs.slice(record.historyCount).some(
+          (msg: UIMessage): boolean => msg.role === 'assistant' && toText(msg).trim().length > 0);
+        // §2.3 #3 & #4：产出非空正文、或被用户停止/插话时持久化 autoGreeted=true；失败无正文时不自动重试
+        if (producedReply || record.controller.signal.aborted || session.queue.length > 0) {
+          await markContinuityAutoGreeted(session.id, command.continuityId, this.storage.kv);
         }
+      }
+      if (session.record === record) {
         session.state.sending = false; session.state.streamingTail = []; session.state.regenTail = null;
         session.state.visualConversation = session.latest;
         session.state.regenNodeId = ''; session.state.retryStatus = ''; session.state.compactActiveCount = 0;
@@ -1159,7 +1262,8 @@ export class ConversationRunService {
         }
       }
     }
-    if (command.kind !== 'wakeup' && finalized !== null && record.context !== null && !record.controller.signal.aborted && !session.state.awaitingTools) {
+    if (command.kind !== 'wakeup' && command.kind !== 'handoff_open' && finalized !== null && record.context !== null
+      && !record.controller.signal.aborted && !session.state.awaitingTools) {
       this.execution.completeAuxiliary(record.context, finalized, manualToolCallId);
       if (manualToolCallId.length === 0 && session.state.phase === 'completed') {
         this.scheduleCompletion(session, record.id, finalized);
@@ -1295,7 +1399,7 @@ export class ConversationRunService {
       : (activeToolName.length > 0 && record.stageKind === 'executing_tools' ? 'executing_tools' : record.stageKind);
     const stageText: string = liveTitle.length > 0
       ? liveTitle
-      : (phase === 'executing_tools' ? (activeToolName.length > 0 ? `正在执行 ${activeToolName}` : '正在执行工具')
+      : (phase === 'executing_tools' ? (activeToolName.length > 0 ? `正在${humanToolTitle(activeToolName)}` : '正在处理任务')
         : (phase === 'streaming' ? '正在生成回复' : '正在思考分析'));
     return {
       taskId: record.id,
@@ -1321,6 +1425,7 @@ export class ConversationRunService {
   enqueue(conversationId: string, parts: UIMessagePart[], answer: boolean,
     mode: PendingUserMessageMode = 'FOLLOWUP', replyTo?: MessageReplyTo, expectedRunId?: string): Promise<void> {
     const session: ConversationSession = this.session(conversationId);
+    this.cancelPendingHandoffOpen(session);
     return this.queueOperation(session, async (): Promise<void> => {
       const record: ActiveRun | null = session.record;
       if (expectedRunId !== undefined && (record === null || record.id !== expectedRunId

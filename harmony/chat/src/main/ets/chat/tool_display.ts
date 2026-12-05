@@ -20,6 +20,54 @@ import type { JsonObject, JsonValue } from './json.ts';
 import { maskSensitiveJsonObject } from './conversation_export.ts';
 import { SSH_PROFILE_TOOL_NAMES } from './terminal/profile_tools.ts';
 
+// ===== 跨端设备名解析（供纯函数将 deviceId 映射为可读设备名） =====
+
+export type CrossDeviceNameResolver = (deviceId: string) => string | null;
+
+let crossDeviceNameResolver: CrossDeviceNameResolver | null = null;
+
+export const registerCrossDeviceNameResolver = (resolver: CrossDeviceNameResolver | null): void => {
+  crossDeviceNameResolver = resolver;
+};
+
+export const resolveCrossDeviceDisplayName = (
+  deviceId: string | null | undefined,
+  fallback: string = '另一台设备',
+): string => {
+  const cleanId: string = typeof deviceId === 'string' ? deviceId.trim() : '';
+  if (cleanId.length === 0) return fallback;
+  if (crossDeviceNameResolver !== null) {
+    try {
+      const resolved: string | null = crossDeviceNameResolver(cleanId);
+      if (resolved !== null && resolved.trim().length > 0) return resolved.trim();
+    } catch (_e) {}
+  }
+  const lower: string = cleanId.toLowerCase();
+  if (lower === 'mac') return 'Mac';
+  if (lower === 'cloud') return '云端';
+  return fallback;
+};
+
+/** 跨端 device_call 子工具名 → 人话动作（未知返回空串，由调用方回退「执行操作」） */
+export const humanRemoteSubToolAction = (subTool: string | null | undefined): string => {
+  const clean: string = typeof subTool === 'string' ? subTool.trim().toLowerCase() : '';
+  if (clean.length === 0) return '';
+  if (clean === 'mac_open_url') return '打开网页';
+  if (clean === 'mac_run_task') return '处理任务';
+  if (clean === 'mac_schedule_control') return '管理定时任务';
+  if (clean === 'android_virtual_screen_run') return '操作虚拟屏';
+  if (clean === 'screen.snapshot' || clean === 'android_virtual_screen_screenshot') return '查看屏幕';
+  if (clean === 'screen.record') return '录制屏幕';
+  if (clean === 'device_clipboard_read') return '读取剪贴板';
+  if (clean === 'device_clipboard_write') return '写入剪贴板';
+  if (clean === 'device_media_search' || clean === 'device_media_latest' || clean === 'device_media_read') return '查看图片';
+  if (clean === 'device_status') return '查看设备状态';
+  if (clean === 'file_open' || clean === 'mac_open_file') return '打开文件';
+  if (clean === 'file_read' || clean === 'file_list' || clean === 'file_search') return '查看文件';
+  if (clean === 'file_write' || clean === 'file_edit') return '编辑文件';
+  return '';
+};
+
 // ===== 模型槽位 =====
 
 const MODEL_SLOT_LABELS: Record<string, string> = {
@@ -93,6 +141,16 @@ const TOOL_STATIC_LABELS: Record<string, string> = {
   'todo_list': '查看待办清单',
   'leave_note': '发布动态便签',
   'episode_recall': '回忆归档话题',
+  'device_list': '查看在线设备',
+  'cross_device_list': '查看在线设备',
+  'device_call': '在另一台设备上执行操作',
+  'device_screen_snapshot': '查看设备屏幕',
+  'device_screen_record': '录制设备屏幕',
+  'device_send_file': '把文件发给另一台设备',
+  'relay_send_file': '把文件发给另一台设备',
+  'relay_receive_item': '接收跨设备内容',
+  'amber_drop_send': '发送内容到另一台设备',
+  'amber_drop_inbox': '查看跨设备收件箱',
   'handoff_to_device': '接力对话到其他设备',
   'delegate_to': '委派跨端执行',
 };
@@ -114,6 +172,39 @@ export const toolStaticLabel = (toolName: string, input?: JsonObject): string | 
   }
   if (toolName === 'settings_set_model_slot') {
     return modelSlotActionTitle(input !== undefined ? stringField(input, 'slot') : null);
+  }
+  if (toolName === 'device_call' && input !== undefined) {
+    const devName: string = resolveCrossDeviceDisplayName(stringField(input, 'deviceId'));
+    const action: string = humanRemoteSubToolAction(stringField(input, 'tool'));
+    return action.length > 0 ? `在 ${devName} 上${action}` : `在 ${devName} 上执行操作`;
+  }
+  if (toolName === 'delegate_to' && input !== undefined) {
+    const target: string = (stringField(input, 'target') ?? '').trim().toLowerCase();
+    if (target === 'mac') return '交给 Mac 处理';
+    if (target === 'cloud') return '交给云端处理';
+  }
+  if (toolName === 'device_screen_snapshot' && input !== undefined) {
+    const devId: string | null = stringField(input, 'deviceId');
+    if (devId === null || devId.trim().length === 0) return '查看虚拟屏';
+    return `查看 ${resolveCrossDeviceDisplayName(devId)} 的屏幕`;
+  }
+  if (toolName === 'device_screen_record' && input !== undefined) {
+    const devId: string | null = stringField(input, 'deviceId');
+    return `录制 ${resolveCrossDeviceDisplayName(devId)} 的屏幕`;
+  }
+  if ((toolName === 'device_send_file' || toolName === 'relay_send_file') && input !== undefined) {
+    const devId: string | null = stringField(input, 'deviceId') ?? stringField(input, 'target_device_id');
+    return `把文件发给 ${resolveCrossDeviceDisplayName(devId)}`;
+  }
+  if (toolName === 'handoff_to_device' && input !== undefined) {
+    const kind: string = (stringField(input, 'kind') ?? '').trim().toLowerCase();
+    const devId: string | null = stringField(input, 'deviceId');
+    if (kind === 'return_result') {
+      return devId !== null && devId.trim().length > 0
+        ? `把结果带回 ${resolveCrossDeviceDisplayName(devId)}`
+        : '把结果带回原设备';
+    }
+    return `接力到 ${resolveCrossDeviceDisplayName(devId)}`;
   }
   const label: string | undefined = TOOL_STATIC_LABELS[toolName];
   return label !== undefined ? label : null;
@@ -552,17 +643,75 @@ export const buildToolApprovalSummary = (
     }
     return summaryOf(title, toolName, out);
   }
-  if (toolName === 'device_call' && scalarText(input, 'tool') === 'mac_run_task') {
-    out.add('目标', scalarText(input, 'deviceId'));
-    out.add('范围', '本次 Mac 任务的参数');
-    return summaryOf('委派 Mac 任务', toolName, out, '批准后将任务发送到所选设备。', 'caution');
+  if (toolName === 'device_call') {
+    const devName: string = resolveCrossDeviceDisplayName(scalarText(input, 'deviceId'), '所选设备');
+    const subTool: string | null = scalarText(input, 'tool');
+    const action: string = humanRemoteSubToolAction(subTool);
+    out.add('目标设备', devName);
+    out.add('操作', action.length > 0 ? action : '执行设备操作');
+    const rawArgs: JsonValue | undefined = input['arguments'];
+    if (rawArgs !== undefined && rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      const argObj: JsonObject = rawArgs as JsonObject;
+      out.add('任务', scalarText(argObj, 'task') ?? scalarText(argObj, 'goal') ?? scalarText(argObj, 'url'));
+    }
+    if (subTool === 'mac_run_task') {
+      out.add('范围', '本次 Mac 任务的参数');
+      return summaryOf(`在 ${devName} 上处理任务`, toolName, out, '批准后将任务发送到所选设备。', 'caution');
+    }
+    return summaryOf(
+      action.length > 0 ? `在 ${devName} 上${action}` : `在 ${devName} 上执行操作`,
+      toolName,
+      out,
+      '批准后将由所选设备执行这项操作。',
+      'caution',
+    );
+  }
+  if (toolName === 'device_screen_snapshot') {
+    const devId: string | null = scalarText(input, 'deviceId');
+    const devName: string = devId !== null ? resolveCrossDeviceDisplayName(devId, '所选设备') : '虚拟屏';
+    out.add('目标设备', devName);
+    return summaryOf(
+      devId !== null ? `查看 ${devName} 的屏幕` : '查看虚拟屏',
+      toolName,
+      out,
+      '批准后会获取一次当前屏幕画面。',
+      'caution',
+    );
+  }
+  if (toolName === 'device_screen_record') {
+    const devName: string = resolveCrossDeviceDisplayName(scalarText(input, 'deviceId'), '所选设备');
+    const secs: number | null = intOf(input, 'seconds');
+    out.add('目标设备', devName);
+    out.add('时长', formatDurationSeconds(secs !== null && secs > 0 ? secs : 10));
+    return summaryOf(`录制 ${devName} 的屏幕`, toolName, out, '批准后会录制一段屏幕视频。', 'caution');
+  }
+  if (toolName === 'device_send_file' || toolName === 'relay_send_file') {
+    const devName: string = resolveCrossDeviceDisplayName(
+      scalarText(input, 'deviceId') ?? scalarText(input, 'target_device_id'),
+      '所选设备',
+    );
+    out.add('目标设备', devName);
+    out.add('文件', scalarText(input, 'path') ?? scalarText(input, 'attachmentId'));
+    return summaryOf(`把文件发给 ${devName}`, toolName, out, '批准后会将文件发送给目标设备。', 'caution');
+  }
+  if (toolName === 'amber_drop_send') {
+    const platformRaw: string | null = scalarText(input, 'target_platform') ?? scalarText(input, 'targetPlatform');
+    const devId: string | null = scalarText(input, 'target_device_id');
+    const targetLabel: string = devId !== null
+      ? resolveCrossDeviceDisplayName(devId, '所选设备')
+      : (platformRaw !== null ? platformRaw : '其他已配对设备');
+    out.add('目标设备', targetLabel);
+    out.add('文件', scalarText(input, 'filename'));
+    out.add('内容', scalarText(input, 'text'));
+    return summaryOf('发送内容到其他设备', toolName, out, '批准后将通过云端把内容发往目标设备。', 'caution');
   }
   if (toolName === 'handoff_to_device') {
     const kindRaw: string | null = scalarText(input, 'kind');
     const isReturn: boolean = kindRaw !== null && kindRaw.toLowerCase() === 'return_result';
+    const devId: string | null = scalarText(input, 'deviceId');
     const target: string = isReturn
       ? '原发起设备与原会话'
-      : (scalarText(input, 'deviceId') ?? '任意其他已配对设备');
+      : (devId !== null ? resolveCrossDeviceDisplayName(devId, '所选设备') : '任意其他已配对设备');
     out.add('目标', target);
     out.add('范围', isReturn ? '仅回传最近的助手答复及其产出文件，或本次结果摘要' : '上传本会话最近最多 30 条消息与附件');
     out.add('备注', scalarText(input, 'pendingTask'));
@@ -577,12 +726,12 @@ export const buildToolApprovalSummary = (
   if (toolName === 'delegate_to') {
     const targetRaw: string | null = scalarText(input, 'target');
     const targetLower: string = targetRaw !== null ? targetRaw.toLowerCase() : '';
-    const targetLabel: string = targetLower === 'mac' ? 'Mac' : (targetLower === 'cloud' ? 'Amber 云端' : (targetRaw ?? '远端设备'));
+    const targetLabel: string = targetLower === 'mac' ? 'Mac' : (targetLower === 'cloud' ? 'Amber 云端' : '远端设备');
     out.add('目标', targetLabel);
     out.add('范围', '仅发送本次委派的任务正文（不含完整本地历史）');
     out.add('任务', scalarText(input, 'task'));
     return summaryOf(
-      `委派给 ${targetLabel} 执行`,
+      `交给 ${targetLabel} 处理`,
       toolName,
       out,
       '批准后将把该任务正文发往远端执行。',
@@ -597,5 +746,189 @@ export const buildToolApprovalSummary = (
   if (GENERIC_SKIP_TOOLS.indexOf(toolName) >= 0) return null;
   genericLines(toolName, input, out);
   if (out.lines.length === 0) return null;
-  return summaryOf(title, toolName, out);
+  return summaryOf(staticLabel ?? '执行操作', toolName, out);
+};
+
+// ===== 人话工具详情（工具详情页默认视图：不出现工具英文名，默认不显示 JSON） =====
+
+const HUMAN_FIELD_LABELS: Record<string, string> = {
+  'deviceid': '目标设备',
+  'target_device_id': '目标设备',
+  'target': '执行目标',
+  'target_platform': '目标平台',
+  'task': '任务内容',
+  'goal': '目标',
+  'query': '搜索内容',
+  'q': '搜索内容',
+  'url': '链接',
+  'path': '文件路径',
+  'filename': '文件名',
+  'name': '名称',
+  'title': '标题',
+  'text': '内容',
+  'content': '内容',
+  'summary': '摘要',
+  'message': '说明',
+  'pendingtask': '待继续事项',
+  'seconds': '时长',
+  'command': '命令',
+  'location': '地点',
+  'kind': '类型',
+  'status': '状态',
+};
+
+const HUMAN_STATUS_LABELS: Record<string, string> = {
+  'completed': '已完成',
+  'done': '已完成',
+  'succeeded': '已完成',
+  'ok': '已完成',
+  'pending': '处理中',
+  'running': '进行中',
+  'failed': '未能完成',
+  'error': '未能完成',
+  'denied': '已拒绝',
+  'cancelled': '已取消',
+};
+
+const looksLikeMechanicalToolName = (raw: string): boolean => {
+  const clean: string = raw.trim();
+  if (clean.length === 0) return true;
+  return /^[a-z0-9_.:/-]+$/i.test(clean);
+};
+
+/** 面向审批卡与工具详情页的人话标题：绝不暴露英文机械工具名 */
+export const humanToolTitle = (toolName: string, input?: JsonObject, preferredTitle?: string | null): string => {
+  if (preferredTitle !== undefined && preferredTitle !== null && preferredTitle.trim().length > 0
+    && !looksLikeMechanicalToolName(preferredTitle)) {
+    return preferredTitle.trim();
+  }
+  const staticLabel: string | null = toolStaticLabel(toolName, input);
+  if (staticLabel !== null && !looksLikeMechanicalToolName(staticLabel)) return staticLabel;
+  const subAction: string = humanRemoteSubToolAction(toolName);
+  if (subAction.length > 0) return subAction;
+  return '工具操作';
+};
+
+export interface ToolHumanDetail {
+  title: string;
+  inputLines: ToolApprovalLine[];
+  outputSummary: string;
+  outputLines: ToolApprovalLine[];
+}
+
+const formatHumanDetailFieldValue = (key: string, value: string): string => {
+  const lowerKey: string = key.toLowerCase();
+  if (lowerKey === 'deviceid' || lowerKey === 'target_device_id') {
+    return resolveCrossDeviceDisplayName(value, '所选设备');
+  }
+  if (lowerKey === 'tool') {
+    const mapped: string = humanRemoteSubToolAction(value);
+    return mapped.length > 0 ? mapped : '执行操作';
+  }
+  if (lowerKey === 'target') {
+    const low: string = value.toLowerCase();
+    if (low === 'mac') return 'Mac';
+    if (low === 'cloud') return '云端';
+  }
+  if (lowerKey === 'kind') {
+    const low: string = value.toLowerCase();
+    if (low === 'continue') return '接力到其他设备';
+    if (low === 'return_result') return '把结果带回原设备';
+    if (low === 'clipboard') return '剪贴板文本';
+    if (low === 'image') return '图片';
+    if (low === 'file') return '文件';
+  }
+  if (lowerKey === 'status') {
+    const mapped: string | undefined = HUMAN_STATUS_LABELS[value.toLowerCase()];
+    if (mapped !== undefined) return mapped;
+  }
+  return value;
+};
+
+/**
+ * 供工具详情页默认视图使用的人话摘要：不出现英文工具名，默认不显示 JSON。
+ */
+export const buildToolHumanDetail = (
+  toolName: string,
+  input: JsonObject,
+  outputJson: JsonObject,
+  rawOutputText: string,
+  preferredTitle?: string | null,
+): ToolHumanDetail => {
+  const title: string = humanToolTitle(toolName, input, preferredTitle);
+  const approval: ToolApprovalSummary | null = buildToolApprovalSummary(toolName, input);
+  const inputLines: ToolApprovalLine[] = [];
+  if (approval !== null && approval.lines.length > 0) {
+    for (let i: number = 0; i < approval.lines.length; i++) {
+      const line: ToolApprovalLine = approval.lines[i];
+      const lowerLabel: string = line.label.toLowerCase();
+      const mappedLabel: string = HUMAN_FIELD_LABELS[lowerLabel] ?? line.label;
+      if (looksLikeMechanicalToolName(mappedLabel) && mappedLabel === line.label) continue;
+      inputLines.push({
+        label: mappedLabel,
+        value: formatHumanDetailFieldValue(lowerLabel, line.value),
+      });
+    }
+  } else {
+    const masked: JsonObject = maskSensitiveJsonObject(input);
+    for (const key of Object.keys(masked)) {
+      if (inputLines.length >= 6) break;
+      if (key === 'display_title') continue;
+      const lowerKey: string = key.toLowerCase();
+      const mappedLabel: string | undefined = HUMAN_FIELD_LABELS[lowerKey];
+      if (mappedLabel === undefined) continue;
+      const val: string | null = scalarText(masked, key);
+      if (val !== null) {
+        inputLines.push({ label: mappedLabel, value: formatHumanDetailFieldValue(lowerKey, val) });
+      }
+    }
+  }
+
+  const outputLines: ToolApprovalLine[] = [];
+  let outputSummary: string = '';
+  const maskedOut: JsonObject = maskSensitiveJsonObject(outputJson);
+  const statusRaw: string | null = scalarText(maskedOut, 'status');
+  if (statusRaw !== null) {
+    outputLines.push({ label: '状态', value: formatHumanDetailFieldValue('status', statusRaw) });
+  }
+  const detailText: string | null = scalarText(maskedOut, 'detailText')
+    ?? scalarText(maskedOut, 'summary')
+    ?? scalarText(maskedOut, 'message')
+    ?? scalarText(maskedOut, 'text');
+  if (detailText !== null) {
+    outputSummary = detailText;
+  } else {
+    const errVal: JsonValue | undefined = maskedOut['error'];
+    if (errVal !== undefined && errVal !== null && typeof errVal === 'object' && !Array.isArray(errVal)) {
+      const errMsg: string | null = scalarText(errVal as JsonObject, 'message');
+      if (errMsg !== null) outputSummary = errMsg;
+    } else if (typeof errVal === 'string' && errVal.trim().length > 0 && !looksLikeMechanicalToolName(errVal)) {
+      outputSummary = compactValue(errVal, 240);
+    }
+  }
+  const devNameOut: string | null = scalarText(maskedOut, 'deviceName') ?? scalarText(maskedOut, 'targetLabel');
+  if (devNameOut !== null) outputLines.push({ label: '设备', value: devNameOut });
+  const nameOut: string | null = scalarText(maskedOut, 'name') ?? scalarText(maskedOut, 'title');
+  if (nameOut !== null) outputLines.push({ label: '项目', value: nameOut });
+  const durationMs: number | null = intOf(maskedOut, 'durationMs');
+  if (durationMs !== null && durationMs > 0) {
+    outputLines.push({ label: '时长', value: formatDurationSeconds(Math.round(durationMs / 1000)) });
+  }
+
+  if (outputSummary.length === 0) {
+    const trimmedRaw: string = rawOutputText.trim();
+    const isJsonLike: boolean = (trimmedRaw.startsWith('{') && trimmedRaw.endsWith('}'))
+      || (trimmedRaw.startsWith('[') && trimmedRaw.endsWith(']'));
+    if (trimmedRaw.length > 0 && !isJsonLike) {
+      outputSummary = compactValue(trimmedRaw, 360);
+    } else if (maskedOut['ok'] === false || statusRaw === 'failed' || statusRaw === 'error') {
+      outputSummary = '这项操作未能完成。';
+    } else if (trimmedRaw.length > 0 || Object.keys(maskedOut).length > 0) {
+      outputSummary = '已完成这项操作。';
+    } else {
+      outputSummary = '等待结果返回。';
+    }
+  }
+
+  return { title, inputLines, outputSummary, outputLines };
 };

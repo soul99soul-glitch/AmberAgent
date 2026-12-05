@@ -256,33 +256,29 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   assert.equal(readFileCardPayload(recvFileCard).name, 'spec.pdf');
   assert.equal(readFileCardPayload(recvFileCard).localPath, '/data/relay_files/spec.pdf');
 
-  // 6. handoff_to_device (requires approval + host outbound authorization, inserts handoff card)
+  // 6. handoff_to_device (requires approval + host outbound authorization; §5.2 returns JSON without inserting out card)
   const handoffTool: AgentTool = findTool(tools, 'handoff_to_device');
   assert.equal(toolInvocationPolicy(handoffTool, {}).needsApproval, true);
   const handoffOut: UIMessagePart[] = await handoffTool.execute(
     { deviceId: 'dev-mac-1', pendingTask: '继续看测试' }, undefined,
     makeUserHandoffOutboundAuthorization('c1', 'dev-mac-1', 'continue'),
   );
-  assert.equal(handoffOut[0].type, 'crossDeviceCard');
-  const hoCard = handoffOut[0] as UIMessagePartCrossDeviceCard;
-  assert.equal(hoCard.kind, 'handoff');
-  assert.equal(readHandoffCardPayload(hoCard).handoffId, 'ho-888');
-  assert.equal(readHandoffCardPayload(hoCard).direction, 'out');
-  assert.equal(JSON.parse((handoffOut[1] as { text: string }).text).handoffId, 'ho-888');
+  assert.equal(handoffOut.length, 1);
+  assert.equal(handoffOut[0].type, 'text');
+  assert.equal(JSON.parse((handoffOut[0] as { text: string }).text).handoffId, 'ho-888');
 
-  // 7. delegate_to (requires approval + host outbound authorization, inserts result card + persists)
+  // 7. delegate_to (requires approval + host outbound authorization; §5.2 returns structured result without result card)
   const delegateTool: AgentTool = findTool(tools, 'delegate_to');
   assert.equal(toolInvocationPolicy(delegateTool, { target: 'mac', task: '截桌面图' }).needsApproval, true);
   const delOut: UIMessagePart[] = await delegateTool.execute(
     { target: 'mac', task: '截桌面图' }, undefined, makeDelegateOutboundAuthorization('mac', 'c1'),
   );
-  assert.equal(delOut[0].type, 'crossDeviceCard');
-  const resCard = delOut[0] as UIMessagePartCrossDeviceCard;
-  assert.equal(resCard.kind, 'result');
-  assert.equal(readResultCardPayload(resCard).targetLabel, 'Mac');
-  assert.equal(readResultCardPayload(resCard).attachments.length, 1);
-  assert.equal(persistedCards.length, 1);
-  assert.equal(persistedCards[0].cardId, resCard.cardId);
+  assert.equal(delOut.length, 1);
+  assert.equal(delOut[0].type, 'text');
+  const delPayload = JSON.parse((delOut[0] as { text: string }).text) as { targetLabel: string; attachments: unknown[] };
+  assert.equal(delPayload.targetLabel, 'Mac');
+  assert.equal(delPayload.attachments.length, 1);
+  assert.equal(persistedCards.length, 0);
 });
 
 test('early relay notifications skip internal captures while preserving genuine image drops', async () => {
@@ -720,7 +716,7 @@ test('2026-12-03 changelog: inbox event-ID dedup across boundary-ms replays & ha
 });
 
 
-test('cross-device screen and file permissions require the current invocation approval in full auto', () => {
+test('cross-device screen and file permissions ask in cautious/standard/subagent and auto-allow paired devices in full auto', () => {
   const resolver = new PermissionDecisionResolver();
   const tools = createCrossDeviceTools(makeMockPort());
   for (const [name, input] of [
@@ -732,6 +728,8 @@ test('cross-device screen and file permissions require the current invocation ap
     const tool = findTool(tools, name);
     const part = { type: 'tool' as const, toolName: name, toolCallId: 'call', input: JSON.stringify(input),
       output: [], approvalState: { type: 'auto' as const }, metadata: null };
-    assert.equal(resolver.resolve(tool, part, true, true, [name], 'normal', { [name]: 'allow' }).action, 'ask');
+    assert.equal(resolver.resolve(tool, part, true, false, [name], 'normal', { [name]: 'allow' }).action, 'ask');
+    assert.equal(resolver.resolve(tool, part, true, true, [name], 'subagent').action, 'ask');
+    assert.equal(resolver.resolve(tool, part, true, true, [], 'normal').action, 'allow');
   }
 });

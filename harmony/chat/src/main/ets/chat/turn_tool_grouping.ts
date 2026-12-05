@@ -7,7 +7,12 @@ import type { JsonObject, JsonValue } from './json.ts';
 import type { UIMessage, UIMessagePart, UIMessagePartTool, UIMessagePartReasoning } from './message.ts';
 import { toolInputAsJson } from './message.ts';
 import { readInterjectionKind } from './inbound_turn_triage.ts';
-import { toolInputDisplayTitle, toolStaticLabel } from './tool_display.ts';
+import {
+  humanRemoteSubToolAction,
+  resolveCrossDeviceDisplayName,
+  toolInputDisplayTitle,
+  toolStaticLabel,
+} from './tool_display.ts';
 import type { ToolActivityStatus } from './tool_activity.ts';
 import { toolActivityStatus, toolOutputJson } from './tool_activity.ts';
 import { collectProcessScreenshots, isProcessScreenshot } from './screen_capture.ts';
@@ -193,6 +198,51 @@ const humanToolNameFallback = (toolName: string, inputObj: JsonObject | null): s
   if (lower === 'todo_complete') return '正在更新待办状态';
   if (lower === 'todo_list') return '正在查看待办清单';
   if (lower === 'leave_note') return '正在写一条动态便签';
+  // §5.1 跨端工具进行中单行文案（严禁暴露英文工具名）
+  if (lower === 'device_list' || lower === 'cross_device_list') return '正在查看在线设备…';
+  if (lower === 'device_call') {
+    const devId: string = extractShortStringArg(inputObj, ['deviceId'], 64);
+    const devName: string = resolveCrossDeviceDisplayName(devId);
+    const subTool: string = extractShortStringArg(inputObj, ['tool'], 64);
+    const action: string = humanRemoteSubToolAction(subTool);
+    return action.length > 0 ? `在 ${devName} 上${action}…` : `正在 ${devName} 上执行操作…`;
+  }
+  if (lower === 'delegate_to') {
+    const target: string = extractShortStringArg(inputObj, ['target'], 24).toLowerCase();
+    if (target === 'mac') return '交给 Mac 处理中…';
+    if (target === 'cloud') return '交给云端处理中…';
+    return '交给另一台设备处理中…';
+  }
+  if (lower === 'device_screen_snapshot') {
+    const devId: string = extractShortStringArg(inputObj, ['deviceId'], 64);
+    if (devId.length === 0) return '正在查看虚拟屏…';
+    return `正在看 ${resolveCrossDeviceDisplayName(devId)} 的屏幕…`;
+  }
+  if (lower === 'device_screen_record') {
+    const devId: string = extractShortStringArg(inputObj, ['deviceId'], 64);
+    return `正在录制 ${resolveCrossDeviceDisplayName(devId)} 的屏幕…`;
+  }
+  if (lower === 'device_send_file' || lower === 'relay_send_file') {
+    const devId: string = extractShortStringArg(inputObj, ['deviceId', 'target_device_id'], 64);
+    return `正在把文件发给 ${resolveCrossDeviceDisplayName(devId)}…`;
+  }
+  if (lower === 'handoff_to_device') {
+    const kind: string = extractShortStringArg(inputObj, ['kind'], 24).toLowerCase();
+    const devId: string = extractShortStringArg(inputObj, ['deviceId'], 64);
+    if (kind === 'return_result') {
+      return devId.length > 0
+        ? `正在把结果带回 ${resolveCrossDeviceDisplayName(devId)}…`
+        : '正在把结果带回原设备…';
+    }
+    return `正在接力到 ${resolveCrossDeviceDisplayName(devId)}…`;
+  }
+  if (lower === 'amber_drop_send') {
+    const devId: string = extractShortStringArg(inputObj, ['target_device_id'], 64);
+    return `正在把内容发给 ${resolveCrossDeviceDisplayName(devId)}…`;
+  }
+  if (lower === 'relay_receive_item' || lower === 'amber_drop_inbox') {
+    return '正在查看跨设备收件箱…';
+  }
   if (lower.startsWith('agent_task_') || lower.startsWith('task_') || lower.startsWith('cron_')) {
     return '正在安排任务';
   }

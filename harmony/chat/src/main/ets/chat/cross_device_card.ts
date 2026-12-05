@@ -128,6 +128,7 @@ export interface HandoffCardPayload {
   pairedDeviceId: string;
   messagesJson: string;
   continuity?: JsonObject;
+  localAttachments: CrossDeviceCardAttachment[];
   expiresAt: number;
 }
 
@@ -414,6 +415,7 @@ export interface HandoffCardInput {
   pairedDeviceId?: string;
   messagesJson?: string;
   continuity?: JsonObject;
+  localAttachments?: CrossDeviceCardAttachment[];
   expiresAt?: number;
 }
 
@@ -443,6 +445,9 @@ export const makeHandoffCrossDeviceCard = (input: HandoffCardInput): UIMessagePa
   }
   if (input.expiresAt !== undefined) payload['expiresAt'] = input.expiresAt;
   if (input.continuity !== undefined) payload['continuity'] = input.continuity;
+  if (input.localAttachments !== undefined && input.localAttachments.length > 0) {
+    payload['localAttachments'] = serializeCardAttachments(input.localAttachments);
+  }
   if (input.messagesJson !== undefined && input.messagesJson.length > 0) {
     payload['messagesJson'] = input.messagesJson;
   }
@@ -779,6 +784,27 @@ export const readApprovalCardPayload = (card: UIMessagePartCrossDeviceCard): App
 export const readHandoffCardPayload = (card: UIMessagePartCrossDeviceCard): HandoffCardPayload => {
   const dirRaw: string = readStr(card.payload, 'direction', 'in');
   const continuity: JsonValue | undefined = card.payload['continuity'];
+  const localAttachments: CrossDeviceCardAttachment[] = [];
+  const rawAtts: JsonValue | undefined = card.payload['localAttachments'];
+  if (Array.isArray(rawAtts)) {
+    for (let i: number = 0; i < rawAtts.length; i++) {
+      const entry: JsonValue = rawAtts[i];
+      if (!isObj(entry)) continue;
+      const att: CrossDeviceCardAttachment = {
+        name: readStr(entry, 'name', '附件'),
+        mimeType: readStr(entry, 'mimeType', 'application/octet-stream'),
+      };
+      const relayId: string = readStr(entry, 'relayId', '').trim();
+      if (relayId.length > 0) att.relayId = relayId;
+      const localPath: string = readStr(entry, 'localPath', '').trim();
+      if (localPath.length > 0) att.localPath = localPath;
+      const url: string = readStr(entry, 'url', '').trim();
+      if (url.length > 0) att.url = url;
+      const size: number = readNum(entry, 'sizeBytes', -1);
+      if (size >= 0) att.sizeBytes = size;
+      localAttachments.push(att);
+    }
+  }
   return {
     handoffId: readStr(card.payload, 'handoffId', card.cardId),
     direction: dirRaw === 'out' ? 'out' : 'in',
@@ -793,6 +819,7 @@ export const readHandoffCardPayload = (card: UIMessagePartCrossDeviceCard): Hand
     pairedDeviceId: readStr(card.payload, 'pairedDeviceId', ''),
     messagesJson: readStr(card.payload, 'messagesJson', ''),
     continuity: isObj(continuity) ? continuity : undefined,
+    localAttachments,
     expiresAt: readNum(card.payload, 'expiresAt', card.createdAt + 15 * 60 * 1000),
   };
 };
@@ -1030,6 +1057,15 @@ export const upsertCrossDeviceCardInConversation = (
   return patchConversation(conversation, { messageNodes: nodes });
 };
 
+const isProtectedCrossDeviceMessage = (message: UIMessage): boolean => {
+  if (message.id.startsWith('xdev-return-') || message.id.startsWith('xdev-call-')
+    || message.id.startsWith('xdev-delegate-')) {
+    return true;
+  }
+  return (message.id.startsWith('xdev-card-') || message.originRef !== undefined)
+    && message.parts.some((part: UIMessagePart): boolean => part.type === 'crossDeviceCard');
+};
+
 /** Inbox and remote-result nodes written during generation must survive its older message snapshot. */
 export const preserveCrossDeviceCardWrites = (
   target: Conversation,
@@ -1042,8 +1078,7 @@ export const preserveCrossDeviceCardWrites = (
   for (const node of latest.messageNodes) {
     if (node.messages.length !== 1) continue;
     const message: UIMessage = node.messages[0];
-    if ((message.id.startsWith('xdev-card-') || message.originRef !== undefined)
-      && message.parts.some((part: UIMessagePart): boolean => part.type === 'crossDeviceCard')) {
+    if (isProtectedCrossDeviceMessage(message)) {
       incoming.set(node.id, node);
     }
   }

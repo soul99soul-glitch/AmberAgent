@@ -121,7 +121,14 @@ export interface RawDeviceCheckpointsResponse {
   serverTimeMs?: number;
 }
 
+export interface ContinuityLocalAttachment {
+  name: string;
+  mimeType: string;
+  localPath: string;
+}
+
 export interface PendingConversationContinuity {
+  continuityId: string;
   conversationId: string;
   sourceDeviceId: string;
   sourceDeviceName: string;
@@ -129,11 +136,104 @@ export interface PendingConversationContinuity {
   topicTitle: string;
   summary: string;
   pendingTask?: string;
+  recentMessages: HandoffRecentMessage[];
   continuity?: HandoffContinuityPacket;
-  injectedText: string;
-  createdAtMs: number;
-  consumed: boolean;
+  localAttachments: ContinuityLocalAttachment[];
+  acceptedAtMs: number;
+  autoGreeted: boolean;
+  // 旧版本 KV 字段兜底，不再用于控制注入
+  injectedText?: string;
+  createdAtMs?: number;
 }
+
+export const makeHandoffContinuityId = (handoffId: string): string =>
+  `handoff:${handoffId.trim()}`;
+
+export const makeCheckpointContinuityId = (
+  deviceId: string,
+  conversationId: string | undefined,
+  updatedAtMs: number,
+): string =>
+  `checkpoint:${deviceId.trim()}:${(conversationId ?? '').trim()}:${Math.max(0, Math.floor(updatedAtMs))}`;
+
+export const buildHandoffAutoGreetPrompt = (sourceDeviceName: string): string => {
+  const cleanName: string = sourceDeviceName.trim() || '另一台设备';
+  return `[internal:handoff_open] 用户刚把这段对话从 ${cleanName} 接力到这里。请结合 <cross-device-continuity> 中的背景，用你平时的人设和语气简短自然地接一句话（2–4 句）：说明你已经知道刚才聊到哪里，并给出清晰的下一步建议或待确认项。不要出现「已接收接力」「已载入上下文」等系统提示语。`;
+};
+
+export interface RawPendingConversationContinuity {
+  continuityId?: string;
+  conversationId?: string;
+  sourceDeviceId?: string;
+  sourceDeviceName?: string;
+  sourcePlatform?: string;
+  topicTitle?: string;
+  summary?: string;
+  pendingTask?: string;
+  recentMessages?: RawHandoffRecentMessage[];
+  continuity?: RawHandoffContinuityPacket;
+  localAttachments?: ContinuityLocalAttachment[];
+  acceptedAtMs?: number;
+  createdAtMs?: number;
+  autoGreeted?: boolean;
+  injectedText?: string;
+}
+
+export const normalizePendingConversationContinuity = (
+  raw: RawPendingConversationContinuity | null | undefined,
+  expectedConversationId: string,
+): PendingConversationContinuity | null => {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+  const convId: string = typeof raw.conversationId === 'string' ? raw.conversationId.trim() : '';
+  if (convId.length === 0 || convId !== expectedConversationId.trim()) return null;
+  const sourceDeviceName: string = typeof raw.sourceDeviceName === 'string' && raw.sourceDeviceName.trim().length > 0
+    ? raw.sourceDeviceName.trim() : '其他设备';
+  const summary: string = typeof raw.summary === 'string' ? raw.summary.trim() : '';
+  const injectedText: string | undefined = typeof raw.injectedText === 'string' && raw.injectedText.trim().length > 0
+    ? raw.injectedText : undefined;
+  const continuity: HandoffContinuityPacket | undefined = normalizeHandoffContinuityPacket(raw.continuity);
+  if (summary.length === 0 && continuity === undefined && injectedText === undefined) return null;
+  const acceptedAtMs: number = typeof raw.acceptedAtMs === 'number' && Number.isFinite(raw.acceptedAtMs) && raw.acceptedAtMs > 0
+    ? Math.floor(raw.acceptedAtMs)
+    : (typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs) && raw.createdAtMs > 0
+      ? Math.floor(raw.createdAtMs) : Date.now());
+  const rawId: string = typeof raw.continuityId === 'string' ? raw.continuityId.trim() : '';
+  const continuityId: string = rawId.length > 0 ? rawId : `legacy:${convId}:${acceptedAtMs}`;
+  const localAttachments: ContinuityLocalAttachment[] = [];
+  if (Array.isArray(raw.localAttachments)) {
+    for (let i: number = 0; i < raw.localAttachments.length; i++) {
+      const a: ContinuityLocalAttachment = raw.localAttachments[i];
+      if (a === null || a === undefined || typeof a !== 'object') continue;
+      const localPath: string = typeof a.localPath === 'string' ? a.localPath.trim() : '';
+      if (localPath.length === 0) continue;
+      localAttachments.push({
+        name: typeof a.name === 'string' && a.name.trim().length > 0 ? a.name.trim() : '附件',
+        mimeType: typeof a.mimeType === 'string' && a.mimeType.trim().length > 0 ? a.mimeType.trim() : 'application/octet-stream',
+        localPath,
+      });
+    }
+  }
+  const rec: PendingConversationContinuity = {
+    continuityId,
+    conversationId: convId,
+    sourceDeviceId: typeof raw.sourceDeviceId === 'string' ? raw.sourceDeviceId.trim() : '',
+    sourceDeviceName,
+    sourcePlatform: typeof raw.sourcePlatform === 'string' && raw.sourcePlatform.trim().length > 0
+      ? raw.sourcePlatform.trim().toLowerCase() : 'unknown',
+    topicTitle: typeof raw.topicTitle === 'string' && raw.topicTitle.trim().length > 0
+      ? raw.topicTitle.trim() : (continuity?.topicTitle ?? ''),
+    summary,
+    recentMessages: normalizeHandoffRecentMessages(raw.recentMessages),
+    localAttachments,
+    acceptedAtMs,
+    autoGreeted: raw.autoGreeted === true,
+  };
+  const pendingTask: string | undefined = trimOptional(raw.pendingTask);
+  if (pendingTask !== undefined) rec.pendingTask = pendingTask;
+  if (continuity !== undefined) rec.continuity = continuity;
+  if (injectedText !== undefined) rec.injectedText = injectedText;
+  return rec;
+};
 
 const trimOptional = (raw: string | undefined): string | undefined => {
   if (typeof raw !== 'string') return undefined;

@@ -12,6 +12,7 @@ import type {
   CloudDialogueAttachmentInput,
   CloudDialogueEventsPage,
   CloudDialogueReceipt,
+  ContinuityLocalAttachment,
   UIMessagePartCrossDeviceCard,
   Conversation,
   ConversationHandoffItem,
@@ -49,22 +50,29 @@ import type {
 import {
   AMBER_RELAY_MAX_BYTES,
   LAN_MAX_FILE_BYTES,
-  buildHandoffContinuationConversation,
   buildHandoffCreateRequestFromMessages,
-  buildReturnResultCrossDeviceCard,
+  buildRemoteResultAssistantMessage,
   checkpointToConversationHandoffItem,
-  latestHandoffResult, buildReturnResultHandoffRequest,
+  buildReturnResultHandoffRequest,
   createCrossDeviceTools,
   extractHandoffOriginFromConversation,
+  extractMessagesAfterHandoffOrigin,
   findOnlineCloudMacDevice,
   isScreenCaptureTool,
+  makeCheckpointContinuityId,
+  makeConversation,
+  makeHandoffContinuityId,
+  makeHandoffCrossDeviceCard,
   makeResultCrossDeviceCard,
   makeScreenCrossDeviceCard,
   matchesCrossDeviceOutboundAuthorization,
   findCrossDeviceCardInConversation,
+  patchConversation,
   readDeviceCallResult,
   readDeviceCallScreenshot,
   readOrchestrationCardPayload,
+  serializeHandoffContinuityPacket,
+  toMessageNode,
   upsertOrchestrationStep,
   upsertCrossDeviceCardInConversation,
   currentMessages,
@@ -86,8 +94,13 @@ import {
 } from './MacGatewayClient.ets';
 import {
   buildContinuityPacketForConversation,
+  getActiveChatConversationId,
+  getCrossDeviceContinuityRuntime,
+  registerIncomingHandoffHandlers,
   savePendingConversationContinuity,
+  setActiveChatConversationId,
 } from './CrossDeviceContinuityRuntime.ets';
+import { getMainConversationIdSync } from './SpecialistBotRuntime.ets';
 import {
   canAcceptIncomingHandoff,
   dismissIncomingHandoff,
@@ -152,6 +165,58 @@ const buildDeviceCallResultCard = (
   });
 };
 
+const conversationHasMessageId = (conv: Conversation, messageId: string): boolean => {
+  for (let i: number = 0; i < conv.messageNodes.length; i++) {
+    const msgs: UIMessage[] = conv.messageNodes[i].messages;
+    for (let j: number = 0; j < msgs.length; j++) {
+      if (msgs[j].id === messageId) return true;
+    }
+  }
+  return false;
+};
+
+const downloadCardAttachmentsBestEffort = async (
+  attachments: CrossDeviceCardAttachment[],
+  connection: MacGatewayConnection,
+  conversationId: string,
+): Promise<CrossDeviceCardAttachment[]> => {
+  if (attachments.length === 0) return [];
+  const client: MacGatewayClient = MacGatewayClient.of(connection);
+  const out: CrossDeviceCardAttachment[] = [];
+  for (let i: number = 0; i < attachments.length; i++) {
+    const att: CrossDeviceCardAttachment = attachments[i];
+    if ((att.url !== undefined && att.url.length > 0) || (att.localPath !== undefined && att.localPath.length > 0)) {
+      out.push(att);
+      continue;
+    }
+    if (att.relayId === undefined || att.relayId.trim().length === 0) continue;
+    try {
+      const detail: AmberRelayItemDetail = await client.getRelayItem(att.relayId);
+      if (!detail.dataBase64 || detail.byteSize > AMBER_RELAY_MAX_BYTES) continue;
+      const kind: 'image' | 'file' = detail.kind === 'image' || detail.mimeType.startsWith('image/') ? 'image' : 'file';
+      const savedUrl: string = await saveBase64MediaToLocalFile(
+        detail.dataBase64,
+        detail.mimeType || att.mimeType,
+        kind,
+        att.name || detail.filename || (kind === 'image' ? 'image.jpg' : 'file.bin'),
+        conversationId,
+      );
+      const savedPath: string = savedUrl.startsWith('file://') ? savedUrl.substring(7) : savedUrl;
+      out.push({
+        name: att.name || detail.filename || '附件',
+        mimeType: detail.mimeType || att.mimeType,
+        relayId: att.relayId,
+        url: savedUrl,
+        localPath: savedPath,
+        sizeBytes: detail.byteSize,
+      });
+    } catch (_e) {
+      // 单附件失败不阻塞正文回写
+    }
+  }
+  return out;
+};
+
 export const persistCloudDeviceCallReceipt = async (
   response: CrossDeviceCallResponse, connection: MacGatewayConnection, kv: KeyValueStore,
 ): Promise<void> => {
@@ -179,6 +244,9 @@ export const persistCloudDeviceCallReceipt = async (
       // The video remains available independently of its optional poster.
     }
   }
+  const localAttachments: CrossDeviceCardAttachment[] = screenResult !== null
+    ? []
+    : await downloadCardAttachmentsBestEffort(result.attachments, connection, owner.conversationId);
   await resolveConversationRunService().mutateStoredConversation(owner.conversationId,
     (latest: Conversation): Conversation | null => {
       const orchestration: UIMessagePartCrossDeviceCard | null = owner.orchestrationCardId
@@ -199,23 +267,33 @@ export const persistCloudDeviceCallReceipt = async (
           ));
         }
       }
-      const existing = findCrossDeviceCardInConversation(latest, `call-receipt-${response.callId}`);
-      if (existing !== null && (existing.status === 'done' || existing.status === 'failed')) return null;
-      let card: UIMessagePartCrossDeviceCard = buildDeviceCallResultCard(response, owner);
       if (screenResult !== null) {
         const video = screenResult['relayId'];
         const duration = screenResult['durationMs'];
         if (typeof video === 'string') {
-          card = makeScreenCrossDeviceCard({
-            cardId: card.cardId, sourceDeviceId: owner.deviceId, sourceDeviceName: owner.deviceName,
+          const card: UIMessagePartCrossDeviceCard = makeScreenCrossDeviceCard({
+            cardId: `call-receipt-${response.callId}`, sourceDeviceId: owner.deviceId, sourceDeviceName: owner.deviceName,
             title: `${owner.deviceName} 的屏幕录制`, status: 'done', videoRef: video,
             posterRef: localPoster ?? (typeof poster === 'string' ? poster : undefined),
             durationMs: typeof duration === 'number' ? duration : undefined,
           });
+          return upsertCrossDeviceCardInConversation(latest, card, { modelId: 'cloud-gateway' });
         }
       }
-      return upsertCrossDeviceCardInConversation(latest, card, {
-        modelId: owner.tool === 'mac_run_task' ? 'mac-gateway' : 'cloud-gateway',
+      // 拍板 #3 + §5.2：异步完成的跨端任务直接作为带来源署名的普通 Agent 消息落回原对话，不写 result 卡片
+      const replyId: string = `xdev-call-${response.callId}`;
+      if (conversationHasMessageId(latest, replyId)) return null;
+      const existingLegacy = findCrossDeviceCardInConversation(latest, `call-receipt-${response.callId}`);
+      if (existingLegacy !== null && (existingLegacy.status === 'done' || existingLegacy.status === 'failed')) return null;
+      const msg: UIMessage = buildRemoteResultAssistantMessage({
+        messageId: replyId,
+        sourceDeviceName: owner.deviceName,
+        modelId: owner.tool === 'mac_run_task' ? 'mac-gateway' : `device:${owner.deviceName}`,
+        text: result.summary,
+        attachments: localAttachments,
+      });
+      return patchConversation(latest, {
+        messageNodes: latest.messageNodes.concat([toMessageNode(msg)]),
       });
     });
   await kv.delete(key);
@@ -248,19 +326,32 @@ const submitCloudMacTask = async (
   const owner: DeviceCallOwner = { conversationId, deviceId: device.deviceId, deviceName: device.deviceName,
     tool: 'mac_run_task' };
   if (recordInput !== undefined) await recordInput(response.callId);
-  const card: UIMessagePartCrossDeviceCard = buildDeviceCallResultCard(response, owner);
-  await resolveConversationRunService().mutateStoredConversation(conversationId, (latest: Conversation): Conversation =>
-    upsertCrossDeviceCardInConversation(latest, card, { modelId: 'mac-gateway' }));
+  const result: OrchestrationFinalResult = describeDeviceCallResult(response, owner);
   if (response.status === 'pending') {
     await kv.put(deviceCallOwnerKey(connection, response.callId), JSON.stringify(owner));
-    // A fast completion can arrive before the local owner and card exist.
-    client.getDeviceCall(response.callId).then((current: CrossDeviceCallResponse): Promise<void> =>
-      persistCloudDeviceCallReceipt(current, connection, kv)).catch((): void => {});
+    // A fast completion can arrive before the local owner exists.
+    client.getDeviceCall(response.callId).then((currentResp: CrossDeviceCallResponse): Promise<void> =>
+      persistCloudDeviceCallReceipt(currentResp, connection, kv)).catch((): void => {});
+  } else {
+    const localAtts: CrossDeviceCardAttachment[] = await downloadCardAttachmentsBestEffort(
+      result.attachments, connection, conversationId,
+    );
+    const replyId: string = `xdev-call-${response.callId}`;
+    const msg: UIMessage = buildRemoteResultAssistantMessage({
+      messageId: replyId,
+      sourceDeviceName: owner.deviceName,
+      modelId: 'mac-gateway',
+      text: result.summary,
+      attachments: localAtts,
+    });
+    await resolveConversationRunService().mutateStoredConversation(conversationId, (latest: Conversation): Conversation | null => {
+      if (conversationHasMessageId(latest, replyId)) return null;
+      return patchConversation(latest, { messageNodes: latest.messageNodes.concat([toMessageNode(msg)]) });
+    });
   }
-  const result: OrchestrationFinalResult = describeDeviceCallResult(response, owner);
   return {
-    ok: response.status !== 'failed', target: 'mac', targetLabel: owner.deviceName, cardId: card.cardId,
-    title: card.title, summary: result.summary, detailText: result.summary,
+    ok: response.status !== 'failed', target: 'mac', targetLabel: owner.deviceName, cardId: `call-receipt-${response.callId}`,
+    title: `${owner.deviceName}执行结果`, summary: result.summary, detailText: result.summary,
     status: response.status === 'completed' ? 'done' : (response.status === 'failed' ? 'failed' : 'running'),
     attachments: result.attachments, sourceDeviceId: owner.deviceId, sourceDeviceName: owner.deviceName, persisted: true,
   };
@@ -411,23 +502,21 @@ export const refreshPendingCrossDeviceDelegations = async (kv: KeyValueStore, is
           await savePendingDelegation(kv, item, false);
           continue;
         }
-        const card: UIMessagePartCrossDeviceCard = makeResultCrossDeviceCard({
-          cardId: item.cardId,
-          sourceDeviceId: connection.gatewayId,
+        const replyId: string = `xdev-delegate-${item.cardId}`;
+        const replyMsg: UIMessage = buildRemoteResultAssistantMessage({
+          messageId: replyId,
           sourceDeviceName: outcome.sourceDeviceName ?? outcome.targetLabel,
-          title: outcome.title,
-          status: outcome.status,
-          targetLabel: outcome.targetLabel,
-          summary: outcome.summary,
-          detailText: outcome.detailText,
+          modelId: item.target === 'mac' ? 'mac-gateway' : 'cloud-gateway',
+          text: outcome.detailText,
           attachments: outcome.attachments ?? [],
         });
         let busy: boolean = false;
         await runService.mutateStoredConversation(item.conversationId, (conversation: Conversation): Conversation | null => {
           busy = runService.isBusy(item.conversationId);
           if (busy) return null;
-          return upsertCrossDeviceCardInConversation(conversation, card, {
-            modelId: item.target === 'mac' ? 'mac-gateway' : 'cloud-gateway',
+          if (conversationHasMessageId(conversation, replyId)) return null;
+          return patchConversation(conversation, {
+            messageNodes: conversation.messageNodes.concat([toMessageNode(replyMsg)]),
           });
         });
         if (!busy) await savePendingDelegation(kv, item, true);
@@ -582,11 +671,7 @@ export const sendStoredConversationHandoff = async (
   const history: UIMessage[] = currentMessages(conv);
   let msgs: UIMessage[];
   if (kind === 'return_result') {
-    // The host appends this marker after importing all original messages and attachments.
-    const intro = history.findIndex(m => m.role === 'assistant' && m.parts.some(p =>
-      p.type === 'text' && p.metadata?.['handoffId'] === origin?.handoffId
-      && typeof p.metadata?.['handoffSourceDevice'] === 'string'));
-    msgs = intro >= 0 ? latestHandoffResult(history.slice(intro + 1)) : [];
+    msgs = extractMessagesAfterHandoffOrigin(history, origin);
     if (msgs.length === 0 && !pendingTask?.trim()) throw new Error('当前还没有可带回的助手结果。');
   } else {
     msgs = history.filter((message: UIMessage): boolean =>
@@ -676,46 +761,234 @@ export const sendStoredConversationHandoff = async (
 export interface AcceptHandoffConversationResult {
   ok: boolean;
   conversationId?: string;
+  continuityId?: string;
   expired?: boolean;
 }
 
-/**
- * §1.3 接收端（聊天页 / 设置页统一复用）：下载落盘附件 → 新建带来源指针的本地续聊会话 → 写盘成功后 DELETE /v2/handoff/{id}。
- */
-export const acceptIncomingHandoffConversation = async (
+const inFlightHandoffAccepts: Set<string> = new Set<string>();
+
+const resolveTargetConversationForHandoff = async (
+  targetConversationId?: string,
+  assistantId?: string,
+): Promise<Conversation> => {
+  const repo = resolveChatRepository();
+  const candidates: string[] = [];
+  const explicit: string = (targetConversationId ?? '').trim();
+  if (explicit.length > 0) candidates.push(explicit);
+  const active: string = getActiveChatConversationId();
+  if (active.length > 0 && candidates.indexOf(active) < 0) candidates.push(active);
+  const mainId: string = getMainConversationIdSync();
+  if (mainId.length > 0 && candidates.indexOf(mainId) < 0) candidates.push(mainId);
+
+  for (let i: number = 0; i < candidates.length; i++) {
+    const found: Conversation | null = await repo.getById(candidates[i]);
+    if (found !== null) {
+      setActiveChatConversationId(found.id);
+      return found;
+    }
+    const seeded: Conversation | null = await resolveConversationRunService()
+      .mutateStoredConversation(candidates[i], (latest: Conversation): Conversation => latest)
+      .catch((): null => null);
+    if (seeded !== null) {
+      setActiveChatConversationId(seeded.id);
+      return seeded;
+    }
+  }
+  if (candidates.length === 0) {
+    const recent = await repo.listRecent(1).catch(() => []);
+    if (recent.length > 0) {
+      const latest: Conversation | null = await repo.getById(recent[0].id);
+      if (latest !== null) {
+        setActiveChatConversationId(latest.id);
+        return latest;
+      }
+    }
+  }
+  // §1.1 当前无打开对话时：静默新建空本地对话并设为当前对话，再走同一套当前对话内接续
+  const convId: string = explicit.length > 0 ? explicit : (active.length > 0 ? active : newId());
+  const blank: Conversation = makeConversation(convId, [], { assistantId });
+  await repo.save(blank);
+  setActiveChatConversationId(blank.id);
+  return blank;
+};
+
+interface DownloadedHandoffAttachments {
+  byRelayId: Map<string, UIMessagePart>;
+  localAttachments: ContinuityLocalAttachment[];
+  cardAttachments: CrossDeviceCardAttachment[];
+}
+
+const downloadHandoffAttachmentsBestEffort = async (
   item: ConversationHandoffItem,
   kv: KeyValueStore,
-  assistantId?: string,
+  conversationId: string,
+): Promise<DownloadedHandoffAttachments> => {
+  const byRelayId: Map<string, UIMessagePart> = new Map<string, UIMessagePart>();
+  const localAttachments: ContinuityLocalAttachment[] = [];
+  const cardAttachments: CrossDeviceCardAttachment[] = [];
+  const connection: MacGatewayConnection | null = (await loadDualSlotGateways(kv)).cloud;
+  if (connection === null || connection.gatewayId !== item.gatewayId || connection.deviceId !== item.pairedDeviceId) {
+    return { byRelayId, localAttachments, cardAttachments };
+  }
+  const client: MacGatewayClient = MacGatewayClient.of(connection);
+  const messages: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
+  const seenRelays: Set<string> = new Set<string>();
+  for (const message of messages) {
+    for (const attachment of message.attachments ?? []) {
+      if (seenRelays.has(attachment.relayId)) continue;
+      seenRelays.add(attachment.relayId);
+      try {
+        const detail: AmberRelayItemDetail = await client.getRelayItem(attachment.relayId);
+        if (!detail.dataBase64 || detail.byteSize > AMBER_RELAY_MAX_BYTES) continue;
+        const kind: 'image' | 'file' = detail.kind === 'image' ? 'image' : 'file';
+        const url: string = await saveBase64MediaToLocalFile(
+          detail.dataBase64, detail.mimeType, kind, attachment.name, conversationId,
+        );
+        const localPath: string = url.startsWith('file://') ? url.substring(7) : url;
+        const part: UIMessagePart = kind === 'image'
+          ? { type: 'image', url, metadata: null }
+          : { type: 'document', url, fileName: attachment.name, mime: detail.mimeType, metadata: null };
+        byRelayId.set(attachment.relayId, part);
+        localAttachments.push({ name: attachment.name, mimeType: detail.mimeType, localPath });
+        cardAttachments.push({
+          name: attachment.name,
+          mimeType: detail.mimeType,
+          relayId: attachment.relayId,
+          url,
+          localPath,
+          sizeBytes: detail.byteSize,
+        });
+      } catch (_e) {
+        // §1.1 单附件失败不阻塞文本接力
+      }
+    }
+  }
+  return { byRelayId, localAttachments, cardAttachments };
+};
+
+const applyContinuityMarkerAndGreet = async (
+  targetConv: Conversation,
+  item: ConversationHandoffItem,
+  continuityId: string,
+  markerCardId: string,
+  kv: KeyValueStore,
+  localAttachments: ContinuityLocalAttachment[],
+  cardAttachments: CrossDeviceCardAttachment[],
+  isExplicitHandoff: boolean,
 ): Promise<AcceptHandoffConversationResult> => {
-  if (!await canAcceptIncomingHandoff(item, kv)) {
-    return { ok: false, expired: true };
-  }
-  const newConvId: string = newId();
-  const attachments: Map<string, UIMessagePart> = await downloadHandoffAttachments(item, kv, newConvId);
-  if (!await canAcceptIncomingHandoff(item, kv)) {
-    return { ok: false, expired: true };
-  }
-  const newConv: Conversation = buildHandoffContinuationConversation(
-    item,
-    newConvId,
-    assistantId,
-    attachments,
-  );
-  await savePendingConversationContinuity(newConv.id, item, kv);
-  await resolveChatRepository().save(newConv);
+  const convId: string = targetConv.id;
+  const runService = resolveConversationRunService();
+  const sourceName: string = item.sourceDeviceName.trim() || '其他设备';
+  const topicTitle: string = (item.title ?? item.continuity?.topicTitle ?? '').trim();
+  const msgCount: number = item.messages.length > 0 ? item.messages.length : item.recentMessages.length;
+
+  const markerCard: UIMessagePartCrossDeviceCard = makeHandoffCrossDeviceCard({
+    cardId: markerCardId,
+    sourceDeviceId: item.sourceDeviceId,
+    sourceDeviceName: sourceName,
+    title: topicTitle,
+    status: 'done',
+    createdAt: item.createdAtMs > 0 ? item.createdAtMs : Date.now(),
+    handoffId: item.id,
+    direction: 'in',
+    summary: item.summary,
+    messageCount: msgCount,
+    sourceConversationId: item.sourceConversationId ?? item.conversationId ?? '',
+    pendingTask: item.pendingTask,
+    slot: item.slot ?? 'cloud',
+    gatewayId: item.gatewayId,
+    pairedDeviceId: item.pairedDeviceId,
+    continuity: item.continuity === undefined ? undefined : serializeHandoffContinuityPacket(item.continuity),
+    localAttachments: cardAttachments,
+    expiresAt: item.localExpiresAtMs ?? item.expiresAtMs,
+  });
+
+  await savePendingConversationContinuity(convId, item, kv, continuityId, localAttachments);
+  await runService.mutateStoredConversation(convId, (latest: Conversation): Conversation | null => {
+    if (findCrossDeviceCardInConversation(latest, markerCardId) !== null) return null;
+    return upsertCrossDeviceCardInConversation(latest, markerCard, { modelId: null });
+  });
   await setActiveDialogueHost('local', kv);
-  // 本地会话写入成功后再删除云端接力项，防止中途退出丢单
-  await dismissIncomingHandoff(item, kv);
-  return { ok: true, conversationId: newConv.id };
+  // 本地落盘成功后，再删除云端接力项并清理顶栏候选（防丢单）
+  if (isExplicitHandoff) {
+    await dismissIncomingHandoff(item, kv);
+    getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`ho:${item.id}`);
+  } else {
+    getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`cp:${item.sourceDeviceId}:${item.createdAtMs}`);
+  }
+  // §2 落盘后立即触发 Agent 主动接话（进程内锁 + 持久化 autoGreeted 双重防重）
+  runService.enqueueHandoffAutoGreet(convId, continuityId, sourceName).catch((): void => {});
+  return { ok: true, conversationId: convId, continuityId };
 };
 
 /**
- * Plan A Phase 1：从其他设备的被动活跃快照（DeviceSessionCheckpoint）一键接续为本地会话，
- * 并写入一次性 <cross-device-continuity> 待注入上下文。
+ * §1.1 唯一接续入口：在当前对话内接续显式接力（不新建对话、不复制历史消息），
+ * 下载附件落盘 → 写一行来源标记 → 更新持久 activeContinuity → DELETE 云端项 → 触发主动接话一次。
  */
-export const acceptDeviceCheckpointConversation = async (
+export const continueHandoffInConversation = async (
+  item: ConversationHandoffItem,
+  kv: KeyValueStore,
+  targetConversationId?: string,
+  assistantId?: string,
+): Promise<AcceptHandoffConversationResult> => {
+  const continuityId: string = makeHandoffContinuityId(item.id);
+  if (inFlightHandoffAccepts.has(continuityId)) {
+    return { ok: true, conversationId: targetConversationId || getActiveChatConversationId() || undefined, continuityId };
+  }
+  inFlightHandoffAccepts.add(continuityId);
+  try {
+    if (!await canAcceptIncomingHandoff(item, kv)) {
+      return { ok: false, expired: true };
+    }
+    const targetConv: Conversation = await resolveTargetConversationForHandoff(targetConversationId, assistantId);
+    const markerCardId: string = `handoff:continued:${item.id}`;
+    if (findCrossDeviceCardInConversation(targetConv, markerCardId) !== null) {
+      await dismissIncomingHandoff(item, kv);
+      getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`ho:${item.id}`);
+      return { ok: true, conversationId: targetConv.id, continuityId };
+    }
+    const downloaded: DownloadedHandoffAttachments = await downloadHandoffAttachmentsBestEffort(item, kv, targetConv.id);
+    if (!await canAcceptIncomingHandoff(item, kv)) {
+      return { ok: false, expired: true };
+    }
+    return await applyContinuityMarkerAndGreet(
+      targetConv,
+      item,
+      continuityId,
+      markerCardId,
+      kv,
+      downloaded.localAttachments,
+      downloaded.cardAttachments,
+      true,
+    );
+  } finally {
+    inFlightHandoffAccepts.delete(continuityId);
+  }
+};
+
+/**
+ * 第一条验收：显式接力到达时自动进入当前对话并触发 Agent 主动接话一次，无需手动刷新或点卡片。
+ */
+export const autoAcceptIncomingHandoff = async (
+  item: ConversationHandoffItem,
+  kv: KeyValueStore,
+  targetConversationId?: string,
+  assistantId?: string,
+): Promise<AcceptHandoffConversationResult> => {
+  if (item.kind === 'return_result') {
+    await applyIncomingReturnResultHandoff(item, kv);
+    return { ok: true };
+  }
+  return await continueHandoffInConversation(item, kv, targetConversationId, assistantId);
+};
+
+/**
+ * §1.1 从其他设备的被动活跃快照（DeviceSessionCheckpoint）在当前对话内接续。
+ */
+export const continueCheckpointInConversation = async (
   cp: DeviceSessionCheckpoint,
   kv: KeyValueStore,
+  targetConversationId?: string,
   assistantId?: string,
 ): Promise<AcceptHandoffConversationResult> => {
   const now: number = Date.now();
@@ -724,17 +997,32 @@ export const acceptDeviceCheckpointConversation = async (
   if (now >= expiry || conn === null || cp.gatewayId !== conn.gatewayId || cp.pairedDeviceId !== conn.deviceId) {
     return { ok: false, expired: true };
   }
-  const item: ConversationHandoffItem = checkpointToConversationHandoffItem(cp);
-  const newConvId: string = newId();
-  const newConv: Conversation = buildHandoffContinuationConversation(
-    item,
-    newConvId,
-    assistantId,
-  );
-  await savePendingConversationContinuity(newConv.id, item, kv);
-  await resolveChatRepository().save(newConv);
-  await setActiveDialogueHost('local', kv);
-  return { ok: true, conversationId: newConv.id };
+  const continuityId: string = makeCheckpointContinuityId(cp.deviceId, cp.conversationId, cp.updatedAtMs);
+  if (inFlightHandoffAccepts.has(continuityId)) {
+    return { ok: true, conversationId: targetConversationId || getActiveChatConversationId() || undefined, continuityId };
+  }
+  inFlightHandoffAccepts.add(continuityId);
+  try {
+    const item: ConversationHandoffItem = checkpointToConversationHandoffItem(cp);
+    const targetConv: Conversation = await resolveTargetConversationForHandoff(targetConversationId, assistantId);
+    const markerCardId: string = `checkpoint:continued:${cp.deviceId}:${cp.updatedAtMs}`;
+    if (findCrossDeviceCardInConversation(targetConv, markerCardId) !== null) {
+      getCrossDeviceContinuityRuntime().clearHandoffPreviewSignal(`cp:${cp.deviceId}:${cp.updatedAtMs}`);
+      return { ok: true, conversationId: targetConv.id, continuityId };
+    }
+    return await applyContinuityMarkerAndGreet(
+      targetConv,
+      item,
+      continuityId,
+      markerCardId,
+      kv,
+      [],
+      [],
+      false,
+    );
+  } finally {
+    inFlightHandoffAccepts.delete(continuityId);
+  }
 };
 
 /** Return true once delivered or when no original local destination exists; false leaves a failed write retryable. */
@@ -747,41 +1035,39 @@ export const applyIncomingReturnResultHandoff = async (
   const destination = await resolveChatRepository().getById(targetId);
   if (destination === null) return true;
   const destId: string = destination.id;
-  if (findCrossDeviceCardInConversation(destination, `handoff-return-${item.id}`) !== null) {
+  const replyId: string = `xdev-return-${item.id}`;
+  if (conversationHasMessageId(destination, replyId)
+    || findCrossDeviceCardInConversation(destination, `handoff-return-${item.id}`) !== null) {
     await dismissIncomingHandoff(item, kv);
     return true;
   }
-  const downloaded: Map<string, UIMessagePart> = await downloadHandoffAttachments(item, kv, destId);
-  const cardAttachments: CrossDeviceCardAttachment[] = [];
-  const seenRelays: Set<string> = new Set<string>();
-  const list = item.messages.length > 0 ? item.messages : item.recentMessages;
+  const downloaded: DownloadedHandoffAttachments = await downloadHandoffAttachmentsBestEffort(item, kv, destId);
+  const msgLines: string[] = [];
+  const list: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
   for (let i: number = 0; i < list.length; i++) {
-    const atts: HandoffMessageAttachment[] = list[i].attachments ?? [];
-    for (let j: number = 0; j < atts.length; j++) {
-      const att: HandoffMessageAttachment = atts[j];
-      if (seenRelays.has(att.relayId)) continue;
-      seenRelays.add(att.relayId);
-      const part: UIMessagePart | undefined = downloaded.get(att.relayId);
-      const entry: CrossDeviceCardAttachment = {
-        name: att.name,
-        mimeType: att.mimeType,
-        relayId: att.relayId,
-      };
-      if (part !== undefined) {
-        if (part.type === 'image') entry.url = part.url;
-        else if (part.type === 'document') {
-          entry.url = part.url;
-          entry.localPath = part.url.startsWith('file://') ? part.url.substring(7) : part.url;
-        }
-      }
-      cardAttachments.push(entry);
-    }
+    const t: string = list[i].text.trim();
+    if (t.length > 0) msgLines.push(t);
   }
-  const card: UIMessagePartCrossDeviceCard = buildReturnResultCrossDeviceCard(item, cardAttachments);
+  const detailText: string = msgLines.length > 0 ? msgLines.join('\n\n') : item.summary;
+  const sourceName: string = item.sourceDeviceName.trim() || '其他设备';
+  const replyMsg: UIMessage = buildRemoteResultAssistantMessage({
+    messageId: replyId,
+    sourceDeviceName: sourceName,
+    modelId: `device:${sourceName}`,
+    text: detailText,
+    attachments: downloaded.cardAttachments,
+    createdAtMs: item.createdAtMs,
+  });
   const saved: Conversation | null = await resolveConversationRunService().mutateStoredConversation(
-    destId, (latest: Conversation): Conversation => upsertCrossDeviceCardInConversation(latest, card, { modelId: 'cloud-gateway' }),
+    destId,
+    (latest: Conversation): Conversation | null => {
+      if (conversationHasMessageId(latest, replyId)) return null;
+      return patchConversation(latest, {
+        messageNodes: latest.messageNodes.concat([toMessageNode(replyMsg)]),
+      });
+    },
   );
-  if (saved === null) return false;
+  if (saved === null && !conversationHasMessageId(destination, replyId)) return false;
   await dismissIncomingHandoff(item, kv);
   return true;
 };
@@ -791,28 +1077,8 @@ export const downloadHandoffAttachments = async (
   kv: KeyValueStore,
   conversationId: string,
 ): Promise<Map<string, UIMessagePart>> => {
-  const loaded: Map<string, UIMessagePart> = new Map<string, UIMessagePart>();
-  const connection: MacGatewayConnection | null = (await loadDualSlotGateways(kv)).cloud;
-  if (connection === null || connection.gatewayId !== item.gatewayId || connection.deviceId !== item.pairedDeviceId) {
-    throw new Error('接力来源连接已变更');
-  }
-  const client: MacGatewayClient = MacGatewayClient.of(connection);
-  const messages: HandoffRecentMessage[] = item.messages.length > 0 ? item.messages : item.recentMessages;
-  for (const message of messages) {
-    for (const attachment of message.attachments ?? []) {
-      if (loaded.has(attachment.relayId)) continue;
-      const detail: AmberRelayItemDetail = await client.getRelayItem(attachment.relayId);
-      if (!detail.dataBase64 || detail.byteSize > AMBER_RELAY_MAX_BYTES) throw new Error('接力附件暂时无法读取，请重试');
-      const kind: 'image' | 'file' = detail.kind === 'image' ? 'image' : 'file';
-      const url: string = await saveBase64MediaToLocalFile(
-        detail.dataBase64, detail.mimeType, kind, attachment.name, conversationId);
-      const part: UIMessagePart = kind === 'image'
-        ? { type: 'image', url, metadata: null }
-        : { type: 'document', url, fileName: attachment.name, mime: detail.mimeType, metadata: null };
-      loaded.set(attachment.relayId, part);
-    }
-  }
-  return loaded;
+  const downloaded: DownloadedHandoffAttachments = await downloadHandoffAttachmentsBestEffort(item, kv, conversationId);
+  return downloaded.byRelayId;
 };
 
 export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): AgentTool[] => {
@@ -1305,3 +1571,13 @@ export const createEntryCrossDeviceTools = (ctx: CrossDeviceToolsContext): Agent
 
   return createCrossDeviceTools(port, getCachedOnlineDevices(), ctx.conversationId);
 };
+
+// 注册全局显式接力自动进入与结果回传处理器，确保在其他页面或后台回前台时也能无需刷新自动落入当前对话
+registerIncomingHandoffHandlers(
+  async (item: ConversationHandoffItem, kv: KeyValueStore): Promise<void> => {
+    await autoAcceptIncomingHandoff(item, kv);
+  },
+  async (item: ConversationHandoffItem, kv: KeyValueStore): Promise<void> => {
+    await applyIncomingReturnResultHandoff(item, kv);
+  },
+);

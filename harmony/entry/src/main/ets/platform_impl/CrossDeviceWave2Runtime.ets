@@ -70,6 +70,7 @@ import {
   markCrossDeviceFeatureUnsupported,
   isCrossDeviceEndpointUnsupportedStatus,
   newId,
+  registerCrossDeviceNameResolver,
   ScreenRelayTracker,
 } from '@amber/chat-domain';
 import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
@@ -108,6 +109,18 @@ export const APP_STORAGE_XDEV_API_SCREEN_RECORD_SUPPORTED: string = 'xdevApiScre
 let apiSupportState: CrossDeviceApiSupportState = defaultCrossDeviceApiSupport();
 let apiSupportGatewayKey: string = '';
 let cachedOnlineDevices: DeviceCapabilitiesSnapshot[] = [];
+
+registerCrossDeviceNameResolver((deviceId: string): string | null => {
+  const clean: string = deviceId.trim();
+  if (clean.length === 0) return null;
+  for (let i: number = 0; i < cachedOnlineDevices.length; i++) {
+    if (cachedOnlineDevices[i].deviceId === clean) {
+      const name: string = cachedOnlineDevices[i].deviceName.trim();
+      return name.length > 0 ? name : null;
+    }
+  }
+  return null;
+});
 
 export const getCachedOnlineDevices = (): DeviceCapabilitiesSnapshot[] => cachedOnlineDevices.slice();
 

@@ -226,6 +226,7 @@ export {
   PermissionDecisionResolver, permissionDecisionTraceToJson,
   resolveExecutionMode, executionModeToFlags, executionModeLabel, executionModeSummary,
   approvalStateSimpleName, toolHasSessionGrant, policyRequiresSubAgentApproval,
+  isPairedCrossDeviceTarget,
   HISTORY_READ_TOOLS_AUTO_APPROVED_FOR_SUBAGENT, ASK_USER_TOOL_NAME, THEME_PACK_IMPORT_TOOL_NAME,
 } from './chat/tool_permission.ts';
 export type {
@@ -1078,10 +1079,14 @@ export type {
   ToolActivityStatus, SandboxActivityUiState, SandboxActivityUiStateOpts,
 } from './chat/tool_activity.ts';
 export {
-  buildToolApprovalSummary, toolStaticLabel, toolInputDisplayTitle, modelSlotLabel, modelSlotActionTitle,
+  buildToolApprovalSummary, buildToolHumanDetail, humanToolTitle,
+  registerCrossDeviceNameResolver, resolveCrossDeviceDisplayName, humanRemoteSubToolAction,
+  toolStaticLabel, toolInputDisplayTitle, modelSlotLabel, modelSlotActionTitle,
   isDestructiveTool, formatApprovalTime, formatDurationSeconds, wmActStepsText,
 } from './chat/tool_display.ts';
-export type { ToolApprovalSummary, ToolApprovalLine, ToolApprovalWarningLevel } from './chat/tool_display.ts';
+export type {
+  CrossDeviceNameResolver, ToolApprovalSummary, ToolApprovalLine, ToolApprovalWarningLevel, ToolHumanDetail,
+} from './chat/tool_display.ts';
 
 // ===== D-128:agent_prompt_config(subagent 数据面 + 提示词配置仓库 + 工具) =====
 export type {
@@ -1978,13 +1983,16 @@ export {
   HANDOFF_CONTINUITY_MAX_OPEN_LOOPS, HANDOFF_CONTINUITY_PROMPT_MAX_CHARS,
   normalizeHandoffContinuityPacket, serializeHandoffContinuityPacket,
   buildHandoffContinuityPacket, formatCrossDeviceContinuityBlock,
+  HANDOFF_CONTINUITY_COMPACT_MAX_CHARS,
   normalizeHandoffRecentMessages, normalizeConversationHandoffItem, normalizeConversationHandoffListResponse,
   validateHandoffCreateRequest, buildHandoffCreateRequestFromMessages, serializeHandoffWirePayload,
   pickLatestIncomingHandoff, buildHandoffContinuationDraft, buildHandoffContinuationConversation,
-  extractHandoffOriginFromConversation, selectDefaultHandoffTarget,
+  extractHandoffOriginFromConversation, extractMessagesAfterHandoffOrigin, selectDefaultHandoffTarget,
   latestHandoffResult, buildReturnResultHandoffRequest, buildReturnResultCrossDeviceCard,
+  formatRemoteResultHumanText, buildRemoteResultAssistantMessage,
 } from './chat/conversation_handoff.ts';
 export type {
+  FormatContinuityBlockAttachment, FormatContinuityBlockOptions, RemoteResultMessageInput,
   HandoffHost, HandoffKind, HandoffOriginPointer,
   HandoffContinuityMode, HandoffActiveTaskStatus,
   HandoffToolSummary, HandoffArtifactRef, HandoffContinuityPacket,
@@ -2005,11 +2013,14 @@ export {
   normalizeDeviceSessionCheckpoint, normalizeDeviceCheckpointsResponse,
   buildDeviceSessionCheckpointRequest, serializeDeviceSessionCheckpointRequest,
   deviceCheckpointFreshUntil, pickLatestFreshCheckpoint, checkpointToConversationHandoffItem,
+  makeHandoffContinuityId, makeCheckpointContinuityId, buildHandoffAutoGreetPrompt,
+  normalizePendingConversationContinuity,
 } from './chat/device_continuity.ts';
 export type {
   DeviceEventType, DeviceEvent, RawDeviceEvent, DeviceEventsResponse, RawDeviceEventsResponse,
   DeviceSessionCheckpoint, RawDeviceSessionCheckpoint, DeviceSessionCheckpointUpsertRequest,
-  DeviceCheckpointsResponse, RawDeviceCheckpointsResponse, PendingConversationContinuity,
+  DeviceCheckpointsResponse, RawDeviceCheckpointsResponse,
+  ContinuityLocalAttachment, RawPendingConversationContinuity, PendingConversationContinuity,
 } from './chat/device_continuity.ts';
 
 export { resolveTopBarDynamicSlot } from './chat/top_bar_dynamic_slot.ts';

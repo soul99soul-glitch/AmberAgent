@@ -15,10 +15,7 @@ import { humanCapabilityLabel } from './cross_device_contract.ts';
 import type { CrossDeviceCardAttachment, OrchestrationStep } from './cross_device_card.ts';
 import {
   makeFileCrossDeviceCard,
-  crossDeviceResultMessageParts,
-  makeHandoffCrossDeviceCard,
   makeOrchestrationCrossDeviceCard,
-  makeResultCrossDeviceCard,
   makeScreenCrossDeviceCard,
   upsertOrchestrationStep,
   readDeviceCallResult,
@@ -908,23 +905,17 @@ export const createCrossDeviceTools = (
         if (!outcome.ok || outcome.handoffId.length === 0) {
           return [errorTextPart(outcome.errorCode ?? 'handoff_failed', outcome.message ?? '发起对话接力失败')];
         }
-        const selfId: string = await port.selfDeviceId();
-        const selfName: string = await port.selfDeviceName();
-        const card: UIMessagePartCrossDeviceCard = makeHandoffCrossDeviceCard({
-          cardId: `handoff-${outcome.handoffId}`,
-          sourceDeviceId: selfId,
-          sourceDeviceName: selfName || '本机',
-          title: outcome.title || '当前对话',
-          status: 'done',
+        const outJson: JsonObject = {
+          ok: true,
           handoffId: outcome.handoffId,
-          direction: 'out',
+          title: outcome.title || '当前对话',
           summary: outcome.summary,
           messageCount: outcome.messageCount,
-          sourceConversationId: outcome.sourceConversationId,
-          pendingTask: outcome.pendingTask,
-          targetDeviceName: outcome.targetDeviceName,
-        });
-        return [card, textPart({ handoffId: outcome.handoffId })];
+        };
+        if (outcome.targetDeviceName !== undefined && outcome.targetDeviceName.trim().length > 0) {
+          outJson['targetDeviceName'] = outcome.targetDeviceName.trim();
+        }
+        return [textPart(outJson)];
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));
         return [errorTextPart('handoff_failed', err.message || '发起对话接力失败')];
@@ -964,37 +955,29 @@ export const createCrossDeviceTools = (
       try {
         const outcome: CrossDeviceDelegateOutcome = await port.delegateTask(target, task, hostAuth ?? undefined);
         const targetLabel: string = outcome.targetLabel || (target === 'mac' ? 'Mac' : '云端');
-        const card: UIMessagePartCrossDeviceCard = makeResultCrossDeviceCard({
-          cardId: outcome.cardId ?? `result-${target}-${newId()}`,
-          sourceDeviceId: outcome.sourceDeviceId ?? target,
-          sourceDeviceName: outcome.sourceDeviceName ?? targetLabel,
-          title: outcome.title || `${targetLabel}执行结果`,
-          status: outcome.ok ? outcome.status : 'failed',
-          targetLabel,
-          summary: outcome.summary || outcome.message || `${targetLabel}已完成处理`,
-          detailText: outcome.detailText || outcome.summary || outcome.message || '',
-          attachments: outcome.attachments ?? [],
-        });
-        if (!outcome.persisted && port.persistCardToConversation !== undefined) {
-          await port.persistCardToConversation(
-            card,
-            target === 'mac' ? 'mac-gateway' : 'cloud-gateway',
-          ).catch((): void => {});
-        }
         const outJson: JsonObject = {
           ok: outcome.ok,
           target,
           targetLabel,
           status: outcome.ok ? outcome.status : 'failed',
-          summary: outcome.summary,
-          detailText: outcome.detailText,
-          cardId: card.cardId,
+          summary: outcome.summary || outcome.message || `${targetLabel}已完成处理`,
+          detailText: outcome.detailText || outcome.summary || outcome.message || '',
+          cardId: outcome.cardId ?? `result-${target}-${newId()}`,
         };
+        if (outcome.attachments !== undefined && outcome.attachments.length > 0) {
+          const attRows: JsonValue[] = [];
+          for (let i: number = 0; i < outcome.attachments.length; i++) {
+            const att: CrossDeviceCardAttachment = outcome.attachments[i];
+            const row: JsonObject = { name: att.name, mimeType: att.mimeType };
+            if (att.localPath !== undefined) row['localPath'] = att.localPath;
+            if (att.url !== undefined) row['url'] = att.url;
+            attRows.push(row);
+          }
+          outJson['attachments'] = attRows;
+        }
         if (outcome.errorCode !== undefined) outJson['errorCode'] = outcome.errorCode;
         if (outcome.message !== undefined) outJson['message'] = outcome.message;
-        const parts: UIMessagePart[] = outcome.persisted ? [] : crossDeviceResultMessageParts(card);
-        parts.push(textPart(outJson));
-        return parts;
+        return [textPart(outJson)];
       } catch (e) {
         const err: Error = e instanceof Error ? e : new Error(String(e));
         return [errorTextPart('delegate_failed', err.message || '委派执行失败')];

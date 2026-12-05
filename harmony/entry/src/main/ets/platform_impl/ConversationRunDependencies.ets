@@ -25,6 +25,7 @@ import {
   regexOutputTransformer, createThinkTagTransformer, toChatModel, toText,
   recallMemorySelections, memoryRecallScoreToDebugText, selectMemoryProfile, createMemoryCitationTransformer,
   annotateSmartUiWeatherBindings, activeEpisodeMessages, formatRecentEpisodesIndex, projectEpisodeLedger,
+  formatCrossDeviceContinuityBlock,
   VOICE_CALL_SPOKEN_STYLE_PROMPT, sharedVoiceCallPromptRegistry,
 } from '@amber/chat-domain';
 import { loadEpisodeLedger } from './chat/ChatEpisodeStore.ets';
@@ -217,9 +218,29 @@ const extraSystemBlocks = async (ctx: DetachedConversationContext, ports: Conver
     blocks.push(VOICE_CALL_SPOKEN_STYLE_PROMPT);
   }
   const pendingContinuity = ctx.pendingContinuity;
-  if (pendingContinuity !== null && !pendingContinuity.consumed && pendingContinuity.injectedText.trim().length > 0) {
-    blocks.push(pendingContinuity.injectedText);
-    ctx.continuityInjected = true;
+  if (pendingContinuity !== null) {
+    let hasCompacts: boolean = false;
+    try {
+      hasCompacts = (await ports.compactStore.getCompacts(ctx.conversationId)).length > 0;
+    } catch (_e) {
+      hasCompacts = false;
+    }
+    const renderedContinuity: string = formatCrossDeviceContinuityBlock(
+      pendingContinuity.sourceDeviceName,
+      pendingContinuity.continuity,
+      pendingContinuity.summary,
+      pendingContinuity.pendingTask,
+      {
+        recentMessages: pendingContinuity.recentMessages,
+        localAttachments: pendingContinuity.localAttachments,
+        topicTitle: pendingContinuity.topicTitle,
+        compact: hasCompacts,
+      },
+    );
+    if (renderedContinuity.trim().length > 0) {
+      blocks.push(renderedContinuity);
+      ctx.continuityInjected = true;
+    }
   }
   const episodeLedger: ChatEpisodeLedger = await episodes;
   const episodesIndex: string = formatRecentEpisodesIndex(episodeLedger);

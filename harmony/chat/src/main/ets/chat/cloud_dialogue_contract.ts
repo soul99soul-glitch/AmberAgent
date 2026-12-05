@@ -1186,6 +1186,11 @@ export const resolveAssistantMessageSource = (message: UIMessage): CloudExecutio
 export const formatAssistantSenderLabel = (displayName: string, message: UIMessage): string => {
   const trimmed: string = displayName.trim();
   const base: string = trimmed.length > 0 ? trimmed : 'Amber';
+  const rawModelId: string = (message.modelId ?? '').trim();
+  if (rawModelId.startsWith('device:')) {
+    const devLabel: string = rawModelId.substring('device:'.length).trim();
+    if (devLabel.length > 0) return `${base}·${devLabel}`;
+  }
   const source: CloudExecutionTarget = resolveAssistantMessageSource(message);
   if (source === 'cloud') return `${base}·云端`;
   if (source === 'mac') return `${base}·Mac`;

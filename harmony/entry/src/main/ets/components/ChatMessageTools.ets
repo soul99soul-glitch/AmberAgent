@@ -9,7 +9,7 @@ import type { UIMessagePartTool, UIMessagePartText, UIMessagePartImage, ToolAppr
   JsonObject, JsonValue, ToolOutcomeResolution, ToolOutcomeState } from '@amber/chat-domain';
 import {
   toolActivityStatus, toolOutputJson, jevAutoApprovalReason, toolDisplayTitle, toolStaticDisplayTitle,
-  buildToolApprovalSummary, toolInputAsJson, approvalTargetProfile,
+  buildToolApprovalSummary, toolInputAsJson, approvalTargetProfile, humanToolTitle,
   readToolOutcomeState, extractUndoReceiptFromToolPart,
 } from '@amber/chat-domain';
 import {
@@ -140,15 +140,18 @@ export struct ChatMessageTools {
     return ToolStatus.Running;
   }
 
-  // 胶囊标题:display_title → 静态中文标签 → 沙盒标题 → recipe/plugin 前缀 → 原名。
-  //   状态不再拼进标题(状态图标 + 无障碍文本已表达)。
+  // 胶囊标题:display_title → 静态中文标签 → 沙盒标题 → recipe/plugin 前缀 → 人话兜底（审批态不露英文工具名）
   private toolTitle(): string {
-    return toolDisplayTitle(this.part);
+    const raw: string = toolDisplayTitle(this.part);
+    if (this.isPending()) {
+      return humanToolTitle(this.part.toolName, toolInputAsJson(this.part), raw);
+    }
+    return raw;
   }
 
-  // 授权界面用的标题:不取模型 display_title,以工具真实身份为准
+  // 授权界面用的标题:不取模型 display_title,以工具真实人话身份为准，不出现英文工具名
   private approvalTitle(): string {
-    return toolStaticDisplayTitle(this.part);
+    return humanToolTitle(this.part.toolName, toolInputAsJson(this.part), toolStaticDisplayTitle(this.part));
   }
 
   private isPending(): boolean {

@@ -425,9 +425,18 @@ test('Phase 2 §4 + D-lite + F-lite: orchestration card in-place updates, toolSp
     approvalState: { type: 'auto' as const },
     metadata: null,
   };
+  // F-lite device_screen_record: Cautious/Standard/SubAgent still require approval; full_auto normal auto-allows paired device
   assert.equal(
-    resolver.resolve(recTool, recPart, true, true, ['device_screen_record'], 'normal', { device_screen_record: 'allow' }).action,
+    resolver.resolve(recTool, recPart, true, false, ['device_screen_record'], 'normal', { device_screen_record: 'allow' }).action,
     'ask',
+  );
+  assert.equal(
+    resolver.resolve(recTool, recPart, true, true, ['device_screen_record'], 'subagent').action,
+    'ask',
+  );
+  assert.equal(
+    resolver.resolve(recTool, recPart, true, true, [], 'normal').action,
+    'allow',
   );
 
   // Empty deviceId on Harmony returns friendly unsupported error

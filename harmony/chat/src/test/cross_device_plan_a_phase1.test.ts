@@ -186,7 +186,7 @@ test('Plan A §2: HandoffContinuityPacket enforces bounds, serializes cleanly, a
   assert.ok(block.endsWith('</cross-device-continuity>'));
   assert.ok(block.length <= HANDOFF_CONTINUITY_PROMPT_MAX_CHARS);
   assert.ok(block.includes('来源设备：MacBook Pro'));
-  assert.ok(block.includes('tool_6'));
+  assert.ok(block.includes('tool_11'));
 });
 
 test('Handoff serialization respects the gateway byte limit and preserves complete Unicode', () => {

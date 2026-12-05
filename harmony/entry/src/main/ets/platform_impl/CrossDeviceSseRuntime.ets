@@ -9,18 +9,21 @@
 
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
+  ConversationHandoffItem,
   CrossDeviceSseEnvelope,
   CrossDeviceSseState,
   DeviceCallPollItem,
   DeviceCapabilitiesSnapshot,
   DualSlotGatewayConfig,
   KeyValueStore,
+  RawConversationHandoffItem,
 } from '@amber/chat-domain';
 import {
   SSE_IDLE_TIMEOUT_MS,
   SSE_POLL_FALLBACK_DELAY_MS,
   computeSseReconnectDelayMs,
   isCrossDeviceEndpointUnsupportedStatus,
+  normalizeConversationHandoffItem,
   normalizeDeviceCallPollItem,
   normalizeCrossDeviceCallResponse,
   normalizeOrchestrationCardFromWire,
@@ -45,7 +48,12 @@ import {
   syncRulesWithCloud,
   updateCachedOnlineDevicePresence,
 } from './CrossDeviceWave2Runtime.ets';
-import { persistCloudDeviceCallReceipt } from './CrossDeviceToolsRuntime.ets';
+import {
+  applyIncomingReturnResultHandoff,
+  autoAcceptIncomingHandoff,
+  persistCloudDeviceCallReceipt,
+} from './CrossDeviceToolsRuntime.ets';
+import { getCrossDeviceContinuityRuntime } from './CrossDeviceContinuityRuntime.ets';
 import type { Conversation, CrossDeviceCallResponse, JsonObject, UIMessagePartCrossDeviceCard } from '@amber/chat-domain';
 import { hydrateAgentSoulOnForeground } from './AgentSoulSync.ets';
 import { syncMemoryOnForeground } from './MemorySync.ets';
@@ -165,6 +173,7 @@ class CrossDeviceSseRuntimeController {
     } else if (this.foreground && wasConnected) {
       this.holdMailboxForSse();
     }
+    getCrossDeviceContinuityRuntime().onSseConnectionChanged(next === 'connected');
     this.notifyStateListeners();
   }
 
@@ -384,6 +393,19 @@ class CrossDeviceSseRuntimeController {
       }
     } else if (envelope.type === 'stream.reset') {
       this.recoverQueuedCalls(MacGatewayClient.of(conn), this.connectionEpoch);
+    } else if (envelope.type === 'handoff.created') {
+      const item: ConversationHandoffItem | null = normalizeConversationHandoffItem(
+        envelope.payload as RawConversationHandoffItem, 'cloud',
+      );
+      if (item !== null && item.sourceDeviceId !== conn.deviceId) {
+        item.gatewayId = conn.gatewayId;
+        item.pairedDeviceId = conn.deviceId;
+        if (item.kind === 'return_result') {
+          await applyIncomingReturnResultHandoff(item, store).catch((): void => {});
+        } else {
+          await autoAcceptIncomingHandoff(item, store).catch((): void => {});
+        }
+      }
     } else if (envelope.type === 'device_call.completed') {
       const response: CrossDeviceCallResponse | null = normalizeCrossDeviceCallResponse(envelope.payload as JsonObject);
       if (response !== null) await persistCloudDeviceCallReceipt(response, conn, store);

@@ -103,7 +103,17 @@ test('H-01 entry: sendStoredConversationHandoff blocks unauthorized calls with 0
     if (name === './ChatKvStoreProvider.ets') return {
       resolveChatKvStore: () => kv,
       resolveChatRepository: () => ({ getById: async (id) => { assert.equal(id, 'deleted-origin'); return null; } }),
+      resolveConversationRunService: () => ({ snapshot: () => null }),
     };
+    if (name === './CrossDeviceContinuityRuntime.ets') return {
+      buildContinuityPacketForConversation: async () => undefined,
+      getActiveChatConversationId: () => '',
+      setActiveChatConversationId() {},
+      getCrossDeviceContinuityRuntime: () => ({ clearHandoffPreviewSignal() {} }),
+      registerIncomingHandoffHandlers() {},
+      savePendingConversationContinuity: async () => ({}),
+    };
+    if (name === './SpecialistBotRuntime.ets') return { getMainConversationIdSync: () => '' };
     if (name === './MacGatewayClient.ets') {
       return {
         MacGatewayClient: { of: () => fakeClient },

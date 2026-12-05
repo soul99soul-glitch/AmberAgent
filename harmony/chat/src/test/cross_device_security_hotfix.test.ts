@@ -89,21 +89,26 @@ test('H-01: handoff_to_device and delegate_to always ask with target+scope and u
     metadata: null,
   };
 
-  // Even under full_auto (autoApproveHighRiskTools=true) and background/subagent, both must ASK
-  const hoDecision = resolver.resolve(handoffTool, handoffPart, true, true, [], 'normal');
-  assert.equal(hoDecision.action, 'ask');
-  assert.ok(hoDecision.reason.includes('mac-1'));
-  assert.ok(hoDecision.reason.includes('范围'));
+  // Standard/Cautious and subagent contexts must still ASK with target + scope
+  const hoStdDecision = resolver.resolve(handoffTool, handoffPart, true, false, [], 'normal');
+  assert.equal(hoStdDecision.action, 'ask');
+  assert.ok(hoStdDecision.reason.includes('mac-1'));
+  assert.ok(hoStdDecision.reason.includes('范围'));
+
+  // Under full_auto (normal), paired cross-device target auto-allows; subagent still asks
+  const hoFullAutoDecision = resolver.resolve(handoffTool, handoffPart, true, true, [], 'normal');
+  assert.equal(hoFullAutoDecision.action, 'allow');
+  assert.equal(hoFullAutoDecision.source, 'settings_unattended');
 
   const delDecision = resolver.resolve(delegateTool, delegatePart, true, true, [], 'subagent');
   assert.equal(delDecision.action, 'ask');
   assert.ok(delDecision.reason.includes('云端'));
   assert.ok(delDecision.reason.includes('范围'));
 
-  // Approval summary discloses target and scope cleanly
+  // Approval summary discloses target and scope cleanly without raw engineering IDs
   const hoSummary = buildToolApprovalSummary('handoff_to_device', { deviceId: 'mac-1', kind: 'continue' });
   assert.ok(hoSummary !== null);
-  assert.ok(hoSummary.lines.some(l => l.label === '目标' && l.value.includes('mac-1')));
+  assert.ok(hoSummary.lines.some(l => l.label === '目标' && l.value.length > 0));
   assert.ok(hoSummary.lines.some(l => l.label === '范围' && l.value.includes('30')));
 
   const delSummary = buildToolApprovalSummary('delegate_to', { target: 'cloud', task: '摘要' });
@@ -121,9 +126,9 @@ test('H-01: handoff_to_device and delegate_to always ask with target+scope and u
   assert.equal(counts.isCloudPaired, 0);
   assert.equal(counts.isSlotPaired, 0);
 
-  // Dispatcher parks auto calls in pending (0 uploads), and authorizes once approved
+  // Dispatcher parks auto calls in pending under standard mode (0 uploads), and authorizes once approved
   const dispatcher = new AgentToolDispatcher({ conversationId: 'conversation-a' });
-  const parked = await dispatcher.execute(delegatePart, delegateTool, true, true, [], 'normal');
+  const parked = await dispatcher.execute(delegatePart, delegateTool, true, false, [], 'normal');
   assert.equal(parked?.approvalState.type, 'pending');
   assert.equal(counts.delegate, 0);
 
@@ -134,10 +139,10 @@ test('H-01: handoff_to_device and delegate_to always ask with target+scope and u
   assert.equal(counts.delegate, 0);
   const macCall = tools.find(t => t.name === 'device_call')!;
   const macPart = { ...delegatePart, toolName: 'device_call', input: JSON.stringify({ tool: 'mac_run_task', deviceId: 'mac-1' }) };
-  assert.equal((await dispatcher.execute(macPart, macCall, true, true))?.approvalState.type, 'pending');
-  const ran = await dispatcher.execute(approvedPart, delegateTool, true, true, [], 'normal');
+  assert.equal((await dispatcher.execute(macPart, macCall, true, false))?.approvalState.type, 'pending');
+  const ran = await dispatcher.execute(approvedPart, delegateTool, true, false, [], 'normal');
   assert.equal(counts.delegate, 1);
-  assert.ok(ran !== null && ran.output.some(p => p.type === 'crossDeviceCard'));
+  assert.ok(ran !== null && ran.output.some(p => p.type === 'text' && p.text.includes('"ok":true')));
 });
 
 test('H-02: normalizeApprovalResolveResponse accepts suspended/waiting and rejected statuses without failing', () => {

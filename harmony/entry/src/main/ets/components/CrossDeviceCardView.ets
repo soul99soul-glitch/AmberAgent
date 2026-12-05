@@ -36,7 +36,8 @@ export type CrossDeviceCardActionType =
   | 'deny_request'
   | 'answer_request'
   | 'continue_handoff'
-  | 'dismiss_handoff';
+  | 'dismiss_handoff'
+  | 'return_handoff_result';
 
 export interface CrossDeviceCardAction {
   type: CrossDeviceCardActionType;
@@ -146,6 +147,7 @@ export struct CrossDeviceCardView {
   @Prop busyCardId: string = '';
   onAction: (action: CrossDeviceCardAction) => void = (_a: CrossDeviceCardAction): void => {};
   @State private resultExpanded: boolean = false;
+  @State private handoffExpanded: boolean = false;
   @State private answerDraft: string = '';
   @State private playingVideoCardId: string = '';
   @State private videoPlaybackFailed: boolean = false;
@@ -721,32 +723,194 @@ export struct CrossDeviceCardView {
     .width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private isCompactHandoffSourceCard(card: UIMessagePartCrossDeviceCard): boolean {
+    if (card.kind !== 'handoff' || card.status !== 'done') return false;
+    return readHandoffCardPayload(card).direction === 'in';
+  }
+
+  private compactHandoffHeadline(card: UIMessagePartCrossDeviceCard): string {
+    const dev: string = (card.sourceDeviceName || '其他设备').trim() || '其他设备';
+    const hp = readHandoffCardPayload(card);
+    const topic: string = (hp.title || card.title || '').trim();
+    if (topic.length > 0 && topic !== '跨设备接力' && topic !== '跨端接续对话') {
+      return `来自 ${dev} · ${topic}`;
+    }
+    return `来自 ${dev}`;
+  }
+
+  private compactHandoffSummaryText(card: UIMessagePartCrossDeviceCard): string {
+    const hp = readHandoffCardPayload(card);
+    const whatRaw = hp.continuity !== undefined ? hp.continuity['whatJustHappened'] : undefined;
+    if (typeof whatRaw === 'string' && whatRaw.trim().length > 0) return whatRaw.trim();
+    return hp.summary.trim();
+  }
+
+  private compactHandoffOpenLoops(card: UIMessagePartCrossDeviceCard): string[] {
+    const hp = readHandoffCardPayload(card);
+    const out: string[] = [];
+    if (hp.pendingTask.trim().length > 0) out.push(hp.pendingTask.trim());
+    const rawLoops = hp.continuity !== undefined ? hp.continuity['openLoops'] : undefined;
+    if (Array.isArray(rawLoops)) {
+      for (let i: number = 0; i < rawLoops.length; i++) {
+        const entry = rawLoops[i];
+        if (typeof entry === 'string' && entry.trim().length > 0 && out.indexOf(entry.trim()) < 0) {
+          out.push(entry.trim());
+        }
+      }
+    }
+    return out;
+  }
+
+  private canReturnHandoffResult(card: UIMessagePartCrossDeviceCard): boolean {
+    const hp = readHandoffCardPayload(card);
+    return card.sourceDeviceId.trim().length > 0 && hp.sourceConversationId.trim().length > 0;
+  }
+
+  @Builder
+  private CompactHandoffSourceStrip(card: UIMessagePartCrossDeviceCard): void {
+    Column({ space: 0 }) {
+      Row({ space: 8 }) {
+        Icon({ name: 'share', iconSize: 13, color: INK3 })
+        Text(this.compactHandoffHeadline(card))
+          .fontSize(12.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK2)
+          .lineHeight(lineHeightForSize(12.5))
+          .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Icon({ name: 'chevron_down', iconSize: 12, color: INK3 })
+          .rotate({ angle: this.handoffExpanded ? 180 : 0 })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 34 })
+      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+      .alignItems(VerticalAlign.Center)
+      .onClick((): void => {
+        this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseInOut }, (): void => {
+          this.handoffExpanded = !this.handoffExpanded;
+        });
+      })
+
+      if (this.handoffExpanded) {
+        Column({ space: 8 }) {
+          if (this.compactHandoffSummaryText(card).length > 0) {
+            Text(this.compactHandoffSummaryText(card))
+              .fontSize(12.5).fontFamily(FONT_SANS).fontColor(INK2)
+              .lineHeight(18)
+              .maxLines(5).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+
+          if (readHandoffCardPayload(card).localAttachments.length > 0) {
+            Column({ space: 6 }) {
+              ForEach(readHandoffCardPayload(card).localAttachments, (att: CrossDeviceCardAttachment, idx: number): void => {
+                if (att.mimeType.startsWith('image/') && (att.url !== undefined || att.localPath !== undefined)) {
+                  Column() {
+                    MediaImage({
+                      url: att.url ?? `file://${att.localPath ?? ''}`,
+                      frameWidth: '100%',
+                      frameHeight: 140,
+                      fit: ImageFit.Contain,
+                      radius: 8,
+                      onOpen: (url: string): void => {
+                        this.onAction({ type: 'preview_image', card, imageUrl: url });
+                      },
+                    })
+                  }
+                  .width('100%')
+                  .borderRadius(8).backgroundColor(SURFACE).border({ width: 0.5, color: LINE })
+                  .clip(true)
+                } else {
+                  Row({ space: 8 }) {
+                    Icon({ name: 'ph_files', iconSize: 14, color: this.accentColorStore })
+                    Text(att.name)
+                      .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                      .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Icon({ name: 'chevron_right', iconSize: 13, color: INK4 })
+                  }
+                  .width('100%').padding({ left: 10, right: 10, top: 7, bottom: 7 })
+                  .borderRadius(8).backgroundColor(SURFACE).border({ width: 0.5, color: LINE })
+                  .alignItems(VerticalAlign.Center)
+                  .onClick((): void => {
+                    this.onAction({ type: 'open_file', card, attachment: att });
+                  })
+                }
+              }, (att: CrossDeviceCardAttachment, idx: number): string => `${card.cardId}-ho-att-${idx}-${att.name}`)
+            }
+            .width('100%').alignItems(HorizontalAlign.Start)
+          }
+
+          if (this.compactHandoffOpenLoops(card).length > 0) {
+            Column({ space: 3 }) {
+              Text('待继续事项')
+                .fontSize(11.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK3)
+                .width('100%')
+              ForEach(this.compactHandoffOpenLoops(card), (loop: string, idx: number): void => {
+                Text(`· ${loop}`)
+                  .fontSize(12).fontFamily(FONT_SANS).fontColor(INK2)
+                  .lineHeight(17)
+                  .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }, (loop: string, idx: number): string => `${card.cardId}-loop-${idx}-${loop.length}`)
+            }
+            .width('100%').alignItems(HorizontalAlign.Start)
+          }
+
+          if (this.canReturnHandoffResult(card)) {
+            Row() {
+              Text(this.isBusy() ? '带回中…' : `把结果带回 ${card.sourceDeviceName || '原设备'}`)
+                .fontSize(12).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                .lineHeight(lineHeightForSize(12))
+                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                .borderRadius(999)
+                .backgroundColor(SURFACE)
+                .border({ width: 0.75, color: LINE })
+                .opacity(this.isBusy() ? 0.65 : 1)
+                .onClick((): void => {
+                  if (!this.isBusy()) this.onAction({ type: 'return_handoff_result', card });
+                })
+            }
+            .width('100%').padding({ top: 2 })
+          }
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, bottom: 10, top: 2 })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .borderRadius(12)
+    .backgroundColor(SURFACE2)
+    .border({ width: 0.5, color: LINE })
+  }
+
   build(): void {
     if (this.card !== null) {
       Column() {
         ForEach([this.themeEpoch], (_epoch: number): void => {
-          Column() {
-            if (this.card !== null) {
-              if (this.card.kind === 'screen') {
-                this.ScreenCardBody(this.card)
-              } else if (this.card.kind === 'result') {
-                this.ResultCardBody(this.card)
-              } else if (this.card.kind === 'file') {
-                this.FileCardBody(this.card)
-              } else if (this.card.kind === 'approval') {
-                this.ApprovalCardBody(this.card)
-              } else if (this.card.kind === 'orchestration') {
-                this.OrchestrationCardBody(this.card)
-              } else {
-                this.HandoffCardBody(this.card)
+          if (this.card !== null && this.isCompactHandoffSourceCard(this.card)) {
+            this.CompactHandoffSourceStrip(this.card)
+          } else {
+            Column() {
+              if (this.card !== null) {
+                if (this.card.kind === 'screen') {
+                  this.ScreenCardBody(this.card)
+                } else if (this.card.kind === 'result') {
+                  this.ResultCardBody(this.card)
+                } else if (this.card.kind === 'file') {
+                  this.FileCardBody(this.card)
+                } else if (this.card.kind === 'approval') {
+                  this.ApprovalCardBody(this.card)
+                } else if (this.card.kind === 'orchestration') {
+                  this.OrchestrationCardBody(this.card)
+                } else {
+                  this.HandoffCardBody(this.card)
+                }
               }
             }
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 13, bottom: 13 })
+            .borderRadius(16)
+            .backgroundColor(SURFACE)
+            .border({ width: 0.75, color: this.card !== null ? this.cardBorderColor(this.card) : LINE })
           }
-          .width('100%')
-          .padding({ left: 14, right: 14, top: 13, bottom: 13 })
-          .borderRadius(16)
-          .backgroundColor(SURFACE)
-          .border({ width: 0.75, color: this.card !== null ? this.cardBorderColor(this.card) : LINE })
         }, (epoch: number): string => `xdev-card-theme-${epoch}`)
       }
       .width('100%')

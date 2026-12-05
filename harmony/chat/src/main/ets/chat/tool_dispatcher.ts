@@ -538,7 +538,11 @@ export class AgentToolDispatcher {
           throw new ToolInvocationBarrierError('无法保存工具执行检查点，操作未启动');
         }
       }
-      const outboundAuth: CrossDeviceOutboundAuthorization | null = tool.approvalState.type === 'approved'
+      const outboundAuthorized: boolean = tool.approvalState.type === 'approved'
+        || (decision.action === 'allow'
+          && decision.source === 'settings_unattended'
+          && invocationContext === 'normal');
+      const outboundAuth: CrossDeviceOutboundAuthorization | null = outboundAuthorized
         ? buildCrossDeviceOutboundAuthorizationFromTool(resolved.name, args, this.conversationId)
         : null;
       const executed: UIMessagePartTool = await this.executeResolvedToolWithRetry(

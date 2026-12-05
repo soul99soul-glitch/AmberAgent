@@ -117,6 +117,32 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     throw new Error(`Unexpected require in CrossDeviceWave2Runtime: ${id}`);
   }, wave2Module);
 
+  const savedContinuities = new Map();
+  let activeChatConvId = '';
+  const continuityMock = {
+    buildContinuityPacketForConversation: async () => undefined,
+    getActiveChatConversationId: () => activeChatConvId,
+    setActiveChatConversationId: (id) => { activeChatConvId = id; },
+    getCrossDeviceContinuityRuntime: () => ({ clearHandoffPreviewSignal() {} }),
+    registerIncomingHandoffHandlers() {},
+    savePendingConversationContinuity: async (convId, item, _kv, continuityId, localAttachments) => {
+      const rec = {
+        continuityId: continuityId || `handoff:${item.id}`,
+        conversationId: convId,
+        sourceDeviceId: item.sourceDeviceId,
+        sourceDeviceName: item.sourceDeviceName,
+        sourcePlatform: item.sourcePlatform || 'unknown',
+        topicTitle: item.title || '',
+        summary: item.summary,
+        recentMessages: item.messages || [],
+        localAttachments: localAttachments || [],
+        acceptedAtMs: Date.now(),
+        autoGreeted: false,
+      };
+      savedContinuities.set(convId, rec);
+      return rec;
+    },
+  };
   const toolsModule = { exports: {} };
   const toolsCode = transpileEts('../main/ets/platform_impl/CrossDeviceToolsRuntime.ets');
   new Function('exports', 'require', 'module', toolsCode)(toolsModule.exports, (id) => {
@@ -125,6 +151,8 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     if (id === '@kit.CoreFileKit' || id === './chat/ChatAttachmentIO.ets') return {};
     if (id === './MacGatewayClient.ets') return gatewayModule.exports;
     if (id === './CrossDeviceWave2Runtime.ets') return wave2Module.exports;
+    if (id === './CrossDeviceContinuityRuntime.ets') return continuityMock;
+    if (id === './SpecialistBotRuntime.ets') return { getMainConversationIdSync: () => activeChatConvId };
     if (id === './ChatKvStoreProvider.ets') return {
       resolveChatKvStore: ports.getChatKvStore, resolveChatRepository: ports.getChatRepository,
       resolveConversationRunService: ports.getConversationRunService,
@@ -146,6 +174,7 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     wave2Exports: wave2Module.exports,
     toolsExports: toolsModule.exports,
     sessionExports: sessionModule.exports,
+    savedContinuities,
     rcpCalls,
     appStorageMap,
   };
@@ -380,7 +409,7 @@ test('Entry Phase 2: ChatCloudDialogueSession strips [received]/[consumed] and c
   assert.equal(session.activeProgressText, 'Mac 正在编译项目');
 });
 
-test('dual pairing composer keeps one Mac result card through pending and terminal receipts', async () => {
+test('dual pairing composer writes Mac terminal receipt as plain attributed assistant reply without pending result card', async () => {
   const legacy = { ...CLOUD_CONN, gatewayId: 'old-mac', deviceId: 'legacy-device', slot: 'mac' };
   const kv = createMemoryKv({
     [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN),
@@ -395,7 +424,7 @@ test('dual pairing composer keeps one Mac result card through pending and termin
     if (updated) conversation = updated;
     return updated;
   };
-  const { rcpCalls, toolsExports, sessionExports } = loadPhase2EntryHarness(async (request) => {
+  const { rcpCalls, toolsExports, sessionExports, appStorageMap } = loadPhase2EntryHarness(async (request) => {
     const path = new URL(request.url).pathname;
     if (path === '/v2/devices/capabilities') {
       return createJsonResponse(200, [{ deviceId: 'mac-online', deviceName: 'MacBook', platform: 'macos',
@@ -409,8 +438,15 @@ test('dual pairing composer keeps one Mac result card through pending and termin
       return createJsonResponse(200, pending);
     }
     if (path === '/v2/devices/calls/' + callId) return createJsonResponse(200, pending);
+    if (path === '/v2/relay/items/relay-output' || path === '/v2/relay/relay-output') {
+      return createJsonResponse(200, {
+        id: 'relay-output', kind: 'file', mimeType: 'application/pdf', filename: '结果.pdf',
+        byteSize: 4, dataBase64: 'JVBERg==', sourceDeviceId: 'mac-online', sourceDeviceName: 'MacBook',
+      });
+    }
     throw new Error(`Unexpected endpoint ${path}`);
   }, undefined, { getConversationRunService: () => ({ mutateStoredConversation: mutateConversation }) });
+  appStorageMap.set('abilityContext', { filesDir: '/tmp/test-files' });
   const session = new sessionExports.ChatCloudDialogueSession();
   session.enabled = true;
   session.paired = true;
@@ -425,11 +461,10 @@ test('dual pairing composer keeps one Mac result card through pending and termin
   };
 
   assert.equal(await session.submitComposerText('整理结果'), true);
-  const cardId = `call-receipt-${callId}`;
-  assert.equal(domain.findCrossDeviceCardInConversation(conversation, cardId).status, 'running');
+  // §5.1 禁止插入进行中的占位 result 卡片
+  assert.equal(domain.findCrossDeviceCardInConversation(conversation, `call-receipt-${callId}`), null);
   assert.equal(rcpCalls.some(req => req.url.includes('/dialogue/messages')), false);
   await toolsExports.persistCloudDeviceCallReceipt(pending, CLOUD_CONN, kv);
-  assert.equal(domain.findCrossDeviceCardInConversation(conversation, cardId).status, 'running');
 
   const terminal = { ...pending, status: 'completed', result: {
     workItemId: 'internal-work-item',
@@ -438,25 +473,54 @@ test('dual pairing composer keeps one Mac result card through pending and termin
   } };
   await toolsExports.persistCloudDeviceCallReceipt(terminal, CLOUD_CONN, kv);
   await toolsExports.persistCloudDeviceCallReceipt(terminal, CLOUD_CONN, kv);
-  const card = domain.findCrossDeviceCardInConversation(conversation, cardId);
-  const result = domain.readResultCardPayload(card);
-  assert.equal(card.status, 'done');
-  assert.equal(result.detailText, '整理完毕');
-  assert.equal(result.attachments[0].relayId, 'relay-output');
-  assert.equal(conversation.messageNodes.length, 2);
+  // 拍板 #3 + §5.2：作为带来源署名的普通 assistant 消息落回原对话，幂等只写一次
+  const replyMsgs = domain.currentMessages(conversation).filter(m => m.id === `xdev-call-${callId}`);
+  assert.equal(replyMsgs.length, 1);
+  assert.equal(replyMsgs[0].role, 'assistant');
+  assert.equal(replyMsgs[0].modelId, 'mac-gateway');
+  assert.equal(replyMsgs[0].parts[0].type, 'text');
+  assert.equal(replyMsgs[0].parts[0].text, '整理完毕');
+  assert.equal(replyMsgs[0].parts[1].type, 'document');
+  assert.equal(replyMsgs[0].parts[1].fileName, '结果.pdf');
 });
 
-test('incoming handoff retains the cloud item when an attachment cannot be downloaded', async () => {
+test('incoming handoff continues in current conversation, degrades missing attachment gracefully, and auto-greets once', async () => {
   const kv = createMemoryKv({ [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN) });
-  let saves = 0;
-  const { toolsExports, rcpCalls } = loadPhase2EntryHarness(async () => createJsonResponse(404, { error: 'not_found' }),
-    undefined, { getChatRepository: () => ({ save: async () => { saves++; } }) });
+  let conv = domain.makeConversation('conv-current', [
+    domain.toMessageNode(domain.makeUserMessage('旧消息')),
+  ]);
+  const greeted = [];
+  const { toolsExports, savedContinuities, rcpCalls } = loadPhase2EntryHarness(async (request) => {
+    const path = new URL(request.url).pathname;
+    if (request.method === 'DELETE' && path === '/v2/handoff/handoff-file') {
+      return createJsonResponse(200, { deleted: true, id: 'handoff-file' });
+    }
+    return createJsonResponse(404, { error: 'not_found' });
+  }, undefined, {
+    getChatRepository: () => ({
+      getById: async (id) => (id === conv.id ? conv : null),
+      save: async (next) => { conv = next; },
+      listRecent: async () => [],
+    }),
+    getConversationRunService: () => ({
+      mutateStoredConversation: async (id, update) => {
+        assert.equal(id, conv.id);
+        const updated = update(conv);
+        if (updated) conv = updated;
+        return updated;
+      },
+      enqueueHandoffAutoGreet: async (conversationId, continuityId, sourceDeviceName) => {
+        greeted.push({ conversationId, continuityId, sourceDeviceName });
+      },
+    }),
+  });
   const item = domain.normalizeConversationHandoffItem({
     id: 'handoff-file',
     sourceDeviceId: 'mac-origin',
     sourceDeviceName: 'Mac',
     targetDeviceId: CLOUD_CONN.deviceId,
     sourceConversationId: 'origin',
+    title: '附件排查',
     summary: '继续查看附件',
     createdAtMs: Date.now(),
     expiresAtMs: Date.now() + 60000,
@@ -466,9 +530,50 @@ test('incoming handoff retains the cloud item when an attachment cannot be downl
   }, 'cloud');
   item.gatewayId = CLOUD_CONN.gatewayId;
   item.pairedDeviceId = CLOUD_CONN.deviceId;
-  await assert.rejects(() => toolsExports.acceptIncomingHandoffConversation(item, kv));
-  assert.equal(saves, 0);
-  assert.equal(rcpCalls.some(req => req.method === 'DELETE'), false);
+
+  const res1 = await toolsExports.autoAcceptIncomingHandoff(item, kv, conv.id);
+  assert.equal(res1.ok, true);
+  assert.equal(res1.conversationId, 'conv-current');
+  assert.equal(res1.continuityId, 'handoff:handoff-file');
+  // 同一对话内写入一行来源标记，不复制来源历史消息，且单附件失败不阻塞文本接力
+  const marker = domain.findCrossDeviceCardInConversation(conv, 'handoff:continued:handoff-file');
+  assert.ok(marker !== null);
+  assert.equal(marker.kind, 'handoff');
+  assert.equal(marker.status, 'done');
+  assert.equal(domain.readHandoffCardPayload(marker).direction, 'in');
+  assert.equal(savedContinuities.get('conv-current')?.continuityId, 'handoff:handoff-file');
+  assert.equal(rcpCalls.some(req => req.method === 'DELETE' && req.url.includes('/v2/handoff/handoff-file')), true);
+  assert.equal(greeted.length, 1);
+  assert.equal(greeted[0].conversationId, 'conv-current');
+  assert.equal(greeted[0].continuityId, 'handoff:handoff-file');
+
+  // 重复触发同一次接力不再重复写入或重复接话
+  const res2 = await toolsExports.autoAcceptIncomingHandoff(item, kv, conv.id);
+  assert.equal(res2.ok, false);
+  assert.equal(res2.expired, true);
+  assert.equal(greeted.length, 1);
+
+  // return_result 直接作为带来源署名的普通 assistant 消息落回原对话
+  const retItem = domain.normalizeConversationHandoffItem({
+    id: 'ret-1',
+    kind: 'return_result',
+    sourceDeviceId: 'mac-origin',
+    sourceDeviceName: 'MacBook Pro',
+    targetDeviceId: CLOUD_CONN.deviceId,
+    targetConversationId: conv.id,
+    summary: '汇总结论',
+    createdAtMs: Date.now(),
+    expiresAtMs: Date.now() + 60000,
+    messages: [{ role: 'assistant', text: 'Mac 这边已经把构建验证跑完了。' }],
+  }, 'cloud');
+  retItem.gatewayId = CLOUD_CONN.gatewayId;
+  retItem.pairedDeviceId = CLOUD_CONN.deviceId;
+  assert.equal(await toolsExports.applyIncomingReturnResultHandoff(retItem, kv), true);
+  const retMsg = domain.currentMessages(conv).find(m => m.id === 'xdev-return-ret-1');
+  assert.ok(retMsg !== undefined);
+  assert.equal(retMsg.role, 'assistant');
+  assert.equal(retMsg.modelId, 'device:MacBook Pro');
+  assert.equal(retMsg.parts[0].text, 'Mac 这边已经把构建验证跑完了。');
 });
 
 test('cloud relay decoder accepts private screen recordings and preserves the media metadata', () => {
@@ -499,6 +604,7 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
       return [];
     },
   };
+  const autoAccepted = [];
   new Function('exports', 'require', 'AppStorage', code)(runtimeModule, id => {
     if (id === '@amber/chat-domain') return domain;
     if (id === '@kit.PerformanceAnalysisKit') return { hilog: { warn() {} } };
@@ -510,8 +616,15 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
     if (id === './DeviceToolMailboxRuntime.ets') return {
       getDeviceToolMailboxRuntime: () => ({ setSseManaged: managed => mailboxManaged.push(managed) }),
     };
-    if (['./CrossDeviceWave2Runtime.ets', './CrossDeviceToolsRuntime.ets',
-      './AgentSoulSync.ets', './MemorySync.ets'].includes(id)) return {};
+    if (id === './CrossDeviceContinuityRuntime.ets') return {
+      getCrossDeviceContinuityRuntime: () => ({ onSseConnectionChanged() {} }),
+    };
+    if (id === './CrossDeviceToolsRuntime.ets') return {
+      autoAcceptIncomingHandoff: async (item) => { autoAccepted.push(item.id); return { ok: true }; },
+      applyIncomingReturnResultHandoff: async () => true,
+      persistCloudDeviceCallReceipt: async () => {},
+    };
+    if (['./CrossDeviceWave2Runtime.ets', './AgentSoulSync.ets', './MemorySync.ets'].includes(id)) return {};
     throw new Error(`Unexpected SSE runtime dependency ${id}`);
   }, { setOrCreate() {} });
   const runtime = runtimeModule.getCrossDeviceSseRuntime();
@@ -531,20 +644,29 @@ test('SSE waits for reset reconciliation, persists the new cursor, and stops on 
     opened[0].onEvent({ type: 'stream.reset', eventSeq: 9, payload: { latestEventSeq: 9 } });
     opened[0].onEvent({ type: 'relay.created', eventSeq: 10, payload: {} });
     opened[0].onEvent({ type: 'relay.created', eventSeq: 10, payload: {} });
+    opened[0].onEvent({
+      type: 'handoff.created',
+      eventSeq: 11,
+      payload: {
+        id: 'ho-sse-1', sourceDeviceId: 'ios-1', sourceDeviceName: 'iPhone',
+        summary: '继续讨论', createdAtMs: Date.now(), expiresAtMs: Date.now() + 60000,
+      },
+    });
     await turn();
     assert.equal(await kv.get(cursorKey), '67');
     assert.deepEqual(seen, []);
     finishReset();
     await turn();
-    assert.equal(await kv.get(cursorKey), '10');
-    assert.deepEqual(seen, [9, 10]);
+    assert.equal(await kv.get(cursorKey), '11');
+    assert.deepEqual(seen, [9, 10, 11]);
+    assert.deepEqual(autoAccepted, ['ho-sse-1']);
     runtime.onBackground();
     assert.equal(closeCount, 1);
     assert.equal(runtime.isConnected(), false);
     assert.equal(mailboxManaged.includes(false), false);
     runtime.onForeground(kv);
     await turn();
-    assert.equal(opened[1].afterSeq, 10);
+    assert.equal(opened[1].afterSeq, 11);
   } finally {
     runtime.onDestroy();
   }
