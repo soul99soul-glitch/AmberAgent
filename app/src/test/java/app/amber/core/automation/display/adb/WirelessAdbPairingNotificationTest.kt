@@ -21,6 +21,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import javax.net.ssl.SSLException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -103,6 +104,18 @@ class WirelessAdbPairingNotificationTest {
         assertEquals(
             listOf(PairingStage.WAITING, PairingStage.PAIRING, PairingStage.CONNECTING, PairingStage.DISCONNECTED), notices,
         )
+    }
+
+    @Test
+    fun reportsPairingRejectionAfterSubmittingCode() = runTest {
+        val notices = mutableListOf<PairingStage>()
+        val run = WirelessPairingRun(this, { flow { emit(null) } }, { _, _ -> },
+            { throw SSLException("TLS read failed: SSLV3_ALERT_CERTIFICATE_UNKNOWN") },
+            { stage, _ -> notices += stage })
+        run.start()
+        run.reply("123456")
+        runCurrent()
+        assertEquals(PairingStage.PAIRING_REQUIRED, notices.last())
     }
 
     @Test

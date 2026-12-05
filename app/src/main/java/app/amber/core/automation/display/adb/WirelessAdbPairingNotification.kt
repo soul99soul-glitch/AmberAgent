@@ -36,8 +36,20 @@ internal enum class PairingStage(val message: Int, val acceptsCode: Boolean = fa
     CONNECTING(R.string.vd_adb_working),
     CONNECTED(R.string.vd_adb_success_connected, finished = true),
     DISCONNECTED(R.string.vd_adb_success_disconnected, finished = true),
+    DEBUGGING_OFF(R.string.vd_adb_debugging_off, finished = true),
+    PORT_NOT_FOUND(R.string.vd_adb_port_not_found, finished = true),
+    PORT_UNREACHABLE(R.string.vd_adb_port_unreachable, finished = true),
+    PAIRING_REQUIRED(R.string.vd_adb_retry_pair_hint, finished = true),
     FAILED(R.string.vd_adb_pair_error, finished = true),
     DISCOVERY_UNAVAILABLE(R.string.vd_adb_permission_hint, finished = true),
+}
+
+internal fun adbConnectionFailure(failure: Exception): PairingStage = when ((failure as? LocalAdbFailure)?.reason) {
+    LocalAdbFailure.Reason.DEBUGGING_OFF -> PairingStage.DEBUGGING_OFF
+    LocalAdbFailure.Reason.PORT_NOT_FOUND -> PairingStage.PORT_NOT_FOUND
+    LocalAdbFailure.Reason.PORT_UNREACHABLE -> PairingStage.PORT_UNREACHABLE
+    LocalAdbFailure.Reason.PAIRING_REQUIRED -> PairingStage.PAIRING_REQUIRED
+    null -> if (failure.isAdbPairingRejected()) PairingStage.PAIRING_REQUIRED else PairingStage.DISCONNECTED
 }
 
 /** Main-thread owner of the discovery subscription and the single reply for one prompt. */
@@ -91,9 +103,9 @@ internal class WirelessPairingRun(
                 update(PairingStage.CONNECTED)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
-                update(if (stage == PairingStage.CONNECTING) PairingStage.DISCONNECTED else PairingStage.FAILED)
+                update(if (stage == PairingStage.CONNECTING) adbConnectionFailure(failure) else PairingStage.FAILED)
             }
         }
     }
@@ -146,9 +158,8 @@ class WirelessAdbPairingNotification : Service() {
         val notification = buildNotification(stage, port, alert)
         lastNotification = stage
         pairingFeedback.value = when (stage) {
-            PairingStage.FAILED, PairingStage.DISCOVERY_UNAVAILABLE -> stage.message
             PairingStage.DISCONNECTED -> R.string.vd_adb_pair_success
-            else -> 0
+            else -> if (stage.finished && stage != PairingStage.CONNECTED) stage.message else 0
         }
         try {
             if (first) {

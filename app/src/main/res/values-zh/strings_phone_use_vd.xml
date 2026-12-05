@@ -74,7 +74,11 @@
     <string name="vd_adb_working">正在连接本机…</string>
     <string name="vd_adb_pair_success">已配对，请点「连接」重试。</string>
     <string name="vd_adb_pair_error">配对失败。请重新打开系统配对弹窗，使用新的配对码和端口重试。</string>
-    <string name="vd_adb_connect_error">自动连接失败。请确认无线调试已开启，或手动输入连接端口。</string>
+    <string name="vd_adb_connect_error">辅助进程没能启动，请点「连接」重试。</string>
+    <string name="vd_adb_debugging_off">请在开发者选项中开启「无线调试」，再回来点「连接」。</string>
+    <string name="vd_adb_open_settings">打开开发者选项</string>
+    <string name="vd_adb_port_not_found">没找到连接端口。请手动填写「无线调试」主页上显示的端口。</string>
+    <string name="vd_adb_port_unreachable">连不上这个端口。请查看「无线调试」主页上的当前端口，再填写一次。</string>
     <string name="vd_adb_permission_hint">暂时无法自动发现，请手动输入无线调试中显示的端口。</string>
     <string name="vd_adb_shizuku">已检测到 Shizuku 兼容通道</string>
 
@@ -110,5 +114,5 @@
     <string name="vd_probe_window_focus_lost">隔离自测期间，主屏窗口失去了焦点。</string>
     <string name="vd_probe_input_focus_lost">自测期间，主屏输入框未能保持焦点。</string>
     <string name="vd_adb_retry_pair">重新配对</string>
-    <string name="vd_adb_retry_pair_hint">请检查连接端口。如果已在系统中取消配对，可以重新配对。</string>
+    <string name="vd_adb_retry_pair_hint">系统未接受 Amber 的配对。请点「重新配对」，使用新的配对码。</string>
 </resources>

@@ -29,6 +29,14 @@ import javax.security.auth.x500.X500Principal
 /** One non-exportable ADB identity for this installation. Only the paired device GUID is a file. */
 internal class LocalAdbKeyStore(context: Context) {
     private val deviceGuid = AtomicFile(File(context.noBackupFilesDir, "wireless-adb-device"))
+    private val connectionPrefs = context.getSharedPreferences("wireless-adb-connection", Context.MODE_PRIVATE)
+
+    val lastConnectedPort: Int?
+        get() = connectionPrefs.getInt(CONNECT_PORT, 0).takeIf { it in 1..65535 }
+
+    fun rememberConnectedPort(port: Int) {
+        if (lastConnectedPort != port) connectionPrefs.edit().putInt(CONNECT_PORT, port).apply()
+    }
 
     val pairedGuid: String?
         get() = synchronized(lock) {
@@ -98,6 +106,7 @@ internal class LocalAdbKeyStore(context: Context) {
 
     private companion object {
         const val ALIAS = "amber-local-wireless-adb"
+        const val CONNECT_PORT = "last_connect_port"
         val lock = Any()
     }
 }

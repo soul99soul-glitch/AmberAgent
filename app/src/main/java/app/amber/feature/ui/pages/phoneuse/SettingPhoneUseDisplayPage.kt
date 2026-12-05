@@ -82,7 +82,9 @@ import app.amber.core.automation.display.VirtualDisplayProbeStore
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.core.automation.display.adb.LocalAdbKeyStore
 import app.amber.core.automation.display.adb.LocalAdbTlsClient
+import app.amber.core.automation.display.adb.PairingStage
 import app.amber.core.automation.display.adb.WirelessAdbPairingNotification
+import app.amber.core.automation.display.adb.adbConnectionFailure
 import app.amber.core.utils.plus
 import app.amber.feature.ui.components.ds.amberCanvas
 import app.amber.feature.ui.components.nav.BackButton
@@ -509,7 +511,7 @@ internal fun probeDetailMessage(detail: String, passed: Boolean): Int? {
     return when (reason) {
         "accessibility_service_unavailable" -> R.string.vd_probe_access_unavailable
         "device_locked_or_screen_off" -> R.string.vd_probe_locked
-        "adb_not_paired" -> R.string.vd_probe_need_pair
+        "adb_not_paired", "adb_pairing_required" -> R.string.vd_probe_need_pair
         "ok", "", "criteria_not_met" -> if (passed) R.string.setting_phone_use_vd_status_verified else R.string.setting_phone_use_vd_status_failed
         else -> null
     }
@@ -555,12 +557,14 @@ private fun WirelessAdbSettingsCard(
                 bridge.start(if (pairedNow) null else port)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                feedback = when {
-                    pairedNow -> R.string.vd_adb_pair_success
-                    pairingCode != null -> R.string.vd_adb_pair_error
-                    port != null -> R.string.vd_adb_retry_pair_hint
-                    else -> R.string.vd_adb_connect_error
+            } catch (failure: Exception) {
+                feedback = if (pairingCode != null && !pairedNow) {
+                    R.string.vd_adb_pair_error
+                } else {
+                    val stage = adbConnectionFailure(failure)
+                    if (stage == PairingStage.DISCONNECTED) {
+                        if (pairedNow) R.string.vd_adb_pair_success else R.string.vd_adb_connect_error
+                    } else stage.message
                 }
             } finally {
                 busy = false
@@ -568,18 +572,22 @@ private fun WirelessAdbSettingsCard(
         }
     }
 
+    fun openDeveloperOptions() {
+        val settingsIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        try {
+            context.startActivity(settingsIntent)
+        } catch (_: SecurityException) {
+            // Some Settings implementations only allow the existing Settings task.
+            settingsIntent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            context.startActivity(settingsIntent)
+        }
+    }
+
     fun openPairingSettings() {
         try {
             if (WirelessAdbPairingNotification.show(context)) {
-                val settingsIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                try {
-                    context.startActivity(settingsIntent)
-                } catch (_: SecurityException) {
-                    // Some Settings implementations only allow the existing Settings task.
-                    settingsIntent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    context.startActivity(settingsIntent)
-                }
+                openDeveloperOptions()
             } else {
                 feedback = R.string.vd_adb_permission_hint
             }
@@ -610,14 +618,17 @@ private fun WirelessAdbSettingsCard(
     }
 
     SettingCardGroup(title = stringResource(R.string.vd_adb_section)) {
+        val issue = if (ready) 0 else feedback.takeIf { it != 0 } ?: notificationFeedback
+        val recovery = adbRecoveryAction(issue, paired, requestingPair)
         val status = when {
             ready -> R.string.vd_adb_ready
+            issue == R.string.vd_adb_retry_pair_hint -> R.string.vd_adb_unpaired
             paired -> R.string.vd_adb_paired
             else -> R.string.vd_adb_unpaired
         }
-        val issue = if (ready) 0 else feedback.takeIf { it != 0 } ?: notificationFeedback
         val action = when {
             ready -> R.string.vd_adb_disconnect
+            recovery == R.string.vd_adb_retry_pair || recovery == R.string.vd_adb_open_settings -> recovery
             paired -> R.string.vd_adb_connect
             else -> R.string.vd_adb_go_pair
         }
@@ -641,15 +652,22 @@ private fun WirelessAdbSettingsCard(
                             feedback = 0
                             WirelessAdbPairingNotification.clearFeedback()
                         }
-                    } else startDiscovery(pair = !paired)
+                    } else when (action) {
+                        R.string.vd_adb_retry_pair -> startDiscovery(pair = true)
+                        R.string.vd_adb_open_settings -> {
+                            if (runCatching { openDeveloperOptions() }.isSuccess) {
+                                feedback = 0
+                                WirelessAdbPairingNotification.clearFeedback()
+                            }
+                        }
+                        else -> startDiscovery(pair = !paired)
+                    }
                 }) { Text(stringResource(action)) }
             },
         )
-        val recovery = adbRecoveryAction(issue, paired, requestingPair)
-        if (recovery != null && !busy) {
+        if (recovery != null && recovery != action && !busy) {
             item(onClick = {
                 when (recovery) {
-                    R.string.vd_adb_retry_pair -> startDiscovery(pair = true)
                     R.string.vd_adb_manual_pair -> dialog = AdbDialog.PAIR
                     else -> dialog = AdbDialog.CONNECT
                 }
@@ -668,6 +686,7 @@ private fun WirelessAdbSettingsCard(
 internal fun adbRecoveryAction(issue: Int, paired: Boolean, requestingPair: Boolean): Int? = when {
     issue == 0 -> null
     issue == R.string.vd_adb_retry_pair_hint -> R.string.vd_adb_retry_pair
+    issue == R.string.vd_adb_debugging_off -> R.string.vd_adb_open_settings
     !paired || issue == R.string.vd_adb_pair_error ||
         (issue == R.string.vd_adb_permission_hint && requestingPair) -> R.string.vd_adb_manual_pair
     else -> R.string.vd_adb_manual_connect

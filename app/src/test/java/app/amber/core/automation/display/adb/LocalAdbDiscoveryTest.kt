@@ -8,6 +8,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -17,6 +18,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -39,11 +41,7 @@ class LocalAdbDiscoveryTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val nsd = Shadow.newInstanceOf(NsdManager::class.java)
         val shadow: ObservedNsd = Shadow.extract(nsd)
-        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
-            override fun getApplicationContext(): Context = this
-            override fun getSystemService(name: String): Any? =
-                if (name == NSD_SERVICE) nsd else super.getSystemService(name)
-        }
+        val context = nsdContext(nsd)
         val seen = mutableListOf<InetSocketAddress?>()
         val collector = launch { LocalAdbTlsClient(context).pairingEndpoints().toList(seen) }
         try {
@@ -96,6 +94,47 @@ class LocalAdbDiscoveryTest {
             collector.cancelAndJoin()
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun prefersPairedGuidButCanUseALocalServiceAfterGuidChanges() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val nsd = Shadow.newInstanceOf(NsdManager::class.java)
+        val shadow: ObservedNsd = Shadow.extract(nsd)
+        val client = LocalAdbTlsClient(nsdContext(nsd))
+        val local = InetAddress.getByName("127.0.0.1")
+        fun advertise(name: String, port: Int, address: InetAddress = local) {
+            val service = NsdServiceInfo().apply {
+                serviceName = name
+                this.port = port
+                hostAddresses = listOf(address)
+            }
+            shadow.discovery.onServiceFound(service)
+            shadow.registered.last().onServiceUpdated(service)
+        }
+        try {
+            val preferred = async { client.discoverConnectionEndpoint("paired") }
+            runCurrent()
+            advertise("new-guid", 35351)
+            runCurrent()
+            assertFalse(preferred.isCompleted)
+            advertise("paired", 35352)
+            assertEquals(35352, preferred.await().port)
+
+            val fallback = async { client.discoverConnectionEndpoint("old-guid") }
+            runCurrent()
+            advertise("old-guid", 35353, InetAddress.getByName("192.0.2.7"))
+            advertise("new-guid", 35354)
+            assertEquals(InetSocketAddress(local, 35354), fallback.await())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    private fun nsdContext(nsd: NsdManager): Context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+        override fun getApplicationContext(): Context = this
+        override fun getSystemService(name: String): Any? =
+            if (name == NSD_SERVICE) nsd else super.getSystemService(name)
     }
 
     @Implements(NsdManager::class)

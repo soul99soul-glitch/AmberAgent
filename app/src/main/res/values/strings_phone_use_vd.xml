@@ -74,7 +74,11 @@
     <string name="vd_adb_working">Connecting to this device…</string>
     <string name="vd_adb_pair_success">Paired. Tap Connect to try again.</string>
     <string name="vd_adb_pair_error">Pairing failed. Open a new pairing dialog and try its code and port.</string>
-    <string name="vd_adb_connect_error">Could not connect automatically. Check Wireless debugging or enter its connection port.</string>
+    <string name="vd_adb_connect_error">Could not start the helper. Tap Connect to try again.</string>
+    <string name="vd_adb_debugging_off">Turn on Wireless debugging in Developer options, then return and tap Connect.</string>
+    <string name="vd_adb_open_settings">Open Developer options</string>
+    <string name="vd_adb_port_not_found">Could not find the connection port. Enter the port shown on the main Wireless debugging screen.</string>
+    <string name="vd_adb_port_unreachable">Could not reach the connection port. Check the current port on the main Wireless debugging screen and enter it again.</string>
     <string name="vd_adb_permission_hint">Automatic setup is unavailable. Enter the port shown in Wireless debugging.</string>
     <string name="vd_adb_shizuku">Shizuku compatibility connection detected</string>
 
@@ -110,5 +114,5 @@
     <string name="vd_probe_window_focus_lost">The main window lost focus during the isolation test.</string>
     <string name="vd_probe_input_focus_lost">The main input field did not retain focus during the test.</string>
     <string name="vd_adb_retry_pair">Pair again</string>
-    <string name="vd_adb_retry_pair_hint">Check the connection port. If pairing was removed in Settings, pair again.</string>
+    <string name="vd_adb_retry_pair_hint">Android did not accept Amber’s pairing. Tap Pair again and use a new pairing code.</string>
 </resources>
