@@ -49,7 +49,7 @@ export const buildConversationToolLoop = async (
   const catalog = async (): Promise<RunToolCatalogSnapshot> => {
     // Only enabled skills refresh; provider/model and other run settings stay captured.
     const skillTools: AgentTool[] = await ports.createSkillTools(ctx);
-    return ports.createCatalog(ctx, [...prepared.profiledTools, ...skillTools]);
+    return ports.createCatalog(ctx, filterRoundtripTools([...prepared.profiledTools, ...skillTools], ctx.roundtripId));
   };
   let snapshot: RunToolCatalogSnapshot = await catalog();
   ctx.baseTools = snapshot.baseTools;

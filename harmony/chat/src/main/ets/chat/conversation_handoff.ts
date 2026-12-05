@@ -1459,6 +1459,8 @@ export interface PendingRoundtripReply {
   state: PendingRoundtripReplyState;
   replyText: string | null;
   replyAttachmentPaths: string[];
+  contextPrompt?: string;
+  returnFailed?: boolean;
   returnAttempts: number;
   createdAtMs: number;
   expiresAtMs: number;
@@ -1479,6 +1481,8 @@ export interface RawPendingRoundtripReply {
   state?: string;
   replyText?: string | null;
   replyAttachmentPaths?: string[];
+  contextPrompt?: string;
+  returnFailed?: boolean;
   returnAttempts?: number;
   createdAtMs?: number;
   expiresAtMs?: number;
@@ -1525,6 +1529,8 @@ export const normalizePendingRoundtripReply = (
     state,
     replyText: typeof raw.replyText === 'string' ? raw.replyText : null,
     replyAttachmentPaths: paths,
+    contextPrompt: trimOptional(raw.contextPrompt),
+    returnFailed: raw.returnFailed === true,
     returnAttempts: typeof raw.returnAttempts === 'number' && Number.isFinite(raw.returnAttempts) && raw.returnAttempts >= 0
       ? Math.floor(raw.returnAttempts) : 0,
     createdAtMs,

@@ -1058,7 +1058,7 @@ export const upsertCrossDeviceCardInConversation = (
 };
 
 const isProtectedCrossDeviceMessage = (message: UIMessage): boolean => {
-  if (message.id.startsWith('xdev-return-') || message.id.startsWith('xdev-call-')
+  if (message.id.startsWith('xdev-in-') || message.id.startsWith('xdev-return-') || message.id.startsWith('xdev-call-')
     || message.id.startsWith('xdev-delegate-')) {
     return true;
   }

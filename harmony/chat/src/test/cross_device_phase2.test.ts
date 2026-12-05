@@ -385,25 +385,29 @@ test('Phase 2 §4 + D-lite + F-lite: orchestration card in-place updates, toolSp
 
   const tools = createCrossDeviceTools(mockPort, [parsedSnap], 'c1');
   const callTool = tools.find((t) => t.name === 'device_call')!;
-  assert.ok(callTool.description.includes('mac_run_task'), 'D-lite: device_call description lists online toolSpecs');
-  assert.ok(callTool.description.includes('MacBook Pro'));
+  assert.ok(!callTool.description.includes('mac_run_task'));
+  const [legacyCall] = await callTool.execute({
+    deviceId: 'dev-mac-1', tool: 'mac_run_task', arguments: { task: '交代任务' },
+  }, undefined, { action: 'device_task', scope: 'delegate_task_body', conversationId: 'c1', target: 'dev-mac-1' });
+  assert.match((legacyCall as { text: string }).text, /跨端发消息/);
+  assert.equal(persisted.length, 0);
 
   // Sequential device_call updates single orchestration card in place
   await callTool.execute({
     deviceId: 'dev-mac-1',
-    tool: 'mac_run_task',
-    arguments: { task: 'step 1' },
+    tool: 'device_status',
+    arguments: {},
     orchestrationId: 'orch_live',
     taskTitle: '跨端流水线',
     stepTitle: '步骤一',
-  }, undefined, { action: 'device_task', scope: 'delegate_task_body', conversationId: 'c1', target: 'dev-mac-1' });
+  });
   await callTool.execute({
     deviceId: 'dev-mac-1',
-    tool: 'mac_run_task',
-    arguments: { task: 'step 2' },
+    tool: 'device_status',
+    arguments: {},
     orchestrationId: 'orch_live',
     stepTitle: '步骤二',
-  }, undefined, { action: 'device_task', scope: 'delegate_task_body', conversationId: 'c1', target: 'dev-mac-1' });
+  });
   const finalOrch = persisted[persisted.length - 1];
   assert.equal(finalOrch.kind, 'orchestration');
   assert.equal(finalOrch.cardId, 'orch_live');

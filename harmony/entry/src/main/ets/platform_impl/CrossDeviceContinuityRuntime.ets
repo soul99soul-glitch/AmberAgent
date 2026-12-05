@@ -497,6 +497,8 @@ export const upsertPendingRoundtripReply = async (
       state: record.state,
       replyText: record.replyText,
       replyAttachmentPaths: record.replyAttachmentPaths.slice(),
+      contextPrompt: record.contextPrompt,
+      returnFailed: record.returnFailed,
       returnAttempts: record.returnAttempts,
       createdAtMs: record.createdAtMs,
       expiresAtMs: record.expiresAtMs,
@@ -522,7 +524,7 @@ export const updatePendingRoundtripReply = async (
     const existing: PendingRoundtripReply | undefined = map[key];
     if (existing === undefined) return null;
     const next: PendingRoundtripReply | null = mutator(existing);
-    if (next === null) return existing;
+    if (next === null) return null;
     next.updatedAtMs = nowMs;
     map[key] = next;
     await store.put(PENDING_ROUNDTRIP_REPLIES_KEY, JSON.stringify(map));
@@ -566,6 +568,9 @@ class CrossDeviceContinuityRuntimeController {
 
   onSseConnectionChanged(connected: boolean): void {
     this.sseConnected = connected;
+    if (connected && this.foreground && this.activeKvStore !== null) {
+      dispatchPendingRoundtripRecovery(this.activeKvStore).catch((): void => {});
+    }
     if (connected && this.eventsUnsupportedKey.length === 0) {
       this.stopFallbackHandoffPoll();
     } else if (this.foreground && this.activeKvStore !== null) {

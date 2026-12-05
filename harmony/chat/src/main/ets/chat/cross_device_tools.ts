@@ -77,7 +77,6 @@ export interface CrossDeviceHandoffOutcome {
 export interface CrossDeviceSendToDeviceInput {
   deviceId: string;
   deviceName: string;
-  requestedDeviceId?: string;
   message: string;
   includeContext: boolean;
   attachmentIds: string[];
@@ -463,6 +462,7 @@ export const createCrossDeviceTools = (
     );
     return found !== undefined ? found.deviceName : deviceId;
   };
+  const isDirectDeviceCapability = (name: string): boolean => name !== 'mac_run_task';
 
   // 1. device_list — 无需审批
   const deviceListTool: AgentTool = makeAgentTool({
@@ -483,10 +483,11 @@ export const createCrossDeviceTools = (
             platform: d.platform,
             online: d.online === true,
             lastActiveAt: d.lastSeenAtMs ?? 0,
-            capabilities: d.tools.slice(),
+            capabilities: d.tools.filter(isDirectDeviceCapability),
           };
           if (d.toolSpecs !== undefined && d.toolSpecs.length > 0) {
-            row['toolSpecs'] = serializeToolSpecs(d.toolSpecs);
+            row['toolSpecs'] = serializeToolSpecs(d.toolSpecs.filter((spec: DeviceToolSpec): boolean =>
+              isDirectDeviceCapability(spec.name)));
           }
           return row;
         });
@@ -502,7 +503,12 @@ export const createCrossDeviceTools = (
   });
 
   // 2. device_call — 仅用于调用目标设备声明的确定性底层能力
-  const specsSuffix: string = formatOnlineDeviceToolSpecsForPrompt(latestDevices);
+  const specsSuffix: string = formatOnlineDeviceToolSpecsForPrompt(latestDevices.map(
+    (device: DeviceCapabilitiesSnapshot): DeviceCapabilitiesSnapshot => ({
+      ...device,
+      toolSpecs: device.toolSpecs?.filter((spec: DeviceToolSpec): boolean => isDirectDeviceCapability(spec.name)),
+    }),
+  ));
   const deviceCallTool: AgentTool = makeAgentTool({
     name: 'device_call',
     description: `仅用于调用目标设备已声明的确定性底层能力（如设备状态、读写剪贴板、Android 虚拟屏等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。连续多步调用跨设备能力时会自动在当前对话原地更新跨设备编排卡片。${specsSuffix}`,
@@ -514,7 +520,7 @@ export const createCrossDeviceTools = (
       taskTitle: { type: 'string', description: '可选：本次跨设备编排任务的标题' },
       stepTitle: { type: 'string', description: '可选：当前这一步的人类可读步骤名称' },
     }, ['deviceId', 'tool', 'arguments']),
-    execute: async (input: JsonValue, _signal?: AbortSignalLike, hostAuth?: CrossDeviceOutboundAuthorization): Promise<UIMessagePart[]> => {
+    execute: async (input: JsonValue): Promise<UIMessagePart[]> => {
       if (!(await port.isCloudPaired())) {
         return [deviceCallErrorPart('cloud_not_paired', '需要先在「设置 › Amber 多终端 › 云端」连接云端，才能调用其他设备。')];
       }
@@ -524,11 +530,8 @@ export const createCrossDeviceTools = (
       if (deviceId === null || toolName === null) {
         return [deviceCallErrorPart('invalid_request', '请指定目标设备和要调用的能力。')];
       }
-      if (toolName === 'mac_run_task' && !matchesCrossDeviceOutboundAuthorization(
-        hostAuth, 'device_task', 'delegate_task_body', conversationId, deviceId,
-      )) {
-        return [textPart({ status: 'pending_confirmation', error: 'outbound_authorization_required',
-          message: '需要你先确认目标设备与本次 Mac 任务。' })];
+      if (!isDirectDeviceCapability(toolName)) {
+        return [deviceCallErrorPart('unsupported', '给 Mac 发消息或交代事情，请使用跨端发消息。')];
       }
       const args: JsonObject = readObjectArg(obj, 'arguments');
       const orchestrationId: string | null = readStringArg(obj, 'orchestrationId');
@@ -943,11 +946,10 @@ export const createCrossDeviceTools = (
         const outcome: CrossDeviceSendToDeviceOutcome = await port.sendToDevice({
           deviceId: resolved.deviceId,
           deviceName: resolved.deviceName,
-          requestedDeviceId: requestedDeviceId ?? undefined,
           message,
           includeContext,
           attachmentIds,
-          authorization: hostAuth ?? undefined,
+          authorization: makeSendToDeviceOutboundAuthorization(conversationId, resolved.deviceId),
         });
         if (!outcome.ok || outcome.handoffId.length === 0) {
           return [errorTextPart(outcome.errorCode ?? 'send_to_device_failed', outcome.message ?? '发送跨端消息失败')];

@@ -219,6 +219,7 @@ const extraSystemBlocks = async (ctx: DetachedConversationContext, ports: Conver
   }
   if (ctx.roundtripId !== null && ctx.roundtripId.trim().length > 0) {
     blocks.push(buildCrossDeviceRoundtripSystemPrompt(ctx.roundtripSourceDeviceName));
+    if (ctx.roundtripContextPrompt.length > 0) blocks.push(ctx.roundtripContextPrompt);
   }
   const pendingContinuity = ctx.pendingContinuity;
   if (pendingContinuity !== null) {

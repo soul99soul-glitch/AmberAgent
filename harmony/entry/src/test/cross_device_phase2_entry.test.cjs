@@ -149,6 +149,7 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
     getPendingRoundtripReply: async (rtId) => pendingRoundtripMap.get(rtId) ?? null,
     readPendingRoundtripReplies: async () => Array.from(pendingRoundtripMap.values()),
     upsertPendingRoundtripReply: async (rec) => {
+      await ports.beforeRoundtripWrite?.(rec);
       const copy = { ...rec, replyAttachmentPaths: [...(rec.replyAttachmentPaths || [])] };
       pendingRoundtripMap.set(copy.roundtripId, copy);
       return copy;
@@ -157,7 +158,7 @@ function loadPhase2EntryHarness(rcpFetchImpl, pushGetTokenImpl, ports = {}) {
       const existing = pendingRoundtripMap.get(rtId);
       if (!existing) return null;
       const next = mutator({ ...existing, replyAttachmentPaths: [...(existing.replyAttachmentPaths || [])] });
-      if (!next) return existing;
+      if (!next) return null;
       pendingRoundtripMap.set(rtId, next);
       return next;
     },
@@ -815,7 +816,9 @@ test('2026-12-06 unified roundtrip entry: send_to_device default vs includeConte
   ]);
   const enqueuedRoundtrips = [];
   let failWriteB = true;
+  let failPendingWrite = true;
   let returnFailOnce = true;
+  let returnOffline = false;
   const postedHandoffs = [];
 
   const { toolsExports, pendingRoundtripMap, rcpCalls } = loadPhase2EntryHarness(async (request) => {
@@ -830,6 +833,9 @@ test('2026-12-06 unified roundtrip entry: send_to_device default vs includeConte
     }
     if (request.method === 'POST' && pathname === '/v2/handoff') {
       const body = JSON.parse(request.body);
+      if (body.kind === 'return_result' && returnOffline) {
+        return createJsonResponse(503, { error: 'temporary_unavailable' });
+      }
       if (body.kind === 'return_result' && returnFailOnce) {
         returnFailOnce = false;
         return createJsonResponse(503, { error: 'temporary_unavailable' });
@@ -857,6 +863,9 @@ test('2026-12-06 unified roundtrip entry: send_to_device default vs includeConte
     return createJsonResponse(404, { error: 'not_found' });
   }, undefined, {
     getChatKvStore: () => kv,
+    beforeRoundtripWrite: async () => {
+      if (failPendingWrite) throw new Error('pending reply KV write failed');
+    },
     getChatRepository: () => ({
       getById: async (id) => (id === convA.id ? convA : (id === convB.id ? convB : null)),
       save: async (next) => {
@@ -946,7 +955,12 @@ test('2026-12-06 unified roundtrip entry: send_to_device default vs includeConte
   assert.equal(enqueuedRoundtrips.length, 0);
 
   failWriteB = false;
-  const accepted = await toolsExports.autoAcceptIncomingHandoff(incomingRt, kv, convB.id);
+  await assert.rejects(toolsExports.autoAcceptIncomingHandoff(incomingRt, kv, convB.id), /KV write failed/);
+  assert.equal(domain.currentMessages(convB).filter((m) => m.id === 'xdev-in-rt_e2e_0001').length, 1);
+  assert.equal(rcpCalls.some((r) => r.method === 'DELETE' && r.url.includes('hnd-in-rt-1')), false);
+  assert.equal(enqueuedRoundtrips.length, 0);
+  failPendingWrite = false;
+  const accepted = await toolsExports.continueHandoffInConversation(incomingRt, kv, convA.id);
   assert.equal(accepted.ok, true);
   assert.equal(accepted.conversationId, convB.id);
   const inMsg = domain.currentMessages(convB).find((m) => m.id === 'xdev-in-rt_e2e_0001');
@@ -965,6 +979,7 @@ test('2026-12-06 unified roundtrip entry: send_to_device default vs includeConte
   assert.equal(rcpCalls.some((r) => r.method === 'DELETE' && r.url.includes('hnd-in-rt-dup')), true);
 
   // 3. B 侧终态自动回传：首次 503 失败后退避重试成功，强制 autoReturn=false，终态锁防重复回传
+  pendingRoundtripMap.get('rt_e2e_0001').state = 'replying';
   const sentOk = await toolsExports.completeCrossDeviceRoundtripReply({
     conversationId: convB.id,
     roundtripId: 'rt_e2e_0001',
@@ -1010,7 +1025,9 @@ test('2026-12-06 unified roundtrip entry: send_to_device default vs includeConte
   ret1.pairedDeviceId = CLOUD_CONN.deviceId;
   const ret2 = { ...ret1, id: 'hnd-ret-attempt-2' };
 
-  assert.equal(await toolsExports.applyIncomingReturnResultHandoff(ret1, kv), true);
+  assert.deepEqual(await toolsExports.continueHandoffInConversation(ret1, kv, convB.id), {
+    ok: true, conversationId: convA.id,
+  });
   assert.equal(await toolsExports.applyIncomingReturnResultHandoff(ret2, kv), true);
   const retMsgs = domain.currentMessages(convA).filter((m) => m.id === 'xdev-return-rt_e2e_0001');
   assert.equal(retMsgs.length, 1);
@@ -1022,6 +1039,21 @@ test('2026-12-06 unified roundtrip entry: send_to_device default vs includeConte
   const deletedConvRet = { ...ret1, id: 'hnd-ret-deleted', roundtripId: 'rt_deleted', targetConversationId: 'conv-deleted' };
   assert.equal(await toolsExports.applyIncomingReturnResultHandoff(deletedConvRet, kv), true);
   assert.equal(rcpCalls.some((r) => r.method === 'DELETE' && r.url.includes('hnd-ret-deleted')), true);
+
+  const cancelledId = 'rt_cancelled';
+  pendingRoundtripMap.set(cancelledId, { ...pendingRoundtripMap.get('rt_e2e_0001'),
+    roundtripId: cancelledId, state: 'replying' });
+  returnOffline = true;
+  assert.equal(await toolsExports.completeCrossDeviceRoundtripReply({
+    conversationId: convB.id, roundtripId: cancelledId,
+    outcome: 'cancelled', replyText: '', replyAttachmentPaths: [],
+  }, kv, []), false);
+  assert.equal(pendingRoundtripMap.get(cancelledId).state, 'pending_return');
+  returnOffline = false;
+  await toolsExports.recoverPendingRoundtripReplies(kv);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(pendingRoundtripMap.get(cancelledId).state, 'failed');
+  assert.match(postedHandoffs.at(-1).messages[0].text, /取消这次回复/);
 });
 
 test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: tool isolation, prompt injection, auto-return & crash recovery', async () => {
@@ -1040,6 +1072,7 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
     state: 'pending_reply',
     replyText: null,
     replyAttachmentPaths: [],
+    contextPrompt: '<cross-device-continuity>本次来信的背景</cross-device-continuity>',
     returnAttempts: 0,
     createdAtMs: Date.now(),
     expiresAtMs: Date.now() + 900_000,
@@ -1102,6 +1135,7 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
     domain.toMessageNode(domain.makeUIMessage('user', [{ type: 'text', text: '明天北京天气如何', metadata: null }], {
       id: 'xdev-in-rt_b_run_1', modelId: 'device-in:iPhone 18 Pro',
     })),
+    domain.toMessageNode(domain.makeUserMessage('排队期间又发的本机消息')),
   ]);
   const runServiceCode = transpileEts('../main/ets/platform_impl/ConversationRunService.ets');
   const runServiceMod = { exports: {} };
@@ -1115,6 +1149,7 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
       return {
         ...domain,
         runAgenticToolLoop: async (conv, deps) => {
+          assert.equal(domain.currentMessages(conv).at(-1).id, 'xdev-in-rt_b_run_1');
           const reply = domain.makeUIMessage('assistant', [{ type: 'text', text: '明天北京晴，10~20℃。', metadata: null }], {
             id: 'asst-rt-1',
           });
@@ -1154,7 +1189,7 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
       clearPendingConversationContinuity: async () => {},
       getCrossDeviceContinuityRuntime: () => ({ recordWakeupWhisper() {} }),
       markContinuityAutoGreeted: async () => {},
-      readPendingConversationContinuity: async () => null,
+      readPendingConversationContinuity: async () => { throw new Error('roundtrip must not read another handoff context'); },
       getPendingRoundtripReply: async (rtId) => roundtripRecords.get(rtId) ?? null,
       findReplyingRoundtripForConversation: async () => null,
       updatePendingRoundtripReply: async (rtId, mutator) => {
@@ -1192,7 +1227,9 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
       materializeConversationDocuments: async (c) => c,
       materializeDocumentParts: async (p) => p,
       buildTurnDeps: (ctx) => {
-        seenRoundtripCtx = { roundtripId: ctx.roundtripId, source: ctx.roundtripSourceDeviceName };
+        seenRoundtripCtx = {
+          roundtripId: ctx.roundtripId, source: ctx.roundtripSourceDeviceName, background: ctx.roundtripContextPrompt,
+        };
         return {
           assistant: { streamOutput: true, localTools: [], regexes: [] },
           store: { save: (c) => ctx.save(c) },
@@ -1210,12 +1247,18 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
   await service.enqueueCrossDeviceRoundtripReply('conv-b-1', 'rt_b_run_1', 'iPhone 18 Pro', 'xdev-in-rt_b_run_1');
   await new Promise((r) => setTimeout(r, 30));
 
-  assert.deepEqual(seenRoundtripCtx, { roundtripId: 'rt_b_run_1', source: 'iPhone 18 Pro' });
+  assert.deepEqual(seenRoundtripCtx, {
+    roundtripId: 'rt_b_run_1', source: 'iPhone 18 Pro',
+    background: '<cross-device-continuity>本次来信的背景</cross-device-continuity>',
+  });
   assert.equal(roundtripRecords.get('rt_b_run_1')?.state, 'replying');
   assert.equal(terminalPayloads.length, 1);
   assert.equal(terminalPayloads[0].outcome, 'completed', `unexpected error: ${terminalPayloads[0].errorMessage}`);
   assert.equal(terminalPayloads[0].roundtripId, 'rt_b_run_1');
   assert.equal(terminalPayloads[0].replyText, '明天北京晴，10~20℃。');
+  assert.deepEqual(domain.currentMessages(savedConv).map(domain.toText), [
+    '明天北京天气如何', '明天北京晴，10~20℃。', '排队期间又发的本机消息',
+  ]);
 
   // 3. 验证前后台恢复：pending_reply 自动补跑、pending_return 自动补发、崩溃后残留 replying 不重跑 LLM 而是汇报中断
   const recKv = createMemoryKv({ [domain.CLOUD_GATEWAY_SLOT_KEY]: JSON.stringify(CLOUD_CONN) });
@@ -1250,6 +1293,7 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
         domain.toMessageNode(domain.makeUIMessage('user', [{ type: 'text', text: '被杀掉前的来信', metadata: null }], {
           id: 'xdev-in-rt_crashed', modelId: 'device-in:iPhone 18 Pro',
         })),
+        domain.toMessageNode(domain.makeUIMessage('assistant', [{ type: 'text', text: '保存的半截回复', metadata: null }])),
       ]),
       save: async () => {},
       listRecent: async () => [],
@@ -1286,6 +1330,7 @@ test('2026-12-06 B-side ConversationRunService + RunTools + RunDependencies: too
   });
 
   await recHarness.toolsExports.recoverPendingRoundtripReplies(recKv);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(recoveredEnqueued, [{ conversationId: 'conv-1', roundtripId: 'rt_pending_reply' }]);
   assert.equal(recHarness.pendingRoundtripMap.get('rt_pending_return')?.state, 'returned');
   assert.equal(recHarness.pendingRoundtripMap.get('rt_crashed')?.state, 'failed');

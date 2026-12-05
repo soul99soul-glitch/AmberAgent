@@ -309,6 +309,7 @@ async function serviceFixture(initialIds = ['A', 'B'], options = {}) {
     './ConversationBrowserGuard.ets': { releaseConversationBrowserRun: () => {} },
     './NativePluginJsTransport.ets': { cancelNativePluginJsConversation: () => {} },
     './CrossDeviceContinuityRuntime.ets': {
+      findReplyingRoundtripForConversation: async () => null,
       readPendingConversationContinuity: async id => options.continuities?.get(id) ?? null,
       markContinuityAutoGreeted: async (id, continuityId) => {
         const active = options.continuities?.get(id);

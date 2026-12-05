@@ -208,7 +208,7 @@ test('§3 unified 6 tools + relay aliases match frozen names, params, outputs & 
   assert.equal(devices[0]['platform'], 'macos');
   assert.equal(devices[0]['online'], true);
   assert.equal(devices[0]['lastActiveAt'], 1_700_000_000_000);
-  assert.deepEqual(devices[0]['capabilities'], ['mac_run_task', 'screen.snapshot']);
+  assert.deepEqual(devices[0]['capabilities'], ['screen.snapshot']);
 
   // 2. device_call + risk policy
   const callTool: AgentTool = findTool(tools, 'device_call');
@@ -544,8 +544,8 @@ test('§2.4 inbox normalization, L2 biometric vs L3 local-only approval, and 404
   assert.equal((list404[0] as { text: string }).text, '[]');
 
   const call404 = await findTool(tools404, 'device_call').execute({
-    deviceId: 'dev-mac-1', tool: 'mac_run_task', arguments: {},
-  }, undefined, { action: 'device_task', scope: 'delegate_task_body', conversationId: 'c1', target: 'dev-mac-1' });
+    deviceId: 'dev-mac-1', tool: 'device_status', arguments: {},
+  });
   const parsedCall404 = JSON.parse((call404[0] as { text: string }).text) as Record<string, unknown>;
   assert.equal(parsedCall404['status'], 'failed');
   assert.equal((parsedCall404['error'] as Record<string, unknown>)['code'], 'unsupported');
