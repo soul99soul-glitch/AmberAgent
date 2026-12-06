@@ -35,11 +35,11 @@ import { getChatKvStore, getChatRepository, getConversationRunService } from '..
 import type {
   CloudConfigViewDto, CloudConfigViewModelDto, CloudConfigCredentialsPatch,
   ProviderSetting, ProviderSettingOpenAIVariant, ProviderSettingClaude,
-  DeviceToolConsentState, DeviceCapabilitiesSnapshot,
+  DeviceToolConsentState, DeviceCapabilitiesSnapshot, DevicePresenceState,
   AmberRelayCreateRequest, AmberRelayItemMeta, AmberRelayItemDetail, AmberRelayListResponse,
   RemoteGatewaySlot, ActiveDialogueHost, DualSlotGatewayConfig,
   PendingApprovalItem, ConversationHandoffItem,
-  CrossDeviceActivityItem, CrossDeviceApiSupportState, CrossDeviceCallReceipt,
+  CrossDeviceActivityItem, CrossDeviceApiSupportState, CrossDeviceCallReceipt, CrossDeviceSseEnvelope,
   Conversation,
 } from '@amber/chat-domain';
 import {
@@ -49,6 +49,7 @@ import {
   makeUserHandoffOutboundAuthorization, isCrossDeviceEndpointUnsupportedStatus,
   buildRecentCrossDeviceActivities, deviceSupportsScreenPeek, deviceSupportsSendFile, deviceSupportsHandoff,
   humanCapabilityLabel, humanPlatformLabel, findOnlineCloudMacDevice, evaluateMacMigrationStatus,
+  resolveDevicePresenceState, devicePresenceLabel, sortOnlineDevicesByPresence,
   type MacMigrationStatus,
 } from '@amber/chat-domain';
 import {
@@ -74,6 +75,7 @@ import {
   syncAllCrossDeviceState,
   requestRemoteScreenPeek,
   sendFileWithLanFallback,
+  getCachedOnlineDevices,
   setCachedOnlineDevices,
   applyRenamedOnlineDevice,
   localHarmonyDeviceName,
@@ -218,10 +220,27 @@ struct SettingMacGatewayPage {
   private pendingRenameDevice: DeviceCapabilitiesSnapshot | null = null;
   private suppressRowClickUntilMs: number = 0;
   private activityRefreshing: boolean = false;
+  private unsubscribeSse: (() => void) | null = null;
 
   aboutToAppear(): void {
     this.disposed = false;
     this.pageVisible = true;
+    if (this.unsubscribeSse !== null) {
+      this.unsubscribeSse();
+      this.unsubscribeSse = null;
+    }
+    this.unsubscribeSse = getCrossDeviceSseRuntime().subscribe(async (envelope: CrossDeviceSseEnvelope): Promise<void> => {
+      if (this.disposed || this.cloudConnection === null || envelope.type !== 'device.presence') return;
+      const latest: DeviceCapabilitiesSnapshot[] = sortOnlineDevicesByPresence(getCachedOnlineDevices());
+      if (latest.length === 0) return;
+      this.onlineDevices = latest;
+      if (this.selectedDevice !== null) {
+        const matched: DeviceCapabilitiesSnapshot | undefined = latest.find(
+          (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === this.selectedDevice?.deviceId,
+        );
+        if (matched !== undefined) this.selectedDevice = matched;
+      }
+    });
     const kv = getChatKvStore();
     Promise.all([loadDualSlotGateways(kv), loadDeviceToolConsent(kv), loadDeviceContextReportEnabled(kv)])
       .then((res: [DualSlotGatewayConfig, DeviceToolConsentState, boolean]): void => {
@@ -268,6 +287,10 @@ struct SettingMacGatewayPage {
   aboutToDisappear(): void {
     this.pageVisible = false;
     this.disposed = true;
+    if (this.unsubscribeSse !== null) {
+      this.unsubscribeSse();
+      this.unsubscribeSse = null;
+    }
     this.syncVisibility();
   }
 
@@ -666,7 +689,9 @@ struct SettingMacGatewayPage {
     const epoch: number = ++this.onlineDevicesEpoch;
     this.onlineDevicesLoading = true;
     try {
-      const list: DeviceCapabilitiesSnapshot[] = await MacGatewayClient.of(conn).getDeviceCapabilities();
+      const list: DeviceCapabilitiesSnapshot[] = sortOnlineDevicesByPresence(
+        await MacGatewayClient.of(conn).getDeviceCapabilities(),
+      );
       if (!this.disposed && this.cloudConnection === conn && this.onlineDevicesEpoch === epoch) {
         this.onlineDevices = list;
         setCachedOnlineDevices(list, conn);
@@ -806,20 +831,21 @@ struct SettingMacGatewayPage {
       const macDevices: DeviceCapabilitiesSnapshot[] = this.onlineDevices.filter(
         (d: DeviceCapabilitiesSnapshot): boolean => d.platform === 'macos',
       );
-      if (macDevices.length > 0) return macDevices;
+      if (macDevices.length > 0) return sortOnlineDevicesByPresence(macDevices);
       if (this.macConnection !== null) {
         return [{
           deviceId: this.macConnection.gatewayId,
           deviceName: this.macConnection.name || 'Mac',
           platform: 'macos',
           online: this.macReachable > 0,
+          pushReachable: false,
           lastSeenAtMs: this.macStatus?.health !== undefined ? this.macStatus.health.sampledAt * 1000 : undefined,
           tools: [],
         }];
       }
       return [];
     }
-    return this.onlineDevices;
+    return sortOnlineDevicesByPresence(this.onlineDevices);
   }
 
   private openDeviceSheet(dev: DeviceCapabilitiesSnapshot): void {
@@ -1372,6 +1398,17 @@ struct SettingMacGatewayPage {
     return WARNING_FG;
   }
 
+  private deviceStatusColor(dev: DeviceCapabilitiesSnapshot | null | undefined): string {
+    const state: DevicePresenceState = resolveDevicePresenceState(dev);
+    if (state === 'online') return SUCCESS_FG;
+    if (state === 'standby') return WARNING_FG;
+    return INK3;
+  }
+
+  private deviceStatusLabel(dev: DeviceCapabilitiesSnapshot | null | undefined): string {
+    return devicePresenceLabel(dev);
+  }
+
   private deduplicatedCapabilityLabels(tools: string[]): string[] {
     const seen: Set<string> = new Set<string>();
     const out: string[] = [];
@@ -1661,9 +1698,9 @@ struct SettingMacGatewayPage {
               Row({ space: 5 }) {
                 Column()
                   .width(6).height(6).borderRadius(999)
-                  .backgroundColor(dev.online === false ? INK3 : SUCCESS_FG)
-                Text(dev.online === false ? '离线' : '在线')
-                  .fontSize(12).fontFamily(FONT_SANS).fontColor(dev.online === false ? INK3 : SUCCESS_FG)
+                  .backgroundColor(this.deviceStatusColor(dev))
+                Text(this.deviceStatusLabel(dev))
+                  .fontSize(12).fontFamily(FONT_SANS).fontColor(this.deviceStatusColor(dev))
                 if (dev.lastSeenAtMs !== undefined && dev.lastSeenAtMs > 0) {
                   Text(`· ${relativeTime(dev.lastSeenAtMs / 1000)}`)
                     .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
@@ -1699,7 +1736,8 @@ struct SettingMacGatewayPage {
           }
         }
         .width('100%')
-      }, (dev: DeviceCapabilitiesSnapshot): string => `${dev.deviceId}-${dev.deviceName}-${dev.online}-${dev.lastSeenAtMs}-${dev.tools.join(',')}`)
+      }, (dev: DeviceCapabilitiesSnapshot, idx: number): string =>
+        `${idx}-${dev.deviceId}-${dev.deviceName}-${resolveDevicePresenceState(dev)}-${dev.pushReachable === true}-${dev.lastSeenAtMs ?? 0}-${dev.tools.join(',')}`)
     }
   }
 
@@ -2175,8 +2213,8 @@ struct SettingMacGatewayPage {
               Row({ space: 5 }) {
                 Column()
                   .width(6).height(6).borderRadius(999)
-                  .backgroundColor(this.selectedDevice?.online === false ? INK3 : SUCCESS_FG)
-                Text(`${humanPlatformLabel(this.selectedDevice?.platform ?? '')} · ${this.selectedDevice?.online === false ? '离线' : '在线'}`)
+                  .backgroundColor(this.deviceStatusColor(this.selectedDevice))
+                Text(`${humanPlatformLabel(this.selectedDevice?.platform ?? '')} · ${this.deviceStatusLabel(this.selectedDevice)}`)
                   .fontSize(12).fontFamily(FONT_SANS).fontColor(INK3)
               }
               .alignItems(VerticalAlign.Center)

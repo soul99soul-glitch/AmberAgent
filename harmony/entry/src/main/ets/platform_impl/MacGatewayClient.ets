@@ -46,6 +46,7 @@ import type {
   DeviceCallPollItem,
   DeviceCallResultPayload,
   DeviceCapabilitiesSnapshot,
+  DevicePresenceState,
   CloudDialogueReplyRefInput,
   CloudDialogueReactionRequest,
   CloudDialogueReactionResult,
@@ -136,6 +137,7 @@ import {
   sameGatewaySlotPairing,
   normalizeDeviceCallPollItems,
   normalizeDeviceCapabilitiesSnapshots,
+  sortOnlineDevicesByPresence,
   DEVICE_TOOL_DEFAULT_POLL_WAIT_SECONDS,
   DEVICE_TOOL_MAX_POLL_WAIT_SECONDS,
   buildProactiveRestraintPatch, normalizeProactiveSummary,
@@ -204,6 +206,7 @@ export type {
   DeviceCallPollItem,
   DeviceCallResultPayload,
   DeviceCapabilitiesSnapshot,
+  DevicePresenceState,
   CloudDialogueReplyRefInput,
   CloudDialogueReactionRequest,
   CloudDialogueReactionResult,
@@ -1174,7 +1177,7 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     const text: string = await this.send('GET', '/v2/devices/capabilities', undefined);
     if (text.trim().length === 0) return [];
     const parsed: Partial<DeviceCapabilitiesSnapshot>[] = this.parseJson<Partial<DeviceCapabilitiesSnapshot>[]>(text);
-    return normalizeDeviceCapabilitiesSnapshots(parsed);
+    return sortOnlineDevicesByPresence(normalizeDeviceCapabilitiesSnapshots(parsed));
   }
 
   async renameDevice(deviceId: string, name: string): Promise<DeviceRenameResult> {

@@ -195,12 +195,15 @@ export interface DeviceCallResultPayload {
   durationMs: number;
 }
 
+export type DevicePresenceState = 'online' | 'standby' | 'offline';
+
 export interface DeviceCapabilitiesSnapshot {
   deviceId: string;
   deviceName: string;
   platform: string;
   appVersion?: string;
   online?: boolean;
+  pushReachable?: boolean;
   lastSeenAtMs?: number;
   tools: string[];
   consent?: Record<string, boolean>;
@@ -293,6 +296,7 @@ export const normalizeDeviceCapabilitiesSnapshot = (
     deviceId,
     deviceName,
     platform,
+    pushReachable: raw.pushReachable === true,
     tools,
   };
   if (typeof raw.appVersion === 'string' && raw.appVersion.trim().length > 0) {
@@ -401,6 +405,61 @@ export const normalizeDeviceCapabilitiesSnapshots = (
     if (snap !== null) out.push(snap);
   }
   return out;
+};
+
+export const resolveDevicePresenceState = (
+  dev: DeviceCapabilitiesSnapshot | null | undefined,
+): DevicePresenceState => {
+  if (dev === null || dev === undefined) return 'offline';
+  if (dev.online !== false) return 'online';
+  return dev.pushReachable === true ? 'standby' : 'offline';
+};
+
+export const devicePresenceLabel = (
+  dev: DeviceCapabilitiesSnapshot | null | undefined,
+): string => {
+  const state: DevicePresenceState = resolveDevicePresenceState(dev);
+  if (state === 'online') return '在线';
+  if (state === 'standby') return '待机 · 推送可达';
+  return '离线';
+};
+
+const devicePresenceRank = (state: DevicePresenceState): number => {
+  if (state === 'online') return 0;
+  if (state === 'standby') return 1;
+  return 2;
+};
+
+export const sortOnlineDevicesByPresence = (
+  devices: ReadonlyArray<DeviceCapabilitiesSnapshot>,
+): DeviceCapabilitiesSnapshot[] => {
+  return devices.slice().sort((a: DeviceCapabilitiesSnapshot, b: DeviceCapabilitiesSnapshot): number => {
+    const rankDiff: number = devicePresenceRank(resolveDevicePresenceState(a))
+      - devicePresenceRank(resolveDevicePresenceState(b));
+    if (rankDiff !== 0) return rankDiff;
+    const aTime: number = a.lastSeenAtMs ?? 0;
+    const bTime: number = b.lastSeenAtMs ?? 0;
+    return bTime - aTime;
+  });
+};
+
+export const upsertOnlineDevicePresence = (
+  devices: ReadonlyArray<DeviceCapabilitiesSnapshot>,
+  snapshot: DeviceCapabilitiesSnapshot,
+): DeviceCapabilitiesSnapshot[] => {
+  const next: DeviceCapabilitiesSnapshot[] = [];
+  let replaced: boolean = false;
+  for (let i: number = 0; i < devices.length; i++) {
+    const existing: DeviceCapabilitiesSnapshot = devices[i];
+    if (existing.deviceId === snapshot.deviceId) {
+      next.push(snapshot);
+      replaced = true;
+    } else {
+      next.push(existing);
+    }
+  }
+  if (!replaced) next.push(snapshot);
+  return sortOnlineDevicesByPresence(next);
 };
 
 // Count the serialized string so escaping quotes and controls cannot exceed the wire budget.

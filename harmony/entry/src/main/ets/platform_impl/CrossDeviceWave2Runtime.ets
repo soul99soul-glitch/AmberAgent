@@ -71,6 +71,8 @@ import {
   isCrossDeviceEndpointUnsupportedStatus,
   newId,
   registerCrossDeviceNameResolver,
+  sortOnlineDevicesByPresence,
+  upsertOnlineDevicePresence,
   ScreenRelayTracker,
 } from '@amber/chat-domain';
 import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
@@ -132,7 +134,7 @@ export const getCachedPairedDevices = (connection: MacGatewayConnection): Device
     : [];
 
 export const setCachedOnlineDevices = (devices: DeviceCapabilitiesSnapshot[], connection: MacGatewayConnection): void => {
-  cachedOnlineDevices = devices.slice();
+  cachedOnlineDevices = sortOnlineDevicesByPresence(devices);
   onlineDevicesPairing = connection;
 };
 
@@ -143,19 +145,7 @@ export const updateCachedOnlineDevicePresence = (
     setCachedOnlineDevices([snapshot], connection);
     return;
   }
-  const next: DeviceCapabilitiesSnapshot[] = [];
-  let replaced: boolean = false;
-  for (let i: number = 0; i < cachedOnlineDevices.length; i++) {
-    const existing: DeviceCapabilitiesSnapshot = cachedOnlineDevices[i];
-    if (existing.deviceId === snapshot.deviceId) {
-      next.push(snapshot);
-      replaced = true;
-    } else {
-      next.push(existing);
-    }
-  }
-  if (!replaced) next.push(snapshot);
-  cachedOnlineDevices = next;
+  cachedOnlineDevices = upsertOnlineDevicePresence(cachedOnlineDevices, snapshot);
 };
 
 export const refreshCachedOnlineDevices = async (kv?: KeyValueStore): Promise<DeviceCapabilitiesSnapshot[]> => {
@@ -183,6 +173,7 @@ const cloneDeviceSnapshotWithName = (
     deviceId: existing.deviceId,
     deviceName: nextName,
     platform: existing.platform,
+    pushReachable: existing.pushReachable === true,
     tools: existing.tools.slice(),
   };
   if (existing.appVersion !== undefined) copy.appVersion = existing.appVersion;
@@ -201,13 +192,13 @@ export const applyRenamedOnlineDevice = (
 ): DeviceCapabilitiesSnapshot[] => {
   const cleanId: string = deviceId.trim();
   const cleanName: string = nextName.trim();
-  if (cleanId.length === 0 || cleanName.length === 0) return devices.slice();
+  if (cleanId.length === 0 || cleanName.length === 0) return sortOnlineDevicesByPresence(devices);
   const out: DeviceCapabilitiesSnapshot[] = [];
   for (let i: number = 0; i < devices.length; i++) {
     const item: DeviceCapabilitiesSnapshot = devices[i];
     out.push(item.deviceId === cleanId ? cloneDeviceSnapshotWithName(item, cleanName) : item);
   }
-  return out;
+  return sortOnlineDevicesByPresence(out);
 };
 
 export interface RenameOnlineDeviceOutcome {

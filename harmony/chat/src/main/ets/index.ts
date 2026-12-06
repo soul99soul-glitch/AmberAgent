@@ -1904,12 +1904,13 @@ export {
   requiredConsentForDeviceTool, isDeviceToolConsentGranted,
   buildDeviceCapabilitiesRequest, normalizeDeviceCallPollItem, normalizeDeviceCallPollItems,
   normalizeDeviceCapabilitiesSnapshot, normalizeDeviceCapabilitiesSnapshots,
+  resolveDevicePresenceState, devicePresenceLabel, sortOnlineDevicesByPresence, upsertOnlineDevicePresence,
   formatOnlineDeviceToolSpecsForPrompt,
   clampDeviceToolResult, DeviceToolMailboxRunner,
 } from './chat/device_tool_mailbox.ts';
 export type {
   DeviceToolConsentKey, DeviceToolCallStatus, DeviceToolConsentState,
-  DeviceToolSpec, DeviceLanAccelInfo,
+  DeviceToolSpec, DeviceLanAccelInfo, DevicePresenceState,
   DeviceCapabilitiesRegisterRequest, DeviceCallPollItem, DeviceCallResultPayload,
   DeviceCapabilitiesSnapshot, DeviceToolExecutionOutcome, DeviceToolExecutorPort,
   DeviceToolMailboxTransport, DeviceToolMailboxRunnerOptions,
