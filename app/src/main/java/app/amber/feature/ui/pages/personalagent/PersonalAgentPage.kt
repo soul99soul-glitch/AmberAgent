@@ -554,6 +554,8 @@ fun PersonalAgentPage(
                 readingWidthDp = headerState.readingWidthDp,
                 conversationOffsetXPx = headerState.conversationOffsetXPx,
                 trailingEndInsetPx = headerState.trailingEndInsetPx,
+                personaRuntimeState = headerState.personaRuntimeState,
+                medallionOccluded = headerState.medallionOccluded,
             )
         }
     }

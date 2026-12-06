@@ -41,6 +41,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -88,6 +89,7 @@ import app.amber.ai.core.ReasoningLevel
 import app.amber.ai.provider.Model
 import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.ModelType
+import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.feature.macgateway.CloudDialogueAttachmentUploader
@@ -97,7 +99,9 @@ import app.amber.feature.macgateway.MacGatewayException
 import app.amber.feature.macgateway.PreparedCloudDialoguePayload
 import app.amber.feature.macgateway.MacGatewayRepository
 import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.prompts.resolvePersonaAvatarRuntimeState
 import app.amber.feature.runtime.AgentToolActivityStore
+import app.amber.feature.runtime.ToolActivityStatus
 import app.amber.feature.ui.components.ai.AgentSoulSheet
 import app.amber.feature.ui.components.ai.ModelMenuReasoningFooter
 import app.amber.feature.ui.components.ai.ModelPickerSheet
@@ -273,6 +277,26 @@ internal fun ChatPageScaffold(
     )
     val sandboxTimeline = sandboxProjection.timeline
     val scopedLiveSandboxActivity = sandboxProjection.scopedLiveActivity
+    val activeConversationToolCueFlow = remember(vm.conversation, conversation.id) {
+        val conversationId = conversation.id
+        vm.conversation
+            .map { conv ->
+                if (conv.id != conversationId) return@map null
+                val tools = conv.messageNodes.lastOrNull()?.currentMessage?.parts.orEmpty()
+                    .asReversed()
+                    .filterIsInstance<UIMessagePart.Tool>()
+                val activeTool = tools.firstOrNull { !it.isExecuted && it.isPending }
+                    ?: tools.firstOrNull {
+                        !it.isExecuted && (it.approvalState == ToolApprovalState.Auto ||
+                            it.approvalState == ToolApprovalState.Approved)
+                    }
+                activeTool?.let { it.toolName to it.isPending }
+            }
+            .distinctUntilChanged()
+    }
+    val activeConversationToolCue by key(conversation.id) {
+        activeConversationToolCueFlow.collectAsStateWithLifecycle(initialValue = null)
+    }
     val latestSandboxIndex = sandboxTimeline.lastIndex
     val currentSandboxIndex = selectedSandboxIndex
         ?.takeIf { latestSandboxIndex >= 0 }
@@ -1780,6 +1804,41 @@ internal fun ChatPageScaffold(
                     .fillMaxSize()
                     .amberTraceMeasure("Amber ChatPage measure")
             }
+            val liveSandboxTool = scopedLiveSandboxActivity?.takeIf {
+                it.status == ToolActivityStatus.RUNNING || it.status == ToolActivityStatus.WAITING_FOR_PERMISSION
+            }
+            // Persisted unfinished tool parts can outlive a stopped run. Only approvals stay live.
+            val messageTool = activeConversationToolCue?.takeIf { (_, pending) ->
+                pending || loadingJob?.isActive == true
+            }
+            val liveToolName = liveSandboxTool?.toolName
+                ?: messageTool?.first
+            val liveToolStatus = liveSandboxTool?.status ?: messageTool?.let { (_, pending) ->
+                if (pending) ToolActivityStatus.WAITING_FOR_PERMISSION else ToolActivityStatus.RUNNING
+            }
+            val livePersonaRuntimeState = resolvePersonaAvatarRuntimeState(
+                generating = loadingJob != null,
+                activeToolName = liveToolName,
+                activeToolStatus = liveToolStatus,
+                isHandoffActive = wave2OverlayBusy || handoffDevicePickerChoices != null,
+                needsInput = messageTool?.second == true || outcomeUnknown.isNotEmpty() || crossDeviceApprovals.isNotEmpty(),
+            )
+            val stageHeroOccluded = modeOverlayOpen ||
+                workspaceSheetOpen ||
+                stageState.drawerOpen ||
+                agentSoulSheetOpen ||
+                modelPickerOpen ||
+                shelfOpen ||
+                recapOpen ||
+                sandboxOverlayOpen ||
+                quickExportOpen ||
+                continuityPreviewCandidate != null ||
+                whisperPanelCandidate != null ||
+                (voiceCallState.phase.isActive &&
+                    voiceCallState.presentationMode == app.amber.feature.voice.VoiceCallPresentationMode.IMMERSIVE_ORB)
+            val topMedallionOccluded = stageHeroOccluded ||
+                (isWideStage && shellLayout.stageMode == app.amber.feature.ui.adaptive.StageMode.OVERLAY && stageState.isOpen)
+
             val renderConversationStage: @Composable (Modifier) -> Unit = { stageModifier ->
                 ChatImeStageLayout(
                     imeController = imeController,
@@ -1987,6 +2046,8 @@ internal fun ChatPageScaffold(
                                 onDynamicSlotDismiss = ::handleDynamicSlotDismiss,
                                 onExportConversation = onExportFallback,
                                 onNewTopic = onNewTopicFallback,
+                                personaRuntimeState = livePersonaRuntimeState,
+                                medallionOccluded = topMedallionOccluded,
                                 modifier = Modifier.align(Alignment.TopCenter),
                             )
                         }
@@ -2265,6 +2326,8 @@ internal fun ChatPageScaffold(
                     isLiveReady = stage.personaIsLiveReady,
                     generating = loadingJob != null,
                     activeSpecialistBot = stage.activeSpecialistBot,
+                    runtimeState = livePersonaRuntimeState,
+                    occluded = stageHeroOccluded,
                 )
             } else {
                 null
@@ -2470,6 +2533,8 @@ internal fun ChatPageScaffold(
                             readingWidthDp = 0,
                             conversationOffsetXPx = { 0f },
                             trailingEndInsetPx = { 0f },
+                            personaRuntimeState = livePersonaRuntimeState,
+                            medallionOccluded = topMedallionOccluded,
                             modifier = Modifier.align(Alignment.TopStart),
                         )
                         app.amber.feature.ui.pages.personalagent.PersonalAgentAmberSeamOverlay(
@@ -2565,6 +2630,8 @@ internal fun ChatPageScaffold(
                     readingWidthDp = shellLayout.readingWidthDp,
                     conversationOffsetXPx = { animatedOffsetXPxState.value },
                     trailingEndInsetPx = { animatedTrailingEndInsetPxState.value },
+                    personaRuntimeState = livePersonaRuntimeState,
+                    medallionOccluded = topMedallionOccluded,
                     modifier = Modifier.align(Alignment.TopStart),
                 )
 
@@ -2940,6 +3007,10 @@ private fun PersonalAgentTopChromeOverlay(
     readingWidthDp: Int = 0,
     conversationOffsetXPx: () -> Float = { 0f },
     trailingEndInsetPx: () -> Float = { 0f },
+    personaRuntimeState: app.amber.feature.prompts.PersonaAvatarRuntimeState =
+        if (generating) app.amber.feature.prompts.PersonaAvatarRuntimeState.WORKING
+        else app.amber.feature.prompts.PersonaAvatarRuntimeState.IDLE,
+    medallionOccluded: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val titleFlow = remember(conversationFlow) {
@@ -2969,6 +3040,8 @@ private fun PersonalAgentTopChromeOverlay(
                 readingWidthDp = readingWidthDp,
                 conversationOffsetXPx = conversationOffsetXPx,
                 trailingEndInsetPx = trailingEndInsetPx,
+                personaRuntimeState = personaRuntimeState,
+                medallionOccluded = medallionOccluded,
             ),
         )
     }

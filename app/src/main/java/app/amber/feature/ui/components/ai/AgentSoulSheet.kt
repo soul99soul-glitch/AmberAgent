@@ -2,6 +2,7 @@ package app.amber.feature.ui.components.ai
 
 import android.content.ActivityNotFoundException
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -81,12 +82,17 @@ import app.amber.feature.prompts.AgentPersonaAvatarStore
 import app.amber.feature.prompts.AgentSoulSnapshot
 import app.amber.feature.prompts.AgentSoulState
 import app.amber.feature.prompts.AgentSoulStore
+import app.amber.feature.prompts.PersonaAvatarAsset
+import app.amber.feature.prompts.PersonaAvatarRuntimeState
+import app.amber.feature.prompts.PersonaAvatarSlot
+import app.amber.feature.prompts.PersonaAvatarStatePack
 import app.amber.feature.ui.components.ds.AmberFeedback
 import app.amber.feature.ui.pages.personalagent.AmberPersonaMedallion
 import app.amber.feature.ui.theme.LocalAmberTokens
 import app.amber.feature.ui.theme.LocalAmberType
 import com.composables.icons.lucide.Image
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.X
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -178,7 +184,7 @@ fun AgentSoulSheet(
     val soulState by agentSoulStore.state.collectAsStateWithLifecycle()
     val conflictBackup by agentSoulStore.conflictBackup.collectAsStateWithLifecycle()
     val avatarStore: AgentPersonaAvatarStore = koinInject()
-    val avatar by avatarStore.avatar.collectAsStateWithLifecycle()
+    val avatarPack by avatarStore.statePack.collectAsStateWithLifecycle()
     val tokens = LocalAmberTokens.current
     val type = LocalAmberType.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -188,14 +194,20 @@ fun AgentSoulSheet(
     var draftUserAddressing by rememberSaveable { mutableStateOf<String?>(null) }
     var draftTagline by rememberSaveable { mutableStateOf<String?>(null) }
     var draftSoul by rememberSaveable { mutableStateOf<String?>(null) }
-    var draftAvatar by remember { mutableStateOf<ByteArray?>(null) }
-    var avatarEdited by remember { mutableStateOf(false) }
-    var pickingPhoto by remember { mutableStateOf(false) }
-    var pendingPhoto by remember { mutableStateOf<Uri?>(null) }
+    var previewSlot by remember { mutableStateOf(PersonaAvatarSlot.IDLE) }
+    var idlePreviewTick by remember { mutableIntStateOf(0) }
+    var pickingSlot by rememberSaveable { mutableStateOf<PersonaAvatarSlot?>(null) }
+    var pendingImport by remember { mutableStateOf<Pair<PersonaAvatarSlot, Uri>?>(null) }
     var photoMessage by remember { mutableIntStateOf(0) }
     var saving by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val shownAvatar = if (editing && avatarEdited) draftAvatar else avatar
+
+    val previewRuntimeState = when (previewSlot) {
+        PersonaAvatarSlot.IDLE -> PersonaAvatarRuntimeState.IDLE
+        PersonaAvatarSlot.WORKING -> PersonaAvatarRuntimeState.WORKING
+        PersonaAvatarSlot.HANDOFF -> PersonaAvatarRuntimeState.HANDOFF
+        PersonaAvatarSlot.SEARCHING -> PersonaAvatarRuntimeState.SEARCHING
+    }
 
     fun beginEditing() {
         if (editing) return
@@ -207,26 +219,57 @@ fun AgentSoulSheet(
     }
 
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        pickingPhoto = false
-        pendingPhoto = uri
+        val slot = pickingSlot
+        pickingSlot = null
+        if (uri != null && slot != null) {
+            pendingImport = slot to uri
+        }
+    }
+    val contentFallbackPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val slot = pickingSlot
+        pickingSlot = null
+        if (uri != null && slot != null) {
+            pendingImport = slot to uri
+        }
     }
 
-    LaunchedEffect(pendingPhoto) {
-        val uri = pendingPhoto ?: return@LaunchedEffect
+    fun launchSlotPicker(slot: PersonaAvatarSlot) {
+        if (saving || pickingSlot != null || pendingImport != null) return
+        photoMessage = 0
+        pickingSlot = slot
+        try {
+            photoPicker.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+            )
+        } catch (_: ActivityNotFoundException) {
+            try {
+                contentFallbackPicker.launch("image/*")
+            } catch (_: ActivityNotFoundException) {
+                pickingSlot = null
+                photoMessage = R.string.agent_persona_avatar_import_error
+            }
+        }
+    }
+
+    LaunchedEffect(pendingImport) {
+        val request = pendingImport ?: return@LaunchedEffect
+        val (slot, uri) = request
         photoMessage = 0
         try {
-            val image = avatarStore.importPhoto(uri)
-            if (pendingPhoto == uri) {
-                beginEditing()
-                draftAvatar = image
-                avatarEdited = true
+            val imported = avatarStore.importSlotMedia(uri)
+            avatarStore.saveSlot(slot, imported)
+            if (pendingImport == request) {
+                previewSlot = slot
+                if (slot == PersonaAvatarSlot.IDLE) {
+                    idlePreviewTick += 1
+                }
             }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            if (pendingPhoto == uri) photoMessage = R.string.agent_persona_avatar_import_error
+            if (pendingImport == request) photoMessage = R.string.agent_persona_avatar_import_error
         }
-        if (pendingPhoto == uri) pendingPhoto = null
+        if (pendingImport == request) pendingImport = null
     }
 
     LaunchedEffect(Unit) {
@@ -251,10 +294,7 @@ fun AgentSoulSheet(
             if (!editing) return
             focusManager.clearFocus(force = true)
             keyboard?.hide()
-            pendingPhoto = null
             photoMessage = 0
-            draftAvatar = null
-            avatarEdited = false
             editing = false
         }
 
@@ -391,29 +431,26 @@ fun AgentSoulSheet(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(14.dp))
                                 .clickable(
-                                    enabled = !saving && !pickingPhoto && pendingPhoto == null,
+                                    enabled = !saving && pickingSlot == null && pendingImport == null,
                                     role = Role.Button,
                                 ) {
-                                    if (saving || pickingPhoto || pendingPhoto != null) return@clickable
-                                    photoMessage = 0
-                                    pickingPhoto = true
-                                    try {
-                                        photoPicker.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                                        )
-                                    } catch (_: ActivityNotFoundException) {
-                                        pickingPhoto = false
-                                        photoMessage = R.string.agent_persona_avatar_import_error
-                                    }
+                                    launchSlotPicker(previewSlot)
                                 }
                                 .semantics { contentDescription = changeAvatarLabel }
                                 .testTag("agent-soul-change-avatar"),
                             contentAlignment = Alignment.Center,
                         ) {
-                            AmberPersonaMedallion(diameter = 46.dp, avatar = shownAvatar)
+                            AmberPersonaMedallion(
+                                diameter = 50.dp,
+                                generating = previewRuntimeState.isLoopingState,
+                                avatar = null,
+                                runtimeState = previewRuntimeState,
+                                avatarPack = avatarPack,
+                                idlePreviewTriggerKey = idlePreviewTick,
+                            )
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
@@ -483,7 +520,7 @@ fun AgentSoulSheet(
                         }
                     }
 
-                    val statusMessage = if (pendingPhoto != null) {
+                    val statusMessage = if (pendingImport != null) {
                         R.string.agent_persona_avatar_importing
                     } else {
                         photoMessage
@@ -517,14 +554,15 @@ fun AgentSoulSheet(
                                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    if (shownAvatar != null) {
+                                    if (avatarPack.hasAnyCustomAvatar) {
                                         TextButton(
                                             onClick = {
-                                                draftAvatar = null
-                                                avatarEdited = true
-                                                photoMessage = 0
+                                                scope.launch {
+                                                    runCatching { avatarStore.clearAllSlots() }
+                                                        .onFailure { photoMessage = R.string.agent_persona_avatar_save_error }
+                                                }
                                             },
-                                            enabled = editing && !saving && !pickingPhoto && pendingPhoto == null,
+                                            enabled = editing && !saving && pickingSlot == null && pendingImport == null,
                                             modifier = Modifier.testTag("agent-soul-reset-avatar"),
                                         ) {
                                             Text(stringResource(R.string.agent_persona_avatar_restore))
@@ -602,30 +640,24 @@ fun AgentSoulSheet(
                                         }
                                         TextButton(
                                             onClick = {
-                                                if (!editing || saving || pendingPhoto != null) return@TextButton
+                                                if (!editing || saving || pendingImport != null) return@TextButton
                                                 saving = true
                                                 scope.launch {
                                                     try {
-                                                        if (avatarEdited) avatarStore.save(draftAvatar)
-                                                    } catch (error: CancellationException) {
-                                                        throw error
-                                                    } catch (_: Exception) {
-                                                        photoMessage = R.string.agent_persona_avatar_save_error
-                                                        return@launch
+                                                        agentSoulStore.update(
+                                                            displayName = draftName,
+                                                            tagline = draftTagline,
+                                                            soulMarkdown = draftSoul,
+                                                            userAddressing = draftUserAddressing,
+                                                            source = AgentSoulStore.SOURCE_ANDROID_UI,
+                                                        )
                                                     } finally {
                                                         saving = false
                                                     }
-                                                    agentSoulStore.update(
-                                                        displayName = draftName,
-                                                        tagline = draftTagline,
-                                                        soulMarkdown = draftSoul,
-                                                        userAddressing = draftUserAddressing,
-                                                        source = AgentSoulStore.SOURCE_ANDROID_UI,
-                                                    )
                                                     closeEditor()
                                                 }
                                             },
-                                            enabled = editing && !saving && pendingPhoto == null,
+                                            enabled = editing && !saving && pendingImport == null,
                                             modifier = Modifier.testTag("agent-soul-save-button"),
                                         ) {
                                             Text(
@@ -674,6 +706,32 @@ fun AgentSoulSheet(
                         ),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    // 4-Slot User-Imported Dynamic Avatar Card (Local-only, Muse idle cadence)
+                    PersonaAvatarSlotsCard(
+                        avatarPack = avatarPack,
+                        selectedSlot = previewSlot,
+                        busy = saving || pickingSlot != null || pendingImport != null,
+                        onSelectPreview = { slot ->
+                            previewSlot = slot
+                            if (slot == PersonaAvatarSlot.IDLE) {
+                                idlePreviewTick += 1
+                            }
+                        },
+                        onImportSlot = ::launchSlotPicker,
+                        onClearSlot = { slot ->
+                            scope.launch {
+                                runCatching { avatarStore.clearSlot(slot) }
+                                    .onFailure { photoMessage = R.string.agent_persona_avatar_save_error }
+                            }
+                        },
+                        onClearAll = {
+                            scope.launch {
+                                runCatching { avatarStore.clearAllSlots() }
+                                    .onFailure { photoMessage = R.string.agent_persona_avatar_save_error }
+                            }
+                        },
+                    )
+
                     // Conversational Self-Shaping Guidance Banner
                     Box(
                         modifier = Modifier
@@ -852,5 +910,232 @@ private fun PersonaSourcePill(state: AgentSoulState) {
             color = tokens.ink2,
             maxLines = 1,
         )
+    }
+}
+
+private data class PersonaSlotDescriptor(
+    val slot: PersonaAvatarSlot,
+    val title: String,
+    val hint: String,
+    val runtimeState: PersonaAvatarRuntimeState,
+)
+
+private val PersonaSlotDescriptors = listOf(
+    PersonaSlotDescriptor(
+        slot = PersonaAvatarSlot.IDLE,
+        title = "待机小动作",
+        hint = "静置每 6–12 秒轻动一次",
+        runtimeState = PersonaAvatarRuntimeState.IDLE,
+    ),
+    PersonaSlotDescriptor(
+        slot = PersonaAvatarSlot.WORKING,
+        title = "执行任务",
+        hint = "思考、生成、调用工具时循环",
+        runtimeState = PersonaAvatarRuntimeState.WORKING,
+    ),
+    PersonaSlotDescriptor(
+        slot = PersonaAvatarSlot.HANDOFF,
+        title = "跨端接力",
+        hint = "接力、委派或远程看屏时循环",
+        runtimeState = PersonaAvatarRuntimeState.HANDOFF,
+    ),
+    PersonaSlotDescriptor(
+        slot = PersonaAvatarSlot.SEARCHING,
+        title = "搜索寻物",
+        hint = "联网、检索记忆或文件时循环",
+        runtimeState = PersonaAvatarRuntimeState.SEARCHING,
+    ),
+)
+
+@Composable
+private fun PersonaAvatarSlotsCard(
+    avatarPack: PersonaAvatarStatePack,
+    selectedSlot: PersonaAvatarSlot,
+    busy: Boolean,
+    onSelectPreview: (PersonaAvatarSlot) -> Unit,
+    onImportSlot: (PersonaAvatarSlot) -> Unit,
+    onClearSlot: (PersonaAvatarSlot) -> Unit,
+    onClearAll: () -> Unit,
+) {
+    val tokens = LocalAmberTokens.current
+    val type = LocalAmberType.current
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("agent-soul-dynamic-avatar-card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = tokens.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        border = BorderStroke(1.dp, tokens.line),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "动态头像",
+                        style = type.body.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.ink,
+                    )
+                    Text(
+                        text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            "支持 GIF / 动图 WebP / 静图，仅存本机，点状态行可实时预览"
+                        } else {
+                            "支持 GIF / 静图，仅存本机，点状态行可实时预览"
+                        },
+                        style = type.meta,
+                        color = tokens.ink3,
+                    )
+                }
+                if (avatarPack.hasAnyCustomAvatar) {
+                    TextButton(
+                        onClick = onClearAll,
+                        enabled = !busy,
+                        modifier = Modifier.testTag("agent-soul-clear-all-slots"),
+                    ) {
+                        Text(
+                            text = "恢复默认",
+                            style = type.secondary.copy(color = tokens.ink2, fontWeight = FontWeight.Medium),
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PersonaSlotDescriptors.forEach { descriptor ->
+                    val asset: PersonaAvatarAsset? = avatarPack.assetForSlot(descriptor.slot)
+                    val isLegacyIdle = descriptor.slot == PersonaAvatarSlot.IDLE &&
+                        asset == null &&
+                        avatarPack.legacyStaticBytes != null
+                    val hasSlotMedia = asset != null || isLegacyIdle
+                    val selected = selectedSlot == descriptor.slot
+                    val slotStatusText = when {
+                        asset != null && asset.isAnimated -> "已导入动图 · ${descriptor.hint}"
+                        asset != null || isLegacyIdle -> "已导入静图 · ${descriptor.hint}"
+                        descriptor.slot == PersonaAvatarSlot.IDLE -> "默认狐狸 · ${descriptor.hint}"
+                        else -> "未配置（自动回退）· ${descriptor.hint}"
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (selected) tokens.accent.copy(alpha = 0.08f) else tokens.surface2.copy(alpha = 0.65f),
+                            )
+                            .border(
+                                width = if (selected) 1.dp else 0.75.dp,
+                                color = if (selected) tokens.accent.copy(alpha = 0.42f) else tokens.line,
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            .clickable(role = Role.Button) {
+                                onSelectPreview(descriptor.slot)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("agent-soul-slot-${descriptor.slot.key}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        // Static frame-0 thumbnail in list so only the top Hero medallion runs the active decoder.
+                        AmberPersonaMedallion(
+                            diameter = 36.dp,
+                            generating = false,
+                            avatar = if (isLegacyIdle) avatarPack.legacyStaticBytes else null,
+                            animated = false,
+                            runtimeState = descriptor.runtimeState,
+                            avatarPack = PersonaAvatarStatePack(
+                                assets = asset?.let { mapOf(descriptor.slot to it) }.orEmpty(),
+                                legacyStaticBytes = if (isLegacyIdle) avatarPack.legacyStaticBytes else null,
+                            ),
+                        )
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = descriptor.title,
+                                style = type.body.copy(
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = tokens.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = slotStatusText,
+                                style = type.meta,
+                                color = tokens.ink3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (hasSlotMedia) tokens.surface else tokens.accent.copy(alpha = 0.14f),
+                                )
+                                .border(
+                                    width = 0.75.dp,
+                                    color = if (hasSlotMedia) tokens.line else tokens.accent.copy(alpha = 0.30f),
+                                    shape = CircleShape,
+                                )
+                                .clickable(enabled = !busy, role = Role.Button) {
+                                    onImportSlot(descriptor.slot)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("agent-soul-slot-import-${descriptor.slot.key}"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (hasSlotMedia) "替换" else "导入",
+                                style = type.meta.copy(
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (hasSlotMedia) tokens.ink2 else tokens.accentLabel,
+                                ),
+                                maxLines = 1,
+                            )
+                        }
+
+                        if (hasSlotMedia) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(tokens.surface)
+                                    .border(0.75.dp, tokens.line, CircleShape)
+                                    .clickable(enabled = !busy, role = Role.Button) {
+                                        onClearSlot(descriptor.slot)
+                                    }
+                                    .semantics { contentDescription = "清除${descriptor.title}头像" }
+                                    .testTag("agent-soul-slot-clear-${descriptor.slot.key}"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Lucide.X,
+                                    contentDescription = null,
+                                    tint = tokens.ink3,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

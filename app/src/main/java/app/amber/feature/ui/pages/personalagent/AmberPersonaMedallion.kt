@@ -1,6 +1,7 @@
 package app.amber.feature.ui.pages.personalagent
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -48,6 +49,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.amber.feature.prompts.AgentPersonaAvatarStore
+import app.amber.feature.prompts.MuseIdleAnimationSchedule
+import app.amber.feature.prompts.PersonaAvatarAsset
+import app.amber.feature.prompts.PersonaAvatarRuntimeState
+import app.amber.feature.prompts.PersonaAvatarStatePack
 import app.amber.feature.ui.theme.LocalAmberTokens
 import coil3.compose.AsyncImage
 import org.koin.compose.koinInject
@@ -74,66 +79,145 @@ internal fun decodeCachedPersonaAvatar(bytes: ByteArray?): ImageBitmap? {
 }
 
 @Composable
-private fun savedPersonaAvatar(): ByteArray? {
+private fun savedPersonaAvatarPack(): PersonaAvatarStatePack {
     val store: AgentPersonaAvatarStore = koinInject()
-    return store.avatar.collectAsStateWithLifecycle().value
+    return store.statePack.collectAsStateWithLifecycle().value
+}
+
+private sealed interface MedallionAvatarRenderTarget {
+    data class StateAsset(val asset: PersonaAvatarAsset) : MedallionAvatarRenderTarget
+
+    data class StaticBytes(val bytes: ByteArray) : MedallionAvatarRenderTarget {
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is StaticBytes && bytes.contentEquals(other.bytes))
+        override fun hashCode(): Int = bytes.contentHashCode()
+    }
+
+    data object BuiltInFox : MedallionAvatarRenderTarget
 }
 
 /**
  * Warm editorial circular persona medallion aligned with iOS `AmberAgentPersonaMedallionView`
  * and HarmonyOS `AmberPersonaMedallion`.
  *
- * Displays a custom Soul portrait if provided, otherwise draws the built-in warm editorial
- * Amber Fox mascot on Canvas with a subtle breathing halo while generating.
+ * - Keeps the built-in warm editorial Amber Fox mascot 100% unchanged by default.
+ * - When the user imports custom state GIF/WebP/static avatars into [AgentPersonaAvatarStore],
+ *   resolves the matching slot for [runtimeState] with fallback chain, ~150ms crossfade,
+ *   Muse-style idle cadence (6–12s rest on frame 0), and on-demand single-state decoding.
  */
 @Composable
 fun AmberPersonaMedallion(
     diameter: Dp = 64.dp,
     generating: Boolean = false,
-    avatar: ByteArray? = savedPersonaAvatar(),
+    avatar: ByteArray? = null,
     modifier: Modifier = Modifier,
     interactionSource: InteractionSource? = null,
     animated: Boolean = true,
+    runtimeState: PersonaAvatarRuntimeState = if (generating) PersonaAvatarRuntimeState.WORKING else PersonaAvatarRuntimeState.IDLE,
+    occluded: Boolean = false,
+    avatarPack: PersonaAvatarStatePack? = savedPersonaAvatarPack(),
+    idlePreviewTriggerKey: Int = 0,
 ) {
     val tokens = LocalAmberTokens.current
     val accent = tokens.accent
+    val hasStateAvatars = avatarPack?.assets?.isNotEmpty() == true
+    val statusAccent = if (hasStateAvatars && runtimeState == PersonaAvatarRuntimeState.BLOCKED) {
+        Color(0xFFE5484D)
+    } else {
+        accent
+    }
+    val showStatusRing = generating || (hasStateAvatars && runtimeState != PersonaAvatarRuntimeState.IDLE)
     val ringColor = if (tokens.isDark) tokens.floatingOutline else Color.White.copy(alpha = 0.9f)
-    val decodedAvatar = remember(avatar) { decodeCachedPersonaAvatar(avatar) }
-    var loaded by remember(avatar, decodedAvatar) { mutableStateOf(decodedAvatar != null) }
 
-    val shouldAnimate = animated && (generating || decodedAvatar == null)
+    val resolvedAsset = remember(avatarPack, runtimeState) {
+        avatarPack?.resolveAsset(runtimeState)
+    }
+    val legacyAvatar = avatar?.takeIf { it.isNotEmpty() }
+        ?: avatarPack?.legacyStaticBytes?.takeIf { it.isNotEmpty() }
+    val renderTarget: MedallionAvatarRenderTarget = remember(resolvedAsset, legacyAvatar) {
+        when {
+            resolvedAsset != null -> MedallionAvatarRenderTarget.StateAsset(resolvedAsset)
+            legacyAvatar != null -> MedallionAvatarRenderTarget.StaticBytes(legacyAvatar)
+            else -> MedallionAvatarRenderTarget.BuiltInFox
+        }
+    }
+    val consumedPreviewKey = remember { androidx.compose.runtime.mutableIntStateOf(0) }
+
+    val isBuiltInFox = renderTarget is MedallionAvatarRenderTarget.BuiltInFox
+    val shouldAnimateHaloOrFox = animated && !occluded && (showStatusRing || isBuiltInFox)
     val haloPulseState: State<Float>?
     val idleTiltState: State<Float>?
-    if (shouldAnimate) {
+    if (shouldAnimateHaloOrFox) {
         val infiniteTransition = rememberInfiniteTransition(label = "personaMedallion")
         haloPulseState = infiniteTransition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = if (generating) 1300 else 3200, easing = FastOutSlowInEasing),
+                animation = tween(durationMillis = if (showStatusRing) 1300 else 3200, easing = FastOutSlowInEasing),
                 repeatMode = RepeatMode.Reverse,
             ),
             label = "personaHaloPulse",
         )
-        idleTiltState = infiniteTransition.animateFloat(
-            initialValue = if (generating) -3.2f else -1.1f,
-            targetValue = if (generating) 3.2f else 1.1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = if (generating) 1400 else 4200, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "personaTilt",
-        )
+        idleTiltState = if (isBuiltInFox) {
+            infiniteTransition.animateFloat(
+                initialValue = if (generating) -3.2f else -1.1f,
+                targetValue = if (generating) 3.2f else 1.1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = if (generating) 1400 else 4200, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "personaTilt",
+            )
+        } else {
+            null
+        }
     } else {
         haloPulseState = null
         idleTiltState = null
     }
 
+    val drawFox: @Composable () -> Unit = {
+        AmberFoxCanvas(
+            accent = accent,
+            cream = if (tokens.isDark) Color(0xFFF5F0E8) else Color(0xFFFBF9F5),
+            ink = if (tokens.isDark) Color(0xFF14110E) else tokens.ink,
+            tintGlow = accent.copy(alpha = if (generating) 0.18f else 0.10f),
+            headTiltDegreesProvider = { idleTiltState?.value ?: 0f },
+            headBobFractionProvider = {
+                val pulse = haloPulseState?.value ?: 0.5f
+                if (generating) (pulse - 0.5f) * 0.028f else (pulse - 0.5f) * 0.01f
+            },
+            modifier = Modifier.fillMaxSize().padding(diameter * 0.035f),
+        )
+    }
+    val drawStaticAvatar: @Composable (ByteArray) -> Unit = { bytes ->
+        val decodedAvatar = remember(bytes) { decodeCachedPersonaAvatar(bytes) }
+        if (decodedAvatar != null) {
+            Image(
+                bitmap = decodedAvatar,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            var loaded by remember(bytes) { mutableStateOf(false) }
+            if (!loaded) drawFox()
+            AsyncImage(
+                model = bytes,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                onSuccess = { loaded = true },
+                onError = { loaded = false },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+
     Box(
-        modifier = modifier.size(diameter + if (generating) 8.dp else 0.dp),
+        modifier = modifier.size(diameter + if (showStatusRing) 8.dp else 0.dp),
         contentAlignment = Alignment.Center,
     ) {
-        if (generating) {
+        if (showStatusRing) {
             Box(
                 modifier = Modifier
                     .size(diameter + 8.dp)
@@ -145,8 +229,8 @@ fun AmberPersonaMedallion(
                         alpha = 0.20f + 0.24f * pulse
                     }
                     .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.16f))
-                    .border(1.25.dp, accent.copy(alpha = 0.48f), CircleShape),
+                    .background(statusAccent.copy(alpha = 0.16f))
+                    .border(1.25.dp, statusAccent.copy(alpha = 0.48f), CircleShape),
             )
         }
 
@@ -181,7 +265,7 @@ fun AmberPersonaMedallion(
                 )
                 .border(
                     width = 1.5.dp,
-                    color = if (generating) accent.copy(alpha = 0.55f) else ringColor,
+                    color = if (showStatusRing) statusAccent.copy(alpha = 0.55f) else ringColor,
                     shape = CircleShape,
                 )
                 .border(
@@ -191,37 +275,38 @@ fun AmberPersonaMedallion(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            if (decodedAvatar != null) {
-                Image(
-                    bitmap = decodedAvatar,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                if (!loaded) {
-                    AmberFoxCanvas(
-                        accent = accent,
-                        cream = if (tokens.isDark) Color(0xFFF5F0E8) else Color(0xFFFBF9F5),
-                        ink = if (tokens.isDark) Color(0xFF14110E) else tokens.ink,
-                        tintGlow = accent.copy(alpha = if (generating) 0.18f else 0.10f),
-                        headTiltDegreesProvider = { idleTiltState?.value ?: 0f },
-                        headBobFractionProvider = {
-                            val pulse = haloPulseState?.value ?: 0.5f
-                            if (generating) (pulse - 0.5f) * 0.028f else (pulse - 0.5f) * 0.01f
-                        },
-                        modifier = Modifier.fillMaxSize().padding(diameter * 0.035f),
-                    )
-                }
-                if (avatar != null) {
-                    AsyncImage(
-                        model = avatar,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        onSuccess = { loaded = true },
-                        onError = { loaded = false },
-                        modifier = Modifier.fillMaxSize(),
-                    )
+            Crossfade(
+                targetState = renderTarget,
+                animationSpec = tween(
+                    durationMillis = MuseIdleAnimationSchedule.STATE_CROSSFADE_MS,
+                    easing = FastOutSlowInEasing,
+                ),
+                label = "personaAvatarCrossfade",
+            ) { target ->
+                when (target) {
+                    is MedallionAvatarRenderTarget.StateAsset -> {
+                        PersonaSlotMediaView(
+                            asset = target.asset,
+                            diameter = diameter,
+                            loopContinuously = runtimeState.isLoopingState,
+                            animated = animated,
+                            occluded = occluded || target != renderTarget,
+                            idlePreviewTriggerKey = idlePreviewTriggerKey,
+                            consumeIdlePreview = { request ->
+                                if (request == 0 || request == consumedPreviewKey.intValue) {
+                                    false
+                                } else {
+                                    consumedPreviewKey.intValue = request
+                                    true
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            if (legacyAvatar != null) drawStaticAvatar(legacyAvatar) else drawFox()
+                        }
+                    }
+                    is MedallionAvatarRenderTarget.StaticBytes -> drawStaticAvatar(target.bytes)
+                    MedallionAvatarRenderTarget.BuiltInFox -> drawFox()
                 }
             }
             if (interactionSource != null) {

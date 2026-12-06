@@ -78,6 +78,10 @@ data class PersonalAgentTopBarState(
     val readingWidthDp: Int = 0,
     val conversationOffsetXPx: () -> Float = { 0f },
     val trailingEndInsetPx: () -> Float = { 0f },
+    val personaRuntimeState: app.amber.feature.prompts.PersonaAvatarRuntimeState =
+        if (generating) app.amber.feature.prompts.PersonaAvatarRuntimeState.WORKING
+        else app.amber.feature.prompts.PersonaAvatarRuntimeState.IDLE,
+    val medallionOccluded: Boolean = false,
 )
 
 @Immutable
