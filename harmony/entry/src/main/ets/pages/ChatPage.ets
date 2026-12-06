@@ -217,12 +217,12 @@ import {
   hydrateMainConversationId, hydrateSpecialistBotStore, setMainConversationId, syncCachedMainSoulState,
 } from '../platform_impl/SpecialistBotRuntime.ets';
 import {
-  consecutiveTurnToolFailures, projectEpisodeLedger, PersonaMoodStabilizer,
+  consecutiveTurnToolFailures, projectEpisodeLedger, PersonaMoodStabilizer, resolvePersonaAvatarActivity,
   applyToolOutcomeResolutionToConversation,
   buildTaskInboxProjection, buildNotesWallProjection,
   cloudTodoExternalId, localTodoExternalId, macTodoExternalId, subAgentTodoExternalId,
   sanitizeNoteBody, stripNoteMarkdownSyntax,
-  type AmberPersonaMood, type ToolOutcomeResolution,
+  type AmberPersonaMood, type PersonaAvatarActivityKind, type ToolOutcomeResolution,
   type PersonalTodoItem, type NotesWallEntry, type ExternalTaskProjectionInput,
   type TaskInboxProjection,
 } from '@amber/chat-domain';
@@ -465,7 +465,7 @@ struct ChatPage {
   private crossDeviceRefreshInFlight: boolean = false;
   private crossDevicePollEpoch: number = 0;
   private crossDeviceRefreshOnResume: boolean = false;
-  private handoffBusy: boolean = false;
+  @State private handoffBusy: boolean = false;
   private acceptingHandoffPreview: boolean = false;
   private unsubSseEvents: (() => void) | null = null;
   private unsubSseState: (() => void) | null = null;
@@ -3093,14 +3093,16 @@ struct ChatPage {
 
   private hasOverlaySheetOpen(): boolean {
     return !this.pageVisible || this.embodimentSheetOpen || this.botEditorOpen
-      || this.turnStepsSheetOpen || this.voiceCallSheetOpen
+      || this.turnStepsSheetOpen || this.voiceCallSheetOpen || this.handoffSheetOpen
       || this.presentation.recapOpen
-      || this.modelContext.modelMenuOpen || this.modelContext.compactSummaryOpen
+      || this.modelContext.modelMenuOpen || this.modelContext.compactSummaryOpen || this.cloudDialogue.cloudModelMenuOpen
       || this.drawer.drawerOpen
       || this.messageActions.workspacePanelOpen
       || this.messageActions.exportSheetOpen || this.messageActions.copySheetOpen || this.messageActions.actionsSheetOpen
       || this.artifacts.artifactShelfOpen || this.artifacts.documentPreviewOpen || this.artifacts.artifactDiffOpen
-      || this.runDetails.denyDialogOpen || this.runDetails.councilSheetOpen || this.runDetails.subAgentSheetOpen;
+      || this.runDetails.denyDialogOpen || this.runDetails.councilSheetOpen || this.runDetails.subAgentSheetOpen
+      || this.runDetails.webmountSheetOpen || this.runDetails.toolPreviewSheetOpen
+      || (this.shellLayout().stageMode === 'sheet' && this.runDetails.sandboxSheetOpen);
   }
 
   private resetTopBarMood(): void {
@@ -3135,6 +3137,38 @@ struct ChatPage {
       }
     }
     this.timeline.jumpToBottom();
+  }
+
+  private activeRunningToolNameForPersona(): string {
+    const _v: number = this.runDetails.snapshotVersion;
+    const live = this.runDetails.liveActivity;
+    if (_v >= 0 && live !== null && live.status === 'running' && live.toolName.trim().length > 0) {
+      return live.toolName.trim();
+    }
+    const tail: UIMessage[] = this.presentation.regenTail !== null
+      ? [this.presentation.regenTail]
+      : this.presentation.streamingTail;
+    for (let i: number = tail.length - 1; i >= 0; i--) {
+      const parts: UIMessagePart[] = tail[i].parts;
+      for (let j: number = parts.length - 1; j >= 0; j--) {
+        const part: UIMessagePart = parts[j];
+        if (part.type === 'tool' && part.output.length === 0 && part.toolName.trim().length > 0) {
+          return part.toolName.trim();
+        }
+      }
+    }
+    return '';
+  }
+
+  private resolveCurrentPersonaActivity(): PersonaAvatarActivityKind {
+    const activeToolName: string = this.activeRunningToolNameForPersona();
+    const crossDeviceActive: boolean = this.handoffBusy || this.busyCrossDeviceCardId.length > 0;
+    return resolvePersonaAvatarActivity({
+      mood: this.topBarMood,
+      sending: this.hasCurrentTurnActivity(),
+      activeToolName,
+      crossDeviceActive,
+    });
   }
 
   private syncTopBarMood(): void {
@@ -4121,6 +4155,7 @@ struct ChatPage {
             titleInput: this.presentation.titleInput,
             sending: this.hasCurrentTurnActivity(),
             mood: this.topBarMood,
+            personaActivity: this.resolveCurrentPersonaActivity(),
             sheetOpen: this.hasOverlaySheetOpen(),
             recapLoading: this.presentation.recapState.loading,
             activityLabel: this.cloudDialogue.isActiveMode() ? this.cloudDialogue.activeProgressText : '',
@@ -4181,6 +4216,7 @@ struct ChatPage {
             activeSpecialistBot: this.activeSpecialistBot(),
             sending: this.hasCurrentTurnActivity(),
             mood: this.topBarMood,
+            personaActivity: this.resolveCurrentPersonaActivity(),
             personaStatusText: this.personaStageStatusText(),
             personaIsLocal: this.cloudDialogue.activeExecutionTarget() === 'local',
             modalOverlayOpen: this.hasOverlaySheetOpen(),

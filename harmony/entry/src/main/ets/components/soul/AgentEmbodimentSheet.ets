@@ -4,19 +4,23 @@
 // 形象编辑态支持：内置预设、相册静态选图、AI 生成单张、AI 生成 4×4 四态动画精灵图（带四态实时动态预览）
 
 import { common } from '@kit.AbilityKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import type {
   AgentSoulDraft, AgentSoulHistoryEntry, AgentSoulMutationResult, AgentSoulState, AmberPersonaMood,
   MemoryPortrait, MemoryPortraitBucketFilter, MemoryPortraitDimension,
-  MemoryPortraitItem, MemoryRecord, SpriteSheetLayoutSpec,
+  MemoryPortraitItem, MemoryRecord, PersonaAvatarActivityKind, PersonaAvatarSlotKey,
+  PersonaStateAvatarEntry, PersonaStateAvatarMap, SpriteSheetLayoutSpec,
 } from '@amber/chat-domain';
 import {
   DEFAULT_AGENT_SOUL_NAME, MAX_AGENT_SOUL_NAME_CHARS, MAX_AGENT_SOUL_TAGLINE_CHARS,
   MAX_AGENT_SOUL_USER_ADDRESSING_CHARS,
-  buildMemoryPortrait, computeIsAgentSoulDefault, detectPersonaSpriteSheetLayout,
-  normalizeAgentSoulDisplayName,
+  PERSONA_AVATAR_SLOT_KEYS,
+  buildMemoryPortrait, computeIsAgentSoulDefault, countConfiguredPersonaStateAvatars,
+  createEmptyPersonaStateAvatarMap, detectPersonaSpriteSheetLayout,
+  getPersonaStateAvatarEntry, hasAnyPersonaStateAvatar, normalizeAgentSoulDisplayName,
+  parsePersonaStateAvatarMap, serializePersonaStateAvatarMap, withPersonaStateAvatarEntry,
 } from '@amber/chat-domain';
 import {
   ACCENT, ACCENT_INK, BG, BODY2, ERROR, HOME_GLASS_SHADOW, INK, INK2, INK3, INK4, LINE, META,
@@ -25,12 +29,16 @@ import {
 import { AmberPersonaMedallion } from '../chat/AmberPersonaMedallion.ets';
 import {
   APP_STORAGE_SOUL_AVATAR_PRESET, APP_STORAGE_SOUL_AVATAR_URI, APP_STORAGE_SOUL_AVATAR_SPRITE,
-  APP_STORAGE_SOUL_REVISION,
+  APP_STORAGE_SOUL_STATE_AVATARS_JSON, APP_STORAGE_SOUL_REVISION,
   dismissAgentSoulConflictBackupFromUi, formatSoulConflictBannerText,
   loadAgentSoulAvatarPrefs, loadAgentSoulState, resetAgentSoulFromUi,
   restoreAgentSoulConflictBackupFromUi, restoreAgentSoulSnapshotFromUi, saveAgentSoulAvatarPrefs,
   syncAgentSoulFromCloud, updateAgentSoulFromUi,
 } from '../../platform_impl/AgentSoulSync.ets';
+import {
+  deleteManagedPersonaSlotFile,
+  importPersonaStateAvatarToSandbox,
+} from '../../platform_impl/PersonaAvatarFileStore.ets';
 import { generatePersonaImage, imageGenToolAvailable, type PersonaImageGenResult } from '../../platform_impl/ImageGenTool.ets';
 import { getMemoryLibraryOps } from '../../platform_impl/MemoryStore.ets';
 import { Icon } from '../ui/Icon.ets';
@@ -52,6 +60,50 @@ interface MoodPreviewOption {
   mood: AmberPersonaMood;
   label: string;
 }
+
+interface StateSlotDescriptor {
+  key: PersonaAvatarSlotKey;
+  title: string;
+  shortLabel: string;
+  hint: string;
+  iconName: string;
+  previewMood: AmberPersonaMood;
+}
+
+const STATE_SLOT_DESCRIPTORS: StateSlotDescriptor[] = [
+  {
+    key: 'idle',
+    title: '待机小动作',
+    shortLabel: '待机',
+    hint: '默认停在首帧，每 6–12 秒轻动一次',
+    iconName: 'spark',
+    previewMood: 'idle',
+  },
+  {
+    key: 'working',
+    title: '执行任务',
+    shortLabel: '执行',
+    hint: '思考、生成与常规工具执行时循环',
+    iconName: 'edit',
+    previewMood: 'running',
+  },
+  {
+    key: 'handoff',
+    title: '跨端接力',
+    shortLabel: '接力',
+    hint: '跨端接力/委派/传文件（未配回退执行态）',
+    iconName: 'share',
+    previewMood: 'running',
+  },
+  {
+    key: 'searching',
+    title: '搜索寻物',
+    shortLabel: '搜索',
+    hint: '联网/记忆/文件检索（未配回退执行态）',
+    iconName: 'search',
+    previewMood: 'running',
+  },
+];
 
 const AVATAR_PRESET_ROW_1: AvatarPresetOption[] = [
   { id: 'muse', label: '缪斯', iconName: 'spark' },
@@ -117,13 +169,17 @@ export struct AgentEmbodimentSheet {
   @StorageProp(APP_STORAGE_SOUL_AVATAR_PRESET) avatarPresetStore: string = 'muse';
   @StorageProp(APP_STORAGE_SOUL_AVATAR_URI) avatarUriStore: string = '';
   @StorageProp(APP_STORAGE_SOUL_AVATAR_SPRITE) avatarSpriteStore: boolean = false;
+  @StorageProp(APP_STORAGE_SOUL_STATE_AVATARS_JSON) stateAvatarsJsonStore: string = '';
 
   @State private activeTab: EmbodimentSheetTab = 'soul';
   @State private editingAvatar: boolean = false;
   @State private editingSoul: boolean = false;
   @State private showStylePrompt: boolean = false;
   @State private avatarPreviewMood: AmberPersonaMood = 'idle';
+  @State private avatarPreviewActivity: PersonaAvatarActivityKind = 'idle';
+  @State private avatarPreviewPlayNonce: number = 0;
   @State private pickingAvatar: boolean = false;
+  @State private importingSlot: string = '';
   @State private generatingAvatar: boolean = false;
   @State private generatingHint: string = '';
   @State private imageGenConfigured: boolean = false;
@@ -146,6 +202,10 @@ export struct AgentEmbodimentSheet {
   @State private draftPreset: string = 'muse';
   @State private draftAvatarUri: string = '';
   @State private draftAvatarSprite: boolean = false;
+  @State private draftStateAvatarsJson: string = '';
+  private avatarFilesDir: string = '';
+  private savingAvatarPrefs: boolean = false;
+  private pendingCleanupSlotUris: string[] = [];
   private loadedMarkdown: string = '';
 
   @State private tabIndicatorX: number = 0;
@@ -169,15 +229,19 @@ export struct AgentEmbodimentSheet {
 
   aboutToAppear(): void {
     this.mounted = true;
+    const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    this.avatarFilesDir = context.filesDir;
     this.draftPreset = this.avatarPresetStore;
     this.draftAvatarUri = this.avatarUriStore;
     this.draftAvatarSprite = this.avatarSpriteStore;
+    this.draftStateAvatarsJson = this.stateAvatarsJsonStore;
     this.hydrateSoul(true);
     loadAgentSoulAvatarPrefs().then((prefs): void => {
       if (!this.mounted || this.editingAvatar) return;
       this.draftPreset = prefs.preset;
       this.draftAvatarUri = prefs.customUri;
       this.draftAvatarSprite = prefs.spriteSheet;
+      this.draftStateAvatarsJson = serializePersonaStateAvatarMap(prefs.stateAvatars);
     }).catch((): void => {});
     imageGenToolAvailable().then((available: boolean): void => {
       if (this.mounted) this.imageGenConfigured = available;
@@ -189,6 +253,7 @@ export struct AgentEmbodimentSheet {
   aboutToDisappear(): void {
     this.mounted = false;
     this.generationToken++;
+    if (!this.savingAvatarPrefs) this.discardUnsavedSlotFiles();
   }
 
   onSoulStoreChanged(): void {
@@ -320,16 +385,174 @@ export struct AgentEmbodimentSheet {
     return '已保存为当前形象设定';
   }
 
+  private draftStateAvatarsMap(): PersonaStateAvatarMap {
+    return parsePersonaStateAvatarMap(this.draftStateAvatarsJson);
+  }
+
+  private collectSlotUris(map: PersonaStateAvatarMap): string[] {
+    const uris: string[] = [];
+    for (const key of PERSONA_AVATAR_SLOT_KEYS) {
+      const entry: PersonaStateAvatarEntry | null = getPersonaStateAvatarEntry(map, key);
+      if (entry !== null) uris.push(entry.uri);
+    }
+    return uris;
+  }
+
+  private queueOldUrisForCleanup(uris: string[]): void {
+    for (const uri of uris) {
+      if (uri.trim().length > 0 && this.pendingCleanupSlotUris.indexOf(uri) < 0) {
+        this.pendingCleanupSlotUris.push(uri);
+      }
+    }
+  }
+
+  private flushUnusedSlotCleanup(retainedMap: PersonaStateAvatarMap): void {
+    if (this.pendingCleanupSlotUris.length === 0) return;
+    const retained: string[] = this.collectSlotUris(retainedMap);
+    for (const uri of this.pendingCleanupSlotUris) {
+      if (retained.indexOf(uri) < 0) {
+        deleteManagedPersonaSlotFile(this.avatarFilesDir, uri);
+      }
+    }
+    this.pendingCleanupSlotUris = [];
+  }
+
+  private discardUnsavedSlotFiles(): void {
+    const stored: string = AppStorage.get<string>(APP_STORAGE_SOUL_STATE_AVATARS_JSON) ?? '';
+    this.flushUnusedSlotCleanup(parsePersonaStateAvatarMap(stored));
+  }
+
+  private selectStateSlotPreview(slot: PersonaAvatarSlotKey): void {
+    this.avatarPreviewActivity = slot;
+    this.avatarPreviewMood = slot === 'idle' ? 'idle' : 'running';
+    this.avatarPreviewPlayNonce += 1;
+  }
+
+  private pickStateSlotFromFiles(slot: PersonaAvatarSlotKey): void {
+    if (this.saving || this.importingSlot.length > 0 || this.pickingAvatar || this.generatingAvatar) return;
+    this.importingSlot = slot;
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+    options.maxSelectNumber = 1;
+    options.fileSuffixFilters = ['.gif', '.webp', '.png', '.jpg', '.jpeg'];
+    const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+    docPicker.select(options)
+      .then(async (uris: Array<string>): Promise<void> => {
+        if (!this.mounted || !this.editingAvatar || uris.length === 0) return;
+        await this.applyImportedSlotUri(slot, uris[0]);
+      })
+      .catch((): void => {
+        // 用户取消选择不视为错误
+      })
+      .finally((): void => {
+        if (this.mounted) this.importingSlot = '';
+      });
+  }
+
+  private pickStateSlotFromGallery(slot: PersonaAvatarSlotKey): void {
+    if (this.saving || this.importingSlot.length > 0 || this.pickingAvatar || this.generatingAvatar) return;
+    this.importingSlot = slot;
+    const options: photoAccessHelper.PhotoSelectOptions = new photoAccessHelper.PhotoSelectOptions();
+    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+    options.maxSelectNumber = 1;
+    const photoPicker: photoAccessHelper.PhotoViewPicker = new photoAccessHelper.PhotoViewPicker();
+    photoPicker.select(options)
+      .then(async (result: photoAccessHelper.PhotoSelectResult): Promise<void> => {
+        if (!this.mounted || !this.editingAvatar || result.photoUris.length === 0) return;
+        await this.applyImportedSlotUri(slot, result.photoUris[0]);
+      })
+      .catch((): void => {
+        // 用户取消选择不视为错误
+      })
+      .finally((): void => {
+        if (this.mounted) this.importingSlot = '';
+      });
+  }
+
+  private async applyImportedSlotUri(slot: PersonaAvatarSlotKey, sourceUri: string): Promise<void> {
+    try {
+      const filesDir: string = this.avatarFilesDir;
+      const entry: PersonaStateAvatarEntry = await importPersonaStateAvatarToSandbox(filesDir, sourceUri, slot);
+      if (!this.mounted || !this.editingAvatar) {
+        deleteManagedPersonaSlotFile(filesDir, entry.uri);
+        return;
+      }
+      const currentMap: PersonaStateAvatarMap = this.draftStateAvatarsMap();
+      const prev: PersonaStateAvatarEntry | null = getPersonaStateAvatarEntry(currentMap, slot);
+      if (prev !== null) this.queueOldUrisForCleanup([prev.uri]);
+      this.queueOldUrisForCleanup([entry.uri]);
+      const nextMap: PersonaStateAvatarMap = withPersonaStateAvatarEntry(currentMap, slot, entry);
+      this.draftStateAvatarsJson = serializePersonaStateAvatarMap(nextMap);
+      this.importingSlot = '';
+      this.selectStateSlotPreview(slot);
+      const slotMeta: StateSlotDescriptor | undefined = STATE_SLOT_DESCRIPTORS.find(
+        (d: StateSlotDescriptor): boolean => d.key === slot,
+      );
+      const label: string = slotMeta !== undefined ? slotMeta.title : slot;
+      const detail: string = entry.isAnimated ? `${entry.frameCount} 帧动图` : '静态图';
+      this.setFeedback(`已导入「${label}」（${detail}），点击「保存形象」生效`, false);
+    } catch (e) {
+      const err: Error = e as Error;
+      if (this.mounted) this.setFeedback(`导入失败：${err.message}`, true);
+    }
+  }
+
+  private clearStateSlot(slot: PersonaAvatarSlotKey): void {
+    const currentMap: PersonaStateAvatarMap = this.draftStateAvatarsMap();
+    const prev: PersonaStateAvatarEntry | null = getPersonaStateAvatarEntry(currentMap, slot);
+    if (prev === null) return;
+    this.queueOldUrisForCleanup([prev.uri]);
+    const nextMap: PersonaStateAvatarMap = withPersonaStateAvatarEntry(currentMap, slot, null);
+    this.draftStateAvatarsJson = serializePersonaStateAvatarMap(nextMap);
+    this.setFeedback('已清除该状态头像，点击「保存形象」生效', false);
+  }
+
+  private clearAllStateSlots(): void {
+    const currentMap: PersonaStateAvatarMap = this.draftStateAvatarsMap();
+    const uris: string[] = this.collectSlotUris(currentMap);
+    if (uris.length === 0) return;
+    this.queueOldUrisForCleanup(uris);
+    this.draftStateAvatarsJson = '';
+    this.avatarPreviewActivity = 'idle';
+    this.avatarPreviewMood = 'idle';
+    this.setFeedback('已清空分状态头像，点击「保存形象」生效', false);
+  }
+
+  private slotImportMenu(slot: PersonaAvatarSlotKey): MenuElement[] {
+    return [
+      {
+        value: '从文件选择（GIF / WebP / 图片）',
+        action: (): void => { this.pickStateSlotFromFiles(slot); },
+      },
+      {
+        value: '从相册选择',
+        action: (): void => { this.pickStateSlotFromGallery(slot); },
+      },
+    ];
+  }
+
+  private formatSlotSummary(entry: PersonaStateAvatarEntry): string {
+    const name: string = entry.fileName.trim().length > 0 ? entry.fileName.trim() : '已配置';
+    if (entry.isAnimated && entry.frameCount > 1) {
+      return `${name} · ${entry.frameCount} 帧`;
+    }
+    return `${name} · 静图`;
+  }
+
   private setAvatarEditing(next: boolean): void {
     if (this.editingAvatar === next) return;
+    if (!next && !this.savingAvatarPrefs) this.discardUnsavedSlotFiles();
     const apply = (): void => {
       this.editingAvatar = next;
       this.notice = '';
       this.avatarPreviewMood = 'idle';
+      this.avatarPreviewActivity = 'idle';
       if (next) {
         this.draftPreset = this.avatarPresetStore;
         this.draftAvatarUri = this.avatarUriStore;
         this.draftAvatarSprite = this.avatarSpriteStore;
+        this.draftStateAvatarsJson = this.stateAvatarsJsonStore;
+        this.pendingCleanupSlotUris = [];
       }
     };
     if (this.reduceMotion) apply();
@@ -356,7 +579,7 @@ export struct AgentEmbodimentSheet {
   }
 
   private pickAvatarFromGallery(): void {
-    if (this.pickingAvatar || this.generatingAvatar) return;
+    if (this.saving || this.pickingAvatar || this.generatingAvatar || this.importingSlot.length > 0) return;
     this.pickingAvatar = true;
     const options: photoAccessHelper.PhotoSelectOptions = new photoAccessHelper.PhotoSelectOptions();
     options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
@@ -367,6 +590,8 @@ export struct AgentEmbodimentSheet {
       const copiedUri: string = this.copyPhotoToSandbox(result.photoUris[0]);
       if (copiedUri.length > 0) {
         // 普通相册照片始终按单张静态头像处理，绝不盲切 4×4 网格
+        this.queueOldUrisForCleanup(this.collectSlotUris(this.draftStateAvatarsMap()));
+        this.draftStateAvatarsJson = '';
         this.draftAvatarUri = copiedUri;
         this.draftAvatarSprite = false;
         this.setFeedback('已选中静态照片，可直接保存，或点「生成 4×4 动图」基于它生成动画形象', false);
@@ -431,11 +656,15 @@ export struct AgentEmbodimentSheet {
             this.setFeedback('生成图未满足 4×4 网格比例，原有形象已保留，可重试。', true);
             return;
           }
+          this.queueOldUrisForCleanup(this.collectSlotUris(this.draftStateAvatarsMap()));
+          this.draftStateAvatarsJson = '';
           this.draftAvatarUri = res.fileUri;
           this.draftAvatarSprite = true;
           this.avatarPreviewMood = 'idle';
           this.setFeedback('4×4 动画形象已生成，可在上方切换情绪预览并保存', false);
         } else {
+          this.queueOldUrisForCleanup(this.collectSlotUris(this.draftStateAvatarsMap()));
+          this.draftStateAvatarsJson = '';
           this.draftAvatarUri = res.fileUri;
           this.draftAvatarSprite = false;
           this.setFeedback('静态形象已生成，点击「保存形象」生效', false);
@@ -461,11 +690,14 @@ export struct AgentEmbodimentSheet {
   }
 
   private saveAvatarSettings(): void {
-    if (this.saving || this.generatingAvatar) return;
+    if (this.saving || this.generatingAvatar || this.importingSlot.length > 0) return;
     this.saving = true;
+    this.savingAvatarPrefs = true;
     this.setFeedback('', false);
-    saveAgentSoulAvatarPrefs(this.draftPreset, this.draftAvatarUri, this.draftAvatarSprite)
+    const nextStateMap: PersonaStateAvatarMap = this.draftStateAvatarsMap();
+    saveAgentSoulAvatarPrefs(this.draftPreset, this.draftAvatarUri, this.draftAvatarSprite, nextStateMap)
       .then((): void => {
+        this.flushUnusedSlotCleanup(nextStateMap);
         if (!this.mounted) return;
         this.setAvatarEditing(false);
         this.setFeedback('形象外观已更新', false);
@@ -474,27 +706,41 @@ export struct AgentEmbodimentSheet {
         if (this.mounted) this.setFeedback(`保存失败：${err.message}`, true);
       })
       .finally((): void => {
+        this.savingAvatarPrefs = false;
         if (this.mounted) this.saving = false;
+        else this.discardUnsavedSlotFiles();
       });
   }
 
   private resetAvatarSettings(): void {
-    if (this.saving || this.generatingAvatar) return;
+    if (this.saving || this.generatingAvatar || this.importingSlot.length > 0) return;
     this.saving = true;
+    this.savingAvatarPrefs = true;
     this.setFeedback('', false);
-    saveAgentSoulAvatarPrefs('muse', '', false)
+    const prevUris: string[] = this.collectSlotUris(this.draftStateAvatarsMap());
+    const storedUris: string[] = this.collectSlotUris(parsePersonaStateAvatarMap(this.stateAvatarsJsonStore));
+    this.queueOldUrisForCleanup(prevUris);
+    this.queueOldUrisForCleanup(storedUris);
+    const emptyStateMap: PersonaStateAvatarMap = createEmptyPersonaStateAvatarMap();
+    saveAgentSoulAvatarPrefs('muse', '', false, emptyStateMap)
       .then((): void => {
+        this.flushUnusedSlotCleanup(emptyStateMap);
         if (!this.mounted) return;
         this.draftPreset = 'muse';
         this.draftAvatarUri = '';
         this.draftAvatarSprite = false;
+        this.draftStateAvatarsJson = '';
+        this.avatarPreviewActivity = 'idle';
+        this.avatarPreviewMood = 'idle';
         this.setFeedback('已恢复默认灵狐形象', false);
       })
       .catch((err: Error): void => {
         if (this.mounted) this.setFeedback(`恢复失败：${err.message}`, true);
       })
       .finally((): void => {
+        this.savingAvatarPrefs = false;
         if (this.mounted) this.saving = false;
+        else this.discardUnsavedSlotFiles();
       });
   }
 
@@ -656,10 +902,14 @@ export struct AgentEmbodimentSheet {
             isDefault: this.previewIsDefault(),
             sending: false,
             mood: this.editingAvatar ? this.avatarPreviewMood : 'idle',
+            activity: this.editingAvatar ? this.avatarPreviewActivity : 'idle',
             customAvatarUri: this.editingAvatar ? this.draftAvatarUri : this.avatarUriStore,
             previewPreset: this.editingAvatar ? this.draftPreset : '',
             previewSpriteSheet: this.editingAvatar ? this.draftAvatarSprite : this.avatarSpriteStore,
-            sheetOpen: false,
+            usePreviewStateAvatars: this.editingAvatar,
+            previewStateAvatarsJson: this.editingAvatar ? this.draftStateAvatarsJson : '',
+            previewPlayNonce: this.editingAvatar ? this.avatarPreviewPlayNonce : 0,
+            sheetOpen: this.importingSlot.length > 0 || this.pickingAvatar,
           })
         }
         .onClick((): void => { this.setAvatarEditing(true); })
@@ -686,8 +936,25 @@ export struct AgentEmbodimentSheet {
       }
       .padding({ bottom: this.editingAvatar ? 2 : 8 })
 
-      // 形象编辑态且为动图或内置动画形象时，允许切换 4 种情绪实时预览动画效果
-      if (this.editingAvatar && (this.draftAvatarSprite || this.draftAvatarUri.trim().length === 0)) {
+      // 形象编辑态：分状态 GIF 模式切 4 语义活动预览；精灵图/内置动画切 4 情绪预览
+      if (this.editingAvatar && hasAnyPersonaStateAvatar(this.draftStateAvatarsMap())) {
+        Row({ space: 6 }) {
+          ForEach(STATE_SLOT_DESCRIPTORS, (desc: StateSlotDescriptor): void => {
+            Text(desc.shortLabel)
+              .fontSize(11.5)
+              .fontWeight(this.avatarPreviewActivity === desc.key ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.avatarPreviewActivity === desc.key ? this.accentColorStore : INK3)
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .borderRadius(999)
+              .backgroundColor(this.avatarPreviewActivity === desc.key ? accentSoftBg(this.accentColorStore) : SURFACE)
+              .border({
+                width: 0.75,
+                color: this.avatarPreviewActivity === desc.key ? accentEdge(this.accentColorStore) : LINE,
+              })
+              .onClick((): void => { this.selectStateSlotPreview(desc.key); })
+          }, (desc: StateSlotDescriptor): string => desc.key)
+        }
+      } else if (this.editingAvatar && (this.draftAvatarSprite || this.draftAvatarUri.trim().length === 0)) {
         Row({ space: 6 }) {
           ForEach(MOOD_PREVIEW_OPTIONS, (opt: MoodPreviewOption): void => {
             Text(opt.label)
@@ -742,6 +1009,12 @@ export struct AgentEmbodimentSheet {
     .padding({ top: 4, bottom: 2 })
   }
 
+  private isPresetCellSelected(presetId: string): boolean {
+    return this.draftPreset === presetId
+      && this.draftAvatarUri.trim().length === 0
+      && !hasAnyPersonaStateAvatar(this.draftStateAvatarsMap());
+  }
+
   @Builder
   private PresetGridCell(opt: AvatarPresetOption): void {
     Column({ space: 6 }) {
@@ -749,22 +1022,22 @@ export struct AgentEmbodimentSheet {
         Icon({
           name: opt.iconName,
           iconSize: 18,
-          color: this.draftPreset === opt.id && this.draftAvatarUri.trim().length === 0 ? this.accentColorStore : INK2,
+          color: this.isPresetCellSelected(opt.id) ? this.accentColorStore : INK2,
         })
       }
       .width(36)
       .height(36)
       .borderRadius(999)
       .backgroundColor(
-        this.draftPreset === opt.id && this.draftAvatarUri.trim().length === 0
+        this.isPresetCellSelected(opt.id)
           ? accentSoftBg(this.accentColorStore)
           : SURFACE2,
       )
 
       Text(opt.label)
         .fontSize(12)
-        .fontWeight(this.draftPreset === opt.id && this.draftAvatarUri.trim().length === 0 ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.draftPreset === opt.id && this.draftAvatarUri.trim().length === 0 ? this.accentColorStore : INK2)
+        .fontWeight(this.isPresetCellSelected(opt.id) ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.isPresetCellSelected(opt.id) ? this.accentColorStore : INK2)
         .maxLines(1)
     }
     .layoutWeight(1)
@@ -772,23 +1045,199 @@ export struct AgentEmbodimentSheet {
     .borderRadius(14)
     .backgroundColor(SURFACE)
     .border({
-      width: this.draftPreset === opt.id && this.draftAvatarUri.trim().length === 0 ? 1.25 : 0.75,
-      color: this.draftPreset === opt.id && this.draftAvatarUri.trim().length === 0
+      width: this.isPresetCellSelected(opt.id) ? 1.25 : 0.75,
+      color: this.isPresetCellSelected(opt.id)
         ? accentEdge(this.accentColorStore)
         : LINE,
     })
     .alignItems(HorizontalAlign.Center)
     .onClick((): void => {
+      this.queueOldUrisForCleanup(this.collectSlotUris(this.draftStateAvatarsMap()));
       this.draftPreset = opt.id;
       this.draftAvatarUri = '';
       this.draftAvatarSprite = false;
+      this.draftStateAvatarsJson = '';
+      this.avatarPreviewActivity = 'idle';
     })
+  }
+
+  @Builder
+  private StateAvatarSlotRow(desc: StateSlotDescriptor, isFirst: boolean): void {
+    Column() {
+      if (!isFirst) {
+        Divider()
+          .color(LINE)
+          .strokeWidth(0.5)
+          .margin({ left: 52 })
+      }
+
+      Row({ space: 12 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          if (getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key)?.isAnimated === false) {
+            Image(getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key)!.uri)
+              .width(40)
+              .height(40)
+              .borderRadius(999)
+              .objectFit(ImageFit.Cover)
+              .autoResize(true)
+          } else {
+            Icon({
+              name: desc.iconName,
+              iconSize: 16,
+              color: this.avatarPreviewActivity === desc.key && hasAnyPersonaStateAvatar(this.draftStateAvatarsMap())
+                ? this.accentColorStore
+                : INK2,
+            })
+          }
+        }
+        .width(40)
+        .height(40)
+        .borderRadius(999)
+        .clip(true)
+        .backgroundColor(SURFACE2)
+        .border({
+          width: this.avatarPreviewActivity === desc.key && hasAnyPersonaStateAvatar(this.draftStateAvatarsMap()) ? 1.5 : 0.75,
+          color: this.avatarPreviewActivity === desc.key && hasAnyPersonaStateAvatar(this.draftStateAvatarsMap())
+            ? this.accentColorStore
+            : LINE,
+        })
+
+        Column({ space: 2 }) {
+          Text(desc.title)
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(INK)
+            .maxLines(1)
+
+          Text(getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key) !== null
+            ? this.formatSlotSummary(getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key)!)
+            : desc.hint)
+            .fontSize(11.5)
+            .fontColor(getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key) !== null ? INK2 : INK3)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row({ space: 6 }) {
+          Text(this.importingSlot === desc.key
+            ? '导入中…'
+            : (getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key) !== null ? '替换' : '导入'))
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key) !== null
+              ? INK2
+              : this.accentColorStore)
+            .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+            .borderRadius(999)
+            .backgroundColor(getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key) !== null
+              ? BG
+              : accentSoftBg(this.accentColorStore))
+            .border({
+              width: 0.75,
+              color: getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key) !== null
+                ? LINE
+                : accentEdge(this.accentColorStore),
+            })
+            .bindMenu(this.slotImportMenu(desc.key))
+
+          if (getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), desc.key) !== null) {
+            Row() {
+              Icon({ name: 'close', iconSize: 12, color: INK3 })
+            }
+            .width(28)
+            .height(28)
+            .borderRadius(14)
+            .backgroundColor(BG)
+            .border({ width: 0.75, color: LINE })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .accessibilityText(`清除${desc.title}`)
+            .onClick((): void => { this.clearStateSlot(desc.key); })
+          }
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .padding({ top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+      .onClick((): void => {
+        if (hasAnyPersonaStateAvatar(this.draftStateAvatarsMap())) {
+          this.selectStateSlotPreview(desc.key);
+        }
+      })
+    }
+    .width('100%')
+  }
+
+  private slotRowKey(slot: PersonaAvatarSlotKey): string {
+    const entry: PersonaStateAvatarEntry | null = getPersonaStateAvatarEntry(this.draftStateAvatarsMap(), slot);
+    return entry !== null ? `${slot}:${entry.uri}` : `${slot}:empty`;
+  }
+
+  @Builder
+  private StateAvatarSlotsCard(): void {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        Text('分状态动态头像')
+          .fontSize(13.5)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(INK)
+
+        Text(countConfiguredPersonaStateAvatars(this.draftStateAvatarsMap()) > 0
+          ? `已配 ${countConfiguredPersonaStateAvatars(this.draftStateAvatarsMap())}/4`
+          : 'GIF / WebP / 静图')
+          .fontSize(11)
+          .fontColor(countConfiguredPersonaStateAvatars(this.draftStateAvatarsMap()) > 0
+            ? this.accentColorStore
+            : INK3)
+          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+          .borderRadius(999)
+          .backgroundColor(countConfiguredPersonaStateAvatars(this.draftStateAvatarsMap()) > 0
+            ? accentSoftBg(this.accentColorStore)
+            : SURFACE2)
+
+        Blank()
+
+        if (countConfiguredPersonaStateAvatars(this.draftStateAvatarsMap()) > 0) {
+          Text('清空')
+            .fontSize(12)
+            .fontColor(INK3)
+            .padding({ left: 6, right: 2, top: 2, bottom: 2 })
+            .onClick((): void => { this.clearAllStateSlots(); })
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text('仅保存在本机沙盒。轻点行即可在上方预览，待机默认停在首帧并按 6–12 秒节律轻动。')
+        .fontSize(11.5)
+        .lineHeight(17)
+        .fontColor(INK3)
+        .width('100%')
+
+      Column() {
+        ForEach(STATE_SLOT_DESCRIPTORS, (desc: StateSlotDescriptor, idx: number): void => {
+          this.StateAvatarSlotRow(desc, idx === 0)
+        }, (desc: StateSlotDescriptor): string => this.slotRowKey(desc.key))
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(18)
+    .backgroundColor(SURFACE)
+    .border({ width: 0.75, color: LINE })
   }
 
   @Builder
   private AvatarEditorContent(): void {
     Column({ space: 14 }) {
-      // 1. 相册静态照片 + AI 生成（对齐 iOS AmberPersonaStudioContent）
+      // 1. 分状态自定义 GIF / 动图 / 静图槽位（纯本机沙盒持久化）
+      this.StateAvatarSlotsCard()
+
+      // 2. 相册静态照片 + AI 生成（对齐 iOS AmberPersonaStudioContent）
       Column({ space: 12 }) {
         Text('自定义与 AI 生成')
           .fontSize(13.5)

@@ -1539,10 +1539,23 @@ export {
   PERSONA_BLOCKED_DWELL_MS, resolveRawPersonaMood, shouldFreezeMedallionAnimation,
   computeMedallionFrameIndex, PersonaMoodStabilizer, detectPersonaSpriteSheetLayout,
   moodRowIndex, spriteSheetRegionForMoodFrame,
+  PERSONA_AVATAR_SLOT_KEYS, MUSE_IDLE_REST_MIN_MS, MUSE_IDLE_REST_MAX_MS,
+  GIF_MIN_FRAME_DELAY_MS, GIF_DEFAULT_FRAME_DELAY_MS, GIF_MAX_FRAME_DELAY_MS,
+  PERSONA_STATE_CROSSFADE_MS,
+  createEmptyPersonaStateAvatarMap, clonePersonaStateAvatarEntry, clonePersonaStateAvatarMap,
+  getPersonaStateAvatarEntry, withPersonaStateAvatarEntry, countConfiguredPersonaStateAvatars,
+  hasAnyPersonaStateAvatar, normalizePersonaStateAvatarMap, serializePersonaStateAvatarMap,
+  parsePersonaStateAvatarMap, detectImageFileTypeFromName, detectImageFileTypeFromHeader,
+  classifyPersonaActivityFromToolName, resolvePersonaAvatarActivity, resolveCustomStateAvatar,
+  shouldUseMuseIdleRhythm, normalizeGifFrameDelayMs, computeGifCycleDurationMs,
+  computeNextMuseIdleRestMs, computeAspectPreservingDecodeSize,
 } from './chat/persona_medallion.ts';
 export type {
   AmberPersonaMood, AmberPersonaCanvasPreset, AmberPersonaMoodSignals,
   PersonaMoodUpdate, SpriteSheetLayoutSpec, SpriteSheetRegion,
+  PersonaAvatarSlotKey, PersonaAvatarActivityKind, PersonaStateAvatarEntry,
+  PersonaStateAvatarMap, PersonaActivitySignals, PersonaStateAvatarResolution,
+  DetectedImageFileType, AspectPreservingSize,
 } from './chat/persona_medallion.ts';
 export {
   normalizePendingApproval, buildMacDecisionTrustHeaders,

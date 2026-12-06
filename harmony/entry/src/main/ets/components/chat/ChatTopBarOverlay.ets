@@ -9,7 +9,12 @@
 //   * 兜底入口：长按居中头像岛直达产物架；长按激活态右上圆钮展开兜底菜单（产物架 / 导出 / 新话题）
 // - 宽屏并排舞台开合时，居中形象岛与右上动态位均与对话列同步零重排平移
 
-import type { AmberPersonaMood, SpecialistBot, TopBarDynamicSlotModel } from '@amber/chat-domain';
+import type {
+  AmberPersonaMood,
+  PersonaAvatarActivityKind,
+  SpecialistBot,
+  TopBarDynamicSlotModel,
+} from '@amber/chat-domain';
 import { DEFAULT_SPECIALIST_BOT_EMOJI } from '@amber/chat-domain';
 import {
   ACCENT, ACCENT_INK, BG, BG_GLASS, ERROR, HOME_GLASS_EDGE, HOME_GLASS_SHADOW,
@@ -47,6 +52,7 @@ export struct ChatTopBarOverlay {
   @Prop titleInput: string = '';
   @Prop sending: boolean = false;
   @Prop mood: AmberPersonaMood = 'idle';
+  @Prop personaActivity: PersonaAvatarActivityKind = 'idle';
   @Prop sheetOpen: boolean = false;
   @Prop recapLoading: boolean = false;
   @Prop activityLabel: string = '';
@@ -236,6 +242,7 @@ export struct ChatTopBarOverlay {
         isDefault: this.agentSoulIsDefault,
         sending: this.sending,
         mood: this.mood,
+        activity: this.personaActivity,
         sheetOpen: this.sheetOpen || this.openPopoverKey.length > 0,
       })
     }

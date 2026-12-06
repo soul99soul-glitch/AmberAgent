@@ -17,10 +17,12 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import type {
   AgentSoulDraft, AgentSoulState, AgentSoulUpdatePatch, AgentSoulMutationResult,
-  AgentSoulRemoteApplyResult, RemoteAgentSoulPayload, KeyValueStore,
+  AgentSoulRemoteApplyResult, RemoteAgentSoulPayload, KeyValueStore, PersonaStateAvatarMap,
 } from '@amber/chat-domain';
 import {
   AgentSoulStore, DEFAULT_AGENT_SOUL_NAME,
+  createEmptyPersonaStateAvatarMap, hasAnyPersonaStateAvatar,
+  normalizePersonaStateAvatarMap, serializePersonaStateAvatarMap,
 } from '@amber/chat-domain';
 import { resolveChatKvStore } from './ChatKvStoreProvider.ets';
 import {
@@ -40,6 +42,7 @@ export const APP_STORAGE_SOUL_REVISION: string = 'agentSoulRevision';
 export const APP_STORAGE_SOUL_AVATAR_URI: string = 'agentSoulAvatarUri';
 export const APP_STORAGE_SOUL_AVATAR_PRESET: string = 'agentSoulAvatarPreset';
 export const APP_STORAGE_SOUL_AVATAR_SPRITE: string = 'agentSoulAvatarSpriteSheet';
+export const APP_STORAGE_SOUL_STATE_AVATARS_JSON: string = 'agentSoulStateAvatarsJson';
 export const APP_STORAGE_SOUL_HAS_CONFLICT_BACKUP: string = 'agentSoulHasConflictBackup';
 export const APP_STORAGE_SOUL_CONFLICT_BANNER_TEXT: string = 'agentSoulConflictBannerText';
 export const APP_STORAGE_SOUL_PENDING_PUSH: string = 'agentSoulPendingPush';
@@ -62,6 +65,7 @@ export interface AgentSoulAvatarPrefs {
   preset: string;
   customUri: string;
   spriteSheet: boolean;
+  stateAvatars: PersonaStateAvatarMap;
 }
 
 const VALID_AVATAR_PRESETS: string[] = ['muse', 'fox', 'crystal', 'star', 'rocket', 'yinyang', 'alien', 'ghost'];
@@ -85,6 +89,10 @@ export const publishSoulAvatarPrefsToAppStorage = (prefs: AgentSoulAvatarPrefs):
     AppStorage.setOrCreate<string>(APP_STORAGE_SOUL_AVATAR_PRESET, resolveHarmonyAvatarPreset(prefs.preset));
     AppStorage.setOrCreate<boolean>(APP_STORAGE_SOUL_AVATAR_SPRITE, prefs.spriteSheet);
     AppStorage.setOrCreate<string>(APP_STORAGE_SOUL_AVATAR_URI, prefs.customUri.trim());
+    AppStorage.setOrCreate<string>(
+      APP_STORAGE_SOUL_STATE_AVATARS_JSON,
+      serializePersonaStateAvatarMap(prefs.stateAvatars),
+    );
   } catch (_e) {
     // 非 ArkUI 测试环境忽略
   }
@@ -110,6 +118,7 @@ export const loadAgentSoulAvatarPrefs = async (): Promise<AgentSoulAvatarPrefs> 
         preset: resolveHarmonyAvatarPreset(rawPreset),
         customUri: typeof parsed.customUri === 'string' ? parsed.customUri.trim() : '',
         spriteSheet: parsed.spriteSheet === true,
+        stateAvatars: normalizePersonaStateAvatarMap(parsed.stateAvatars),
       };
       publishSoulAvatarPrefsToAppStorage(prefs);
       return prefs;
@@ -121,26 +130,32 @@ export const loadAgentSoulAvatarPrefs = async (): Promise<AgentSoulAvatarPrefs> 
     preset: resolveHarmonyAvatarPreset(statePreset ?? ''),
     customUri: '',
     spriteSheet: false,
+    stateAvatars: createEmptyPersonaStateAvatarMap(),
   };
   publishSoulAvatarPrefsToAppStorage(fallback);
   return fallback;
 };
 
 export const saveAgentSoulAvatarPrefs = async (
-  preset: string, customUri: string, spriteSheet: boolean = false,
+  preset: string,
+  customUri: string,
+  spriteSheet: boolean = false,
+  stateAvatars?: PersonaStateAvatarMap,
 ): Promise<AgentSoulAvatarPrefs> => {
   const normalizedPreset: string = resolveHarmonyAvatarPreset(preset);
   const trimmedUri: string = customUri.trim();
+  const normalizedStateAvatars: PersonaStateAvatarMap = normalizePersonaStateAvatarMap(stateAvatars);
   const prefs: AgentSoulAvatarPrefs = {
     preset: normalizedPreset,
     customUri: trimmedUri,
     spriteSheet: spriteSheet && trimmedUri.length > 0,
+    stateAvatars: normalizedStateAvatars,
   };
   const kv: KeyValueStore = resolveChatKvStore();
   await kv.put(AGENT_SOUL_AVATAR_PREFS_KEY, JSON.stringify(prefs));
   publishSoulAvatarPrefsToAppStorage(prefs);
-  // 仅同步内置预设 id(默认 'muse' 对应协议空串 '');自定义图片与 sprite 保持纯本机不同步
-  if (trimmedUri.length === 0) {
+  // 仅同步内置预设 id(默认 'muse' 对应协议空串 '');自定义图片、sprite 与分状态动图保持纯本机不同步
+  if (trimmedUri.length === 0 && !hasAnyPersonaStateAvatar(normalizedStateAvatars)) {
     const syncPresetId: string = normalizedPreset === 'muse' ? '' : normalizedPreset;
     await getAgentSoulSynchronizer().updateLocalAndSync({
       avatarPresetId: syncPresetId,

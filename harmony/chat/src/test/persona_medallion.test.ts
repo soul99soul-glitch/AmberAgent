@@ -3,12 +3,29 @@ import assert from 'node:assert/strict';
 import {
   PERSONA_SETTLE_DEBOUNCE_MS,
   PERSONA_BLOCKED_DWELL_MS,
+  MUSE_IDLE_REST_MIN_MS,
+  MUSE_IDLE_REST_MAX_MS,
   resolveRawPersonaMood,
   shouldFreezeMedallionAnimation,
   computeMedallionFrameIndex,
   PersonaMoodStabilizer,
   detectPersonaSpriteSheetLayout,
   spriteSheetRegionForMoodFrame,
+  classifyPersonaActivityFromToolName,
+  resolvePersonaAvatarActivity,
+  resolveCustomStateAvatar,
+  shouldUseMuseIdleRhythm,
+  normalizeGifFrameDelayMs,
+  computeGifCycleDurationMs,
+  computeNextMuseIdleRestMs,
+  computeAspectPreservingDecodeSize,
+  detectImageFileTypeFromHeader,
+  createEmptyPersonaStateAvatarMap,
+  withPersonaStateAvatarEntry,
+  serializePersonaStateAvatarMap,
+  parsePersonaStateAvatarMap,
+  countConfiguredPersonaStateAvatars,
+  type PersonaStateAvatarEntry,
 } from '../main/ets/chat/persona_medallion.ts';
 
 test('P1-4: resolveRawPersonaMood prioritizes blocked > needs_input > running > idle', () => {
@@ -82,4 +99,169 @@ test('P1-4: detects 4x4 sprite sheet layout and extracts mood row/frame crops', 
 
   const portrait = detectPersonaSpriteSheetLayout(600, 1200);
   assert.equal(portrait.kind, 'static');
+});
+
+const makeSlotEntry = (slot: string, overrides?: Partial<PersonaStateAvatarEntry>): PersonaStateAvatarEntry => ({
+  uri: `file:///sandbox/persona_state_${slot}.gif`,
+  fileName: `${slot}.gif`,
+  mimeType: 'image/gif',
+  frameCount: 60,
+  isAnimated: true,
+  cycleDurationMs: 4200,
+  updatedAtMs: 1733470000000,
+  ...overrides,
+});
+
+test('State GIF: tool name classification routes handoff, searching, and working accurately', () => {
+  // Handoff / cross-device tools
+  assert.equal(classifyPersonaActivityFromToolName('handoff_to_device'), 'handoff');
+  assert.equal(classifyPersonaActivityFromToolName('delegate_to'), 'handoff');
+  assert.equal(classifyPersonaActivityFromToolName('relay_send_to_device'), 'handoff');
+  assert.equal(classifyPersonaActivityFromToolName('device_send_file'), 'handoff');
+  assert.equal(classifyPersonaActivityFromToolName('device_call'), 'handoff');
+  assert.equal(classifyPersonaActivityFromToolName('device_screen_snapshot'), 'handoff');
+  assert.equal(classifyPersonaActivityFromToolName('amber_drop_send'), 'handoff');
+
+  // Search / memory / file lookup tools
+  assert.equal(classifyPersonaActivityFromToolName('search_web'), 'searching');
+  assert.equal(classifyPersonaActivityFromToolName('web_search'), 'searching');
+  assert.equal(classifyPersonaActivityFromToolName('memory_search'), 'searching');
+  assert.equal(classifyPersonaActivityFromToolName('memory_query'), 'searching');
+  assert.equal(classifyPersonaActivityFromToolName('read_file'), 'searching');
+  assert.equal(classifyPersonaActivityFromToolName('feishu_docs_search'), 'searching');
+  assert.equal(classifyPersonaActivityFromToolName('wm_find'), 'searching');
+  assert.equal(classifyPersonaActivityFromToolName('grep'), 'searching');
+
+  // General working tools
+  assert.equal(classifyPersonaActivityFromToolName('js_eval'), 'working');
+  assert.equal(classifyPersonaActivityFromToolName('write_file'), 'working');
+  assert.equal(classifyPersonaActivityFromToolName('generate_image'), 'working');
+  assert.equal(classifyPersonaActivityFromToolName(''), null);
+});
+
+test('State GIF: resolvePersonaAvatarActivity respects crossDeviceActive, mood, and activeToolName', () => {
+  assert.equal(resolvePersonaAvatarActivity({
+    mood: 'idle', sending: false, activeToolName: '', crossDeviceActive: true,
+  }), 'handoff');
+  assert.equal(resolvePersonaAvatarActivity({
+    mood: 'running', sending: true, activeToolName: 'search_web', crossDeviceActive: false,
+  }), 'searching');
+  assert.equal(resolvePersonaAvatarActivity({
+    mood: 'running', sending: true, activeToolName: 'handoff_to_device', crossDeviceActive: false,
+  }), 'handoff');
+  assert.equal(resolvePersonaAvatarActivity({
+    mood: 'running', sending: true, activeToolName: '', crossDeviceActive: false,
+  }), 'working');
+  assert.equal(resolvePersonaAvatarActivity({
+    mood: 'needs_input', sending: true, activeToolName: 'search_web', crossDeviceActive: false,
+  }), 'idle');
+  assert.equal(resolvePersonaAvatarActivity({
+    mood: 'blocked', sending: false, activeToolName: '', crossDeviceActive: false,
+  }), 'idle');
+});
+
+test('State GIF: resolveCustomStateAvatar enforces exact fallback chains and default compatibility', () => {
+  const empty = createEmptyPersonaStateAvatarMap();
+  assert.equal(resolveCustomStateAvatar(empty, 'idle', 'idle'), null);
+  assert.equal(resolveCustomStateAvatar(empty, 'working', 'running'), null);
+
+  // Only idle + working configured: handoff and searching fall back to working
+  let map = withPersonaStateAvatarEntry(empty, 'idle', makeSlotEntry('idle'));
+  map = withPersonaStateAvatarEntry(map, 'working', makeSlotEntry('working'));
+
+  const handoffFb = resolveCustomStateAvatar(map, 'handoff', 'running');
+  assert.equal(handoffFb?.slot, 'working');
+  assert.equal(handoffFb?.isFallback, true);
+
+  const searchFb = resolveCustomStateAvatar(map, 'searching', 'running');
+  assert.equal(searchFb?.slot, 'working');
+  assert.equal(searchFb?.isFallback, true);
+
+  // Only idle configured: handoff -> idle, searching -> idle, working -> idle
+  const idleOnly = withPersonaStateAvatarEntry(empty, 'idle', makeSlotEntry('idle'));
+  assert.equal(resolveCustomStateAvatar(idleOnly, 'handoff', 'running')?.slot, 'idle');
+  assert.equal(resolveCustomStateAvatar(idleOnly, 'searching', 'running')?.slot, 'idle');
+  assert.equal(resolveCustomStateAvatar(idleOnly, 'working', 'running')?.slot, 'idle');
+
+  // All 4 configured: exact matches without fallback
+  let full = withPersonaStateAvatarEntry(map, 'handoff', makeSlotEntry('handoff'));
+  full = withPersonaStateAvatarEntry(full, 'searching', makeSlotEntry('searching'));
+  assert.equal(resolveCustomStateAvatar(full, 'handoff', 'running')?.slot, 'handoff');
+  assert.equal(resolveCustomStateAvatar(full, 'handoff', 'running')?.isFallback, false);
+  assert.equal(resolveCustomStateAvatar(full, 'searching', 'running')?.slot, 'searching');
+  assert.equal(resolveCustomStateAvatar(full, 'searching', 'running')?.isFallback, false);
+
+  // needs_input / blocked fall back cleanly to idle (keeping halo/ring)
+  assert.equal(resolveCustomStateAvatar(full, 'idle', 'needs_input')?.slot, 'idle');
+  assert.equal(resolveCustomStateAvatar(full, 'idle', 'blocked')?.slot, 'idle');
+});
+
+test('State GIF: Muse idle rhythm preserves real GIF delays (40-500ms) and schedules 6-12s rest', () => {
+  assert.equal(shouldUseMuseIdleRhythm('idle', 'idle'), true);
+  assert.equal(shouldUseMuseIdleRhythm('idle', 'needs_input'), true);
+  assert.equal(shouldUseMuseIdleRhythm('idle', 'blocked'), true);
+  assert.equal(shouldUseMuseIdleRhythm('working', 'running'), false);
+  assert.equal(shouldUseMuseIdleRhythm('handoff', 'running'), false);
+  assert.equal(shouldUseMuseIdleRhythm('searching', 'running'), false);
+
+  // Never clamp 40ms/50ms/60ms frame delays up to >=300ms
+  assert.equal(normalizeGifFrameDelayMs(40), 40);
+  assert.equal(normalizeGifFrameDelayMs(50), 50);
+  assert.equal(normalizeGifFrameDelayMs(330), 330);
+  assert.equal(normalizeGifFrameDelayMs(500), 500);
+  assert.equal(normalizeGifFrameDelayMs(0), 80);
+
+  // Real sample-like variable delays sum accurately
+  assert.equal(computeGifCycleDurationMs([40, 40, 80, 330, 500], 5), 990);
+  assert.equal(computeGifCycleDurationMs([40, 40], 2), 80);
+  assert.equal(computeGifCycleDurationMs(Array<number>(100).fill(500), 100), 50000);
+  assert.equal(computeGifCycleDurationMs([], 1), 0);
+
+  // Rest interval stays strictly within 6000..12000ms
+  assert.equal(computeNextMuseIdleRestMs(0), MUSE_IDLE_REST_MIN_MS);
+  assert.equal(computeNextMuseIdleRestMs(1), MUSE_IDLE_REST_MAX_MS);
+  assert.equal(computeNextMuseIdleRestMs(0.5), 9000);
+});
+
+test('State GIF: aspect-preserving downsampling, header sniffing, and local map serialization', () => {
+  // 480x400 GIF downsampled to 228px short side preserves 1.2:1 ratio (274x228)
+  assert.deepEqual(computeAspectPreservingDecodeSize(480, 400, 228), { width: 274, height: 228 });
+  // Small image is never upscaled
+  assert.deepEqual(computeAspectPreservingDecodeSize(120, 100, 228), { width: 120, height: 100 });
+  assert.deepEqual(computeAspectPreservingDecodeSize(6000, 100, 228), { width: 384, height: 6 });
+
+  // Magic-byte sniffing
+  assert.deepEqual(
+    detectImageFileTypeFromHeader(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]), 'unknown'),
+    { ext: 'gif', mimeType: 'image/gif' },
+  );
+  assert.deepEqual(
+    detectImageFileTypeFromHeader(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]), ''),
+    { ext: 'webp', mimeType: 'image/webp' },
+  );
+
+  // Serialization roundtrip
+  let map = createEmptyPersonaStateAvatarMap();
+  map = withPersonaStateAvatarEntry(map, 'idle', makeSlotEntry('idle', { fileName: 'idle.gif', frameCount: 74, cycleDurationMs: 5040 }));
+  map = withPersonaStateAvatarEntry(map, 'searching', makeSlotEntry('searching', { fileName: 'searching.gif', frameCount: 53, cycleDurationMs: 4130 }));
+  const raw = serializePersonaStateAvatarMap(map);
+  const parsed = parsePersonaStateAvatarMap(raw);
+  assert.equal(countConfiguredPersonaStateAvatars(parsed), 2);
+  assert.equal(parsed.idle?.fileName, 'idle.gif');
+  assert.equal(parsed.idle?.cycleDurationMs, 5040);
+  assert.equal(parsed.searching?.frameCount, 53);
+  assert.equal(parsed.working, undefined);
+  const invalid = parsePersonaStateAvatarMap(JSON.stringify({
+    idle: null,
+    working: { uri: 'https://example.com/remote.gif' },
+    searching: parsed.searching,
+  }));
+  assert.equal(countConfiguredPersonaStateAvatars(invalid), 1);
+  assert.equal(invalid.searching?.fileName, 'searching.gif');
+
+  // Clearing a slot leaves others intact
+  const cleared = withPersonaStateAvatarEntry(parsed, 'idle', null);
+  assert.equal(countConfiguredPersonaStateAvatars(cleared), 1);
+  assert.equal(cleared.idle, undefined);
+  assert.equal(cleared.searching?.fileName, 'searching.gif');
 });

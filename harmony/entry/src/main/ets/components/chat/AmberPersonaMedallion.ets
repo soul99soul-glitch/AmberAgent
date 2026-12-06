@@ -1,17 +1,35 @@
 // AmberPersonaMedallion — Muse 风格四态动画形象圆章（76vp 顶栏 / 64-72vp Hero / 48vp 抽屉）
-// 支持 Built-in Canvas（灵狐 / 琥珀晶 4 态 × 4 关键帧）、自定义 4×4 Sprite Sheet 切片与静态头像；
+// 支持 Built-in Canvas（灵狐 / 琥珀晶 4 态 × 4 关键帧）、自定义 4×4 Sprite Sheet 切片、
+// 分状态用户自导 GIF/动图（Muse 待机 6–12s 单圈节律 + 工作/接力/搜索连续循环 + 150ms 淡入切换）与静态头像；
 // 切后台、减弱动态效果或上层覆盖面板打开时冻结在第 0 帧并释放定时器。
 
 import { image } from '@kit.ImageKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
-import type { AmberPersonaCanvasPreset, AmberPersonaMood, SpriteSheetLayoutSpec, SpriteSheetRegion } from '@amber/chat-domain';
+import type {
+  AmberPersonaCanvasPreset,
+  AmberPersonaMood,
+  AspectPreservingSize,
+  PersonaAvatarActivityKind,
+  PersonaStateAvatarMap,
+  PersonaStateAvatarResolution,
+  SpriteSheetLayoutSpec,
+  SpriteSheetRegion,
+} from '@amber/chat-domain';
 import {
   PERSONA_FRAME_INTERVAL_MS,
   PERSONA_KEYFRAME_COUNT,
+  PERSONA_STATE_CROSSFADE_MS,
+  computeAspectPreservingDecodeSize,
   computeMedallionFrameIndex,
+  computeNextMuseIdleRestMs,
   detectPersonaSpriteSheetLayout,
+  normalizeGifFrameDelayMs,
+  parsePersonaStateAvatarMap,
+  resolveCustomStateAvatar,
   shouldFreezeMedallionAnimation,
+  shouldUseMuseIdleRhythm,
   spriteSheetRegionForMoodFrame,
 } from '@amber/chat-domain';
 import {
@@ -19,12 +37,17 @@ import {
   INK, INK2, SURFACE, SURFACE2, accentEdge, accentSoftBg,
 } from '../../design/tokens.ets';
 import { Icon } from '../ui/Icon.ets';
+import { managedPersonaSlotPath } from '../../platform_impl/PersonaAvatarFileStore.ets';
 
 import {
-  APP_STORAGE_SOUL_AVATAR_PRESET, APP_STORAGE_SOUL_AVATAR_URI, APP_STORAGE_SOUL_AVATAR_SPRITE,
+  APP_STORAGE_SOUL_AVATAR_PRESET,
+  APP_STORAGE_SOUL_AVATAR_URI,
+  APP_STORAGE_SOUL_AVATAR_SPRITE,
+  APP_STORAGE_SOUL_STATE_AVATARS_JSON,
 } from '../../platform_impl/AgentSoulSync.ets';
 
 const SPRITE_MODES: AmberPersonaMood[] = ['idle', 'running', 'needs_input', 'blocked'];
+type StateAvatarPlaybackMode = 'still' | 'idle' | 'loop';
 
 // 模块级同步像素缓存：切到专职 Bot 再切回主头像时，首帧直接复用已解码 PixelMap，避免闪现默认头像。
 class DecodedStaticAvatarCache {
@@ -43,28 +66,50 @@ export struct AmberPersonaMedallion {
   @StorageProp(APP_STORAGE_SOUL_AVATAR_URI) @Watch('onAvatarUriChanged') avatarUriStore: string = '';
   @StorageProp(APP_STORAGE_SOUL_AVATAR_SPRITE) @Watch('onAvatarUriChanged') avatarSpriteStore: boolean = false;
   @StorageProp(APP_STORAGE_SOUL_AVATAR_PRESET) @Watch('onAnimationGateChanged') avatarPresetStore: string = 'muse';
+  @StorageProp(APP_STORAGE_SOUL_STATE_AVATARS_JSON) @Watch('onStateAvatarSignalChanged') stateAvatarsJsonStore: string = '';
   @Prop medallionSize: number = 76;
   @Prop displayName: string = 'Amber';
   @Prop isDefault: boolean = true;
   @Prop @Watch('onAnimationGateChanged') sending: boolean = false;
   @Prop @Watch('onMoodChanged') mood: AmberPersonaMood = 'idle';
+  @Prop @Watch('onStateAvatarSignalChanged') activity: PersonaAvatarActivityKind = 'idle';
   @Prop @Watch('onAnimationGateChanged') sheetOpen: boolean = false;
   @Prop @Watch('onAvatarUriChanged') customAvatarUri: string = '';
   @Prop @Watch('onAvatarUriChanged') previewPreset: string = '';
   @Prop @Watch('onAvatarUriChanged') previewSpriteSheet: boolean = false;
+  @Prop @Watch('onStateAvatarSignalChanged') usePreviewStateAvatars: boolean = false;
+  @Prop @Watch('onStateAvatarSignalChanged') previewStateAvatarsJson: string = '';
+  @Prop @Watch('onStateAvatarPreviewTrigger') previewPlayNonce: number = 0;
 
   @State private pulseScale: number = 1.0;
   @State private pulseOpacity: number = 0.35;
   @State private frameIndex: number = 0;
   @State private spriteReady: boolean = false;
   @State private staticAvatarReady: boolean = false;
+  @State private stateRestFrameTick: number = 0;
+  @State private stateLayerOpacity: number = 1.0;
 
   private frameStep: number = 0;
   private frameTimer: number = -1;
+  private stateDelayTimer: number = -1;
+  private stateDelayResolve: ((current: boolean) => void) | null = null;
+  private crossfadeCleanupTimer: number = -1;
   private pulsePhase: boolean = false;
   private loadedSpriteUri: string = '';
   private spriteGeneration: number = 0;
   private staticLoadGeneration: number = 0;
+  private stateLoadGeneration: number = 0;
+  private cachedStateJson: string = '';
+  private cachedStateMap: PersonaStateAvatarMap = {};
+  private requestedStateUri: string = '';
+  private requestedStateMode: StateAvatarPlaybackMode = 'still';
+  private requestedImmediateIdleBurst: boolean = false;
+  private statePlaybackRunning: boolean = false;
+  private displayedStateUri: string = '';
+  private stateDecodeSize: AspectPreservingSize = { width: 96, height: 96 };
+  private stateFirstFrame: image.PixelMap | null = null;
+  private stateAnimationFrame: image.PixelMap | null = null;
+  private outgoingStateFrame: image.PixelMap | null = null;
   // row-major 4x4: index = row * 4 + col
   private spritePixelMaps: image.PixelMap[] = [];
   private canvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
@@ -76,12 +121,36 @@ export struct AmberPersonaMedallion {
     return this.mood;
   }
 
+  private effectiveActivity(): PersonaAvatarActivityKind {
+    if (this.activity !== 'idle') return this.activity;
+    if (this.mood === 'running' || this.sending) return 'working';
+    return 'idle';
+  }
+
+  private effectiveStateAvatarMap(): PersonaStateAvatarMap {
+    const raw: string = this.usePreviewStateAvatars ? this.previewStateAvatarsJson : this.stateAvatarsJsonStore;
+    if (raw !== this.cachedStateJson) {
+      this.cachedStateJson = raw;
+      this.cachedStateMap = parsePersonaStateAvatarMap(raw);
+    }
+    return this.cachedStateMap;
+  }
+
+  private activeStateAvatarResolution(): PersonaStateAvatarResolution | null {
+    return resolveCustomStateAvatar(
+      this.effectiveStateAvatarMap(),
+      this.effectiveActivity(),
+      this.effectiveMood(),
+    );
+  }
+
   private effectivePreset(): string {
     const p: string = (this.previewPreset || this.avatarPresetStore).trim();
     return p.length > 0 ? p : 'muse';
   }
 
   private usesBuiltInCanvas(): boolean {
+    if (this.visibleStateAvatarFrame() !== null) return false;
     if (this.activeAvatarUri().length > 0) return false;
     const p: string = this.effectivePreset();
     return p === 'fox' || p === 'crystal' || (p === 'muse' && this.isDefault);
@@ -115,9 +184,12 @@ export struct AmberPersonaMedallion {
 
   private needsFrameLoop(): boolean {
     if (!this.mounted || this.isFrozen()) return false;
+    const m: AmberPersonaMood = this.effectiveMood();
+    if (this.visibleStateAvatarFrame() !== null) {
+      return m === 'running' || m === 'needs_input';
+    }
     if (this.usesBuiltInCanvas()) return true;
     if (this.spriteReady && this.spritePixelMaps.length >= 16) return true;
-    const m: AmberPersonaMood = this.effectiveMood();
     return m === 'running' || m === 'needs_input';
   }
 
@@ -183,20 +255,238 @@ export struct AmberPersonaMedallion {
     }, PERSONA_FRAME_INTERVAL_MS);
   }
 
+  private releaseAvatarFrame(frame: image.PixelMap | null): void {
+    if (frame !== null) {
+      try { frame.release().catch((): void => {}); } catch (_e) {}
+    }
+  }
+
+  private visibleStateAvatarFrame(): image.PixelMap | null {
+    if (this.stateRestFrameTick < 0) return null;
+    return this.stateAnimationFrame ?? this.stateFirstFrame;
+  }
+
+  private fadingStateAvatarFrame(): image.PixelMap | null {
+    return this.stateRestFrameTick >= 0 ? this.outgoingStateFrame : null;
+  }
+
+  private showStateAnimationFrame(frame: image.PixelMap | null): void {
+    if (frame === this.stateAnimationFrame) return;
+    const previous: image.PixelMap | null = this.stateAnimationFrame;
+    this.stateAnimationFrame = frame;
+    this.stateRestFrameTick += 1;
+    this.releaseAvatarFrame(previous);
+  }
+
+  private clearStateCrossfade(): void {
+    if (this.crossfadeCleanupTimer !== -1) {
+      clearTimeout(this.crossfadeCleanupTimer);
+      this.crossfadeCleanupTimer = -1;
+    }
+    const previous: image.PixelMap | null = this.outgoingStateFrame;
+    this.outgoingStateFrame = null;
+    this.stateLayerOpacity = 1.0;
+    if (previous !== null) {
+      this.stateRestFrameTick += 1;
+      this.releaseAvatarFrame(previous);
+    }
+  }
+
+  private showStateFirstFrame(uri: string, frame: image.PixelMap, size: AspectPreservingSize): void {
+    this.clearStateCrossfade();
+    const previous: image.PixelMap | null = this.stateAnimationFrame ?? this.stateFirstFrame;
+    if (this.stateAnimationFrame !== null) this.releaseAvatarFrame(this.stateFirstFrame);
+    this.stateFirstFrame = frame;
+    this.stateAnimationFrame = null;
+    this.displayedStateUri = uri;
+    this.stateDecodeSize = size;
+    if (previous !== null && !this.isFrozen()) {
+      this.outgoingStateFrame = previous;
+      this.stateLayerOpacity = 0.0;
+    } else {
+      this.releaseAvatarFrame(previous);
+    }
+    this.stateRestFrameTick += 1;
+    this.syncAnimationTimer();
+
+    if (this.outgoingStateFrame !== null) {
+      animateTo({ duration: PERSONA_STATE_CROSSFADE_MS, curve: Curve.EaseInOut }, (): void => {
+        this.stateLayerOpacity = 1.0;
+      });
+      this.crossfadeCleanupTimer = setTimeout((): void => {
+        this.clearStateCrossfade();
+      }, PERSONA_STATE_CROSSFADE_MS);
+    }
+  }
+
+  private clearStateAvatarFrames(): void {
+    this.clearStateCrossfade();
+    this.showStateAnimationFrame(null);
+    const first: image.PixelMap | null = this.stateFirstFrame;
+    this.stateFirstFrame = null;
+    this.displayedStateUri = '';
+    if (first !== null) {
+      this.stateRestFrameTick += 1;
+      this.releaseAvatarFrame(first);
+    }
+  }
+
+  private stateRequestIsCurrent(generation: number): boolean {
+    return this.mounted && generation === this.stateLoadGeneration;
+  }
+
+  private cancelStateDelay(): void {
+    if (this.stateDelayTimer !== -1) {
+      clearTimeout(this.stateDelayTimer);
+      this.stateDelayTimer = -1;
+    }
+    const resolve: ((current: boolean) => void) | null = this.stateDelayResolve;
+    this.stateDelayResolve = null;
+    if (resolve !== null) resolve(false);
+  }
+
+  private waitForStateFrame(ms: number, generation: number): Promise<boolean> {
+    if (!this.stateRequestIsCurrent(generation)) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve): void => {
+      this.stateDelayResolve = resolve;
+      this.stateDelayTimer = setTimeout((): void => {
+        this.stateDelayTimer = -1;
+        this.stateDelayResolve = null;
+        resolve(this.stateRequestIsCurrent(generation));
+      }, ms);
+    });
+  }
+
+  private async playStateAvatar(
+    uri: string, mode: StateAvatarPlaybackMode, immediateIdleBurst: boolean, generation: number,
+  ): Promise<void> {
+    if (uri === this.displayedStateUri && mode === 'still') return;
+    const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const localPath: string = managedPersonaSlotPath(context.filesDir, uri);
+    if (localPath.length === 0) throw new Error('分状态头像路径无效');
+    const source: image.ImageSource = image.createImageSource(localPath);
+    try {
+      if (uri !== this.displayedStateUri) {
+        const info: image.ImageInfo = await source.getImageInfo();
+        if (!this.stateRequestIsCurrent(generation)) return;
+        const targetPx: number = Math.max(96, Math.round(vp2px(this.medallionSize)));
+        const size: AspectPreservingSize = computeAspectPreservingDecodeSize(info.size.width, info.size.height, targetPx);
+        const first: image.PixelMap = await source.createPixelMap({
+          index: 0,
+          desiredSize: { width: size.width, height: size.height },
+        });
+        if (!this.stateRequestIsCurrent(generation)) {
+          this.releaseAvatarFrame(first);
+          return;
+        }
+        this.showStateFirstFrame(uri, first, size);
+      }
+      if (mode === 'still' || !this.stateRequestIsCurrent(generation)) return;
+
+      const frameCount: number = await source.getFrameCount();
+      if (frameCount <= 1 || !this.stateRequestIsCurrent(generation)) return;
+      let delays: number[] = [];
+      try { delays = await source.getDelayTimeList(); } catch (_e) {}
+      let skipRest: boolean = immediateIdleBurst;
+      while (this.stateRequestIsCurrent(generation)) {
+        if (mode === 'idle' && !skipRest) {
+          const restMs: number = computeNextMuseIdleRestMs(Math.random());
+          if (!await this.waitForStateFrame(restMs, generation)) return;
+        }
+        skipRest = false;
+        // 保留首帧，逐张预解码下一帧；一轮结束后显示首帧，并重新开始静息计时。
+        for (let index: number = 1; index < frameCount && this.stateRequestIsCurrent(generation); index++) {
+          const dueAt: number = Date.now() + normalizeGifFrameDelayMs(delays[index - 1] ?? 0);
+          const frame: image.PixelMap = await source.createPixelMap({
+            index,
+            desiredSize: { width: this.stateDecodeSize.width, height: this.stateDecodeSize.height },
+          });
+          if (!await this.waitForStateFrame(dueAt - Date.now(), generation) || !this.stateRequestIsCurrent(generation)) {
+            this.releaseAvatarFrame(frame);
+            return;
+          }
+          this.showStateAnimationFrame(frame);
+        }
+        if (!await this.waitForStateFrame(normalizeGifFrameDelayMs(delays[frameCount - 1] ?? 0), generation)) return;
+        if (!this.stateRequestIsCurrent(generation)) return;
+        this.showStateAnimationFrame(null);
+      }
+    } finally {
+      try { await source.release(); } catch (_e) {}
+    }
+  }
+
+  private async runStateAvatarPlayback(): Promise<void> {
+    if (!this.mounted || this.statePlaybackRunning || this.requestedStateUri.length === 0) return;
+    this.statePlaybackRunning = true;
+    const generation: number = this.stateLoadGeneration;
+    try {
+      await this.playStateAvatar(
+        this.requestedStateUri, this.requestedStateMode, this.requestedImmediateIdleBurst, generation,
+      );
+    } catch (_e) {
+      if (this.stateRequestIsCurrent(generation)) {
+        if (this.displayedStateUri !== this.requestedStateUri) this.clearStateAvatarFrames();
+        else this.showStateAnimationFrame(null);
+        this.syncAnimationTimer();
+      }
+    } finally {
+      this.statePlaybackRunning = false;
+      // 槽位快速切换时等旧解码归还资源，只启动最后一个请求。
+      if (generation !== this.stateLoadGeneration) this.runStateAvatarPlayback().catch((): void => {});
+    }
+  }
+
+  private syncStateGifPlayback(immediateIdleBurst: boolean): void {
+    if (!this.mounted) return;
+    const resolution: PersonaStateAvatarResolution | null = this.activeStateAvatarResolution();
+    const uri: string = resolution?.entry.uri ?? '';
+    const mode: StateAvatarPlaybackMode = this.isFrozen() || uri.length === 0 ? 'still'
+      : shouldUseMuseIdleRhythm(this.effectiveActivity(), this.effectiveMood()) ? 'idle' : 'loop';
+    if (uri === this.requestedStateUri && mode === this.requestedStateMode && !immediateIdleBurst) return;
+    this.requestedStateUri = uri;
+    this.requestedStateMode = mode;
+    this.requestedImmediateIdleBurst = immediateIdleBurst;
+    this.stateLoadGeneration += 1;
+    this.cancelStateDelay();
+    if (mode === 'still') this.clearStateCrossfade();
+    if (uri.length === 0) {
+      this.clearStateAvatarFrames();
+      this.syncAnimationTimer();
+      return;
+    }
+    if (mode === 'still' || uri === this.displayedStateUri) this.showStateAnimationFrame(null);
+    this.runStateAvatarPlayback().catch((): void => {});
+  }
+
   onAnimationGateChanged(): void {
     this.syncAnimationTimer();
+    this.syncStateGifPlayback(false);
     this.redrawCanvas();
   }
 
   onMoodChanged(): void {
     this.redrawCanvas();
     this.syncAnimationTimer();
+    this.syncStateGifPlayback(false);
+  }
+
+  onStateAvatarSignalChanged(): void {
+    this.syncAnimationTimer();
+    this.syncStateGifPlayback(false);
+    this.redrawCanvas();
+  }
+
+  onStateAvatarPreviewTrigger(): void {
+    this.syncStateGifPlayback(true);
   }
 
   onAvatarUriChanged(): void {
     this.syncStaticAvatarCacheAsync();
     this.reloadSpriteSheetAsync();
     this.syncAnimationTimer();
+    this.syncStateGifPlayback(false);
   }
 
   aboutToAppear(): void {
@@ -204,15 +494,20 @@ export struct AmberPersonaMedallion {
     this.syncStaticAvatarCacheAsync();
     this.reloadSpriteSheetAsync();
     this.syncAnimationTimer();
+    this.syncStateGifPlayback(false);
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
     this.canvasReady = false;
     this.stopTimer();
+    this.cancelStateDelay();
+    this.requestedStateUri = '';
     this.spriteGeneration += 1;
     this.staticLoadGeneration += 1;
+    this.stateLoadGeneration += 1;
     this.releaseSpriteFrames();
+    this.clearStateAvatarFrames();
   }
 
   private cachedStaticAvatarPixelMap(): image.PixelMap | null {
@@ -488,6 +783,29 @@ export struct AmberPersonaMedallion {
     return Array.from(trimmed)[0].toUpperCase();
   }
 
+  @Builder
+  private StateGifAvatarLayer(): void {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.fadingStateAvatarFrame() !== null) {
+        Image(this.fadingStateAvatarFrame()!)
+          .width(this.medallionSize - 6)
+          .height(this.medallionSize - 6)
+          .objectFit(ImageFit.Cover)
+          .syncLoad(true)
+      }
+      Image(this.visibleStateAvatarFrame()!)
+        .width(this.medallionSize - 6)
+        .height(this.medallionSize - 6)
+        .objectFit(ImageFit.Cover)
+        .syncLoad(true)
+        .opacity(this.stateLayerOpacity)
+    }
+    .width(this.medallionSize - 6)
+    .height(this.medallionSize - 6)
+    .borderRadius(999)
+    .clip(true)
+  }
+
   build(): void {
     Stack({ alignContent: Alignment.Center }) {
       if (this.effectiveMood() === 'running' || this.effectiveMood() === 'needs_input' || this.effectiveMood() === 'blocked') {
@@ -503,7 +821,9 @@ export struct AmberPersonaMedallion {
       }
 
       Stack({ alignContent: Alignment.Center }) {
-        if (this.activeAvatarUri().length > 0 && this.currentSpritePixelMap() !== null) {
+        if (this.visibleStateAvatarFrame() !== null) {
+          this.StateGifAvatarLayer()
+        } else if (this.activeAvatarUri().length > 0 && this.currentSpritePixelMap() !== null) {
           Image(this.currentSpritePixelMap()!)
             .width(this.medallionSize - 6)
             .height(this.medallionSize - 6)

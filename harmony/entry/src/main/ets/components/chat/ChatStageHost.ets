@@ -12,6 +12,7 @@ import type {
   ConversationRecap,
   ConversationRecapNode,
   NotesWallEntry,
+  PersonaAvatarActivityKind,
   PersonalTodoItem,
   SandboxActivityUiState,
   SpecialistBot,
@@ -70,6 +71,7 @@ export struct ChatStageHost {
   @Prop activeSpecialistBot: SpecialistBot | null = null;
   @Prop sending: boolean = false;
   @Prop mood: AmberPersonaMood = 'idle';
+  @Prop personaActivity: PersonaAvatarActivityKind = 'idle';
   @Prop personaStatusText: string = '本机';
   @Prop personaIsLocal: boolean = true;
   @Prop modalOverlayOpen: boolean = false;
@@ -307,6 +309,7 @@ export struct ChatStageHost {
                 isDefault: this.agentSoulIsDefault,
                 sending: this.sending,
                 mood: this.mood,
+                activity: this.personaActivity,
                 sheetOpen: this.modalOverlayOpen,
               })
             }

@@ -10,7 +10,11 @@ import {
   ACCENT, accentSoftBg, BG, ERROR, ERROR_BG, HOME_GLASS_SHADOW, INK, INK2, INK3, LABEL, LINE, META, SURFACE, SURFACE2,
 } from '../../design/tokens.ets';
 import { FONT_SANS } from '../../design/fonts.ets';
-import { APP_STORAGE_SOUL_AVATAR_URI } from '../../platform_impl/AgentSoulSync.ets';
+import {
+  APP_STORAGE_SOUL_AVATAR_URI,
+  APP_STORAGE_SOUL_STATE_AVATARS_JSON,
+} from '../../platform_impl/AgentSoulSync.ets';
+import { parsePersonaStateAvatarMap, resolveCustomStateAvatar } from '@amber/chat-domain';
 import { Icon } from '../ui/Icon.ets';
 
 @Component
@@ -107,6 +111,7 @@ export struct MessageReactionBadges {
   @StorageProp('reduceMotion') reduceMotion: boolean = false;
   @StorageProp('darkMode') darkMode: boolean = false;
   @StorageProp(APP_STORAGE_SOUL_AVATAR_URI) avatarUriStore: string = '';
+  @StorageProp(APP_STORAGE_SOUL_STATE_AVATARS_JSON) stateAvatarsJsonStore: string = '';
   @Prop reactions: MessageReactions;
   @Prop isUserBubble: boolean = false;
   @Prop canReact: boolean = true;
@@ -145,6 +150,12 @@ export struct MessageReactionBadges {
     return Array.from(clean)[0]?.toUpperCase() ?? 'A';
   }
 
+  private resolvedMiniAvatarUri(): string {
+    const stateRes = resolveCustomStateAvatar(parsePersonaStateAvatarMap(this.stateAvatarsJsonStore), 'idle', 'idle');
+    if (stateRes !== null && !stateRes.entry.isAnimated) return stateRes.entry.uri;
+    return this.avatarUriStore.trim();
+  }
+
   @Builder
   private AgentMiniAvatar(): void {
     Stack({ alignContent: Alignment.Center }) {
@@ -152,12 +163,13 @@ export struct MessageReactionBadges {
         Text(this.specialistBotEmoji.trim())
           .fontSize(9.5)
           .maxLines(1)
-      } else if (this.avatarUriStore.trim().length > 0) {
-        Image(this.avatarUriStore.trim())
+      } else if (this.resolvedMiniAvatarUri().length > 0) {
+        Image(this.resolvedMiniAvatarUri())
           .width(16)
           .height(16)
           .borderRadius(999)
           .objectFit(ImageFit.Cover)
+          .autoResize(true)
       } else {
         Text(this.agentInitial())
           .fontSize(9)
