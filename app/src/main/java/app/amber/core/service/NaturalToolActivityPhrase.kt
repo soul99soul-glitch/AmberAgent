@@ -71,6 +71,7 @@ private fun formatDeviceCallSubToolAction(subTool: String?): String? = when (sub
     "file_write", "file_edit", "mac_write_file" -> "整理文件"
     "clipboard", "clipboard_read", "clipboard_get" -> "读取剪贴板"
     "clipboard_write", "clipboard_set" -> "写入剪贴板"
+    "device_wake" -> "唤醒目标设备"
     "open_app", "mac_open_app" -> "打开应用"
     else -> null
 }
@@ -217,6 +218,7 @@ internal fun describeToolActivityNaturally(
         "relay_list_inbox" -> "正在查看跨端收件箱"
         "relay_receive_item" -> "正在接收跨端内容"
         "device_list" -> "正在查看在线设备…"
+        "device_wake" -> "正在唤醒目标设备…"
         "send_to_device" -> "正在发给 ${resolveCrossDeviceName(arguments)}…"
         "device_send_file" -> "正在把文件发给 ${resolveCrossDeviceName(arguments)}…"
         "device_screen_snapshot" -> {

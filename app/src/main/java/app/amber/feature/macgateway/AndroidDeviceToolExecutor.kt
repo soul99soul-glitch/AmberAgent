@@ -14,8 +14,13 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
+import app.amber.core.automation.AmberAccessibilityService
 import app.amber.core.automation.display.VirtualDisplayRunRegistry
 import app.amber.feature.tools.MediaSourceKind
 import app.amber.feature.tools.SafeMediaSourceResolver
@@ -27,6 +32,7 @@ import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -83,6 +89,13 @@ interface AndroidDeviceToolDelegate {
         timeoutMs: Long,
         relayUploader: (suspend (RelayItemCreateRequest) -> RelayItemMeta)?,
     ): DeviceToolExecutionOutcome
+    suspend fun wakeDevice(
+        bringToForeground: Boolean,
+        isForeground: Boolean,
+    ): DeviceToolExecutionOutcome = DeviceToolExecutionOutcome(
+        DeviceToolContract.STATUS_UNSUPPORTED,
+        buildJsonObject { put("error", "device_wake_unavailable") },
+    )
     suspend fun closeRemoteVirtualScreen() = Unit
 
 }
@@ -147,10 +160,42 @@ class AndroidDeviceToolExecutor(
             withTimeoutOrNull(budget) {
                 if (!consentProvider().isAllowed(consentKey)) throw SecurityException()
                 when (tool) {
-                    DeviceToolContract.TOOL_DEVICE_STATUS -> DeviceToolExecutionOutcome(
-                        DeviceToolContract.STATUS_OK,
-                        delegate.readDeviceStatus(isForegroundProvider()),
-                    )
+                    DeviceToolContract.TOOL_DEVICE_STATUS -> {
+                        val statusJson = delegate.readDeviceStatus(isForegroundProvider())
+                        val keyguardSecure = statusJson.flag("keyguardSecure") ?: false
+                        val deviceLocked = statusJson.flag("deviceLocked") ?: false
+                        val canRemoteWake = consentProvider().isAllowed(DeviceToolContract.CONSENT_REMOTE_WAKE) &&
+                            !keyguardSecure && !deviceLocked
+                        DeviceToolExecutionOutcome(
+                            DeviceToolContract.STATUS_OK,
+                            JsonObject(
+                                statusJson + mapOf(
+                                    "keyguardSecure" to JsonPrimitive(keyguardSecure),
+                                    "canRemoteWake" to JsonPrimitive(canRemoteWake),
+                                ),
+                            ),
+                        )
+                    }
+                    DeviceToolContract.TOOL_DEVICE_WAKE -> {
+                        val isForeground = isForegroundProvider()
+                        val statusJson = delegate.readDeviceStatus(isForeground)
+                        val keyguardSecure = statusJson.flag("keyguardSecure") ?: false
+                        val deviceLocked = statusJson.flag("deviceLocked") ?: false
+                        if (keyguardSecure || deviceLocked) {
+                            secureLockNotSupportedOutcome(
+                                keyguardSecure = keyguardSecure,
+                                deviceLocked = deviceLocked,
+                            )
+                        } else {
+                            val bringToForeground = item.args.flag("bringToForeground")
+                                ?: item.args.flag("bring_to_foreground")
+                                ?: true
+                            delegate.wakeDevice(
+                                bringToForeground = bringToForeground,
+                                isForeground = isForeground,
+                            )
+                        }
+                    }
                     DeviceToolContract.TOOL_CLIPBOARD_READ ->
                         delegate.readClipboard(isForegroundProvider(), (item.args.int("maxChars") ?: 4_000).coerceIn(1, 16_000))
                     DeviceToolContract.TOOL_CLIPBOARD_WRITE -> {
@@ -356,6 +401,19 @@ class AndroidDeviceToolExecutor(
                 parameters = buildJsonObject {
                     put("type", "object")
                     put("properties", buildJsonObject {})
+                },
+            )
+            DeviceToolContract.TOOL_DEVICE_WAKE -> DeviceToolSpec(
+                name = tool,
+                description = "仅适用于无密码锁屏且已授权的 Android 设备，可在 device_status 显示 keyguardLocked=true 且 canRemoteWake=true 时先唤醒解锁再执行剪贴板/虚拟屏等操作。",
+                parameters = buildJsonObject {
+                    put("type", "object")
+                    put("properties", buildJsonObject {
+                        put("bringToForeground", buildJsonObject {
+                            put("type", "boolean")
+                            put("description", "Bring Amber to foreground after unlocking (default true).")
+                        })
+                    })
                 },
             )
             DeviceToolContract.TOOL_CLIPBOARD_READ -> DeviceToolSpec(
@@ -573,6 +631,11 @@ class SystemAndroidDeviceToolDelegate(
     private val context: Context,
     private val mediaResolver: SafeMediaSourceResolver,
     private val virtualScreenBridgeProvider: () -> VirtualScreenRemoteBridge?,
+    private val isForegroundProvider: () -> Boolean = {
+        runCatching {
+            ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }.getOrDefault(false)
+    },
 ) : AndroidDeviceToolDelegate {
     private var remoteBridge: VirtualScreenRemoteBridge? = null
 
@@ -594,6 +657,7 @@ class SystemAndroidDeviceToolDelegate(
         val keyguard = context.getSystemService(KeyguardManager::class.java)
         val deviceLocked = runCatching { keyguard?.isDeviceLocked == true }.getOrDefault(false)
         val keyguardLocked = runCatching { keyguard?.isKeyguardLocked == true }.getOrDefault(false)
+        val keyguardSecure = runCatching { keyguard?.isKeyguardSecure == true }.getOrDefault(false)
 
         val modelName = AndroidDeviceNameResolver.resolve(context)
 
@@ -608,6 +672,7 @@ class SystemAndroidDeviceToolDelegate(
             put("network", networkType)
             put("deviceLocked", deviceLocked)
             put("keyguardLocked", keyguardLocked)
+            put("keyguardSecure", keyguardSecure)
             put("foreground", isForeground)
             put("activeVirtualScreenCount", activeRuns.size)
             activeRuns.values.firstOrNull()?.let { run ->
@@ -988,6 +1053,157 @@ class SystemAndroidDeviceToolDelegate(
         }
     }
 
+    override suspend fun wakeDevice(
+        bringToForeground: Boolean,
+        isForeground: Boolean,
+    ): DeviceToolExecutionOutcome = WakeUnlockCoordinator.runSerialized {
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        val powerManager = context.getSystemService(PowerManager::class.java)
+        val initialSecure = runCatching { keyguard?.isKeyguardSecure == true }.getOrDefault(false)
+        val initialDeviceLocked = runCatching { keyguard?.isDeviceLocked == true }.getOrDefault(false)
+        if (initialSecure || initialDeviceLocked) {
+            return@runSerialized secureLockNotSupportedOutcome(initialSecure, initialDeviceLocked)
+        }
+
+        @Suppress("DEPRECATION")
+        val wakeLock = runCatching {
+            powerManager?.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "amber:device_wake",
+            )?.apply {
+                setReferenceCounted(false)
+                acquire(3_000L)
+            }
+        }.getOrNull()
+
+        try {
+            if (powerManager != null && !runCatching { powerManager.isInteractive }.getOrDefault(true)) {
+                val wakeDeadline = System.currentTimeMillis() + 400L
+                while (System.currentTimeMillis() < wakeDeadline && !runCatching { powerManager.isInteractive }.getOrDefault(true)) {
+                    delay(50L)
+                }
+            }
+
+            val postWakeSecure = runCatching { keyguard?.isKeyguardSecure == true }.getOrDefault(false)
+            val postWakeDeviceLocked = runCatching { keyguard?.isDeviceLocked == true }.getOrDefault(false)
+            if (postWakeSecure || postWakeDeviceLocked) {
+                return@runSerialized secureLockNotSupportedOutcome(postWakeSecure, postWakeDeviceLocked)
+            }
+
+            val keyguardLocked = runCatching { keyguard?.isKeyguardLocked == true }.getOrDefault(false)
+            if (!keyguardLocked) {
+                val finalForeground = if (!bringToForeground || isForeground) {
+                    isForeground
+                } else {
+                    val launcher = AmberAccessibilityService.getActiveService() ?: context
+                    val launched = WakeUnlockCoordinator.launchRouteActivity(launcher)
+                    if (launched) waitForForegroundSettled(timeoutMs = 800L) else isForegroundProvider()
+                }
+                return@runSerialized wakeSuccessOutcome(
+                    foreground = finalForeground,
+                    method = WakeUnlockCoordinator.METHOD_ALREADY_UNLOCKED,
+                )
+            }
+
+            val canDrawOverlays = runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
+            val activeService = AmberAccessibilityService.getActiveService()
+            if (!isForeground && !canDrawOverlays && activeService == null) {
+                return@runSerialized backgroundWakePermissionRequiredOutcome()
+            }
+
+            when (val launch = WakeUnlockCoordinator.launchWakeActivityAndAwait(context, bringToForeground)) {
+                WakeActivityLaunchOutcome.BlockedByBackgroundPolicy -> {
+                    val fallbackService = AmberAccessibilityService.getActiveService()
+                    if (fallbackService != null) {
+                        WakeUnlockCoordinator.performCenterSwipeUp(context, fallbackService)
+                        val unlocked = WakeUnlockCoordinator.waitForKeyguardUnlocked(keyguard, timeoutMs = 1_200L, stepMs = 100L)
+                        val finalSecure = runCatching { keyguard?.isKeyguardSecure == true }.getOrDefault(false)
+                        val finalDeviceLocked = runCatching { keyguard?.isDeviceLocked == true }.getOrDefault(false)
+                        if (finalSecure || finalDeviceLocked) {
+                            return@runSerialized secureLockNotSupportedOutcome(finalSecure, finalDeviceLocked)
+                        }
+                        if (unlocked) {
+                            val finalForeground = if (bringToForeground) {
+                                val launched = WakeUnlockCoordinator.launchRouteActivity(fallbackService)
+                                if (launched) waitForForegroundSettled(timeoutMs = 800L) else isForegroundProvider()
+                            } else {
+                                isForeground
+                            }
+                            return@runSerialized wakeSuccessOutcome(
+                                foreground = finalForeground,
+                                method = WakeUnlockCoordinator.METHOD_ACCESSIBILITY_SWIPE,
+                            )
+                        }
+                    }
+                    backgroundWakePermissionRequiredOutcome()
+                }
+                is WakeActivityLaunchOutcome.Completed -> when (val outcome = launch.outcome) {
+                    is WakeActivityOutcome.SecureLockBlocked ->
+                        secureLockNotSupportedOutcome(outcome.keyguardSecure, outcome.deviceLocked)
+                    is WakeActivityOutcome.UnlockFailed -> DeviceToolExecutionOutcome(
+                        DeviceToolContract.STATUS_ERROR,
+                        buildJsonObject {
+                            put("error", outcome.error)
+                            put("woken", runCatching { powerManager?.isInteractive == true }.getOrDefault(false))
+                            put("unlocked", false)
+                            put("keyguardLocked", outcome.keyguardLocked)
+                            put("keyguardSecure", outcome.keyguardSecure)
+                            put("deviceLocked", outcome.deviceLocked)
+                        },
+                    )
+                    is WakeActivityOutcome.Success -> {
+                        if (bringToForeground && outcome.routeLaunched) {
+                            delay(300L)
+                        }
+                        val finalSecure = runCatching { keyguard?.isKeyguardSecure == true }.getOrDefault(false)
+                        val finalDeviceLocked = runCatching { keyguard?.isDeviceLocked == true }.getOrDefault(false)
+                        if (finalSecure || finalDeviceLocked) {
+                            return@runSerialized secureLockNotSupportedOutcome(finalSecure, finalDeviceLocked)
+                        }
+                        val finalKeyguardLocked = runCatching { keyguard?.isKeyguardLocked == true }.getOrDefault(false)
+                        if (finalKeyguardLocked) {
+                            return@runSerialized DeviceToolExecutionOutcome(
+                                DeviceToolContract.STATUS_ERROR,
+                                buildJsonObject {
+                                    put("error", "keyguard_dismiss_failed")
+                                    put("woken", runCatching { powerManager?.isInteractive == true }.getOrDefault(false))
+                                    put("unlocked", false)
+                                    put("keyguardLocked", true)
+                                    put("keyguardSecure", false)
+                                    put("deviceLocked", false)
+                                },
+                            )
+                        }
+                        val finalForeground = if (bringToForeground) {
+                            outcome.routeLaunched || isForegroundProvider()
+                        } else {
+                            isForeground
+                        }
+                        wakeSuccessOutcome(
+                            foreground = finalForeground,
+                            method = outcome.method,
+                        )
+                    }
+                }
+            }
+        } finally {
+            runCatching {
+                if (wakeLock?.isHeld == true) wakeLock.release()
+            }
+        }
+    }
+
+    private suspend fun waitForForegroundSettled(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isForegroundProvider()) return true
+            delay(80L)
+        }
+        return isForegroundProvider()
+    }
+
     override suspend fun closeRemoteVirtualScreen() {
         remoteBridge?.closeRemoteScreen()
     }
@@ -1121,3 +1337,40 @@ class SystemAndroidDeviceToolDelegate(
         )
     }
 }
+
+internal fun secureLockNotSupportedOutcome(
+    keyguardSecure: Boolean,
+    deviceLocked: Boolean,
+): DeviceToolExecutionOutcome = DeviceToolExecutionOutcome(
+    DeviceToolContract.STATUS_DENIED,
+    buildJsonObject {
+        put("error", "secure_lock_not_supported")
+        put("keyguardSecure", keyguardSecure)
+        put("deviceLocked", deviceLocked)
+    },
+)
+
+internal fun backgroundWakePermissionRequiredOutcome(): DeviceToolExecutionOutcome =
+    DeviceToolExecutionOutcome(
+        DeviceToolContract.STATUS_DENIED,
+        buildJsonObject {
+            put("error", "background_wake_permission_required")
+            put("hint", "请在本机为 Amber 开启悬浮窗权限（允许显示在其他应用上层）")
+        },
+    )
+
+internal fun wakeSuccessOutcome(
+    foreground: Boolean,
+    method: String,
+): DeviceToolExecutionOutcome = DeviceToolExecutionOutcome(
+    DeviceToolContract.STATUS_OK,
+    buildJsonObject {
+        put("woken", true)
+        put("unlocked", true)
+        put("keyguardLocked", false)
+        put("keyguardSecure", false)
+        put("deviceLocked", false)
+        put("foreground", foreground)
+        put("method", method)
+    },
+)

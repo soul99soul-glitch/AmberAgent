@@ -137,6 +137,15 @@
       android:exported="false"
       android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     <activity
+      android:name="app.amber.feature.macgateway.WakeUnlockActivity"
+      android:excludeFromRecents="true"
+      android:exported="false"
+      android:launchMode="singleInstance"
+      android:noHistory="true"
+      android:showWhenLocked="true"
+      android:theme="@style/Theme.amberagent.WakeUnlock"
+      android:turnScreenOn="true" />
+    <activity
       android:name="app.amber.core.automation.display.IsolationProbeMainActivity"
       android:exported="false"
       android:theme="@style/Theme.amberagent"

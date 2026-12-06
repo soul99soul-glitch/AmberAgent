@@ -164,6 +164,7 @@ private fun remoteDeviceCallActionLabel(remoteTool: String?): String = when (rem
     -> "查看屏幕画面"
     DeviceToolContract.TOOL_SCREEN_RECORD -> "录制屏幕画面"
     DeviceToolContract.TOOL_VIRTUAL_SCREEN_RUN -> "操作虚拟屏"
+    DeviceToolContract.TOOL_DEVICE_WAKE -> "唤醒并解锁设备"
     else -> "协助处理"
 }
 
@@ -215,6 +216,7 @@ internal fun formatCrossDeviceToolTitle(toolName: String, arguments: JsonElement
             "screen_screenshot",
             -> "查看 $target 屏幕"
             DeviceToolContract.TOOL_SCREEN_RECORD -> "录制 $target 屏幕"
+            DeviceToolContract.TOOL_DEVICE_WAKE -> "唤醒 $target"
             else -> "$target · $action"
         }
     }
@@ -310,6 +312,7 @@ internal fun formatApprovalCardSummary(
             "screen_screenshot",
             -> "查看 $target 的屏幕画面"
             DeviceToolContract.TOOL_SCREEN_RECORD -> "录制 $target 的屏幕画面"
+            DeviceToolContract.TOOL_DEVICE_WAKE -> "唤醒并解锁 $target"
             else -> "让 $target 协助处理"
         }
     }

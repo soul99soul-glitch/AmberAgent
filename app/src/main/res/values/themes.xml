@@ -6,4 +6,13 @@
     <style name="Theme.amberagent" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="android:windowBackground">@drawable/amber_launch_background</item>
     </style>
+
+    <style name="Theme.amberagent.WakeUnlock" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

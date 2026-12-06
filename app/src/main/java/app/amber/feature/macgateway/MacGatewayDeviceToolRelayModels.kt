@@ -36,8 +36,10 @@ object DeviceToolContract {
     const val CONSENT_VIRTUAL_SCREEN = "virtualScreen"
     const val CONSENT_SCREEN_SNAPSHOT = "screen.snapshot"
     const val CONSENT_SCREEN_RECORD = "screen.record"
+    const val CONSENT_REMOTE_WAKE = "remoteWake"
 
     const val TOOL_DEVICE_STATUS = "device_status"
+    const val TOOL_DEVICE_WAKE = "device_wake"
     const val TOOL_CLIPBOARD_READ = "device_clipboard_read"
     const val TOOL_CLIPBOARD_WRITE = "device_clipboard_write"
     const val TOOL_MEDIA_SEARCH = "device_media_search"
@@ -56,6 +58,7 @@ object DeviceToolContract {
 
     val ANDROID_TOOLS: List<String> = listOf(
         TOOL_DEVICE_STATUS,
+        TOOL_DEVICE_WAKE,
         TOOL_CLIPBOARD_READ,
         TOOL_CLIPBOARD_WRITE,
         TOOL_MEDIA_SEARCH,
@@ -69,6 +72,7 @@ object DeviceToolContract {
 
     fun consentKeyForTool(tool: String): String? = when (tool.trim()) {
         TOOL_DEVICE_STATUS -> CONSENT_DEVICE_STATUS
+        TOOL_DEVICE_WAKE -> CONSENT_REMOTE_WAKE
         TOOL_CLIPBOARD_READ, TOOL_CLIPBOARD_WRITE -> CONSENT_CLIPBOARD
         TOOL_MEDIA_SEARCH, TOOL_MEDIA_LATEST, TOOL_MEDIA_READ -> CONSENT_MEDIA_BRIDGE
         TOOL_VIRTUAL_SCREEN_SCREENSHOT, TOOL_VIRTUAL_SCREEN_RUN -> CONSENT_VIRTUAL_SCREEN

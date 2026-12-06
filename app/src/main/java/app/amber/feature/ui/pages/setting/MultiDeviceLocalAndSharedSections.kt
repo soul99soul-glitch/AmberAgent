@@ -1430,6 +1430,16 @@ internal fun LocalDeviceMultiDeviceTab(
                         }
                     },
                 )
+                ExperimentDivider(startPadding = 0.dp)
+                LocalCapabilitySwitchRow(
+                    title = "远端唤醒无密码锁屏",
+                    subtitle = "仅未设锁屏密码时生效，允许其他设备远程点亮并解锁",
+                    checked = consent.enabled && consent.remoteWake,
+                    enabled = !busy && cloudConnected,
+                    onCheckedChange = { checked ->
+                        updateConsent { it.copy(enabled = it.enabled || checked, remoteWake = checked) }
+                    },
+                )
             }
         }
 
@@ -1558,6 +1568,7 @@ private fun humanDeviceCapabilityLabels(tools: List<String>): List<String> {
             tool.contains("clipboard") -> labels += "剪贴板"
             tool.contains("media") -> labels += "相册与文件"
             tool == DeviceToolContract.TOOL_DEVICE_STATUS -> labels += "设备状态"
+            tool == DeviceToolContract.TOOL_DEVICE_WAKE -> labels += "远端唤醒"
             tool.startsWith("mac_") -> labels += "Mac 远程执行"
         }
     }
