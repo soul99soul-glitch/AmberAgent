@@ -15,10 +15,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -72,6 +72,7 @@ internal fun Paragraph(
     plainSuffixStyle: TextStyle = LocalTextStyle.current,
     liveSuffix: String = "",
     liveSuffixSourceOffset: Int = 0,
+    revealNowSeedNanos: () -> Long = System::nanoTime,
 ) {
     // dumpAst(node, content)
     // Cache the AST-walk result so a per-frame recomposition (triggered by
@@ -264,17 +265,12 @@ internal fun Paragraph(
         val streamingTail = inlineLiveSuffix.isNotEmpty() || plainLiveSuffix.isNotEmpty()
         val inlineRevealClock = remember { StreamingCharRevealClock() }
         val plainRevealClock = remember { StreamingCharRevealClock() }
+        val revealFadeNanos = STREAMING_CHAR_REVEAL_FADE_MS * 1_000_000L
         // Seeded with System.nanoTime, NOT 0: Choreographer frame nanos share
         // the System.nanoTime timebase, and characters stamped before the
         // first frame callback would otherwise read as ages old and skip
         // their fade entirely.
-        var revealNowNanos by remember { mutableLongStateOf(System.nanoTime()) }
-        LaunchedEffect(streamingTail) {
-            if (!streamingTail) return@LaunchedEffect
-            while (true) {
-                withFrameNanos { revealNowNanos = it }
-            }
-        }
+        var revealNowNanos by remember { mutableLongStateOf(revealNowSeedNanos()) }
         // Promotion continuity: when a parse tick promotes suffix text into
         // staticAnnotated, the newest characters are usually still mid-fade.
         // They keep their own per-character clock curves on the settled side
@@ -282,21 +278,40 @@ internal fun Paragraph(
         // snap to opaque and no catch-up brightness ramp sweeping the writing
         // head at every tick.
         val staticLength = staticAnnotated.length
-        var settledCatchupStart by remember { mutableIntStateOf(staticLength) }
-        var prevStaticLength by remember { mutableIntStateOf(staticLength) }
-        var settledCatchupSuffixOffset by remember { mutableIntStateOf(-1) }
-        LaunchedEffect(staticLength) {
-            if (staticLength > prevStaticLength && prevStaticLength > 0) {
-                settledCatchupStart = prevStaticLength
-                // The promoted text is exactly the suffix head that just left:
-                // walk its source base back by the promoted length (combined
-                // and source lengths match for verbatim prose appends; on a
-                // transforming promotion the keys simply miss → opaque).
-                settledCatchupSuffixOffset =
-                    (liveSuffixSourceOffset - (staticLength - prevStaticLength)).coerceAtLeast(0)
-                prevStaticLength = staticLength
-            } else {
-                prevStaticLength = staticLength
+        val settledCatchup = remember { SettledRevealCatchupState(staticLength) }
+        settledCatchup.sync(
+            staticLength = staticLength,
+            hasInlineLiveSuffix = inlineLiveSuffix.isNotEmpty(),
+            liveSuffixSourceOffset = liveSuffixSourceOffset,
+            clock = inlineRevealClock,
+            nowNanos = revealNowNanos,
+            fadeNanos = revealFadeNanos,
+        )
+        val settledCatchupStart = settledCatchup.start
+        val settledCatchupSuffixOffset = settledCatchup.suffixOffset
+        val hasPendingCatchup = settledCatchup.hasPendingReveal(
+            staticLength = staticLength,
+            clock = inlineRevealClock,
+            nowNanos = revealNowNanos,
+            fadeNanos = revealFadeNanos,
+        )
+        val revealClockActive = streamingTail || hasPendingCatchup
+        val currentStreamingTail by rememberUpdatedState(streamingTail)
+        val currentStaticLength by rememberUpdatedState(staticLength)
+        LaunchedEffect(revealClockActive) {
+            if (!revealClockActive) return@LaunchedEffect
+            while (true) {
+                val frameNanos = withFrameNanos { it }
+                revealNowNanos = frameNanos
+                if (!currentStreamingTail && !settledCatchup.hasPendingReveal(
+                        staticLength = currentStaticLength,
+                        clock = inlineRevealClock,
+                        nowNanos = frameNanos,
+                        fadeNanos = revealFadeNanos,
+                    )
+                ) {
+                    settledCatchup.clear(currentStaticLength)
+                }
             }
         }
         val annotatedString = remember(
@@ -304,6 +319,8 @@ internal fun Paragraph(
             staticLength,
             revealNowNanos,
             baseColor,
+            settledCatchupStart,
+            settledCatchupSuffixOffset,
         ) {
             applyStreamingCharReveal(
                 combined = combined,

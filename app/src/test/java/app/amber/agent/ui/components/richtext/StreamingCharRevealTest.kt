@@ -3,6 +3,7 @@ package app.amber.feature.ui.components.richtext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.buildAnnotatedString
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -258,5 +259,87 @@ class StreamingCharRevealTest {
         val first = out.spanStyles.first().item
         assertEquals(0f, first.color.alpha, 0.001f)
         assertNotNull(first.baselineShift)
+    }
+
+    @Test
+    fun `hasPendingReveal tracks unfinished characters and respects offset range`() {
+        val c = clock()
+        assertFalse(c.hasPendingReveal(nowNanos = 0L, fadeNanos = fadeNanos))
+
+        c.stampDefaults("abcd", sourceOffset = 50, nowNanos = 0L)
+        assertTrue(c.hasPendingReveal(nowNanos = fadeNanos / 2, fadeNanos = fadeNanos))
+        assertTrue(
+            c.hasPendingReveal(
+                nowNanos = fadeNanos / 2,
+                fadeNanos = fadeNanos,
+                startOffset = 50,
+                endOffsetExclusive = 54,
+            ),
+        )
+        assertFalse(
+            c.hasPendingReveal(
+                nowNanos = fadeNanos / 2,
+                fadeNanos = fadeNanos,
+                startOffset = 60,
+                endOffsetExclusive = 70,
+            ),
+        )
+
+        val finishedNanos = fadeNanos + 4L * 9L * 1_000_000L
+        assertFalse(c.hasPendingReveal(nowNanos = finishedNanos, fadeNanos = fadeNanos))
+        assertFalse(
+            c.hasPendingReveal(
+                nowNanos = finishedNanos,
+                fadeNanos = fadeNanos,
+                startOffset = 50,
+                endOffsetExclusive = 54,
+            ),
+        )
+    }
+
+    @Test
+    fun `settled catchup preserves previous offset when final promotion clears liveSuffix in same frame`() {
+        val c = clock()
+        val catchup = SettledRevealCatchupState(initialStaticLength = 7)
+
+        // Frame 1: streaming suffix at offset 52.
+        catchup.sync(
+            staticLength = 7,
+            hasInlineLiveSuffix = true,
+            liveSuffixSourceOffset = 52,
+            clock = c,
+            nowNanos = 0L,
+            fadeNanos = fadeNanos,
+        )
+        c.stampDefaults("tail", sourceOffset = 52, nowNanos = 0L)
+        assertFalse(catchup.isActive(staticLength = 7))
+
+        // Frame 2: final batch promoted into static text AND liveSuffix clears (sourceOffset -> 0) on same frame.
+        val midNanos = fadeNanos / 2
+        catchup.sync(
+            staticLength = 11,
+            hasInlineLiveSuffix = false,
+            liveSuffixSourceOffset = 0,
+            clock = c,
+            nowNanos = midNanos,
+            fadeNanos = fadeNanos,
+        )
+        assertEquals(7, catchup.start)
+        assertEquals(52, catchup.suffixOffset)
+        assertTrue(catchup.hasPendingReveal(staticLength = 11, clock = c, nowNanos = midNanos, fadeNanos = fadeNanos))
+
+        // Frame 3: once all promoted chars finish fading, sync clears catch-up range cleanly.
+        val doneNanos = fadeNanos * 3
+        catchup.sync(
+            staticLength = 11,
+            hasInlineLiveSuffix = false,
+            liveSuffixSourceOffset = 0,
+            clock = c,
+            nowNanos = doneNanos,
+            fadeNanos = fadeNanos,
+        )
+        assertFalse(catchup.isActive(staticLength = 11))
+        assertEquals(11, catchup.start)
+        assertEquals(-1, catchup.suffixOffset)
     }
 }
