@@ -75,6 +75,7 @@ import {
   requestRemoteScreenPeek,
   sendFileWithLanFallback,
   setCachedOnlineDevices,
+  applyRenamedOnlineDevice,
   localHarmonyDeviceName,
   resetCrossDeviceApiSupport,
   markCrossDeviceApiFeatureUnsupported,
@@ -88,10 +89,10 @@ import {
 } from '../platform_impl/CrossDeviceSseRuntime.ets';
 import { getCrossDeviceContinuityRuntime } from '../platform_impl/CrossDeviceContinuityRuntime.ets';
 import {
-  MacGatewayClient, MacGatewayError, parsePairingLink,
+  MacGatewayClient, MacGatewayError, DEVICE_NAME_MAX_LENGTH, parsePairingLink,
   loadDualSlotGateways, pairGatewayForSlot, forgetGatewaySlot, setActiveDialogueHost,
   uploadMacGatewayPushToken, unregisterMacGatewayPushToken, applyCloudConfigurationWithJwe, resetCloudImportKeyTrust,
-  type MacGatewayConnection, type MacGatewayPairingPayload, type MacGatewayStatus, type MacGatewayHealth,
+  type DeviceRenameResult, type MacGatewayConnection, type MacGatewayPairingPayload, type MacGatewayStatus, type MacGatewayHealth,
 } from '../platform_impl/MacGatewayClient.ets';
 import { createHarmonyCloudConfigCryptoPort } from '../platform_impl/MacGatewayTrustAuth.ets';
 import {
@@ -158,13 +159,20 @@ struct SettingMacGatewayPage {
   @State connectSheetSlot: RemoteGatewaySlot = 'cloud';
   @State pending: MacGatewayPairingPayload | null = null;
 
-  // 底部浮层：设备详情（能力 + 看屏幕 / 发文件 / 接力到这台）
+  // 底部浮层：设备详情（能力 + 看屏幕 / 发文件 / 接力到这台 / 重命名）
   @State deviceSheetOpen: boolean = false;
   @State selectedDevice: DeviceCapabilitiesSnapshot | null = null;
   @State peekLoading: boolean = false;
   @State peekImage: image.PixelMap | undefined = undefined;
   @State peekCaption: string = '';
   @State deviceActionBusy: boolean = false;
+
+  // 底部浮层：重命名在线设备
+  @State renameSheetOpen: boolean = false;
+  @State renameTargetDevice: DeviceCapabilitiesSnapshot | null = null;
+  @State renameDraft: string = '';
+  @State renameSubmitting: boolean = false;
+  @State renameError: string = '';
 
   // 折叠面板状态（默认折叠）
   @State activityExpanded: boolean = false;
@@ -206,6 +214,9 @@ struct SettingMacGatewayPage {
   private mailboxConsentRevision: number = 0;
   private disposed: boolean = false;
   private peekEpoch: number = 0;
+  private onlineDevicesEpoch: number = 0;
+  private pendingRenameDevice: DeviceCapabilitiesSnapshot | null = null;
+  private suppressRowClickUntilMs: number = 0;
   private activityRefreshing: boolean = false;
 
   aboutToAppear(): void {
@@ -311,6 +322,11 @@ struct SettingMacGatewayPage {
     }
     if (cfg.cloud === null || !sameGatewaySlotPairing(this.cloudConnection, cfg.cloud)) {
       this.clearScreenPeek();
+      this.pendingRenameDevice = null;
+      this.renameSheetOpen = false;
+      this.renameSubmitting = false;
+      this.resetRenameSheetState();
+      this.onlineDevicesEpoch++;
       this.cloudConnection = cfg.cloud;
       this.cloudStatus = null;
       this.cloudReachable = 0;
@@ -644,25 +660,116 @@ struct SettingMacGatewayPage {
 
   // ── 在线设备与设备详情浮层 ──
 
-  private async refreshOnlineDevices(): Promise<void> {
+  private async refreshOnlineDevices(force: boolean = false): Promise<void> {
     const conn: MacGatewayConnection | null = this.cloudConnection;
-    if (conn === null || this.onlineDevicesLoading) return;
+    if (conn === null || (!force && this.onlineDevicesLoading)) return;
+    const epoch: number = ++this.onlineDevicesEpoch;
     this.onlineDevicesLoading = true;
     try {
       const list: DeviceCapabilitiesSnapshot[] = await MacGatewayClient.of(conn).getDeviceCapabilities();
-      if (!this.disposed && this.cloudConnection === conn) {
+      if (!this.disposed && this.cloudConnection === conn && this.onlineDevicesEpoch === epoch) {
         this.onlineDevices = list;
         setCachedOnlineDevices(list, conn);
+        if (this.selectedDevice !== null) {
+          const matched: DeviceCapabilitiesSnapshot | undefined = list.find(
+            (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === this.selectedDevice?.deviceId,
+          );
+          if (matched !== undefined) this.selectedDevice = matched;
+        }
       }
     } catch (e) {
-      if (!this.disposed && this.cloudConnection === conn) {
+      if (!this.disposed && this.cloudConnection === conn && this.onlineDevicesEpoch === epoch) {
         const err: Error = e as Error;
         if (!(err instanceof MacGatewayError && isCrossDeviceEndpointUnsupportedStatus(err.statusCode))) {
           await this.forgetSlotIfRevoked('cloud', conn, err);
         }
       }
     } finally {
-      if (!this.disposed) this.onlineDevicesLoading = false;
+      if (!this.disposed && this.onlineDevicesEpoch === epoch) this.onlineDevicesLoading = false;
+    }
+  }
+
+  private canRenameDevice(dev: DeviceCapabilitiesSnapshot | null): boolean {
+    return this.cloudConnection !== null && dev !== null && dev.deviceId.trim().length > 0;
+  }
+
+  private canSubmitRename(): boolean {
+    if (this.renameSubmitting || this.renameTargetDevice === null || this.cloudConnection === null) return false;
+    const trimmed: string = this.renameDraft.trim();
+    return trimmed.length > 0 && trimmed.length <= DEVICE_NAME_MAX_LENGTH;
+  }
+
+  private openRenameDeviceSheet(dev: DeviceCapabilitiesSnapshot): void {
+    if (!this.canRenameDevice(dev) || this.renameSubmitting) return;
+    if (this.deviceSheetOpen) {
+      this.pendingRenameDevice = dev;
+      this.deviceSheetOpen = false;
+      return;
+    }
+    this.presentRenameSheet(dev);
+  }
+
+  private presentRenameSheet(dev: DeviceCapabilitiesSnapshot): void {
+    this.renameTargetDevice = dev;
+    this.renameDraft = dev.deviceName.slice(0, DEVICE_NAME_MAX_LENGTH);
+    this.renameError = '';
+    this.renameSubmitting = false;
+    this.renameSheetOpen = true;
+  }
+
+  private closeRenameDeviceSheet(): void {
+    if (this.renameSubmitting) return;
+    this.renameSheetOpen = false;
+  }
+
+  private resetRenameSheetState(): void {
+    this.renameTargetDevice = null;
+    this.renameDraft = '';
+    this.renameError = '';
+  }
+
+  private async submitRenameDevice(): Promise<void> {
+    const conn: MacGatewayConnection | null = this.cloudConnection;
+    const target: DeviceCapabilitiesSnapshot | null = this.renameTargetDevice;
+    const trimmed: string = this.renameDraft.trim();
+    if (conn === null || target === null || this.renameSubmitting) return;
+    if (trimmed.length === 0 || trimmed.length > DEVICE_NAME_MAX_LENGTH) return;
+    this.renameSubmitting = true;
+    this.renameError = '';
+    try {
+      const res: DeviceRenameResult = await MacGatewayClient.of(conn).renameDevice(target.deviceId, trimmed);
+      if (this.disposed || this.cloudConnection !== conn) return;
+      this.onlineDevicesEpoch++;
+      const updatedList: DeviceCapabilitiesSnapshot[] = applyRenamedOnlineDevice(
+        this.onlineDevices,
+        res.deviceId,
+        res.name,
+      );
+      this.onlineDevices = updatedList;
+      setCachedOnlineDevices(updatedList, conn);
+      if (this.selectedDevice !== null && this.selectedDevice.deviceId === res.deviceId) {
+        const matched: DeviceCapabilitiesSnapshot | undefined = updatedList.find(
+          (d: DeviceCapabilitiesSnapshot): boolean => d.deviceId === res.deviceId,
+        );
+        if (matched !== undefined) this.selectedDevice = matched;
+      }
+      this.renameSubmitting = false;
+      this.renameSheetOpen = false;
+      this.showNotice(`已重命名为「${res.name}」`, false);
+      this.refreshOnlineDevices(true).catch((): void => {});
+    } catch (e) {
+      if (this.disposed || this.cloudConnection !== conn) return;
+      const err: Error = e as Error;
+      if (err instanceof MacGatewayError && (err.kind === 'unauthorized' || err.statusCode === 401)) {
+        this.renameSubmitting = false;
+        this.renameSheetOpen = false;
+        await this.forgetSlotIfRevoked('cloud', conn, err);
+        this.showNotice('连接授权已失效，请重新配对。', true);
+      } else {
+        this.renameError = friendlyRenameError(err);
+      }
+    } finally {
+      if (!this.disposed) this.renameSubmitting = false;
     }
   }
 
@@ -1572,7 +1679,18 @@ struct SettingMacGatewayPage {
           .width('100%')
           .padding({ left: 14, right: 14, top: 12, bottom: 12 })
           .alignItems(VerticalAlign.Center)
-          .onClick((): void => { this.openDeviceSheet(dev); })
+          .onClick((): void => {
+            if (Date.now() < this.suppressRowClickUntilMs) return;
+            this.openDeviceSheet(dev);
+          })
+          .gesture(
+            LongPressGesture({ duration: 450 })
+              .onAction((): void => {
+                if (!this.canRenameDevice(dev)) return;
+                this.suppressRowClickUntilMs = Date.now() + 400;
+                this.openRenameDeviceSheet(dev);
+              }),
+          )
 
           if (idx < this.devicesForCurrentTab().length - 1) {
             Row() {
@@ -1582,7 +1700,7 @@ struct SettingMacGatewayPage {
           }
         }
         .width('100%')
-      }, (dev: DeviceCapabilitiesSnapshot): string => `${dev.deviceId}-${dev.online}-${dev.lastSeenAtMs}-${dev.tools.join(',')}`)
+      }, (dev: DeviceCapabilitiesSnapshot): string => `${dev.deviceId}-${dev.deviceName}-${dev.online}-${dev.lastSeenAtMs}-${dev.tools.join(',')}`)
     }
   }
 
@@ -2110,42 +2228,57 @@ struct SettingMacGatewayPage {
                 .width('100%').padding({ left: 16, right: 16 })
               }
 
-              // 三项操作按钮（不支持的能力或云端 404 时隐藏对应按钮）
-              if (this.cloudConnection !== null && (
-                (this.selectedDevice !== null && this.selectedDevice.online === true
-                  && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport()))
-                || deviceSupportsSendFile(this.currentApiSupport())
-                || deviceSupportsHandoff(this.currentApiSupport())
-              )) {
-                Row({ space: 10 }) {
-                  if (this.selectedDevice !== null && this.selectedDevice.online === true
-                    && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport())) {
-                    Text(this.peekLoading ? '获取中…' : (this.peekImage !== undefined ? '刷新画面' : '看屏幕'))
-                      .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-                      .layoutWeight(1).textAlign(TextAlign.Center)
-                      .constraintSize({ minHeight: 42 })
-                      .padding({ top: 10, bottom: 10 }).borderRadius(12)
-                      .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
-                      .onClick((): void => { this.peekSelectedDeviceScreen(); })
+              // 操作按钮（不支持的能力或云端 404 时隐藏对应按钮；云端已连接时提供重命名）
+              if (this.canRenameDevice(this.selectedDevice)) {
+                Column({ space: 10 }) {
+                  if ((this.selectedDevice !== null && this.selectedDevice.online === true
+                    && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport()))
+                    || deviceSupportsSendFile(this.currentApiSupport())
+                    || deviceSupportsHandoff(this.currentApiSupport())) {
+                    Row({ space: 10 }) {
+                      if (this.selectedDevice !== null && this.selectedDevice.online === true
+                        && deviceSupportsScreenPeek(this.selectedDevice.tools, this.currentApiSupport())) {
+                        Text(this.peekLoading ? '获取中…' : (this.peekImage !== undefined ? '刷新画面' : '看屏幕'))
+                          .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                          .layoutWeight(1).textAlign(TextAlign.Center)
+                          .constraintSize({ minHeight: 42 })
+                          .padding({ top: 10, bottom: 10 }).borderRadius(12)
+                          .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+                          .onClick((): void => { this.peekSelectedDeviceScreen(); })
+                      }
+                      if (deviceSupportsSendFile(this.currentApiSupport())) {
+                        Text(this.deviceActionBusy ? '处理中…' : '发文件')
+                          .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                          .layoutWeight(1).textAlign(TextAlign.Center)
+                          .constraintSize({ minHeight: 42 })
+                          .padding({ top: 10, bottom: 10 }).borderRadius(12)
+                          .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+                          .onClick((): void => { this.sendFileToSelectedDevice(); })
+                      }
+                      if (deviceSupportsHandoff(this.currentApiSupport())) {
+                        Text(this.deviceActionBusy ? '接力中…' : '接力主对话到这台')
+                          .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
+                          .layoutWeight(1).textAlign(TextAlign.Center)
+                          .constraintSize({ minHeight: 42 })
+                          .padding({ top: 10, bottom: 10 }).borderRadius(12)
+                          .backgroundColor(this.accentColorStore)
+                          .onClick((): void => { this.handoffToSelectedDevice(this.selectedDevice, getMainConversationIdSync()); })
+                      }
+                    }
+                    .width('100%')
                   }
-                  if (deviceSupportsSendFile(this.currentApiSupport())) {
-                    Text(this.deviceActionBusy ? '处理中…' : '发文件')
-                      .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
-                      .layoutWeight(1).textAlign(TextAlign.Center)
-                      .constraintSize({ minHeight: 42 })
-                      .padding({ top: 10, bottom: 10 }).borderRadius(12)
-                      .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
-                      .onClick((): void => { this.sendFileToSelectedDevice(); })
-                  }
-                  if (deviceSupportsHandoff(this.currentApiSupport())) {
-                    Text(this.deviceActionBusy ? '接力中…' : '接力主对话到这台')
-                      .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(ACCENT_INK)
-                      .layoutWeight(1).textAlign(TextAlign.Center)
-                      .constraintSize({ minHeight: 42 })
-                      .padding({ top: 10, bottom: 10 }).borderRadius(12)
-                      .backgroundColor(this.accentColorStore)
-                      .onClick((): void => { this.handoffToSelectedDevice(this.selectedDevice, getMainConversationIdSync()); })
-                  }
+
+                  Text('重命名')
+                    .fontSize(13.5).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+                    .width('100%').textAlign(TextAlign.Center)
+                    .constraintSize({ minHeight: 42 })
+                    .padding({ top: 10, bottom: 10 }).borderRadius(12)
+                    .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+                    .onClick((): void => {
+                      if (this.selectedDevice !== null) {
+                        this.openRenameDeviceSheet(this.selectedDevice);
+                      }
+                    })
                 }
                 .width('100%').padding({ left: 16, right: 16, bottom: 28 })
               } else {
@@ -2162,6 +2295,97 @@ struct SettingMacGatewayPage {
       }, (e: number): string => `device-sheet-theme-${e}`)
     }
     .width('100%').height('100%').backgroundColor(BG)
+  }
+
+  // ── 底部浮层：重命名设备 ──
+
+  @Builder
+  RenameDeviceSheetBuilder(): void {
+    Column() {
+      ForEach([this.themeEpoch], (_e: number): void => {
+        Column({ space: 14 }) {
+          Row() {
+            Text('重命名设备')
+              .fontSize(17).fontFamily(FONT_SANS_SEMIBOLD).fontColor(INK).layoutWeight(1)
+            Row() {
+              Icon({ name: 'close', iconSize: 14, color: INK2 })
+            }
+            .width(34).height(34).borderRadius(17)
+            .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+            .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+            .opacity(this.renameSubmitting ? 0.5 : 1)
+            .accessibilityText('关闭')
+            .onClick((): void => { this.closeRenameDeviceSheet(); })
+          }
+          .width('100%').padding({ left: 20, right: 16, top: 10 })
+          .alignItems(VerticalAlign.Center)
+
+          Column({ space: 6 }) {
+            TextInput({ text: this.renameDraft, placeholder: '输入设备名称' })
+              .height(44)
+              .fontSize(15).fontFamily(FONT_SANS).fontColor(INK).placeholderColor(INK3)
+              .backgroundColor(SURFACE)
+              .border({ width: 0.75, color: this.renameError.length > 0 ? ERROR : LINE })
+              .borderRadius(12)
+              .padding({ left: 14, right: 14 })
+              .maxLength(DEVICE_NAME_MAX_LENGTH)
+              .enabled(!this.renameSubmitting)
+              .onChange((val: string): void => {
+                this.renameDraft = val;
+                if (this.renameError.length > 0) this.renameError = '';
+              })
+              .onSubmit((): void => {
+                if (this.canSubmitRename()) {
+                  this.submitRenameDevice().catch((): void => {});
+                }
+              })
+
+            Row({ space: 8 }) {
+              if (this.renameError.length > 0) {
+                Text(this.renameError)
+                  .fontSize(12).lineHeight(17).fontFamily(FONT_SANS).fontColor(ERROR)
+                  .layoutWeight(1)
+              } else {
+                Blank()
+              }
+              Text(`${this.renameDraft.trim().length}/${DEVICE_NAME_MAX_LENGTH}`)
+                .fontSize(11.5).fontFamily(FONT_SANS).fontColor(INK3)
+            }
+            .width('100%').padding({ left: 2, right: 2 })
+            .alignItems(VerticalAlign.Center)
+          }
+          .width('100%').padding({ left: 16, right: 16 })
+
+          Row({ space: 10 }) {
+            Text('取消')
+              .fontSize(14).fontFamily(FONT_SANS_MEDIUM).fontColor(INK)
+              .layoutWeight(1).textAlign(TextAlign.Center)
+              .constraintSize({ minHeight: 42 })
+              .padding({ top: 10, bottom: 10 }).borderRadius(12)
+              .backgroundColor(SURFACE).border({ width: 0.75, color: LINE })
+              .opacity(this.renameSubmitting ? 0.5 : 1)
+              .enabled(!this.renameSubmitting)
+              .onClick((): void => { this.closeRenameDeviceSheet(); })
+
+            Text(this.renameSubmitting ? '保存中…' : '保存')
+              .fontSize(14).fontFamily(FONT_SANS_MEDIUM)
+              .fontColor(this.canSubmitRename() ? ACCENT_INK : INK3)
+              .layoutWeight(1).textAlign(TextAlign.Center)
+              .constraintSize({ minHeight: 42 })
+              .padding({ top: 10, bottom: 10 }).borderRadius(12)
+              .backgroundColor(this.canSubmitRename() ? this.accentColorStore : SURFACE2)
+              .opacity(this.canSubmitRename() ? 1 : 0.6)
+              .enabled(this.canSubmitRename())
+              .onClick((): void => {
+                this.submitRenameDevice().catch((): void => {});
+              })
+          }
+          .width('100%').padding({ left: 16, right: 16, bottom: 28 })
+        }
+        .width('100%').backgroundColor(BG)
+      }, (e: number): string => `rename-sheet-theme-${e}`)
+    }
+    .width('100%').backgroundColor(BG)
   }
 
   build(): void {
@@ -2255,12 +2479,30 @@ struct SettingMacGatewayPage {
       }, (e: number): string => `theme-${e}`)
       Column()
         .width(0).height(0)
+        .hitTestBehavior(HitTestMode.None)
         .bindSheet($$this.deviceSheetOpen, this.DeviceDetailSheetBuilder(), {
           detents: [SheetSize.MEDIUM, SheetSize.LARGE],
           dragBar: true,
           showClose: false,
           backgroundColor: BG,
-          onDisappear: (): void => { this.clearScreenPeek(); },
+          onDisappear: (): void => {
+            this.clearScreenPeek();
+            const queued: DeviceCapabilitiesSnapshot | null = this.pendingRenameDevice;
+            if (queued !== null && !this.disposed) {
+              this.pendingRenameDevice = null;
+              this.presentRenameSheet(queued);
+            }
+          },
+        })
+      Column()
+        .width(0).height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindSheet($$this.renameSheetOpen, this.RenameDeviceSheetBuilder(), {
+          height: SheetSize.FIT_CONTENT,
+          dragBar: true,
+          showClose: false,
+          backgroundColor: BG,
+          onDisappear: (): void => { this.resetRenameSheetState(); },
         })
     }
     .opacity(this.themeEpoch >= 0 ? 1 : 1)
@@ -2294,6 +2536,18 @@ const friendlyGatewayError = (e: Error | MacGatewayError): string => {
     return '操作未能完成，请稍后重试。';
   }
   return '操作未能完成，请稍后重试。';
+};
+
+const friendlyRenameError = (e: Error | MacGatewayError): string => {
+  if (e instanceof MacGatewayError) {
+    if (e.kind === 'unauthorized' || e.statusCode === 401) return '连接授权已失效，请重新配对。';
+    if (e.kind === 'certificate') return '安全指纹校验未通过，请重新扫码连接。';
+    if (e.kind === 'unreachable') return '暂时无法连接到云端，请检查网络后重试。';
+    if (e.statusCode === 404) return '当前云端版本暂不支持重命名设备，请更新云端后再试。';
+    if (e.statusCode === 400) return '设备名称不合法，请输入 1 至 64 个字符。';
+    return '重命名失败，请稍后重试。';
+  }
+  return '重命名失败，请稍后重试。';
 };
 
 const formatBytes = (bytes: number): string => `${(bytes / 1e9).toFixed(1)} GB`;

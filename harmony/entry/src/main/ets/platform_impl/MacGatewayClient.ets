@@ -385,6 +385,25 @@ export interface CloudDialogueClientLike {
   getRelayItem?(id: string): Promise<AmberRelayItemDetail>;
   deleteRelayItem?(id: string): Promise<AmberRelayDeleteResponse>;
   getDeviceCapabilities?(): Promise<DeviceCapabilitiesSnapshot[]>;
+  renameDevice?(deviceId: string, name: string): Promise<DeviceRenameResult>;
+}
+
+export const DEVICE_NAME_MAX_LENGTH: number = 64;
+
+export interface DeviceRenameRequest {
+  name: string;
+}
+
+export interface DeviceRenameResult {
+  ok: boolean;
+  deviceId: string;
+  name: string;
+}
+
+interface RawDeviceRenameResponse {
+  ok?: boolean;
+  deviceId?: string;
+  name?: string;
 }
 
 export const isValidCloudRequestId = (requestId: string): boolean => {
@@ -1156,6 +1175,37 @@ export class MacGatewayClient implements CloudDialogueClientLike {
     if (text.trim().length === 0) return [];
     const parsed: Partial<DeviceCapabilitiesSnapshot>[] = this.parseJson<Partial<DeviceCapabilitiesSnapshot>[]>(text);
     return normalizeDeviceCapabilitiesSnapshots(parsed);
+  }
+
+  async renameDevice(deviceId: string, name: string): Promise<DeviceRenameResult> {
+    const cleanId: string = deviceId.trim();
+    if (cleanId.length === 0) {
+      throw new MacGatewayError('server', 'invalid_device_id', 400, 'invalid_request');
+    }
+    const trimmedName: string = name.trim();
+    if (trimmedName.length === 0 || trimmedName.length > DEVICE_NAME_MAX_LENGTH) {
+      throw new MacGatewayError('server', 'invalid_device_name', 400, 'invalid_request');
+    }
+    const reqBody: DeviceRenameRequest = { name: trimmedName };
+    const text: string = await this.send(
+      'PATCH',
+      `/v2/devices/${encodeURIComponent(cleanId)}`,
+      JSON.stringify(reqBody),
+    );
+    if (text.trim().length === 0) {
+      return { ok: true, deviceId: cleanId, name: trimmedName };
+    }
+    const raw: RawDeviceRenameResponse = this.parseJson<RawDeviceRenameResponse>(text);
+    if (raw.ok === false) {
+      throw new MacGatewayError('invalid', 'device_rename_rejected');
+    }
+    const resolvedId: string = typeof raw.deviceId === 'string' && raw.deviceId.trim().length > 0
+      ? raw.deviceId.trim()
+      : cleanId;
+    const resolvedName: string = typeof raw.name === 'string' && raw.name.trim().length > 0
+      ? raw.name.trim()
+      : trimmedName;
+    return { ok: true, deviceId: resolvedId, name: resolvedName };
   }
 
   // ── Plan A Phase 1: 设备级统一实时事件通道 & 被动活跃会话快照 ──

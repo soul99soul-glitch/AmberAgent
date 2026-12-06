@@ -83,6 +83,7 @@ import {
   clearRevokedGatewayPairing,
   loadCloudPreferredGatewayConnection,
   loadDualSlotGateways,
+  type DeviceRenameResult,
   type MacGatewayConnection,
   type RemoteScreenPeekResponse,
 } from './MacGatewayClient.ets';
@@ -172,6 +173,82 @@ export const refreshCachedOnlineDevices = async (kv?: KeyValueStore): Promise<De
   } catch (_e) {
     return cachedOnlineDevices.slice();
   }
+};
+
+const cloneDeviceSnapshotWithName = (
+  existing: DeviceCapabilitiesSnapshot,
+  nextName: string,
+): DeviceCapabilitiesSnapshot => {
+  const copy: DeviceCapabilitiesSnapshot = {
+    deviceId: existing.deviceId,
+    deviceName: nextName,
+    platform: existing.platform,
+    tools: existing.tools.slice(),
+  };
+  if (existing.appVersion !== undefined) copy.appVersion = existing.appVersion;
+  if (existing.online !== undefined) copy.online = existing.online;
+  if (existing.lastSeenAtMs !== undefined) copy.lastSeenAtMs = existing.lastSeenAtMs;
+  if (existing.consent !== undefined) copy.consent = existing.consent;
+  if (existing.toolSpecs !== undefined) copy.toolSpecs = existing.toolSpecs;
+  if (existing.lanAccel !== undefined) copy.lanAccel = existing.lanAccel;
+  return copy;
+};
+
+export const applyRenamedOnlineDevice = (
+  devices: ReadonlyArray<DeviceCapabilitiesSnapshot>,
+  deviceId: string,
+  nextName: string,
+): DeviceCapabilitiesSnapshot[] => {
+  const cleanId: string = deviceId.trim();
+  const cleanName: string = nextName.trim();
+  if (cleanId.length === 0 || cleanName.length === 0) return devices.slice();
+  const out: DeviceCapabilitiesSnapshot[] = [];
+  for (let i: number = 0; i < devices.length; i++) {
+    const item: DeviceCapabilitiesSnapshot = devices[i];
+    out.push(item.deviceId === cleanId ? cloneDeviceSnapshotWithName(item, cleanName) : item);
+  }
+  return out;
+};
+
+export interface RenameOnlineDeviceOutcome {
+  result: DeviceRenameResult;
+  devices: DeviceCapabilitiesSnapshot[];
+  refreshed: boolean;
+}
+
+export const renameOnlineDevice = async (
+  deviceId: string,
+  name: string,
+  connection?: MacGatewayConnection | null,
+  kv?: KeyValueStore,
+): Promise<RenameOnlineDeviceOutcome> => {
+  let conn: MacGatewayConnection | null = connection ?? null;
+  if (conn === null) {
+    const store: KeyValueStore = kv ?? resolveChatKvStore();
+    const cfg: DualSlotGatewayConfig = await loadDualSlotGateways(store);
+    conn = cfg.cloud;
+  }
+  if (conn === null) {
+    throw new MacGatewayError('unreachable', 'cloud_not_paired');
+  }
+  const client: MacGatewayClient = MacGatewayClient.of(conn);
+  const result: DeviceRenameResult = await client.renameDevice(deviceId, name);
+  if (sameGatewaySlotPairing(onlineDevicesPairing, conn)) {
+    cachedOnlineDevices = applyRenamedOnlineDevice(cachedOnlineDevices, result.deviceId, result.name);
+  }
+  let devices: DeviceCapabilitiesSnapshot[] = sameGatewaySlotPairing(onlineDevicesPairing, conn)
+    ? cachedOnlineDevices.slice()
+    : [];
+  let refreshed: boolean = false;
+  try {
+    const fresh: DeviceCapabilitiesSnapshot[] = await client.getDeviceCapabilities();
+    setCachedOnlineDevices(fresh, conn);
+    devices = fresh;
+    refreshed = true;
+  } catch (_e) {
+    // 刷新失败不影响本次已成功的重命名，保留即时更新后的本地状态
+  }
+  return { result, devices, refreshed };
 };
 
 const publishApiSupportToAppStorage = (): void => {
