@@ -281,7 +281,7 @@ internal fun ChatStageShelfBody(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
     ) {
         ChatShelfPanelContent(items = contents?.items, onOpen = onOpen, onClose = null) {
             val runs = contents?.runs.orEmpty()

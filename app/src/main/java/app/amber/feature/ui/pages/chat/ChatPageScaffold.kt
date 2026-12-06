@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
@@ -28,6 +29,8 @@ import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.lazy.LazyListState
@@ -803,23 +806,32 @@ internal fun ChatPageScaffold(
     val stageController = stage.stageController
     val stageState = stageController?.state ?: app.amber.feature.ui.adaptive.ChatStageState()
     val isWideStage = stageController != null && shellLayout.stageMode != app.amber.feature.ui.adaptive.StageMode.SHEET
-    val isInlineStageOpen = isWideStage && shellLayout.stageMode == app.amber.feature.ui.adaptive.StageMode.INLINE && stageState.isOpen
+    val isInlineSplitPane = isWideStage && app.amber.feature.ui.adaptive.isInlineSplitPaneLayout(shellLayout)
+    val isInlineStageOpen = isInlineSplitPane && stageState.isOpen
+    val hideTopBarPersonaAvatar = app.amber.feature.ui.adaptive.shouldHideTopBarPersonaAvatar(shellLayout, stageState)
     val targetConversationOffsetXDp = app.amber.feature.ui.adaptive.conversationOffsetX(shellLayout, isInlineStageOpen)
-    val animatedOffsetXPx by animateFloatAsState(
-        targetValue = with(density) { targetConversationOffsetXDp.dp.toPx() },
+    val effectiveReadingWidthDp = app.amber.feature.ui.adaptive.effectiveReadingWidthDp(shellLayout, isInlineStageOpen)
+    val animatedOffsetXPxState = animateFloatAsState(
+        targetValue = if (isInlineSplitPane) 0f else with(density) { targetConversationOffsetXDp.dp.toPx() },
         animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
         label = "foldableConvOffsetX",
     )
-    val animatedTrailingEndInsetPx by animateFloatAsState(
-        targetValue = if (isInlineStageOpen) with(density) { shellLayout.stageWidthDp.dp.toPx() } else 0f,
+    val animatedTrailingEndInsetPxState = animateFloatAsState(
+        targetValue = if (!isInlineSplitPane && isInlineStageOpen) with(density) { shellLayout.stageWidthDp.dp.toPx() } else 0f,
         animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
         label = "foldableTopTrailingInset",
     )
-    val foldableShellContext = remember(shellLayout, isInlineStageOpen, targetConversationOffsetXDp) {
+    val foldableShellContext = remember(
+        shellLayout,
+        isInlineStageOpen,
+        targetConversationOffsetXDp,
+        effectiveReadingWidthDp,
+    ) {
         app.amber.feature.ui.adaptive.FoldableShellContext(
             layout = shellLayout,
             inlineStageOpen = isInlineStageOpen,
             conversationOffsetXDp = targetConversationOffsetXDp,
+            effectiveReadingWidthDp = effectiveReadingWidthDp,
         )
     }
     var selectedStageArtifact by rememberSaveable(conversation.id, stateSaver = stageArtifactSaver) {
@@ -935,7 +947,10 @@ internal fun ChatPageScaffold(
     }
 
     val floatingTopInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() +
-        app.amber.feature.ui.pages.personalagent.personalAgentTopChromeHeight(shellLayout.compactHeader)
+        app.amber.feature.ui.pages.personalagent.personalAgentTopChromeHeight(
+            compactHeader = shellLayout.compactHeader,
+            hideCenterPersonaAvatar = hideTopBarPersonaAvatar,
+        )
     val personalAgentStartSuggestions = if (conversation.messageNodes.isEmpty()) {
         rememberChatStartSuggestions(vm, setting).value
     } else {
@@ -946,6 +961,26 @@ internal fun ChatPageScaffold(
         shelfOpen = false
     }
     fun toggleShelf() {
+        if (isInlineSplitPane) {
+            requestDismissKeyboard()
+            val controller = stageController ?: return
+            val showingPersonaArtifacts = controller.state.content == app.amber.feature.ui.adaptive.StageContentKind.PERSONA &&
+                controller.state.personaTab == app.amber.feature.ui.adaptive.PersonaStageTab.ARTIFACTS
+            if (showingPersonaArtifacts || controller.state.content == app.amber.feature.ui.adaptive.StageContentKind.ARTIFACTS) {
+                selectedStageArtifact = null
+                controller.close()
+                stage.onSyncBottomTab(app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab.CHAT)
+            } else {
+                selectedStageArtifact = null
+                controller.openPersona(
+                    tab = app.amber.feature.ui.adaptive.PersonaStageTab.ARTIFACTS,
+                    byUser = true,
+                    stageMode = shellLayout.stageMode,
+                )
+                if (controller.state.pinnedOnExpanded) stage.onPersistPinPreference()
+            }
+            return
+        }
         if (isWideStage) {
             requestDismissKeyboard()
             val controller = stageController!!
@@ -1090,6 +1125,7 @@ internal fun ChatPageScaffold(
             val controller = stageController!!
             if (controller.state.content == app.amber.feature.ui.adaptive.StageContentKind.PERSONA) {
                 controller.close()
+                stage.onSyncBottomTab(app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab.CHAT)
             } else {
                 controller.openPersona(byUser = true, stageMode = shellLayout.stageMode)
                 if (controller.state.pinnedOnExpanded) stage.onPersistPinPreference()
@@ -1737,17 +1773,18 @@ internal fun ChatPageScaffold(
                 Modifier
                     .width(shellLayout.readingWidthDp.dp)
                     .fillMaxHeight()
-                    .graphicsLayer { translationX = animatedOffsetXPx }
+                    .graphicsLayer { translationX = animatedOffsetXPxState.value }
                     .amberTraceMeasure("Amber ChatPage measure")
             } else {
                 Modifier
                     .fillMaxSize()
                     .amberTraceMeasure("Amber ChatPage measure")
             }
-            ChatImeStageLayout(
-                imeController = imeController,
-                backdropColor = composerBackdropColor,
-                modifier = conversationStageModifier,
+            val renderConversationStage: @Composable (Modifier) -> Unit = { stageModifier ->
+                ChatImeStageLayout(
+                    imeController = imeController,
+                    backdropColor = composerBackdropColor,
+                    modifier = stageModifier,
                 composer = {
                     AmberTraceSection("Amber ChatComposer compose") {
                         ChatPageComposerHost(
@@ -2202,11 +2239,305 @@ internal fun ChatPageScaffold(
                     }
                 },
             )
+            }
 
-            if (isWideStage) {
-                val wideShelfHighlighted = stageState.content == app.amber.feature.ui.adaptive.StageContentKind.ARTIFACTS ||
+            val wideShelfHighlighted = isWideStage && (
+                stageState.content == app.amber.feature.ui.adaptive.StageContentKind.ARTIFACTS ||
                     (stageState.content == app.amber.feature.ui.adaptive.StageContentKind.PERSONA &&
                         stageState.personaTab == app.amber.feature.ui.adaptive.PersonaStageTab.ARTIFACTS)
+                )
+            val recapStateSnapshot = if (isWideStage) {
+                vm.recapState.collectAsStateWithLifecycle().value
+            } else {
+                null
+            }
+            val wideHeroInfo = if (isWideStage) {
+                val resolvedHeroDisplayName = stage.activeSpecialistBot?.name?.takeIf { it.isNotBlank() }
+                    ?: soulState.displayName.ifBlank { "Amber" }
+                val resolvedHeroStatus = if (loadingJob != null) {
+                    pacedProcessingStatus?.takeIf { it.isNotBlank() } ?: "正在思考"
+                } else {
+                    stage.personaStatusText
+                }
+                app.amber.feature.ui.pages.personalagent.PersonaStageHeroInfo(
+                    displayName = resolvedHeroDisplayName,
+                    statusText = resolvedHeroStatus,
+                    isLiveReady = stage.personaIsLiveReady,
+                    generating = loadingJob != null,
+                    activeSpecialistBot = stage.activeSpecialistBot,
+                )
+            } else {
+                null
+            }
+            val onCloseWideStage: () -> Unit = {
+                selectedStageArtifact = null
+                stageController?.close()
+                stage.onSyncBottomTab(app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab.CHAT)
+            }
+            val onToggleWideStagePin: () -> Unit = {
+                val controller = stageController
+                if (controller != null) {
+                    val pinned = controller.togglePinnedOnExpanded()
+                    stage.onPersistPinPreference()
+                    val msg = if (pinned) {
+                        if (controller.state.content == app.amber.feature.ui.adaptive.StageContentKind.PERSONA) {
+                            "已固定人设伴生舞台"
+                        } else {
+                            "已固定右侧舞台"
+                        }
+                    } else {
+                        "已取消固定右侧舞台"
+                    }
+                    toaster.show(msg)
+                }
+            }
+            val onSelectWidePersonaTab: (app.amber.feature.ui.adaptive.PersonaStageTab) -> Unit = { tab ->
+                val controller = stageController
+                if (controller != null) {
+                    selectedStageArtifact = null
+                    controller.selectPersonaTab(tab)
+                    if (controller.state.pinnedOnExpanded) stage.onPersistPinPreference()
+                }
+            }
+            val onBackToWideArtifactShelf: () -> Unit = {
+                selectedStageArtifact = null
+                stageController?.backToArtifactShelf()
+            }
+            val wideArtifactsShelfBody: @Composable () -> Unit = {
+                ChatStageShelfBody(
+                    conversationFlow = vm.conversation,
+                    settingsFlow = vm.settings,
+                    loadFullConversation = vm::loadFullConversation,
+                    onOpenRun = { run ->
+                        navController.navigate(Screen.PhoneUseLive(run)) { launchSingleTop = true }
+                    },
+                    onOpen = { item ->
+                        selectedStageArtifact = item
+                        stageController?.openArtifact(
+                            subKind = app.amber.feature.ui.adaptive.StageArtifactSubKind.DETAIL,
+                            byUser = true,
+                            stageMode = shellLayout.stageMode,
+                        )
+                    },
+                )
+            }
+            val wideArtifactDetailBody: @Composable (ShelfItem) -> Unit = { item ->
+                app.amber.feature.ui.pages.personalagent.StageArtifactDetailContent(
+                    item = item,
+                    onJumpToMessage = { targetItem ->
+                        if (shellLayout.stageMode == app.amber.feature.ui.adaptive.StageMode.OVERLAY) {
+                            selectedStageArtifact = null
+                            stageController?.close()
+                        }
+                        jumpTarget = TimelineJumpTarget(targetItem.nodeId, targetItem.messageId)
+                    },
+                    onOpenFullImage = { url -> shelfImagePreview = url },
+                )
+            }
+            val wideRecapBody: @Composable () -> Unit = {
+                ChatStageRecapBody(
+                    conversationFlow = vm.conversation,
+                    recapStateFlow = vm.recapState,
+                    timelineLoadState = vm.timelineLoadState,
+                    onRefresh = { vm.requestRecap(force = true) },
+                    onRename = { renameOpen = true },
+                    onJump = { target ->
+                        if (shellLayout.stageMode == app.amber.feature.ui.adaptive.StageMode.OVERLAY) {
+                            stageController?.close()
+                        }
+                        jumpTarget = target
+                    },
+                    onUseNextStep = { step ->
+                        val current = inputState.textContent.text.toString()
+                        if (current.isBlank()) {
+                            inputState.setMessageText(step)
+                        } else {
+                            inputState.appendText("\n$step")
+                        }
+                        suggestionFillPulseKey += 1
+                    },
+                )
+            }
+            val wideRunBody: @Composable () -> Unit = {
+                val activeSandbox = sandboxActivity
+                if (activeSandbox != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val previewUrl = activeSandbox.operationPreviewUrl()
+                        app.amber.feature.ui.components.ai.SandboxSheetHeader(
+                            activity = activeSandbox,
+                            isWebPreview = previewUrl != null,
+                            onCancel = if (canCancelSandbox) { { vm.stopGeneration() } } else null,
+                            onPrevious = if (canPreviewPrevious) {
+                                { selectedSandboxIndex = currentSandboxIndex - 1 }
+                            } else null,
+                            onNext = if (canPreviewNext) {
+                                {
+                                    val next = currentSandboxIndex + 1
+                                    selectedSandboxIndex = if (next >= latestSandboxIndex) null else next
+                                }
+                            } else null,
+                        )
+                        if (previewUrl != null) {
+                            app.amber.feature.ui.components.ai.SandboxWebActivityContent(
+                                activity = activeSandbox,
+                                url = previewUrl,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                            )
+                        } else {
+                            app.amber.feature.ui.components.ai.SandboxToolActivityContent(
+                                activity = activeSandbox,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                            )
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.TopStart,
+                    ) {
+                        Text(
+                            text = "暂无正在运行的沙盒步骤",
+                            color = app.amber.feature.ui.theme.LocalAmberTokens.current.ink3,
+                        )
+                    }
+                }
+            }
+
+            // Always keep `renderConversationStage` in the same positional slot inside this Row so
+            // fold/unfold transitions across 600dp never tear down ChatImeStageLayout or lose composer state.
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .then(
+                            if (isInlineSplitPane) {
+                                Modifier.testTag("personal-agent-split-left-pane")
+                            } else {
+                                Modifier
+                            },
+                        ),
+                ) {
+                    val activeStageModifier = if (isInlineSplitPane) {
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxHeight()
+                            .fillMaxWidth()
+                            .widthIn(max = shellLayout.readingWidthDp.dp)
+                            .amberTraceMeasure("Amber ChatPage measure")
+                    } else {
+                        conversationStageModifier
+                    }
+                    renderConversationStage(activeStageModifier)
+
+                    if (isInlineSplitPane) {
+                        PersonalAgentTopChromeOverlay(
+                            stage = stage,
+                            conversationFlow = vm.conversation,
+                            generating = loadingJob != null,
+                            soulDisplayName = soulState.displayName,
+                            shelfOpen = wideShelfHighlighted,
+                            shelfItemCount = shelfItemCount,
+                            onOpenWorkspace = ::openWorkspaceEntry,
+                            onOpenAgentSoul = ::openPersonaEntry,
+                            onTopicClick = {
+                                when {
+                                    loadingJob != null -> jumpToLive()
+                                    recapEligible -> toggleRecap()
+                                    else -> toaster.show(context.getString(R.string.chat_island_recap_hint))
+                                }
+                            },
+                            onStop = ::stopGeneration,
+                            onToggleShelf = ::toggleShelf,
+                            dynamicSlot = topRightDynamicSlot,
+                            onDynamicSlotClick = ::handleDynamicSlotClick,
+                            onDynamicSlotDismiss = ::handleDynamicSlotDismiss,
+                            onExportConversation = onExportFallback,
+                            onNewTopic = onNewTopicFallback,
+                            compactHeader = shellLayout.compactHeader,
+                            hideCenterPersonaAvatar = hideTopBarPersonaAvatar,
+                            readingWidthDp = 0,
+                            conversationOffsetXPx = { 0f },
+                            trailingEndInsetPx = { 0f },
+                            modifier = Modifier.align(Alignment.TopStart),
+                        )
+                        app.amber.feature.ui.pages.personalagent.PersonalAgentAmberSeamOverlay(
+                            visible = !stageState.isOpen && stageState.unseenCount > 0,
+                            onOpenFromSeam = {
+                                val controller = stageController ?: return@PersonalAgentAmberSeamOverlay
+                                selectedStageArtifact = null
+                                val personaTabForSeam = when (controller.state.unseenTarget) {
+                                    app.amber.feature.ui.adaptive.StageContentKind.TASKS ->
+                                        app.amber.feature.ui.adaptive.PersonaStageTab.TASKS
+                                    app.amber.feature.ui.adaptive.StageContentKind.NOTES ->
+                                        app.amber.feature.ui.adaptive.PersonaStageTab.NOTES
+                                    app.amber.feature.ui.adaptive.StageContentKind.ARTIFACTS ->
+                                        app.amber.feature.ui.adaptive.PersonaStageTab.ARTIFACTS
+                                    else -> null
+                                }
+                                if (personaTabForSeam != null) {
+                                    controller.openPersona(
+                                        tab = personaTabForSeam,
+                                        byUser = true,
+                                        stageMode = shellLayout.stageMode,
+                                    )
+                                } else {
+                                    controller.openFromSeam(shellLayout.stageMode)
+                                }
+                                when (personaTabForSeam) {
+                                    app.amber.feature.ui.adaptive.PersonaStageTab.TASKS ->
+                                        stage.onSyncBottomTab(app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab.TASKS)
+                                    app.amber.feature.ui.adaptive.PersonaStageTab.NOTES ->
+                                        stage.onSyncBottomTab(app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab.CENTER)
+                                    else -> Unit
+                                }
+                            },
+                            modifier = Modifier.align(Alignment.TopEnd),
+                        )
+                    }
+                }
+
+                if (isInlineSplitPane && wideHeroInfo != null) {
+                    app.amber.feature.ui.pages.personalagent.PersonalAgentInlineSplitPane(
+                        stageState = stageState,
+                        stageMode = shellLayout.stageMode,
+                        stageWidthDp = shellLayout.stageWidthDp,
+                        heroInfo = wideHeroInfo,
+                        activeTaskCount = stage.activeTaskCount,
+                        unreadNotesCount = stage.unreadNotesCount,
+                        artifactCount = shelfItemCount,
+                        recapNodeCount = recapStateSnapshot?.recap?.nodes?.size ?: 0,
+                        recapLoading = recapStateSnapshot?.generating ?: false,
+                        selectedArtifact = selectedStageArtifact,
+                        onClose = onCloseWideStage,
+                        onTogglePin = onToggleWideStagePin,
+                        onOpenPersonaEditor = ::openPersonaEditorDirect,
+                        onSelectPersonaTab = onSelectWidePersonaTab,
+                        onBackToArtifactShelf = onBackToWideArtifactShelf,
+                        onOpenProactiveSettings = { stage.onOpenProactiveSettings() },
+                        onRefreshRecap = { vm.requestRecap(force = true) },
+                        tasksBody = { stage.tasksStageBody?.invoke() },
+                        notesBody = { stage.notesStageBody?.invoke() },
+                        artifactsShelfBody = wideArtifactsShelfBody,
+                        artifactDetailBody = wideArtifactDetailBody,
+                        recapBody = wideRecapBody,
+                        runBody = wideRunBody,
+                    )
+                }
+            }
+
+            if (isWideStage && !isInlineSplitPane && wideHeroInfo != null) {
                 PersonalAgentTopChromeOverlay(
                     stage = stage,
                     conversationFlow = vm.conversation,
@@ -2232,56 +2563,24 @@ internal fun ChatPageScaffold(
                     onNewTopic = onNewTopicFallback,
                     compactHeader = shellLayout.compactHeader,
                     readingWidthDp = shellLayout.readingWidthDp,
-                    conversationOffsetXPx = { animatedOffsetXPx },
-                    trailingEndInsetPx = { animatedTrailingEndInsetPx },
+                    conversationOffsetXPx = { animatedOffsetXPxState.value },
+                    trailingEndInsetPx = { animatedTrailingEndInsetPxState.value },
                     modifier = Modifier.align(Alignment.TopStart),
                 )
 
-                val recapStateSnapshot by vm.recapState.collectAsStateWithLifecycle()
-                val resolvedHeroDisplayName = stage.activeSpecialistBot?.name?.takeIf { it.isNotBlank() }
-                    ?: soulState.displayName.ifBlank { "Amber" }
-                val resolvedHeroStatus = if (loadingJob != null) {
-                    pacedProcessingStatus?.takeIf { it.isNotBlank() } ?: "正在思考"
-                } else {
-                    stage.personaStatusText
-                }
-                val heroInfo = app.amber.feature.ui.pages.personalagent.PersonaStageHeroInfo(
-                    displayName = resolvedHeroDisplayName,
-                    statusText = resolvedHeroStatus,
-                    isLiveReady = stage.personaIsLiveReady,
-                    generating = loadingJob != null,
-                    activeSpecialistBot = stage.activeSpecialistBot,
-                )
                 app.amber.feature.ui.pages.personalagent.PersonalAgentCompanionStageHost(
                     stageState = stageState,
                     stageMode = shellLayout.stageMode,
                     stageWidthDp = shellLayout.stageWidthDp,
-                    heroInfo = heroInfo,
+                    heroInfo = wideHeroInfo,
                     activeTaskCount = stage.activeTaskCount,
                     unreadNotesCount = stage.unreadNotesCount,
                     artifactCount = shelfItemCount,
-                    recapNodeCount = recapStateSnapshot.recap?.nodes?.size ?: 0,
-                    recapLoading = recapStateSnapshot.generating,
+                    recapNodeCount = recapStateSnapshot?.recap?.nodes?.size ?: 0,
+                    recapLoading = recapStateSnapshot?.generating ?: false,
                     selectedArtifact = selectedStageArtifact,
-                    onClose = {
-                        selectedStageArtifact = null
-                        stageController!!.close()
-                        stage.onSyncBottomTab(app.amber.feature.ui.pages.personalagent.PersonalAgentModeTab.CHAT)
-                    },
-                    onTogglePin = {
-                        val pinned = stageController!!.togglePinnedOnExpanded()
-                        stage.onPersistPinPreference()
-                        val msg = if (pinned) {
-                            if (stageController.state.content == app.amber.feature.ui.adaptive.StageContentKind.PERSONA) {
-                                "已固定人设伴生舞台"
-                            } else {
-                                "已固定右侧舞台"
-                            }
-                        } else {
-                            "已取消固定右侧舞台"
-                        }
-                        toaster.show(msg)
-                    },
+                    onClose = onCloseWideStage,
+                    onTogglePin = onToggleWideStagePin,
                     onOpenFromSeam = {
                         selectedStageArtifact = null
                         stageController!!.openFromSeam(shellLayout.stageMode)
@@ -2294,15 +2593,8 @@ internal fun ChatPageScaffold(
                         }
                     },
                     onOpenPersonaEditor = ::openPersonaEditorDirect,
-                    onSelectPersonaTab = { tab ->
-                        selectedStageArtifact = null
-                        stageController!!.selectPersonaTab(tab)
-                        if (stageController.state.pinnedOnExpanded) stage.onPersistPinPreference()
-                    },
-                    onBackToArtifactShelf = {
-                        selectedStageArtifact = null
-                        stageController!!.backToArtifactShelf()
-                    },
+                    onSelectPersonaTab = onSelectWidePersonaTab,
+                    onBackToArtifactShelf = onBackToWideArtifactShelf,
                     onOpenProactiveSettings = {
                         if (shellLayout.stageMode == app.amber.feature.ui.adaptive.StageMode.OVERLAY) {
                             stageController!!.close()
@@ -2312,116 +2604,10 @@ internal fun ChatPageScaffold(
                     onRefreshRecap = { vm.requestRecap(force = true) },
                     tasksBody = { stage.tasksStageBody?.invoke() },
                     notesBody = { stage.notesStageBody?.invoke() },
-                    artifactsShelfBody = {
-                        ChatStageShelfBody(
-                            conversationFlow = vm.conversation,
-                            settingsFlow = vm.settings,
-                            loadFullConversation = vm::loadFullConversation,
-                            onOpenRun = { run ->
-                                navController.navigate(Screen.PhoneUseLive(run)) { launchSingleTop = true }
-                            },
-                            onOpen = { item ->
-                                selectedStageArtifact = item
-                                stageController!!.openArtifact(
-                                    subKind = app.amber.feature.ui.adaptive.StageArtifactSubKind.DETAIL,
-                                    byUser = true,
-                                    stageMode = shellLayout.stageMode,
-                                )
-                            },
-                        )
-                    },
-                    artifactDetailBody = { item ->
-                        app.amber.feature.ui.pages.personalagent.StageArtifactDetailContent(
-                            item = item,
-                            onJumpToMessage = { targetItem ->
-                                if (shellLayout.stageMode == app.amber.feature.ui.adaptive.StageMode.OVERLAY) {
-                                    selectedStageArtifact = null
-                                    stageController!!.close()
-                                }
-                                jumpTarget = TimelineJumpTarget(targetItem.nodeId, targetItem.messageId)
-                            },
-                            onOpenFullImage = { url -> shelfImagePreview = url },
-                        )
-                    },
-                    recapBody = {
-                        ChatStageRecapBody(
-                            conversationFlow = vm.conversation,
-                            recapStateFlow = vm.recapState,
-                            timelineLoadState = vm.timelineLoadState,
-                            onRefresh = { vm.requestRecap(force = true) },
-                            onRename = { renameOpen = true },
-                            onJump = { target ->
-                                if (shellLayout.stageMode == app.amber.feature.ui.adaptive.StageMode.OVERLAY) {
-                                    stageController!!.close()
-                                }
-                                jumpTarget = target
-                            },
-                            onUseNextStep = { step ->
-                                val current = inputState.textContent.text.toString()
-                                if (current.isBlank()) {
-                                    inputState.setMessageText(step)
-                                } else {
-                                    inputState.appendText("\n$step")
-                                }
-                                suggestionFillPulseKey += 1
-                            },
-                        )
-                    },
-                    runBody = {
-                        val activeSandbox = sandboxActivity
-                        if (activeSandbox != null) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                val previewUrl = activeSandbox.operationPreviewUrl()
-                                app.amber.feature.ui.components.ai.SandboxSheetHeader(
-                                    activity = activeSandbox,
-                                    isWebPreview = previewUrl != null,
-                                    onCancel = if (canCancelSandbox) { { vm.stopGeneration() } } else null,
-                                    onPrevious = if (canPreviewPrevious) {
-                                        { selectedSandboxIndex = currentSandboxIndex - 1 }
-                                    } else null,
-                                    onNext = if (canPreviewNext) {
-                                        {
-                                            val next = currentSandboxIndex + 1
-                                            selectedSandboxIndex = if (next >= latestSandboxIndex) null else next
-                                        }
-                                    } else null,
-                                )
-                                if (previewUrl != null) {
-                                    app.amber.feature.ui.components.ai.SandboxWebActivityContent(
-                                        activity = activeSandbox,
-                                        url = previewUrl,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .weight(1f),
-                                    )
-                                } else {
-                                    app.amber.feature.ui.components.ai.SandboxToolActivityContent(
-                                        activity = activeSandbox,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .weight(1f),
-                                    )
-                                }
-                            }
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(20.dp),
-                                contentAlignment = Alignment.TopStart,
-                            ) {
-                                Text(
-                                    text = "暂无正在运行的沙盒步骤",
-                                    color = app.amber.feature.ui.theme.LocalAmberTokens.current.ink3,
-                                )
-                            }
-                        }
-                    },
+                    artifactsShelfBody = wideArtifactsShelfBody,
+                    artifactDetailBody = wideArtifactDetailBody,
+                    recapBody = wideRecapBody,
+                    runBody = wideRunBody,
                 )
             }
 
@@ -2580,7 +2766,17 @@ internal fun ChatPageScaffold(
                     }
                 },
                 {
-                    if (isWideStage) {
+                    if (isInlineSplitPane) {
+                        val controller = stageController ?: return@workspaceSheet
+                        controller.closeDrawer()
+                        selectedStageArtifact = null
+                        controller.openPersona(
+                            tab = app.amber.feature.ui.adaptive.PersonaStageTab.ARTIFACTS,
+                            byUser = true,
+                            stageMode = shellLayout.stageMode,
+                        )
+                        if (controller.state.pinnedOnExpanded) stage.onPersistPinPreference()
+                    } else if (isWideStage) {
                         stageController!!.closeDrawer()
                         selectedStageArtifact = null
                         stageController.openArtifact(
@@ -2740,6 +2936,7 @@ private fun PersonalAgentTopChromeOverlay(
     onExportConversation: (() -> Unit)? = null,
     onNewTopic: (() -> Unit)? = null,
     compactHeader: Boolean = false,
+    hideCenterPersonaAvatar: Boolean = false,
     readingWidthDp: Int = 0,
     conversationOffsetXPx: () -> Float = { 0f },
     trailingEndInsetPx: () -> Float = { 0f },
@@ -2768,6 +2965,7 @@ private fun PersonalAgentTopChromeOverlay(
                 onExportConversation = onExportConversation,
                 onNewTopic = onNewTopic,
                 compactHeader = compactHeader,
+                hideCenterPersonaAvatar = hideCenterPersonaAvatar,
                 readingWidthDp = readingWidthDp,
                 conversationOffsetXPx = conversationOffsetXPx,
                 trailingEndInsetPx = trailingEndInsetPx,

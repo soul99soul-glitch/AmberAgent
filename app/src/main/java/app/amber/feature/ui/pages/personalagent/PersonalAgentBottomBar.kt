@@ -1,8 +1,14 @@
 package app.amber.feature.ui.pages.personalagent
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import app.amber.feature.ui.components.ds.AmberGlassRole
 import app.amber.feature.ui.components.ds.amberGlass
 import androidx.compose.foundation.background
@@ -102,9 +108,9 @@ fun PersonalAgentBottomBar(
     onSelectHost: (GatewayEndpointRole?) -> Unit,
     onOpenGatewayPairing: () -> Unit,
     modifier: Modifier = Modifier,
+    showModeTabs: Boolean = true,
     onScrubTab: ((PersonalAgentModeTab) -> Unit)? = null,
 ) {
-    val tokens = LocalAmberTokens.current
     val tabBounds = remember { mutableStateMapOf<PersonalAgentModeTab, Pair<Float, Float>>() }
     val latestSelectedTab by rememberUpdatedState(selectedTab)
     val latestScrubHandler by rememberUpdatedState(onScrubTab)
@@ -117,68 +123,83 @@ fun PersonalAgentBottomBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Left: 3-segment track well with tap + horizontal scrub
-        Row(
-            modifier = Modifier
-                .height(34.dp)
-                .amberGlass(CircleShape, AmberGlassRole.Well)
-                .pointerInput(Unit) {
-                    detectHorizontalDragGestures { change, _ ->
-                        val target = resolveScrubbedModeTab(change.position.x, tabBounds) ?: return@detectHorizontalDragGestures
-                        if (target != latestSelectedTab) {
-                            val handler = latestScrubHandler
-                            if (handler != null) {
-                                handler(target)
-                            } else {
-                                when (target) {
-                                    PersonalAgentModeTab.CHAT -> onSelectChat()
-                                    PersonalAgentModeTab.TASKS -> onOpenTasks()
-                                    PersonalAgentModeTab.CENTER -> onOpenCenter()
+        // Left: 3-segment track well with tap + horizontal scrub (hidden when wide right split-pane hosts Tasks/Notes/Artifacts)
+        AnimatedVisibility(
+            visible = showModeTabs,
+            enter = fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                expandHorizontally(
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                    expandFrom = Alignment.Start,
+                ),
+            exit = fadeOut(tween(durationMillis = 150, easing = FastOutSlowInEasing)) +
+                shrinkHorizontally(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Start,
+                ),
+        ) {
+            Row(
+                modifier = Modifier
+                    .height(34.dp)
+                    .testTag("personal-agent-mode-tabs")
+                    .amberGlass(CircleShape, AmberGlassRole.Well)
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures { change, _ ->
+                            val target = resolveScrubbedModeTab(change.position.x, tabBounds) ?: return@detectHorizontalDragGestures
+                            if (target != latestSelectedTab) {
+                                val handler = latestScrubHandler
+                                if (handler != null) {
+                                    handler(target)
+                                } else {
+                                    when (target) {
+                                        PersonalAgentModeTab.CHAT -> onSelectChat()
+                                        PersonalAgentModeTab.TASKS -> onOpenTasks()
+                                        PersonalAgentModeTab.CENTER -> onOpenCenter()
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                .padding(3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            ModeSegmentButton(
-                label = stringResource(R.string.personal_agent_tab_chat),
-                selected = selectedTab == PersonalAgentModeTab.CHAT,
-                badgeCount = 0,
-                onClick = onSelectChat,
-                modifier = Modifier
-                    .testTag("personal-agent-tab-chat")
-                    .onGloballyPositioned { coords ->
-                        val rect = coords.boundsInParent()
-                        tabBounds[PersonalAgentModeTab.CHAT] = rect.left to rect.right
-                    },
-            )
-            ModeSegmentButton(
-                label = stringResource(R.string.personal_agent_tab_tasks),
-                selected = selectedTab == PersonalAgentModeTab.TASKS,
-                badgeCount = activeTaskCount,
-                onClick = onOpenTasks,
-                modifier = Modifier
-                    .testTag("personal-agent-tab-tasks")
-                    .onGloballyPositioned { coords ->
-                        val rect = coords.boundsInParent()
-                        tabBounds[PersonalAgentModeTab.TASKS] = rect.left to rect.right
-                    },
-            )
-            ModeSegmentButton(
-                label = stringResource(R.string.personal_agent_tab_center),
-                selected = selectedTab == PersonalAgentModeTab.CENTER,
-                badgeCount = 0,
-                onClick = onOpenCenter,
-                modifier = Modifier
-                    .testTag("personal-agent-tab-center")
-                    .onGloballyPositioned { coords ->
-                        val rect = coords.boundsInParent()
-                        tabBounds[PersonalAgentModeTab.CENTER] = rect.left to rect.right
-                    },
-            )
+                    .padding(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                ModeSegmentButton(
+                    label = stringResource(R.string.personal_agent_tab_chat),
+                    selected = selectedTab == PersonalAgentModeTab.CHAT,
+                    badgeCount = 0,
+                    onClick = onSelectChat,
+                    modifier = Modifier
+                        .testTag("personal-agent-tab-chat")
+                        .onGloballyPositioned { coords ->
+                            val rect = coords.boundsInParent()
+                            tabBounds[PersonalAgentModeTab.CHAT] = rect.left to rect.right
+                        },
+                )
+                ModeSegmentButton(
+                    label = stringResource(R.string.personal_agent_tab_tasks),
+                    selected = selectedTab == PersonalAgentModeTab.TASKS,
+                    badgeCount = activeTaskCount,
+                    onClick = onOpenTasks,
+                    modifier = Modifier
+                        .testTag("personal-agent-tab-tasks")
+                        .onGloballyPositioned { coords ->
+                            val rect = coords.boundsInParent()
+                            tabBounds[PersonalAgentModeTab.TASKS] = rect.left to rect.right
+                        },
+                )
+                ModeSegmentButton(
+                    label = stringResource(R.string.personal_agent_tab_center),
+                    selected = selectedTab == PersonalAgentModeTab.CENTER,
+                    badgeCount = 0,
+                    onClick = onOpenCenter,
+                    modifier = Modifier
+                        .testTag("personal-agent-tab-center")
+                        .onGloballyPositioned { coords ->
+                            val rect = coords.boundsInParent()
+                            tabBounds[PersonalAgentModeTab.CENTER] = rect.left to rect.right
+                        },
+                )
+            }
         }
 
         Spacer(Modifier.weight(1f))

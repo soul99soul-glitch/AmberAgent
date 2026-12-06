@@ -186,6 +186,39 @@ class ChatStageStateTest {
     }
 
     @Test
+    fun unfoldingFromCompactToInlineSplitPaneLiftsTasksNotesAndShelfIntoPersonaTabs() {
+        val (liftedTasks, tasksResult) = ChatStageState(lastStageMode = StageMode.SHEET)
+            .reconcileTransition(
+                nextMode = StageMode.INLINE,
+                snapshot = StageMigrationSnapshot(bottomTab = StageBottomTab.TASKS),
+            )
+        assertEquals(StageContentKind.PERSONA, liftedTasks.content)
+        assertEquals(PersonaStageTab.TASKS, liftedTasks.personaTab)
+        assertTrue(liftedTasks.openedByUser)
+        assertEquals(StageContentKind.PERSONA, tasksResult.openedStage)
+
+        val (liftedNotes, notesResult) = ChatStageState(lastStageMode = StageMode.SHEET)
+            .reconcileTransition(
+                nextMode = StageMode.INLINE,
+                snapshot = StageMigrationSnapshot(bottomTab = StageBottomTab.CENTER),
+            )
+        assertEquals(StageContentKind.PERSONA, liftedNotes.content)
+        assertEquals(PersonaStageTab.NOTES, liftedNotes.personaTab)
+        assertTrue(liftedNotes.openedByUser)
+        assertEquals(StageContentKind.PERSONA, notesResult.openedStage)
+
+        val (liftedShelf, shelfResult) = ChatStageState(lastStageMode = StageMode.SHEET)
+            .reconcileTransition(
+                nextMode = StageMode.INLINE,
+                snapshot = StageMigrationSnapshot(shelfOpen = true),
+            )
+        assertEquals(StageContentKind.PERSONA, liftedShelf.content)
+        assertEquals(PersonaStageTab.ARTIFACTS, liftedShelf.personaTab)
+        assertTrue(liftedShelf.openedByUser)
+        assertEquals(StageContentKind.PERSONA, shelfResult.openedStage)
+    }
+
+    @Test
     fun workspaceFoldsIntoTheCompactSheetAndReopensOnExpansion() {
         val opened = ChatStageState(lastStageMode = StageMode.INLINE).openPersona().openDrawer()
         val (folded, foldResult) = opened.reconcileTransition(StageMode.SHEET, StageMigrationSnapshot())

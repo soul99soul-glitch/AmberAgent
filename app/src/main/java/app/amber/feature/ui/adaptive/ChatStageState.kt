@@ -365,6 +365,14 @@ data class ChatStageState(
                 return opened to StageMigrationResult(openedStage = StageContentKind.RUN)
             }
             if (snapshot.shelfOpen) {
+                if (nextMode == StageMode.INLINE) {
+                    val opened = tracked.openPersona(
+                        tab = PersonaStageTab.ARTIFACTS,
+                        byUser = true,
+                        stageMode = nextMode,
+                    )
+                    return opened to StageMigrationResult(openedStage = StageContentKind.PERSONA)
+                }
                 val targetKind = if (tracked.pinnedOnExpanded &&
                     tracked.pinnedKind == StageContentKind.PERSONA &&
                     tracked.personaTab == PersonaStageTab.ARTIFACTS
@@ -383,6 +391,17 @@ data class ChatStageState(
                 return opened to StageMigrationResult(openedStage = StageContentKind.RECAP)
             }
             if (snapshot.bottomTab == StageBottomTab.TASKS) {
+                if (nextMode == StageMode.INLINE) {
+                    val opened = tracked.openPersona(
+                        tab = PersonaStageTab.TASKS,
+                        byUser = true,
+                        stageMode = nextMode,
+                    )
+                    return opened to StageMigrationResult(
+                        nextBottomTab = StageBottomTab.TASKS,
+                        openedStage = StageContentKind.PERSONA,
+                    )
+                }
                 val opened = tracked.open(StageContentKind.TASKS, byUser = true, stageMode = nextMode)
                 return opened to StageMigrationResult(
                     nextBottomTab = StageBottomTab.TASKS,
@@ -390,6 +409,17 @@ data class ChatStageState(
                 )
             }
             if (snapshot.bottomTab == StageBottomTab.CENTER) {
+                if (nextMode == StageMode.INLINE) {
+                    val opened = tracked.openPersona(
+                        tab = PersonaStageTab.NOTES,
+                        byUser = true,
+                        stageMode = nextMode,
+                    )
+                    return opened to StageMigrationResult(
+                        nextBottomTab = StageBottomTab.CENTER,
+                        openedStage = StageContentKind.PERSONA,
+                    )
+                }
                 val opened = tracked.open(StageContentKind.NOTES, byUser = true, stageMode = nextMode)
                 return opened to StageMigrationResult(
                     nextBottomTab = StageBottomTab.CENTER,

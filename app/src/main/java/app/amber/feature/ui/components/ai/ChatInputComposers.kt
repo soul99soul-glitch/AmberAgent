@@ -601,7 +601,7 @@ private fun rememberInputPanelPopupPositionProvider(): androidx.compose.ui.windo
     val shell = app.amber.feature.ui.adaptive.LocalFoldableShellContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
     val columnCenterXPx = shell?.takeIf { it.isWide }?.let { wide ->
-        with(density) { (wide.conversationOffsetXDp.dp + wide.layout.readingWidthDp.dp / 2).roundToPx() }
+        with(density) { (wide.conversationOffsetXDp.dp + wide.effectiveReadingWidthDp.dp / 2).roundToPx() }
     }
     return remember(columnCenterXPx) { inputPanelPopupPositionProvider(columnCenterXPx) }
 }
@@ -638,7 +638,7 @@ private fun inputPanelPopupPositionProvider(
 @Composable
 internal fun inputPanelWidth(): androidx.compose.ui.unit.Dp {
     app.amber.feature.ui.adaptive.LocalFoldableShellContext.current?.takeIf { it.isWide }?.let { wide ->
-        return (wide.layout.readingWidthDp.dp - 32.dp).coerceAtLeast(280.dp)
+        return (wide.effectiveReadingWidthDp.dp - 32.dp).coerceAtLeast(280.dp)
     }
     val readingWidth = app.amber.feature.ui.adaptive.ChatReadingWidth
     val screenWidth = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp

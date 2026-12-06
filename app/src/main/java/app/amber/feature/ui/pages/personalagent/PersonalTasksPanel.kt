@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -787,7 +788,7 @@ internal fun PersonalTasksInboxContent(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .padding(horizontal = 32.dp)
+                .padding(horizontal = 24.dp)
                 .testTag("personal-tasks-empty"),
             contentAlignment = Alignment.Center,
         ) {
@@ -840,11 +841,13 @@ internal fun PersonalTasksInboxContent(
     }
     val hiddenDoneCount = (projection.recentDoneItems.size - visibleDoneItems.size).coerceAtLeast(0)
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val horizontalPadding = if (maxWidth < 360.dp) 12.dp else 16.dp
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
         if (projection.activeItems.isNotEmpty()) {
             item(key = "section-active") {
                 TasksSectionHeader(
@@ -946,6 +949,7 @@ internal fun PersonalTasksInboxContent(
                     }
                 }
             }
+        }
         }
     }
 }

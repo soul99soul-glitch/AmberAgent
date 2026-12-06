@@ -5,6 +5,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -120,8 +121,14 @@ private val UnreadDotRed = Color(0xFFE5484D)
 private val DynamicSlotDangerRed = Color(0xFFE5484D)
 private val DynamicSlotWarmOrange = Color(0xFFEA7C24)
 
-internal fun personalAgentTopChromeHeight(compactHeader: Boolean): Dp =
-    if (compactHeader) PersonalAgentTopChromeCompactHeight else PersonalAgentTopChromeHeight
+internal fun personalAgentTopChromeHeight(
+    compactHeader: Boolean,
+    hideCenterPersonaAvatar: Boolean = false,
+): Dp = if (compactHeader || hideCenterPersonaAvatar) {
+    PersonalAgentTopChromeCompactHeight
+} else {
+    PersonalAgentTopChromeHeight
+}
 
 /**
  * Floating 3-piece Personal Agent top bar aligned with iOS & HarmonyOS Amber Duet:
@@ -155,6 +162,7 @@ fun PersonalAgentTopChrome(
     activeBotSlotIndex: Int = 0,
     onSwipeBot: ((delta: Int) -> Unit)? = null,
     compactHeader: Boolean = false,
+    hideCenterPersonaAvatar: Boolean = false,
     readingWidthDp: Int = 0,
     conversationOffsetXPx: () -> Float = { 0f },
     trailingEndInsetPx: () -> Float = { 0f },
@@ -171,11 +179,17 @@ fun PersonalAgentTopChrome(
     val showBotPagination = botSlotCount > 1
     val swipeThresholdPx = with(density) { 32.dp.toPx() }
     val isWideReadingColumn = readingWidthDp > 0
-    val resolvedHeight = when {
-        compactHeader -> PersonalAgentTopChromeCompactHeight - 8.dp
+    val useCompactChromeMetrics = compactHeader || hideCenterPersonaAvatar
+    val targetHeight = when {
+        useCompactChromeMetrics -> PersonalAgentTopChromeCompactHeight - 8.dp
         showBotPagination -> PersonalAgentTopChromeHeight - 4.dp
         else -> PersonalAgentTopChromeHeight - 12.dp
     }
+    val resolvedHeight by animateDpAsState(
+        targetValue = targetHeight,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "personalAgentTopChromeHeight",
+    )
 
     Box(
         modifier = modifier
@@ -192,7 +206,7 @@ fun PersonalAgentTopChrome(
             .padding(horizontal = 16.dp, vertical = if (compactHeader) 4.dp else 6.dp)
             .height(resolvedHeight),
     ) {
-        // Left: 40dp raised circular Menu button — ALWAYS visible at all widths.
+        // Left: 40dp raised circular Menu button — ALWAYS visible and vertically stationary across sidebar toggles.
         Box(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -268,16 +282,100 @@ fun PersonalAgentTopChrome(
             label = "medallionPressScale",
         )
 
-        if (compactHeader) {
-            // Short wide screens (heightDp < 720): compact horizontal avatar + pill island.
-            Column(
-                modifier = centerContainerModifier.padding(top = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+        AnimatedVisibility(
+            visible = !hideCenterPersonaAvatar,
+            enter = fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                scaleIn(
+                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                    initialScale = 0.86f,
+                ),
+            exit = fadeOut(tween(durationMillis = 150, easing = FastOutSlowInEasing)) +
+                scaleOut(
+                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                    targetScale = 0.86f,
+                ),
+            modifier = centerContainerModifier,
+        ) {
+            if (compactHeader) {
+                // Short wide screens (heightDp < 720): compact horizontal avatar + pill island.
+                Column(
+                    modifier = Modifier.padding(top = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .testTag("chat-header-agent-soul")
+                                .graphicsLayer {
+                                    val scale = medallionScaleState.value
+                                    scaleX = scale
+                                    scaleY = scale
+                                }
+                                .combinedClickable(
+                                    interactionSource = medallionInteraction,
+                                    indication = null,
+                                    role = Role.Button,
+                                    onClick = onOpenAgentSoul,
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onToggleShelf()
+                                    },
+                                )
+                                .semantics { contentDescription = personaA11y },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (activeSpecialistBot != null) {
+                                SpecialistBotTopMedallion(
+                                    emoji = activeSpecialistBot.avatarEmoji,
+                                    diameter = 40.dp,
+                                    generating = generating,
+                                    interactionSource = medallionInteraction,
+                                )
+                            } else {
+                                AmberPersonaMedallion(
+                                    diameter = 40.dp,
+                                    generating = generating,
+                                    interactionSource = medallionInteraction,
+                                )
+                            }
+                        }
+
+                        TopicCapsulePill(
+                            label = topicLabel,
+                            generating = generating,
+                            onClick = onTopicClick,
+                            onLongClick = if (generating) onStop else null,
+                            modifier = Modifier.testTag("chat-header-topic"),
+                        )
+                    }
+
+                    if (showBotPagination) {
+                        Row(
+                            modifier = Modifier.testTag("personal-agent-bot-dots"),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            repeat(botSlotCount) { index ->
+                                val active = index == activeBotSlotIndex
+                                Box(
+                                    modifier = Modifier
+                                        .size(if (active) 5.dp else 4.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            tokens.ink.copy(alpha = if (active) 0.52f else 0.18f),
+                                        ),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                Box(
+                    contentAlignment = Alignment.TopCenter,
                 ) {
                     Box(
                         modifier = Modifier
@@ -303,13 +401,13 @@ fun PersonalAgentTopChrome(
                         if (activeSpecialistBot != null) {
                             SpecialistBotTopMedallion(
                                 emoji = activeSpecialistBot.avatarEmoji,
-                                diameter = 40.dp,
+                                diameter = 70.dp,
                                 generating = generating,
                                 interactionSource = medallionInteraction,
                             )
                         } else {
                             AmberPersonaMedallion(
-                                diameter = 40.dp,
+                                diameter = 70.dp,
                                 generating = generating,
                                 interactionSource = medallionInteraction,
                             )
@@ -321,100 +419,30 @@ fun PersonalAgentTopChrome(
                         generating = generating,
                         onClick = onTopicClick,
                         onLongClick = if (generating) onStop else null,
-                        modifier = Modifier.testTag("chat-header-topic"),
-                    )
-                }
-
-                if (showBotPagination) {
-                    Row(
-                        modifier = Modifier.testTag("personal-agent-bot-dots"),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        repeat(botSlotCount) { index ->
-                            val active = index == activeBotSlotIndex
-                            Box(
-                                modifier = Modifier
-                                    .size(if (active) 5.dp else 4.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        tokens.ink.copy(alpha = if (active) 0.52f else 0.18f),
-                                    ),
-                            )
-                        }
-                    }
-                }
-            }
-        } else {
-            Box(
-                modifier = centerContainerModifier,
-                contentAlignment = Alignment.TopCenter,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .testTag("chat-header-agent-soul")
-                        .graphicsLayer {
-                            val scale = medallionScaleState.value
-                            scaleX = scale
-                            scaleY = scale
-                        }
-                        .combinedClickable(
-                            interactionSource = medallionInteraction,
-                            indication = null,
-                            role = Role.Button,
-                            onClick = onOpenAgentSoul,
-                            onLongClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onToggleShelf()
-                            },
-                        )
-                        .semantics { contentDescription = personaA11y },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (activeSpecialistBot != null) {
-                        SpecialistBotTopMedallion(
-                            emoji = activeSpecialistBot.avatarEmoji,
-                            diameter = 70.dp,
-                            generating = generating,
-                            interactionSource = medallionInteraction,
-                        )
-                    } else {
-                        AmberPersonaMedallion(
-                            diameter = 70.dp,
-                            generating = generating,
-                            interactionSource = medallionInteraction,
-                        )
-                    }
-                }
-
-                TopicCapsulePill(
-                    label = topicLabel,
-                    generating = generating,
-                    onClick = onTopicClick,
-                    onLongClick = if (generating) onStop else null,
-                    modifier = Modifier
-                        .padding(top = 60.dp)
-                        .testTag("chat-header-topic"),
-                )
-
-                if (showBotPagination) {
-                    Row(
                         modifier = Modifier
-                            .padding(top = 91.dp)
-                            .testTag("personal-agent-bot-dots"),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        repeat(botSlotCount) { index ->
-                            val active = index == activeBotSlotIndex
-                            Box(
-                                modifier = Modifier
-                                    .size(if (active) 5.dp else 4.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        tokens.ink.copy(alpha = if (active) 0.52f else 0.18f),
-                                    ),
-                            )
+                            .padding(top = 60.dp)
+                            .testTag("chat-header-topic"),
+                    )
+
+                    if (showBotPagination) {
+                        Row(
+                            modifier = Modifier
+                                .padding(top = 91.dp)
+                                .testTag("personal-agent-bot-dots"),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            repeat(botSlotCount) { index ->
+                                val active = index == activeBotSlotIndex
+                                Box(
+                                    modifier = Modifier
+                                        .size(if (active) 5.dp else 4.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            tokens.ink.copy(alpha = if (active) 0.52f else 0.18f),
+                                        ),
+                                )
+                            }
                         }
                     }
                 }

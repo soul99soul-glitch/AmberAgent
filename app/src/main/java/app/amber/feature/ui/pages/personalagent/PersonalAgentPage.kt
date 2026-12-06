@@ -38,10 +38,13 @@ import app.amber.feature.macgateway.ProactiveFeedbackAction
 import app.amber.feature.macgateway.ProactiveForegroundStageTracker
 import app.amber.feature.ui.adaptive.ChatStageController
 import app.amber.feature.ui.adaptive.ChatStageState
+import app.amber.feature.ui.adaptive.PersonaStageTab
 import app.amber.feature.ui.adaptive.StageContentKind
 import app.amber.feature.ui.adaptive.StageMode
 import app.amber.feature.ui.adaptive.WIDE_STAGE_PINNED_PREF_KEY
+import app.amber.feature.ui.adaptive.isInlineSplitPaneLayout
 import app.amber.feature.ui.adaptive.rememberWindowShellLayout
+import app.amber.feature.ui.adaptive.shouldShowBottomModeTabs
 import app.amber.feature.ui.components.ai.SubAgentDockState
 import app.amber.feature.ui.context.LocalNavController
 import app.amber.feature.ui.context.LocalSettings
@@ -216,6 +219,7 @@ fun PersonalAgentPage(
 
     val context = LocalContext.current
     val shellLayout = rememberWindowShellLayout()
+    val latestShellLayout = rememberUpdatedState(shellLayout)
     val stageController = rememberSaveable(saver = ChatStageController.Saver) {
         ChatStageController(ChatStageState(lastStageMode = shellLayout.stageMode))
     }
@@ -234,9 +238,31 @@ fun PersonalAgentPage(
         val rawPin = context.readStringPreference(WIDE_STAGE_PINNED_PREF_KEY)
         val opened = stageController.hydratePinned(rawPin, stageController.state.lastStageMode)
         if (opened) {
-            when (stageController.state.content) {
-                StageContentKind.TASKS -> activeTab = PersonalAgentModeTab.TASKS
-                StageContentKind.NOTES -> activeTab = PersonalAgentModeTab.CENTER
+            val inlineSplit = isInlineSplitPaneLayout(latestShellLayout.value)
+            if (inlineSplit) {
+                val legacyTab = when (stageController.state.content) {
+                    StageContentKind.TASKS -> PersonaStageTab.TASKS
+                    StageContentKind.NOTES -> PersonaStageTab.NOTES
+                    StageContentKind.ARTIFACTS -> PersonaStageTab.ARTIFACTS
+                    else -> null
+                }
+                if (legacyTab != null) {
+                    stageController.openPersona(
+                        tab = legacyTab,
+                        byUser = false,
+                        stageMode = latestShellLayout.value.stageMode,
+                    )
+                }
+            }
+            when {
+                stageController.state.content == StageContentKind.TASKS ||
+                    (stageController.state.content == StageContentKind.PERSONA &&
+                        stageController.state.personaTab == PersonaStageTab.TASKS) ->
+                    activeTab = PersonalAgentModeTab.TASKS
+                stageController.state.content == StageContentKind.NOTES ||
+                    (stageController.state.content == StageContentKind.PERSONA &&
+                        stageController.state.personaTab == PersonaStageTab.NOTES) ->
+                    activeTab = PersonalAgentModeTab.CENTER
                 else -> Unit
             }
         }
@@ -267,6 +293,7 @@ fun PersonalAgentPage(
             activeTab = target
             return
         }
+        val inlineSplit = isInlineSplitPaneLayout(shellLayout)
         when (target) {
             PersonalAgentModeTab.CHAT -> {
                 activeTab = PersonalAgentModeTab.CHAT
@@ -274,26 +301,39 @@ fun PersonalAgentPage(
             }
             PersonalAgentModeTab.TASKS -> {
                 activeTab = PersonalAgentModeTab.TASKS
-                stageController.open(StageContentKind.TASKS, byUser = true, stageMode = shellLayout.stageMode)
+                if (inlineSplit) {
+                    stageController.openPersona(PersonaStageTab.TASKS, byUser = true, stageMode = shellLayout.stageMode)
+                } else {
+                    stageController.open(StageContentKind.TASKS, byUser = true, stageMode = shellLayout.stageMode)
+                }
                 if (stageController.state.pinnedOnExpanded) persistPinPreference()
             }
             PersonalAgentModeTab.CENTER -> {
                 activeTab = PersonalAgentModeTab.CENTER
-                stageController.open(StageContentKind.NOTES, byUser = true, stageMode = shellLayout.stageMode)
+                if (inlineSplit) {
+                    stageController.openPersona(PersonaStageTab.NOTES, byUser = true, stageMode = shellLayout.stageMode)
+                } else {
+                    stageController.open(StageContentKind.NOTES, byUser = true, stageMode = shellLayout.stageMode)
+                }
                 if (stageController.state.pinnedOnExpanded) persistPinPreference()
             }
         }
     }
 
     val effectiveBottomTab = if (isWideStage) {
-        when (stageState.content) {
-            StageContentKind.TASKS -> PersonalAgentModeTab.TASKS
-            StageContentKind.NOTES -> PersonalAgentModeTab.CENTER
+        when {
+            stageState.content == StageContentKind.TASKS -> PersonalAgentModeTab.TASKS
+            stageState.content == StageContentKind.NOTES -> PersonalAgentModeTab.CENTER
+            stageState.content == StageContentKind.PERSONA && stageState.personaTab == PersonaStageTab.TASKS ->
+                PersonalAgentModeTab.TASKS
+            stageState.content == StageContentKind.PERSONA && stageState.personaTab == PersonaStageTab.NOTES ->
+                PersonalAgentModeTab.CENTER
             else -> PersonalAgentModeTab.CHAT
         }
     } else {
         activeTab
     }
+    val showBottomModeTabs = shouldShowBottomModeTabs(shellLayout, stageState)
 
     val selectHost: (GatewayEndpointRole?) -> Unit = { role ->
         if (gatewayReady) {
@@ -436,12 +476,12 @@ fun PersonalAgentPage(
     val latestActiveConnection = rememberUpdatedState(activeConnection)
     val latestSpecialistBots = rememberUpdatedState(specialistBots)
     val latestEffectiveBottomTab = rememberUpdatedState(effectiveBottomTab)
+    val latestShowBottomModeTabs = rememberUpdatedState(showBottomModeTabs)
     val latestApplyBottomTabSelection = rememberUpdatedState(::applyBottomTabSelection)
     val latestOpenConversationFromPanel = rememberUpdatedState(openConversationFromPanel)
     val latestDelegateSuggestionFromPanel = rememberUpdatedState(delegateSuggestionFromPanel)
     val latestOpenProactiveSettingsFromPanel = rememberUpdatedState(openProactiveSettingsFromPanel)
     val latestContinueNoteInChatFromPanel = rememberUpdatedState(continueNoteInChatFromPanel)
-    val latestShellLayout = rememberUpdatedState(shellLayout)
 
     val renderBottomBar: @Composable () -> Unit = remember(activeTaskCountState) {
         {
@@ -460,6 +500,7 @@ fun PersonalAgentPage(
                     val next = nextModeTabOnTap(latestEffectiveBottomTab.value, PersonalAgentModeTab.CENTER)
                     latestApplyBottomTabSelection.value(next)
                 },
+                showModeTabs = latestShowBottomModeTabs.value,
                 onScrubTab = { target -> latestApplyBottomTabSelection.value(target) },
                 onSelectHost = { role -> latestSelectHost.value(role) },
                 onOpenGatewayPairing = {
@@ -509,6 +550,7 @@ fun PersonalAgentPage(
                     null
                 },
                 compactHeader = headerState.compactHeader,
+                hideCenterPersonaAvatar = headerState.hideCenterPersonaAvatar,
                 readingWidthDp = headerState.readingWidthDp,
                 conversationOffsetXPx = headerState.conversationOffsetXPx,
                 trailingEndInsetPx = headerState.trailingEndInsetPx,

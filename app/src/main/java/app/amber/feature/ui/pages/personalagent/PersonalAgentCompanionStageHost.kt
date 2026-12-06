@@ -4,8 +4,10 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -106,6 +109,133 @@ internal data class PersonaStageHeroInfo(
     val generating: Boolean,
     val activeSpecialistBot: SpecialistBot? = null,
 )
+
+/**
+ * Non-modal docked right split-pane sidebar for foldable / wide-screen Personal Agent
+ * (Muse macOS style). Hosted directly as the trailing sibling inside a `Row` alongside
+ * the `weight(1f)` conversation pane:
+ * - Zero modal scrim: the left conversation and composer stay 100% interactive at all times.
+ * - Smoothly slides/expands horizontally from the right edge (`260ms FastOutSlowIn`) while
+ *   keeping its internal width fixed at [stageWidthDp] so typography and tabs never squish.
+ * - Separated from the conversation pane by a restrained `1dp` vertical divider (`tokens.line`).
+ */
+@Composable
+internal fun PersonalAgentInlineSplitPane(
+    stageState: ChatStageState,
+    stageMode: StageMode,
+    stageWidthDp: Int,
+    heroInfo: PersonaStageHeroInfo,
+    activeTaskCount: Int,
+    unreadNotesCount: Int,
+    artifactCount: Int,
+    recapNodeCount: Int,
+    recapLoading: Boolean,
+    selectedArtifact: ShelfItem?,
+    onClose: () -> Unit,
+    onTogglePin: () -> Unit,
+    onOpenPersonaEditor: () -> Unit,
+    onSelectPersonaTab: (PersonaStageTab) -> Unit,
+    onBackToArtifactShelf: () -> Unit,
+    onOpenProactiveSettings: () -> Unit,
+    onRefreshRecap: () -> Unit,
+    tasksBody: @Composable () -> Unit,
+    notesBody: @Composable () -> Unit,
+    artifactsShelfBody: @Composable () -> Unit,
+    artifactDetailBody: @Composable (ShelfItem) -> Unit,
+    recapBody: @Composable () -> Unit,
+    runBody: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (stageMode != StageMode.INLINE) return
+
+    val tokens = LocalAmberTokens.current
+    val stageOpen = stageState.isOpen
+
+    // Keep last non-null content during exit animation so panel does not blank out mid-slide.
+    var renderedKind by remember { mutableStateOf(stageState.content ?: StageContentKind.PERSONA) }
+    stageState.content?.let { renderedKind = it }
+
+    val canGoBackToShelf = stageState.canNavigateBackToArtifactShelf && selectedArtifact != null
+    BackHandler(enabled = stageOpen && canGoBackToShelf) {
+        onBackToArtifactShelf()
+    }
+
+    AnimatedVisibility(
+        visible = stageOpen,
+        enter = expandHorizontally(
+            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            expandFrom = Alignment.Start,
+        ) + fadeIn(tween(durationMillis = 180, easing = FastOutSlowInEasing)),
+        exit = shrinkHorizontally(
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            shrinkTowards = Alignment.Start,
+        ) + fadeOut(tween(durationMillis = 150, easing = FastOutSlowInEasing)),
+        modifier = modifier.fillMaxHeight(),
+    ) {
+        Row(
+            modifier = Modifier
+                .width(stageWidthDp.dp)
+                .fillMaxHeight()
+                .background(tokens.surface)
+                .testTag("personal-agent-stage-inline"),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight()
+                    .background(tokens.line)
+                    .testTag("personal-agent-stage-divider"),
+            )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            ) {
+                StagePanelContent(
+                    kind = renderedKind,
+                    stageState = stageState,
+                    stageMode = stageMode,
+                    heroInfo = heroInfo,
+                    activeTaskCount = activeTaskCount,
+                    unreadNotesCount = unreadNotesCount,
+                    artifactCount = artifactCount,
+                    recapNodeCount = recapNodeCount,
+                    recapLoading = recapLoading,
+                    selectedArtifact = selectedArtifact,
+                    onClose = onClose,
+                    onTogglePin = onTogglePin,
+                    onOpenPersonaEditor = onOpenPersonaEditor,
+                    onSelectPersonaTab = onSelectPersonaTab,
+                    onBackToArtifactShelf = onBackToArtifactShelf,
+                    onOpenProactiveSettings = onOpenProactiveSettings,
+                    onRefreshRecap = onRefreshRecap,
+                    tasksBody = tasksBody,
+                    notesBody = notesBody,
+                    artifactsShelfBody = artifactsShelfBody,
+                    artifactDetailBody = artifactDetailBody,
+                    recapBody = recapBody,
+                    runBody = runBody,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PersonalAgentAmberSeamOverlay(
+    visible: Boolean,
+    onOpenFromSeam: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(durationMillis = 160, easing = FastOutSlowInEasing)),
+        exit = fadeOut(tween(durationMillis = 120, easing = FastOutSlowInEasing)),
+        modifier = modifier.fillMaxSize(),
+    ) {
+        AmberSeamIndicator(onOpenFromSeam = onOpenFromSeam)
+    }
+}
 
 /**
  * Unified right-side companion stage host + Muse-style Persona stage + Amber Seam indicator.
@@ -199,7 +329,6 @@ internal fun PersonalAgentCompanionStageHost(
             modifier = Modifier.align(Alignment.TopEnd),
         ) {
             if (stageMode == StageMode.INLINE) {
-                val hairline = with(density) { 1f.toDp() }
                 Row(
                     modifier = Modifier
                         .width(stageWidthDp.dp)
@@ -214,9 +343,10 @@ internal fun PersonalAgentCompanionStageHost(
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(hairline)
+                            .width(1.dp)
                             .fillMaxHeight()
-                            .background(tokens.line2),
+                            .background(tokens.line)
+                            .testTag("personal-agent-stage-divider"),
                     )
                     Box(
                         modifier = Modifier
@@ -491,10 +621,10 @@ private fun StageHeader(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(top = 4.dp, start = 20.dp, end = 16.dp)
-                .height(52.dp),
+                .padding(top = 4.dp, start = 14.dp, end = 12.dp)
+                .height(48.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (canBackToShelf) {
                 Row(
@@ -525,24 +655,25 @@ private fun StageHeader(
             Row(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = title,
                     color = tokens.ink,
-                    fontSize = 17.sp,
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 180.dp),
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (secondaryMeta.isNotEmpty()) {
                     Text(
                         text = secondaryMeta,
                         color = tokens.ink3,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         fontFamily = JetBrainsMonoFamily,
                         maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
@@ -552,7 +683,7 @@ private fun StageHeader(
                     icon = Lucide.Settings,
                     contentDescription = stringResource(R.string.personal_agent_notes_settings_a11y),
                     tint = tokens.ink2,
-                    size = 34.dp,
+                    size = 30.dp,
                     onClick = onOpenProactiveSettings,
                 )
             } else if (kind == StageContentKind.RECAP) {
@@ -560,7 +691,7 @@ private fun StageHeader(
                     icon = Lucide.RefreshCw,
                     contentDescription = "刷新回顾",
                     tint = if (recapLoading) tokens.ink3 else tokens.accent,
-                    size = 34.dp,
+                    size = 30.dp,
                     enabled = !recapLoading,
                     onClick = onRefreshRecap,
                 )
@@ -569,7 +700,7 @@ private fun StageHeader(
             PinAndCloseControls(
                 stageMode = stageMode,
                 pinned = pinned,
-                buttonSize = 34.dp,
+                buttonSize = 30.dp,
                 onTogglePin = onTogglePin,
                 onClose = onClose,
             )
@@ -599,13 +730,13 @@ private fun PersonaAvatarHero(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 10.dp, bottom = 12.dp, start = 20.dp, end = 20.dp),
+                .padding(top = 14.dp, bottom = 12.dp, start = 14.dp, end = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // 92dp circular avatar hero + bottom-right 28dp edit pencil button inside 100x100 frame
+            // 84dp circular avatar hero + bottom-right 26dp edit pencil button inside 92x92 frame
             Box(
                 modifier = Modifier
-                    .size(100.dp)
+                    .size(92.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -617,14 +748,14 @@ private fun PersonaAvatarHero(
                 contentAlignment = Alignment.BottomEnd,
             ) {
                 Box(
-                    modifier = Modifier.size(100.dp),
+                    modifier = Modifier.size(92.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     val bot = heroInfo.activeSpecialistBot
                     if (bot != null) {
                         Box(
                             modifier = Modifier
-                                .size(92.dp)
+                                .size(84.dp)
                                 .clip(CircleShape)
                                 .background(tokens.bg)
                                 .border(1.dp, tokens.line2, CircleShape),
@@ -632,13 +763,13 @@ private fun PersonaAvatarHero(
                         ) {
                             Text(
                                 text = bot.avatarEmoji.ifBlank { SpecialistBotStore.DEFAULT_AVATAR_EMOJI },
-                                fontSize = 40.sp,
+                                fontSize = 36.sp,
                                 maxLines = 1,
                             )
                         }
                     } else {
                         AmberPersonaMedallion(
-                            diameter = 92.dp,
+                            diameter = 84.dp,
                             generating = heroInfo.generating,
                         )
                     }
@@ -647,7 +778,7 @@ private fun PersonaAvatarHero(
                 Box(
                     modifier = Modifier
                         .padding(end = 2.dp, bottom = 2.dp)
-                        .size(28.dp)
+                        .size(26.dp)
                         .clip(CircleShape)
                         .background(tokens.surface)
                         .border(0.75.dp, tokens.floatingOutline, CircleShape)
@@ -660,7 +791,7 @@ private fun PersonaAvatarHero(
                         imageVector = Lucide.Pencil,
                         contentDescription = null,
                         tint = tokens.ink2,
-                        modifier = Modifier.size(13.dp),
+                        modifier = Modifier.size(12.5.dp),
                     )
                 }
             }
@@ -670,7 +801,7 @@ private fun PersonaAvatarHero(
             Text(
                 text = heroInfo.displayName.ifBlank { "Amber" },
                 color = tokens.ink,
-                fontSize = 19.sp,
+                fontSize = 18.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -697,23 +828,23 @@ private fun PersonaAvatarHero(
                 Text(
                     text = heroInfo.statusText,
                     color = tokens.ink2,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
 
-        // Top-right quiet pin & close controls aligned with the left top bar
+        // Top-right quiet pin & close controls aligned with the left top bar centerline
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = 4.dp, end = 16.dp),
+                .padding(top = 10.dp, end = 12.dp),
         ) {
             PinAndCloseControls(
                 stageMode = stageMode,
                 pinned = pinned,
-                buttonSize = 32.dp,
+                buttonSize = 30.dp,
                 onTogglePin = onTogglePin,
                 onClose = onClose,
             )
@@ -734,11 +865,12 @@ private fun PersonaSegmentedBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
-                .height(36.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                .heightIn(min = 34.dp)
+                .height(IntrinsicSize.Min)
+                .clip(RoundedCornerShape(11.dp))
                 .background(tokens.surface2)
-                .border(0.75.dp, tokens.line, RoundedCornerShape(12.dp))
+                .border(0.75.dp, tokens.line, RoundedCornerShape(11.dp))
                 .padding(3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -786,40 +918,46 @@ private fun PersonaSegmentChip(
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalAmberTokens.current
-    val shape = RoundedCornerShape(9.dp) // nested radius: 12 - 3 = 9dp
+    val shape = RoundedCornerShape(8.dp) // nested radius: 11 - 3 = 8dp
     Row(
         modifier = modifier
             .fillMaxHeight()
+            .heightIn(min = 28.dp)
             .clip(shape)
             .background(if (selected) tokens.surface else Color.Transparent)
             .then(
                 if (selected) Modifier.border(0.75.dp, tokens.line, shape) else Modifier,
             )
             .clickable(role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 3.dp, vertical = 4.dp)
             .testTag("persona-stage-tab-${tab.wireName}"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = if (selected) tokens.ink else tokens.ink2,
-            modifier = Modifier.size(14.dp),
+            modifier = Modifier.size(13.dp),
         )
         Text(
             text = label,
             color = if (selected) tokens.ink else tokens.ink2,
-            fontSize = 12.5.sp,
+            fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
         )
         if (count > 0) {
             Text(
                 text = if (count > 99) "99+" else count.toString(),
                 color = if (selected) tokens.accent else tokens.ink3,
-                fontSize = 11.sp,
+                fontSize = 10.5.sp,
                 fontFamily = JetBrainsMonoFamily,
                 maxLines = 1,
+                softWrap = false,
             )
         }
     }
@@ -884,7 +1022,7 @@ private fun PinAndCloseControls(
     val tokens = LocalAmberTokens.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (stageMode == StageMode.INLINE) {
             Box(
@@ -1033,8 +1171,8 @@ internal fun StageArtifactDetailContent(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         if (item.kind == ShelfItemKind.IMAGE && item.target.isNotBlank()) {
             val request = remember(item.target, context) {
@@ -1102,7 +1240,7 @@ internal fun StageArtifactDetailContent(
                     modifier = Modifier.weight(1f),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     ) {
@@ -1117,6 +1255,9 @@ internal fun StageArtifactDetailContent(
                             color = tokens.ink,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1131,7 +1272,7 @@ internal fun StageArtifactDetailContent(
                 modifier = Modifier.weight(1f),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
                 ) {
@@ -1140,6 +1281,9 @@ internal fun StageArtifactDetailContent(
                         color = tokens.accentLabel,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }

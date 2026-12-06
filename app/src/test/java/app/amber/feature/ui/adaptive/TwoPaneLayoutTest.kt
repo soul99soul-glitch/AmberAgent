@@ -27,50 +27,120 @@ class TwoPaneLayoutTest {
     }
 
     @Test
-    fun mediumSquareFoldableUsesCenteredReadingColumnAndOverlayStage() {
+    fun mediumUnfoldedFoldableUsesCompactNonModalInlineSplitPane() {
         val squareFold = resolveShellLayout(widthDp = 750f, heightDp = 780f)
         assertEquals(ShellTier.MEDIUM, squareFold.tier)
-        assertEquals(StageMode.OVERLAY, squareFold.stageMode)
-        assertEquals(600, squareFold.readingWidthDp)
-        assertEquals(436, squareFold.stageWidthDp) // snap4(750 * 0.58 = 435 -> 436)
+        assertEquals(StageMode.INLINE, squareFold.stageMode)
+        assertTrue(isInlineSplitPaneLayout(squareFold))
+        assertEquals(640, squareFold.readingWidthDp)
+        assertEquals(280, squareFold.stageWidthDp) // clamp(750 * 0.33 = 247.5, 280, 340) = 280
         assertFalse(squareFold.compactHeader)
-        assertEquals(75, conversationOffsetX(squareFold, inlineStageOpen = false))
-        assertEquals(75, conversationOffsetX(squareFold, inlineStageOpen = true))
+        assertEquals(750, effectiveLeftPaneWidthDp(squareFold, inlineStageOpen = false))
+        assertEquals(470, effectiveLeftPaneWidthDp(squareFold, inlineStageOpen = true))
+        assertEquals(640, effectiveReadingWidthDp(squareFold, inlineStageOpen = false))
+        assertEquals(470, effectiveReadingWidthDp(squareFold, inlineStageOpen = true))
+        assertEquals(55, conversationOffsetX(squareFold, inlineStageOpen = false))
+        assertEquals(0, conversationOffsetX(squareFold, inlineStageOpen = true))
+
+        val wideMediumFold = resolveShellLayout(widthDp = 880f, heightDp = 780f)
+        assertEquals(ShellTier.MEDIUM, wideMediumFold.tier)
+        assertEquals(StageMode.INLINE, wideMediumFold.stageMode)
+        assertEquals(292, wideMediumFold.stageWidthDp) // snap4(880 * 0.33 = 290.4 -> 292)
+        assertTrue(wideMediumFold.stageWidthDp in WIDE_SPLIT_STAGE_MIN_WIDTH_DP..WIDE_SPLIT_STAGE_MAX_WIDTH_DP)
 
         val smallMedium = resolveShellLayout(widthDp = 600f, heightDp = 680f)
         assertEquals(ShellTier.MEDIUM, smallMedium.tier)
-        assertEquals(552, smallMedium.readingWidthDp) // min(600 - 48, 600) = 552
-        assertEquals(380, smallMedium.stageWidthDp) // clamp(348, 380, 480) = 380
+        assertEquals(StageMode.INLINE, smallMedium.stageMode)
+        assertEquals(552, smallMedium.readingWidthDp) // min(600 - 48, 640) = 552
+        assertEquals(280, smallMedium.stageWidthDp) // clamp(198, 280, 340) = 280
+        assertEquals(320, effectiveLeftPaneWidthDp(smallMedium, inlineStageOpen = true))
         assertTrue(smallMedium.compactHeader)
     }
 
     @Test
-    fun expandedWideFoldableAndTabletUseZeroReflowInlineStage() {
+    fun expandedWideFoldableAndTabletUseCompactMuseStyleSplitPane() {
         val wideFold = resolveShellLayout(widthDp = 940f, heightDp = 665f)
         assertEquals(ShellTier.EXPANDED, wideFold.tier)
         assertEquals(StageMode.INLINE, wideFold.stageMode)
-        assertEquals(560, wideFold.readingWidthDp) // clamp(940 - 380 = 560, 480, 560)
-        assertEquals(380, wideFold.stageWidthDp) // max(360, 940 - 560)
+        assertEquals(680, wideFold.readingWidthDp) // min(940 - 48, 680) = 680
+        assertEquals(312, wideFold.stageWidthDp) // snap4(940 * 0.33 = 310.2 -> 312)
         assertTrue("short landscape foldable uses compactHeader", wideFold.compactHeader)
-
-        // Zero-reflow check: readingWidthDp is constant, only offsetX shifts from centered to 0.
-        assertEquals(190, conversationOffsetX(wideFold, inlineStageOpen = false))
+        assertEquals(628, effectiveLeftPaneWidthDp(wideFold, inlineStageOpen = true))
+        assertEquals(628, effectiveReadingWidthDp(wideFold, inlineStageOpen = true))
+        assertEquals(130, conversationOffsetX(wideFold, inlineStageOpen = false))
         assertEquals(0, conversationOffsetX(wideFold, inlineStageOpen = true))
 
         val tablet = resolveShellLayout(widthDp = 1280f, heightDp = 800f)
         assertEquals(ShellTier.EXPANDED, tablet.tier)
         assertEquals(StageMode.INLINE, tablet.stageMode)
-        assertEquals(560, tablet.readingWidthDp)
-        assertEquals(720, tablet.stageWidthDp)
+        assertEquals(680, tablet.readingWidthDp)
+        assertEquals(340, tablet.stageWidthDp) // capped at 340dp (never balloons to half-screen)
         assertFalse(tablet.compactHeader)
-        assertEquals(360, conversationOffsetX(tablet, inlineStageOpen = false))
-        assertEquals(0, conversationOffsetX(tablet, inlineStageOpen = true))
+        assertEquals(940, effectiveLeftPaneWidthDp(tablet, inlineStageOpen = true))
+        assertEquals(680, effectiveReadingWidthDp(tablet, inlineStageOpen = true))
+        assertEquals(300, conversationOffsetX(tablet, inlineStageOpen = false))
+        assertEquals(130, conversationOffsetX(tablet, inlineStageOpen = true))
 
         val edgeExpanded = resolveShellLayout(widthDp = 920f, heightDp = 720f)
         assertEquals(ShellTier.EXPANDED, edgeExpanded.tier)
-        assertEquals(540, edgeExpanded.readingWidthDp) // snap4(920 - 380 = 540)
-        assertEquals(380, edgeExpanded.stageWidthDp)
+        assertEquals(StageMode.INLINE, edgeExpanded.stageMode)
+        assertEquals(680, edgeExpanded.readingWidthDp)
+        assertEquals(304, edgeExpanded.stageWidthDp) // snap4(920 * 0.33 = 303.6 -> 304)
         assertFalse("height == 720 does not enable compactHeader", edgeExpanded.compactHeader)
+    }
+
+    @Test
+    fun splitPaneAvatarAndBottomModeTabsVisibilityRulesTrackPersonaSidebarState() {
+        val phone = resolveShellLayout(widthDp = 411f, heightDp = 914f)
+        val foldable = resolveShellLayout(widthDp = 750f, heightDp = 780f)
+        val tablet = resolveShellLayout(widthDp = 1280f, heightDp = 800f)
+
+        val closed = ChatStageState(lastStageMode = StageMode.INLINE)
+        val personaTasks = closed.openPersona(PersonaStageTab.TASKS, byUser = true, stageMode = StageMode.INLINE)
+        val personaNotes = personaTasks.selectPersonaTab(PersonaStageTab.NOTES)
+        val personaArtifacts = personaNotes.selectPersonaTab(PersonaStageTab.ARTIFACTS)
+        val standaloneTasks = closed.open(StageContentKind.TASKS, byUser = true, stageMode = StageMode.INLINE)
+        val standaloneNotes = closed.open(StageContentKind.NOTES, byUser = true, stageMode = StageMode.INLINE)
+        val recapOpen = closed.open(StageContentKind.RECAP, byUser = true, stageMode = StageMode.INLINE)
+        val runOpen = closed.openRun(StageRunSubKind.SANDBOX, byUser = true, stageMode = StageMode.INLINE)
+        val reopenedClosed = personaArtifacts.close()
+
+        // Compact phone keeps top avatar and bottom tabs visible regardless of stage state.
+        assertFalse(isInlineSplitPaneLayout(phone))
+        assertFalse(shouldHideTopBarPersonaAvatar(phone, closed))
+        assertFalse(shouldHideTopBarPersonaAvatar(phone, personaTasks))
+        assertTrue(shouldShowBottomModeTabs(phone, closed))
+        assertTrue(shouldShowBottomModeTabs(phone, personaTasks))
+        assertTrue(shouldShowBottomModeTabs(phone, standaloneTasks))
+
+        // Unfolded foldable & tablet: closed state shows top avatar and bottom tabs.
+        for (wide in listOf(foldable, tablet)) {
+            assertTrue(isInlineSplitPaneLayout(wide))
+            assertFalse(shouldHideTopBarPersonaAvatar(wide, closed))
+            assertTrue(shouldShowBottomModeTabs(wide, closed))
+
+            // Opening Persona split-pane hides top avatar and duplicate bottom mode tabs across all 3 tabs.
+            for (personaState in listOf(personaTasks, personaNotes, personaArtifacts)) {
+                assertTrue(shouldHideTopBarPersonaAvatar(wide, personaState))
+                assertFalse(shouldShowBottomModeTabs(wide, personaState))
+            }
+
+            // Legacy/standalone Tasks or Notes stages still hide duplicate bottom mode tabs.
+            for (standalone in listOf(standaloneTasks, standaloneNotes)) {
+                assertFalse(shouldHideTopBarPersonaAvatar(wide, standalone))
+                assertFalse(shouldShowBottomModeTabs(wide, standalone))
+            }
+
+            // Non-persona/non-tab right stages (Recap/Run) do not duplicate avatar or Tasks/Notes tabs.
+            for (nonPersona in listOf(recapOpen, runOpen)) {
+                assertFalse(shouldHideTopBarPersonaAvatar(wide, nonPersona))
+                assertTrue(shouldShowBottomModeTabs(wide, nonPersona))
+            }
+
+            // Closing the right sidebar restores both top avatar and bottom mode tabs.
+            assertFalse(shouldHideTopBarPersonaAvatar(wide, reopenedClosed))
+            assertTrue(shouldShowBottomModeTabs(wide, reopenedClosed))
+        }
     }
 
     @Test

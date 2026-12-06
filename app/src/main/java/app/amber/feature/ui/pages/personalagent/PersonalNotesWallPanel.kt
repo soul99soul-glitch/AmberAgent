@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -648,7 +649,7 @@ internal fun PersonalNotesWallContent(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .padding(horizontal = 32.dp)
+                .padding(horizontal = 24.dp)
                 .testTag("personal-notes-empty"),
             contentAlignment = Alignment.Center,
         ) {
@@ -705,39 +706,44 @@ internal fun PersonalNotesWallContent(
             }
         }
     } else {
-        LazyVerticalStaggeredGrid(
-            columns = StaggeredGridCells.Fixed(2),
-            modifier = modifier
-                .fillMaxSize()
-                .testTag("personal-notes-wall-grid"),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalItemSpacing = 10.dp,
-        ) {
-            projection.focusNote?.let { focus ->
-                item(
-                    key = "focus-${focus.id}",
-                    span = StaggeredGridItemSpan.FullLine,
-                ) {
-                    FocusPostcardNote(
-                        entry = focus,
+        BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+            val isNarrowSidebar = maxWidth < 360.dp
+            val gridColumns = if (isNarrowSidebar) 1 else 2
+            val horizontalPadding = if (isNarrowSidebar) 12.dp else 16.dp
+            LazyVerticalStaggeredGrid(
+                columns = StaggeredGridCells.Fixed(gridColumns),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("personal-notes-wall-grid"),
+                contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalItemSpacing = 10.dp,
+            ) {
+                projection.focusNote?.let { focus ->
+                    item(
+                        key = "focus-${focus.id}",
+                        span = StaggeredGridItemSpan.FullLine,
+                    ) {
+                        FocusPostcardNote(
+                            entry = focus,
+                            personaAvatar = personaAvatar,
+                            nowMs = nowMs,
+                            onClick = { openDetail(focus) },
+                        )
+                    }
+                }
+
+                items(
+                    items = projection.gridNotes,
+                    key = { it.id },
+                ) { note ->
+                    StickyGridNoteCard(
+                        entry = note,
                         personaAvatar = personaAvatar,
                         nowMs = nowMs,
-                        onClick = { openDetail(focus) },
+                        onClick = { openDetail(note) },
                     )
                 }
-            }
-
-            items(
-                items = projection.gridNotes,
-                key = { it.id },
-            ) { note ->
-                StickyGridNoteCard(
-                    entry = note,
-                    personaAvatar = personaAvatar,
-                    nowMs = nowMs,
-                    onClick = { openDetail(note) },
-                )
             }
         }
     }

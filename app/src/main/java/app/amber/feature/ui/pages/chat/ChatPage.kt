@@ -74,6 +74,7 @@ data class PersonalAgentTopBarState(
     val onExportConversation: (() -> Unit)? = null,
     val onNewTopic: (() -> Unit)? = null,
     val compactHeader: Boolean = false,
+    val hideCenterPersonaAvatar: Boolean = false,
     val readingWidthDp: Int = 0,
     val conversationOffsetXPx: () -> Float = { 0f },
     val trailingEndInsetPx: () -> Float = { 0f },

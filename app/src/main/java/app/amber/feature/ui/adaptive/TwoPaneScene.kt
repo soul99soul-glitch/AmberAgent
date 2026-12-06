@@ -31,7 +31,7 @@ internal fun chatReadingGutter(paneWidth: Dp): Dp =
 @Composable
 internal fun currentChatPaneWidth(): Dp {
     LocalFoldableShellContext.current?.let { shell ->
-        if (shell.isWide) return shell.layout.readingWidthDp.dp
+        if (shell.isWide) return shell.effectiveReadingWidthDp.dp
     }
     val width = LocalWindowInfo.current.containerSize.width
     return with(LocalDensity.current) { width.toDp() }
